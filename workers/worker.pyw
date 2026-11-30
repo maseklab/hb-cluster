@@ -247,6 +247,22 @@ def _create_or_remove_windows_shortcuts(base_dir: str, desktop_enabled: bool = T
 AUTOSTART_TASK_NAME = "HBClusterWorker"
 
 
+def _safe_autostart_mode(m) -> str:
+    """DOČASNĚ VYPNUTO (2.12.3) – režim „před přihlášením“.
+    Běžel jako naplánovaná úloha Windows typu S4U („spustit bez uložení hesla“). Známá chyba Windows (DPAPI + S4U,
+    popsal Tavis Ormandy 2020; Microsoft ji opravoval, ale stále se projevuje) při existenci takové úlohy maže
+    uživateli uložená hesla v LSASS / Správci přihlašovacích údajů: odhlášené aplikace a prohlížeče, ztracené heslo
+    k NASu a nefunkční síťové disky. Potvrzeno u autora 30. 11. 2026 (po smazání úlohy S4U problém zmizel).
+    Proto se každá hodnota „before_login“ (config, Manager, průvodce) převádí na „after_login“ a stávající
+    instalace se jednou přepnou (_retire_before_login_mode, smaže úlohu S4U).
+    Vrátit až s bezpečnou náhradou bez S4U (služba Windows, nebo úloha s uloženým heslem) – viz CLAUDE.md 8.17.
+    Kód úlohy (_create_before_login_task aj.) zůstává kvůli mazání starých úloh a pro budoucí náhradu."""
+    m = str(m or "").strip().lower()
+    if m == "before_login":
+        return "after_login"
+    return m if m in ("off", "after_login") else "off"
+
+
 def _get_windows_session_id() -> int:
     if os.name != "nt":
         return 1
@@ -964,9 +980,7 @@ def _smb_alternate_hosts(host: str) -> list:
 def _apply_autostart_in_windows_early(base_dir: str, py_exe: str, cfg_data: dict):
     if os.name != "nt":
         return
-    mode = str(cfg_data.get("autostart_mode") or "off").strip().lower()
-    if mode not in ("off", "after_login", "before_login"):
-        mode = "off"
+    mode = _safe_autostart_mode(cfg_data.get("autostart_mode") or "off")
     target_path, work_dir = _resolve_launcher_target_and_workdir(base_dir)
     if os.path.isfile(target_path) and target_path.lower().endswith(".exe"):
         base_cmd = f'"{target_path}"'
@@ -1300,9 +1314,7 @@ def _ensure_first_run_python_and_packages():
         )
         lbl_auto.pack(fill=tk.X, pady=(0, 2))
 
-        init_auto = str(cfg_data.get("autostart_mode") or "after_login").strip().lower()
-        if init_auto not in ("off", "after_login", "before_login"):
-            init_auto = "after_login"
+        init_auto = _safe_autostart_mode(cfg_data.get("autostart_mode") or "after_login")
         auto_var = tk.StringVar(value=init_auto)
 
         smb_frame = tk.Frame(auto_box, bg="#111827", padx=8, pady=4)
@@ -1357,7 +1369,8 @@ def _ensure_first_run_python_and_packages():
             bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
             activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
         )
-        rb_before.pack(fill=tk.X, pady=1)
+        # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
+        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CLAUDE.md 8.17).
 
         lbl_smb_srv = tk.Label(smb_frame, text=_t("wiz_smb_srv"), bg="#111827", fg="#94a3b8", font=("Segoe UI", 8))
         lbl_smb_srv.grid(row=0, column=0, sticky="w")
@@ -1659,9 +1672,7 @@ def _ensure_first_run_python_and_packages():
                         pass
                     return
 
-            sel_auto = auto_var.get()
-            if sel_auto not in ("off", "after_login", "before_login"):
-                sel_auto = "after_login"
+            sel_auto = _safe_autostart_mode(auto_var.get() or "after_login")
             raw_u = url_var.get().strip().rstrip("/")
             if raw_u and not re.match(r"^https?://", raw_u, re.IGNORECASE):
                 raw_u = "http://" + raw_u.lstrip("/")
@@ -3474,9 +3485,13 @@ class HandBrakeWorkerApp:
                 self.root.deiconify()
                 self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
 
-        cur_auto = self.get_autostart_mode()
-        if cur_auto in ("after_login", "before_login"):
-            threading.Thread(target=self.apply_autostart_mode_in_os, args=(cur_auto, False, False), daemon=True).start()
+        raw_auto = str(self.config.get("autostart_mode") or "").strip().lower()
+        if raw_auto == "before_login" or (not raw_auto and self.config.get("run_before_login")):
+            self._retire_before_login_mode()
+        else:
+            cur_auto = self.get_autostart_mode()
+            if cur_auto in ("after_login", "before_login"):
+                threading.Thread(target=self.apply_autostart_mode_in_os, args=(cur_auto, False, False), daemon=True).start()
 
         # Při předávání ze Session 0 nesmíme přepsat .worker_instance.json ani číst IPC příkazy dřív,
         # než stará instance na pozadí bezpečně dokončí předání.
@@ -3928,7 +3943,8 @@ class HandBrakeWorkerApp:
         self.rb_auto_after = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_after_short'), value="after_login", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
         self.rb_auto_after.pack(side=tk.LEFT, padx=(0, 14))
         self.rb_auto_before = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_before_short'), value="before_login", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
-        self.rb_auto_before.pack(side=tk.LEFT, padx=(0, 8))
+        # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
+        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CLAUDE.md 8.17).
 
         self.autostart_help_btn = tk.Label(
             drawer_boot, text=" [?] ", font=("Consolas", 8, "bold"),
@@ -4828,9 +4844,9 @@ class HandBrakeWorkerApp:
     def get_autostart_mode(self) -> str:
         m = str(self.config.get("autostart_mode") or "").strip().lower()
         if m in ("off", "after_login", "before_login"):
-            return m
+            return _safe_autostart_mode(m)
         if self.config.get("run_before_login"):
-            return "before_login"
+            return "after_login"
         if self.config.get("run_on_startup"):
             return "after_login"
         return "off"
@@ -4855,9 +4871,7 @@ class HandBrakeWorkerApp:
             f"• {wc.T('autostart_off_title')}\n"
             f"  {wc.T('autostart_off_desc')}\n\n"
             f"• {wc.T('autostart_after_login_title')}\n"
-            f"  {wc.T('autostart_after_login_desc')}\n\n"
-            f"• {wc.T('autostart_before_login_title')}\n"
-            f"  {wc.T('autostart_before_login_desc')}"
+            f"  {wc.T('autostart_after_login_desc')}"
         )
 
     def _show_autostart_tooltip(self, event=None):
@@ -5058,11 +5072,28 @@ class HandBrakeWorkerApp:
         mode = self.get_autostart_mode()
         threading.Thread(target=self.apply_autostart_mode_in_os, args=(mode, True, True, True), daemon=True).start()
 
+    def _retire_before_login_mode(self):
+        """Jednorázově (2.12.3): „před přihlášením“ -> „po přihlášení“ a smazat naplánovanou úlohu S4U, která v systému
+        způsobuje mazání uložených hesel. Mimo přihlášenou plochu (Session 0) se úloha smazat nedá (UAC) – to udělá
+        okno po přihlášení; do té doby ukazuje upozornění s tlačítkem „Odstranit úlohu“."""
+        self.config["autostart_mode"] = "after_login"
+        self.config["run_on_startup"] = True
+        self.config["run_before_login"] = False
+        self._autostart_mode_val = "after_login"
+        try:
+            self.save_tray_prefs()
+        except Exception:
+            pass
+        try:
+            self.log(wc.T("w_autostart_before_login_retired"))
+        except Exception:
+            pass
+        on_desktop = (not self.is_bg_boot) and _get_windows_session_id() != 0
+        threading.Thread(target=self.apply_autostart_mode_in_os, args=("after_login", True, on_desktop, False), daemon=True).start()
+
     def on_autostart_mode_changed(self):
         self.reset_options_autohide_timer()
-        mode = self.autostart_mode_var.get()
-        if mode not in ("off", "after_login", "before_login"):
-            mode = "off"
+        mode = _safe_autostart_mode(self.autostart_mode_var.get())
         self._autostart_mode_val = mode
         self.config["autostart_mode"] = mode
         self.config["run_on_startup"] = (mode == "after_login")
@@ -5264,9 +5295,7 @@ class HandBrakeWorkerApp:
         self.last_windows_settings_ack_ts = req_ts
 
         prev_mode = self.get_autostart_mode()
-        mode = str(pend.get("autostart_mode") or prev_mode or "off").strip().lower()
-        if mode not in ("off", "after_login", "before_login"):
-            mode = "off"
+        mode = _safe_autostart_mode(pend.get("autostart_mode") or prev_mode or "off")
         force_repair = bool(pend.get("force_task_repair"))
         desk_lnk = bool(pend.get("desktop_shortcut", self.config.get("desktop_shortcut", True)))
         smenu_lnk = bool(pend.get("start_menu_shortcut", self.config.get("start_menu_shortcut", True)))
@@ -5391,9 +5420,7 @@ class HandBrakeWorkerApp:
         self.reset_options_autohide_timer()
         st_val = bool(getattr(self, "_start_tray_val", self.config.get("start_in_tray", False)))
         sp_val = bool(getattr(self, "_skip_prompt_val", self.config.get("skip_tray_prompt", False)))
-        am_val = str(getattr(self, "_autostart_mode_val", self.get_autostart_mode()) or "off")
-        if am_val not in ("off", "after_login", "before_login"):
-            am_val = "off"
+        am_val = _safe_autostart_mode(getattr(self, "_autostart_mode_val", self.get_autostart_mode()) or "off")
         self.config["start_in_tray"] = st_val
         self.config["tray_minimize"] = st_val
         self.config["skip_tray_prompt"] = sp_val
@@ -6905,12 +6932,11 @@ class HandBrakeWorkerApp:
                     else:
                         self.config[k] = v
                 if self.config.get("autostart_mode") not in ("off", "after_login", "before_login"):
-                    if self.config.get("run_before_login"):
-                        self.config["autostart_mode"] = "before_login"
-                    elif self.config.get("run_on_startup"):
+                    if self.config.get("run_before_login") or self.config.get("run_on_startup"):
                         self.config["autostart_mode"] = "after_login"
                     else:
                         self.config["autostart_mode"] = "off"
+                self.config["autostart_mode"] = _safe_autostart_mode(self.config["autostart_mode"])
                 self.config["run_on_startup"] = (self.config["autostart_mode"] == "after_login")
                 self.config["run_before_login"] = (self.config["autostart_mode"] == "before_login")
                 _su = str(self.config.get("smb_user") or self.config.get("smb_username") or "").strip()
@@ -6980,8 +7006,7 @@ class HandBrakeWorkerApp:
         self.config["tray_minimize"] = self._start_tray_val
         self.config["skip_tray_prompt"] = self._skip_prompt_val
         if hasattr(self, "autostart_mode_var"):
-            m = self.autostart_mode_var.get()
-            self._autostart_mode_val = m if m in ("off", "after_login", "before_login") else "off"
+            self._autostart_mode_val = _safe_autostart_mode(self.autostart_mode_var.get())
             self.config["autostart_mode"] = self._autostart_mode_val
             self.config["run_on_startup"] = (self.config["autostart_mode"] == "after_login")
             self.config["run_before_login"] = (self.config["autostart_mode"] == "before_login")

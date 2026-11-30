@@ -12,7 +12,7 @@
 1. **Workery → +** → *Windows*: zadejte jméno workeru, sdílené složky (UNC cesty, např. `\\nas\video\inputs`) a kdy se má worker spouštět:
    - **Ručně** – poklepáním na `HBWorker.exe`, když chcete převádět.
    - **Po přihlášení** – spustí se po přihlášení do Windows a běží v oznamovací oblasti u hodin.
-   - **Před přihlášením (beta)** – spustí ho Plánovač úloh hned po zapnutí počítače (pro počítač bez obsluhy); po přihlášení převezme okno v oznamovací oblasti. Při zapnutí si Windows jednou vyžádá povolení; úloha pak běží pod vaším účtem s běžnými právy (bez hesla k Windows) a k NASu se připojí údaji od Manageru. Kontrola práv v logu workeru ukazuje, jestli je vše v pořádku.
+   - **Před přihlášením – dočasně nedostupné (od 2.12.3).** Běželo jako naplánovaná úloha typu „S4U“ (bez uloženého hesla k Windows). Windows mají známou chybu, kvůli které při takové úloze mizí uživateli uložená hesla: aplikace a prohlížeče vás odhlásí a síťové disky se přestanou připojovat. Workery, které tento režim používaly, se po aktualizaci samy přepnou na *Po přihlášení* a úlohu odstraní (Windows se jednou zeptají na povolení). Vrátí se, až bude bezpečná náhrada bez S4U.
 2. **Stáhněte předvyplněný `.zip`**, rozbalte ho kamkoli (např. `C:\HBWorker`) a spusťte `HBWorker.exe` – nebo zkopírujte jednořádkový instalační příkaz do **Příkazového řádku (`cmd`)**.
 3. Se zapnutým schvalováním workerů nechte zaškrtnuté **Předschválit tento worker (platí 1 hodinu)** – worker spuštěný do hodiny se schválí sám.
 

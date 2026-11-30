@@ -4199,7 +4199,9 @@ createApp({
         const ws = w.windows_settings || {};
         const s = this.state.settings || {};
         this.workerWinDrafts[w.worker_name] = {
-          autostart_mode: ws.autostart_mode || 'after_login',
+          // DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U) – chyba Windows při ní maže uživatelům uložená hesla
+          // (odhlášené aplikace, nefunkční síťové disky). Starý stav workeru se ukáže jako „po přihlášení“. Viz CLAUDE.md 8.17.
+          autostart_mode: (ws.autostart_mode === 'before_login' ? 'after_login' : ws.autostart_mode) || 'after_login',
           smb_server: ws.smb_server || '',
           smb_user: ws.smb_user || s.smb_username || '',
           smb_pass: ws.smb_pass || s.smb_password || '',
@@ -4221,7 +4223,9 @@ createApp({
         const ws = w.windows_settings || {};
         const s = this.state.settings || {};
         this.workerWinDrafts[w.worker_name] = {
-          autostart_mode: ws.autostart_mode || 'after_login',
+          // DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U) – chyba Windows při ní maže uživatelům uložená hesla
+          // (odhlášené aplikace, nefunkční síťové disky). Starý stav workeru se ukáže jako „po přihlášení“. Viz CLAUDE.md 8.17.
+          autostart_mode: (ws.autostart_mode === 'before_login' ? 'after_login' : ws.autostart_mode) || 'after_login',
           smb_server: ws.smb_server || '',
           smb_user: ws.smb_user || s.smb_username || '',
           smb_pass: ws.smb_pass || s.smb_password || '',
@@ -4276,7 +4280,8 @@ createApp({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          autostart_mode: ws.autostart_mode || draft.autostart_mode || 'before_login',
+          // DOČASNĚ VYPNUTO (2.12.3): oprava úlohy už nikdy nepošle „před přihlášením“ (úloha S4U maže uživatelům uložená hesla). Viz CLAUDE.md 8.17.
+          autostart_mode: ((ws.autostart_mode === 'before_login' ? 'after_login' : ws.autostart_mode) || draft.autostart_mode || 'after_login'),
           smb_server: (draft.smb_server || ws.smb_server || '').trim(),
           smb_user: (draft.smb_user || ws.smb_user || '').trim(),
           smb_pass: draft.smb_pass || ws.smb_pass || '',
