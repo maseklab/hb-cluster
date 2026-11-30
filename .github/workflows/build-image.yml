@@ -1,0 +1,191 @@
+name: Build image (reusable)
+
+# Sestaví jeden obraz (hb-worker / hb-manager) pro x86-64 i ARM64 – každou architekturu NATIVNĚ na vlastním stroji
+# GitHubu (ubuntu-24.04 / ubuntu-24.04-arm, ARM zdarma jen pro veřejná repozitáře), bez emulace.
+# Postup: build → zkouška spuštění (smoke test) → nahrání BEZ značky (jen podle otisku) → po úspěchu obou
+# architektur krok "merge" vytvoří značky (:dev / :latest / verze) ukazující na obě. Když cokoli selže,
+# žádná značka se nevytvoří ani nepřesune = nic se nevydá (neoznačené kusy zůstanou v GHCR jako "untagged").
+# Volá ho .github/workflows/docker-publish.yml (nejdřív hb-worker, pak hb-manager).
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+      dockerfile:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    name: ${{ inputs.image }} (${{ matrix.arch }})
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Jen popisky obrazu (OCI label verze čte automatická aktualizace z obrazu pro danou architekturu)
+      - name: Extract Docker metadata (labels)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}
+          labels: |
+            org.opencontainers.image.version=${{ inputs.version }}
+            com.centurylinklabs.watchtower.enable=false
+
+      # Pojistka: obraz se nejdřív sestaví lokálně a krátce spustí. Když program při startu spadne,
+      # nic se nevydá a běh v Actions zčervená.
+      - name: Build ${{ inputs.image }} (${{ matrix.arch }}) for smoke test (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          provenance: false
+          tags: hb-smoke/${{ inputs.image }}:ci
+          cache-from: type=gha,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }}
+
+      - name: Smoke test – ${{ inputs.image }} (${{ matrix.arch }}) must start without crashing
+        run: |
+          if [ "${{ inputs.image }}" = "hb-worker" ]; then
+            docker run -d --name smoke -e MANAGER_URL=http://127.0.0.1:9 -e WORKER_NAME=ci-smoke hb-smoke/hb-worker:ci
+            sleep 25
+          else
+            docker run -d --name smoke hb-smoke/hb-manager:ci
+            ok=0
+            for i in $(seq 1 30); do
+              if docker exec smoke curl -fsS http://127.0.0.1:8383/api/update/version >/dev/null 2>&1; then ok=1; break; fi
+              sleep 2
+            done
+            if [ "$ok" != "1" ]; then echo "::error::hb-manager did not answer on port 8383"; docker logs smoke 2>&1 | tail -80; exit 1; fi
+            for f in vue.global.prod.js Sortable.min.js hb-tailwind.css; do
+              docker exec smoke curl -fsS -o /dev/null "http://127.0.0.1:8383/static/vendor/$f" || { echo "::error::web library $f is missing in the image"; exit 1; }
+            done
+          fi
+          docker logs smoke > smoke.log 2>&1 || true
+          tail -40 smoke.log
+          running=$(docker inspect -f '{{.State.Running}}' smoke)
+          if [ "$running" != "true" ] || grep -q "Traceback (most recent call last)" smoke.log; then
+            echo "::error::${{ inputs.image }} (${{ matrix.arch }}) crashed on start (see the log above)"
+            exit 1
+          fi
+          # Obraz musí být opravdu pro danou architekturu
+          m=$(docker exec smoke uname -m || true)
+          if [ "$m" != "${{ matrix.machine }}" ]; then echo "::error::${{ inputs.image }} ${{ matrix.arch }} image reports machine '$m' (expected ${{ matrix.machine }})"; exit 1; fi
+          docker rm -f smoke >/dev/null
+
+      # Nahrání bez značky – značky vytvoří až krok "merge", když projdou obě architektury
+      - name: Push ${{ inputs.image }} (${{ matrix.arch }}) by digest
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }}
+
+      - name: Export digest
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.push.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ inputs.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: ${{ inputs.image }} – tags for amd64 + arm64
+    needs: build
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ inputs.image }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Stejné značky jako dřív: main -> :latest + :<verze>, dev -> :dev, tag v* -> :<verze>
+      - name: Extract Docker metadata (tags)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ inputs.version }},enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=semver,pattern={{version}}
+
+      - name: Create tags (one tag = amd64 + arm64)
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          n=$(ls -1 | wc -l)
+          if [ "$n" != "2" ]; then echo "::error::expected 2 digests (amd64 + arm64), got $n"; ls -l; exit 1; fi
+          tags=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          if [ -z "$tags" ]; then echo "::notice::no tags for ${{ github.ref }} – nothing to publish"; exit 0; fi
+          docker buildx imagetools create $tags \
+            $(printf 'ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}@sha256:%s ' *)
+
+      - name: Inspect published image
+        run: |
+          first=$(jq -cr '.tags[0] // empty' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          if [ -n "$first" ]; then docker buildx imagetools inspect "$first"; fi

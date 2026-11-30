@@ -1,0 +1,617 @@
+[
+  {
+    "TaskId": "00000000-0000-4000-8000-0000000000c1",
+    "TaskType": 0,
+    "ScannedSourcePath": "\\\\NAS\\downloads\\hb-ci\\hb-ci-sample.mkv",
+    "SourceTitleInfo": {
+      "Chapters": [
+        {
+          "ChapterNumber": 1,
+          "ChapterName": "",
+          "Duration": "00:00:08"
+        }
+      ],
+      "AudioTracks": [
+        {
+          "TrackNumber": 1,
+          "Language": "Unknown",
+          "LanguageCode": "und",
+          "Description": "Unknown (AC3, 2.0 ch, 128 kbps)",
+          "Codec": 2048,
+          "SampleRate": 48000,
+          "Bitrate": 128000,
+          "ChannelLayout": "stereo",
+          "Name": "Stereo"
+        }
+      ],
+      "Subtitles": [],
+      "Metadata": {},
+      "CoverArts": [],
+      "TitleNumber": 1,
+      "KeepDuplicateTitles": false,
+      "Type": 3,
+      "Duration": "00:00:08",
+      "Resolution": {
+        "Height": 360,
+        "Width": 640,
+        "IsEmpty": false
+      },
+      "AngleCount": 1,
+      "ParVal": {
+        "Height": 1,
+        "Width": 1,
+        "IsEmpty": false
+      },
+      "AutoCropDimensions": {
+        "CropMode": 0,
+        "Top": 0,
+        "Bottom": 0,
+        "Left": 0,
+        "Right": 0
+      },
+      "LooseCropDimensions": {
+        "CropMode": 0,
+        "Top": 0,
+        "Bottom": 0,
+        "Left": 0,
+        "Right": 0
+      },
+      "Fps": 25,
+      "FramerateNumerator": 27000000,
+      "FramerateDenominator": 1080000,
+      "MainTitle": false,
+      "SourcePath": "\\\\NAS\\downloads\\hb-ci\\hb-ci-sample.mkv",
+      "DisplaySourceName": "hb-ci-sample",
+      "DriveLabel": "hb-ci-sample",
+      "SourceDisplayName": "hb-ci-sample",
+      "ItemDisplayText": "1  (00:00:08) hb-ci-sample",
+      "ItemDisplayTextClosed": "1  (00:00:08)",
+      "ColorInformation": {
+        "HDR10plus": false,
+        "HDR10": false,
+        "HDR": false,
+        "DBV": false,
+        "BitDepth": 8,
+        "ChromaSubsampling": "4:2:0",
+        "ColourInfoStr": "5-1-6"
+      }
+    },
+    "Status": 0,
+    "Task": {
+      "Source": "\\\\NAS\\downloads\\hb-ci\\hb-ci-sample.mkv",
+      "Title": 1,
+      "KeepDuplicateTitles": false,
+      "Angle": 1,
+      "PointToPointMode": 0,
+      "StartPoint": 1,
+      "EndPoint": 1,
+      "Destination": "\\\\NAS\\video_staging\\hb-ci\\hb-ci-sample.mkv",
+      "OutputFormat": 2,
+      "Optimize": false,
+      "IPod5GSupport": false,
+      "AlignAVStart": false,
+      "Width": 640,
+      "Height": 360,
+      "MaxWidth": 1920,
+      "MaxHeight": 1080,
+      "Cropping": {
+        "CropMode": 0,
+        "Top": 0,
+        "Bottom": 0,
+        "Left": 0,
+        "Right": 0
+      },
+      "Anamorphic": 4,
+      "DisplayWidth": 640,
+      "KeepDisplayAspect": true,
+      "PixelAspectX": 1,
+      "PixelAspectY": 1,
+      "AllowUpscaling": false,
+      "OptimalSize": true,
+      "DeinterlaceFilter": 0,
+      "CombDetect": 0,
+      "CustomCombDetect": "",
+      "Detelecine": 0,
+      "CustomDetelecine": "",
+      "Denoise": 0,
+      "CustomDenoise": "",
+      "Grayscale": false,
+      "Rotation": 0,
+      "FlipVideo": false,
+      "Sharpen": 0,
+      "SharpenPreset": {
+        "DisplayName": "Medium",
+        "Key": "medium"
+      },
+      "SharpenTune": {
+        "DisplayName": "None",
+        "Key": "none"
+      },
+      "SharpenCustom": "",
+      "DeblockPreset": {
+        "DisplayName": "Off",
+        "Key": "off"
+      },
+      "DeblockTune": {
+        "DisplayName": "Medium (8x8)",
+        "Key": "medium"
+      },
+      "CustomDeblock": "strength=strong:thresh=20:blocksize=8",
+      "Padding": {
+        "Color": "black",
+        "Mode": 0,
+        "X": 0,
+        "Y": 0,
+        "W": 0,
+        "H": 0,
+        "Bottom": 0,
+        "Right": 0
+      },
+      "Colourspace": {
+        "DisplayName": "Off",
+        "Key": "off"
+      },
+      "CustomColourspace": "",
+      "ChromaSmooth": {
+        "DisplayName": "Off",
+        "Key": "off"
+      },
+      "ChromaSmoothTune": {
+        "DisplayName": "None",
+        "Key": "none"
+      },
+      "CustomChromaSmooth": "",
+      "VideoEncodeRateType": 2,
+      "VideoEncoder": {
+        "CompatibleContainers": 3346432,
+        "DisplayName": "H.265 10-bit (x265)",
+        "Id": 270532613,
+        "ShortName": "x265_10bit",
+        "Codec": "H.265",
+        "Presets": [
+          "ultrafast",
+          "superfast",
+          "veryfast",
+          "faster",
+          "fast",
+          "medium",
+          "slow",
+          "slower",
+          "veryslow",
+          "placebo"
+        ],
+        "Tunes": [
+          "none",
+          "psnr",
+          "ssim",
+          "grain",
+          "zerolatency",
+          "fastdecode",
+          "animation"
+        ],
+        "Profiles": [
+          "auto",
+          "main10",
+          "main10-intra",
+          "main422-10",
+          "main422-10-intra",
+          "main444-10",
+          "main444-10-intra"
+        ],
+        "Levels": [
+          "auto",
+          "1.0",
+          "2.0",
+          "2.1",
+          "3.0",
+          "3.1",
+          "4.0",
+          "4.1",
+          "5.0",
+          "5.1",
+          "5.2",
+          "6.0",
+          "6.1",
+          "6.2"
+        ],
+        "BitDepth": 10,
+        "SupportsMP4": true,
+        "SupportsMOV": true,
+        "SupportsMKV": true,
+        "SupportsWebM": false,
+        "IsLossless": false,
+        "SupportsQuality": true,
+        "SupportsQualityAdjustment": true,
+        "SupportsBitrate": true,
+        "IsSVTAV1": false,
+        "IsX264": false,
+        "IsX265": true,
+        "IsH264": false,
+        "IsQuickSync": false,
+        "IsQuickSyncH265": false,
+        "IsQuickSyncAV1": false,
+        "IsNVEnc": false,
+        "IsVCN": false,
+        "IsMediaFoundation": false,
+        "IsMpeg2": false,
+        "IsVP9": false,
+        "IsHardwareEncoder": false,
+        "IsFFV1": false
+      },
+      "VideoColourRange": 0,
+      "VideoProfile": {
+        "DisplayName": "Auto",
+        "ShortName": "auto"
+      },
+      "VideoLevel": {
+        "DisplayName": "Auto",
+        "ShortName": "auto"
+      },
+      "VideoPreset": {
+        "DisplayName": "Slow",
+        "ShortName": "slow"
+      },
+      "VideoTunes": [],
+      "ExtraAdvancedArguments": "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1",
+      "FramerateMode": 2,
+      "Quality": 20,
+      "MultiPass": true,
+      "TurboAnalysisPass": false,
+      "PasshtruHDRDynamicMetadata": 0,
+      "AudioTracks": [
+        {
+          "ScannedTrack": {
+            "TrackNumber": 1,
+            "Language": "Unknown",
+            "LanguageCode": "und",
+            "Description": "Unknown (AC3, 2.0 ch, 128 kbps)",
+            "Codec": 2048,
+            "SampleRate": 48000,
+            "Bitrate": 128000,
+            "ChannelLayout": "stereo",
+            "Name": "Stereo"
+          },
+          "DRC": 0,
+          "Gain": 0,
+          "Encoder": {
+            "CompatibleContainers": 3346432,
+            "CompressionLimits": {
+              "Ascending": true,
+              "Granularity": 1,
+              "High": -1,
+              "Low": -1
+            },
+            "DefaultCompression": -1,
+            "DefaultQuality": -3,
+            "DisplayName": "AC3 Passthru",
+            "CodecName": "AC3",
+            "Id": 1073743872,
+            "IsPassthru": true,
+            "IsAutoPassthru": false,
+            "SupportsMP4": true,
+            "SupportsMOV": true,
+            "SupportsWebM": false,
+            "SupportsMkv": true,
+            "QualityLimits": {
+              "Ascending": true,
+              "Granularity": 1,
+              "High": -3,
+              "Low": -3
+            },
+            "ShortName": "copy:ac3",
+            "SupportsCompression": false,
+            "SupportsQuality": false,
+            "IsLosslessEncoder": false
+          },
+          "SampleRate": 0,
+          "EncoderRateType": 0,
+          "Bitrate": 448,
+          "Quality": -1
+        }
+      ],
+      "AudioPassthruOptions": [
+        {
+          "CompatibleContainers": 3346432,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "AAC Passthru",
+          "CodecName": "AAC",
+          "Id": 1073807360,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": true,
+          "SupportsWebM": false,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:aac",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": false
+        },
+        {
+          "CompatibleContainers": 3346432,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "AC3 Passthru",
+          "CodecName": "AC3",
+          "Id": 1073743872,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": true,
+          "SupportsWebM": false,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:ac3",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": false
+        },
+        {
+          "CompatibleContainers": 2297856,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "E-AC3 Passthru",
+          "CodecName": "E-AC3",
+          "Id": 1090519040,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": true,
+          "SupportsWebM": false,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:eac3",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": false
+        },
+        {
+          "CompatibleContainers": 2293760,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "TrueHD Passthru",
+          "CodecName": "TrueHD",
+          "Id": 1107296256,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": false,
+          "SupportsWebM": false,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:truehd",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": false
+        },
+        {
+          "CompatibleContainers": 3342336,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "DTS Passthru",
+          "CodecName": "DTS",
+          "Id": 1073750016,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": false,
+          "SupportsWebM": false,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:dts",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": false
+        },
+        {
+          "CompatibleContainers": 3342336,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "DTS-HD Passthru",
+          "CodecName": "DTS-HD",
+          "Id": 1074003968,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": false,
+          "SupportsWebM": false,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:dtshd",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": false
+        },
+        {
+          "CompatibleContainers": 7536640,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "Opus Passthru",
+          "CodecName": "Opus",
+          "Id": 1140850688,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": false,
+          "SupportsWebM": true,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:opus",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": false
+        },
+        {
+          "CompatibleContainers": 3342336,
+          "CompressionLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -1,
+            "Low": -1
+          },
+          "DefaultCompression": -1,
+          "DefaultQuality": -3,
+          "DisplayName": "FLAC Passthru",
+          "CodecName": "FLAC",
+          "Id": 1074790400,
+          "IsPassthru": true,
+          "IsAutoPassthru": false,
+          "SupportsMP4": true,
+          "SupportsMOV": false,
+          "SupportsWebM": false,
+          "SupportsMkv": true,
+          "QualityLimits": {
+            "Ascending": true,
+            "Granularity": 1,
+            "High": -3,
+            "Low": -3
+          },
+          "ShortName": "copy:flac",
+          "SupportsCompression": false,
+          "SupportsQuality": false,
+          "IsLosslessEncoder": true
+        }
+      ],
+      "AudioFallbackEncoder": {
+        "CompatibleContainers": 3346432,
+        "CompressionLimits": {
+          "Ascending": true,
+          "Granularity": 1,
+          "High": -1,
+          "Low": -1
+        },
+        "DefaultCompression": -1,
+        "DefaultQuality": -3,
+        "DisplayName": "AC3",
+        "CodecName": "AC3",
+        "Id": 2048,
+        "IsPassthru": false,
+        "IsAutoPassthru": false,
+        "SupportsMP4": true,
+        "SupportsMOV": true,
+        "SupportsWebM": false,
+        "SupportsMkv": true,
+        "QualityLimits": {
+          "Ascending": true,
+          "Granularity": 1,
+          "High": -3,
+          "Low": -3
+        },
+        "ShortName": "ac3",
+        "SupportsCompression": false,
+        "SupportsQuality": false,
+        "IsLosslessEncoder": false
+      },
+      "SubtitleTracks": [],
+      "IncludeChapterMarkers": true,
+      "ChapterNames": [
+        {
+          "ChapterNumber": 1,
+          "Duration": "00:00:08",
+          "ChapterName": "Chapter 1"
+        }
+      ],
+      "PassthruMetadataEnabled": true,
+      "MetaData": [],
+      "CoverArts": [],
+      "IsPreviewEncode": false
+    },
+    "Statistics": {
+      "StartTime": "0001-01-01T00:00:00",
+      "StartTimeDisplay": "Not Available",
+      "EndTime": "0001-01-01T00:00:00",
+      "EndTimeDisplay": "Not Available",
+      "PausedDuration": "00:00:00",
+      "PausedDisplay": "Not Available",
+      "Duration": "00:00:00",
+      "DurationDisplay": "Not Available",
+      "SourceFileSizeInBytes": 0,
+      "FinalFileSizeInMegaBytes": 0,
+      "FileSizeDisplay": "Not Available",
+      "EncodingSpeed": 0,
+      "EncodingSpeedDisplay": "Not Available",
+      "ContentLength": "00:00:08",
+      "SourceLength": "00:00:08"
+    },
+    "SelectedPresetKey": "HB Cluster CI"
+  }
+]
