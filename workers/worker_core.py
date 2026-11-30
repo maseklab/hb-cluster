@@ -2906,18 +2906,28 @@ def normalize_cpu_arch(raw=None) -> str:
     Podpora ARM (2.13.0, krok 1): Manager podle toho pozná, které centrální nástroje worker
     umí spustit. Starší workery architekturu neposílají – Manager je bere jako 'amd64'.
     """
-    if raw is None:
+    local = raw is None
+    if local:
         try:
             import platform as _pf
             raw = _pf.machine()
         except Exception:
             raw = ""
     s = str(raw or "").strip().lower()
+    import sys as _sys
+    if local and _sys.maxsize <= 2**32:
+        # 32bitový Python na 64bitovém jádře (machine() hlásí jádro) – 64bitové nástroje by tu nešly spustit
+        if s in ("aarch64", "arm64"):
+            return "arm"
+        if s in ("x86_64", "amd64", "x64", "em64t", "intel64"):
+            return "386"
     if s in ("x86_64", "amd64", "x64", "em64t", "intel64"):
         return "amd64"
-    if s in ("aarch64", "arm64", "armv8", "armv8l", "armv8b", "aarch64_be"):
+    # Jen 64bitový ARM little-endian (aarch64) umí spustit sadu linux_arm64. armv8l = 32bitové prostředí na
+    # 64bitovém jádře, aarch64_be = big-endian → "arm" (centrální sadu nemají; audit 2.13.0).
+    if s in ("aarch64", "arm64"):
         return "arm64"
-    if s == "arm" or s.startswith("armv"):
+    if s == "arm" or s.startswith("armv") or s in ("aarch64_be", "arm64be"):
         return "arm"
     if s in ("i386", "i486", "i586", "i686", "x86"):
         return "386"

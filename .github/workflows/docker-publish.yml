@@ -17,9 +17,11 @@ permissions: {}
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
+# Nový push na dev starší běh zruší (šetří čas). Běh z main a z tagu se NIKDY neruší uprostřed – rozpracované
+# vydání (část značek) by jinak mohlo zůstat napůl; další běh počká ve frontě.
 concurrency:
   group: docker-publish-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 
 jobs:
   # Jediný zdroj verze = soubor VERSION; musí sedět s OCI labelem v obou Dockerfile.
@@ -44,10 +46,10 @@ jobs:
           done
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-  # Pojistka vydání: nejdřív hb-worker (obě architektury + značky), teprve potom hb-manager. Když worker
-  # selže, Manager se vůbec nestaví → nikdy se nevydá Manager, ke kterému chybí obraz workeru stejné verze.
-  # Každý obraz se staví nativně pro x86-64 i ARM64 (podpora ARM, 2.13.0) – viz build-image.yml.
-  worker:
+  # Podpora ARM (2.13.0): oba obrazy se staví souběžně, každý nativně pro x86-64 i ARM64 (build-image.yml).
+  # Značky vytvoří až job "publish" – teprve když projdou všechny 4 kusy, a vždy v pořadí nejdřív hb-worker,
+  # pak hb-manager → nikdy se nevydá Manager, ke kterému chybí obraz workeru stejné verze.
+  build-worker:
     name: hb-worker
     needs: version
     permissions:
@@ -59,9 +61,9 @@ jobs:
       dockerfile: ./Dockerfile.worker
       version: ${{ needs.version.outputs.version }}
 
-  manager:
+  build-manager:
     name: hb-manager
-    needs: [version, worker]
+    needs: version
     permissions:
       contents: read
       packages: write
@@ -71,11 +73,77 @@ jobs:
       dockerfile: ./Dockerfile.manager
       version: ${{ needs.version.outputs.version }}
 
+  publish:
+    name: Publish tags (hb-worker, then hb-manager)
+    needs: [version, build-worker, build-manager]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download hb-worker digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests/hb-worker
+          pattern: digests-hb-worker-*
+          merge-multiple: true
+
+      - name: Download hb-manager digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests/hb-manager
+          pattern: digests-hb-manager-*
+          merge-multiple: true
+
+      - name: Check digests (2 per image)
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          for img in hb-worker hb-manager; do
+            n=$(find "$img" -maxdepth 1 -type f | wc -l)
+            if [ "$n" != "2" ]; then echo "::error::$img: expected 2 digests (amd64 + arm64), got $n"; ls -lR; exit 1; fi
+          done
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # main -> :latest + :<verze>, dev -> :dev. Tag v* značky nevytváří: verzi už vydal běh z main
+      # (release.py pushuje main i tag) – druhý běh by :<verze> přepsal jinými (znovu sestavenými) kusy.
+      - name: Publish tags (one tag = amd64 + arm64)
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VER: ${{ needs.version.outputs.version }}
+          REF: ${{ github.ref }}
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          case "$REF" in
+            refs/heads/main) tags="latest $VER" ;;
+            refs/heads/dev)  tags="dev" ;;
+            *) echo "::notice::no image tags for $REF (images built and tested only)"; exit 0 ;;
+          esac
+          for img in hb-worker hb-manager; do
+            args=""
+            for t in $tags; do args="$args -t ghcr.io/$OWNER/$img:$t"; done
+            srcs=""
+            for d in "$img"/*; do srcs="$srcs ghcr.io/$OWNER/$img@sha256:$(basename "$d")"; done
+            echo "== $img: $tags"
+            # shellcheck disable=SC2086
+            docker buildx imagetools create $args $srcs
+            first=$(echo "$tags" | cut -d' ' -f1)
+            docker buildx imagetools inspect "ghcr.io/$OWNER/$img:$first"
+          done
+
   release-windows-worker:
     name: Build & Publish HB-Worker-Windows.zip (GitHub Release)
     permissions:
       contents: write
-    needs: manager
+    needs: publish
     # Jen z tagu v*: push main + tag spouští dva běhy – vydání vzniká jednou, u správného commitu (tag z release.py)
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04  # pevně: druhý job instaluje MinGW / PIL / zip přes apt (ubuntu-latest přechází na 26)
@@ -206,7 +274,7 @@ jobs:
   # Skript: scripts/ci_arm_e2e.py, testovací export fronty: scripts/ci/hb-ci-queue.json.
   arm-e2e:
     name: ARM end-to-end test (real ARM machine)
-    needs: manager
+    needs: publish
     if: github.ref == 'refs/heads/dev'
     permissions:
       contents: read

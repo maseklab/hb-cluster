@@ -631,7 +631,7 @@ createApp({
         const allArmOk = !hasArm || [mainKey, ...extraLinKeys].every(k => arm[k]?.available);
         const isMissing = !allLinOk || !allWinOk || !allArmOk;
         const armVer = String(arm[mainKey]?.version || '').replace(/^v/, '');
-        const isFfmpegNightly = (target === 'ffmpeg' && /^N-/i.test(instVer));
+        const isFfmpegNightly = (target === 'ffmpeg' && (/^N-/i.test(instVer) || (hasArm && /^N-/i.test(armVer))));
         const suppressFfmpegAlert = (target === 'ffmpeg' && ffRecent && !isFfmpegNightly);
         const hasUpdate = Boolean(!isMissing && !suppressFfmpegAlert && onlVer && onlVer !== 'latest' && (
           (instVer && instVer !== onlVer) || (hasArm && armVer && armVer !== onlVer)));
@@ -644,6 +644,8 @@ createApp({
           shortTitle,
           desc: this.t(descKey),
           installedVer: instVer,
+          armVer,
+          hasArm,
           onlineVer: onlVer,
           isMissing,
           hasUpdate,

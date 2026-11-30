@@ -2292,6 +2292,9 @@ async def relay_upload_output_file(
 # PŘIŘAZOVÁNÍ ÚLOH, PRŮBĚH, REZERVACE DISKU A DOKONČENÍ
 # ==============================================================================
 auto_first_build_triggered = False
+auto_first_arm_build_triggered = False   # „první spuštění“ pro sadu linux_arm64 jen jednou za běh Manageru (audit 2.13.0)
+CHAIN_ARM64_TTL_S = 7200                  # navazující ARM sestavení po ručním „sestavit vše“ čeká nejdéle 2 h na ARM stavitele
+STUCK_SYSTEM_BUILD_S = 600                # čekající SYSTEM_BUILD bez online stavitele své architektury se po 10 min zruší
 
 # ------------------------------------------------------------------------------
 # AUTOMATICKÝ SYSTEM_BUILD (přepínač auto_update_binaries)
@@ -2315,16 +2318,27 @@ def auto_build_tick(source: str = "", force: bool = False):
         auto_build_state["last_tick"] = now_t
         if not mc.has_any_connected_or_registered_worker():
             return None
-        if mc.binary_build_state.get("status") in ("QUEUED", "BUILDING"):
+        _drop_stuck_waiting_system_build(now_t)
+        # Ruční „sestavit vše“ s ARM workery v clusteru: po dokončení x86 sestavení (nebo stažení Windows nástrojů
+        # Managerem) navazuje sada ARM. Stav i řetěz se čtou najednou pod zámkem (audit 2.13.0): řetěz se spustí
+        # jen po skutečném dokončení (COMPLETED); po zrušení (IDLE), chybě (ERROR) nebo po 2 h se zahodí.
+        with mc.build_lock:
+            b_status = mc.binary_build_state.get("status")
+            chain = mc.binary_build_state.get("chain_arm64")
+            if chain and b_status not in ("QUEUED", "BUILDING") and (
+                    b_status != "COMPLETED" or (now_t - float(chain.get("ts") or 0)) > CHAIN_ARM64_TTL_S):
+                mc.binary_build_state["chain_arm64"] = None
+                chain = None
+        if b_status in ("QUEUED", "BUILDING"):
             return None
-        # Ruční „sestavit vše“ s ARM workery v clusteru: po dokončení x86 sestavení navazuje sada ARM (podpora ARM, 2.13.0)
-        chain = mc.binary_build_state.get("chain_arm64")
         if chain:
-            mc.binary_build_state["chain_arm64"] = None
-            if mc.binary_build_state.get("status") != "ERROR":
-                res_c = _auto_build_tick_arm64(source or "chain", now_t, chain=chain)
-                if res_c:
-                    return res_c
+            res_c = _auto_build_tick_arm64(source or "chain", now_t, chain=chain)
+            if res_c:
+                with mc.build_lock:
+                    if mc.binary_build_state.get("chain_arm64") is chain:
+                        mc.binary_build_state["chain_arm64"] = None
+                return res_c
+            # ARM stavitel zrovna offline → řetěz zůstává (platnost 2 h), pokračuje se běžnou automatikou
         first_run = bool(mc.AppState.auto_build_on_first_run and not auto_first_build_triggered)
         if mc.AppState.auto_update_binaries or first_run:
             res_x = _auto_build_tick_x86(source, now_t, first_run)
@@ -2340,20 +2354,59 @@ def auto_build_tick(source: str = "", force: bool = False):
         auto_build_lock.release()
 
 
+def _drop_stuck_waiting_system_build(now_t: float):
+    """Čekající SYSTEM_BUILD, pro jehož architekturu není 10 min žádný online stavitel (např. Pi se vypnulo hned
+    po založení ARM sestavení), se zruší – jinak by navždy blokoval sestavování i automatickou aktualizaci Manageru
+    (stav QUEUED). Dřív si x86 stavbu po 12 s vzal kterýkoli Linux worker, u ARM stavby to nejde (audit 2.13.0)."""
+    try:
+        with db_scope(commit=True) as db:
+            waiting = db.query(models.Job).filter(
+                models.Job.preset_name == "SYSTEM_BUILD", models.Job.status == "WAITING").all()
+            for wj in waiting:
+                arch = mc.build_job_arch(wj.hb_json_payload)
+                with mc.build_lock:
+                    st_job = mc.binary_build_state.get("job_id")
+                    started = float(mc.binary_build_state.get("started_at") or 0) if st_job == wj.id else 0.0
+                if not started and wj.created_at:
+                    started = wj.created_at.replace(tzinfo=datetime.timezone.utc).timestamp()
+                if not started or (now_t - started) < STUCK_SYSTEM_BUILD_S:
+                    continue
+                if mc.select_best_linux_builder_worker(db, arch)[0]:
+                    continue
+                jid = wj.id
+                db.delete(wj)
+                db.flush()
+                with mc.build_lock:
+                    if mc.binary_build_state.get("job_id") in (jid, None) and mc.binary_build_state.get("status") == "QUEUED":
+                        mc.binary_build_state["status"] = "IDLE"
+                        mc.binary_build_state["job_id"] = None
+                        mc.binary_build_state["updating_tools"] = []
+                        mc.binary_build_state["chain_arm64"] = None
+                        mc.binary_build_state["step_message"] = mc.T("api_build_dropped_no_builder", arch)
+                mc.append_manager_log(mc.T("api_build_dropped_no_builder_log", jid, arch))
+    except Exception as e:
+        mc.logger.warning(f"_drop_stuck_waiting_system_build failed: {e}")
+
+
 def _auto_build_tick_arm64(source: str, now_t: float, chain: dict = None):
     """Sada linux_arm64 (podpora ARM, 2.13.0): staví ji ARM worker, jen když je v clusteru online.
     Automaticky při zapnuté automatické aktualizaci nástrojů, při prvním ARM workeru (sada úplně chybí
-    a je zapnuté sestavení při prvním spuštění), nebo jako pokračování ručního „sestavit vše“ (chain)."""
+    a je zapnuté sestavení při prvním spuštění – jen jednou za běh Manageru), nebo jako pokračování ručního
+    „sestavit vše“ (chain)."""
+    global auto_first_arm_build_triggered
     if not mc.has_any_linux_worker("arm64"):
         return None
     mf = mc.get_all_binaries_manifest()
     arm = mf.get("linux_arm64") or {}
+    arm_first_run = False
     if chain:
         targets = list(chain.get("targets") or ["all"])
     elif mc.AppState.auto_update_binaries:
         targets = mc.get_arm64_build_targets(mf)
-    elif mc.AppState.auto_build_on_first_run and not any((arm.get(t) or {}).get("available") for t in mc.ALL_TOOLS):
+    elif (mc.AppState.auto_build_on_first_run and not auto_first_arm_build_triggered
+          and not any((arm.get(t) or {}).get("available") for t in mc.ALL_TOOLS)):
         targets = ["all"]
+        arm_first_run = True
     else:
         return None
     if not targets:
@@ -2374,6 +2427,8 @@ def _auto_build_tick_arm64(source: str, now_t: float, chain: dict = None):
             db, targets, bool((chain or {}).get("force_rebuild")), force_all=bool((chain or {}).get("force_all")), arch="arm64")
     if not (isinstance(res, dict) and res.get("ok")):
         return None
+    if arm_first_run:
+        auto_first_arm_build_triggered = True
     auto_build_state["arm_last_sig"] = sig
     auto_build_state["arm_last_enqueue"] = time.time()
     mc.append_manager_log(mc.T("api_auto_build_enqueued", f"{source or 'auto'} · ARM64", ", ".join(targets)))
@@ -2407,27 +2462,36 @@ def _auto_build_tick_x86(source: str, now_t: float, first_run: bool):
 
     with db_scope() as db:
         sel_linux = mc.select_best_linux_builder_worker(db)[0]
-        if not sel_linux:
-            # Bez online x86 Linux stavitele (jen Windows workery, jen ARM workery, nebo x86 stavitel zrovna offline)
-            # si Manager Windows nástroje stáhne sám – předem, ať jsou připravené pro první Windows worker
-            # a nehlásí se jako chyba (2.13.0; dřív jen když už byl v clusteru Windows worker).
-            win_targets = mc.get_outdated_or_missing_build_targets(mf, auto=True, windows_only=True) if mc.AppState.auto_update_binaries else (["all"] if missing_any else [])
-            if not win_targets:
-                return None
-            res_dl = mc.start_manager_windows_binaries_download(win_targets, force_rebuild=False)
-            if res_dl.get("ok") and not res_dl.get("already_up_to_date"):
-                auto_build_state["last_sig"] = sig
-                auto_build_state["last_enqueue"] = time.time()
-                if first_run:
-                    auto_first_build_triggered = True
-                return win_targets
-            return None  # stažení neproběhlo (běží jiné / nic k aktualizaci) -> zkusí se při příštím heartbeatu
         has_sys = db.query(models.Job).filter(
             models.Job.preset_name == "SYSTEM_BUILD",
             models.Job.status.in_(["WAITING"] + mc.ACTIVE_JOB_STATUSES)
         ).count()
         if has_sys:
-            return None
+            return None   # už běží / čeká jiné sestavení (i ARM) – nic dalšího nespouštět (audit 2.13.0)
+        if not sel_linux:
+            # Bez online x86 Linux stavitele si Manager Windows nástroje stáhne sám – předem, ať jsou připravené
+            # pro první Windows worker a nehlásí se jako chyba. Ale jen v clusteru bez x86 Linux workeru (čistě
+            # Windows / čistě ARM) nebo s Windows workerem (jako 2.12.3). Když je v clusteru x86 Linux worker
+            # a zrovna je offline, počká se na něj – postaví Linux i Windows sadu najednou (audit 2.13.0).
+            if mc.has_any_linux_worker() and not mc.has_any_windows_worker():
+                return None
+            win_targets = mc.get_outdated_or_missing_build_targets(mf, auto=True, windows_only=True) if mc.AppState.auto_update_binaries else (["all"] if missing_any else [])
+            if not win_targets:
+                return None
+            # Vlastní podpis jen pro Windows cíle – nesmí „spotřebovat“ podpis x86 sady (jinak by se Linux sada
+            # po návratu stavitele postavila až za 30 min)
+            wsig = "mgr_win:" + "|".join(sorted(win_targets))
+            if wsig == auto_build_state.get("win_last_sig") and (now_t - auto_build_state.get("win_last_enqueue", 0.0)) < AUTO_BUILD_RETRY_SAME_S:
+                return None
+            res_dl = mc.start_manager_windows_binaries_download(win_targets, force_rebuild=False)
+            if res_dl.get("ok") and not res_dl.get("already_up_to_date"):
+                auto_build_state["win_last_sig"] = wsig
+                auto_build_state["win_last_enqueue"] = time.time()
+                # „první spuštění“ se spotřebuje jen tam, kde žádná Linux x86 sada potřeba není
+                if first_run and not mc.has_any_linux_worker():
+                    auto_first_build_triggered = True
+                return win_targets
+            return None  # stažení neproběhlo (běží jiné / nic k aktualizaci) -> zkusí se při příštím heartbeatu
         enqueue_system_build_job_internal(db, targets, False)
 
     auto_build_state["last_sig"] = sig
@@ -2688,6 +2752,8 @@ def _get_next_job_locked(
             if not pol.is_enabled or mc.AppState.maintenance_mode:
                 return idle_resp
             if mc.worker_cooldown_left(worker_name) > 0:     # pauza po chybě přístupu ke zdroji (S1)
+                return idle_resp
+            if mc.worker_waits_for_arch_tools(worker_name):   # ARM worker čeká na HandBrakeCLI pro svou architekturu (2.13.0)
                 return idle_resp
 
             compute_jobs = (
@@ -3254,7 +3320,10 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
 
             if mc.is_system_build_job(job):
                 pl = job.hb_json_payload if isinstance(job.hb_json_payload, dict) else {}
-                if pl.get("force_rebuild"):
+                # Vynucené přeinstalování zvýší generaci (= všechny workery si smažou a znovu stáhnou nástroje) jen
+                # u x86 sestavení. ARM sestavení x86 / Windows nástroje nemění a ARM workery si nové stáhnou podle
+                # md5 – jinak by si ve smíšeném clusteru všichni stahovali vše podruhé (audit 2.13.0).
+                if pl.get("force_rebuild") and mc.build_job_arch(pl) == "amd64":
                     mc.AppState.binary_generation += 1
                     mc.save_manager_config()
                 with mc.build_lock:
@@ -3541,7 +3610,7 @@ def _enqueue_system_build_job_locked(db_session, targets_clean: List[str], force
         raise HTTPException(status_code=409, detail=mc.T("api_system_build_already_running", running_sys.id))
     with mc.build_lock:
         mgr_dl_busy = mc.binary_build_state.get("status") in ("QUEUED", "BUILDING") and not mc.binary_build_state.get("job_id")
-    if is_arm and mgr_dl_busy:   # Manager právě sám stahuje Windows nástroje (sdílí stav sestavení)
+    if mgr_dl_busy:   # Manager právě sám stahuje Windows nástroje (sdílí stav sestavení) – blokuje x86 i ARM (audit 2.13.0)
         raise HTTPException(status_code=409, detail=mc.T("api_system_build_already_running", "HB Manager"))
 
     sel_w, fb_used, scored = mc.select_best_linux_builder_worker(db_session, b_arch)
@@ -3598,7 +3667,7 @@ def _enqueue_system_build_job_locked(db_session, targets_clean: List[str], force
         "uptodate_tools": uptodate_tools,
         "force_rebuild": bool(force_rebuild or is_force_all),
         "force_all": is_force_all,
-        "binary_generation": mc.AppState.binary_generation + (1 if (force_rebuild or is_force_all) else 0),
+        "binary_generation": mc.AppState.binary_generation + (1 if ((force_rebuild or is_force_all) and not is_arm) else 0),
         "hb_version": _safe_ver(up_vers.get("hb_latest"), "1.11.2"),
         "mkvtoolnix_version": _safe_ver(up_vers.get("mkvtoolnix_latest"), "103.0"),
         "ffmpeg_version": _safe_ver(up_vers.get("ffmpeg_latest"), ""),
@@ -3698,9 +3767,19 @@ def api_v2_start_binary_build(req: V2StartBuildRequest):
         if req_arch == "arm64":
             return enqueue_system_build_job_internal(
                 db, req_tools, bool(req.force_rebuild or is_force_all), force_all=is_force_all, arch="arm64")
-        res_x = enqueue_system_build_job_internal(
-            db, req_tools, bool(req.force_rebuild or is_force_all), force_all=is_force_all)
-        if req_arch or not mc.has_any_linux_worker("arm64"):
+        forced = bool(req.force_rebuild or is_force_all)
+        has_arm = (not req_arch) and mc.has_any_linux_worker("arm64")
+        x86_tools = req_tools
+        if has_arm and not forced and "all" not in req_tools:
+            # S ARM workery v clusteru: x86 / Windows jen nástroje, které tam opravdu chybí nebo jsou zastaralé –
+            # klik kvůli ARM sadě nesmí znovu kompilovat aktuální x86 HandBrakeCLI (audit 2.13.0). Čistě x86 cluster beze změny.
+            x86_need = set(mc.get_outdated_or_missing_build_targets(auto=False))
+            x86_tools = [t for t in req_tools if t in x86_need]
+        if x86_tools:
+            res_x = enqueue_system_build_job_internal(db, x86_tools, forced, force_all=is_force_all)
+        else:
+            res_x = {"ok": False, "skipped": True, "detail": mc.T("set_build_uptodate")}
+        if not has_arm:
             return res_x
         non_launcher = [t for t in req_tools if t != "launcher"]   # HBWorker.exe se pro ARM nestaví
         if is_force_all or req.force_rebuild:
@@ -3719,7 +3798,7 @@ def api_v2_start_binary_build(req: V2StartBuildRequest):
             # po x86 sestavení (nebo stažení Windows nástrojů Managerem) naváže sada pro ARM – viz auto_build_tick
             with mc.build_lock:
                 mc.binary_build_state["chain_arm64"] = {
-                    "targets": arm_tools, "force_rebuild": bool(req.force_rebuild or is_force_all), "force_all": is_force_all}
+                    "targets": arm_tools, "force_rebuild": forced, "force_all": is_force_all, "ts": time.time()}
         return res_x
 
 
@@ -3801,7 +3880,9 @@ def _builder_upload_refusal(w_key: str, w_name: str, os_k: str, tool_k: str) -> 
         if (os_k, tool_k) not in mc.allowed_build_uploads(sys_j.hb_json_payload):
             return "nástroj není v zadání sestavení"
     # Sada pro Linux musí odpovídat architektuře workeru: "linux" = amd64, "linux_arm64" = arm64 (podpora ARM, 2.13.0)
-    if os_k.startswith("linux") and mc.worker_arch(w_name) != mc.LINUX_SET_ARCH.get(os_k, ""):
+    # (Jen když Manager telemetrii workeru zná – po restartu Manageru uprostřed sestavení stačí kontrola úlohy výše
+    # podle build_arch; skutečnou architekturu souboru navíc hlídá kontrola hlavičky při nahrání.)
+    if os_k.startswith("linux") and w_name in mc.worker_telemetry and mc.worker_arch(w_name) != mc.LINUX_SET_ARCH.get(os_k, ""):
         return f"worker má architekturu {mc.worker_arch(w_name)}, sada {os_k} je pro {mc.LINUX_SET_ARCH.get(os_k, '?')}"
     return ""
 
@@ -3849,6 +3930,10 @@ def api_v2_upload_binary(
         if total_written < 10000:
             raise HTTPException(status_code=400, detail="File too small (< 10 KB).")
         os.chmod(tmp_p, 0o755)
+        bad_hdr = mc.binary_header_mismatch(os_k, tmp_p)   # soubor musí být opravdu pro tuto sadu (audit 2.13.0)
+        if bad_hdr:
+            mc.append_manager_log(f"[SECURITY] Odmítnuto nahrání nástroje {os_k}/{tool_k}: {bad_hdr}.")
+            raise HTTPException(status_code=400, detail=f"Binary does not match {os_k}: {bad_hdr}")
         if os_k == "windows" and tool_k == "launcher":
             # HBWorker.exe z Linux builderu se podepisuje až tady – klíč nikdy neopouští Manager.
             if not mc.sign_windows_exe_on_manager(tmp_p, tmp_p):
@@ -3986,6 +4071,7 @@ def api_v2_get_state(request: Request):
                 "target_version": mc.WORKER_VERSION,
                 "is_windows": not mc.is_linux_worker(w_name),
                 "arch": mc.worker_arch(w_name),
+                "waits_for_tools": mc.worker_waits_for_arch_tools(w_name, mutate=False),
                 "windows_settings": mc.get_worker_windows_settings_view(w_name) if not mc.is_linux_worker(w_name) else None,
                 "telemetry": t_data,
                 "handshake": hs_data,

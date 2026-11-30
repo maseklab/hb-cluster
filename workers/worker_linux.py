@@ -2231,8 +2231,7 @@ def setup_official_mkvtoolnix_apt_repo():
         download_file_resilient("https://mkvtoolnix.download/gpg-pub-moritzbunkus.gpg", gpg_p, timeout_sec=30)
         os.chmod(gpg_p, 0o644)
 
-        arch_m = (platform.machine() or "").lower()
-        deb_arch = "arm64" if arch_m in ("aarch64", "arm64") else "amd64"
+        deb_arch = "arm64" if WORKER_ARCH == "arm64" else "amd64"   # stejná detekce jako zbytek workeru (audit 2.13.0)
         with open("/etc/apt/sources.list.d/mkvtoolnix.download.list", "w", encoding="utf-8") as rf:
             rf.write(f"deb [arch={deb_arch} signed-by={gpg_p}] https://mkvtoolnix.download/{d_id}/ {cname} main\n")
         run_apt_nonblocking(["mkvtoolnix"], timeout_sec=180, force_upgrade=True)
@@ -2334,6 +2333,8 @@ def process_system_build_job_thread(job_id: int, payload: dict):
             wc.http_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "BUILD_INVALID_VERSION", "error_detail": str(ve), "worker_name": WORKER_NAME, "version": CURRENT_VERSION}, timeout=10)
         except Exception:
             pass
+        with jobs_lock:   # jinak by úloha zůstala v active_jobs a worker by ji dál hlásil jako běžící (audit 2.13.0)
+            active_jobs.pop(job_id, None)
         return
 
     # Pojistka (podpora ARM, 2.13.0): sestavení je pro jednu architekturu (payload["build_arch"], starší
@@ -2347,6 +2348,8 @@ def process_system_build_job_thread(job_id: int, payload: dict):
             api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": f"SYSTEM_BUILD refused: build for {b_arch}, worker architecture is {WORKER_ARCH}", "version": CURRENT_VERSION}, timeout=10)
         except Exception:
             pass
+        with jobs_lock:
+            active_jobs.pop(job_id, None)
         return
     LIN_T = WORKER_LINUX_SET          # "linux" (x86) nebo "linux_arm64" (ARM)
     win_ok = (b_arch == "amd64")      # Windows nástroje a HBWorker.exe staví jen x86 worker
@@ -2408,8 +2411,14 @@ def process_system_build_job_thread(job_id: int, payload: dict):
         v_dir = "/tmp/hb_staticx_venv"
         sx_bin = os.path.join(v_dir, "bin", "staticx")
         if (do_mkv or do_hb) and not os.path.isfile(sx_bin):
-            subprocess.run(["python3", "-m", "venv", v_dir], capture_output=True, timeout=60)
-            subprocess.run([os.path.join(v_dir, "bin", "pip"), "install", "--upgrade", "pip", "wheel", "scons", "staticx"], capture_output=True, timeout=180)
+            # Na ARM pip staticx kompiluje ze zdrojů (trvá déle). Neúspěch ani vypršení času nesmí shodit celé
+            # sestavení – níže je náhradní cesta bez staticx (audit 2.13.0).
+            try:
+                subprocess.run(["python3", "-m", "venv", v_dir], capture_output=True, timeout=60)
+                subprocess.run([os.path.join(v_dir, "bin", "pip"), "install", "--upgrade", "pip", "wheel", "scons", "staticx"],
+                               capture_output=True, timeout=(180 if WORKER_ARCH == "amd64" else 900))
+            except Exception as sx_e:
+                log(f"[SYSTEM-BUILD] staticx install failed on {WORKER_ARCH}: {sx_e}")
 
         if do_7z:
             update_system_job_step(
@@ -2418,7 +2427,7 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                 None
             )
             sz_nd = sz_v.replace(".", "")
-            sz_arch = "arm64" if (platform.machine() or "").lower() in ("aarch64", "arm64") else "x64"
+            sz_arch = "arm64" if WORKER_ARCH == "arm64" else "x64"
             l_tar = os.path.join(b_dir, "7z_lin.tar.xz")
             try:
                 download_file_resilient(f"https://github.com/ip7z/7zip/releases/download/{sz_v}/7z{sz_nd}-linux-{sz_arch}.tar.xz", l_tar, timeout_sec=90)

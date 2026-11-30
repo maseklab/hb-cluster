@@ -50,7 +50,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 
-FALLBACK_VERSION = "2.13.0-dev.5"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.13.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1786,9 +1786,11 @@ def normalize_cpu_arch(raw) -> str:
     s = str(raw or "").strip().lower()
     if s in ("x86_64", "amd64", "x64", "em64t", "intel64"):
         return "amd64"
-    if s in ("aarch64", "arm64", "armv8", "armv8l", "armv8b", "aarch64_be"):
+    # Jen 64bitový ARM little-endian (aarch64) umí spustit sadu linux_arm64. armv8l = 32bitové prostředí na
+    # 64bitovém jádře, aarch64_be = big-endian → "arm" (centrální sadu nemají; audit 2.13.0).
+    if s in ("aarch64", "arm64"):
         return "arm64"
-    if s == "arm" or s.startswith("armv"):
+    if s == "arm" or s.startswith("armv") or s in ("aarch64_be", "arm64be"):
         return "arm"
     if s in ("i386", "i486", "i586", "i686", "x86"):
         return "386"
@@ -2165,9 +2167,62 @@ def resolve_manager_binary_path(os_type: str, tool: str):
     return p if (p and os.path.isfile(p) and os.path.getsize(p) > 10000) else None
 
 
+_own_tool_ok_cache = {}   # (cesta, mtime, velikost) -> True/False
+
+
 def resolve_manager_own_tool(tool: str):
-    """Centrální nástroj, který Manager spouští SÁM (sada jeho architektury; na ARM Manageru ne x86 sada)."""
-    return resolve_manager_binary_path(MANAGER_LINUX_SET, tool) if MANAGER_LINUX_SET else None
+    """Centrální nástroj, který Manager spouští SÁM (sada jeho architektury; na ARM Manageru ne x86 sada).
+    Před prvním použitím (a po každé změně souboru) se jednou zkusí spustit – nefunkční binárka (např. dynamicky
+    linkovaná z ARM stavitele bez staticx, které v obrazu Manageru chybí knihovny) se nepoužije a Manager vezme
+    systémový nástroj z obrazu (audit 2.13.0)."""
+    p = resolve_manager_binary_path(MANAGER_LINUX_SET, tool) if MANAGER_LINUX_SET else None
+    if not p:
+        return None
+    try:
+        st = os.stat(p)
+        key = (p, st.st_mtime, st.st_size)
+    except Exception:
+        return None
+    ok = _own_tool_ok_cache.get(key)
+    if ok is None:
+        args = {"hbcli": ["--version"], "ffprobe": ["-version"], "ffmpeg": ["-version"], "7z": ["i"],
+                "mkvmerge": ["--version"], "mkvpropedit": ["--version"]}.get(tool, ["--version"])
+        try:
+            res = subprocess.run([p] + args, capture_output=True, text=True, timeout=15)
+            out = ((res.stdout or "") + (res.stderr or "")).lower()
+            ok = res.returncode == 0 or "handbrake" in out
+        except Exception:
+            ok = False
+        if not ok:
+            logger.warning(f"Central tool {p} cannot run on this Manager ({MANAGER_ARCH}) - using the system one instead.")
+        _own_tool_ok_cache[key] = ok
+    return p if ok else None
+
+
+_ELF_MACHINE = {"linux": 62, "linux_arm64": 183}   # EM_X86_64, EM_AARCH64
+
+
+def binary_header_mismatch(os_type: str, path: str) -> str:
+    """Kontrola, že nahraný nástroj je opravdu pro danou sadu (audit 2.13.0): "linux" = ELF x86-64,
+    "linux_arm64" = ELF AArch64, "windows" = program / knihovna Windows (MZ). Vrací důvod odmítnutí, nebo ""."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(64)
+    except Exception as e:
+        return f"cannot read file: {e}"
+    o = str(os_type or "").lower()
+    if o == "windows":
+        return "" if h[:2] == b"MZ" else "not a Windows executable (missing MZ header)"
+    want = _ELF_MACHINE.get(o)
+    if want is None:
+        return ""
+    if len(h) < 20 or h[:4] != b"\x7fELF":
+        return "not a Linux ELF executable"
+    order = "big" if h[5] == 2 else "little"
+    e_machine = int.from_bytes(h[18:20], order)
+    if e_machine != want:
+        return f"ELF machine {e_machine} does not match set {o} (expected {want})"
+    return ""
 
 
 def get_file_md5_cached(filepath):
@@ -2366,6 +2421,58 @@ def is_x86_linux_worker(w_name: str) -> bool:
     """Linux worker s x86-64 (amd64). Jen ten smí stavět a používat centrální sadu nástrojů "linux"
     (+ Windows nástroje). ARM worker má vlastní sadu "linux_arm64" (podpora ARM, 2.13.0)."""
     return is_linux_worker(w_name) and worker_arch(w_name) == "amd64"
+
+
+ARCH_TOOLS_GATE_MAX_S = 3600
+_arch_tools_gate_since = {}
+_arch_tools_gate_logged = set()
+
+
+def worker_waits_for_arch_tools(w_name: str, mutate: bool = True) -> bool:
+    """Volba autora (audit 2.13.0): Linux worker jiné architektury než x86 (ARM) nedostává filmy, dokud pro jeho
+    architekturu není na Manageru HandBrakeCLI z centrální sady – jinak by převáděl starým systémovým HandBrake
+    z Debianu (1.6) s jiným výsledkem než ostatní workery. Pojistky: čeká nejvýš 1 h od prvního čekání, a vůbec
+    ne, když poslední sestavení pro tuto architekturu skončilo chybou nebo když worker už HandBrakeCLI z Manageru
+    používá. x86 workery beze změny. mutate=False jen čte (pro zobrazení ve webu)."""
+    if not is_linux_worker(w_name):
+        return False
+    arch = worker_arch(w_name)
+    lset = linux_set_for_arch(arch)
+    if arch == "amd64" or not lset:
+        return False
+    if resolve_manager_binary_path(lset, "hbcli"):
+        if mutate:
+            _arch_tools_gate_since.pop(w_name, None)
+            _arch_tools_gate_logged.discard(w_name)
+        return False
+    diag = (worker_telemetry.get(w_name) or {}).get("diag") or {}
+    if "manager" in str(diag.get("hb_source") or "").lower():
+        return False
+    with build_lock:
+        st = binary_build_state.get("status")
+        b_arch = binary_build_state.get("build_arch")
+        building = st in ("QUEUED", "BUILDING") and b_arch == arch
+        failed = st == "ERROR" and b_arch == arch
+        chained = bool(binary_build_state.get("chain_arm64")) and arch == "arm64"
+    if failed:
+        return False
+    # Čekat má smysl, jen když sestavení pro tuto architekturu běží / čeká, nebo ho automatika sama založí
+    # (sestavení při prvním připojení / automatická aktualizace nástrojů, případně navazující ARM část ručního
+    # „sestavit vše“). Při vypnuté automatice worker nečeká – sestavení je pak na uživateli.
+    if not (building or chained or AppState.auto_update_binaries or AppState.auto_build_on_first_run):
+        return False
+    now = time.time()
+    since = _arch_tools_gate_since.get(w_name)
+    if since is None:
+        if not mutate:
+            return True
+        since = _arch_tools_gate_since[w_name] = now
+    if now - since > ARCH_TOOLS_GATE_MAX_S:
+        return False
+    if mutate and w_name not in _arch_tools_gate_logged:
+        _arch_tools_gate_logged.add(w_name)
+        append_manager_log(T("mgr_worker_waits_arch_tools", w_name, arch))
+    return True
 
 
 def has_any_linux_worker(arch: str = "amd64") -> bool:
@@ -2708,6 +2815,8 @@ def is_ffmpeg_recent_enough_to_skip_auto(manifest: dict) -> bool:
     with build_lock:
         ff_up = str(binary_build_state["upstream_versions"].get("ffmpeg_latest") or "").strip()
     os_types = ("linux", "windows") if has_any_linux_worker() else ("windows",)
+    if has_any_linux_worker("arm64"):
+        os_types = os_types + ("linux_arm64",)   # zastaralý FFmpeg jen v ARM sadě nesmí web schovat (audit 2.13.0)
     for os_type in os_types:
         for tool in ("ffmpeg", "ffprobe"):
             t_obj = (manifest.get(os_type) or {}).get(tool) or {}

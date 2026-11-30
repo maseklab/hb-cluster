@@ -2,10 +2,10 @@ name: Build image (reusable)
 
 # Sestaví jeden obraz (hb-worker / hb-manager) pro x86-64 i ARM64 – každou architekturu NATIVNĚ na vlastním stroji
 # GitHubu (ubuntu-24.04 / ubuntu-24.04-arm, ARM zdarma jen pro veřejná repozitáře), bez emulace.
-# Postup: build → zkouška spuštění (smoke test) → nahrání BEZ značky (jen podle otisku) → po úspěchu obou
-# architektur krok "merge" vytvoří značky (:dev / :latest / verze) ukazující na obě. Když cokoli selže,
-# žádná značka se nevytvoří ani nepřesune = nic se nevydá (neoznačené kusy zůstanou v GHCR jako "untagged").
-# Volá ho .github/workflows/docker-publish.yml (nejdřív hb-worker, pak hb-manager).
+# Postup: build → zkouška spuštění (smoke test) → nahrání BEZ značky (jen podle otisku) → otisk jako artefakt.
+# Značky (:dev / :latest / verze) tady NEVZNIKAJÍ: vytvoří je až job "publish" v docker-publish.yml, a to teprve
+# když projdou všechny 4 kusy (worker + Manager × amd64 + arm64). Když cokoli selže, žádná značka se nevytvoří
+# ani nepřesune = nic se nevydá (neoznačené kusy zůstanou v GHCR jako "untagged").
 
 on:
   workflow_call:
@@ -138,54 +138,3 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  merge:
-    name: ${{ inputs.image }} – tags for amd64 + arm64
-    needs: build
-    permissions:
-      contents: read
-      packages: write
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download digests
-        uses: actions/download-artifact@v8
-        with:
-          path: ${{ runner.temp }}/digests
-          pattern: digests-${{ inputs.image }}-*
-          merge-multiple: true
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Stejné značky jako dřív: main -> :latest + :<verze>, dev -> :dev, tag v* -> :<verze>
-      - name: Extract Docker metadata (tags)
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ inputs.version }},enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
-            type=semver,pattern={{version}}
-
-      - name: Create tags (one tag = amd64 + arm64)
-        working-directory: ${{ runner.temp }}/digests
-        run: |
-          n=$(ls -1 | wc -l)
-          if [ "$n" != "2" ]; then echo "::error::expected 2 digests (amd64 + arm64), got $n"; ls -l; exit 1; fi
-          tags=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          if [ -z "$tags" ]; then echo "::notice::no tags for ${{ github.ref }} – nothing to publish"; exit 0; fi
-          docker buildx imagetools create $tags \
-            $(printf 'ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}@sha256:%s ' *)
-
-      - name: Inspect published image
-        run: |
-          first=$(jq -cr '.tags[0] // empty' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          if [ -n "$first" ]; then docker buildx imagetools inspect "$first"; fi

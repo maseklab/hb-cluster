@@ -76,7 +76,7 @@ def host_arch():
 
 
 def run(cmd, check=True, capture=True, timeout=600):
-    r = subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout)
+    r = subprocess.run(cmd, capture_output=capture, text=True, errors="replace", timeout=timeout)
     if check and r.returncode != 0:
         raise TestFailed(f"command failed ({r.returncode}): {' '.join(cmd)}\n{(r.stdout or '')[-2000:]}\n{(r.stderr or '')[-2000:]}")
     return r
@@ -149,18 +149,29 @@ def probe(args, path):
 
 
 def collect_logs(args, work, mgr):
+    """Logy se sbírají vždy (i po pádu samotného skriptu) a nikdy nesmí shodit úklid – každá část zvlášť."""
     ld = os.path.join(work, "logs")
-    os.makedirs(ld, exist_ok=True)
+    try:
+        os.makedirs(ld, exist_ok=True)
+    except Exception as e:
+        log(f"cannot create log dir {ld}: {e}")
+        return
     if not args.local:
         for c in ("hb-e2e-manager", "hb-e2e-worker"):
-            r = subprocess.run(["docker", "logs", c], capture_output=True, text=True)
-            with open(os.path.join(ld, f"{c}.log"), "w", encoding="utf-8") as f:
-                f.write((r.stdout or "") + (r.stderr or ""))
+            try:
+                r = subprocess.run(["docker", "logs", c], capture_output=True, text=True, errors="replace", timeout=60)
+                with open(os.path.join(ld, f"{c}.log"), "w", encoding="utf-8") as f:
+                    f.write((r.stdout or "") + (r.stderr or ""))
+            except Exception as e:
+                log(f"docker logs {c} failed: {e}")
     for name, path in (("state.json", "/api/v2/state"), ("binaries.json", "/api/binaries/status")):
-        d = mgr.try_get(path, 30) if mgr else None
-        if d is not None:
-            with open(os.path.join(ld, name), "w", encoding="utf-8") as f:
-                json.dump(d, f, indent=2, ensure_ascii=False)
+        try:
+            d = mgr.try_get(path, 30) if mgr else None
+            if d is not None:
+                with open(os.path.join(ld, name), "w", encoding="utf-8") as f:
+                    json.dump(d, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            log(f"saving {name} failed: {e}")
     log(f"logs saved to {ld}")
 
 
@@ -199,7 +210,7 @@ def main():
         # 0) příprava: čistá pracovní složka, zkušební video
         if not args.local:
             if os.path.isdir(work):
-                shutil.rmtree(work)
+                shutil.rmtree(work, ignore_errors=True)
             for d in ("manager-data", "worker-data", "inputs", "outputs"):
                 os.makedirs(os.path.join(work, d), exist_ok=True)
             run(["docker", "pull", "-q", args.manager_image], timeout=900)
@@ -254,10 +265,22 @@ def main():
             w = find_worker(mgr.try_get("/api/v2/state", 30)) or {}
             d = ((w.get("telemetry") or {}).get("diag") or {})
             src, ver = str(d.get("hb_source") or ""), str(d.get("hb_version") or "")
-            ok = "manager" in src.lower() and (not hb_ver or ver.lstrip("v") == hb_ver.lstrip("v"))
+            ff_src = str(d.get("ffmpeg_source") or "")
+            ok = ("manager" in src.lower() and "manager" in ff_src.lower()
+                  and (not hb_ver or ver.lstrip("v") == hb_ver.lstrip("v")))
             return ok, f"HandBrakeCLI {ver or '?'} from '{src or '?'}', ffmpeg {d.get('ffmpeg_version') or '?'} from '{d.get('ffmpeg_source') or '?'}'"
         if not (args.local and args.skip_tools):
             wait_for("worker tools", worker_uses_central, 600, 10)
+            if not args.local:
+                # Centrální nástroje, které si worker stáhl, musí jít na této architektuře opravdu spustit
+                for cmd in (["/data/binaries/HandBrakeCLI", "--version"], ["/data/binaries/ffprobe", "-version"],
+                            ["/data/binaries/mkvmerge", "--version"], ["/data/binaries/mkvpropedit", "--version"],
+                            ["/data/binaries/7zz", "i"]):
+                    r = run(["docker", "exec", "hb-e2e-worker"] + cmd, check=False, timeout=60)
+                    first = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+                    if r.returncode != 0 and not (cmd[0].endswith("HandBrakeCLI") and "handbrake" in " ".join(first[:5]).lower()):
+                        raise TestFailed(f"central tool does not run in the worker: {' '.join(cmd)} (exit {r.returncode}): {' | '.join(first[-5:])}")
+                    log(f"{os.path.basename(cmd[0])}: {first[0][:100] if first else 'OK'}")
 
         # 3) zkušební převod z exportu fronty Windows HandBrake GUI
         with open(QUEUE_FIXTURE, "rb") as f:
@@ -310,10 +333,19 @@ def main():
         log(f"E2E TEST FAILED: {e}")
         collect_logs(args, work, mgr)
         return 1
+    except BaseException as e:   # chyba samotného skriptu i přerušení – logy uložit vždy
+        log(f"E2E TEST FAILED (unexpected {type(e).__name__}): {e}")
+        collect_logs(args, work, mgr)
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            raise
+        return 1
     finally:
         if not args.local:
-            subprocess.run(["docker", "compose", "-f", os.path.join(work, "docker-compose.yml"), "down"],
-                           capture_output=True, text=True)
+            try:
+                subprocess.run(["docker", "compose", "-f", os.path.join(work, "docker-compose.yml"), "down", "--remove-orphans"],
+                               capture_output=True, text=True, errors="replace", timeout=180)
+            except Exception as e:
+                log(f"docker compose down failed: {e}")
 
 
 if __name__ == "__main__":

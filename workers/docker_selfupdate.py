@@ -368,7 +368,7 @@ def _detect_docker_arch() -> str:
     m = (_pf.machine() or "").lower()
     if m in ("aarch64", "arm64"):
         return "arm64"
-    if m in ("armv7l", "armv7"):
+    if m == "arm" or m.startswith("armv"):   # armv7l, armv8l (32bitové prostředí na 64bitovém jádře) …
         return "arm"
     return "amd64"
 
