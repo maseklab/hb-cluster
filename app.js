@@ -5180,7 +5180,16 @@ createApp({
     layers.delete(g);
     st.close(immediate);          // zavření stejnou cestou zpět (barvy dál sledují tlačítko), pak úklid
   }
-  const hideOthers = (keep) => layers.forEach((_, og) => { if (og !== keep && !isHeld(og)) hide(og); });
+  // Držený popisek (potvrzení „Opravdu zastavit?“ apod.) zůstává, dokud potvrzení trvá – ale ne přes popisek
+  // sousedního tlačítka ve stejné skupině: najetím na souseda se dočasně schová a po odjetí myši se vrátí
+  // (dřív se oba popisky vykreslily přes sebe – hlášení autora 2.12.3).
+  const sameBox = (a, b) => !!a && !!b && a.closest('[data-hb-pop]') === b.closest('[data-hb-pop]');
+  const siblingHovered = (g) => {
+    const box = g.closest('[data-hb-pop]');
+    const h = box ? Array.from(box.querySelectorAll('.group:hover')).find(x => x !== g && labelOf(x) && !x.classList.contains('hb-pop-skip')) : null;
+    return !!h;
+  };
+  const hideOthers = (keep) => layers.forEach((_, og) => { if (og !== keep && (!isHeld(og) || sameBox(og, keep))) hide(og); });
   const sync = () => { root.classList.toggle('hb-pop-on', enabled()); if (!root.classList.contains('hb-pop-on')) layers.forEach((_, g) => hide(g, true)); };
   sync();
   [mqMotion, mqMouse].forEach(mq => { try { mq && mq.addEventListener('change', sync); } catch (e) {} });
@@ -5233,10 +5242,11 @@ createApp({
     if (document.hidden || !root.classList.contains('hb-pop-on')) return;
     document.querySelectorAll('[data-hb-pop] .hb-btn-expand.is-active, [data-hb-pop] .bulk-stop-expand.is-confirm').forEach(l => {
       const g = l.closest('.group');
-      if (g && !layers.has(g)) show(g);
+      if (g && !layers.has(g) && !siblingHovered(g)) show(g);
     });
     layers.forEach((st, g) => {
       if (!g.isConnected) { hide(g, true); return; }
+      if (isHeld(g) && siblingHovered(g)) { hide(g); return; }
       if (!g.matches(':hover') && !isHeld(g)) { hide(g); return; }
       const txt = (labelOf(g)?.textContent || '').trim();
       if (txt !== st.text) { show(g); return; }
