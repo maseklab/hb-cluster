@@ -2091,6 +2091,68 @@ def render_tray_status_icon(bg_hex: str, border_hex: str, symbol_str: str, size:
     return wc.render_tray_status_icon(bg_hex, border_hex, symbol_str, size)
 
 
+class _TaskbarOverlay:
+    """Stavový odznak v rohu tlačítka na hlavním panelu Windows (ITaskbarList3::SetOverlayIcon) – stejně jako Teams
+    ukazuje počet zpráv. Velká ikona na hlavním panelu zůstává logo HB Workeru: Windows 11 změny celé ikony okna
+    (WM_SETICON ICON_BIG) na hlavním panelu často neprovedly a ikona zůstala viset na starém stavu (2.12.1–2.12.3).
+    Volat jen z hlavního (Tk) vlákna. Bez tlačítka na hlavním panelu (okno v trayi) volání tiše selže – po obnovení
+    okna se odznak nastaví znovu (restore_from_tray -> refresh_tray_and_window_icon(force=True))."""
+    _IDX_HRINIT, _IDX_SET_OVERLAY = 3, 18          # pořadí metod ve vtable ITaskbarList3
+
+    def __init__(self):
+        self._ptr = None
+        self._failed = False
+        self._hicon = None
+
+    def _com(self, index, argtypes, *args):
+        vtbl = ctypes.cast(self._ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)(vtbl[index])
+        return fn(self._ptr, *args)
+
+    def _ensure(self) -> bool:
+        if self._ptr:
+            return True
+        if self._failed or os.name != "nt":
+            return False
+        try:
+            ole32 = ctypes.windll.ole32
+            ole32.CoInitialize(None)
+            clsid = _guid("56FDF344-FD6D-11d0-958A-006097C9A090")   # CLSID_TaskbarList
+            iid = _guid("EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF")     # IID_ITaskbarList3
+            ptr = ctypes.c_void_p()
+            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(ptr))   # CLSCTX_INPROC_SERVER
+            if hr != 0 or not ptr.value:
+                self._failed = True
+                return False
+            self._ptr = ptr
+            self._com(self._IDX_HRINIT, [])
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def set(self, hwnd, hicon, description: str = "") -> None:
+        """hicon=None = odznak skrýt. Předchozí odznak se uvolní až po nastavení nového."""
+        if not hwnd or not self._ensure():
+            if hicon:
+                try:
+                    ctypes.windll.user32.DestroyIcon(wintypes.HICON(hicon))
+                except Exception:
+                    pass
+            return
+        try:
+            self._com(self._IDX_SET_OVERLAY, [wintypes.HWND, wintypes.HICON, wintypes.LPCWSTR],
+                      wintypes.HWND(hwnd), wintypes.HICON(hicon or 0), description or None)
+        except Exception:
+            pass
+        old, self._hicon = self._hicon, hicon
+        if old and old != hicon:
+            try:
+                ctypes.windll.user32.DestroyIcon(wintypes.HICON(old))
+            except Exception:
+                pass
+
+
 def write_file_log(msg):
     ts_line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     if global_log_buffer is not None:
@@ -4598,24 +4660,41 @@ class HandBrakeWorkerApp:
                 if isinstance(png_b64, tuple):
                     png_b64 = tuple(list(png_b64) + dot_pngs)
 
-                def _set_win_ico(b64_pair, _bg=bg_h, _brd=brd_h, _sym=sym, _dot=dot_h):
+                def _set_win_ico(b64_pair, _bg=bg_h, _brd=brd_h, _sym=sym, _dot=dot_h, _tip=st_tip):
                     try:
                         if not self.root.winfo_exists():
                             return
-                        if isinstance(b64_pair, tuple):
-                            imgs = [tk.PhotoImage(data=b) for b in b64_pair if b]
-                            if imgs:
-                                self._tk_win_icon_ref = imgs
-                                self.root.wm_iconphoto(True, *imgs)
-                        else:
-                            self._tk_win_icon_ref = tk.PhotoImage(data=b64_pair)
-                            self.root.wm_iconphoto(True, self._tk_win_icon_ref)
+                        if os.name != "nt":
+                            if isinstance(b64_pair, tuple):
+                                imgs = [tk.PhotoImage(data=b) for b in b64_pair if b]
+                                if imgs:
+                                    self._tk_win_icon_ref = imgs
+                                    self.root.wm_iconphoto(True, *imgs)
+                            else:
+                                self._tk_win_icon_ref = tk.PhotoImage(data=b64_pair)
+                                self.root.wm_iconphoto(True, self._tk_win_icon_ref)
 
+                        # Windows (2.12.3): velká ikona okna / hlavního panelu = stále logo HB Workeru, stav ukazuje
+                        # odznak v rohu (_TaskbarOverlay) – změny celé ikony Windows 11 na hlavním panelu neprováděly
+                        # spolehlivě. Malá ikona v titulku okna dál ukazuje barevnou tečku stavu.
                         if os.name == "nt" and hasattr(self, "tray_icon") and self.tray_icon:
                             bgra_sm, _ = wc.render_title_dot_icon(_dot, 16)
-                            bgra_lg, _ = render_tray_status_icon(_bg, _brd, _sym, 48)
                             new_sm = self.tray_icon._create_win32_hicon(bgra_sm, 16)
-                            new_lg = self.tray_icon._create_win32_hicon(bgra_lg, 48)
+                            new_lg = getattr(self, "_win_hicon_logo", None)
+                            if not new_lg:
+                                try:
+                                    _ico_p = os.path.join(APP_ROOT_PATH, "hbw.ico")
+                                    if os.path.isfile(_ico_p):
+                                        _li = ctypes.windll.user32.LoadImageW
+                                        _li.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+                                        _li.restype = wintypes.HANDLE
+                                        new_lg = _li(None, _ico_p, 1, 48, 48, 0x10)   # IMAGE_ICON, LR_LOADFROMFILE
+                                except Exception:
+                                    new_lg = None
+                                if not new_lg:
+                                    _bgra_logo, _ = render_tray_status_icon("#0b1626", "#22d3ee", "HBW", 48)
+                                    new_lg = self.tray_icon._create_win32_hicon(_bgra_logo, 48)
+                                self._win_hicon_logo = new_lg
                             u32 = ctypes.windll.user32
                             u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
                             u32.SendMessageW.restype = wintypes.LPARAM
@@ -4643,15 +4722,20 @@ class HandBrakeWorkerApp:
                                 except Exception:
                                     pass
                             old_sm = getattr(self, "_win_hicon_small", None)
-                            old_lg = getattr(self, "_win_hicon_big", None)
                             self._win_hicon_small = new_sm
-                            self._win_hicon_big = new_lg
                             u32.DestroyIcon.argtypes = [wintypes.HICON]
                             u32.DestroyIcon.restype = wintypes.BOOL
                             if old_sm and old_sm != new_sm:
                                 u32.DestroyIcon(old_sm)
-                            if old_lg and old_lg != new_lg:
-                                u32.DestroyIcon(old_lg)
+                            # logo (self._win_hicon_logo) se neuvolňuje – používá se po celou dobu běhu
+                            # Stavový odznak: v klidu žádný, jinak stejný symbol jako v trayi (počet úloh, „!“, „↓“, „I“)
+                            if not hasattr(self, "_taskbar_overlay"):
+                                self._taskbar_overlay = _TaskbarOverlay()
+                            if _sym == "HBW":
+                                self._taskbar_overlay.set(hwnd_parent or hwnd_self, None)
+                            else:
+                                bgra_ov, _ = render_tray_status_icon(_bg, _brd, _sym, 32)
+                                self._taskbar_overlay.set(hwnd_parent or hwnd_self, self.tray_icon._create_win32_hicon(bgra_ov, 32), _tip)
                     except Exception:
                         pass
                 _set_win_ico(png_b64)   # už jsme v hlavním vlákně (viz začátek funkce)
