@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
-## [2.12.2] - Unreleased
+## [2.12.2] - 2026-11-30
 ### Changed
 - **Setup wizard, step 3 (Video processing):** two simple choices instead of a long comparison: *Recommended* (as before) or *Exactly like HandBrake* (all extras off, the output matches desktop HandBrake). The detailed options are still there under *Show details*. Settings → Video Processing has the same quick switch, including *Revert to HandBrake behavior*.
 - **NAS paths on Windows:** a missing `\\` at the start of a folder path is added automatically (`NAS\Video` → `\\NAS\Video`, also `//NAS/Video` and `smb://NAS/Video`), with a short format hint next to the fields.
