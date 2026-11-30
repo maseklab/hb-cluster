@@ -1,6 +1,17 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.12.3] - 2026-11-30
+### Important
+- **"Start before sign-in" on Windows workers is temporarily switched off.** It ran as a Windows scheduled task of the "S4U" type, and Windows has a known bug that deletes saved passwords while such a task exists: apps and browsers sign you out, and mapped network drives stop reconnecting after a restart. Workers that used it switch to "After sign-in" on their own after updating and remove the task (Windows asks for permission once). If you used this mode, sign in to your apps again and re-save your network drive password once; after that it stays. The mode will come back when there is a safe replacement.
+
+### Fixed
+- **Button labels:** no thin dividing line between the label and a pulsing button (for example the red *Stop?* confirmation or a paused job's *Resume*). While a confirmation is waiting, hovering a neighbouring button no longer draws its label over the confirmation: the confirmation steps aside and comes back when you move away.
+- **Windows worker icon:** no orange warning on the taskbar for a while after start-up or an update. The first storage check often runs before Windows finishes the network connection; a short delay and the HTTP relay fallback no longer count as a problem.
+- **HTTP relay is not an error:** a Windows worker that works through the Manager's HTTP relay (relay switched on, no NAS folders set, or chosen by the Manager) now shows a blue "Online (HTTP Relay)" state without a warning icon. Orange stays only for NAS folders that are set but cannot be reached.
+- **Windows taskbar icon follows the state again:** the large taskbar icon now always shows the HB Worker logo, and the state appears as a small badge in its corner (like unread counts in other apps): orange or red `!` for a problem, green with the number of running jobs (for example `2` for two parallel encodes), an amber pause sign when you pause the running encode. Turning off job intake no longer looks like a pause: running encodes stay green (the tooltip says intake is off), and the amber pause sign appears only once nothing is running. No badge when the worker is idle. Windows 11 often ignored changes of the whole icon, so it could stay orange after the connection had recovered.
+- **Windows worker and your own network drives:** when you have drives mapped to the same NAS with a different account, the worker no longer blocks them after Windows sign-in. It connects to the NAS under another name (its IP address, or the NAS name found in the network) and never disconnects your own connections. If no other name is found, the log says exactly what to change.
+
 ## [2.12.2] - 2026-11-30
 ### Changed
 - **Setup wizard, step 3 (Video processing):** two simple choices instead of a long comparison: *Recommended* (as before) or *Exactly like HandBrake* (all extras off, the output matches desktop HandBrake). The detailed options are still there under *Show details*. Settings → Video Processing has the same quick switch, including *Revert to HandBrake behavior*.

@@ -50,7 +50,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 
-FALLBACK_VERSION = "2.12.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.12.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1619,7 +1619,10 @@ def _get_worker_windows_settings_effective(worker_name: str) -> dict:
     if pend:
         eff.update(pend)
     mode = str(eff.get("autostart_mode") or "after_login").strip().lower()
-    if mode not in ("off", "after_login", "before_login"):
+    # DOČASNĚ VYPNUTO (2.12.3) – režim „před přihlášením“: běžel jako naplánovaná úloha Windows typu S4U a známá chyba
+    # Windows (DPAPI + S4U, T. Ormandy 2020) při takové úloze maže uživateli uložená hesla – odhlášené aplikace a prohlížeče,
+    # nefunkční síťové disky (potvrzeno u autora 30. 11. 2026). Vrátit až s náhradou bez S4U – viz CLAUDE.md 8.17.
+    if mode not in ("off", "after_login"):
         mode = "after_login"
     smb_srv = str(eff.get("smb_server") or get_default_smb_server() or "").strip()
     smb_u = str(eff.get("smb_user") if eff.get("smb_user") is not None else (eff.get("smb_username") or AppState.smb_username or "")).strip()
@@ -1646,7 +1649,10 @@ def _get_worker_windows_settings_effective(worker_name: str) -> dict:
 def queue_worker_windows_settings(worker_name: str, req_data: dict) -> dict:
     now_ts = int(time.time())
     mode = str(req_data.get("autostart_mode") or "after_login").strip().lower()
-    if mode not in ("off", "after_login", "before_login"):
+    # DOČASNĚ VYPNUTO (2.12.3) – režim „před přihlášením“: běžel jako naplánovaná úloha Windows typu S4U a známá chyba
+    # Windows (DPAPI + S4U, T. Ormandy 2020) při takové úloze maže uživateli uložená hesla – odhlášené aplikace a prohlížeče,
+    # nefunkční síťové disky (potvrzeno u autora 30. 11. 2026). Vrátit až s náhradou bez S4U – viz CLAUDE.md 8.17.
+    if mode not in ("off", "after_login"):
         mode = "after_login"
     smb_srv = sanitize_path(req_data.get("smb_server") or "") or get_default_smb_server()
     smb_u = str(req_data.get("smb_user") if req_data.get("smb_user") is not None else (req_data.get("smb_username") or AppState.smb_username or "")).strip()

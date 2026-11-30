@@ -12,7 +12,7 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 1. **Workers → +** → *Windows*: set the worker name, shared folders (UNC paths, e.g. `\\nas\video\inputs`) and when the worker should start:
    - **Manually** – double-click `HBWorker.exe` when you want to encode.
    - **After sign-in** – starts after you sign in to Windows and runs in the system tray.
-   - **Before sign-in (beta)** – a Task Scheduler job starts it at boot (for an unattended PC); once you sign in, the tray window takes over. Windows asks for permission once when you turn it on; the task then runs under your account with normal rights (no Windows password needed) and connects to the NAS using the Manager credentials. The rights check in the worker log shows whether everything is set up properly.
+   - **Before sign-in – temporarily unavailable (since 2.12.3).** It ran as a Task Scheduler job of the "S4U" type (no stored Windows password). Windows has a known bug that deletes the user's saved passwords while such a task exists: apps and browsers sign you out and mapped network drives stop reconnecting. Workers that used this mode switch to *After sign-in* on their own after the update and remove the task (Windows asks for permission once). It will come back once there is a safe replacement without S4U.
 2. **Download the pre-configured `.zip`**, extract it anywhere (e.g. `C:\HBWorker`) and run `HBWorker.exe` – or copy the one-line install command into **Command Prompt (`cmd`)**.
 3. With worker approval on, keep **Pre-approve this worker (valid 1 hour)** ticked and the worker is approved automatically when started within the hour.
 

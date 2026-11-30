@@ -247,6 +247,22 @@ def _create_or_remove_windows_shortcuts(base_dir: str, desktop_enabled: bool = T
 AUTOSTART_TASK_NAME = "HBClusterWorker"
 
 
+def _safe_autostart_mode(m) -> str:
+    """DOČASNĚ VYPNUTO (2.12.3) – režim „před přihlášením“.
+    Běžel jako naplánovaná úloha Windows typu S4U („spustit bez uložení hesla“). Známá chyba Windows (DPAPI + S4U,
+    popsal Tavis Ormandy 2020; Microsoft ji opravoval, ale stále se projevuje) při existenci takové úlohy maže
+    uživateli uložená hesla v LSASS / Správci přihlašovacích údajů: odhlášené aplikace a prohlížeče, ztracené heslo
+    k NASu a nefunkční síťové disky. Potvrzeno u autora 30. 11. 2026 (po smazání úlohy S4U problém zmizel).
+    Proto se každá hodnota „before_login“ (config, Manager, průvodce) převádí na „after_login“ a stávající
+    instalace se jednou přepnou (_retire_before_login_mode, smaže úlohu S4U).
+    Vrátit až s bezpečnou náhradou bez S4U (služba Windows, nebo úloha s uloženým heslem) – viz CLAUDE.md 8.17.
+    Kód úlohy (_create_before_login_task aj.) zůstává kvůli mazání starých úloh a pro budoucí náhradu."""
+    m = str(m or "").strip().lower()
+    if m == "before_login":
+        return "after_login"
+    return m if m in ("off", "after_login") else "off"
+
+
 def _get_windows_session_id() -> int:
     if os.name != "nt":
         return 1
@@ -797,8 +813,9 @@ class _NETRESOURCEW(ctypes.Structure):
     ]
 
 
-def _connect_unc_share_win32(share_root: str, username: str, password: str) -> int:
-    """Připojí síťovou SMB složku přes Win32 API (heslo není v příkazovém řádku ani v seznamu procesů)."""
+def _connect_unc_share_win32(share_root: str, username: str, password: str, allow_reset: bool = True) -> int:
+    """Připojí síťovou SMB složku přes Win32 API (heslo není v příkazovém řádku ani v seznamu procesů).
+    allow_reset=False: při chybě 1219 nic neodpojovat (na stejný server je připojený i uživatel – jeho síťové disky)."""
     if os.name != "nt" or not share_root:
         return 0
     try:
@@ -811,7 +828,7 @@ def _connect_unc_share_win32(share_root: str, username: str, password: str) -> i
         nr.dwType = 1   # RESOURCETYPE_DISK
         nr.lpRemoteName = share_root
         rc = int(mpr.WNetAddConnection2W(ctypes.byref(nr), password, username, 0))
-        if rc == 1219 and not os.path.isdir(share_root):
+        if rc == 1219 and allow_reset and not os.path.isdir(share_root):
             # Zastaralé nebo kolidující spojení na stejný server (včetně IPC$) → uvolnit a připojit znovu
             try:
                 mpr.WNetCancelConnection2W(share_root, 0, True)
@@ -829,12 +846,141 @@ def _connect_unc_share_win32(share_root: str, username: str, password: str) -> i
         return -1
 
 
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def _unc_host_share(path: str):
+    """`\\\\host\\share\\...` -> ("host", "share"); jinak (None, None)."""
+    p = str(path or "").strip().replace("/", "\\")
+    if not p.startswith("\\\\"):
+        return None, None
+    pts = [x for x in p.lstrip("\\").split("\\") if x]
+    return (pts[0], pts[1]) if len(pts) >= 2 else (None, None)
+
+
+def _smb_user_short(u: str) -> str:
+    """`DOMÉNA\\uživatel` / `uživatel@doména` / `uživatel` -> `uživatel` (malými písmeny) pro porovnání účtů."""
+    s = str(u or "").strip().lower()
+    if "\\" in s:
+        s = s.rsplit("\\", 1)[1]
+    if "@" in s:
+        s = s.split("@", 1)[0]
+    return s
+
+
+def _windows_mapped_drives() -> list:
+    """Trvale namapované síťové disky přihlášeného uživatele (HKCU\\Network\\<písmeno>): [(písmeno, host, účet)].
+    Windows je obnovuje po přihlášení – kdyby se worker k témuž názvu serveru připojil dřív jiným účtem,
+    Windows obnovení disků odmítne (chyba 1219 / 85)."""
+    out = []
+    if os.name != "nt":
+        return out
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Network") as k:
+            i = 0
+            while True:
+                try:
+                    letter = winreg.EnumKey(k, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(k, letter) as sk:
+                        remote = str(winreg.QueryValueEx(sk, "RemotePath")[0] or "")
+                        try:
+                            user = str(winreg.QueryValueEx(sk, "UserName")[0] or "")
+                        except OSError:
+                            user = ""
+                    host, _ = _unc_host_share(remote)
+                    if host:
+                        out.append((letter.upper(), host, user))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def _netbios_name_of(ip: str, timeout: float = 1.0) -> str:
+    """Zeptá se zařízení na jeho síťový název Windows (NetBIOS dotaz „node status“, UDP 137).
+    Odpovídá Samba na většině NASů (Synology, QNAP, Asustor, TrueNAS, Unraid, OMV…) i Windows se sdílenou složkou."""
+    try:
+        enc = b"".join(bytes([0x41 + (c >> 4), 0x41 + (c & 0x0F)]) for c in (b"*" + b"\x00" * 15))
+        pkt = b"\x13\x37" + b"\x00\x00" + b"\x00\x01" + b"\x00\x00" * 3 + b"\x20" + enc + b"\x00" + b"\x00\x21\x00\x01"
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(timeout)
+            s.sendto(pkt, (ip, 137))
+            data, _ = s.recvfrom(2048)
+        finally:
+            s.close()
+        off = 12
+        while off < len(data) and data[off] != 0:        # jméno v odpovědi
+            if data[off] & 0xC0 == 0xC0:
+                off += 1
+                break
+            off += data[off] + 1
+        off += 1 + 10                                     # konec jména + type/class/ttl/rdlength
+        if off >= len(data):
+            return ""
+        count = data[off]
+        off += 1
+        best = ""
+        for _ in range(count):
+            ent = data[off:off + 18]
+            off += 18
+            if len(ent) < 18:
+                break
+            name = ent[:15].decode("ascii", "ignore").strip()
+            suffix, flags = ent[15], int.from_bytes(ent[16:18], "big")
+            if not name or flags & 0x8000:                # skupinové názvy (pracovní skupina) ne
+                continue
+            if suffix == 0x20:                            # služba „sdílení souborů“ = přesně to, co chceme
+                return name
+            if suffix == 0x00 and not best:
+                best = name
+        return best
+    except Exception:
+        return ""
+
+
+def _smb_alternate_hosts(host: str) -> list:
+    """Jiné názvy téhož NASu: k IP adrese síťový název (NetBIOS, reverzní DNS), k názvu jeho IP adresa.
+    Windows bere každý název jako samostatný server, takže se worker připojí vlastním účtem vedle uživatele."""
+    h = str(host or "").strip().rstrip(".")
+    out = []
+    if _IPV4_RE.match(h):
+        nb = _netbios_name_of(h)
+        if nb:
+            out.append(nb)
+        try:
+            rn = socket.gethostbyaddr(h)[0]
+            if rn:
+                out.append(rn)
+                out.append(rn.split(".")[0])
+        except Exception:
+            pass
+    else:
+        try:
+            for inf in socket.getaddrinfo(h, 445, socket.AF_INET, socket.SOCK_STREAM):
+                out.append(inf[4][0])
+        except Exception:
+            pass
+        if "." in h:
+            out.append(h.split(".")[0])                   # nas.local / nas.domena.cz -> nas
+    seen, res = {h.lower()}, []
+    for c in out:
+        c = str(c or "").strip().rstrip(".")
+        if c and c.lower() not in seen:
+            seen.add(c.lower())
+            res.append(c)
+    return res
+
+
 def _apply_autostart_in_windows_early(base_dir: str, py_exe: str, cfg_data: dict):
     if os.name != "nt":
         return
-    mode = str(cfg_data.get("autostart_mode") or "off").strip().lower()
-    if mode not in ("off", "after_login", "before_login"):
-        mode = "off"
+    mode = _safe_autostart_mode(cfg_data.get("autostart_mode") or "off")
     target_path, work_dir = _resolve_launcher_target_and_workdir(base_dir)
     if os.path.isfile(target_path) and target_path.lower().endswith(".exe"):
         base_cmd = f'"{target_path}"'
@@ -1168,9 +1314,7 @@ def _ensure_first_run_python_and_packages():
         )
         lbl_auto.pack(fill=tk.X, pady=(0, 2))
 
-        init_auto = str(cfg_data.get("autostart_mode") or "after_login").strip().lower()
-        if init_auto not in ("off", "after_login", "before_login"):
-            init_auto = "after_login"
+        init_auto = _safe_autostart_mode(cfg_data.get("autostart_mode") or "after_login")
         auto_var = tk.StringVar(value=init_auto)
 
         smb_frame = tk.Frame(auto_box, bg="#111827", padx=8, pady=4)
@@ -1225,7 +1369,8 @@ def _ensure_first_run_python_and_packages():
             bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
             activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
         )
-        rb_before.pack(fill=tk.X, pady=1)
+        # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
+        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CLAUDE.md 8.17).
 
         lbl_smb_srv = tk.Label(smb_frame, text=_t("wiz_smb_srv"), bg="#111827", fg="#94a3b8", font=("Segoe UI", 8))
         lbl_smb_srv.grid(row=0, column=0, sticky="w")
@@ -1527,9 +1672,7 @@ def _ensure_first_run_python_and_packages():
                         pass
                     return
 
-            sel_auto = auto_var.get()
-            if sel_auto not in ("off", "after_login", "before_login"):
-                sel_auto = "after_login"
+            sel_auto = _safe_autostart_mode(auto_var.get() or "after_login")
             raw_u = url_var.get().strip().rstrip("/")
             if raw_u and not re.match(r"^https?://", raw_u, re.IGNORECASE):
                 raw_u = "http://" + raw_u.lstrip("/")
@@ -1946,6 +2089,68 @@ SLEEP_GRACE_SEC = 1800   # režim spánku „Během převodu“: PC zůstane vzh
 def render_tray_status_icon(bg_hex: str, border_hex: str, symbol_str: str, size: int = 32):
     """Deleguje vykreslení plnoplošné ikony (bez nožiček, 4x supersampling) na sdílené jádro worker_core."""
     return wc.render_tray_status_icon(bg_hex, border_hex, symbol_str, size)
+
+
+class _TaskbarOverlay:
+    """Stavový odznak v rohu tlačítka na hlavním panelu Windows (ITaskbarList3::SetOverlayIcon) – stejně jako Teams
+    ukazuje počet zpráv. Velká ikona na hlavním panelu zůstává logo HB Workeru: Windows 11 změny celé ikony okna
+    (WM_SETICON ICON_BIG) na hlavním panelu často neprovedly a ikona zůstala viset na starém stavu (2.12.1–2.12.3).
+    Volat jen z hlavního (Tk) vlákna. Bez tlačítka na hlavním panelu (okno v trayi) volání tiše selže – po obnovení
+    okna se odznak nastaví znovu (restore_from_tray -> refresh_tray_and_window_icon(force=True))."""
+    _IDX_HRINIT, _IDX_SET_OVERLAY = 3, 18          # pořadí metod ve vtable ITaskbarList3
+
+    def __init__(self):
+        self._ptr = None
+        self._failed = False
+        self._hicon = None
+
+    def _com(self, index, argtypes, *args):
+        vtbl = ctypes.cast(self._ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)(vtbl[index])
+        return fn(self._ptr, *args)
+
+    def _ensure(self) -> bool:
+        if self._ptr:
+            return True
+        if self._failed or os.name != "nt":
+            return False
+        try:
+            ole32 = ctypes.windll.ole32
+            ole32.CoInitialize(None)
+            clsid = _guid("56FDF344-FD6D-11d0-958A-006097C9A090")   # CLSID_TaskbarList
+            iid = _guid("EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF")     # IID_ITaskbarList3
+            ptr = ctypes.c_void_p()
+            hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(ptr))   # CLSCTX_INPROC_SERVER
+            if hr != 0 or not ptr.value:
+                self._failed = True
+                return False
+            self._ptr = ptr
+            self._com(self._IDX_HRINIT, [])
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def set(self, hwnd, hicon, description: str = "") -> None:
+        """hicon=None = odznak skrýt. Předchozí odznak se uvolní až po nastavení nového."""
+        if not hwnd or not self._ensure():
+            if hicon:
+                try:
+                    ctypes.windll.user32.DestroyIcon(wintypes.HICON(hicon))
+                except Exception:
+                    pass
+            return
+        try:
+            self._com(self._IDX_SET_OVERLAY, [wintypes.HWND, wintypes.HICON, wintypes.LPCWSTR],
+                      wintypes.HWND(hwnd), wintypes.HICON(hicon or 0), description or None)
+        except Exception:
+            pass
+        old, self._hicon = self._hicon, hicon
+        if old and old != hicon:
+            try:
+                ctypes.windll.user32.DestroyIcon(wintypes.HICON(old))
+            except Exception:
+                pass
 
 
 def write_file_log(msg):
@@ -3143,6 +3348,9 @@ class HandBrakeWorkerApp:
         self.is_in_tray = False
         self._autostart_tip_win = None
         self._smb_connect_lock = threading.Lock()
+        self._smb_alias = {}            # "\\\\host\\share" (malými) -> "\\\\jiný-název\\share" (konflikt se síťovými disky uživatele)
+        self._smb_alias_logged = set()
+        self._smb_alt_cache = {}        # host -> (čas, [jiné názvy])
         self._smb_last_err = {}
         self._autostart_op_lock = threading.Lock()
         self._config_file_lock = threading.Lock()
@@ -3279,6 +3487,7 @@ class HandBrakeWorkerApp:
         self._icon_refresh_lock = threading.Lock()
         self._icon_refresh_pending = False
         self._icon_refresh_force = False
+        self._icon_start_ts = time.time()   # krátké „rozkoukání“ po startu: první kontrola úložiště nesmí rozsvítit [!]
 
         apply_process_power_and_affinity(None, "FULL", hybrid_info=self.hybrid_cpu, custom_cores=self.custom_cores)
         self.update_sleep_prevention_state()
@@ -3339,9 +3548,13 @@ class HandBrakeWorkerApp:
                 self.root.deiconify()
                 self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
 
-        cur_auto = self.get_autostart_mode()
-        if cur_auto in ("after_login", "before_login"):
-            threading.Thread(target=self.apply_autostart_mode_in_os, args=(cur_auto, False, False), daemon=True).start()
+        raw_auto = str(self.config.get("autostart_mode") or "").strip().lower()
+        if raw_auto == "before_login" or (not raw_auto and self.config.get("run_before_login")):
+            self._retire_before_login_mode()
+        else:
+            cur_auto = self.get_autostart_mode()
+            if cur_auto in ("after_login", "before_login"):
+                threading.Thread(target=self.apply_autostart_mode_in_os, args=(cur_auto, False, False), daemon=True).start()
 
         # Při předávání ze Session 0 nesmíme přepsat .worker_instance.json ani číst IPC příkazy dřív,
         # než stará instance na pozadí bezpečně dokončí předání.
@@ -3742,7 +3955,7 @@ class HandBrakeWorkerApp:
 
         self.lbl_in = ttk.Label(self.settings_drawer, text=wc.T('w_inputs_folder'), style="Card.TLabel")
         self.lbl_in.grid(row=1, column=0, sticky=tk.W, pady=2)
-        self.in_var = tk.StringVar(value=self.get_inputs_dir())
+        self.in_var = tk.StringVar(value=self.get_cfg_share_dir("inputs_dir"))
         in_ent = ttk.Entry(self.settings_drawer, textvariable=self.in_var)
         in_ent.grid(row=1, column=1, columnspan=3, sticky=tk.EW, padx=(8, 6), pady=2)
         in_ent.bind("<Key>", self.reset_options_autohide_timer)
@@ -3752,7 +3965,7 @@ class HandBrakeWorkerApp:
 
         self.lbl_out = ttk.Label(self.settings_drawer, text=wc.T('w_outputs_folder'), style="Card.TLabel")
         self.lbl_out.grid(row=2, column=0, sticky=tk.W, pady=2)
-        self.out_var = tk.StringVar(value=self.get_outputs_dir())
+        self.out_var = tk.StringVar(value=self.get_cfg_share_dir("outputs_dir"))
         out_ent = ttk.Entry(self.settings_drawer, textvariable=self.out_var)
         out_ent.grid(row=2, column=1, columnspan=3, sticky=tk.EW, padx=(8, 6), pady=2)
         out_ent.bind("<Key>", self.reset_options_autohide_timer)
@@ -3793,7 +4006,8 @@ class HandBrakeWorkerApp:
         self.rb_auto_after = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_after_short'), value="after_login", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
         self.rb_auto_after.pack(side=tk.LEFT, padx=(0, 14))
         self.rb_auto_before = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_before_short'), value="before_login", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
-        self.rb_auto_before.pack(side=tk.LEFT, padx=(0, 8))
+        # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
+        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CLAUDE.md 8.17).
 
         self.autostart_help_btn = tk.Label(
             drawer_boot, text=" [?] ", font=("Consolas", 8, "bold"),
@@ -4381,12 +4595,18 @@ class HandBrakeWorkerApp:
             held_cnt = len(self.held_jobs)
 
         act_cnt = len(act_list)
-        any_paused = any(d.get("user_paused") or d.get("disk_paused") for d in act_list)
+        user_paused = any(d.get("user_paused") for d in act_list)
+        disk_paused = any(d.get("disk_paused") for d in act_list)
         any_io = any((d.get("speed_mbps") or 0) > 0 and (d.get("fps_current") or 0) == 0 for d in act_list)
 
         init_checked = bool(getattr(self, "_initial_conn_checked", False))
         hs = getattr(self, "handshake_state", {}) or {}
-        storage_failed = bool(hs.get("verified") and not (self.is_storage_ok() or self.is_http_relay_active()))
+        # Upozornění [!] jen při skutečném problému s úložištěm:
+        #  - „error“ = složky Inputs/Outputs nejsou dostupné nebo kontrola selhala (bez něj Manager jen přepnul na
+        #    HTTP relay – úlohy fungují, není důvod k varování),
+        #  - a ne v prvních 90 s po startu: první kontrola po startu / aktualizaci často proběhne dřív, než Windows
+        #    dokončí SMB připojení, a hned další projde (hlášení 2.12.1 a 2.12.3-dev.2 – ikona zbytečně svítila).
+        storage_failed = bool(self.storage_mode() == "problem" and time.time() - getattr(self, "_icon_start_ts", 0) > 90)
 
         if not init_checked and not self.is_online_state:
             # Při startu aplikace (dokud ještě neproběhl první test spojení s Managerem)
@@ -4404,7 +4624,16 @@ class HandBrakeWorkerApp:
             bg_h, brd_h, sym = "#d97706", "#fde68a", "!"
             dot_h = wc.TITLE_DOT_COLORS["paused"]
             st_tip = wc.T('w_manager_online_storage_unreachable')
-        elif any_paused or held_cnt > 0 or not self.accept_jobs:
+        # Pauza převodu a vypnutý příjem úloh jsou dvě různé věci (2.12.3, dotaz autora – dřív obojí stejná oranžová „1“):
+        #  - pozastavený převod (tlačítko ⏸) = oranžový odznak se symbolem pauzy (‖), převod opravdu stojí,
+        #  - čekání na místo na disku / na odeslání výsledku = oranžový s počtem úloh,
+        #  - vypnutý příjem úloh, ale převod běží dál = zelený s počtem (práce pokračuje), v popisku poznámka,
+        #  - vypnutý příjem a nic neběží = oranžový symbol pauzy (worker nic nedělá a nic nového nevezme).
+        elif user_paused:
+            bg_h, brd_h, sym = "#d97706", "#fde68a", "I"
+            dot_h = wc.TITLE_DOT_COLORS["paused"]
+            st_tip = wc.T('logo_st_warn_paused')
+        elif disk_paused or held_cnt > 0:
             bg_h, brd_h = "#d97706", "#fde68a"
             sym = wc.tray_symbol_for_count(act_cnt) or "I"
             dot_h = wc.TITLE_DOT_COLORS["paused"]
@@ -4414,6 +4643,12 @@ class HandBrakeWorkerApp:
             sym = "↓" if (any_io and act_cnt == 1) else wc.tray_symbol_for_count(act_cnt)
             dot_h = wc.TITLE_DOT_COLORS["ok"]
             st_tip = wc.T('w_active', act_cnt)
+            if not self.accept_jobs:
+                st_tip = f"{st_tip} · {wc.T('logo_st_warn_intake')}"
+        elif not self.accept_jobs:
+            bg_h, brd_h, sym = "#d97706", "#fde68a", "I"
+            dot_h = wc.TITLE_DOT_COLORS["paused"]
+            st_tip = wc.T('logo_st_warn_intake')
         else:
             bg_h, brd_h, sym = "#0b1626", "#22d3ee", "HBW"
             dot_h = wc.TITLE_DOT_COLORS["ok"]
@@ -4421,7 +4656,7 @@ class HandBrakeWorkerApp:
 
         w_name = self.config.get("worker_name", "Worker")
         tip_full = f"HB Worker [{w_name}] v{CURRENT_VERSION} — {st_tip}"
-        sig = (bg_h, brd_h, sym, dot_h)
+        sig = (bg_h, brd_h, sym, dot_h, st_tip)
         sig_changed = force or (sig != getattr(self, "_last_win_icon_sig", None))
 
         if hasattr(self, "tray_icon") and self.tray_icon:
@@ -4441,24 +4676,41 @@ class HandBrakeWorkerApp:
                 if isinstance(png_b64, tuple):
                     png_b64 = tuple(list(png_b64) + dot_pngs)
 
-                def _set_win_ico(b64_pair, _bg=bg_h, _brd=brd_h, _sym=sym, _dot=dot_h):
+                def _set_win_ico(b64_pair, _bg=bg_h, _brd=brd_h, _sym=sym, _dot=dot_h, _tip=st_tip):
                     try:
                         if not self.root.winfo_exists():
                             return
-                        if isinstance(b64_pair, tuple):
-                            imgs = [tk.PhotoImage(data=b) for b in b64_pair if b]
-                            if imgs:
-                                self._tk_win_icon_ref = imgs
-                                self.root.wm_iconphoto(True, *imgs)
-                        else:
-                            self._tk_win_icon_ref = tk.PhotoImage(data=b64_pair)
-                            self.root.wm_iconphoto(True, self._tk_win_icon_ref)
+                        if os.name != "nt":
+                            if isinstance(b64_pair, tuple):
+                                imgs = [tk.PhotoImage(data=b) for b in b64_pair if b]
+                                if imgs:
+                                    self._tk_win_icon_ref = imgs
+                                    self.root.wm_iconphoto(True, *imgs)
+                            else:
+                                self._tk_win_icon_ref = tk.PhotoImage(data=b64_pair)
+                                self.root.wm_iconphoto(True, self._tk_win_icon_ref)
 
+                        # Windows (2.12.3): velká ikona okna / hlavního panelu = stále logo HB Workeru, stav ukazuje
+                        # odznak v rohu (_TaskbarOverlay) – změny celé ikony Windows 11 na hlavním panelu neprováděly
+                        # spolehlivě. Malá ikona v titulku okna dál ukazuje barevnou tečku stavu.
                         if os.name == "nt" and hasattr(self, "tray_icon") and self.tray_icon:
                             bgra_sm, _ = wc.render_title_dot_icon(_dot, 16)
-                            bgra_lg, _ = render_tray_status_icon(_bg, _brd, _sym, 48)
                             new_sm = self.tray_icon._create_win32_hicon(bgra_sm, 16)
-                            new_lg = self.tray_icon._create_win32_hicon(bgra_lg, 48)
+                            new_lg = getattr(self, "_win_hicon_logo", None)
+                            if not new_lg:
+                                try:
+                                    _ico_p = os.path.join(APP_ROOT_PATH, "hbw.ico")
+                                    if os.path.isfile(_ico_p):
+                                        _li = ctypes.windll.user32.LoadImageW
+                                        _li.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+                                        _li.restype = wintypes.HANDLE
+                                        new_lg = _li(None, _ico_p, 1, 48, 48, 0x10)   # IMAGE_ICON, LR_LOADFROMFILE
+                                except Exception:
+                                    new_lg = None
+                                if not new_lg:
+                                    _bgra_logo, _ = render_tray_status_icon("#0b1626", "#22d3ee", "HBW", 48)
+                                    new_lg = self.tray_icon._create_win32_hicon(_bgra_logo, 48)
+                                self._win_hicon_logo = new_lg
                             u32 = ctypes.windll.user32
                             u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
                             u32.SendMessageW.restype = wintypes.LPARAM
@@ -4486,15 +4738,20 @@ class HandBrakeWorkerApp:
                                 except Exception:
                                     pass
                             old_sm = getattr(self, "_win_hicon_small", None)
-                            old_lg = getattr(self, "_win_hicon_big", None)
                             self._win_hicon_small = new_sm
-                            self._win_hicon_big = new_lg
                             u32.DestroyIcon.argtypes = [wintypes.HICON]
                             u32.DestroyIcon.restype = wintypes.BOOL
                             if old_sm and old_sm != new_sm:
                                 u32.DestroyIcon(old_sm)
-                            if old_lg and old_lg != new_lg:
-                                u32.DestroyIcon(old_lg)
+                            # logo (self._win_hicon_logo) se neuvolňuje – používá se po celou dobu běhu
+                            # Stavový odznak: v klidu žádný, jinak stejný symbol jako v trayi (počet úloh, „!“, „↓“, „I“)
+                            if not hasattr(self, "_taskbar_overlay"):
+                                self._taskbar_overlay = _TaskbarOverlay()
+                            if _sym == "HBW":
+                                self._taskbar_overlay.set(hwnd_parent or hwnd_self, None)
+                            else:
+                                bgra_ov, _ = render_tray_status_icon(_bg, _brd, _sym, 32)
+                                self._taskbar_overlay.set(hwnd_parent or hwnd_self, self.tray_icon._create_win32_hicon(bgra_ov, 32), _tip)
                     except Exception:
                         pass
                 _set_win_ico(png_b64)   # už jsme v hlavním vlákně (viz začátek funkce)
@@ -4693,9 +4950,9 @@ class HandBrakeWorkerApp:
     def get_autostart_mode(self) -> str:
         m = str(self.config.get("autostart_mode") or "").strip().lower()
         if m in ("off", "after_login", "before_login"):
-            return m
+            return _safe_autostart_mode(m)
         if self.config.get("run_before_login"):
-            return "before_login"
+            return "after_login"
         if self.config.get("run_on_startup"):
             return "after_login"
         return "off"
@@ -4720,9 +4977,7 @@ class HandBrakeWorkerApp:
             f"• {wc.T('autostart_off_title')}\n"
             f"  {wc.T('autostart_off_desc')}\n\n"
             f"• {wc.T('autostart_after_login_title')}\n"
-            f"  {wc.T('autostart_after_login_desc')}\n\n"
-            f"• {wc.T('autostart_before_login_title')}\n"
-            f"  {wc.T('autostart_before_login_desc')}"
+            f"  {wc.T('autostart_after_login_desc')}"
         )
 
     def _show_autostart_tooltip(self, event=None):
@@ -4923,11 +5178,28 @@ class HandBrakeWorkerApp:
         mode = self.get_autostart_mode()
         threading.Thread(target=self.apply_autostart_mode_in_os, args=(mode, True, True, True), daemon=True).start()
 
+    def _retire_before_login_mode(self):
+        """Jednorázově (2.12.3): „před přihlášením“ -> „po přihlášení“ a smazat naplánovanou úlohu S4U, která v systému
+        způsobuje mazání uložených hesel. Mimo přihlášenou plochu (Session 0) se úloha smazat nedá (UAC) – to udělá
+        okno po přihlášení; do té doby ukazuje upozornění s tlačítkem „Odstranit úlohu“."""
+        self.config["autostart_mode"] = "after_login"
+        self.config["run_on_startup"] = True
+        self.config["run_before_login"] = False
+        self._autostart_mode_val = "after_login"
+        try:
+            self.save_tray_prefs()
+        except Exception:
+            pass
+        try:
+            self.log(wc.T("w_autostart_before_login_retired"))
+        except Exception:
+            pass
+        on_desktop = (not self.is_bg_boot) and _get_windows_session_id() != 0
+        threading.Thread(target=self.apply_autostart_mode_in_os, args=("after_login", True, on_desktop, False), daemon=True).start()
+
     def on_autostart_mode_changed(self):
         self.reset_options_autohide_timer()
-        mode = self.autostart_mode_var.get()
-        if mode not in ("off", "after_login", "before_login"):
-            mode = "off"
+        mode = _safe_autostart_mode(self.autostart_mode_var.get())
         self._autostart_mode_val = mode
         self.config["autostart_mode"] = mode
         self.config["run_on_startup"] = (mode == "after_login")
@@ -5080,7 +5352,7 @@ class HandBrakeWorkerApp:
     def get_windows_settings_state(self) -> dict:
         return {
             "autostart_mode": self.get_autostart_mode(),
-            "smb_server": str(self.config.get("smb_server") or _extract_unc_host_from_paths(self.get_inputs_dir(), self.get_outputs_dir()) or "").strip(),
+            "smb_server": str(self.config.get("smb_server") or _extract_unc_host_from_paths(self.get_cfg_share_dir("inputs_dir"), self.get_cfg_share_dir("outputs_dir")) or "").strip(),
             "smb_user": str(self.config.get("smb_user") or self.config.get("smb_username") or "").strip(),
             "smb_pass": str(self.config.get("smb_pass") or self.config.get("smb_password") or ""),
             "desktop_shortcut": bool(self.config.get("desktop_shortcut", True)),
@@ -5129,9 +5401,7 @@ class HandBrakeWorkerApp:
         self.last_windows_settings_ack_ts = req_ts
 
         prev_mode = self.get_autostart_mode()
-        mode = str(pend.get("autostart_mode") or prev_mode or "off").strip().lower()
-        if mode not in ("off", "after_login", "before_login"):
-            mode = "off"
+        mode = _safe_autostart_mode(pend.get("autostart_mode") or prev_mode or "off")
         force_repair = bool(pend.get("force_task_repair"))
         desk_lnk = bool(pend.get("desktop_shortcut", self.config.get("desktop_shortcut", True)))
         smenu_lnk = bool(pend.get("start_menu_shortcut", self.config.get("start_menu_shortcut", True)))
@@ -5256,9 +5526,7 @@ class HandBrakeWorkerApp:
         self.reset_options_autohide_timer()
         st_val = bool(getattr(self, "_start_tray_val", self.config.get("start_in_tray", False)))
         sp_val = bool(getattr(self, "_skip_prompt_val", self.config.get("skip_tray_prompt", False)))
-        am_val = str(getattr(self, "_autostart_mode_val", self.get_autostart_mode()) or "off")
-        if am_val not in ("off", "after_login", "before_login"):
-            am_val = "off"
+        am_val = _safe_autostart_mode(getattr(self, "_autostart_mode_val", self.get_autostart_mode()) or "off")
         self.config["start_in_tray"] = st_val
         self.config["tray_minimize"] = st_val
         self.config["skip_tray_prompt"] = sp_val
@@ -5429,11 +5697,27 @@ class HandBrakeWorkerApp:
         ttk.Button(btn_row, text=wc.T('w_hide_system_tray'), style="Primary.TButton", command=_confirm_hide).pack(side=tk.LEFT)
         ttk.Button(btn_row, text=wc.T('w_quit_worker'), image=self.icons["stop"], compound=tk.LEFT, style="Danger.TButton", command=_quit_now).pack(side=tk.RIGHT)
 
+    def get_cfg_share_dir(self, key: str) -> str:
+        """Cesta přesně podle nastavení (zobrazuje se v okně a ukládá do config.json)."""
+        return wc.normalize_win_share_path(self.config.get(key)).rstrip("\\/")
+
+    def _apply_smb_alias(self, p: str) -> str:
+        """Pokud se worker kvůli síťovým diskům uživatele připojil k NASu pod jiným názvem, použije ho i pro soubory."""
+        amap = getattr(self, "_smb_alias", None)
+        if not p or not amap:
+            return p
+        host, share = _unc_host_share(p)
+        if not host:
+            return p
+        root = f"\\\\{host}\\{share}"
+        alias = amap.get(root.lower())
+        return (alias + p[len(root):]) if alias else p
+
     def get_inputs_dir(self) -> str:
-        return wc.normalize_win_share_path(self.config.get("inputs_dir")).rstrip("\\/")
+        return self._apply_smb_alias(self.get_cfg_share_dir("inputs_dir"))
 
     def get_outputs_dir(self) -> str:
-        return wc.normalize_win_share_path(self.config.get("outputs_dir")).rstrip("\\/")
+        return self._apply_smb_alias(self.get_cfg_share_dir("outputs_dir"))
 
     def _probe_manager_reachable(self, url_str: str, timeout: float = 1.5) -> bool:
         u = wc.sanitize_manager_url(url_str)
@@ -5510,44 +5794,110 @@ class HandBrakeWorkerApp:
                 pass
         self.ensure_smb_shares_connected(log_events=False)
 
+    def _smb_alt_hosts_cached(self, host: str) -> list:
+        now = time.time()
+        ent = self._smb_alt_cache.get(host.lower())
+        if ent and now - ent[0] < 600:
+            return ent[1]
+        alts = _smb_alternate_hosts(host)
+        self._smb_alt_cache[host.lower()] = (now, alts)
+        return alts
+
+    def _smb_log_once(self, key: str, msg: str, log_events: bool):
+        if log_events and key not in self._smb_alias_logged:
+            self._smb_alias_logged.add(key)
+            try:
+                self.log(msg)
+            except Exception:
+                pass
+
     def ensure_smb_shares_connected(self, log_events: bool = True):
         smb_u = str(self.config.get("smb_user") or self.config.get("smb_username") or "").strip()
         smb_p = str(self.config.get("smb_pass") or self.config.get("smb_password") or "")
         if not smb_u or not smb_p:
             return
-        roots = set()
-        for raw_p in (self.get_inputs_dir(), self.get_outputs_dir()):
-            p = str(raw_p or "").strip().replace("/", "\\")
-            if p.startswith("\\\\"):
-                pts = [x for x in p.lstrip("\\").split("\\") if x]
-                if len(pts) >= 2:
-                    roots.add(f"\\\\{pts[0]}\\{pts[1]}")
+        roots = {}
+        for raw_p in (self.get_cfg_share_dir("inputs_dir"), self.get_cfg_share_dir("outputs_dir")):
+            host, share = _unc_host_share(raw_p)
+            if host:
+                roots[f"\\\\{host}\\{share}".lower()] = (f"\\\\{host}\\{share}", host, share)
         if not roots:
+            self._smb_alias.clear()
             return
         with self._smb_connect_lock:
-            for share_root in sorted(roots):
+            for key, (share_root, host, share) in sorted(roots.items()):
+                # už připojeno pod náhradním názvem → hotovo
+                alias = self._smb_alias.get(key)
+                if alias and os.path.isdir(alias):
+                    continue
+                self._smb_alias.pop(key, None)
+                # složka je už dostupná (např. přes síťový disk uživatele na stejný NAS) → nic nepřipojovat
                 if os.path.isdir(share_root):
                     self._smb_last_err.pop(share_root, None)
                     continue
-                rc = _connect_unc_share_win32(share_root, smb_u, smb_p)
-                if rc in (0, 85) or os.path.isdir(share_root):
-                    prev_err = self._smb_last_err.pop(share_root, None)
-                    if log_events and (prev_err is not None or self.is_bg_boot):
-                        try:
-                            self.log(wc.T("w_smb_connected", share_root))
-                        except Exception:
-                            pass
+                # Síťové disky uživatele na stejný název serveru s jiným (nebo neznámým) účtem: kdyby se worker připojil
+                # tímto názvem jako první, Windows by po přihlášení disky uživatele neobnovil (chyba 1219 / 85).
+                # Proto rovnou zkusit jiný název téhož NASu a spojení uživatele nikdy neodpojovat.
+                drives = _windows_mapped_drives()
+                busy_hosts = {h.lower() for (_, h, u) in drives if _smb_user_short(u) != _smb_user_short(smb_u)}
+                user_on_host = any(h.lower() == host.lower() for (_, h, _u) in drives)
+                if host.lower() not in busy_hosts:
+                    rc = _connect_unc_share_win32(share_root, smb_u, smb_p, allow_reset=not user_on_host)
+                    if rc in (0, 85) or os.path.isdir(share_root):
+                        prev_err = self._smb_last_err.pop(share_root, None)
+                        if log_events and (prev_err is not None or self.is_bg_boot):
+                            try:
+                                self.log(wc.T("w_smb_connected", share_root))
+                            except Exception:
+                                pass
+                        continue
+                    if rc != 1219:
+                        if log_events and self._smb_last_err.get(share_root) != rc:
+                            self._smb_last_err[share_root] = rc
+                            try:
+                                self.log(wc.T("w_smb_connect_failed", share_root, rc))
+                            except Exception:
+                                pass
+                        continue
+                # Konflikt (čekaný podle síťových disků, nebo chyba 1219): připojit se k témuž NASu pod jiným názvem.
+                used = None
+                for alt in self._smb_alt_hosts_cached(host):
+                    if alt.lower() in busy_hosts:
+                        continue
+                    alt_root = f"\\\\{alt}\\{share}"
+                    if os.path.isdir(alt_root) or _connect_unc_share_win32(alt_root, smb_u, smb_p, allow_reset=False) in (0, 85) or os.path.isdir(alt_root):
+                        used = alt_root
+                        break
+                if used:
+                    self._smb_alias[key] = used
+                    self._smb_last_err.pop(share_root, None)
+                    self._smb_log_once("alias:" + key + ">" + used.lower(), wc.T("w_smb_alias_used", share_root, used), log_events)
                 else:
-                    if log_events and self._smb_last_err.get(share_root) != rc:
-                        self._smb_last_err[share_root] = rc
-                        try:
-                            self.log(wc.T("w_smb_connect_failed", share_root, rc))
-                        except Exception:
-                            pass
+                    self._smb_log_once("noalias:" + key, wc.T("w_smb_alias_none", share_root), log_events)
 
     def is_http_relay_active(self) -> bool:
         cfg = getattr(self, "config", {}) or {}
         return bool(cfg.get("http_relay_enabled") or cfg.get("use_http_relay") or cfg.get("relay_mode"))
+
+    def storage_mode(self) -> str:
+        """Stav úložiště pro okno a ikonu:
+        'ok'      – složky na NASu dostupné přímo (R/W OK),
+        'relay'   – úlohy jedou přes HTTP relay Manageru: zapnutý v nastavení, worker nemá zadané složky NASu,
+                    nebo na relay přepnul Manager. Není to chyba (vzdálené PC, PC bez přístupu k NASu) → modrá, bez [!],
+        'problem' – složky NASu jsou zadané, ale nejsou dostupné (špatná cesta / účet / NAS) – úlohy sice jedou přes
+                    relay, ale uživatel chtěl přímý přístup → oranžové upozornění,
+        'unknown' – kontrola ještě neproběhla."""
+        hs = getattr(self, "handshake_state", {}) or {}
+        if not hs.get("verified"):
+            return "unknown"
+        if self.is_storage_ok():
+            return "ok"
+        if self.is_http_relay_active():
+            return "relay"
+        paths_set = bool(self.get_cfg_share_dir("inputs_dir") or self.get_cfg_share_dir("outputs_dir"))
+        if not hs.get("error") or not paths_set:
+            return "relay"
+        return "problem"
 
     def is_storage_ok(self) -> bool:
         hs = getattr(self, "handshake_state", {}) or {}
@@ -6505,17 +6855,15 @@ class HandBrakeWorkerApp:
                 if getattr(self, "needs_manager_url_setup", False) or getattr(self, "url_setup_banner_visible", False):
                     self.needs_manager_url_setup = False
                     self.show_url_setup_banner(False)
-                hs = getattr(self, "handshake_state", {}) or {}
-                storage_ok = self.is_storage_ok()
-                relay_active = self.is_http_relay_active()
-
-                if hs.get("verified") and not storage_ok and relay_active:
+                st_mode = self.storage_mode()
+                # HTTP relay (zapnutý, bez složek NASu nebo zvolený Managerem) = modrý informativní stav, ne chyba (2.12.3)
+                if st_mode == "relay":
                     self.status_indicator.itemconfig(self.status_circle, fill="#38bdf8")
                     self.status_label.config(text=wc.T('w_online_relay'), foreground="#38bdf8")
-                elif hs.get("verified") and not storage_ok and not relay_active:
+                elif st_mode == "problem":
                     self.status_indicator.itemconfig(self.status_circle, fill="#f59e0b")
                     self.status_label.config(text=wc.T('w_manager_online_storage_unreachable'), foreground="#f59e0b")
-                elif hs.get("verified") and storage_ok:
+                elif st_mode == "ok":
                     self.status_indicator.itemconfig(self.status_circle, fill="#10b981")
                     self.status_label.config(text=wc.T('w_online_handshake_rw_ok'), foreground="#10b981")
                 else:
@@ -6708,12 +7056,11 @@ class HandBrakeWorkerApp:
                     else:
                         self.config[k] = v
                 if self.config.get("autostart_mode") not in ("off", "after_login", "before_login"):
-                    if self.config.get("run_before_login"):
-                        self.config["autostart_mode"] = "before_login"
-                    elif self.config.get("run_on_startup"):
+                    if self.config.get("run_before_login") or self.config.get("run_on_startup"):
                         self.config["autostart_mode"] = "after_login"
                     else:
                         self.config["autostart_mode"] = "off"
+                self.config["autostart_mode"] = _safe_autostart_mode(self.config["autostart_mode"])
                 self.config["run_on_startup"] = (self.config["autostart_mode"] == "after_login")
                 self.config["run_before_login"] = (self.config["autostart_mode"] == "before_login")
                 _su = str(self.config.get("smb_user") or self.config.get("smb_username") or "").strip()
@@ -6783,8 +7130,7 @@ class HandBrakeWorkerApp:
         self.config["tray_minimize"] = self._start_tray_val
         self.config["skip_tray_prompt"] = self._skip_prompt_val
         if hasattr(self, "autostart_mode_var"):
-            m = self.autostart_mode_var.get()
-            self._autostart_mode_val = m if m in ("off", "after_login", "before_login") else "off"
+            self._autostart_mode_val = _safe_autostart_mode(self.autostart_mode_var.get())
             self.config["autostart_mode"] = self._autostart_mode_val
             self.config["run_on_startup"] = (self.config["autostart_mode"] == "after_login")
             self.config["run_before_login"] = (self.config["autostart_mode"] == "before_login")

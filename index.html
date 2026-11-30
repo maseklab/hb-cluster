@@ -1692,7 +1692,7 @@ Core UI Architecture:
               <span v-else class="bg-emerald-950/80 border border-emerald-700 text-emerald-300 text-[11px] font-mono font-bold px-2.5 py-1 rounded-lg">{{ t('wrk_win_sync_ok') }}</span>
             </div>
 
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               <button type="button" @click="getWorkerWinDraft(w).autostart_mode = 'off'"
                       :class="getWorkerWinDraft(w).autostart_mode === 'off' ? 'bg-sky-950/70 border-sky-400 text-white ring-1 ring-sky-400/50' : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700'"
                       class="border rounded-xl p-2.5 text-left cursor-pointer transition">
@@ -1713,7 +1713,9 @@ Core UI Architecture:
                 <div class="text-[11px] text-slate-400 mt-1 leading-snug">{{ t('autostart_after_login_desc') }}</div>
               </button>
 
-              <button type="button" @click="winCapBlocked(w, 'before_login') || (getWorkerWinDraft(w).autostart_mode = 'before_login')" :disabled="winCapBlocked(w, 'before_login')"
+              <!-- DOČASNĚ VYPNUTO (2.12.3): režim „před přihlášením“ běžel jako naplánovaná úloha Windows typu S4U; známá chyba Windows
+                   (DPAPI + S4U) při ní maže uživatelům uložená hesla – odhlášené aplikace, nefunkční síťové disky. Vrátit až s náhradou bez S4U (CLAUDE.md 8.17). -->
+              <button v-if="false" type="button" @click="winCapBlocked(w, 'before_login') || (getWorkerWinDraft(w).autostart_mode = 'before_login')" :disabled="winCapBlocked(w, 'before_login')"
                       :title="winCapBlocked(w, 'before_login') ? t('wrk_cap_before_login_no_admin') : ''"
                       :class="winCapBlocked(w, 'before_login') ? 'opacity-50 cursor-not-allowed bg-slate-900/80 border-slate-800 text-slate-400' : getWorkerWinDraft(w).autostart_mode === 'before_login' ? 'bg-sky-950/70 border-sky-400 text-white ring-1 ring-sky-400/50' : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700'"
                       class="border rounded-xl p-2.5 text-left cursor-pointer transition">
@@ -1726,6 +1728,8 @@ Core UI Architecture:
                 <div v-if="winCapBlocked(w, 'before_login')" class="text-[11px] text-amber-300 mt-1 leading-snug">{{ t('wrk_cap_before_login_no_admin') }}</div>
               </button>
             </div>
+            <!-- Worker starší verze ještě hlásí „před přihlášením“ → vysvětlit, proč zmizelo (po aktualizaci se sám přepne) -->
+            <div v-if="(w.windows_settings || {}).autostart_mode === 'before_login'" class="text-[11px] text-amber-200 bg-amber-950/40 border border-amber-700/70 rounded-lg px-3 py-2 leading-snug">{{ t('set_autostart_retired_note') }}</div>
             <div v-if="winAutostartAlert(w)"
                  :class="winAutostartAlert(w).level === 'info' ? 'text-sky-200 bg-sky-950/50 border-sky-700/70' : (winAutostartAlert(w).level === 'err' ? 'text-rose-200 bg-rose-950/40 border-rose-800/70' : 'text-amber-200 bg-amber-950/40 border-amber-700/70')"
                  class="text-[11px] border rounded-lg px-3 py-2 leading-snug flex flex-wrap items-center justify-between gap-2">
@@ -1737,7 +1741,8 @@ Core UI Architecture:
             </div>
             <div v-if="winPrivSummary(w)" class="text-[11px] text-slate-300 bg-slate-900/60 border border-slate-800 rounded-lg px-3 py-2 leading-snug">{{ winPrivSummary(w) }}</div>
 
-            <div v-if="getWorkerWinDraft(w).autostart_mode === 'before_login'" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-slate-900/70 border border-slate-800 rounded-xl p-3">
+            <!-- DOČASNĚ VYPNUTO (2.12.3): SMB údaje pro režim „před přihlášením“ (úloha S4U maže uživatelům uložená hesla) -->
+            <div v-if="false && getWorkerWinDraft(w).autostart_mode === 'before_login'" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-slate-900/70 border border-slate-800 rounded-xl p-3">
               <div>
                 <label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_win_smb_srv_lbl') }}</label>
                 <input type="text" v-model="getWorkerWinDraft(w).smb_server" placeholder="192.168.1.10" class="w-full hb-field font-mono">
@@ -3172,7 +3177,8 @@ Core UI Architecture:
                 <div class="text-[11px] text-slate-400 mt-0.5 leading-snug">{{ t('autostart_after_login_desc') }}</div>
               </div>
             </label>
-            <label @click="addWorkerModal.winAutostartMode = 'before_login'" :class="addWorkerModal.winAutostartMode === 'before_login' ? 'bg-sky-950/60 border-sky-500 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'" class="border rounded-xl p-2.5 flex items-start gap-3 cursor-pointer transition select-none">
+            <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CLAUDE.md 8.17 -->
+            <label v-if="false" @click="addWorkerModal.winAutostartMode = 'before_login'" :class="addWorkerModal.winAutostartMode === 'before_login' ? 'bg-sky-950/60 border-sky-500 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'" class="border rounded-xl p-2.5 flex items-start gap-3 cursor-pointer transition select-none">
               <input type="radio" name="win_autostart_mode" value="before_login" v-model="addWorkerModal.winAutostartMode" class="mt-0.5 text-sky-500 cursor-pointer">
               <div>
                 <div class="font-bold text-xs flex items-center gap-2 flex-wrap" :class="addWorkerModal.winAutostartMode === 'before_login' ? 'text-sky-300' : 'text-slate-200'"><span>{{ t('autostart_before_login_title') }}</span><span class="hb-beta">BETA</span></div>
@@ -3606,7 +3612,7 @@ Core UI Architecture:
               <span class="ico-box text-sky-400" v-html="ico('bolt', 'w-3.5 h-3.5')"></span>
               <span>{{ t('add_wrk_autostart_hdr') }}</span>
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button type="button" @click="addWorkerModal.winAutostartMode = 'off'"
                       :class="addWorkerModal.winAutostartMode === 'off' ? 'bg-sky-950/70 border-sky-400 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300'"
                       class="border rounded-lg p-2 text-left cursor-pointer transition text-[11px] font-bold">
@@ -3617,7 +3623,8 @@ Core UI Architecture:
                       class="border rounded-lg p-2 text-left cursor-pointer transition text-[11px] font-bold">
                 {{ t('wrk_win_mode_after') }}
               </button>
-              <button type="button" @click="addWorkerModal.winAutostartMode = 'before_login'"
+              <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CLAUDE.md 8.17 -->
+              <button v-if="false" type="button" @click="addWorkerModal.winAutostartMode = 'before_login'"
                       :class="addWorkerModal.winAutostartMode === 'before_login' ? 'bg-sky-950/70 border-sky-400 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300'"
                       class="border rounded-lg p-2 text-left cursor-pointer transition text-[11px] font-bold flex items-center justify-between gap-1.5 flex-wrap">
                 <span>{{ t('wrk_win_mode_before') }}</span>
