@@ -3,7 +3,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.13.0] - Unreleased
 ### Added
-- **ARM (arm64) support, part 1 – workers and tools:** workers report their processor architecture, and the Workers tab shows an *ARM64* badge on ARM workers. ARM workers get their own set of central tools (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip): an ARM worker in your cluster builds it automatically, and the x86 tools are never touched – an ARM worker can no longer replace them with versions your x86 workers cannot run. Settings → Tools shows the ARM builder; *build all* builds the x86 tools first and the ARM set right after. Docker images for ARM devices follow in the next step.
+- **ARM (arm64) support, part 1 – workers and tools:** workers report their processor architecture, and the Workers tab shows an *ARM64* badge on ARM workers. ARM workers get their own set of central tools (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip): an ARM worker in your cluster builds it automatically, and the x86 tools are never touched – an ARM worker can no longer replace them with versions your x86 workers cannot run. Settings → Tools shows the ARM builder; *build all* builds the x86 tools first and the ARM set right after.
+- **ARM (arm64) support, part 2 – Docker images:** `ghcr.io/maseklab/hb-manager` and `ghcr.io/maseklab/hb-worker` are now published for both x86-64 and ARM64 under the same tags (`:dev`, `:latest`, version); Docker picks the right one on each device, nothing changes in your compose files. The ARM worker image leaves out the Windows launcher build tools, so it is smaller. Not yet tested on a real ARM device.
 
 ## [2.12.3] - 2026-11-30
 ### Important
