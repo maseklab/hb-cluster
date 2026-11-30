@@ -6,6 +6,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **"Start before sign-in" on Windows workers is temporarily switched off.** It ran as a Windows scheduled task of the "S4U" type, and Windows has a known bug that deletes saved passwords while such a task exists: apps and browsers sign you out, and mapped network drives stop reconnecting after a restart. Workers that used it switch to "After sign-in" on their own after updating and remove the task (Windows asks for permission once). If you used this mode, sign in to your apps again and re-save your network drive password once; after that it stays. The mode will come back when there is a safe replacement.
 
 ### Fixed
+- **Windows worker icon:** no orange warning on the taskbar for a while after start-up or an update. The first storage check often runs before Windows finishes the network connection; a short delay and the HTTP relay fallback no longer count as a problem.
 - **Windows worker and your own network drives:** when you have drives mapped to the same NAS with a different account, the worker no longer blocks them after Windows sign-in. It connects to the NAS under another name (its IP address, or the NAS name found in the network) and never disconnects your own connections. If no other name is found, the log says exactly what to change.
 
 ## [2.12.2] - 2026-11-30

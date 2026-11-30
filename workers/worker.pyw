@@ -3425,6 +3425,7 @@ class HandBrakeWorkerApp:
         self._icon_refresh_lock = threading.Lock()
         self._icon_refresh_pending = False
         self._icon_refresh_force = False
+        self._icon_start_ts = time.time()   # krátké „rozkoukání“ po startu: první kontrola úložiště nesmí rozsvítit [!]
 
         apply_process_power_and_affinity(None, "FULL", hybrid_info=self.hybrid_cpu, custom_cores=self.custom_cores)
         self.update_sleep_prevention_state()
@@ -4537,7 +4538,16 @@ class HandBrakeWorkerApp:
 
         init_checked = bool(getattr(self, "_initial_conn_checked", False))
         hs = getattr(self, "handshake_state", {}) or {}
-        storage_failed = bool(hs.get("verified") and not (self.is_storage_ok() or self.is_http_relay_active()))
+        # Upozornění [!] jen při skutečném problému s úložištěm:
+        #  - „error“ = složky Inputs/Outputs nejsou dostupné nebo kontrola selhala (bez něj Manager jen přepnul na
+        #    HTTP relay – úlohy fungují, není důvod k varování),
+        #  - a ne v prvních 90 s po startu: první kontrola po startu / aktualizaci často proběhne dřív, než Windows
+        #    dokončí SMB připojení, a hned další projde (hlášení 2.12.1 a 2.12.3-dev.2 – ikona zbytečně svítila).
+        storage_failed = bool(
+            hs.get("verified") and hs.get("error")
+            and not (self.is_storage_ok() or self.is_http_relay_active())
+            and time.time() - getattr(self, "_icon_start_ts", 0) > 90
+        )
 
         if not init_checked and not self.is_online_state:
             # Při startu aplikace (dokud ještě neproběhl první test spojení s Managerem)
