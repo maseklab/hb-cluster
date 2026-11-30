@@ -4595,7 +4595,8 @@ class HandBrakeWorkerApp:
             held_cnt = len(self.held_jobs)
 
         act_cnt = len(act_list)
-        any_paused = any(d.get("user_paused") or d.get("disk_paused") for d in act_list)
+        user_paused = any(d.get("user_paused") for d in act_list)
+        disk_paused = any(d.get("disk_paused") for d in act_list)
         any_io = any((d.get("speed_mbps") or 0) > 0 and (d.get("fps_current") or 0) == 0 for d in act_list)
 
         init_checked = bool(getattr(self, "_initial_conn_checked", False))
@@ -4623,7 +4624,16 @@ class HandBrakeWorkerApp:
             bg_h, brd_h, sym = "#d97706", "#fde68a", "!"
             dot_h = wc.TITLE_DOT_COLORS["paused"]
             st_tip = wc.T('w_manager_online_storage_unreachable')
-        elif any_paused or held_cnt > 0 or not self.accept_jobs:
+        # Pauza převodu a vypnutý příjem úloh jsou dvě různé věci (2.12.3, dotaz autora – dřív obojí stejná oranžová „1“):
+        #  - pozastavený převod (tlačítko ⏸) = oranžový odznak se symbolem pauzy (‖), převod opravdu stojí,
+        #  - čekání na místo na disku / na odeslání výsledku = oranžový s počtem úloh,
+        #  - vypnutý příjem úloh, ale převod běží dál = zelený s počtem (práce pokračuje), v popisku poznámka,
+        #  - vypnutý příjem a nic neběží = oranžový symbol pauzy (worker nic nedělá a nic nového nevezme).
+        elif user_paused:
+            bg_h, brd_h, sym = "#d97706", "#fde68a", "I"
+            dot_h = wc.TITLE_DOT_COLORS["paused"]
+            st_tip = wc.T('logo_st_warn_paused')
+        elif disk_paused or held_cnt > 0:
             bg_h, brd_h = "#d97706", "#fde68a"
             sym = wc.tray_symbol_for_count(act_cnt) or "I"
             dot_h = wc.TITLE_DOT_COLORS["paused"]
@@ -4633,6 +4643,12 @@ class HandBrakeWorkerApp:
             sym = "↓" if (any_io and act_cnt == 1) else wc.tray_symbol_for_count(act_cnt)
             dot_h = wc.TITLE_DOT_COLORS["ok"]
             st_tip = wc.T('w_active', act_cnt)
+            if not self.accept_jobs:
+                st_tip = f"{st_tip} · {wc.T('logo_st_warn_intake')}"
+        elif not self.accept_jobs:
+            bg_h, brd_h, sym = "#d97706", "#fde68a", "I"
+            dot_h = wc.TITLE_DOT_COLORS["paused"]
+            st_tip = wc.T('logo_st_warn_intake')
         else:
             bg_h, brd_h, sym = "#0b1626", "#22d3ee", "HBW"
             dot_h = wc.TITLE_DOT_COLORS["ok"]
@@ -4640,7 +4656,7 @@ class HandBrakeWorkerApp:
 
         w_name = self.config.get("worker_name", "Worker")
         tip_full = f"HB Worker [{w_name}] v{CURRENT_VERSION} — {st_tip}"
-        sig = (bg_h, brd_h, sym, dot_h)
+        sig = (bg_h, brd_h, sym, dot_h, st_tip)
         sig_changed = force or (sig != getattr(self, "_last_win_icon_sig", None))
 
         if hasattr(self, "tray_icon") and self.tray_icon:
