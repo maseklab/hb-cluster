@@ -1647,8 +1647,8 @@ def _build_windows_package_response(
         manager_url = f"{scheme}://{host_hdr}"
     manager_url = manager_url.rstrip("/")
 
-    in_d = mc.sanitize_path(eff_in if eff_in != "" else mc.AppState.win_default_inputs_dir)
-    out_d = mc.sanitize_path(eff_out if eff_out != "" else mc.AppState.win_default_outputs_dir)
+    in_d = mc.normalize_win_share_path(eff_in if eff_in != "" else mc.AppState.win_default_inputs_dir)
+    out_d = mc.normalize_win_share_path(eff_out if eff_out != "" else mc.AppState.win_default_outputs_dir)
     tmp_d = mc.sanitize_path(eff_tmp)
     smb_u = (smb_username if smb_username != "" else mc.AppState.smb_username) or ""
     smb_p = (smb_password if smb_password not in ("", mc.SECRET_MASK) else mc.AppState.smb_password) or ""
@@ -1905,7 +1905,10 @@ def api_v2_test_smb_and_save(req: V2SmbTestSaveRequest):
         if fld == "smb_password" and val == mc.SECRET_MASK:
             continue   # UI poslalo masku -> heslo se nemění
         if val is not None:
-            cleaned = mc.sanitize_path(val) if fld.endswith("_dir") else str(val).strip()
+            if fld.startswith("win_"):
+                cleaned = mc.normalize_win_share_path(val)   # NAS\Video -> \\NAS\Video
+            else:
+                cleaned = mc.sanitize_path(val) if fld.endswith("_dir") else str(val).strip()
             setattr(mc.AppState, fld, cleaned)
     mc.save_manager_config()
 
@@ -4916,7 +4919,10 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     if pk == "smb_password" and req.settings.get(pk) == mc.SECRET_MASK:
                         continue   # maska z UI -> heslo zůstává
                     if pk in req.settings and req.settings[pk] is not None:
-                        val_p = mc.sanitize_path(req.settings[pk]) if pk.endswith("_dir") else str(req.settings[pk]).strip()
+                        if pk.startswith("win_"):
+                            val_p = mc.normalize_win_share_path(req.settings[pk])   # NAS\Video -> \\NAS\Video
+                        else:
+                            val_p = mc.sanitize_path(req.settings[pk]) if pk.endswith("_dir") else str(req.settings[pk]).strip()
                         setattr(mc.AppState, pk, val_p)
                 mc.save_manager_config()
 

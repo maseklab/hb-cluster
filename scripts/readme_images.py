@@ -47,7 +47,7 @@ DIAGRAM_TEXT = {
         "mgr_nas": "mount · HTTP relay",
         "mgr_nas2": "for workers without NAS access",
         "win_nas": "SMB",
-        "lin_nas": "mount",
+        "lin_nas": "NFS / SMB",
     },
     "cs": {
         "file": "how-it-works.cs.png",
@@ -65,7 +65,7 @@ DIAGRAM_TEXT = {
         "mgr_nas": "mount · HTTP relay",
         "mgr_nas2": "pro workery bez přístupu k NASu",
         "win_nas": "SMB",
-        "lin_nas": "mount",
+        "lin_nas": "NFS / SMB",
     },
 }
 
@@ -133,7 +133,7 @@ svg{{position:absolute;inset:0}}
 <div class="lbl" style="left:990px;top:229px">{t['mgr_nas']}</div>
 <div class="lbl sm" style="left:990px;top:271px">{t['mgr_nas2']}</div>
 <div class="lbl" style="left:1203px;top:128px">{t['win_nas']}</div>
-<div class="lbl" style="left:1207px;top:372px">{t['lin_nas']}</div>
+<div class="lbl" style="left:1240px;top:362px">{t['lin_nas']}</div>
 <div class="box" style="left:1225px;top:160px;width:185px;height:180px;padding-left:26px">
   <div><div class="ttl">NAS</div><div class="sub">{t['nas_sub']}</div></div></div>
 </div></body></html>"""

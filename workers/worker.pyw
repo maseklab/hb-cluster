@@ -3274,6 +3274,11 @@ class HandBrakeWorkerApp:
         self._win_hicon_small = None
         self._win_hicon_big = None
         self._last_win_icon_sig = None
+        # Ikony okna a traye kreslí jen hlavní Tk vlákno; volání z vedlejších vláken se slučují (viz refresh_tray_and_window_icon).
+        self._ui_thread = threading.current_thread()
+        self._icon_refresh_lock = threading.Lock()
+        self._icon_refresh_pending = False
+        self._icon_refresh_force = False
 
         apply_process_power_and_affinity(None, "FULL", hybrid_info=self.hybrid_cpu, custom_cores=self.custom_cores)
         self.update_sleep_prevention_state()
@@ -4348,6 +4353,28 @@ class HandBrakeWorkerApp:
             self.opts_btn.config(text=wc.T('w_options'))
 
     def refresh_tray_and_window_icon(self, force: bool = False):
+        # Kreslí se výhradně v hlavním vlákně a stav se čte až v okamžiku kreslení. Dřív si každé vlákno spočítalo
+        # stav samo a poslalo hotové barvy přes root.after(0) – starší „červený“ snímek pak mohl přepsat novější
+        # zelený a velká ikona na hlavním panelu Windows 11 zůstala viset na [!] (hlášení 2.12.1).
+        if threading.current_thread() is not getattr(self, "_ui_thread", threading.current_thread()):
+            lk = getattr(self, "_icon_refresh_lock", None)
+            if lk is None:
+                return
+            with lk:
+                self._icon_refresh_force = bool(self._icon_refresh_force or force)
+                if self._icon_refresh_pending:
+                    return
+                self._icon_refresh_pending = True
+
+            def _run_icon_refresh():
+                with lk:
+                    f = self._icon_refresh_force
+                    self._icon_refresh_pending = False
+                    self._icon_refresh_force = False
+                self.refresh_tray_and_window_icon(force=f)
+            self.run_in_main_thread(_run_icon_refresh)
+            return
+
         with self.jobs_lock:
             act_list = list(self.active_jobs.values())
         with self.held_lock:
@@ -4367,10 +4394,16 @@ class HandBrakeWorkerApp:
             bg_h, brd_h, sym = "#0b1626", "#22d3ee", "HBW"
             dot_h = wc.TITLE_DOT_COLORS["ok"]
             st_tip = wc.T('w_ready_awaiting_manager')
-        elif not self.is_online_state or storage_failed:
+        elif not self.is_online_state:
             bg_h, brd_h, sym = "#e11d48", "#fda4af", "!"
             dot_h = wc.TITLE_DOT_COLORS["offline"]
-            st_tip = wc.T('w_offline') if not self.is_online_state else wc.T('w_manager_online_storage_unreachable')
+            st_tip = wc.T('w_offline')
+        elif storage_failed:
+            # Manager je online, jen úložiště ještě neprošlo (často jen první krátký pokus po startu / aktualizaci).
+            # Stejně jako stavový řádek v okně: oranžové upozornění, ne červená chyba.
+            bg_h, brd_h, sym = "#d97706", "#fde68a", "!"
+            dot_h = wc.TITLE_DOT_COLORS["paused"]
+            st_tip = wc.T('w_manager_online_storage_unreachable')
         elif any_paused or held_cnt > 0 or not self.accept_jobs:
             bg_h, brd_h = "#d97706", "#fde68a"
             sym = wc.tray_symbol_for_count(act_cnt) or "I"
@@ -4439,6 +4472,19 @@ class HandBrakeWorkerApp:
                                         u32.SendMessageW(hw, 0x0080, 0, new_sm)  # WM_SETICON, ICON_SMALL
                                     if new_lg:
                                         u32.SendMessageW(hw, 0x0080, 1, new_lg)  # WM_SETICON, ICON_BIG
+                            # Hlavní panel Windows 11 si po obnovení okna z traye někdy vezme ikonu třídy okna
+                            # místo ikony okna → nastavit stejnou ikonu i třídě (GCLP_HICON / GCLP_HICONSM).
+                            if hwnd_parent:
+                                try:
+                                    _scl = getattr(u32, "SetClassLongPtrW", None) or u32.SetClassLongW
+                                    _scl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+                                    _scl.restype = ctypes.c_void_p
+                                    if new_lg:
+                                        _scl(hwnd_parent, -14, new_lg)   # GCLP_HICON
+                                    if new_sm:
+                                        _scl(hwnd_parent, -34, new_sm)   # GCLP_HICONSM
+                                except Exception:
+                                    pass
                             old_sm = getattr(self, "_win_hicon_small", None)
                             old_lg = getattr(self, "_win_hicon_big", None)
                             self._win_hicon_small = new_sm
@@ -4451,7 +4497,7 @@ class HandBrakeWorkerApp:
                                 u32.DestroyIcon(old_lg)
                     except Exception:
                         pass
-                self.run_in_main_thread(_set_win_ico, png_b64)
+                _set_win_ico(png_b64)   # už jsme v hlavním vlákně (viz začátek funkce)
 
     def _populate_main_lang_menu(self):
         if not hasattr(self, "lang_menu") or not self.lang_menu:
@@ -5252,6 +5298,10 @@ class HandBrakeWorkerApp:
         self.root.lift()
         self.root.focus_force()
         apply_windows_dark_titlebar(self.root)
+        # Windows 11 drží po skrytí do traye starou velkou ikonu v mezipaměti hlavního panelu → znovu nastavit
+        # hned a ještě jednou po chvíli (až Explorer tlačítko okna znovu vytvoří).
+        self.refresh_tray_and_window_icon(force=True)
+        self.root.after(400, lambda: self.refresh_tray_and_window_icon(force=True))
 
     def get_current_window_state_for_ota(self) -> str:
         # Thread-safe: nevolá self.root.state() z worker_loop vlákna.
@@ -5380,10 +5430,10 @@ class HandBrakeWorkerApp:
         ttk.Button(btn_row, text=wc.T('w_quit_worker'), image=self.icons["stop"], compound=tk.LEFT, style="Danger.TButton", command=_quit_now).pack(side=tk.RIGHT)
 
     def get_inputs_dir(self) -> str:
-        return (self.config.get("inputs_dir") or "").rstrip("\\/")
+        return wc.normalize_win_share_path(self.config.get("inputs_dir")).rstrip("\\/")
 
     def get_outputs_dir(self) -> str:
-        return (self.config.get("outputs_dir") or "").rstrip("\\/")
+        return wc.normalize_win_share_path(self.config.get("outputs_dir")).rstrip("\\/")
 
     def _probe_manager_reachable(self, url_str: str, timeout: float = 1.5) -> bool:
         u = wc.sanitize_manager_url(url_str)
@@ -6714,8 +6764,8 @@ class HandBrakeWorkerApp:
             wc.set_worker_identity(name=self.config["worker_name"])
         except Exception:
             pass
-        self.config["inputs_dir"] = wc.sanitize_path(self.in_var.get())
-        self.config["outputs_dir"] = wc.sanitize_path(self.out_var.get())
+        self.config["inputs_dir"] = wc.normalize_win_share_path(self.in_var.get())   # NAS\Video -> \\NAS\Video
+        self.config["outputs_dir"] = wc.normalize_win_share_path(self.out_var.get())
         self.url_var.set(mgr_u)
         self.name_var.set(self.config["worker_name"])
         self.in_var.set(self.config["inputs_dir"])
