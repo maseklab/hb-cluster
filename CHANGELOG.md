@@ -3,7 +3,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.13.0] - Unreleased
 ### Added
-- **Groundwork for ARM (arm64) support:** workers now report their processor architecture, and the Workers tab shows an *ARM64* badge on workers that are not x86-64. The Manager's central tools (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip) are still built for x86-64 only, so an ARM worker uses its own system tools and is never chosen to build tools for the cluster – it could otherwise replace them with versions your x86 workers cannot run. ARM images and a separate tool set for ARM workers follow in the next steps.
+- **ARM (arm64) support, part 1 – workers and tools:** workers report their processor architecture, and the Workers tab shows an *ARM64* badge on ARM workers. ARM workers get their own set of central tools (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip): an ARM worker in your cluster builds it automatically, and the x86 tools are never touched – an ARM worker can no longer replace them with versions your x86 workers cannot run. Settings → Tools shows the ARM builder; *build all* builds the x86 tools first and the ARM set right after. Docker images for ARM devices follow in the next step.
 
 ## [2.12.3] - 2026-11-30
 ### Important

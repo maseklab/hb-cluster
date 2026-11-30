@@ -428,10 +428,12 @@ def ensure_worker_core_module():
 ensure_worker_core_module()
 import worker_core as wc
 
-# Architektura procesoru (podpora ARM, 2.13.0 krok 1): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
-# Centrální nástroje Manageru (sada "linux") jsou zatím jen pro amd64 – jiná architektura je
-# nestahuje (nešly by spustit) a nikdy je nestaví (nesmí přepsat sadu pro x86 workery).
+# Architektura procesoru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
+# Centrální nástroje Manageru jsou ve dvou sadách: "linux" (x86-64) a "linux_arm64" (ARM).
+# Worker stahuje a staví jen sadu své architektury; jiná architektura (např. 32bitový ARM) sadu nemá
+# a používá systémové balíčky (apt).
 WORKER_ARCH = wc.normalize_cpu_arch()
+WORKER_LINUX_SET = {"amd64": "linux", "arm64": "linux_arm64"}.get(WORKER_ARCH, "")
 _arch_skip_logged = False
 
 if not SELFTEST:
@@ -898,6 +900,12 @@ def btbn_fallback_candidates():
     return out
 
 
+def btbn_arm64_url(linux64_url: str) -> str:
+    """Archiv téže větve FFmpeg pro 64bitový ARM (podpora ARM, 2.13.0): BtbN pojmenovává cíl
+    "linuxarm64" místo "linux64", jinak je název stejný (ffmpeg-n8.0-latest-linuxarm64-gpl-8.0.tar.xz)."""
+    return str(linux64_url or "").replace("-linux64-", "-linuxarm64-")
+
+
 def _url_exists(url: str, hdrs: dict):
     """True = existuje, False = neexistuje (404 apod.), None = síťová chyba (nemá smysl dál sondovat)."""
     try:
@@ -1062,15 +1070,12 @@ def sync_and_resolve_hb_binary(allow_hb_update=True):
                     except Exception:
                         pass
 
-                # Sada "linux" na Manageru je pro x86-64 (amd64). Jiná architektura (ARM) ji nestahuje
-                # a používá systémové balíčky (apt), dokud Manager nebude mít sadu pro její architekturu.
-                if WORKER_ARCH == "amd64":
-                    lin_b = (inf.get("binaries") or {}).get("linux") or {}
-                else:
-                    lin_b = {}
-                    if not _arch_skip_logged:
-                        _arch_skip_logged = True
-                        log(wc.T('w_arch_central_tools_skipped', WORKER_ARCH))
+                # Sada podle architektury: "linux" (x86-64) / "linux_arm64" (ARM). Starší Manager sadu
+                # "linux_arm64" nezná -> ARM worker nic nestáhne a jede na systémových balíčcích (apt).
+                lin_b = ((inf.get("binaries") or {}).get(WORKER_LINUX_SET) or {}) if WORKER_LINUX_SET else {}
+                if not WORKER_LINUX_SET and not _arch_skip_logged:
+                    _arch_skip_logged = True
+                    log(wc.T('w_arch_central_tools_skipped', WORKER_ARCH))
                 t_map = [
                     ("hbcli", CUSTOM_HB_PATH, MARKER_HB_MANAGER, "HandBrakeCLI"),
                     ("ffmpeg", CUSTOM_FFMPEG_PATH, MARKER_FFMPEG_MANAGER, "ffmpeg"),
@@ -1087,7 +1092,7 @@ def sync_and_resolve_hb_binary(allow_hb_update=True):
                     if ti.get("available") and r_md5:
                         if wc.compute_file_md5(c_path) != r_md5:
                             log(wc.T('w_downloading_central_binary_bin', lbl, f"{ti.get('size', 0) / (1024 * 1024):.1f}"))
-                            dl = api_request("GET", f"{MANAGER_URL}/api/update/binaries/linux/{tk}", timeout=90)
+                            dl = api_request("GET", f"{MANAGER_URL}/api/update/binaries/{WORKER_LINUX_SET}/{tk}", timeout=90)
                             if dl.status_code == 200 and len(dl.content) > 10000:
                                 got_md5 = hashlib.md5(dl.content).hexdigest()
                                 if got_md5 != r_md5:
@@ -2330,16 +2335,22 @@ def process_system_build_job_thread(job_id: int, payload: dict):
             pass
         return
 
-    # Pojistka (podpora ARM, 2.13.0 krok 1): sestavené nástroje se nahrávají do sady "linux" = x86-64.
-    # Worker jiné architektury (ARM) by je přepsal nástroji, které x86 workery nespustí → odmítnout.
-    # Nový Manager takovému workeru stavbu nepřidělí; tohle chrání i proti staršímu Manageru.
-    if WORKER_ARCH != "amd64":
-        log(wc.T('w_sysbuild_arch_refused', WORKER_ARCH))
+    # Pojistka (podpora ARM, 2.13.0): sestavení je pro jednu architekturu (payload["build_arch"], starší
+    # Manager ho neposílá = amd64). Nástroje jdou do sady této architektury – worker jiné architektury by
+    # sadu naplnil nástroji, které ostatní workery nespustí → odmítnout (Manager takovou stavbu nepřidělí,
+    # tohle chrání i proti staršímu Manageru).
+    b_arch = wc.normalize_cpu_arch(payload.get("build_arch") or "amd64")
+    if b_arch != WORKER_ARCH or not WORKER_LINUX_SET:
+        log(wc.T('w_sysbuild_arch_refused', WORKER_ARCH, b_arch))
         try:
-            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": f"SYSTEM_BUILD refused: worker architecture {WORKER_ARCH} (central Linux tools are amd64 only)", "version": CURRENT_VERSION}, timeout=10)
+            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": f"SYSTEM_BUILD refused: build for {b_arch}, worker architecture is {WORKER_ARCH}", "version": CURRENT_VERSION}, timeout=10)
         except Exception:
             pass
         return
+    LIN_T = WORKER_LINUX_SET          # "linux" (x86) nebo "linux_arm64" (ARM)
+    win_ok = (b_arch == "amd64")      # Windows nástroje a HBWorker.exe staví jen x86 worker
+    if not win_ok:
+        do_launcher = False
 
     with jobs_lock:
         prev_sb = active_jobs.get(job_id) or {}
@@ -2402,7 +2413,7 @@ def process_system_build_job_thread(job_id: int, payload: dict):
         if do_7z:
             update_system_job_step(
                 job_id, t0, 12.0,
-                wc.T('w_step_2_5_downloading', sz_v),
+                wc.T('w_step_2_5_downloading' if win_ok else 'w_step_2_5_downloading_arm', sz_v),
                 None
             )
             sz_nd = sz_v.replace(".", "")
@@ -2418,7 +2429,7 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                             with tf.extractfile(m) as sf, open(o_7zz, "wb") as df:
                                 shutil.copyfileobj(sf, df)
                             os.chmod(o_7zz, 0o755)
-                            _upload_or_note("linux", "7z", o_7zz, sz_v)
+                            _upload_or_note(LIN_T, "7z", o_7zz, sz_v)
                             found_7zz = True
                             break
                 if not found_7zz:
@@ -2427,23 +2438,24 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                 log(f"[SYSTEM-BUILD] Linux 7-Zip warning: {e}")
                 build_errors.append(f"linux/7z: {e}")
 
-            w_sfx = os.path.join(b_dir, f"7z{sz_nd}-x64.exe")
-            e_dir = os.path.join(b_dir, "win_7z_ext")
-            os.makedirs(e_dir, exist_ok=True)
-            sz_t = os.path.join(b_dir, "7zz") if os.path.isfile(os.path.join(b_dir, "7zz")) else "7z"
-            try:
-                download_file_resilient(f"https://github.com/ip7z/7zip/releases/download/{sz_v}/7z{sz_nd}-x64.exe", w_sfx, timeout_sec=90)
-                subprocess.run([sz_t, "e", "-y", w_sfx, f"-o{e_dir}", "7z.exe", "7z.dll"], capture_output=True, timeout=60)
-                c_exe = os.path.join(e_dir, "7z.exe")
-                c_dll = os.path.join(e_dir, "7z.dll")
-                if os.path.isfile(c_exe) and os.path.isfile(c_dll):
-                    _upload_or_note("windows", "7z", c_exe, sz_v)
-                    _upload_or_note("windows", "7z_dll", c_dll, sz_v)
-                else:
-                    build_errors.append("windows/7z extract missing 7z.exe or 7z.dll")
-            except Exception as e:
-                log(f"[SYSTEM-BUILD] Windows 7z.exe + 7z.dll warning: {e}")
-                build_errors.append(f"windows/7z: {e}")
+            if win_ok:
+                w_sfx = os.path.join(b_dir, f"7z{sz_nd}-x64.exe")
+                e_dir = os.path.join(b_dir, "win_7z_ext")
+                os.makedirs(e_dir, exist_ok=True)
+                sz_t = os.path.join(b_dir, "7zz") if os.path.isfile(os.path.join(b_dir, "7zz")) else "7z"
+                try:
+                    download_file_resilient(f"https://github.com/ip7z/7zip/releases/download/{sz_v}/7z{sz_nd}-x64.exe", w_sfx, timeout_sec=90)
+                    subprocess.run([sz_t, "e", "-y", w_sfx, f"-o{e_dir}", "7z.exe", "7z.dll"], capture_output=True, timeout=60)
+                    c_exe = os.path.join(e_dir, "7z.exe")
+                    c_dll = os.path.join(e_dir, "7z.dll")
+                    if os.path.isfile(c_exe) and os.path.isfile(c_dll):
+                        _upload_or_note("windows", "7z", c_exe, sz_v)
+                        _upload_or_note("windows", "7z_dll", c_dll, sz_v)
+                    else:
+                        build_errors.append("windows/7z extract missing 7z.exe or 7z.dll")
+                except Exception as e:
+                    log(f"[SYSTEM-BUILD] Windows 7z.exe + 7z.dll warning: {e}")
+                    build_errors.append(f"windows/7z: {e}")
 
         if do_mkv:
             update_system_job_step(
@@ -2454,42 +2466,50 @@ def process_system_build_job_thread(job_id: int, payload: dict):
             setup_official_mkvtoolnix_apt_repo()
             act_mkv = mkv_v
             for tk, sp in [("mkvmerge", "/usr/bin/mkvmerge"), ("mkvpropedit", "/usr/bin/mkvpropedit")]:
-                if os.path.isfile(sp) and os.path.isfile(sx_bin):
+                # ARM: staticx nemá pro ARM hotový balíček (pip ho kompiluje ze zdrojů) – když selže,
+                # nahraje se běžná (dynamicky linkovaná) binárka. Worker každou binárku před použitím
+                # vyzkouší; když mu chybí knihovny, použije systémový balíček (apt). Ověřit testem na ARM.
+                if os.path.isfile(sp) and (os.path.isfile(sx_bin) or not win_ok):
                     _, dv = test_ff_binary(sp)
                     if dv and dv != "OK":
                         act_mkv = dv
                     o_sx = os.path.join(b_dir, f"{tk}_static")
-                    subprocess.run([sx_bin, "--strip", sp, o_sx], capture_output=True, timeout=120)
+                    if os.path.isfile(sx_bin):
+                        subprocess.run([sx_bin, "--strip", sp, o_sx], capture_output=True, timeout=120)
                     if os.path.isfile(o_sx):
                         os.chmod(o_sx, 0o755)
-                        _upload_or_note("linux", tk, o_sx, act_mkv)
+                        _upload_or_note(LIN_T, tk, o_sx, act_mkv)
+                    elif not win_ok:
+                        log(f"[SYSTEM-BUILD] staticx not available on {WORKER_ARCH} - uploading the dynamically linked {tk} (workers test it and fall back to apt if libraries are missing).")
+                        _upload_or_note(LIN_T, tk, sp, act_mkv)
                     else:
                         build_errors.append(f"linux/{tk} staticx failed")
                 else:
                     build_errors.append(f"linux/{tk} binary or staticx missing")
 
-            win_mkv = mkv_v or act_mkv
-            update_system_job_step(
-                job_id, t0, 34.0,
-                wc.T('w_step_3_5_downloading', win_mkv),
-                None
-            )
-            w_m7z = os.path.join(b_dir, "mkv_win.7z")
-            try:
-                download_file_resilient(f"https://mkvtoolnix.download/windows/releases/{win_mkv}/mkvtoolnix-64-bit-{win_mkv}.7z", w_m7z, timeout_sec=180)
-                ed = os.path.join(b_dir, "mkv_win_ext")
-                os.makedirs(ed, exist_ok=True)
-                sz_t = os.path.join(b_dir, "7zz") if os.path.isfile(os.path.join(b_dir, "7zz")) else "7z"
-                subprocess.run([sz_t, "e", "-y", w_m7z, f"-o{ed}", "*/mkvmerge.exe", "*/mkvpropedit.exe", "mkvmerge.exe", "mkvpropedit.exe"], capture_output=True, timeout=90)
-                for en, tk in [("mkvmerge.exe", "mkvmerge"), ("mkvpropedit.exe", "mkvpropedit")]:
-                    cp = os.path.join(ed, en)
-                    if os.path.isfile(cp):
-                        _upload_or_note("windows", tk, cp, win_mkv)
-                    else:
-                        build_errors.append(f"windows/{tk} missing in archive")
-            except Exception as e:
-                log(f"[SYSTEM-BUILD] Windows MKVToolNix v{win_mkv} warning: {e}")
-                build_errors.append(f"windows/mkvtoolnix: {e}")
+            if win_ok:
+                win_mkv = mkv_v or act_mkv
+                update_system_job_step(
+                    job_id, t0, 34.0,
+                    wc.T('w_step_3_5_downloading', win_mkv),
+                    None
+                )
+                w_m7z = os.path.join(b_dir, "mkv_win.7z")
+                try:
+                    download_file_resilient(f"https://mkvtoolnix.download/windows/releases/{win_mkv}/mkvtoolnix-64-bit-{win_mkv}.7z", w_m7z, timeout_sec=180)
+                    ed = os.path.join(b_dir, "mkv_win_ext")
+                    os.makedirs(ed, exist_ok=True)
+                    sz_t = os.path.join(b_dir, "7zz") if os.path.isfile(os.path.join(b_dir, "7zz")) else "7z"
+                    subprocess.run([sz_t, "e", "-y", w_m7z, f"-o{ed}", "*/mkvmerge.exe", "*/mkvpropedit.exe", "mkvmerge.exe", "mkvpropedit.exe"], capture_output=True, timeout=90)
+                    for en, tk in [("mkvmerge.exe", "mkvmerge"), ("mkvpropedit.exe", "mkvpropedit")]:
+                        cp = os.path.join(ed, en)
+                        if os.path.isfile(cp):
+                            _upload_or_note("windows", tk, cp, win_mkv)
+                        else:
+                            build_errors.append(f"windows/{tk} missing in archive")
+                except Exception as e:
+                    log(f"[SYSTEM-BUILD] Windows MKVToolNix v{win_mkv} warning: {e}")
+                    build_errors.append(f"windows/mkvtoolnix: {e}")
 
         if do_ff:
             update_system_job_step(
@@ -2498,6 +2518,9 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                 None
             )
             ff_rel_ver, ff_lin_url, ff_win_url = resolve_stable_ffmpeg_urls()
+            if not win_ok:
+                # ARM: stejná větev FFmpeg, archiv pro 64bitový ARM (BtbN cíl "linuxarm64")
+                ff_lin_url = btbn_arm64_url(ff_lin_url)
             log(f"[SYSTEM-BUILD] FFmpeg source: v{ff_rel_ver or 'master'} -> {ff_lin_url}")
             det_ff = ff_rel_ver or ff_v
             l_ftar = os.path.join(b_dir, "ffmpeg_linux.tar.xz")
@@ -2518,7 +2541,7 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                             _, dfv = test_ff_binary(ep)
                             if dfv and dfv != "OK" and not ff_rel_ver:
                                 det_ff = _normalize_ffmpeg_version(dfv)
-                            _upload_or_note("linux", bn, ep, det_ff)
+                            _upload_or_note(LIN_T, bn, ep, det_ff)
                             lin_ff_seen.add(bn)
                 for req_b in ("ffmpeg", "ffprobe"):
                     if req_b not in lin_ff_seen:
@@ -2527,59 +2550,61 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                 log(f"[SYSTEM-BUILD] Linux FFmpeg stable v{det_ff} warning: {e}")
                 build_errors.append(f"linux/ffmpeg: {e}")
 
-            update_system_job_step(
-                job_id, t0, 55.0,
-                wc.T('w_step_4_5_downloading_2'),
-                None
-            )
-            w_fzip = os.path.join(b_dir, "ff_win.zip")
-            try:
-                download_file_resilient(ff_win_url, w_fzip, timeout_sec=180)
-                win_ff_seen = set()
-                with zipfile.ZipFile(w_fzip, "r") as zf:
-                    for nm in zf.namelist():
-                        m_br = re.search(r"ffmpeg-n(\d+\.\d+)", nm)
-                        if m_br and not ff_rel_ver and not det_ff:
-                            det_ff = m_br.group(1)
-                        bn = os.path.basename(nm).lower()
-                        if bn in ("ffmpeg.exe", "ffprobe.exe"):
-                            tk = "ffmpeg" if bn == "ffmpeg.exe" else "ffprobe"
-                            oe = os.path.join(b_dir, bn)
-                            with zf.open(nm) as zin, open(oe, "wb") as fout:
-                                shutil.copyfileobj(zin, fout)
-                            _upload_or_note("windows", tk, oe, det_ff)
-                            win_ff_seen.add(tk)
-                for req_b in ("ffmpeg", "ffprobe"):
-                    if req_b not in win_ff_seen:
-                        build_errors.append(f"windows/{req_b} missing in archive")
-            except Exception as e:
-                log(f"[SYSTEM-BUILD] Windows FFmpeg stable v{det_ff} warning: {e}")
-                build_errors.append(f"windows/ffmpeg: {e}")
+            if win_ok:
+                update_system_job_step(
+                    job_id, t0, 55.0,
+                    wc.T('w_step_4_5_downloading_2'),
+                    None
+                )
+                w_fzip = os.path.join(b_dir, "ff_win.zip")
+                try:
+                    download_file_resilient(ff_win_url, w_fzip, timeout_sec=180)
+                    win_ff_seen = set()
+                    with zipfile.ZipFile(w_fzip, "r") as zf:
+                        for nm in zf.namelist():
+                            m_br = re.search(r"ffmpeg-n(\d+\.\d+)", nm)
+                            if m_br and not ff_rel_ver and not det_ff:
+                                det_ff = m_br.group(1)
+                            bn = os.path.basename(nm).lower()
+                            if bn in ("ffmpeg.exe", "ffprobe.exe"):
+                                tk = "ffmpeg" if bn == "ffmpeg.exe" else "ffprobe"
+                                oe = os.path.join(b_dir, bn)
+                                with zf.open(nm) as zin, open(oe, "wb") as fout:
+                                    shutil.copyfileobj(zin, fout)
+                                _upload_or_note("windows", tk, oe, det_ff)
+                                win_ff_seen.add(tk)
+                    for req_b in ("ffmpeg", "ffprobe"):
+                        if req_b not in win_ff_seen:
+                            build_errors.append(f"windows/{req_b} missing in archive")
+                except Exception as e:
+                    log(f"[SYSTEM-BUILD] Windows FFmpeg stable v{det_ff} warning: {e}")
+                    build_errors.append(f"windows/ffmpeg: {e}")
 
         if do_hb:
-            update_system_job_step(
-                job_id, t0, 62.0,
-                wc.T('w_step_5_5_downloading', hb_v),
-                None
-            )
-            w_hzip = os.path.join(b_dir, "hb_win.zip")
-            try:
-                download_file_resilient(f"https://github.com/HandBrake/HandBrake/releases/download/{hb_v}/HandBrakeCLI-{hb_v}-win-x86_64.zip", w_hzip, timeout_sec=180)
-                found_whb = False
-                with zipfile.ZipFile(w_hzip, "r") as zf:
-                    for nm in zf.namelist():
-                        if nm.lower().endswith("handbrakecli.exe"):
-                            oe = os.path.join(b_dir, "HandBrakeCLI.exe")
-                            with zf.open(nm) as zin, open(oe, "wb") as fout:
-                                shutil.copyfileobj(zin, fout)
-                            _upload_or_note("windows", "hbcli", oe, hb_v)
-                            found_whb = True
-                            break
-                if not found_whb:
-                    build_errors.append("windows/hbcli missing in zip")
-            except Exception as e:
-                log(f"[SYSTEM-BUILD] Windows HandBrakeCLI warning: {e}")
-                build_errors.append(f"windows/hbcli: {e}")
+            if win_ok:
+                update_system_job_step(
+                    job_id, t0, 62.0,
+                    wc.T('w_step_5_5_downloading', hb_v),
+                    None
+                )
+                w_hzip = os.path.join(b_dir, "hb_win.zip")
+                try:
+                    download_file_resilient(f"https://github.com/HandBrake/HandBrake/releases/download/{hb_v}/HandBrakeCLI-{hb_v}-win-x86_64.zip", w_hzip, timeout_sec=180)
+                    found_whb = False
+                    with zipfile.ZipFile(w_hzip, "r") as zf:
+                        for nm in zf.namelist():
+                            if nm.lower().endswith("handbrakecli.exe"):
+                                oe = os.path.join(b_dir, "HandBrakeCLI.exe")
+                                with zf.open(nm) as zin, open(oe, "wb") as fout:
+                                    shutil.copyfileobj(zin, fout)
+                                _upload_or_note("windows", "hbcli", oe, hb_v)
+                                found_whb = True
+                                break
+                    if not found_whb:
+                        build_errors.append("windows/hbcli missing in zip")
+                except Exception as e:
+                    log(f"[SYSTEM-BUILD] Windows HandBrakeCLI warning: {e}")
+                    build_errors.append(f"windows/hbcli: {e}")
 
             update_system_job_step(
                 job_id, t0, 68.0,
@@ -2652,10 +2677,13 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                 None
             )
             o_shb = os.path.join(b_dir, "HandBrakeCLI_static")
-            subprocess.run([sx_bin, "--strip", b_hb, o_shb], capture_output=True, timeout=180)
+            if os.path.isfile(sx_bin):   # na ARM se staticx nemusí podařit nainstalovat (viz MKVToolNix výše)
+                subprocess.run([sx_bin, "--strip", b_hb, o_shb], capture_output=True, timeout=180)
+            elif not win_ok:
+                log(f"[SYSTEM-BUILD] staticx not available on {WORKER_ARCH} - uploading the dynamically linked HandBrakeCLI.")
             f_hb = o_shb if os.path.isfile(o_shb) else b_hb
             os.chmod(f_hb, 0o755)
-            _upload_or_note("linux", "hbcli", f_hb, hb_v)
+            _upload_or_note(LIN_T, "hbcli", f_hb, hb_v)
 
         if do_launcher:
             try:

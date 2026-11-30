@@ -1215,7 +1215,7 @@ Core UI Architecture:
                   <span class="ico-box" v-html="ico(workerOsInfo(w).icon, 'w-6 h-6')"></span>
                   <span class="hb-btn-expand hb-os-expand font-mono text-xs font-semibold text-slate-300 group-hover:text-slate-100">{{ workerOsInfo(w).label }}</span>
                 </span>
-                <span v-if="workerArchLabel(w)" :title="t('w_arch_tip', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
+                <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
                 <span v-if="needsWorkerUpdate(w)" :title="workerUpdateBadgeTitle(w)" class="bg-violet-600 text-white border border-violet-400 text-xs font-mono font-black px-2.5 py-0.5 rounded whitespace-nowrap cursor-help" :class="(w.active_jobs_count > 0 || workerUpdateBlockedUntil(w)) ? '' : 'hb-sync-pulse'">{{ workerUpdateBadgeText(w) }}</span>
                 <span v-else class="bg-indigo-950 border border-indigo-700 text-indigo-200 text-xs font-mono font-bold px-2 py-0.5 rounded">v{{ w.version || '?' }}</span>
                 <span v-if="w.is_online" class="bg-teal-950 border border-teal-700 text-teal-200 text-xs font-bold px-2 py-0.5 rounded">{{ w.telemetry?.power_mode_active || w.power_mode }}</span>
@@ -1495,7 +1495,7 @@ Core UI Architecture:
                     {{ workerOsInfo(w).label }}
                   </span>
                 </span>
-                <span v-if="workerArchLabel(w)" :title="t('w_arch_tip', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
+                <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
               </div>
 
               <!-- 4. OSTATNÍ ŠTÍTKY (ONLINE, VERZE, SLOTY, ATD.) -->
@@ -2366,6 +2366,10 @@ Core UI Architecture:
                   <option value="AUTO">{{ t('set_builder_auto_opt') }}</option>
                   <option v-for="lw in builderWorkersList" :key="lw.worker_name" :value="lw.worker_name">{{ lw.worker_name }} ({{ lw.is_online ? 'Online' : 'Offline' }} — {{ lw.telemetry?.cores || '?' }}t)</option>
                 </select>
+              </div>
+              <div v-if="state.binary_builder?.has_arm_workers" class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-slate-800 pt-2.5">
+                <div class="font-bold text-slate-200">Linux ARM64 Builder Worker: <strong class="text-emerald-400 font-mono ml-1">{{ state.binary_builder?.active_arm_worker || 'None' }}</strong></div>
+                <div class="text-slate-400">{{ t('set_arm_builder_note') }}</div>
               </div>
             </div>
 

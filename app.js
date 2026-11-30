@@ -614,6 +614,8 @@ createApp({
       const bins = this.state.binaries || {};
       const lin = bins.linux || {};
       const win = bins.windows || {};
+      const arm = bins.linux_arm64 || {};
+      const hasArm = Boolean(this.state.binary_builder?.has_arm_workers);   // sada ARM jen s ARM workery v clusteru
       const up = this.state.binary_builder?.upstream_versions || {};
       const updTools = this.state.binary_builder?.updating_tools || [];
       const ffRecent = Boolean(this.state.binary_builder?.ffmpeg_recent);
@@ -626,12 +628,15 @@ createApp({
         let onlVer = String(up[upKey] || '').replace(/^v/, '');
         const allLinOk = !hasLinWorker || [mainKey, ...extraLinKeys].every(k => lin[k]?.available);
         const allWinOk = [mainKey, ...extraWinKeys].every(k => win[k]?.available);
-        const isMissing = !allLinOk || !allWinOk;
+        const allArmOk = !hasArm || [mainKey, ...extraLinKeys].every(k => arm[k]?.available);
+        const isMissing = !allLinOk || !allWinOk || !allArmOk;
+        const armVer = String(arm[mainKey]?.version || '').replace(/^v/, '');
         const isFfmpegNightly = (target === 'ffmpeg' && /^N-/i.test(instVer));
         const suppressFfmpegAlert = (target === 'ffmpeg' && ffRecent && !isFfmpegNightly);
-        const hasUpdate = Boolean(!isMissing && !suppressFfmpegAlert && onlVer && onlVer !== 'latest' && instVer && instVer !== onlVer);
+        const hasUpdate = Boolean(!isMissing && !suppressFfmpegAlert && onlVer && onlVer !== 'latest' && (
+          (instVer && instVer !== onlVer) || (hasArm && armVer && armVer !== onlVer)));
         const isUpdating = [mainKey, ...extraLinKeys, ...extraWinKeys].some(
-          k => updTools.includes(`linux_${k}`) || updTools.includes(`windows_${k}`)
+          k => updTools.includes(`linux_${k}`) || updTools.includes(`windows_${k}`) || updTools.includes(`linux_arm64_${k}`)
         );
         return {
           target,
@@ -2092,8 +2097,8 @@ createApp({
     },
     getWorkerOsKey(w) {
       const s = String(w?.telemetry?.diag?.os || '').toLowerCase();
-      // ARM Linux worker zatím centrální sadu nemá (sada „linux“ je x86-64) → nesrovnávat s ní
-      if (s.includes('linux')) return this.workerArch(w) === 'amd64' ? 'linux' : '';
+      // Sada centrálních nástrojů podle architektury: „linux“ = x86-64, „linux_arm64“ = ARM; jiná architektura sadu nemá
+      if (s.includes('linux')) return ({ amd64: 'linux', arm64: 'linux_arm64' })[this.workerArch(w)] || '';
       return s.includes('win') ? 'windows' : '';
     },
     isWorkerToolPendingSync(w, toolKey) {
