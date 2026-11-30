@@ -472,7 +472,7 @@ Core UI Architecture:
         <div class="space-y-1 flex-1 min-w-[260px]">
           <div class="text-sm font-black text-white flex items-center gap-2 flex-wrap">
             <span class="bg-sky-500 text-slate-950 text-xs font-black px-2.5 py-0.5 rounded flex items-center gap-1 hb-sync-pulse"><span class="ico-box" v-html="ico('cog', 'w-3.5 h-3.5')"></span><span>SYSTEM_BUILD ({{ Number(state.binary_builder?.progress || 0).toFixed(0) }}%)</span></span>
-            <span>{{ t('sys_build_banner_hdr') }}</span>
+            <span>{{ t(state.binary_builder?.build_arch === 'arm64' ? 'sys_build_banner_hdr_arm' : 'sys_build_banner_hdr') }}</span>
             <span v-if="state.binary_builder?.assigned_worker" class="text-xs font-mono text-sky-300 bg-slate-950 px-2 py-0.5 rounded border border-sky-800">Worker: {{ state.binary_builder.assigned_worker }}</span>
           </div>
           <div class="text-xs text-sky-200 font-mono truncate">{{ state.binary_builder?.step_message || t('set_tool_preparing') }}</div>

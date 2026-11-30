@@ -50,7 +50,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 
-FALLBACK_VERSION = "2.13.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.13.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -2999,8 +2999,12 @@ def start_manager_windows_binaries_download(targets: list = None, force_rebuild:
                     mark_checklist_binary_uploaded("windows", "launcher", WORKER_VERSION, l_sz)
                     _set_checklist_item_status("win_launcher", "done")
 
-            AppState.binary_generation = int(getattr(AppState, "binary_generation", 1) or 1) + 1
-            save_manager_config()
+            # Novou „generaci“ (= všechny workery si smažou a znovu stáhnou VŠECHNY nástroje) jen při vynuceném
+            # přeinstalování. Běžnou aktualizaci workery poznají podle kontrolního součtu (md5) a stáhnou jen
+            # změněný nástroj (2.13.0 – dřív si např. ARM / Linux workery zbytečně stahovaly ~300 MB znovu).
+            if force_rebuild:
+                AppState.binary_generation = int(getattr(AppState, "binary_generation", 1) or 1) + 1
+                save_manager_config()
             save_binary_versions_store()
             with build_lock:
                 binary_build_state["status"] = "COMPLETED"

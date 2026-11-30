@@ -2309,7 +2309,8 @@ def process_system_build_job_thread(job_id: int, payload: dict):
     do_mkv = _should_build_tool("mkvtoolnix", "MKVToolNix")
     do_ff = _should_build_tool("ffmpeg", "FFmpeg & FFprobe")
     do_hb = _should_build_tool("hbcli", "HandBrakeCLI")
-    do_launcher = _should_build_tool("launcher", "HBWorker.exe")
+    # HBWorker.exe staví jen x86 worker – u sestavení pro ARM ho vůbec neřešit (ani hláškou „přeskakuji“)
+    do_launcher = (wc.normalize_cpu_arch(payload.get("build_arch") or "amd64") == "amd64") and _should_build_tool("launcher", "HBWorker.exe")
 
     _ver_re = re.compile(r"^\d+(?:\.\d+){1,3}$")
     def _clean_build_ver(raw, fallback, allow_latest=False):

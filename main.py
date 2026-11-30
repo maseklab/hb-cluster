@@ -2408,18 +2408,20 @@ def _auto_build_tick_x86(source: str, now_t: float, first_run: bool):
     with db_scope() as db:
         sel_linux = mc.select_best_linux_builder_worker(db)[0]
         if not sel_linux:
-            if mc.has_any_windows_worker():
-                win_targets = mc.get_outdated_or_missing_build_targets(mf, auto=True, windows_only=True) if mc.AppState.auto_update_binaries else (["all"] if missing_any else [])
-                if not win_targets:
-                    return None
-                res_dl = mc.start_manager_windows_binaries_download(win_targets, force_rebuild=False)
-                if res_dl.get("ok") and not res_dl.get("already_up_to_date"):
-                    auto_build_state["last_sig"] = sig
-                    auto_build_state["last_enqueue"] = time.time()
-                    if first_run:
-                        auto_first_build_triggered = True
-                    return win_targets
-            return None  # žádný online Linux worker -> zkusí se při příštím heartbeatu
+            # Bez online x86 Linux stavitele (jen Windows workery, jen ARM workery, nebo x86 stavitel zrovna offline)
+            # si Manager Windows nástroje stáhne sám – předem, ať jsou připravené pro první Windows worker
+            # a nehlásí se jako chyba (2.13.0; dřív jen když už byl v clusteru Windows worker).
+            win_targets = mc.get_outdated_or_missing_build_targets(mf, auto=True, windows_only=True) if mc.AppState.auto_update_binaries else (["all"] if missing_any else [])
+            if not win_targets:
+                return None
+            res_dl = mc.start_manager_windows_binaries_download(win_targets, force_rebuild=False)
+            if res_dl.get("ok") and not res_dl.get("already_up_to_date"):
+                auto_build_state["last_sig"] = sig
+                auto_build_state["last_enqueue"] = time.time()
+                if first_run:
+                    auto_first_build_triggered = True
+                return win_targets
+            return None  # stažení neproběhlo (běží jiné / nic k aktualizaci) -> zkusí se při příštím heartbeatu
         has_sys = db.query(models.Job).filter(
             models.Job.preset_name == "SYSTEM_BUILD",
             models.Job.status.in_(["WAITING"] + mc.ACTIVE_JOB_STATUSES)
