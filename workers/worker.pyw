@@ -797,8 +797,9 @@ class _NETRESOURCEW(ctypes.Structure):
     ]
 
 
-def _connect_unc_share_win32(share_root: str, username: str, password: str) -> int:
-    """Připojí síťovou SMB složku přes Win32 API (heslo není v příkazovém řádku ani v seznamu procesů)."""
+def _connect_unc_share_win32(share_root: str, username: str, password: str, allow_reset: bool = True) -> int:
+    """Připojí síťovou SMB složku přes Win32 API (heslo není v příkazovém řádku ani v seznamu procesů).
+    allow_reset=False: při chybě 1219 nic neodpojovat (na stejný server je připojený i uživatel – jeho síťové disky)."""
     if os.name != "nt" or not share_root:
         return 0
     try:
@@ -811,7 +812,7 @@ def _connect_unc_share_win32(share_root: str, username: str, password: str) -> i
         nr.dwType = 1   # RESOURCETYPE_DISK
         nr.lpRemoteName = share_root
         rc = int(mpr.WNetAddConnection2W(ctypes.byref(nr), password, username, 0))
-        if rc == 1219 and not os.path.isdir(share_root):
+        if rc == 1219 and allow_reset and not os.path.isdir(share_root):
             # Zastaralé nebo kolidující spojení na stejný server (včetně IPC$) → uvolnit a připojit znovu
             try:
                 mpr.WNetCancelConnection2W(share_root, 0, True)
@@ -827,6 +828,137 @@ def _connect_unc_share_win32(share_root: str, username: str, password: str) -> i
         return rc
     except Exception:
         return -1
+
+
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def _unc_host_share(path: str):
+    """`\\\\host\\share\\...` -> ("host", "share"); jinak (None, None)."""
+    p = str(path or "").strip().replace("/", "\\")
+    if not p.startswith("\\\\"):
+        return None, None
+    pts = [x for x in p.lstrip("\\").split("\\") if x]
+    return (pts[0], pts[1]) if len(pts) >= 2 else (None, None)
+
+
+def _smb_user_short(u: str) -> str:
+    """`DOMÉNA\\uživatel` / `uživatel@doména` / `uživatel` -> `uživatel` (malými písmeny) pro porovnání účtů."""
+    s = str(u or "").strip().lower()
+    if "\\" in s:
+        s = s.rsplit("\\", 1)[1]
+    if "@" in s:
+        s = s.split("@", 1)[0]
+    return s
+
+
+def _windows_mapped_drives() -> list:
+    """Trvale namapované síťové disky přihlášeného uživatele (HKCU\\Network\\<písmeno>): [(písmeno, host, účet)].
+    Windows je obnovuje po přihlášení – kdyby se worker k témuž názvu serveru připojil dřív jiným účtem,
+    Windows obnovení disků odmítne (chyba 1219 / 85)."""
+    out = []
+    if os.name != "nt":
+        return out
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Network") as k:
+            i = 0
+            while True:
+                try:
+                    letter = winreg.EnumKey(k, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(k, letter) as sk:
+                        remote = str(winreg.QueryValueEx(sk, "RemotePath")[0] or "")
+                        try:
+                            user = str(winreg.QueryValueEx(sk, "UserName")[0] or "")
+                        except OSError:
+                            user = ""
+                    host, _ = _unc_host_share(remote)
+                    if host:
+                        out.append((letter.upper(), host, user))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def _netbios_name_of(ip: str, timeout: float = 1.0) -> str:
+    """Zeptá se zařízení na jeho síťový název Windows (NetBIOS dotaz „node status“, UDP 137).
+    Odpovídá Samba na většině NASů (Synology, QNAP, Asustor, TrueNAS, Unraid, OMV…) i Windows se sdílenou složkou."""
+    try:
+        enc = b"".join(bytes([0x41 + (c >> 4), 0x41 + (c & 0x0F)]) for c in (b"*" + b"\x00" * 15))
+        pkt = b"\x13\x37" + b"\x00\x00" + b"\x00\x01" + b"\x00\x00" * 3 + b"\x20" + enc + b"\x00" + b"\x00\x21\x00\x01"
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(timeout)
+            s.sendto(pkt, (ip, 137))
+            data, _ = s.recvfrom(2048)
+        finally:
+            s.close()
+        off = 12
+        while off < len(data) and data[off] != 0:        # jméno v odpovědi
+            if data[off] & 0xC0 == 0xC0:
+                off += 1
+                break
+            off += data[off] + 1
+        off += 1 + 10                                     # konec jména + type/class/ttl/rdlength
+        if off >= len(data):
+            return ""
+        count = data[off]
+        off += 1
+        best = ""
+        for _ in range(count):
+            ent = data[off:off + 18]
+            off += 18
+            if len(ent) < 18:
+                break
+            name = ent[:15].decode("ascii", "ignore").strip()
+            suffix, flags = ent[15], int.from_bytes(ent[16:18], "big")
+            if not name or flags & 0x8000:                # skupinové názvy (pracovní skupina) ne
+                continue
+            if suffix == 0x20:                            # služba „sdílení souborů“ = přesně to, co chceme
+                return name
+            if suffix == 0x00 and not best:
+                best = name
+        return best
+    except Exception:
+        return ""
+
+
+def _smb_alternate_hosts(host: str) -> list:
+    """Jiné názvy téhož NASu: k IP adrese síťový název (NetBIOS, reverzní DNS), k názvu jeho IP adresa.
+    Windows bere každý název jako samostatný server, takže se worker připojí vlastním účtem vedle uživatele."""
+    h = str(host or "").strip().rstrip(".")
+    out = []
+    if _IPV4_RE.match(h):
+        nb = _netbios_name_of(h)
+        if nb:
+            out.append(nb)
+        try:
+            rn = socket.gethostbyaddr(h)[0]
+            if rn:
+                out.append(rn)
+                out.append(rn.split(".")[0])
+        except Exception:
+            pass
+    else:
+        try:
+            for inf in socket.getaddrinfo(h, 445, socket.AF_INET, socket.SOCK_STREAM):
+                out.append(inf[4][0])
+        except Exception:
+            pass
+        if "." in h:
+            out.append(h.split(".")[0])                   # nas.local / nas.domena.cz -> nas
+    seen, res = {h.lower()}, []
+    for c in out:
+        c = str(c or "").strip().rstrip(".")
+        if c and c.lower() not in seen:
+            seen.add(c.lower())
+            res.append(c)
+    return res
 
 
 def _apply_autostart_in_windows_early(base_dir: str, py_exe: str, cfg_data: dict):
@@ -3143,6 +3275,9 @@ class HandBrakeWorkerApp:
         self.is_in_tray = False
         self._autostart_tip_win = None
         self._smb_connect_lock = threading.Lock()
+        self._smb_alias = {}            # "\\\\host\\share" (malými) -> "\\\\jiný-název\\share" (konflikt se síťovými disky uživatele)
+        self._smb_alias_logged = set()
+        self._smb_alt_cache = {}        # host -> (čas, [jiné názvy])
         self._smb_last_err = {}
         self._autostart_op_lock = threading.Lock()
         self._config_file_lock = threading.Lock()
@@ -3742,7 +3877,7 @@ class HandBrakeWorkerApp:
 
         self.lbl_in = ttk.Label(self.settings_drawer, text=wc.T('w_inputs_folder'), style="Card.TLabel")
         self.lbl_in.grid(row=1, column=0, sticky=tk.W, pady=2)
-        self.in_var = tk.StringVar(value=self.get_inputs_dir())
+        self.in_var = tk.StringVar(value=self.get_cfg_share_dir("inputs_dir"))
         in_ent = ttk.Entry(self.settings_drawer, textvariable=self.in_var)
         in_ent.grid(row=1, column=1, columnspan=3, sticky=tk.EW, padx=(8, 6), pady=2)
         in_ent.bind("<Key>", self.reset_options_autohide_timer)
@@ -3752,7 +3887,7 @@ class HandBrakeWorkerApp:
 
         self.lbl_out = ttk.Label(self.settings_drawer, text=wc.T('w_outputs_folder'), style="Card.TLabel")
         self.lbl_out.grid(row=2, column=0, sticky=tk.W, pady=2)
-        self.out_var = tk.StringVar(value=self.get_outputs_dir())
+        self.out_var = tk.StringVar(value=self.get_cfg_share_dir("outputs_dir"))
         out_ent = ttk.Entry(self.settings_drawer, textvariable=self.out_var)
         out_ent.grid(row=2, column=1, columnspan=3, sticky=tk.EW, padx=(8, 6), pady=2)
         out_ent.bind("<Key>", self.reset_options_autohide_timer)
@@ -5080,7 +5215,7 @@ class HandBrakeWorkerApp:
     def get_windows_settings_state(self) -> dict:
         return {
             "autostart_mode": self.get_autostart_mode(),
-            "smb_server": str(self.config.get("smb_server") or _extract_unc_host_from_paths(self.get_inputs_dir(), self.get_outputs_dir()) or "").strip(),
+            "smb_server": str(self.config.get("smb_server") or _extract_unc_host_from_paths(self.get_cfg_share_dir("inputs_dir"), self.get_cfg_share_dir("outputs_dir")) or "").strip(),
             "smb_user": str(self.config.get("smb_user") or self.config.get("smb_username") or "").strip(),
             "smb_pass": str(self.config.get("smb_pass") or self.config.get("smb_password") or ""),
             "desktop_shortcut": bool(self.config.get("desktop_shortcut", True)),
@@ -5429,11 +5564,27 @@ class HandBrakeWorkerApp:
         ttk.Button(btn_row, text=wc.T('w_hide_system_tray'), style="Primary.TButton", command=_confirm_hide).pack(side=tk.LEFT)
         ttk.Button(btn_row, text=wc.T('w_quit_worker'), image=self.icons["stop"], compound=tk.LEFT, style="Danger.TButton", command=_quit_now).pack(side=tk.RIGHT)
 
+    def get_cfg_share_dir(self, key: str) -> str:
+        """Cesta přesně podle nastavení (zobrazuje se v okně a ukládá do config.json)."""
+        return wc.normalize_win_share_path(self.config.get(key)).rstrip("\\/")
+
+    def _apply_smb_alias(self, p: str) -> str:
+        """Pokud se worker kvůli síťovým diskům uživatele připojil k NASu pod jiným názvem, použije ho i pro soubory."""
+        amap = getattr(self, "_smb_alias", None)
+        if not p or not amap:
+            return p
+        host, share = _unc_host_share(p)
+        if not host:
+            return p
+        root = f"\\\\{host}\\{share}"
+        alias = amap.get(root.lower())
+        return (alias + p[len(root):]) if alias else p
+
     def get_inputs_dir(self) -> str:
-        return wc.normalize_win_share_path(self.config.get("inputs_dir")).rstrip("\\/")
+        return self._apply_smb_alias(self.get_cfg_share_dir("inputs_dir"))
 
     def get_outputs_dir(self) -> str:
-        return wc.normalize_win_share_path(self.config.get("outputs_dir")).rstrip("\\/")
+        return self._apply_smb_alias(self.get_cfg_share_dir("outputs_dir"))
 
     def _probe_manager_reachable(self, url_str: str, timeout: float = 1.5) -> bool:
         u = wc.sanitize_manager_url(url_str)
@@ -5510,40 +5661,86 @@ class HandBrakeWorkerApp:
                 pass
         self.ensure_smb_shares_connected(log_events=False)
 
+    def _smb_alt_hosts_cached(self, host: str) -> list:
+        now = time.time()
+        ent = self._smb_alt_cache.get(host.lower())
+        if ent and now - ent[0] < 600:
+            return ent[1]
+        alts = _smb_alternate_hosts(host)
+        self._smb_alt_cache[host.lower()] = (now, alts)
+        return alts
+
+    def _smb_log_once(self, key: str, msg: str, log_events: bool):
+        if log_events and key not in self._smb_alias_logged:
+            self._smb_alias_logged.add(key)
+            try:
+                self.log(msg)
+            except Exception:
+                pass
+
     def ensure_smb_shares_connected(self, log_events: bool = True):
         smb_u = str(self.config.get("smb_user") or self.config.get("smb_username") or "").strip()
         smb_p = str(self.config.get("smb_pass") or self.config.get("smb_password") or "")
         if not smb_u or not smb_p:
             return
-        roots = set()
-        for raw_p in (self.get_inputs_dir(), self.get_outputs_dir()):
-            p = str(raw_p or "").strip().replace("/", "\\")
-            if p.startswith("\\\\"):
-                pts = [x for x in p.lstrip("\\").split("\\") if x]
-                if len(pts) >= 2:
-                    roots.add(f"\\\\{pts[0]}\\{pts[1]}")
+        roots = {}
+        for raw_p in (self.get_cfg_share_dir("inputs_dir"), self.get_cfg_share_dir("outputs_dir")):
+            host, share = _unc_host_share(raw_p)
+            if host:
+                roots[f"\\\\{host}\\{share}".lower()] = (f"\\\\{host}\\{share}", host, share)
         if not roots:
+            self._smb_alias.clear()
             return
         with self._smb_connect_lock:
-            for share_root in sorted(roots):
+            for key, (share_root, host, share) in sorted(roots.items()):
+                # už připojeno pod náhradním názvem → hotovo
+                alias = self._smb_alias.get(key)
+                if alias and os.path.isdir(alias):
+                    continue
+                self._smb_alias.pop(key, None)
+                # složka je už dostupná (např. přes síťový disk uživatele na stejný NAS) → nic nepřipojovat
                 if os.path.isdir(share_root):
                     self._smb_last_err.pop(share_root, None)
                     continue
-                rc = _connect_unc_share_win32(share_root, smb_u, smb_p)
-                if rc in (0, 85) or os.path.isdir(share_root):
-                    prev_err = self._smb_last_err.pop(share_root, None)
-                    if log_events and (prev_err is not None or self.is_bg_boot):
-                        try:
-                            self.log(wc.T("w_smb_connected", share_root))
-                        except Exception:
-                            pass
+                # Síťové disky uživatele na stejný název serveru s jiným (nebo neznámým) účtem: kdyby se worker připojil
+                # tímto názvem jako první, Windows by po přihlášení disky uživatele neobnovil (chyba 1219 / 85).
+                # Proto rovnou zkusit jiný název téhož NASu a spojení uživatele nikdy neodpojovat.
+                drives = _windows_mapped_drives()
+                busy_hosts = {h.lower() for (_, h, u) in drives if _smb_user_short(u) != _smb_user_short(smb_u)}
+                user_on_host = any(h.lower() == host.lower() for (_, h, _u) in drives)
+                if host.lower() not in busy_hosts:
+                    rc = _connect_unc_share_win32(share_root, smb_u, smb_p, allow_reset=not user_on_host)
+                    if rc in (0, 85) or os.path.isdir(share_root):
+                        prev_err = self._smb_last_err.pop(share_root, None)
+                        if log_events and (prev_err is not None or self.is_bg_boot):
+                            try:
+                                self.log(wc.T("w_smb_connected", share_root))
+                            except Exception:
+                                pass
+                        continue
+                    if rc != 1219:
+                        if log_events and self._smb_last_err.get(share_root) != rc:
+                            self._smb_last_err[share_root] = rc
+                            try:
+                                self.log(wc.T("w_smb_connect_failed", share_root, rc))
+                            except Exception:
+                                pass
+                        continue
+                # Konflikt (čekaný podle síťových disků, nebo chyba 1219): připojit se k témuž NASu pod jiným názvem.
+                used = None
+                for alt in self._smb_alt_hosts_cached(host):
+                    if alt.lower() in busy_hosts:
+                        continue
+                    alt_root = f"\\\\{alt}\\{share}"
+                    if os.path.isdir(alt_root) or _connect_unc_share_win32(alt_root, smb_u, smb_p, allow_reset=False) in (0, 85) or os.path.isdir(alt_root):
+                        used = alt_root
+                        break
+                if used:
+                    self._smb_alias[key] = used
+                    self._smb_last_err.pop(share_root, None)
+                    self._smb_log_once("alias:" + key + ">" + used.lower(), wc.T("w_smb_alias_used", share_root, used), log_events)
                 else:
-                    if log_events and self._smb_last_err.get(share_root) != rc:
-                        self._smb_last_err[share_root] = rc
-                        try:
-                            self.log(wc.T("w_smb_connect_failed", share_root, rc))
-                        except Exception:
-                            pass
+                    self._smb_log_once("noalias:" + key, wc.T("w_smb_alias_none", share_root), log_events)
 
     def is_http_relay_active(self) -> bool:
         cfg = getattr(self, "config", {}) or {}
