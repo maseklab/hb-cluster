@@ -178,7 +178,9 @@ def main() -> int:
 
     step(apply, f"main <- squash dev (\"{msg_release}\"), tag {tag}, dev <- merge -s ours main", _squash)
     print("\n" + ("Hotovo lokálně." if apply else "Nic nezměněno (bez --apply).") + " Na GitHub pak pushuje autor:")
-    print(f"  git push origin main dev && git push origin {tag}")
+    # dva samostatné řádky: Windows PowerShell 5.1 nezná „&&“
+    print("  git push origin main dev")
+    print(f"  git push origin {tag}")
     return 0
 
 
