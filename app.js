@@ -4967,7 +4967,18 @@ createApp({
   const isHeld = (g) => { const l = labelOf(g); return !!l && (l.classList.contains('is-active') || l.classList.contains('is-confirm')); };
   const tEase = (x) => 1 - Math.pow(1 - x, 3);
   const transparent = (col) => /rgba\(0, 0, 0, 0\)|transparent/.test(col);
-  const parseCol = (cs) => { const m = String(cs || '').match(/rgba?\(([^)]+)\)/); if (!m) return null; const p = m[1].split(',').map(x => parseFloat(x)); return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 }; };
+  const parseCol = (cs) => {
+    const s = String(cs || '');
+    const h = s.match(/^#([0-9a-f]{6})$/i);
+    if (h) { const n = parseInt(h[1], 16); return { r: n >> 16, g: (n >> 8) & 255, b: n & 255, a: 1 }; }
+    const m = s.match(/rgba?\(([^)]+)\)/); if (!m) return null; const p = m[1].split(',').map(x => parseFloat(x)); return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+  };
+  // barva „col“ viděná s průhledností a nad pozadím „bg“ (obojí jako text barvy) → neprůhledná barva
+  const mixCol = (col, bg, a) => {
+    const c = parseCol(col), b = parseCol(bg);
+    if (!c || !b) return col;
+    return `rgb(${Math.round(c.r * a + b.r * (1 - a))}, ${Math.round(c.g * a + b.g * (1 - a))}, ${Math.round(c.b * a + b.b * (1 - a))})`;
+  };
   // poloprůhledné pozadí „složené“ s pozadím předků na neprůhlednou barvu (bez světlých / tmavých švů na spojích)
   const solidBg = (el) => {
     const chain = [];
@@ -5063,11 +5074,22 @@ createApp({
         cachedStroke = s;
         cachedHasAnim = Boolean(cs.animationName && cs.animationName !== 'none');
       }
-      if (pf.getAttribute('fill') !== f) pf.setAttribute('fill', f);
-      if (ps.getAttribute('stroke') !== cachedStroke) ps.setAttribute('stroke', cachedStroke);
-      if (capEl.style.color !== cs.color) capEl.style.color = cs.color;
-      const op = parseFloat(cs.opacity);
-      return isNaN(op) ? 1 : op;
+      // Průhlednost tlačítka (pulzující potvrzení „Stop?“ = hb-sync-pulse, zakázané tlačítko) se NEpřenáší na obrys
+      // průhledností: tvar s tlačítkem se o 1 px překrývá (jinak by mezi nimi prosvítala vlasová mezera) a dvě
+      // poloprůhledné vrstvy přes sebe dávaly viditelnou dělicí čáru (hlášení autora 2.12.3). Místo toho se barvy
+      // výplně, obrysu i textu předem smíchají s pozadím a obrys zůstává neprůhledný → v překryvu je přesně
+      // stejná barva jako průhledné tlačítko nad pozadím.
+      const opRaw = parseFloat(cs.opacity);
+      const op = isNaN(opRaw) ? 1 : Math.max(0, Math.min(1, opRaw));
+      let fOut = f, sOut = cachedStroke, tOut = cs.color;
+      if (op < 0.999) {
+        const back = solidBg(g.parentElement);
+        fOut = mixCol(f, back, op); sOut = mixCol(cachedStroke, back, op); tOut = mixCol(cs.color, back, op);
+      }
+      if (pf.getAttribute('fill') !== fOut) pf.setAttribute('fill', fOut);
+      if (ps.getAttribute('stroke') !== sOut) ps.setAttribute('stroke', sOut);
+      if (capEl.style.color !== tOut) capEl.style.color = tOut;
+      return 1;
     };
 
     const instant = reducedMotion();
