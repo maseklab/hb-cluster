@@ -4543,11 +4543,7 @@ class HandBrakeWorkerApp:
         #    HTTP relay – úlohy fungují, není důvod k varování),
         #  - a ne v prvních 90 s po startu: první kontrola po startu / aktualizaci často proběhne dřív, než Windows
         #    dokončí SMB připojení, a hned další projde (hlášení 2.12.1 a 2.12.3-dev.2 – ikona zbytečně svítila).
-        storage_failed = bool(
-            hs.get("verified") and hs.get("error")
-            and not (self.is_storage_ok() or self.is_http_relay_active())
-            and time.time() - getattr(self, "_icon_start_ts", 0) > 90
-        )
+        storage_failed = bool(self.storage_mode() == "problem" and time.time() - getattr(self, "_icon_start_ts", 0) > 90)
 
         if not init_checked and not self.is_online_state:
             # Při startu aplikace (dokud ještě neproběhl první test spojení s Managerem)
@@ -5783,6 +5779,26 @@ class HandBrakeWorkerApp:
         cfg = getattr(self, "config", {}) or {}
         return bool(cfg.get("http_relay_enabled") or cfg.get("use_http_relay") or cfg.get("relay_mode"))
 
+    def storage_mode(self) -> str:
+        """Stav úložiště pro okno a ikonu:
+        'ok'      – složky na NASu dostupné přímo (R/W OK),
+        'relay'   – úlohy jedou přes HTTP relay Manageru: zapnutý v nastavení, worker nemá zadané složky NASu,
+                    nebo na relay přepnul Manager. Není to chyba (vzdálené PC, PC bez přístupu k NASu) → modrá, bez [!],
+        'problem' – složky NASu jsou zadané, ale nejsou dostupné (špatná cesta / účet / NAS) – úlohy sice jedou přes
+                    relay, ale uživatel chtěl přímý přístup → oranžové upozornění,
+        'unknown' – kontrola ještě neproběhla."""
+        hs = getattr(self, "handshake_state", {}) or {}
+        if not hs.get("verified"):
+            return "unknown"
+        if self.is_storage_ok():
+            return "ok"
+        if self.is_http_relay_active():
+            return "relay"
+        paths_set = bool(self.get_cfg_share_dir("inputs_dir") or self.get_cfg_share_dir("outputs_dir"))
+        if not hs.get("error") or not paths_set:
+            return "relay"
+        return "problem"
+
     def is_storage_ok(self) -> bool:
         hs = getattr(self, "handshake_state", {}) or {}
         if not hs.get("verified"):
@@ -6739,17 +6755,15 @@ class HandBrakeWorkerApp:
                 if getattr(self, "needs_manager_url_setup", False) or getattr(self, "url_setup_banner_visible", False):
                     self.needs_manager_url_setup = False
                     self.show_url_setup_banner(False)
-                hs = getattr(self, "handshake_state", {}) or {}
-                storage_ok = self.is_storage_ok()
-                relay_active = self.is_http_relay_active()
-
-                if hs.get("verified") and not storage_ok and relay_active:
+                st_mode = self.storage_mode()
+                # HTTP relay (zapnutý, bez složek NASu nebo zvolený Managerem) = modrý informativní stav, ne chyba (2.12.3)
+                if st_mode == "relay":
                     self.status_indicator.itemconfig(self.status_circle, fill="#38bdf8")
                     self.status_label.config(text=wc.T('w_online_relay'), foreground="#38bdf8")
-                elif hs.get("verified") and not storage_ok and not relay_active:
+                elif st_mode == "problem":
                     self.status_indicator.itemconfig(self.status_circle, fill="#f59e0b")
                     self.status_label.config(text=wc.T('w_manager_online_storage_unreachable'), foreground="#f59e0b")
-                elif hs.get("verified") and storage_ok:
+                elif st_mode == "ok":
                     self.status_indicator.itemconfig(self.status_circle, fill="#10b981")
                     self.status_label.config(text=wc.T('w_online_handshake_rw_ok'), foreground="#10b981")
                 else:

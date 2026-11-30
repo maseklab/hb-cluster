@@ -7,6 +7,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ### Fixed
 - **Windows worker icon:** no orange warning on the taskbar for a while after start-up or an update. The first storage check often runs before Windows finishes the network connection; a short delay and the HTTP relay fallback no longer count as a problem.
+- **HTTP relay is not an error:** a Windows worker that works through the Manager's HTTP relay (relay switched on, no NAS folders set, or chosen by the Manager) now shows a blue "Online (HTTP Relay)" state without a warning icon. Orange stays only for NAS folders that are set but cannot be reached.
 - **Windows worker and your own network drives:** when you have drives mapped to the same NAS with a different account, the worker no longer blocks them after Windows sign-in. It connects to the NAS under another name (its IP address, or the NAS name found in the network) and never disconnects your own connections. If no other name is found, the log says exactly what to change.
 
 ## [2.12.2] - 2026-11-30
