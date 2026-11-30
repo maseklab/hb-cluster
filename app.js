@@ -296,6 +296,7 @@ createApp({
       showOnboardingModal: false,
       stateLoaded: false,            // true po prvním načtení stavu → do té doby neukazovat „0 online“, průvodce ani „Fronta je prázdná“ (problikávalo při načtení stránky)
       onboardingStep: 1,
+      onbVidDetails: false,          // průvodce krok 3: podrobné srovnání s HandBrake je sbalené (stačí vybrat Doporučeno / Přesně jako HandBrake)
       onbSecWantEnable: true,
       _onboardingChecked: false,
       addWorkerModal: {
@@ -831,6 +832,14 @@ createApp({
     allWorkersEnabled() { const l = this.state.workers || []; return l.length > 0 && this.enabledWorkersCount === l.length; },
     allWorkersLocalTemp() { const l = this.state.workers || []; return l.length > 0 && this.localTempWorkersCount === l.length; },
     allWorkersPrio4k() { const l = this.state.workers || []; return l.length > 0 && this.prio4kWorkersCount === l.length; },
+    // Zpracování videa: 'recommended' (výchozí úklidy navíc) / 'handbrake' (výstup přesně jako desktopový HandBrake) / 'custom'
+    videoProfile() {
+      const s = this.state.settings || {};
+      const same = (p) => Object.keys(p).every(k => (k === 'burn_in_subs' ? (s[k] || 'respect') : k === 'dts_hd_mode' ? (s[k] || 'keep_both') : k === 'ineffective_action' ? (s[k] || 'none') : Boolean(s[k])) === p[k]);
+      if (same(this.videoProfileValues('handbrake')) && !s.smart_premux) return 'handbrake';
+      if (same(this.videoProfileValues('recommended'))) return 'recommended';
+      return 'custom';
+    },
     anyWorkerCanPremux() { const l = this.state.workers || []; return l.length > 0 && l.some(w => this.isWorkerPremuxReady(w)); },
     isClusterIntakeActive() {
       if (this.state.maintenance_mode) return false;
@@ -2568,6 +2577,20 @@ createApp({
     togglePaginationSetting() { this.saveUiPref('enable_pagination', this.enablePagination); this.perPage = this.enablePagination ? (this.queuePerPagePref || 50) : 10000; this.queuePage = 1; },
     saveQueueEtaSetting() { this.saveUiPref('show_eta', this.showQueueEta); },
     saveClickConfirmSetting() { this.saveUiPref('two_click', this.requireTwoClickConfirm); },
+    videoProfileValues(kind) {
+      // „Doporučeno“ = výchozí hodnoty Manageru (manager_core.AppState); „Přesně jako HandBrake“ = všechny úpravy navíc vypnuté
+      const base = { burn_in_subs: 'respect', dts_hd_mode: 'keep_both', convert_ass_to_srt: false };
+      if (kind === 'handbrake') return { ...base, auto_clean_empty_subs: false, auto_extract_forced_subs: false, lpcm_passthru: false, write_mkv_stats: false, ineffective_action: 'none' };
+      return { ...base, auto_clean_empty_subs: true, auto_extract_forced_subs: true, lpcm_passthru: true, write_mkv_stats: true, ineffective_action: 'both' };
+    },
+    applyVideoProfile(kind, toastIt = false) {
+      const s = this.state.settings;
+      if (!s) return;
+      Object.assign(s, this.videoProfileValues(kind));
+      if (kind === 'handbrake') s.smart_premux = false;   // Smart Pre-Mux (BETA) je také úprava navíc; u „Doporučeno“ se nemění
+      this.saveGlobalSettings(false);
+      if (toastIt) this.toast(this.t(kind === 'handbrake' ? 'vid_profile_hb_applied' : 'vid_profile_rec_applied'), 'success');
+    },
     toggleSmartPremux() {
       if (!this.anyWorkerCanPremux) { this.toast(this.t('toast_premux_req'), 'warn'); return; }
       this.state.settings.smart_premux = !this.state.settings.smart_premux;
@@ -4521,6 +4544,24 @@ createApp({
       const s = String(v || '').trim();
       return /^[A-Za-z0-9._-]{1,48}$/.test(s);
     },
+    normalizeWinSharePath(v) {
+      // stejně jako mc / wc.normalize_win_share_path: NAS\Video, //NAS/Video, smb://NAS/Video -> \\NAS\Video; Z:\… a C:\… zůstávají
+      let s = String(v || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+      while (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) s = s.slice(1, -1).trim();
+      if (!s) return '';
+      s = s.replace(/^(?:smb|file):/i, '').replace(/\//g, '\\');
+      if (/^[A-Za-z]:(\\|$)/.test(s)) return s;
+      const rest = s.replace(/^\\+/, '');
+      if (s.startsWith('\\\\')) return '\\\\' + rest;
+      const parts = rest.split('\\').filter(Boolean);
+      if (parts.length >= 2 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(parts[0])) return '\\\\' + rest;
+      return s;
+    },
+    fixWinPath(obj, key) {
+      if (!obj) return;
+      const n = this.normalizeWinSharePath(obj[key]);
+      if (n !== obj[key]) obj[key] = n;
+    },
     normalizeWorkerName(v) {
       // diakritika -> bez ní (é->e, ř->r), mezery -> '-', ostatní nepovolené znaky pryč (stejně jako wc.normalize_worker_name)
       const extra = { 'ß': 'ss', 'ø': 'o', 'Ø': 'O', 'ł': 'l', 'Ł': 'L', 'đ': 'd', 'Đ': 'D', 'æ': 'ae', 'Æ': 'AE', 'œ': 'oe', 'Œ': 'OE', 'þ': 'th', 'Þ': 'Th' };
@@ -4899,7 +4940,10 @@ createApp({
 //  - barva výplně, obrysu, textu i průhlednost (pulz potvrzení) průběžně sledují tlačítko,
 //  - animace: vysunutí ~180 ms (nejdřív ven, pak do stran, text naposled), zavření stejnou cestou zpět,
 //  - potvrzovací stav (.is-active / .is-confirm) drží popisek (text se obnovuje),
-//  - dotyk / „omezit animace“ → vypnuto (platí obyčejné vysunutí textu z CSS s krátkou prodlevou).
+//  - stisk tlačítka: celý tvar (popisek + krček + tlačítko) se zesvětlí najednou, barvy se během stisku sledují
+//    každý snímek → popisek a tlačítko vždy vypadají jako jeden předmět (2.12.2),
+//  - „omezit animace“ (Windows: Efekty animace vypnuté, Vzdálená plocha) → popisek se ukáže hned bez pohybu (2.12.2),
+//  - dotyk → vypnuto (platí obyčejné vysunutí textu z CSS s krátkou prodlevou).
 // ==============================================================================
 (function initHbPop() {
   const LABEL_SEL = '.hb-btn-expand, .bulk-stop-expand, .kofi-hover-label';
@@ -4911,7 +4955,9 @@ createApp({
   const mqMouse = window.matchMedia ? window.matchMedia('(hover: hover) and (pointer: fine)') : null;
   const layers = new Map();          // tlačítko -> stav popisku
   let lastTs = 0, openTimer = null;
-  const enabled = () => !(mqMotion && mqMotion.matches) && (!mqMouse || mqMouse.matches);
+  // jen myš; „omezit animace“ už popisky nevypíná – ukážou se hned, bez pohybu (dřív se text vysouval do strany a tlačítka „utíkala“)
+  const enabled = () => (!mqMouse || mqMouse.matches);
+  const reducedMotion = () => !!(mqMotion && mqMotion.matches);
   const labelOf = (g) => g.querySelector(LABEL_SEL);
   const isHeld = (g) => { const l = labelOf(g); return !!l && (l.classList.contains('is-active') || l.classList.contains('is-confirm')); };
   const tEase = (x) => 1 - Math.pow(1 - x, 3);
@@ -5019,7 +5065,8 @@ createApp({
       return isNaN(op) ? 1 : op;
     };
 
-    const st = { svg, cap: capEl, text, raf: 0, closing: false, p: 0, sync: null };
+    const instant = reducedMotion();
+    const st = { svg, cap: capEl, text, raf: 0, praf: 0, closing: false, p: 0, sync: null };
     const draw = (p) => {
       const pv = tEase(Math.min(1, p / 0.45)), ph = tEase(Math.max(0, (p - 0.2) / 0.8));
       const gp = T_GAP * pv;
@@ -5033,7 +5080,11 @@ createApp({
       capEl.style.left = (bx0 - eL + (eL + bw + eR - tw) / 2) + 'px';
       capEl.style.top = ((down ? gr.bottom + gp : gr.top - ch - gp) + (ch - capEl.offsetHeight) / 2) + 'px';
     };
-    const finish = () => { if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; } svg.remove(); capEl.remove(); restore(); };
+    const finish = () => {
+      if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
+      if (st.praf) { cancelAnimationFrame(st.praf); st.praf = 0; }
+      svg.remove(); capEl.remove(); g.classList.remove('hb-pop-pressed'); restore();
+    };
     let t0 = performance.now(), pStart = 0, lastP = -1;
     const applyOpacity = (p, op) => {
       svg.style.opacity = op.toFixed(3);
@@ -5051,7 +5102,7 @@ createApp({
         p = Math.max(0, pStart * (1 - (now - t0) / T_CLOSE));
         if (p <= 0) { finish(); return; }
       } else {
-        p = Math.min(1, (now - t0) / T_OPEN);
+        p = instant ? 1 : Math.min(1, (now - t0) / T_OPEN);
       }
       st.p = p;
       if (p !== lastP) { draw(p); lastP = p; }
@@ -5061,8 +5112,26 @@ createApp({
         st.raf = requestAnimationFrame(step);
       }
     };
+    // stisk: krátce sledovat barvy tlačítka každý snímek (jinak by se popisek přebarvil až za 250 ms)
+    let pulseUntil = 0;
+    const pulseStep = () => {
+      st.praf = 0;
+      if (!g.isConnected) { finish(); return; }
+      applyOpacity(st.p, sync(false));
+      if (performance.now() < pulseUntil || g.matches(':active')) st.praf = requestAnimationFrame(pulseStep);
+    };
+    st.pulse = (ms) => {
+      pulseUntil = Math.max(pulseUntil, performance.now() + ms);
+      if (!st.praf) st.praf = requestAnimationFrame(pulseStep);
+    };
+    st.press = (on) => {
+      g.classList.toggle('hb-pop-pressed', on);
+      svg.classList.toggle('hb-pop-pressed', on);
+      capEl.classList.toggle('hb-pop-pressed', on);
+      st.pulse(250);
+    };
     st.close = (immediate) => {
-      if (immediate) { finish(); return; }
+      if (immediate || instant) { finish(); return; }
       if (st.closing) return;
       st.closing = true; pStart = st.p; t0 = performance.now();
       if (!st.raf) st.raf = requestAnimationFrame(step);
@@ -5105,6 +5174,19 @@ createApp({
     clearTimeout(openTimer);
     setTimeout(() => { if (!g.matches(':hover') && !isHeld(g)) hide(g); }, CLOSE_DELAY_MS);
   }, { passive: true });
+  // stisk tlačítka s popiskem: celý tvar se zesvětlí najednou (CSS .hb-pop-pressed na tlačítku, obrysu i textu)
+  let pressedG = null;
+  const releasePress = () => { if (pressedG) { const st = layers.get(pressedG); if (st && st.press) st.press(false); pressedG = null; } };
+  document.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'mouse' || e.button !== 0 || !root.classList.contains('hb-pop-on')) return;
+    const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
+    const st = g ? layers.get(g) : null;
+    if (!st || !st.press || g.disabled || g.classList.contains('is-locked')) return;
+    releasePress();
+    pressedG = g;
+    st.press(true);
+  }, { passive: true, capture: true });
+  ['pointerup', 'pointercancel', 'blur'].forEach(ev => window.addEventListener(ev, releasePress, { passive: true, capture: true }));
   // kliknutí (např. první klik na Stop → potvrzení): popisek hned obnovit s potvrzovacím textem
   document.addEventListener('click', (e) => {
     if (!root.classList.contains('hb-pop-on')) return;

@@ -1,6 +1,16 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.12.2] - Unreleased
+### Changed
+- **Setup wizard, step 3 (Video processing):** two simple choices instead of a long comparison: *Recommended* (as before) or *Exactly like HandBrake* (all extras off, the output matches desktop HandBrake). The detailed options are still there under *Show details*. Settings → Video Processing has the same quick switch, including *Revert to HandBrake behavior*.
+- **NAS paths on Windows:** a missing `\\` at the start of a folder path is added automatically (`NAS\Video` → `\\NAS\Video`, also `//NAS/Video` and `smb://NAS/Video`), with a short format hint next to the fields.
+- **Button labels:** pressing a button with its label shown lights up the whole shape at once, and the label above the button now also appears when Windows animations are off (for example over Remote Desktop) instead of the text sliding out sideways.
+
+### Fixed
+- **Windows worker icon:** the large taskbar icon could stay on a red `[!]` although everything was fine (for example after an update). A short storage check after start-up now shows an orange warning, like the status line in the window, instead of a red error.
+- **FAQ:** how to keep your own mapped network drives working when they point to the same NAS as HB Cluster (Windows error 85 / 1219).
+
 ## [2.12.1] - 2026-11-27
 ### Changed
 - **First-run wizard security:** Web sign-in and worker approval are now recommended and enabled by default in Step 1 of the onboarding wizard, with a single toggle to turn them off for a trusted home LAN (and still configurable anytime in Settings → Security).

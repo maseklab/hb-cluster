@@ -9,7 +9,10 @@ Check that the worker can reach the Manager address (`MANAGER_URL` for Linux, th
 If sign-in is on (worker approval goes with it), it waits for you – see the orange notice in the header or the top of the **Workers** tab. Also check that its **job intake** is on and that it has free slots.
 
 **A Windows worker cannot access the NAS folders.**
-Enter the SMB account in **Settings → Storage & Network** (*Set / Change SMB Account → Save & test*, or *Test SMB & Save Paths*). Folders are UNC paths, e.g. `\\nas\video\inputs`. A worker without NAS access still works through the Manager's HTTP relay, just more slowly.
+Enter the SMB account in **Settings → Storage & Network** (*Set / Change SMB Account → Save & test*, or *Test SMB & Save Paths*). Folders are UNC paths, e.g. `\\nas\video\inputs` (a missing `\\` at the start is added automatically). A worker without NAS access still works through the Manager's HTTP relay, just more slowly.
+
+**My own network drives on the same NAS stop working (Windows error 85 or 1219).**
+Windows allows only one sign-in per server name. If you have drives mapped to the NAS (for example `Z:` → `\\nas\video`) and the worker signs in to the same server with the SMB account from the Manager, one of the two connections gets refused. Use a different name for the same NAS in each place: give HB Cluster the IP address (`\\192.168.1.10\video\inputs`) and keep the server name (`\\nas\...`) for your mapped drives, or the other way round. Windows treats them as two separate servers.
 
 **Windows SmartScreen warns about `HBWorker.exe`.**
 The package from **your Manager** (*+ Add Worker*) is signed by your Manager's self-signed certificate. Because that certificate is not in Windows' Trusted Root store by default, Windows SmartScreen may still warn on a `.zip` downloaded via a browser (*More info → Run anyway*, or right-click the `.zip` → *Properties → Unblock* before extracting). The one-line `cmd` install avoids the browser download warning automatically; optionally you can import `app\maseklab_codesign.cer` into Windows' Trusted Root / Trusted Publishers store.

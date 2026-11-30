@@ -66,6 +66,28 @@ def sanitize_path(val) -> str:
     return s
 
 
+_WIN_SHARE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def normalize_win_share_path(val) -> str:
+    """Windows cesta k NASu do tvaru, se kterým se SMB opravdu připojí.
+    `NAS\\Video` / `192.168.1.10\\Video` / `//NAS/Video` / `smb://NAS/Video` / `\\NAS\\Video` -> `\\\\NAS\\Video`;
+    písmeno disku (`Z:\\Video`, `C:\\Temp`) a už správná UNC cesta zůstanou. Bez úvodních `\\\\` se SMB nepřipojí vůbec."""
+    s = sanitize_path(val)
+    if not s:
+        return ""
+    s = re.sub(r"^(?:smb|file):", "", s, flags=re.IGNORECASE).replace("/", "\\")
+    if re.match(r"^[A-Za-z]:(\\|$)", s):
+        return s
+    if s.startswith("\\\\"):
+        return "\\\\" + s.lstrip("\\")
+    rest = s.lstrip("\\")
+    parts = [x for x in rest.split("\\") if x]
+    if len(parts) >= 2 and _WIN_SHARE_HOST_RE.match(parts[0]):
+        return "\\\\" + rest
+    return s
+
+
 def sanitize_manager_url(val) -> str:
     """Očistí URL Managera, odebere koncové lomítko a doplní http:// pokud chybí schéma."""
     s = sanitize_path(val)
