@@ -49,9 +49,12 @@ jobs:
   # Podpora ARM (2.13.0): oba obrazy se staví souběžně, každý nativně pro x86-64 i ARM64 (build-image.yml).
   # Značky vytvoří až job "publish" – teprve když projdou všechny 4 kusy, a vždy v pořadí nejdřív hb-worker,
   # pak hb-manager → nikdy se nevydá Manager, ke kterému chybí obraz workeru stejné verze.
+  # Běh z tagu v* obrazy nestaví (review 2.13.0 N4): vydává je běh z main (release.py pushuje main i tag),
+  # tag jen počká, až jsou venku, a pak zveřejní GitHub Release s Windows workerem.
   build-worker:
     name: hb-worker
     needs: version
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     permissions:
       contents: read
       packages: write
@@ -64,6 +67,7 @@ jobs:
   build-manager:
     name: hb-manager
     needs: version
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     permissions:
       contents: read
       packages: write
@@ -117,11 +121,12 @@ jobs:
       # (release.py pushuje main i tag) – druhý běh by :<verze> přepsal jinými (znovu sestavenými) kusy.
       - name: Publish tags (one tag = amd64 + arm64)
         env:
-          OWNER: ${{ github.repository_owner }}
+          OWNER_RAW: ${{ github.repository_owner }}
           VER: ${{ needs.version.outputs.version }}
           REF: ${{ github.ref }}
         working-directory: ${{ runner.temp }}/digests
         run: |
+          OWNER="${OWNER_RAW,,}"   # názvy v GHCR jen malými písmeny (fork pod jménem s velkými písmeny)
           case "$REF" in
             refs/heads/main) tags="latest $VER" ;;
             refs/heads/dev)  tags="dev" ;;
@@ -143,13 +148,43 @@ jobs:
     name: Build & Publish HB-Worker-Windows.zip (GitHub Release)
     permissions:
       contents: write
-    needs: publish
+      packages: read
+    needs: version
     # Jen z tagu v*: push main + tag spouští dva běhy – vydání vzniká jednou, u správného commitu (tag z release.py)
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04  # pevně: druhý job instaluje MinGW / PIL / zip přes apt (ubuntu-latest přechází na 26)
+    timeout-minutes: 75
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Release se zveřejní až ve chvíli, kdy běh z main vydal obrazy této verze pro obě architektury
+      # (nejvýš 45 min). Když se neobjeví (build z main selhal), Release nevznikne a běh zčervená.
+      - name: Wait for Docker images of this version (published by the main build)
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+          VER: ${{ needs.version.outputs.version }}
+        run: |
+          OWNER="${OWNER_RAW,,}"
+          for i in $(seq 1 90); do
+            ok=1
+            for img in hb-worker hb-manager; do
+              out=$(docker buildx imagetools inspect "ghcr.io/$OWNER/$img:$VER" 2>/dev/null || true)
+              if ! grep -q "linux/amd64" <<< "$out" || ! grep -q "linux/arm64" <<< "$out"; then ok=0; fi
+            done
+            if [ "$ok" = "1" ]; then echo "hb-worker:$VER and hb-manager:$VER are published (amd64 + arm64)"; exit 0; fi
+            echo "waiting for ghcr.io/$OWNER/hb-worker:$VER and hb-manager:$VER ($i/90)"
+            sleep 30
+          done
+          echo "::error::Docker images $VER were not published within 45 min (did the main build fail?) - no release created"
+          exit 1
 
       - name: Install MinGW-w64 & Pillow
         run: |

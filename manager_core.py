@@ -50,7 +50,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 
-FALLBACK_VERSION = "2.13.0-dev.7"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.13.0-dev.8"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1814,6 +1814,8 @@ def linux_set_for_arch(arch) -> str:
 try:
     import platform as _platform
     MANAGER_ARCH = normalize_cpu_arch(_platform.machine())
+    if sys.maxsize <= 2**32:   # 32bitový Python na 64bitovém jádře (machine() hlásí jádro) – stejně jako worker_core
+        MANAGER_ARCH = {"arm64": "arm", "amd64": "386"}.get(MANAGER_ARCH, MANAGER_ARCH)
 except Exception:
     MANAGER_ARCH = "amd64"
 # Sada, kterou Manager používá SÁM pro sebe (sken ISO / BDMV, ffprobe, 7-Zip). Na ARM Manageru sada x86 nejde spustit.
@@ -2167,7 +2169,18 @@ def resolve_manager_binary_path(os_type: str, tool: str):
     return p if (p and os.path.isfile(p) and os.path.getsize(p) > 10000) else None
 
 
-_own_tool_ok_cache = {}   # (cesta, mtime, velikost) -> True/False
+_own_tool_ok_cache = {}   # cesta -> ((mtime, velikost), True/False) – jeden záznam na cestu
+_own_tool_ok_lock = threading.Lock()
+_HB_VERSION_RE = re.compile(r"handbrake\s+\d+\.\d+", re.I)
+
+
+def tool_version_output_ok(tool: str, returncode: int, out: str) -> bool:
+    """Opravdu se nástroj spustil? HandBrakeCLI vrací u --version někdy nenulový kód, proto u něj stačí výpis verze
+    („HandBrake 1.10.2“) – samotné slovo „handbrake“ ne: je i v cestě souboru, kterou vypíše chyba zavaděče
+    (ld.so: „…/HandBrakeCLI: error while loading shared libraries“). Ostatní nástroje: návratový kód 0."""
+    if returncode == 0:
+        return True
+    return tool == "hbcli" and bool(_HB_VERSION_RE.search(out or ""))
 
 
 def resolve_manager_own_tool(tool: str):
@@ -2180,22 +2193,26 @@ def resolve_manager_own_tool(tool: str):
         return None
     try:
         st = os.stat(p)
-        key = (p, st.st_mtime, st.st_size)
+        key = (st.st_mtime, st.st_size)
     except Exception:
         return None
-    ok = _own_tool_ok_cache.get(key)
-    if ok is None:
+    rec = _own_tool_ok_cache.get(p)
+    if rec and rec[0] == key:
+        return p if rec[1] else None
+    with _own_tool_ok_lock:   # souběžné dotazy po nahrání nového souboru: test jen jednou, ostatní počkají na výsledek
+        rec = _own_tool_ok_cache.get(p)
+        if rec and rec[0] == key:
+            return p if rec[1] else None
         args = {"hbcli": ["--version"], "ffprobe": ["-version"], "ffmpeg": ["-version"], "7z": ["i"],
                 "mkvmerge": ["--version"], "mkvpropedit": ["--version"]}.get(tool, ["--version"])
         try:
-            res = subprocess.run([p] + args, capture_output=True, text=True, timeout=15)
-            out = ((res.stdout or "") + (res.stderr or "")).lower()
-            ok = res.returncode == 0 or "handbrake" in out
+            res = subprocess.run([p] + args, capture_output=True, text=True, errors="replace", timeout=15)
+            ok = tool_version_output_ok(tool, res.returncode, (res.stdout or "") + (res.stderr or ""))
         except Exception:
             ok = False
         if not ok:
             logger.warning(f"Central tool {p} cannot run on this Manager ({MANAGER_ARCH}) - using the system one instead.")
-        _own_tool_ok_cache[key] = ok
+        _own_tool_ok_cache[p] = (key, ok)
     return p if ok else None
 
 
@@ -2218,8 +2235,9 @@ def binary_header_mismatch(os_type: str, path: str) -> str:
         return ""
     if len(h) < 20 or h[:4] != b"\x7fELF":
         return "not a Linux ELF executable"
-    order = "big" if h[5] == 2 else "little"
-    e_machine = int.from_bytes(h[18:20], order)
+    if h[4] != 2 or h[5] != 1:   # obě sady jsou 64bitové little-endian (x86-64, aarch64) – ne 32bit / big-endian
+        return f"ELF class/endianness {h[4]}/{h[5]} is not 64-bit little-endian"
+    e_machine = int.from_bytes(h[18:20], "little")
     if e_machine != want:
         return f"ELF machine {e_machine} does not match set {o} (expected {want})"
     return ""
@@ -2423,9 +2441,17 @@ def is_x86_linux_worker(w_name: str) -> bool:
     return is_linux_worker(w_name) and worker_arch(w_name) == "amd64"
 
 
-ARCH_TOOLS_GATE_MAX_S = 3600
+ARCH_TOOLS_GATE_MAX_S = 3600     # nejdéle čeká worker na sestavení pro svou architekturu
+ARCH_TOOLS_GATE_START_S = 180    # když nic neběží: tolik času má automatika na založení sestavení
 _arch_tools_gate_since = {}
 _arch_tools_gate_logged = set()
+_arch_tools_gate_seen_build = set()   # workery, u kterých brána viděla běžet sestavení jejich architektury
+
+
+def _arch_tools_gate_reset(w_name: str):
+    _arch_tools_gate_since.pop(w_name, None)
+    _arch_tools_gate_logged.discard(w_name)
+    _arch_tools_gate_seen_build.discard(w_name)
 
 
 def worker_waits_for_arch_tools(w_name: str, mutate: bool = True) -> bool:
@@ -2433,7 +2459,10 @@ def worker_waits_for_arch_tools(w_name: str, mutate: bool = True) -> bool:
     architekturu není na Manageru HandBrakeCLI z centrální sady – jinak by převáděl starým systémovým HandBrake
     z Debianu (1.6) s jiným výsledkem než ostatní workery. Pojistky: čeká nejvýš 1 h od prvního čekání, a vůbec
     ne, když poslední sestavení pro tuto architekturu skončilo chybou nebo když worker už HandBrakeCLI z Manageru
-    používá. x86 workery beze změny. mutate=False jen čte (pro zobrazení ve webu)."""
+    používá. Čeká se jen na skutečné sestavení: běží / čeká ve frontě / navazuje po x86 (řetěz). Když skončí bez
+    HandBrakeCLI (chyba, zrušení, zahození po 10 min), čekání končí hned. Když nic neběží, dostane automatika
+    3 min na založení sestavení, pak worker začne s vlastními nástroji (review 2.13.0 N3).
+    x86 workery beze změny. mutate=False jen čte (pro zobrazení ve webu)."""
     if not is_linux_worker(w_name):
         return False
     arch = worker_arch(w_name)
@@ -2442,8 +2471,7 @@ def worker_waits_for_arch_tools(w_name: str, mutate: bool = True) -> bool:
         return False
     if resolve_manager_binary_path(lset, "hbcli"):
         if mutate:
-            _arch_tools_gate_since.pop(w_name, None)
-            _arch_tools_gate_logged.discard(w_name)
+            _arch_tools_gate_reset(w_name)
         return False
     diag = (worker_telemetry.get(w_name) or {}).get("diag") or {}
     if "manager" in str(diag.get("hb_source") or "").lower():
@@ -2454,15 +2482,17 @@ def worker_waits_for_arch_tools(w_name: str, mutate: bool = True) -> bool:
         building = st in ("QUEUED", "BUILDING") and b_arch == arch
         failed = st == "ERROR" and b_arch == arch
         chained = bool(binary_build_state.get("chain_arm64")) and arch == "arm64"
-    if failed:
-        return False
-    # Čekat má smysl, jen když sestavení pro tuto architekturu běží / čeká, nebo ho automatika sama založí
-    # (sestavení při prvním připojení / automatická aktualizace nástrojů, případně navazující ARM část ručního
-    # „sestavit vše“). Při vypnuté automatice worker nečeká – sestavení je pak na uživateli.
-    if not (building or chained or AppState.auto_update_binaries or AppState.auto_build_on_first_run):
-        return False
     now = time.time()
     since = _arch_tools_gate_since.get(w_name)
+    if building and mutate:
+        _arch_tools_gate_seen_build.add(w_name)
+    if not (building or chained):
+        if w_name in _arch_tools_gate_seen_build or failed:
+            return False   # sestavení pro tuto architekturu skončilo a HandBrakeCLI nepřineslo
+        if not (AppState.auto_update_binaries or AppState.auto_build_on_first_run):
+            return False   # automatika vypnutá – sestavení je na uživateli
+        if since is not None and now - since > ARCH_TOOLS_GATE_START_S:
+            return False   # automatika za 3 min nic nezaložila
     if since is None:
         if not mutate:
             return True
@@ -2742,21 +2772,28 @@ def get_manager_engine_status(manifest: dict):
     lin = (manifest.get(MANAGER_LINUX_SET) or {}) if MANAGER_LINUX_SET else {}
     hb_m, fp_m, sz_m = lin.get("hbcli") or {}, lin.get("ffprobe") or {}, lin.get("7z") or {}
 
-    hb_p = resolve_manager_own_tool("hbcli") or shutil.which("HandBrakeCLI")
-    fp_p = resolve_manager_own_tool("ffprobe") or shutil.which("ffprobe")
-    sz_p = resolve_manager_own_tool("7z") or shutil.which("7zz") or shutil.which("7z")
+    # Centrální = Manager ho opravdu používá (prošel zkouškou spuštění); jinak se ukáže systémový (audit 2.13.0)
+    hb_c, fp_c, sz_c = resolve_manager_own_tool("hbcli"), resolve_manager_own_tool("ffprobe"), resolve_manager_own_tool("7z")
+    hb_p = hb_c or shutil.which("HandBrakeCLI")
+    fp_p = fp_c or shutil.which("ffprobe")
+    sz_p = sz_c or shutil.which("7zz") or shutil.which("7z")
+
+    def _ver(central, m, path):
+        if central:
+            return m.get("version") or "central"
+        return "system" if path else "MISSING"
 
     return {
         "all_ok": bool(hb_p and fp_p and sz_p),
         "hbcli_ok": bool(hb_p),
-        "hbcli_version": hb_m.get("version") or ("system" if hb_p else "MISSING"),
-        "hbcli_central": bool(hb_m.get("available")),
+        "hbcli_version": _ver(hb_c, hb_m, hb_p),
+        "hbcli_central": bool(hb_c),
         "ffprobe_ok": bool(fp_p),
-        "ffprobe_version": fp_m.get("version") or ("system" if fp_p else "MISSING"),
-        "ffprobe_central": bool(fp_m.get("available")),
+        "ffprobe_version": _ver(fp_c, fp_m, fp_p),
+        "ffprobe_central": bool(fp_c),
         "sevenzip_ok": bool(sz_p),
-        "sevenzip_version": sz_m.get("version") or ("system" if sz_p else "MISSING"),
-        "sevenzip_central": bool(sz_m.get("available")),
+        "sevenzip_version": _ver(sz_c, sz_m, sz_p),
+        "sevenzip_central": bool(sz_c),
     }
 
 
@@ -5142,6 +5179,7 @@ def cleanup_deleted_worker_state(w_name: str):
         worker_file_errors, worker_cooldown, worker_intake_off_reason,
     ):
         d.pop(w_name, None)
+    _arch_tools_gate_reset(w_name)
     with handshake_lock:
         worker_handshakes.pop(w_name, None)
         active_handshake_tokens.pop(w_name, None)

@@ -811,8 +811,9 @@ def test_hb_binary(bin_path):
     try:
         res = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=15)
         out = (res.stdout or "") + "\n" + (res.stderr or "")
-        if res.returncode == 0 or "HandBrake" in out:
-            m = re.search(r"HandBrake\s+([\d\.]+)", out)
+        m = re.search(r"HandBrake\s+(\d+\.[\d\.]+)", out)
+        # Samotné slovo „HandBrake“ nestačí – je i v cestě souboru, kterou vypíše chyba zavaděče knihoven (review 2.13.0)
+        if res.returncode == 0 or m:
             ver = (m.group(1) if m else "OK")
             if ck:
                 _bin_probe_cache[ck] = (True, ver)
@@ -2364,6 +2365,26 @@ def fetch_hbw_icon(dst_path: str) -> bool:
     return False
 
 
+def _run_staticx(sx_bin: str, src: str, dst: str, timeout_x86: int) -> bool:
+    """staticx s pojistkou (review 2.13.0): vypršení času nebo chyba nesmí shodit celé sestavení – neúplný výstup
+    se smaže a volající použije náhradní cestu (na ARM dynamicky linkovaný nástroj, na x86 hlášení chyby).
+    Na ARM je kompresní krok staticx pomalejší, proto delší limit."""
+    tmo = timeout_x86 if WORKER_ARCH == "amd64" else timeout_x86 * 4
+    try:
+        r = subprocess.run([sx_bin, "--strip", src, dst], capture_output=True, timeout=tmo)
+        if r.returncode == 0 and os.path.isfile(dst):
+            return True
+        log(f"[SYSTEM-BUILD] staticx failed for {os.path.basename(src)} (exit {r.returncode}).")
+    except Exception as e:
+        log(f"[SYSTEM-BUILD] staticx failed for {os.path.basename(src)}: {e}")
+    try:
+        if os.path.isfile(dst):
+            os.remove(dst)
+    except Exception:
+        pass
+    return False
+
+
 def process_system_build_job_thread(job_id: int, payload: dict):
     global force_update_check
     t0 = time.time()
@@ -2407,7 +2428,7 @@ def process_system_build_job_thread(job_id: int, payload: dict):
     except ValueError as ve:
         log(f"[SECURITY] {ve}")
         try:
-            wc.http_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "BUILD_INVALID_VERSION", "error_detail": str(ve), "worker_name": WORKER_NAME, "version": CURRENT_VERSION}, timeout=10)
+            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "BUILD_INVALID_VERSION", "error_detail": str(ve), "worker_name": WORKER_NAME, "version": CURRENT_VERSION}, timeout=10)
         except Exception:
             pass
         with jobs_lock:   # jinak by úloha zůstala v active_jobs a worker by ji dál hlásil jako běžící (audit 2.13.0)
@@ -2562,7 +2583,7 @@ def process_system_build_job_thread(job_id: int, payload: dict):
                         act_mkv = dv
                     o_sx = os.path.join(b_dir, f"{tk}_static")
                     if os.path.isfile(sx_bin):
-                        subprocess.run([sx_bin, "--strip", sp, o_sx], capture_output=True, timeout=120)
+                        _run_staticx(sx_bin, sp, o_sx, 120)
                     if os.path.isfile(o_sx):
                         os.chmod(o_sx, 0o755)
                         _upload_or_note(LIN_T, tk, o_sx, act_mkv)
@@ -2765,7 +2786,7 @@ def process_system_build_job_thread(job_id: int, payload: dict):
             )
             o_shb = os.path.join(b_dir, "HandBrakeCLI_static")
             if os.path.isfile(sx_bin):   # na ARM se staticx nemusí podařit nainstalovat (viz MKVToolNix výše)
-                subprocess.run([sx_bin, "--strip", b_hb, o_shb], capture_output=True, timeout=180)
+                _run_staticx(sx_bin, b_hb, o_shb, 180)
             elif not win_ok:
                 log(f"[SYSTEM-BUILD] staticx not available on {WORKER_ARCH} - uploading the dynamically linked HandBrakeCLI.")
             f_hb = o_shb if os.path.isfile(o_shb) else b_hb

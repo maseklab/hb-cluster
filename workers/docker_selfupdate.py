@@ -365,11 +365,15 @@ _REMOTE_INFO_CACHE = {}
 
 def _detect_docker_arch() -> str:
     import platform as _pf
+    import sys as _sys
     m = (_pf.machine() or "").lower()
+    is32 = _sys.maxsize <= 2**32   # 32bitový Python na 64bitovém jádře – machine() hlásí jádro (review 2.13.0)
     if m in ("aarch64", "arm64"):
-        return "arm64"
-    if m == "arm" or m.startswith("armv"):   # armv7l, armv8l (32bitové prostředí na 64bitovém jádře) …
+        return "arm" if is32 else "arm64"
+    if m == "arm" or m.startswith("armv") or m in ("aarch64_be", "arm64be"):   # armv7l, armv8l, big-endian …
         return "arm"
+    if m in ("i386", "i486", "i586", "i686", "x86") or (is32 and m in ("x86_64", "amd64")):
+        return "386"
     return "amd64"
 
 

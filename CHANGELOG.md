@@ -10,7 +10,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 ### Changed
 - **Windows tools are ready in advance:** when no x86 Linux worker is online to build them (for example a cluster with only ARM workers), the Manager downloads the Windows tools by itself right away instead of reporting them as missing, so the first Windows worker can start immediately.
 - **No needless re-downloads:** when the Manager downloads Windows tools, other workers no longer delete and re-download all their own tools – they only fetch what actually changed. A full re-download still happens after *Force complete reinstall*.
-- **ARM workers encode with the same HandBrake as the rest of the cluster:** a new ARM worker gets no films until HandBrakeCLI is built for ARM, so it never encodes with the older HandBrake from its system packages (the result could differ from your other workers). The Workers tab shows *Waiting for tools* meanwhile. It waits only while the build is running or will start automatically, and at most 1 hour; if the build fails, the worker starts with its own tools.
+- **ARM workers encode with the same HandBrake as the rest of the cluster:** a new ARM worker gets no films until HandBrakeCLI is built for ARM, so it never encodes with the older HandBrake from its system packages (the result could differ from your other workers). The Workers tab shows *Waiting for tools* meanwhile. It waits only while a build for ARM is running or about to start, and at most 1 hour; if the build fails or is cancelled, the worker starts with its own tools right away.
 - **Tools overview for ARM:** Monitoring → Tools shows the ARM64 tool set next to the x86 and Windows sets; the x86 Linux set is greyed out when no x86 Linux worker is in the cluster (it is not needed). The tool cards in Settings → Tools show the ARM64 version too, and *Upload a tool manually* offers the ARM64 set.
 - **Build that can never start is cancelled:** a tool build waiting for a worker of a certain architecture (for example an ARM device switched off right after it joined) is cancelled after 10 minutes with a clear message, instead of blocking all further builds and updates.
 - **Safer releases:** Docker images are published only when all four images (Manager and worker, x86-64 and ARM64) are built and tested; until then no tag moves. Releases are never cancelled halfway by a newer push.
@@ -21,6 +21,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **32-bit ARM systems** (for example a 32-bit OS on a Raspberry Pi) are no longer mistaken for 64-bit ARM, so they never get tools they cannot run.
 - **CPU name on ARM workers:** ARM workers now show their board and cores (for example *Raspberry Pi 5 Model B (4× Cortex-A76)*) instead of a generic "Linux CPU".
 - **Button labels no longer stay shown without the mouse:** after the page changed under a resting mouse (for example after deleting a worker), a button label in the header could stay visible until you hovered it again.
+- **First Windows worker before the first Linux worker:** when a Windows worker joined first, the Linux tools were later not built automatically for a Linux worker that joined after it.
+- **Slow tool builds on ARM:** a slow final step of a tool build no longer fails the whole build; the worker uses the fallback instead.
 - **A refused build no longer stays "running" on the worker:** when a worker refuses a build (wrong architecture or an invalid version), it no longer keeps reporting it as an active job.
 
 ## [2.12.3] - 2026-11-30

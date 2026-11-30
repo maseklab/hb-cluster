@@ -2359,7 +2359,7 @@ def _drop_stuck_waiting_system_build(now_t: float):
     po založení ARM sestavení), se zruší – jinak by navždy blokoval sestavování i automatickou aktualizaci Manageru
     (stav QUEUED). Dřív si x86 stavbu po 12 s vzal kterýkoli Linux worker, u ARM stavby to nejde (audit 2.13.0)."""
     try:
-        with db_scope(commit=True) as db:
+        with db_scope(commit=True, immediate=True) as db:
             waiting = db.query(models.Job).filter(
                 models.Job.preset_name == "SYSTEM_BUILD", models.Job.status == "WAITING").all()
             for wj in waiting:
@@ -2374,7 +2374,12 @@ def _drop_stuck_waiting_system_build(now_t: float):
                 if mc.select_best_linux_builder_worker(db, arch)[0]:
                     continue
                 jid = wj.id
-                db.delete(wj)
+                # Podmíněné smazání (review 2.13.0 N2): když si úlohu mezitím vzal worker (už není WAITING),
+                # nic se nesmaže a stav sestavení zůstane – jinak by Manager zůstal „BUILDING“ bez úlohy.
+                deleted = db.query(models.Job).filter(
+                    models.Job.id == jid, models.Job.status == "WAITING").delete(synchronize_session=False)
+                if deleted != 1:
+                    continue
                 db.flush()
                 with mc.build_lock:
                     if mc.binary_build_state.get("job_id") in (jid, None) and mc.binary_build_state.get("status") == "QUEUED":
@@ -2394,7 +2399,13 @@ def _auto_build_tick_arm64(source: str, now_t: float, chain: dict = None):
     a je zapnuté sestavení při prvním spuštění – jen jednou za běh Manageru), nebo jako pokračování ručního
     „sestavit vše“ (chain)."""
     global auto_first_arm_build_triggered
+    def _drop_chain():
+        if chain:
+            with mc.build_lock:
+                if mc.binary_build_state.get("chain_arm64") is chain:
+                    mc.binary_build_state["chain_arm64"] = None
     if not mc.has_any_linux_worker("arm64"):
+        _drop_chain()   # ARM worker mezitím smazán – navazující ARM část nemá smysl
         return None
     mf = mc.get_all_binaries_manifest()
     arm = mf.get("linux_arm64") or {}
@@ -2426,6 +2437,8 @@ def _auto_build_tick_arm64(source: str, now_t: float, chain: dict = None):
         res = enqueue_system_build_job_internal(
             db, targets, bool((chain or {}).get("force_rebuild")), force_all=bool((chain or {}).get("force_all")), arch="arm64")
     if not (isinstance(res, dict) and res.get("ok")):
+        if isinstance(res, dict) and res.get("skipped") and res.get("detail") == mc.T("set_build_uptodate"):
+            _drop_chain()   # ARM sada je aktuální – řetěz splněn (ne při chybějícím staviteli – ten řetěz čeká)
         return None
     if arm_first_run:
         auto_first_arm_build_triggered = True
@@ -2487,9 +2500,9 @@ def _auto_build_tick_x86(source: str, now_t: float, first_run: bool):
             if res_dl.get("ok") and not res_dl.get("already_up_to_date"):
                 auto_build_state["win_last_sig"] = wsig
                 auto_build_state["win_last_enqueue"] = time.time()
-                # „první spuštění“ se spotřebuje jen tam, kde žádná Linux x86 sada potřeba není
-                if first_run and not mc.has_any_linux_worker():
-                    auto_first_build_triggered = True
+                # „První spuštění“ se stažením Windows nástrojů NEspotřebuje (review 2.13.0 N5): když se jako první
+                # připojí Windows worker a x86 Linux worker až po něm, sada „linux“ se pak ještě postaví sama.
+                # Opakování stažení brání podpis win_last_sig a to, že po stažení už Windows nástroje nechybí.
                 return win_targets
             return None  # stažení neproběhlo (běží jiné / nic k aktualizaci) -> zkusí se při příštím heartbeatu
         enqueue_system_build_job_internal(db, targets, False)
@@ -4071,7 +4084,7 @@ def api_v2_get_state(request: Request):
                 "target_version": mc.WORKER_VERSION,
                 "is_windows": not mc.is_linux_worker(w_name),
                 "arch": mc.worker_arch(w_name),
-                "waits_for_tools": mc.worker_waits_for_arch_tools(w_name, mutate=False),
+                "waits_for_tools": bool(on_flag and mc.worker_waits_for_arch_tools(w_name, mutate=False)),
                 "windows_settings": mc.get_worker_windows_settings_view(w_name) if not mc.is_linux_worker(w_name) else None,
                 "telemetry": t_data,
                 "handshake": hs_data,
@@ -4481,6 +4494,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                             with mc.build_lock:
                                 mc.binary_build_state["status"] = "IDLE"
                                 mc.binary_build_state["updating_tools"] = []
+                                mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
                                 mc.binary_build_state["step_message"] = mc.T("api_cancelled_by_user")
                         j.status = "CANCELLED"
                         setattr(j, "is_paused", False)
@@ -4547,6 +4561,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     with mc.build_lock:
                         mc.binary_build_state["status"] = "IDLE"
                         mc.binary_build_state["updating_tools"] = []
+                        mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
                 with mc.media_cache_lock:
                     for jid in req.job_ids:
                         mc.job_info_cache.pop(jid, None)
@@ -4903,6 +4918,7 @@ def api_v2_stop_worker_and_jobs(worker_name: str, req: V2WorkerStopRequest = Non
                     with mc.build_lock:
                         mc.binary_build_state["status"] = "IDLE"
                         mc.binary_build_state["updating_tools"] = []
+                        mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
                         mc.binary_build_state["step_message"] = mc.T("api_stopped_by_user")
                 j.status = "CANCELLED"
                 setattr(j, "is_paused", False)
@@ -5016,6 +5032,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                         with mc.build_lock:
                             mc.binary_build_state["status"] = "IDLE"
                             mc.binary_build_state["updating_tools"] = []
+                            mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
                             mc.binary_build_state["step_message"] = mc.T("api_stopped_by_user")
                     j.status = "CANCELLED"
                     setattr(j, "is_paused", False)

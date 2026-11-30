@@ -5209,7 +5209,7 @@ createApp({
   const sameBox = (a, b) => !!a && !!b && a.closest('[data-hb-pop]') === b.closest('[data-hb-pop]');
   const siblingHovered = (g) => {
     const box = g.closest('[data-hb-pop]');
-    const h = box ? Array.from(box.querySelectorAll('.group:hover')).find(x => x !== g && labelOf(x) && !x.classList.contains('hb-pop-skip')) : null;
+    const h = box ? Array.from(box.querySelectorAll('.group:hover')).find(x => x !== g && labelOf(x) && !x.classList.contains('hb-pop-skip') && pointerIn(x)) : null;
     return !!h;
   };
   const hideOthers = (keep) => layers.forEach((_, og) => { if (og !== keep && (!isHeld(og) || sameBox(og, keep))) hide(og); });
@@ -5239,7 +5239,7 @@ createApp({
     clearTimeout(openTimer);
     const quick = layers.size > 0 || Date.now() - lastTs < 350;
     if (quick) hideOthers(g);                      // přejetí na souseda: starý popisek hned zajíždí
-    openTimer = setTimeout(() => { hideOthers(g); if (g.matches(':hover') && !layers.has(g)) show(g); }, quick ? NEXT_DELAY_MS : OPEN_DELAY_MS);
+    openTimer = setTimeout(() => { hideOthers(g); if (pointerIn(g) && !layers.has(g)) show(g); }, quick ? NEXT_DELAY_MS : OPEN_DELAY_MS);
   }, { passive: true });
   document.addEventListener('pointerout', (e) => {
     if (e.pointerType !== 'mouse') return;
@@ -5252,6 +5252,7 @@ createApp({
   let pressedG = null;
   const releasePress = () => { if (pressedG) { const st = layers.get(pressedG); if (st && st.press) st.press(false); pressedG = null; } };
   document.addEventListener('pointerdown', (e) => {
+    trackPt(e);
     if (e.pointerType !== 'mouse' || e.button !== 0 || !root.classList.contains('hb-pop-on')) return;
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     const st = g ? layers.get(g) : null;
@@ -5267,7 +5268,8 @@ createApp({
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     if (!g || !labelOf(g) || g.classList.contains('hb-pop-skip')) return;
     clearTimeout(openTimer);
-    setTimeout(() => { if (g.isConnected && (g.matches(':hover') || isHeld(g))) show(g); }, 40);
+    if (e.clientX || e.clientY) lastPt = { x: e.clientX, y: e.clientY };   // klik bez pohybu myši (např. po návratu do okna)
+    setTimeout(() => { if (g.isConnected && (pointerIn(g) || isHeld(g))) show(g); }, 40);
   }, true);
   // posun stránky / změna okna: popisky s position: fixed by se rozjely → zavřít (při dalším pohybu se ukážou znovu)
   window.addEventListener('scroll', (e) => {

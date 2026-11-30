@@ -1139,7 +1139,7 @@ Core UI Architecture:
               <div class="flex items-center gap-1.5 flex-wrap">
                 <span v-for="toolKey in ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z']" :key="'lin-' + toolKey"
                       @click="switchTab('settings', 'binaries')"
-                      :class="(builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? 'bg-slate-900 border-slate-700 text-slate-500' : getBinaryBarBadge('linux', toolKey).cls" :title="getBinaryBarBadge('linux', toolKey).tooltip"
+                      :class="(builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? 'bg-slate-900 border-slate-700 text-slate-500' : getBinaryBarBadge('linux', toolKey).cls" :title="(builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? t('mon_bins_no_x86_linux') : getBinaryBarBadge('linux', toolKey).tooltip"
                       class="border text-[11px] font-mono px-2.5 py-0.5 rounded-lg cursor-pointer transition">
                   {{ toolDisplayLabel(toolKey) }}: <strong>{{ (builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? '—' : getBinaryBarBadge('linux', toolKey).text }}</strong>
                 </span>

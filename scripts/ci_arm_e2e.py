@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -273,12 +274,14 @@ def main():
             wait_for("worker tools", worker_uses_central, 600, 10)
             if not args.local:
                 # Centrální nástroje, které si worker stáhl, musí jít na této architektuře opravdu spustit
-                for cmd in (["/data/binaries/HandBrakeCLI", "--version"], ["/data/binaries/ffprobe", "-version"],
+                for cmd in (["/data/binaries/HandBrakeCLI", "--version"], ["/data/binaries/ffmpeg", "-version"],
+                            ["/data/binaries/ffprobe", "-version"],
                             ["/data/binaries/mkvmerge", "--version"], ["/data/binaries/mkvpropedit", "--version"],
                             ["/data/binaries/7zz", "i"]):
                     r = run(["docker", "exec", "hb-e2e-worker"] + cmd, check=False, timeout=60)
                     first = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
-                    if r.returncode != 0 and not (cmd[0].endswith("HandBrakeCLI") and "handbrake" in " ".join(first[:5]).lower()):
+                    # HandBrakeCLI: stačí výpis verze („HandBrake 1.x“) – ne samotné slovo z cesty v chybě zavaděče knihoven
+                    if r.returncode != 0 and not (cmd[0].endswith("HandBrakeCLI") and re.search(r"HandBrake\s+\d+\.\d+", "\n".join(first))):
                         raise TestFailed(f"central tool does not run in the worker: {' '.join(cmd)} (exit {r.returncode}): {' | '.join(first[-5:])}")
                     log(f"{os.path.basename(cmd[0])}: {first[0][:100] if first else 'OK'}")
 

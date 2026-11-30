@@ -57,7 +57,7 @@ With `docker.sock` mounted, the worker updates itself by pulling its new image a
 The Manager and the Linux worker also run on **64-bit ARM** (arm64 / aarch64) – for example a Raspberry Pi 4 / 5 with a 64-bit system or an ARM NAS. The images are the same (`ghcr.io/maseklab/hb-manager`, `ghcr.io/maseklab/hb-worker`, same tags); Docker picks the right one by itself, so the compose stays the same. ARM and x86 workers can be mixed in one cluster.
 
 - **ARM workers have their own set of tools.** The first ARM worker that joins builds HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip for ARM (this takes a while – on a small device such as a Raspberry Pi an hour or more). The x86 tools are not affected. Monitoring → Tools shows the ARM64 set separately.
-- **Until its HandBrakeCLI is ready, an ARM worker gets no films** (the Workers tab shows *Waiting for tools*), so all workers encode with the same HandBrake version. It waits at most 1 hour; if the build fails, it starts with its own tools.
+- **Until its HandBrakeCLI is ready, an ARM worker gets no films** (the Workers tab shows *Waiting for tools*), so all workers encode with the same HandBrake version. It waits only while the build is running or about to start, and at most 1 hour; if the build fails or is cancelled, it starts with its own tools.
 - **32-bit ARM** (for example a 32-bit Raspberry Pi OS) is not supported.
 - **Why beta:** ARM is tested automatically on every development build on a real ARM machine (Manager, worker, tool build, test encode), but it has seen little use on real home devices so far. Please report anything that does not work in [Issues](https://github.com/maseklab/hb-cluster/issues).
 
