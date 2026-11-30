@@ -2580,7 +2580,8 @@ def _get_next_job_locked(
             # přiděluje se PŘED kontrolou úložiště, video slotů i pozastaveného příjmu video úloh,
             # Tier 1 = nejsilnější volný Linux worker, Tier 2 = nejsilnější vytížený (souběžně mimo sloty).
             sys_j = next((j for j in wait_all if mc.is_system_build_job(j)), None)
-            if sys_j and mc.is_linux_worker(worker_name):
+            # Jen x86-64 Linux worker (podpora ARM, 2.13.0): ARM worker nesmí převzít stavbu ani po 12 s čekání
+            if sys_j and mc.is_x86_linux_worker(worker_name):
                 t_builder, fb_b, _ = mc.select_best_linux_builder_worker(db)
                 wait_age = now_t - (mc.binary_build_state.get("started_at") or now_t)
                 if t_builder == worker_name or wait_age > 12.0:
@@ -3697,6 +3698,9 @@ def _builder_upload_refusal(w_key: str, w_name: str, os_k: str, tool_k: str) -> 
             return "klíč workeru neodpovídá builderu"
         if (os_k, tool_k) not in mc.allowed_build_uploads(sys_j.hb_json_payload):
             return "nástroj není v zadání sestavení"
+    # Sada "linux" je pro x86-64 – nástroje od workeru jiné architektury (ARM) by ji rozbily (podpora ARM, 2.13.0)
+    if os_k == "linux" and mc.worker_arch(w_name) != "amd64":
+        return f"worker má architekturu {mc.worker_arch(w_name)}, sada linux je jen pro amd64"
     return ""
 
 
@@ -3879,6 +3883,7 @@ def api_v2_get_state(request: Request):
                 "seen_ip": "" if sec.is_masked_peer(mc.worker_seen_ip.get(w_name, "")) else mc.worker_seen_ip.get(w_name, ""),
                 "target_version": mc.WORKER_VERSION,
                 "is_windows": not mc.is_linux_worker(w_name),
+                "arch": mc.worker_arch(w_name),
                 "windows_settings": mc.get_worker_windows_settings_view(w_name) if not mc.is_linux_worker(w_name) else None,
                 "telemetry": t_data,
                 "handshake": hs_data,

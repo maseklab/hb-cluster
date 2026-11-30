@@ -428,6 +428,12 @@ def ensure_worker_core_module():
 ensure_worker_core_module()
 import worker_core as wc
 
+# Architektura procesoru (podpora ARM, 2.13.0 krok 1): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
+# Centrální nástroje Manageru (sada "linux") jsou zatím jen pro amd64 – jiná architektura je
+# nestahuje (nešly by spustit) a nikdy je nestaví (nesmí přepsat sadu pro x86 workery).
+WORKER_ARCH = wc.normalize_cpu_arch()
+_arch_skip_logged = False
+
 if not SELFTEST:
     # Vlastní klíč workeru (/data/worker_identity.json). Až PO importu worker_core (dev.27 to volal dřív → pád při startu).
     # Chyba tady nesmí nikdy zastavit worker – bez klíče worker běží dál jako dřív.
@@ -1022,7 +1028,7 @@ def check_and_apply_binary_generation(remote_gen: int, allow_hb_update: bool):
 
 
 def sync_and_resolve_hb_binary(allow_hb_update=True):
-    global HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI, HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE
+    global HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI, HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE, _arch_skip_logged
     with _bin_sync_lock:
         os.makedirs(BIN_DIR, exist_ok=True)
         try:
@@ -1056,7 +1062,15 @@ def sync_and_resolve_hb_binary(allow_hb_update=True):
                     except Exception:
                         pass
 
-                lin_b = (inf.get("binaries") or {}).get("linux") or {}
+                # Sada "linux" na Manageru je pro x86-64 (amd64). Jiná architektura (ARM) ji nestahuje
+                # a používá systémové balíčky (apt), dokud Manager nebude mít sadu pro její architekturu.
+                if WORKER_ARCH == "amd64":
+                    lin_b = (inf.get("binaries") or {}).get("linux") or {}
+                else:
+                    lin_b = {}
+                    if not _arch_skip_logged:
+                        _arch_skip_logged = True
+                        log(wc.T('w_arch_central_tools_skipped', WORKER_ARCH))
                 t_map = [
                     ("hbcli", CUSTOM_HB_PATH, MARKER_HB_MANAGER, "HandBrakeCLI"),
                     ("ffmpeg", CUSTOM_FFMPEG_PATH, MARKER_FFMPEG_MANAGER, "ffmpeg"),
@@ -1272,6 +1286,7 @@ def collect_diagnostics():
     topo = wc.detect_cpu_topology() or {}
     cached_diagnostics = {
         "os": "Linux (Docker)",
+        "arch": WORKER_ARCH,
         "host_os": get_docker_host_os(),
         "net": wc.get_worker_network_info(MANAGER_URL),
         "cpu_model": get_cpu_model_name(),
@@ -2311,6 +2326,17 @@ def process_system_build_job_thread(job_id: int, payload: dict):
         log(f"[SECURITY] {ve}")
         try:
             wc.http_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "BUILD_INVALID_VERSION", "error_detail": str(ve), "worker_name": WORKER_NAME, "version": CURRENT_VERSION}, timeout=10)
+        except Exception:
+            pass
+        return
+
+    # Pojistka (podpora ARM, 2.13.0 krok 1): sestavené nástroje se nahrávají do sady "linux" = x86-64.
+    # Worker jiné architektury (ARM) by je přepsal nástroji, které x86 workery nespustí → odmítnout.
+    # Nový Manager takovému workeru stavbu nepřidělí; tohle chrání i proti staršímu Manageru.
+    if WORKER_ARCH != "amd64":
+        log(wc.T('w_sysbuild_arch_refused', WORKER_ARCH))
+        try:
+            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": f"SYSTEM_BUILD refused: worker architecture {WORKER_ARCH} (central Linux tools are amd64 only)", "version": CURRENT_VERSION}, timeout=10)
         except Exception:
             pass
         return

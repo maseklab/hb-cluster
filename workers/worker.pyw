@@ -6056,6 +6056,7 @@ class HandBrakeWorkerApp:
         self.cached_diag = {
             "ota": wc.update_retry_view(self.update_retry_state),   # O4: proč a do kdy čeká aktualizace
             "os": WINDOWS_VERSION_LABEL,
+            "arch": wc.normalize_cpu_arch(),   # podpora ARM (2.13.0): x64 Python i na Windows ARM hlásí amd64 = nástroje x64
             "cpu_model": WINDOWS_CPU_NAME,
             "net": wc.get_worker_network_info(self.config.get('server_url', '')),
             "is_hybrid_cpu": bool((self.hybrid_cpu or {}).get("is_hybrid")),

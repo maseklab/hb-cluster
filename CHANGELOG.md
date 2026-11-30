@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.13.0] - Unreleased
+### Added
+- **Groundwork for ARM (arm64) support:** workers now report their processor architecture, and the Workers tab shows an *ARM64* badge on workers that are not x86-64. The Manager's central tools (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip) are still built for x86-64 only, so an ARM worker uses its own system tools and is never chosen to build tools for the cluster – it could otherwise replace them with versions your x86 workers cannot run. ARM images and a separate tool set for ARM workers follow in the next steps.
+
 ## [2.12.3] - 2026-11-30
 ### Important
 - **"Start before sign-in" on Windows workers is temporarily switched off.** It ran as a Windows scheduled task of the "S4U" type, and Windows has a known bug that deletes saved passwords while such a task exists: apps and browsers sign you out, and mapped network drives stop reconnecting after a restart. Workers that used it switch to "After sign-in" on their own after updating and remove the task (Windows asks for permission once). If you used this mode, sign in to your apps again and re-save your network drive password once; after that it stays. The mode will come back when there is a safe replacement.

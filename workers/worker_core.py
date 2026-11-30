@@ -2898,6 +2898,32 @@ def normalize_custom_cores(raw_cores, total_threads: int = 0) -> list:
     return sorted(set(out))
 
 
+def normalize_cpu_arch(raw=None) -> str:
+    """Architektura procesoru tak, jak ji worker hlásí Manageru (diag["arch"]).
+
+    'amd64' = x86-64 (Intel / AMD), 'arm64' = 64bitový ARM (aarch64), 'arm' = 32bitový ARM,
+    '386' = 32bitové x86, jinak zjednodušený název z platform.machine().
+    Podpora ARM (2.13.0, krok 1): Manager podle toho pozná, které centrální nástroje worker
+    umí spustit. Starší workery architekturu neposílají – Manager je bere jako 'amd64'.
+    """
+    if raw is None:
+        try:
+            import platform as _pf
+            raw = _pf.machine()
+        except Exception:
+            raw = ""
+    s = str(raw or "").strip().lower()
+    if s in ("x86_64", "amd64", "x64", "em64t", "intel64"):
+        return "amd64"
+    if s in ("aarch64", "arm64", "armv8", "armv8l", "armv8b", "aarch64_be"):
+        return "arm64"
+    if s == "arm" or s.startswith("armv"):
+        return "arm"
+    if s in ("i386", "i486", "i586", "i686", "x86"):
+        return "386"
+    return s or "unknown"
+
+
 def detect_cpu_topology(force_refresh: bool = False) -> dict:
     """
     Detekuje kompletní topologii CPU (fyzická jádra, HT/SMT vlákna, P-Cores a E-Cores).

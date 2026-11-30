@@ -618,7 +618,7 @@ createApp({
       const updTools = this.state.binary_builder?.updating_tools || [];
       const ffRecent = Boolean(this.state.binary_builder?.ffmpeg_recent);
 
-      const hasLinWorker = this.linuxWorkersList.length > 0;
+      const hasLinWorker = this.builderWorkersList.length > 0;   // sada „linux“ = x86-64 (ARM ji nepoužívá)
       const makeCard = (target, title, shortTitle, descKey, mainKey, extraLinKeys, extraWinKeys, upKey) => {
         const lObj = lin[mainKey] || {};
         const wObj = win[mainKey] || {};
@@ -823,6 +823,8 @@ createApp({
     },
     onlineWorkers() { return (this.state.workers || []).filter(w => w.is_online); },
     linuxWorkersList() { return (this.state.workers || []).filter(w => String(w?.telemetry?.diag?.os || '').toLowerCase().includes('linux')); },
+    // Stavitel nástrojů = jen x86-64 Linux worker (sada „linux“ je pro amd64; podpora ARM, 2.13.0)
+    builderWorkersList() { return this.linuxWorkersList.filter(w => this.workerArch(w) === 'amd64'); },
     isBuildRunning() { const s = this.state.binary_builder?.status; return s === 'QUEUED' || s === 'BUILDING'; },
     missingBinariesCount() { return (this.state.binary_builder?.missing_binaries || []).length; },
     updatesAvailableCount() { return (this.state.binary_builder?.updates_available || []).length; },
@@ -2090,7 +2092,9 @@ createApp({
     },
     getWorkerOsKey(w) {
       const s = String(w?.telemetry?.diag?.os || '').toLowerCase();
-      return s.includes('linux') ? 'linux' : (s.includes('win') ? 'windows' : '');
+      // ARM Linux worker zatím centrální sadu nemá (sada „linux“ je x86-64) → nesrovnávat s ní
+      if (s.includes('linux')) return this.workerArch(w) === 'amd64' ? 'linux' : '';
+      return s.includes('win') ? 'windows' : '';
     },
     isWorkerToolPendingSync(w, toolKey) {
       if (!w || !w.is_online || !w.telemetry?.diag) return false;
@@ -3532,11 +3536,23 @@ createApp({
     workerOsInfo(w) {
       const d = w?.telemetry?.diag || {};
       const os = String(d.os || '').trim();
+      const archSfx = this.workerArchLabel(w) ? ` · ${this.workerArchLabel(w)}` : '';
       if (w?.is_windows !== false) {
-        return { icon: 'windows', label: /^Windows\s+\d+/i.test(os) ? os : 'Windows' };
+        return { icon: 'windows', label: (/^Windows\s+\d+/i.test(os) ? os : 'Windows') + archSfx };
       }
       const host = String(d.host_os || '').trim();
-      return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') };
+      return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') + archSfx };
+    },
+    // Architektura procesoru workeru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
+    // Starší workery ji neposílají → amd64 (Manager posílá w.arch už normalizovanou).
+    workerArch(w) {
+      return String(w?.arch || w?.telemetry?.diag?.arch || 'amd64').toLowerCase();
+    },
+    // Štítek jen pro jinou architekturu než x86-64 (u běžných PC by byl jen šum)
+    workerArchLabel(w) {
+      const a = this.workerArch(w);
+      if (a === 'amd64') return '';
+      return ({ arm64: 'ARM64', arm: 'ARM 32-bit', '386': 'x86 32-bit' })[a] || a.toUpperCase();
     },
     // IP workeru: Windows / Linux s host sítí pošle svou skutečnou adresu (rozhraní k Manageru);
     // dockerová vnitřní (172.16–31.x) u Linuxu se nahradí adresou, kterou vidí Manager

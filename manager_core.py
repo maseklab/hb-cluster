@@ -50,7 +50,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 
-FALLBACK_VERSION = "2.12.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.13.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -2306,11 +2306,44 @@ def probe_binary_version_string(os_type: str, tool: str, filepath: str, md5_hash
     return "", is_cust
 
 
-def has_any_linux_worker() -> bool:
-    """Vrátí True, pokud je v klastru zaregistrován nebo online alespoň jeden Linux worker."""
+def normalize_cpu_arch(raw) -> str:
+    """Stejná logika jako worker_core.normalize_cpu_arch (Manager worker_core neimportuje).
+    'amd64' = x86-64, 'arm64' = 64bitový ARM, 'arm' = 32bitový ARM, '386' = 32bitové x86."""
+    s = str(raw or "").strip().lower()
+    if s in ("x86_64", "amd64", "x64", "em64t", "intel64"):
+        return "amd64"
+    if s in ("aarch64", "arm64", "armv8", "armv8l", "armv8b", "aarch64_be"):
+        return "arm64"
+    if s == "arm" or s.startswith("armv"):
+        return "arm"
+    if s in ("i386", "i486", "i586", "i686", "x86"):
+        return "386"
+    return s or "unknown"
+
+
+def worker_arch(w_name: str) -> str:
+    """Architektura workeru z telemetrie (diag["arch"]). Podpora ARM, 2.13.0 krok 1:
+    starší workery (do 2.12.x) architekturu neposílají a existovaly jen pro x86 → 'amd64'."""
+    diag = (worker_telemetry.get(w_name) or {}).get("diag") or {}
+    raw = diag.get("arch")
+    return normalize_cpu_arch(raw) if raw else "amd64"
+
+
+def is_x86_linux_worker(w_name: str) -> bool:
+    """Linux worker s x86-64 (amd64). Jen ten smí stavět a používat centrální sadu nástrojů "linux"
+    (ta je zatím jen pro amd64; ARM worker by ji přepsal nástroji, které x86 workery nespustí)."""
+    return is_linux_worker(w_name) and worker_arch(w_name) == "amd64"
+
+
+def has_any_linux_worker(arch: str = "amd64") -> bool:
+    """True, pokud je v klastru (zaregistrovaný nebo online) Linux worker dané architektury.
+    Výchozí 'amd64': rozhoduje, zda Manager potřebuje centrální sadu nástrojů "linux" (x86-64)
+    a zda je kdo by ji postavil. Linux worker na ARM sadu "linux" nepoužívá (podpora ARM, 2.13.0)."""
+    want = normalize_cpu_arch(arch)
     for _, telem in list(worker_telemetry.items()):
-        os_s = str(((telem or {}).get("diag") or {}).get("os") or "").lower()
-        if "linux" in os_s:
+        diag = (telem or {}).get("diag") or {}
+        os_s = str(diag.get("os") or "").lower()
+        if "linux" in os_s and (normalize_cpu_arch(diag.get("arch")) if diag.get("arch") else "amd64") == want:
             return True
     return False
 
@@ -3082,9 +3115,11 @@ def select_best_linux_builder_worker(db_session):
     2-tier Linux builder selection:
     Tier 1: Strongest IDLE online Linux worker (0 active compute jobs).
     Tier 2: Strongest BUSY online Linux worker (runs SYSTEM_BUILD concurrently, bypassing slot limits).
+    Jen x86-64 (amd64) Linux workery: sestavené nástroje jdou do sady "linux" pro x86 workery
+    (podpora ARM, 2.13.0 krok 1 – ARM worker stavitelem být nesmí, ani když ho uživatel zvolí).
     """
     now_ts = time.time()
-    online_lin = [w for w, t in active_workers.items() if (now_ts - t) <= 45 and is_linux_worker(w)]
+    online_lin = [w for w, t in active_workers.items() if (now_ts - t) <= 45 and is_x86_linux_worker(w)]
     if not online_lin:
         return None, False, []
 
