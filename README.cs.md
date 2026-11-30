@@ -109,8 +109,8 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 | Část | Běží na | Poznámka |
 |---|---|---|
-| **HB Manager** | Docker na Linuxu (amd64) – NAS, domácí server, PC | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. ARM je v plánu. |
-| **Linux worker** | Docker na Linuxu (amd64) | Compose vygeneruje Manager. Sestavuje statické HandBrakeCLI / FFmpeg pro celý cluster. |
+| **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. |
+| **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Sestavuje statické HandBrakeCLI / FFmpeg pro celý cluster; ARM worker sestavuje nástroje pro ARM workery. Viz [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
 | **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. |
 | **Prohlížeč** | Aktuální Chrome, Edge, Firefox, Safari – počítač i mobil | Jde nainstalovat jako aplikace (PWA). |
 
@@ -132,7 +132,8 @@ HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHu
 - **Tvorba úloh v prohlížeči** – výběr videí, stop a presetů přímo v Manageru bez exportu `.json`.
 - **Režim Turbo** – rozdělit jeden dlouhý film na části, převést je na všech workerech najednou a spojit.
 - **Motivy vzhledu** – světlý, tmavý, OLED černý a další.
-- **ARM** – Manager a workery pro Raspberry Pi a ARM NAS; šablona pro Unraid.
+- **ARM** – opustit betu po dalším testování na skutečných zařízeních (Raspberry Pi, ARM NAS).
+- **Unraid** – hotová šablona.
 
 ## Podpora
 

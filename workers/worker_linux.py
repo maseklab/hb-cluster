@@ -1188,14 +1188,91 @@ def get_effective_cpu_cores():
     return max(1, aff_n)
 
 
+# ARM procesory v /proc/cpuinfo nemají „model name“ – jen kód výrobce a typu jádra (CPU implementer / CPU part).
+# Překlad nejběžnějších (stejně jako lscpu); neznámé jádro = „ARM 0x…“. (Podpora ARM, 2.13.0)
+_ARM_CPU_PARTS = {
+    0x41: ("", {0xd03: "Cortex-A53", 0xd04: "Cortex-A35", 0xd05: "Cortex-A55", 0xd07: "Cortex-A57",
+                0xd08: "Cortex-A72", 0xd09: "Cortex-A73", 0xd0a: "Cortex-A75", 0xd0b: "Cortex-A76",
+                0xd0c: "Neoverse-N1", 0xd0d: "Cortex-A77", 0xd0e: "Cortex-A76AE", 0xd40: "Neoverse-V1",
+                0xd41: "Cortex-A78", 0xd42: "Cortex-A78AE", 0xd44: "Cortex-X1", 0xd46: "Cortex-A510",
+                0xd47: "Cortex-A710", 0xd48: "Cortex-X2", 0xd49: "Neoverse-N2", 0xd4a: "Neoverse-E1",
+                0xd4b: "Cortex-A78C", 0xd4d: "Cortex-A715", 0xd4e: "Cortex-X3", 0xd4f: "Neoverse-V2",
+                0xd80: "Cortex-A520", 0xd81: "Cortex-A720", 0xd82: "Cortex-X4", 0xd84: "Neoverse-V3",
+                0xd85: "Cortex-X925", 0xd87: "Cortex-A725", 0xd8e: "Neoverse-N3"}),
+    0xc0: ("Ampere ", {0xac3: "AmpereOne", 0xac4: "AmpereOne A"}),
+    0x48: ("HiSilicon ", {0xd01: "TaiShan-v110", 0xd02: "TaiShan-v120"}),
+    0x51: ("Qualcomm ", {0x001: "Oryon", 0x800: "Kryo-2XX-Gold", 0x801: "Kryo-2XX-Silver",
+                         0x802: "Kryo-3XX-Gold", 0x803: "Kryo-3XX-Silver", 0x804: "Kryo-4XX-Gold", 0x805: "Kryo-4XX-Silver"}),
+    0x61: ("Apple ", {}),
+    0x46: ("Fujitsu ", {0x001: "A64FX"}),
+    0x6d: ("Microsoft ", {0xd49: "Azure-Cobalt-100"}),
+}
+
+
+def _arm_cpu_model_from_cpuinfo(txt: str) -> str:
+    """'4× Cortex-A76' nebo 'Raspberry Pi 5 Model B Rev 1.0 (4× Cortex-A76)'; big.LITTLE '4× Cortex-A76 + 4× Cortex-A55'."""
+    board = ""
+    cores = []          # (implementer, part) pro každé jádro
+    impl = None
+    for ln in txt.splitlines():
+        if ":" not in ln:
+            continue
+        k, v = (x.strip() for x in ln.split(":", 1))
+        kl = k.lower()
+        try:
+            if kl == "cpu implementer":
+                impl = int(v, 16)
+            elif kl == "cpu part" and impl is not None:
+                cores.append((impl, int(v, 16)))
+                impl = None
+        except ValueError:
+            pass
+        if kl == "model" and v and not v.isdigit():
+            board = v
+    if not board:
+        for dt in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
+            try:
+                with open(dt, "rb") as f:
+                    board = f.read().decode("utf-8", "replace").strip("\x00 \n")
+                if board:
+                    break
+            except Exception:
+                pass
+    counts = {}
+    for im, pt in cores:
+        pref, parts = _ARM_CPU_PARTS.get(im, ("", {}))
+        name = parts.get(pt)
+        if not name:
+            name = f"{pref}ARM 0x{pt:03x}"
+        elif pref and not name.startswith(pref.strip()):
+            name = pref + name
+        counts[name] = counts.get(name, 0) + 1
+    cpu = " + ".join(f"{n}× {nm}" for nm, n in sorted(counts.items(), key=lambda x: -x[1]))
+    if board and cpu:
+        return f"{board} ({cpu})"
+    return board or cpu
+
+
 def get_cpu_model_name():
+    txt = ""
     try:
-        with open("/proc/cpuinfo", "r") as f:
-            for ln in f:
-                if "model name" in ln:
-                    return ln.split(":", 1)[1].strip()
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read()
     except Exception:
         pass
+    for ln in txt.splitlines():
+        if ln.lower().startswith("model name") and ":" in ln:
+            v = ln.split(":", 1)[1].strip()
+            # ARM jádra někdy hlásí jen obecné „ARMv8 Processor rev 1 (v8l)“ – pak radši typ jader / desku
+            if v and not v.lower().startswith("armv"):
+                return v
+    if WORKER_ARCH in ("arm64", "arm"):
+        try:
+            arm = _arm_cpu_model_from_cpuinfo(txt)
+            if arm:
+                return arm
+        except Exception:
+            pass
     return "Linux CPU"
 
 

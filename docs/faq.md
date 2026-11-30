@@ -26,6 +26,9 @@ The new Manager version is published but the worker image of the same version is
 **I forgot the web password.**
 Create an empty file `reset_admin_password` in the Manager's `/data` folder and wait 10 seconds – sign-in turns off.
 
+**Does it run on a Raspberry Pi?**
+Yes, in beta: the Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5 with a 64-bit system, ARM NAS). See [ARM (beta)](workers.md#arm-arm64--beta). A new ARM worker first builds its tools, which takes a while; until then it shows *Waiting for tools*.
+
 **Where are the logs?**
 In the **Live Logs** tab (Manager and all workers). On disk: `cluster_manager.log` in the Manager's `/data`, `worker.log` in a Linux worker's `/data`.
 

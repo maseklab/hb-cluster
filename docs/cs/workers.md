@@ -52,6 +52,17 @@ Worker uklízí jen své vlastní dočasné soubory. Když složka, kterou mu d�
 
 S namapovaným `docker.sock` se worker aktualizuje sám – stáhne nový obraz a znovu vytvoří svůj kontejner. Bez něj aktualizujte ručně: `docker compose pull && docker compose up -d`.
 
+## ARM (arm64) – beta
+
+Manager i Linux worker běží také na **64bitovém ARM** (arm64 / aarch64) – například na Raspberry Pi 4 / 5 s 64bitovým systémem nebo na ARM NAS. Obrazy jsou stejné (`ghcr.io/maseklab/hb-manager`, `ghcr.io/maseklab/hb-worker`, stejné značky); Docker si sám vybere ten správný, compose zůstává stejný. ARM a x86 workery jde v jednom clusteru kombinovat.
+
+- **ARM workery mají vlastní sadu nástrojů.** První připojený ARM worker sestaví HandBrakeCLI, FFmpeg, MKVToolNix a 7-Zip pro ARM (chvíli to trvá – na malém zařízení jako Raspberry Pi i hodinu a víc). Nástrojů pro x86 se to nedotkne. Monitoring → Nástroje ukazuje sadu ARM64 zvlášť.
+- **Dokud není jeho HandBrakeCLI hotový, ARM worker nedostává filmy** (na záložce Workery svítí *Čeká na nástroje*) – všechny workery tak převádějí stejnou verzí HandBrake. Čeká nejvýš 1 hodinu; pokud sestavení selže, začne s vlastními nástroji.
+- **32bitový ARM** (například 32bitový Raspberry Pi OS) podporovaný není.
+- **Proč beta:** ARM se automaticky testuje u každého vývojového sestavení na skutečném ARM stroji (Manager, worker, sestavení nástrojů, zkušební převod), ale na skutečných domácích zařízeních zatím běžel málo. Cokoli, co nefunguje, prosím nahlaste v [Issues](https://github.com/maseklab/hb-cluster/issues).
+
+Počítejte s mnohem nižší rychlostí než u stolního PC: x265 na Raspberry Pi 5 převádí 1080p rychlostí nanejvýš několika snímků za sekundu. ARM zařízení se nejlépe hodí jako další worker nebo jako stále zapnutý Manager.
+
 ## Sloty, výkon a priorita
 
 - **Sloty** – úloha zabere sloty podle cílového rozlišení: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K má ve výchozím stavu 4 sloty (1× 4K, 2× 1080p, 4× SD…), worker pro 1080p 2, worker jen pro SD 1. Změníte to na kartě workeru.

@@ -26,6 +26,9 @@ Nová verze Manageru je vydaná, ale obraz workeru stejné verze zatím ne. Mana
 **Zapomněl jsem heslo do webu.**
 Ve složce `/data` Manageru vytvořte prázdný soubor `reset_admin_password` a počkejte 10 sekund – přihlášení se vypne.
 
+**Běží to na Raspberry Pi?**
+Ano, v betě: Manager i Linux worker běží na 64bitovém ARM (Raspberry Pi 4 / 5 s 64bitovým systémem, ARM NAS). Viz [ARM (beta)](workers.md#arm-arm64--beta). Nový ARM worker si nejdřív sestaví nástroje, což chvíli trvá; do té doby ukazuje *Čeká na nástroje*.
+
 **Kde najdu logy?**
 Na záložce **Živé logy** (Manager i všechny workery). Na disku: `cluster_manager.log` v `/data` Manageru, `worker.log` v `/data` Linux workeru.
 

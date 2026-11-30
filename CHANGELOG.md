@@ -3,6 +3,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.13.0] - Unreleased
 ### Added
+- **ARM (arm64) support is in beta.** The Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5, ARM NAS); see [Workers → ARM](docs/workers.md#arm-arm64--beta). 32-bit ARM is not supported.
 - **ARM (arm64) support, part 1 – workers and tools:** workers report their processor architecture, and the Workers tab shows an *ARM64* badge on ARM workers. ARM workers get their own set of central tools (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip): an ARM worker in your cluster builds it automatically, and the x86 tools are never touched – an ARM worker can no longer replace them with versions your x86 workers cannot run. Settings → Tools shows the ARM builder; *build all* builds the x86 tools first and the ARM set right after.
 - **ARM (arm64) support, part 2 – Docker images:** `ghcr.io/maseklab/hb-manager` and `ghcr.io/maseklab/hb-worker` are now published for both x86-64 and ARM64 under the same tags (`:dev`, `:latest`, version); Docker picks the right one on each device, nothing changes in your compose files. The ARM worker image leaves out the Windows launcher build tools, so it is smaller. Both architectures are built natively (no emulation), and every development build is tested automatically on a real ARM machine: Manager and worker start, the ARM tools are built (including HandBrakeCLI) and a short test video is encoded.
 
@@ -18,6 +19,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Uploaded tools must match their set:** the Manager now refuses an uploaded tool that does not fit the set (an ARM program in the x86 set, a Linux program in the Windows set and so on), both from builder workers and from manual upload.
 - **The Manager no longer uses a central tool it cannot run:** it tries each central tool once (again after every change) and falls back to its own built-in one when the tool does not run on it.
 - **32-bit ARM systems** (for example a 32-bit OS on a Raspberry Pi) are no longer mistaken for 64-bit ARM, so they never get tools they cannot run.
+- **CPU name on ARM workers:** ARM workers now show their board and cores (for example *Raspberry Pi 5 Model B (4× Cortex-A76)*) instead of a generic "Linux CPU".
+- **Button labels no longer stay shown without the mouse:** after the page changed under a resting mouse (for example after deleting a worker), a button label in the header could stay visible until you hovered it again.
 - **A refused build no longer stays "running" on the worker:** when a worker refuses a build (wrong architecture or an invalid version), it no longer keeps reporting it as an active job.
 
 ## [2.12.3] - 2026-11-30

@@ -5213,11 +5213,26 @@ createApp({
     return !!h;
   };
   const hideOthers = (keep) => layers.forEach((_, og) => { if (og !== keep && (!isHeld(og) || sameBox(og, keep))) hide(og); });
+  // Je myš opravdu nad tlačítkem? Chrome umí nechat :hover „viset“ na prvku, když se pod stojící myší překreslí
+  // stránka (např. po smazání workeru se odebere jeho karta a přepočítá hlavička) nebo když myš opustí okno –
+  // popisek pak zůstal ukázaný bez kurzoru (hlášení autora 2.13.0). Proto se :hover ověřuje i poslední polohou myši.
+  let lastPt = null;
+  const trackPt = (e) => { if (e.pointerType === 'mouse') lastPt = { x: e.clientX, y: e.clientY }; };
+  const pointerIn = (g) => {
+    if (!g.matches(':hover') || !lastPt) return false;
+    const r = g.getBoundingClientRect();
+    return lastPt.x >= r.left - 1 && lastPt.x <= r.right + 1 && lastPt.y >= r.top - 1 && lastPt.y <= r.bottom + 1;
+  };
+  const hideUnheld = () => layers.forEach((_, g) => { if (!isHeld(g)) hide(g); });
+  document.addEventListener('pointermove', trackPt, { passive: true, capture: true });
+  root.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { lastPt = null; hideUnheld(); } }, { passive: true });
+  window.addEventListener('blur', () => { lastPt = null; hideUnheld(); });
   const sync = () => { root.classList.toggle('hb-pop-on', enabled()); if (!root.classList.contains('hb-pop-on')) layers.forEach((_, g) => hide(g, true)); };
   sync();
   [mqMotion, mqMouse].forEach(mq => { try { mq && mq.addEventListener('change', sync); } catch (e) {} });
 
   document.addEventListener('pointerover', (e) => {
+    trackPt(e);
     if (e.pointerType !== 'mouse' || !root.classList.contains('hb-pop-on')) return;
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     if (!g || !labelOf(g) || g.classList.contains('hb-pop-skip')) return;
@@ -5231,7 +5246,7 @@ createApp({
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     if (!g || (e.relatedTarget && g.contains(e.relatedTarget))) return;
     clearTimeout(openTimer);
-    setTimeout(() => { if (!g.matches(':hover') && !isHeld(g)) hide(g); }, CLOSE_DELAY_MS);
+    setTimeout(() => { if (!pointerIn(g) && !isHeld(g)) hide(g); }, CLOSE_DELAY_MS);
   }, { passive: true });
   // stisk tlačítka s popiskem: celý tvar se zesvětlí najednou (CSS .hb-pop-pressed na tlačítku, obrysu i textu)
   let pressedG = null;
@@ -5270,7 +5285,7 @@ createApp({
     layers.forEach((st, g) => {
       if (!g.isConnected) { hide(g, true); return; }
       if (isHeld(g) && siblingHovered(g)) { hide(g); return; }
-      if (!g.matches(':hover') && !isHeld(g)) { hide(g); return; }
+      if (!pointerIn(g) && !isHeld(g)) { hide(g); return; }
       const txt = (labelOf(g)?.textContent || '').trim();
       if (txt !== st.text) { show(g); return; }
       if (!st.raf && st.sync) st.sync();

@@ -43,7 +43,8 @@ Zdrojem může být jeden video soubor, **Blu-ray složka (`BDMV`)** nebo **obra
 Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a 7-Zip**:
 
 - Když je online **Linux worker**, ten nejsilnější sestaví statické nástroje pro Linux ze zdrojových kódů.
-- V **čistě Windows clusteru** stáhne Manager oficiální sestavení pro Windows sám.
+- **ARM workery** (beta) mají vlastní sadu, kterou sestaví ARM worker; sada pro x86 zůstane netknutá – viz [ARM](workers.md#arm-arm64--beta).
+- Když není online žádný x86 Linux worker (například čistě Windows cluster), stáhne Manager oficiální sestavení pro Windows sám.
 - Volitelně Manager hlídá nové verze nástrojů a aktualizuje je automaticky (**Nastavení → Nástroje**).
 
 ## Fronta, monitoring a statistiky
