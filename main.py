@@ -1656,7 +1656,7 @@ def _build_windows_package_response(
     smb_srv = mc.sanitize_path(smb_server) or mc.extract_unc_server_host(in_d, out_d) or mc.get_default_smb_server()
     # DOČASNĚ VYPNUTO (2.12.3) – režim „před přihlášením“: běžel jako naplánovaná úloha Windows typu S4U a známá chyba
     # Windows (DPAPI + S4U, T. Ormandy 2020) při takové úloze maže uživateli uložená hesla – odhlášené aplikace a prohlížeče,
-    # nefunkční síťové disky (potvrzeno u autora 30. 11. 2026). Vrátit až s náhradou bez S4U – viz CLAUDE.md 8.17.
+    # nefunkční síťové disky (potvrzeno u autora 30. 11. 2026). Vrátit až s náhradou bez S4U – viz CHANGELOG 2.12.3.
     auto_m = eff_auto if eff_auto in ("off", "after_login") else "after_login"
 
     cfg_payload = {

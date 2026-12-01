@@ -1733,7 +1733,7 @@ Core UI Architecture:
               </button>
 
               <!-- DOČASNĚ VYPNUTO (2.12.3): režim „před přihlášením“ běžel jako naplánovaná úloha Windows typu S4U; známá chyba Windows
-                   (DPAPI + S4U) při ní maže uživatelům uložená hesla – odhlášené aplikace, nefunkční síťové disky. Vrátit až s náhradou bez S4U (CLAUDE.md 8.17). -->
+                   (DPAPI + S4U) při ní maže uživatelům uložená hesla – odhlášené aplikace, nefunkční síťové disky. Vrátit až s náhradou bez S4U (CHANGELOG 2.12.3). -->
               <button v-if="false" type="button" @click="winCapBlocked(w, 'before_login') || (getWorkerWinDraft(w).autostart_mode = 'before_login')" :disabled="winCapBlocked(w, 'before_login')"
                       :title="winCapBlocked(w, 'before_login') ? t('wrk_cap_before_login_no_admin') : ''"
                       :class="winCapBlocked(w, 'before_login') ? 'opacity-50 cursor-not-allowed bg-slate-900/80 border-slate-800 text-slate-400' : getWorkerWinDraft(w).autostart_mode === 'before_login' ? 'bg-sky-950/70 border-sky-400 text-white ring-1 ring-sky-400/50' : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700'"
@@ -3201,7 +3201,7 @@ Core UI Architecture:
                 <div class="text-[11px] text-slate-400 mt-0.5 leading-snug">{{ t('autostart_after_login_desc') }}</div>
               </div>
             </label>
-            <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CLAUDE.md 8.17 -->
+            <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CHANGELOG 2.12.3 -->
             <label v-if="false" @click="addWorkerModal.winAutostartMode = 'before_login'" :class="addWorkerModal.winAutostartMode === 'before_login' ? 'bg-sky-950/60 border-sky-500 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'" class="border rounded-xl p-2.5 flex items-start gap-3 cursor-pointer transition select-none">
               <input type="radio" name="win_autostart_mode" value="before_login" v-model="addWorkerModal.winAutostartMode" class="mt-0.5 text-sky-500 cursor-pointer">
               <div>
@@ -3647,7 +3647,7 @@ Core UI Architecture:
                       class="border rounded-lg p-2 text-left cursor-pointer transition text-[11px] font-bold">
                 {{ t('wrk_win_mode_after') }}
               </button>
-              <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CLAUDE.md 8.17 -->
+              <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CHANGELOG 2.12.3 -->
               <button v-if="false" type="button" @click="addWorkerModal.winAutostartMode = 'before_login'"
                       :class="addWorkerModal.winAutostartMode === 'before_login' ? 'bg-sky-950/70 border-sky-400 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300'"
                       class="border rounded-lg p-2 text-left cursor-pointer transition text-[11px] font-bold flex items-center justify-between gap-1.5 flex-wrap">
