@@ -57,6 +57,11 @@ function favGlyphRow(txt, inkH, sw, gapPx, fill, scaleX = 1.0) {
   return out;
 }
 
+// Na čem úloha pojede (2.14) – pořadí a názvy jako v katalogu kodérů workers/hb_encoders.py (DEVICE_LABELS)
+const HB_GPU_DEVICES = ['nvidia', 'intel', 'amd'];
+const HB_ENC_DEVICE_ORDER = ['cpu', 'gpu', 'nvidia', 'intel', 'amd', 'mf', 'apple'];
+const HB_ENC_DEVICE_LABELS = { cpu: 'CPU', nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD', mf: 'MediaFoundation', apple: 'Apple' };
+
 const SVG_ICONS = {
   'list': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>',
   'chart': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/>',
@@ -64,6 +69,7 @@ const SVG_ICONS = {
   'moon': '<path stroke-linecap="round" stroke-linejoin="round" d="M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z"/>',
   'upload': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>',
   'download': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/>',
+  'gpu': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 5.25v14.25M3 7.5h16.5a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H3m4.5 0v2.25h9V16.5m-6-2.25a2.25 2.25 0 100-4.5 2.25 2.25 0 000 4.5zm5.25-3.75v3m2.25-3v3"/>',
   'cpu': '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25zm.75-12h9v9h-9v-9z"/>',
   'copy': '<path stroke-linecap="round" stroke-linejoin="round" d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75"/>',
   'dots': '<path stroke-linecap="round" stroke-linejoin="round" d="M6.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM12.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM18.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0z"/>',
@@ -165,6 +171,7 @@ createApp({
       filterWorker: '',
       filterVersion: '',
       filterPremux: '',
+      filterEncDev: '',              // filtr „Na čem“: cpu / gpu (všechny grafiky) / nvidia / intel / amd / mf / apple (2.14)
       filterNetFallback: false,
       filterIneffective: false,
       historySortKey: 'completed_at',
@@ -688,8 +695,11 @@ createApp({
       let premuxFb = 0;
       let netFallback = 0;
       let ineffective = 0;
+      const encMap = {};
 
       for (const j of this.searchableJobsPool) {
+        const encDev = this.jobEncDevice(j);
+        if (encDev) encMap[encDev] = (encMap[encDev] || 0) + 1;
         if (j.res_in && j.res_out) {
           const rk = `${j.res_in} → ${j.res_out}`;
           resMap[rk] = (resMap[rk] || 0) + 1;
@@ -713,10 +723,16 @@ createApp({
         .sort((a, b) => ((resRank[a.label] || 99) - (resRank[b.label] || 99)) || a.label.localeCompare(b.label));
       const versions = Array.from(verSet).sort().reverse();
       if (hasLegacyVer) versions.push('LEGACY');
+      // Filtr „Na čem“: CPU, pak souhrn všech grafik (jen když jsou ve frontě aspoň dvě různé), pak jednotliví výrobci
+      const gpuDevs = HB_GPU_DEVICES.filter(d => encMap[d] > 0);
+      if (gpuDevs.length >= 2) encMap.gpu = gpuDevs.reduce((sum, d) => sum + encMap[d], 0);
+      const encList = HB_ENC_DEVICE_ORDER.filter(d => encMap[d] > 0).map(d => ({ key: d, label: this.encDevLabel(d), count: encMap[d] }));
 
       return {
         resList,
         resMap,
+        encList,
+        encMap,
         premuxOk,
         premuxFb,
         netFallback,
@@ -921,6 +937,7 @@ createApp({
         this.filterWorker ||
         this.filterVersion ||
         this.filterPremux ||
+        this.filterEncDev ||
         this.filterNetFallback ||
         this.filterIneffective
       );
@@ -933,6 +950,7 @@ createApp({
       if (this.filterWorker) n++;
       if (this.filterVersion) n++;
       if (this.filterPremux) n++;
+      if (this.filterEncDev) n++;
       if (this.filterNetFallback) n++;
       if (this.filterIneffective) n++;
       if (this.searchInCompleted) n++;
@@ -956,6 +974,7 @@ createApp({
       if (this.filterWorker) out.push({ key: 'worker', label: 'Worker: ' + this.filterWorker });
       if (this.filterVersion) out.push({ key: 'version', label: this.filterVersion === 'LEGACY' ? 'Legacy' : 'v' + this.filterVersion });
       if (this.filterRes) out.push({ key: 'res', label: this.filterRes });
+      if (this.filterEncDev) out.push({ key: 'enc', label: this.encDevLabel(this.filterEncDev) });
       if (this.filterPremux) out.push({ key: 'premux', label: this.filterPremux === 'OK' ? this.t('premux_ok') : this.t('filter_premux_fb') });
       if (this.filterNetFallback) out.push({ key: 'net', label: this.t('filter_temp_save') });
       if (this.filterIneffective) out.push({ key: 'ineffective', label: this.t('hist_higher_br') });
@@ -969,7 +988,7 @@ createApp({
     },
     moreFiltersCount() {
       let n = 0;
-      ['filterPreset', 'filterWorker', 'filterVersion', 'filterRes', 'filterPremux', 'filterNetFallback', 'filterIneffective'].forEach(k => { if (this[k]) n++; });
+      ['filterPreset', 'filterWorker', 'filterVersion', 'filterRes', 'filterPremux', 'filterEncDev', 'filterNetFallback', 'filterIneffective'].forEach(k => { if (this[k]) n++; });
       return n;
     },
     filteredQueue() {
@@ -1817,6 +1836,7 @@ createApp({
       if (this.filterRes && `${j.res_in} → ${j.res_out}` !== this.filterRes) return false;
       if (this.filterWorker && j.worker_name !== this.filterWorker) return false;
       if (this.filterPremux === 'OK' && !(j.premux_status === 'OK' || j.premux_applied)) return false;
+      if (this.filterEncDev && !this.jobMatchesEncDev(j, this.filterEncDev)) return false;
       if (this.filterPremux === 'FALLBACK' && !(j.premux_status === 'FALLBACK' || (j.is_disc_source && !j.premux_applied && j.premux_status !== 'OK'))) return false;
       if (this.filterNetFallback && !j.is_net_fallback) return false;
       if (this.filterIneffective && !j.is_ineffective) return false;
@@ -1845,6 +1865,7 @@ createApp({
       if (this.filterRes && !st.resMap[this.filterRes]) this.filterRes = '';
       if (this.filterPremux === 'OK' && st.premuxOk <= 0) this.filterPremux = '';
       if (this.filterPremux === 'FALLBACK' && st.premuxFb <= 0) this.filterPremux = '';
+      if (this.filterEncDev && !(st.encMap[this.filterEncDev] > 0)) this.filterEncDev = '';
       if (this.filterNetFallback && st.netFallback <= 0) this.filterNetFallback = false;
       if (this.filterIneffective && st.ineffective <= 0) this.filterIneffective = false;
       if (this.filterPreset && !st.presets.includes(this.filterPreset)) this.filterPreset = '';
@@ -2749,7 +2770,7 @@ createApp({
     clearFilterChip(key) {
       if (key === 'status') { this.filterStatus = 'ALL'; this.queuePage = 1; return; }
       const map = { search: ['searchQuery', ''], preset: ['filterPreset', ''], worker: ['filterWorker', ''], version: ['filterVersion', ''],
-        res: ['filterRes', ''], premux: ['filterPremux', ''], net: ['filterNetFallback', false], ineffective: ['filterIneffective', false] };
+        res: ['filterRes', ''], premux: ['filterPremux', ''], enc: ['filterEncDev', ''], net: ['filterNetFallback', false], ineffective: ['filterIneffective', false] };
       if (map[key]) { this[map[key][0]] = map[key][1]; this.resetFilterPages(); }
     },
     // Nabídka ⋯: duplicity hned, mazání historie vždy až na druhé kliknutí (nevratné)
@@ -2771,6 +2792,31 @@ createApp({
     toggleStatusFilter(st) { this.filterStatus = (this.filterStatus === st) ? 'ALL' : st; this.queuePage = 1; },
     toggleResFilter(r) { this.filterRes = (this.filterRes === r) ? '' : r; this.resetFilterPages(); },
     togglePremuxFilter(val) { this.filterPremux = (this.filterPremux === val) ? '' : val; this.resetFilterPages(); },
+    toggleEncFilter(dev) { if (!dev) return; this.filterEncDev = (this.filterEncDev === dev) ? '' : dev; this.resetFilterPages(); },
+    // Na čem úloha pojede (2.14): cpu / nvidia / intel / amd (mf, apple = hardware, který žádný worker HB Clusteru nemá).
+    // Starší Manager pole enc_device neposílá -> CPU; systémové sestavení nástrojů štítek nemá.
+    jobEncDevice(j) {
+      if (!j || j.is_system_job) return '';
+      return j.enc_device || 'cpu';
+    },
+    jobMatchesEncDev(j, key) {
+      const dev = this.jobEncDevice(j);
+      if (!dev) return false;
+      return key === 'gpu' ? HB_GPU_DEVICES.includes(dev) : dev === key;
+    },
+    encDevLabel(dev) {
+      if (dev === 'gpu') return this.t('enc_filter_gpu');
+      return HB_ENC_DEVICE_LABELS[dev] || dev || '';
+    },
+    jobEncTip(j) {
+      return this.t('q_enc_tip', j?.enc_label || j?.video_encoder || this.encDevLabel(this.jobEncDevice(j)));
+    },
+    // Úloha pro grafiku, kterou teď nepřevede žádný připojený worker s příjmem úloh (nikdo kodér neověřil testem grafiky)
+    jobEncNobody(j) {
+      const dev = this.jobEncDevice(j);
+      if (!j || j.status !== 'WAITING' || !dev || dev === 'cpu') return false;
+      return !(this.state.hw_encoders_ready || []).includes(j.enc_id || j.video_encoder);
+    },
     focusWorkerCard(workerName) {
       if (!workerName) return;
       this.hideWorkerBubbleTip();
@@ -2796,6 +2842,7 @@ createApp({
       this.filterWorker = '';
       this.filterVersion = '';
       this.filterPremux = '';
+      this.filterEncDev = '';
       this.filterNetFallback = false;
       this.filterIneffective = false;
       this.resetFilterPages();
@@ -2815,7 +2862,7 @@ createApp({
     getTechBadges(j) {
       if (j.video_encoder) {
         const arr = [j.video_encoder];
-        if (j.video_rf !== undefined && j.video_rf !== null) arr.push(`RF:${j.video_rf}`);
+        if (j.video_rf !== undefined && j.video_rf !== null) arr.push(`${j.enc_quality || 'RF'}:${j.video_rf}`);
         if (j.video_preset) arr.push(j.video_preset);
         if (j.audio_count !== undefined) arr.push(`Audio:${j.audio_count}×`);
         if (j.subs_count !== undefined) arr.push(`Sub:${j.subs_count}×`);

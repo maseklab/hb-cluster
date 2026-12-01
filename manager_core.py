@@ -49,8 +49,9 @@ _WORKERS_DIR_FOR_IMPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)
 if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
+import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.13.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3411,6 +3412,62 @@ def is_worker_premux_capable(w_name: str, use_local_temp: bool) -> bool:
     return True if not diag else bool(diag.get("mkvmerge_ok") and diag.get("sevenzip_ok", True))
 
 
+# ------------------------------------------------------------------------------
+# Kodéry grafiky (2.14): úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér
+# ověřil skutečným krátkým testem. Worker výsledek posílá v telemetrii:
+#   diag.gpu.encoders = {"nvenc_h265_10bit": {"ok": true, ...}, "qsv_av1": {"ok": false, "why": "..."}}
+# Workery bez testu grafiky (2.13 a starší) nic nehlásí -> úlohy pro grafiku nikdy nedostanou.
+# Kodér se nikdy tiše nezamění (NVENC za QSV ani za CPU) – úloha počká na schopného workera.
+# ------------------------------------------------------------------------------
+def worker_verified_encoders(w_name: str) -> set:
+    """Kodéry, které worker ověřil testem grafiky (krátké názvy z katalogu hb_encoders)."""
+    diag = (worker_telemetry.get(w_name) or {}).get("diag")
+    gpu = diag.get("gpu") if isinstance(diag, dict) else None
+    encs = gpu.get("encoders") if isinstance(gpu, dict) else None
+    out = set()
+    if isinstance(encs, dict):
+        for k, v in encs.items():
+            if v is True or (isinstance(v, dict) and v.get("ok") is True):
+                out.add(hbe.canonical_encoder_id(k))
+    elif isinstance(encs, list):
+        for k in encs:
+            if isinstance(k, str):
+                out.add(hbe.canonical_encoder_id(k))
+    out.discard("")
+    return out
+
+
+def job_video_encoder_id(job) -> str:
+    """Krátký název kodéru úlohy. Bez předpočítaného sloupce (úloha bez metadat) ho vezme z JSON fronty."""
+    enc = getattr(job, "video_encoder", None)
+    if not enc and not is_system_build_job(job):
+        try:
+            _, jn = unwrap_job_payload_nodes(job.hb_json_payload)
+            vid_d = jn.get("Video") if isinstance(jn.get("Video"), dict) else {}
+            enc = jn.get("VideoEncoder") or vid_d.get("Encoder")
+        except Exception:
+            enc = None
+    return hbe.canonical_encoder_id(enc) or "default"
+
+
+def worker_can_encode_job(w_name: str, job) -> bool:
+    """Smí worker úlohu převést kvůli kodéru? Úlohy pro CPU ano vždy, úlohy pro grafiku jen s ověřeným kodérem."""
+    if is_system_build_job(job):
+        return True
+    enc = job_video_encoder_id(job)
+    if not hbe.needs_hw_encoder(enc):
+        return True
+    return enc in worker_verified_encoders(w_name)
+
+
+def hw_encoders_ready(worker_names) -> list:
+    """Kodéry grafiky, které teď může převést aspoň jeden z uvedených workerů (online, s příjmem úloh)."""
+    ready = set()
+    for wn in worker_names or ():
+        ready |= worker_verified_encoders(wn)
+    return sorted(ready)
+
+
 def extract_basename(path_str):
     if not path_str:
         return "Unknown_source"
@@ -4238,10 +4295,9 @@ def extract_structured_encoding_params(job):
     vid_d = job_node.get("Video") if isinstance(job_node.get("Video"), dict) else {}
     ui_s = pl.get("uiSettings") if isinstance(pl.get("uiSettings"), dict) else {}
 
-    v_enc = job_node.get("VideoEncoder") or vid_d.get("Encoder") or ui_s.get("VideoEncoder")
-    if isinstance(v_enc, dict):
-        v_enc = v_enc.get("ShortName") or v_enc.get("Name")
-    v_enc = str(v_enc or "default")
+    # Kodér: Windows GUI {ShortName, DisplayName}, libhb JSON / předvolba krátký název – vždy krátký název z katalogu
+    # (hb_encoders), aby štítek „na čem úloha pojede“ a přidělování grafice nezávisely na formátu fronty.
+    v_enc = hbe.canonical_encoder_id(job_node.get("VideoEncoder") or vid_d.get("Encoder") or ui_s.get("VideoEncoder")) or "default"
 
     is_cq_mode = (job_node.get("VideoEncodeRateType", 2) == 2) and not vid_d.get("Bitrate")
     rf_v = None
@@ -4305,7 +4361,7 @@ def extract_structured_encoding_params(job):
         sig_d["v_abr"] = v_abr
     fp_h = hashlib.md5(json.dumps(sig_d, sort_keys=True).encode('utf-8')).hexdigest()
 
-    rf_s = f"RF:{int(rf_fl) if rf_fl is not None and rf_fl.is_integer() else rf_fl}" if rf_fl is not None else (f"ABR:{v_abr}k" if v_abr > 0 else "ABR")
+    rf_s = f"{hbe.quality_name(v_enc)}:{int(rf_fl) if rf_fl is not None and rf_fl.is_integer() else rf_fl}" if rf_fl is not None else (f"ABR:{v_abr}k" if v_abr > 0 else "ABR")
     sum_s = f"{v_enc} | {rf_s}" + (f" | {v_preset}" if v_preset else "") + f" | Audio:{len(a_sig)}x | Sub:{len(s_sig)}x"
     return fp_h, sum_s, v_enc, v_preset, rf_fl, len(a_sig), len(s_sig)
 
@@ -5671,6 +5727,10 @@ def serialize_job(j: models.Job) -> dict:
         "preset_name": j.preset_name or preset_n,
         "encoder_summary": j.encoder_summary or "",
         "video_encoder": j.video_encoder or "",
+        "enc_id": "" if sys_f else hbe.canonical_encoder_id(j.video_encoder or "default"),
+        "enc_device": "" if sys_f else hbe.encoder_device(j.video_encoder or "default"),
+        "enc_label": "" if sys_f else hbe.encoder_label(j.video_encoder or "default"),
+        "enc_quality": hbe.quality_name(j.video_encoder or "default"),
         "video_preset": j.video_preset or "",
         "video_rf": rf_clean,
         "audio_count": int(j.audio_count or 0),

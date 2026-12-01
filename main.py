@@ -33,6 +33,7 @@ import models
 from database import SessionLocal, DATA_DIR, DATA_DIR_PERSISTENT, set_tx_immediate, SELFTEST
 import manager_core as mc
 import package_layout as pkg  # jediný seznam souborů Windows balíčku (workers/package_layout.py)
+import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_encoders.py, 2.14)
 import security as sec       # volitelné přihlášení do webu (Nastavení → Zabezpečení)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
@@ -1467,6 +1468,8 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
                 continue
             if mc.AppState.smart_premux and not can_premux and mc.is_job_disc_or_iso(j):
                 continue
+            if not mc.worker_can_encode_job(worker_name, j):   # kodér grafiky, který worker neověřil (2.14)
+                continue
             jw = mc.get_job_weight(j)
             is_4k = jw >= 4
             if (not can_4k or cap_low in ("1080p", "sd", "720p")) and is_4k:
@@ -2799,6 +2802,9 @@ def _get_next_job_locked(
                 return idle_resp
 
             wait_list = [j for j in wait_all if not mc.is_system_build_job(j)]
+            # Úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér ověřil testem (2.14).
+            # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
+            wait_list = [j for j in wait_list if mc.worker_can_encode_job(worker_name, j)]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
             if mc.AppState.smart_premux and not can_premux:
                 wait_list = [j for j in wait_list if not mc.is_job_disc_or_iso(j)]
@@ -4061,6 +4067,7 @@ def api_v2_get_state(request: Request):
             def_ms = mc.default_slots_for_worker(pol) if pol else 4
             w_list.append({
                 "worker_name": w_name,
+                "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
                 "is_online": on_flag,
                 "last_seen_ts": int(l_seen) if l_seen else 0,
                 "is_enabled": pol.is_enabled if pol else True,
@@ -4194,6 +4201,9 @@ def api_v2_get_state(request: Request):
             "security": {**SEC.summary(request), "workers": WREG.summary()},
             "workers_bound_elsewhere": bound_elsewhere_list(),
             "workers_name_clash": worker_name_clashes(),
+            # Kodéry grafiky, které teď převede aspoň jeden připojený worker s příjmem úloh (štítek „Chybí worker s …“)
+            "hw_encoders_ready": mc.hw_encoders_ready(
+                [w["worker_name"] for w in w_list if w.get("is_online") and w.get("is_enabled")]),
             "queue_4k_unservable": bool(w_list) and not any(
                 bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
             "workers": w_list,
@@ -4211,6 +4221,25 @@ def api_v2_get_logs(worker_name: str = "ALL"):
 def api_v2_clear_logs(req: V2ClearLogsRequest):
     mc.clear_logs_buffer(req.target)
     return {"ok": True}
+
+
+@fastapi_app.get("/api/v2/encoders")
+def api_v2_encoders():
+    """Katalog video kodérů HandBrake (workers/hb_encoders.py) a kodéry grafiky, které jednotliví workery ověřili.
+    Pro web a budoucí zakládání úloh: nabídnout jen kodéry, které v clusteru někdo opravdu převede."""
+    now_t = time.time()
+    workers = {}
+    for w_name in sorted(set(list(mc.active_workers.keys()) + list(mc.worker_telemetry.keys()))):
+        seen = mc.active_workers.get(w_name, 0)
+        workers[w_name] = {
+            "online": bool(seen) and (now_t - seen) <= 45,
+            "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
+        }
+    return {
+        "catalog": hbe.catalog_for_api(),
+        "devices": [{"id": d, "label": hbe.DEVICE_LABELS[d], "gpu": hbe.is_gpu_device(d)} for d in hbe.ALL_DEVICES],
+        "workers": workers,
+    }
 
 
 @fastapi_app.get("/api/v2/history")

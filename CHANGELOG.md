@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.14.0] - Unreleased
+### Added
+- **Graphics card encoding (NVIDIA NVENC, Intel Quick Sync, AMD), part 1 – the queue knows where each job runs:** every job shows a *CPU*, *NVIDIA*, *Intel* or *AMD* badge (hover it for the exact encoder, click it to filter), and the filter panel can show only jobs for one kind of hardware (or all graphics cards together) when the queue mixes them. A job that uses a graphics card encoder is given only to a worker that has verified exactly that encoder; it never switches to another encoder or to the CPU, and jobs for the CPU below it are not held up. Until workers can test their graphics cards (next development builds), such jobs wait with a *No worker for …* badge. The quality badge shows the right scale for each encoder (RF, CQ, ICQ).
+
 ## [2.13.0] - 2026-12-01
 ### Added
 - **ARM (arm64) support is in beta.** The Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5, ARM NAS); see [Workers → ARM](docs/workers.md#arm-arm64--beta). 32-bit ARM is not supported.
