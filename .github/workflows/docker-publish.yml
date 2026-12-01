@@ -17,36 +17,25 @@ permissions: {}
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
+# Nový push na dev starší běh zruší (šetří čas). Běh z main a z tagu se NIKDY neruší uprostřed – rozpracované
+# vydání (část značek) by jinak mohlo zůstat napůl; další běh počká ve frontě.
 concurrency:
   group: docker-publish-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 
 jobs:
-  build:
-    name: Build & Push ${{ matrix.image }} (${{ github.ref_name }})
+  # Jediný zdroj verze = soubor VERSION; musí sedět s OCI labelem v obou Dockerfile.
+  version:
+    name: Resolve version (${{ github.ref_name }})
     permissions:
       contents: read
-      packages: write
-    runs-on: ubuntu-24.04  # pevně: druhý job instaluje MinGW / PIL / zip přes apt (ubuntu-latest přechází na 26)
-    # Pojistka vydání: obrazy se sestavují postupně – nejdřív hb-worker, pak hb-manager (pořadí v matrixu
-    # = pořadí spuštění, max-parallel 1). Když worker selže, fail-fast zruší čekající Manager → nikdy se
-    # nevydá Manager, ke kterému chybí obraz workeru stejné verze.
-    strategy:
-      fail-fast: true
-      max-parallel: 1
-      matrix:
-        include:
-          - image: hb-worker
-            dockerfile: ./Dockerfile.worker
-          - image: hb-manager
-            dockerfile: ./Dockerfile.manager
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      # Single source of truth for version = VERSION file.
-      # The value is verified against the OCI label in both Dockerfiles and injected into
-      # org.opencontainers.image.version for GHCR API discovery.
       - name: Resolve HB Cluster version
         id: ver
         run: |
@@ -56,6 +45,67 @@ jobs:
             grep -q "org.opencontainers.image.version=\"$VER\"" "$f" || { echo "::error::$f label != $VER"; exit 1; }
           done
           echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+  # Podpora ARM (2.13.0): oba obrazy se staví souběžně, každý nativně pro x86-64 i ARM64 (build-image.yml).
+  # Značky vytvoří až job "publish" – teprve když projdou všechny 4 kusy, a vždy v pořadí nejdřív hb-worker,
+  # pak hb-manager → nikdy se nevydá Manager, ke kterému chybí obraz workeru stejné verze.
+  # Běh z tagu v* obrazy nestaví (review 2.13.0 N4): vydává je běh z main (release.py pushuje main i tag),
+  # tag jen počká, až jsou venku, a pak zveřejní GitHub Release s Windows workerem.
+  build-worker:
+    name: hb-worker
+    needs: version
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-image.yml
+    with:
+      image: hb-worker
+      dockerfile: ./Dockerfile.worker
+      version: ${{ needs.version.outputs.version }}
+
+  build-manager:
+    name: hb-manager
+    needs: version
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-image.yml
+    with:
+      image: hb-manager
+      dockerfile: ./Dockerfile.manager
+      version: ${{ needs.version.outputs.version }}
+
+  publish:
+    name: Publish tags (hb-worker, then hb-manager)
+    needs: [version, build-worker, build-manager]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download hb-worker digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests/hb-worker
+          pattern: digests-hb-worker-*
+          merge-multiple: true
+
+      - name: Download hb-manager digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests/hb-manager
+          pattern: digests-hb-manager-*
+          merge-multiple: true
+
+      - name: Check digests (2 per image)
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          for img in hb-worker hb-manager; do
+            n=$(find "$img" -maxdepth 1 -type f | wc -l)
+            if [ "$n" != "2" ]; then echo "::error::$img: expected 2 digests (amd64 + arm64), got $n"; ls -lR; exit 1; fi
+          done
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -67,85 +117,74 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
-          # :latest + :<version> only from main branch, :dev only from dev branch
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ steps.ver.outputs.version }},enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
-            type=semver,pattern={{version}}
-          labels: |
-            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
-            com.centurylinklabs.watchtower.enable=false
-
-      # Pojistka: obraz se nejdřív sestaví lokálně a krátce spustí. Když program při startu spadne
-      # (např. chyba v kódu jako v dev.27 u Linux workeru), nic se nevydá a běh v Actions zčervená.
-      - name: Build ${{ matrix.image }} for smoke test (no push)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          load: true
-          push: false
-          provenance: false
-          tags: hb-smoke/${{ matrix.image }}:ci
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ github.ref_name }}
-
-      - name: Smoke test – ${{ matrix.image }} must start without crashing
+      # main -> :latest + :<verze>, dev -> :dev. Tag v* značky nevytváří: verzi už vydal běh z main
+      # (release.py pushuje main i tag) – druhý běh by :<verze> přepsal jinými (znovu sestavenými) kusy.
+      - name: Publish tags (one tag = amd64 + arm64)
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+          VER: ${{ needs.version.outputs.version }}
+          REF: ${{ github.ref }}
+        working-directory: ${{ runner.temp }}/digests
         run: |
-          if [ "${{ matrix.image }}" = "hb-worker" ]; then
-            docker run -d --name smoke -e MANAGER_URL=http://127.0.0.1:9 -e WORKER_NAME=ci-smoke hb-smoke/hb-worker:ci
-            sleep 25
-          else
-            docker run -d --name smoke hb-smoke/hb-manager:ci
-            ok=0
-            for i in $(seq 1 30); do
-              if docker exec smoke curl -fsS http://127.0.0.1:8383/api/update/version >/dev/null 2>&1; then ok=1; break; fi
-              sleep 2
-            done
-            if [ "$ok" != "1" ]; then echo "::error::hb-manager did not answer on port 8383"; docker logs smoke 2>&1 | tail -80; exit 1; fi
-            for f in vue.global.prod.js Sortable.min.js hb-tailwind.css; do
-              docker exec smoke curl -fsS -o /dev/null "http://127.0.0.1:8383/static/vendor/$f" || { echo "::error::web library $f is missing in the image"; exit 1; }
-            done
-          fi
-          docker logs smoke > smoke.log 2>&1 || true
-          tail -40 smoke.log
-          running=$(docker inspect -f '{{.State.Running}}' smoke)
-          if [ "$running" != "true" ] || grep -q "Traceback (most recent call last)" smoke.log; then
-            echo "::error::${{ matrix.image }} crashed on start (see the log above)"
-            exit 1
-          fi
-          docker rm -f smoke >/dev/null
-
-      - name: Build and push ${{ matrix.image }}
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          push: true
-          provenance: false
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ github.ref_name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ github.ref_name }}
+          OWNER="${OWNER_RAW,,}"   # názvy v GHCR jen malými písmeny (fork pod jménem s velkými písmeny)
+          case "$REF" in
+            refs/heads/main) tags="latest $VER" ;;
+            refs/heads/dev)  tags="dev" ;;
+            *) echo "::notice::no image tags for $REF (images built and tested only)"; exit 0 ;;
+          esac
+          for img in hb-worker hb-manager; do
+            args=""
+            for t in $tags; do args="$args -t ghcr.io/$OWNER/$img:$t"; done
+            srcs=""
+            for d in "$img"/*; do srcs="$srcs ghcr.io/$OWNER/$img@sha256:$(basename "$d")"; done
+            echo "== $img: $tags"
+            # shellcheck disable=SC2086
+            docker buildx imagetools create $args $srcs
+            first=$(echo "$tags" | cut -d' ' -f1)
+            docker buildx imagetools inspect "ghcr.io/$OWNER/$img:$first"
+          done
 
   release-windows-worker:
     name: Build & Publish HB-Worker-Windows.zip (GitHub Release)
     permissions:
       contents: write
-    needs: build
+      packages: read
+    needs: version
     # Jen z tagu v*: push main + tag spouští dva běhy – vydání vzniká jednou, u správného commitu (tag z release.py)
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04  # pevně: druhý job instaluje MinGW / PIL / zip přes apt (ubuntu-latest přechází na 26)
+    timeout-minutes: 75
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Release se zveřejní až ve chvíli, kdy běh z main vydal obrazy této verze pro obě architektury
+      # (nejvýš 45 min). Když se neobjeví (build z main selhal), Release nevznikne a běh zčervená.
+      - name: Wait for Docker images of this version (published by the main build)
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+          VER: ${{ needs.version.outputs.version }}
+        run: |
+          OWNER="${OWNER_RAW,,}"
+          for i in $(seq 1 90); do
+            ok=1
+            for img in hb-worker hb-manager; do
+              out=$(docker buildx imagetools inspect "ghcr.io/$OWNER/$img:$VER" 2>/dev/null || true)
+              if ! grep -q "linux/amd64" <<< "$out" || ! grep -q "linux/arm64" <<< "$out"; then ok=0; fi
+            done
+            if [ "$ok" = "1" ]; then echo "hb-worker:$VER and hb-manager:$VER are published (amd64 + arm64)"; exit 0; fi
+            echo "waiting for ghcr.io/$OWNER/hb-worker:$VER and hb-manager:$VER ($i/90)"
+            sleep 30
+          done
+          echo "::error::Docker images $VER were not published within 45 min (did the main build fail?) - no release created"
+          exit 1
 
       - name: Install MinGW-w64 & Pillow
         run: |
@@ -260,3 +299,34 @@ jobs:
               --notes-file release_notes.md \
               --latest
           fi
+
+  # Podpora ARM (2.13.0): na větvi dev se PO vydání obrazů :dev na skutečném ARM stroji GitHubu
+  # (ubuntu-24.04-arm, zdarma jen pro veřejná repozitáře) spustí Manager + Linux worker z právě vydaných
+  # obrazů a ověří celý tok: ARM nástroje (vč. kompilace HandBrakeCLI) → import fronty z HandBrake GUI →
+  # převod krátkého videa → výstup H.265. Obrazy jsou v tu chvíli už venku – nic neblokuje, jen běh
+  # „Build“ zezelená až po testu. Nový push na dev starý běh (i s testem) zruší (concurrency výše).
+  # Samostatný workflow (workflow_run) by GitHub spustil jen ze souboru ve výchozí větvi main.
+  # Skript: scripts/ci_arm_e2e.py, testovací export fronty: scripts/ci/hb-ci-queue.json.
+  arm-e2e:
+    name: ARM end-to-end test (real ARM machine)
+    needs: publish
+    if: github.ref == 'refs/heads/dev'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Run end-to-end test (Manager + worker :dev, ARM tools, test encode)
+        run: python3 scripts/ci_arm_e2e.py --work "${{ runner.temp }}/hb-e2e" --tag dev --expect-arch arm64
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: arm-e2e-logs
+          path: ${{ runner.temp }}/hb-e2e/logs
+          if-no-files-found: ignore
+          retention-days: 14

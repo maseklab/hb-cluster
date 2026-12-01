@@ -614,11 +614,13 @@ createApp({
       const bins = this.state.binaries || {};
       const lin = bins.linux || {};
       const win = bins.windows || {};
+      const arm = bins.linux_arm64 || {};
+      const hasArm = Boolean(this.state.binary_builder?.has_arm_workers);   // sada ARM jen s ARM workery v clusteru
       const up = this.state.binary_builder?.upstream_versions || {};
       const updTools = this.state.binary_builder?.updating_tools || [];
       const ffRecent = Boolean(this.state.binary_builder?.ffmpeg_recent);
 
-      const hasLinWorker = this.linuxWorkersList.length > 0;
+      const hasLinWorker = this.builderWorkersList.length > 0;   // sada „linux“ = x86-64 (ARM ji nepoužívá)
       const makeCard = (target, title, shortTitle, descKey, mainKey, extraLinKeys, extraWinKeys, upKey) => {
         const lObj = lin[mainKey] || {};
         const wObj = win[mainKey] || {};
@@ -626,12 +628,15 @@ createApp({
         let onlVer = String(up[upKey] || '').replace(/^v/, '');
         const allLinOk = !hasLinWorker || [mainKey, ...extraLinKeys].every(k => lin[k]?.available);
         const allWinOk = [mainKey, ...extraWinKeys].every(k => win[k]?.available);
-        const isMissing = !allLinOk || !allWinOk;
-        const isFfmpegNightly = (target === 'ffmpeg' && /^N-/i.test(instVer));
+        const allArmOk = !hasArm || [mainKey, ...extraLinKeys].every(k => arm[k]?.available);
+        const isMissing = !allLinOk || !allWinOk || !allArmOk;
+        const armVer = String(arm[mainKey]?.version || '').replace(/^v/, '');
+        const isFfmpegNightly = (target === 'ffmpeg' && (/^N-/i.test(instVer) || (hasArm && /^N-/i.test(armVer))));
         const suppressFfmpegAlert = (target === 'ffmpeg' && ffRecent && !isFfmpegNightly);
-        const hasUpdate = Boolean(!isMissing && !suppressFfmpegAlert && onlVer && onlVer !== 'latest' && instVer && instVer !== onlVer);
+        const hasUpdate = Boolean(!isMissing && !suppressFfmpegAlert && onlVer && onlVer !== 'latest' && (
+          (instVer && instVer !== onlVer) || (hasArm && armVer && armVer !== onlVer)));
         const isUpdating = [mainKey, ...extraLinKeys, ...extraWinKeys].some(
-          k => updTools.includes(`linux_${k}`) || updTools.includes(`windows_${k}`)
+          k => updTools.includes(`linux_${k}`) || updTools.includes(`windows_${k}`) || updTools.includes(`linux_arm64_${k}`)
         );
         return {
           target,
@@ -639,6 +644,8 @@ createApp({
           shortTitle,
           desc: this.t(descKey),
           installedVer: instVer,
+          armVer,
+          hasArm,
           onlineVer: onlVer,
           isMissing,
           hasUpdate,
@@ -823,6 +830,8 @@ createApp({
     },
     onlineWorkers() { return (this.state.workers || []).filter(w => w.is_online); },
     linuxWorkersList() { return (this.state.workers || []).filter(w => String(w?.telemetry?.diag?.os || '').toLowerCase().includes('linux')); },
+    // Stavitel nástrojů = jen x86-64 Linux worker (sada „linux“ je pro amd64; podpora ARM, 2.13.0)
+    builderWorkersList() { return this.linuxWorkersList.filter(w => this.workerArch(w) === 'amd64'); },
     isBuildRunning() { const s = this.state.binary_builder?.status; return s === 'QUEUED' || s === 'BUILDING'; },
     missingBinariesCount() { return (this.state.binary_builder?.missing_binaries || []).length; },
     updatesAvailableCount() { return (this.state.binary_builder?.updates_available || []).length; },
@@ -2090,7 +2099,9 @@ createApp({
     },
     getWorkerOsKey(w) {
       const s = String(w?.telemetry?.diag?.os || '').toLowerCase();
-      return s.includes('linux') ? 'linux' : (s.includes('win') ? 'windows' : '');
+      // Sada centrálních nástrojů podle architektury: „linux“ = x86-64, „linux_arm64“ = ARM; jiná architektura sadu nemá
+      if (s.includes('linux')) return ({ amd64: 'linux', arm64: 'linux_arm64' })[this.workerArch(w)] || '';
+      return s.includes('win') ? 'windows' : '';
     },
     isWorkerToolPendingSync(w, toolKey) {
       if (!w || !w.is_online || !w.telemetry?.diag) return false;
@@ -3532,11 +3543,23 @@ createApp({
     workerOsInfo(w) {
       const d = w?.telemetry?.diag || {};
       const os = String(d.os || '').trim();
+      const archSfx = this.workerArchLabel(w) ? ` · ${this.workerArchLabel(w)}` : '';
       if (w?.is_windows !== false) {
-        return { icon: 'windows', label: /^Windows\s+\d+/i.test(os) ? os : 'Windows' };
+        return { icon: 'windows', label: (/^Windows\s+\d+/i.test(os) ? os : 'Windows') + archSfx };
       }
       const host = String(d.host_os || '').trim();
-      return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') };
+      return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') + archSfx };
+    },
+    // Architektura procesoru workeru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
+    // Starší workery ji neposílají → amd64 (Manager posílá w.arch už normalizovanou).
+    workerArch(w) {
+      return String(w?.arch || w?.telemetry?.diag?.arch || 'amd64').toLowerCase();
+    },
+    // Štítek jen pro jinou architekturu než x86-64 (u běžných PC by byl jen šum)
+    workerArchLabel(w) {
+      const a = this.workerArch(w);
+      if (a === 'amd64') return '';
+      return ({ arm64: 'ARM64', arm: 'ARM 32-bit', '386': 'x86 32-bit' })[a] || a.toUpperCase();
     },
     // IP workeru: Windows / Linux s host sítí pošle svou skutečnou adresu (rozhraní k Manageru);
     // dockerová vnitřní (172.16–31.x) u Linuxu se nahradí adresou, kterou vidí Manager
@@ -4200,7 +4223,7 @@ createApp({
         const s = this.state.settings || {};
         this.workerWinDrafts[w.worker_name] = {
           // DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U) – chyba Windows při ní maže uživatelům uložená hesla
-          // (odhlášené aplikace, nefunkční síťové disky). Starý stav workeru se ukáže jako „po přihlášení“. Viz CLAUDE.md 8.17.
+          // (odhlášené aplikace, nefunkční síťové disky). Starý stav workeru se ukáže jako „po přihlášení“. Viz CHANGELOG 2.12.3.
           autostart_mode: (ws.autostart_mode === 'before_login' ? 'after_login' : ws.autostart_mode) || 'after_login',
           smb_server: ws.smb_server || '',
           smb_user: ws.smb_user || s.smb_username || '',
@@ -4224,7 +4247,7 @@ createApp({
         const s = this.state.settings || {};
         this.workerWinDrafts[w.worker_name] = {
           // DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U) – chyba Windows při ní maže uživatelům uložená hesla
-          // (odhlášené aplikace, nefunkční síťové disky). Starý stav workeru se ukáže jako „po přihlášení“. Viz CLAUDE.md 8.17.
+          // (odhlášené aplikace, nefunkční síťové disky). Starý stav workeru se ukáže jako „po přihlášení“. Viz CHANGELOG 2.12.3.
           autostart_mode: (ws.autostart_mode === 'before_login' ? 'after_login' : ws.autostart_mode) || 'after_login',
           smb_server: ws.smb_server || '',
           smb_user: ws.smb_user || s.smb_username || '',
@@ -4280,7 +4303,7 @@ createApp({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          // DOČASNĚ VYPNUTO (2.12.3): oprava úlohy už nikdy nepošle „před přihlášením“ (úloha S4U maže uživatelům uložená hesla). Viz CLAUDE.md 8.17.
+          // DOČASNĚ VYPNUTO (2.12.3): oprava úlohy už nikdy nepošle „před přihlášením“ (úloha S4U maže uživatelům uložená hesla). Viz CHANGELOG 2.12.3.
           autostart_mode: ((ws.autostart_mode === 'before_login' ? 'after_login' : ws.autostart_mode) || draft.autostart_mode || 'after_login'),
           smb_server: (draft.smb_server || ws.smb_server || '').trim(),
           smb_user: (draft.smb_user || ws.smb_user || '').trim(),
@@ -5186,34 +5209,50 @@ createApp({
   const sameBox = (a, b) => !!a && !!b && a.closest('[data-hb-pop]') === b.closest('[data-hb-pop]');
   const siblingHovered = (g) => {
     const box = g.closest('[data-hb-pop]');
-    const h = box ? Array.from(box.querySelectorAll('.group:hover')).find(x => x !== g && labelOf(x) && !x.classList.contains('hb-pop-skip')) : null;
+    const h = box ? Array.from(box.querySelectorAll('.group:hover')).find(x => x !== g && labelOf(x) && !x.classList.contains('hb-pop-skip') && pointerIn(x)) : null;
     return !!h;
   };
   const hideOthers = (keep) => layers.forEach((_, og) => { if (og !== keep && (!isHeld(og) || sameBox(og, keep))) hide(og); });
+  // Je myš opravdu nad tlačítkem? Chrome umí nechat :hover „viset“ na prvku, když se pod stojící myší překreslí
+  // stránka (např. po smazání workeru se odebere jeho karta a přepočítá hlavička) nebo když myš opustí okno –
+  // popisek pak zůstal ukázaný bez kurzoru (hlášení autora 2.13.0). Proto se :hover ověřuje i poslední polohou myši.
+  let lastPt = null;
+  const trackPt = (e) => { if (e.pointerType === 'mouse') lastPt = { x: e.clientX, y: e.clientY }; };
+  const pointerIn = (g) => {
+    if (!g.matches(':hover') || !lastPt) return false;
+    const r = g.getBoundingClientRect();
+    return lastPt.x >= r.left - 1 && lastPt.x <= r.right + 1 && lastPt.y >= r.top - 1 && lastPt.y <= r.bottom + 1;
+  };
+  const hideUnheld = () => layers.forEach((_, g) => { if (!isHeld(g)) hide(g); });
+  document.addEventListener('pointermove', trackPt, { passive: true, capture: true });
+  root.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { lastPt = null; hideUnheld(); } }, { passive: true });
+  window.addEventListener('blur', () => { lastPt = null; hideUnheld(); });
   const sync = () => { root.classList.toggle('hb-pop-on', enabled()); if (!root.classList.contains('hb-pop-on')) layers.forEach((_, g) => hide(g, true)); };
   sync();
   [mqMotion, mqMouse].forEach(mq => { try { mq && mq.addEventListener('change', sync); } catch (e) {} });
 
   document.addEventListener('pointerover', (e) => {
+    trackPt(e);
     if (e.pointerType !== 'mouse' || !root.classList.contains('hb-pop-on')) return;
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     if (!g || !labelOf(g) || g.classList.contains('hb-pop-skip')) return;
     clearTimeout(openTimer);
     const quick = layers.size > 0 || Date.now() - lastTs < 350;
     if (quick) hideOthers(g);                      // přejetí na souseda: starý popisek hned zajíždí
-    openTimer = setTimeout(() => { hideOthers(g); if (g.matches(':hover') && !layers.has(g)) show(g); }, quick ? NEXT_DELAY_MS : OPEN_DELAY_MS);
+    openTimer = setTimeout(() => { hideOthers(g); if (pointerIn(g) && !layers.has(g)) show(g); }, quick ? NEXT_DELAY_MS : OPEN_DELAY_MS);
   }, { passive: true });
   document.addEventListener('pointerout', (e) => {
     if (e.pointerType !== 'mouse') return;
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     if (!g || (e.relatedTarget && g.contains(e.relatedTarget))) return;
     clearTimeout(openTimer);
-    setTimeout(() => { if (!g.matches(':hover') && !isHeld(g)) hide(g); }, CLOSE_DELAY_MS);
+    setTimeout(() => { if (!pointerIn(g) && !isHeld(g)) hide(g); }, CLOSE_DELAY_MS);
   }, { passive: true });
   // stisk tlačítka s popiskem: celý tvar se zesvětlí najednou (CSS .hb-pop-pressed na tlačítku, obrysu i textu)
   let pressedG = null;
   const releasePress = () => { if (pressedG) { const st = layers.get(pressedG); if (st && st.press) st.press(false); pressedG = null; } };
   document.addEventListener('pointerdown', (e) => {
+    trackPt(e);
     if (e.pointerType !== 'mouse' || e.button !== 0 || !root.classList.contains('hb-pop-on')) return;
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     const st = g ? layers.get(g) : null;
@@ -5229,7 +5268,8 @@ createApp({
     const g = e.target.closest ? e.target.closest('[data-hb-pop] .group') : null;
     if (!g || !labelOf(g) || g.classList.contains('hb-pop-skip')) return;
     clearTimeout(openTimer);
-    setTimeout(() => { if (g.isConnected && (g.matches(':hover') || isHeld(g))) show(g); }, 40);
+    if (e.clientX || e.clientY) lastPt = { x: e.clientX, y: e.clientY };   // klik bez pohybu myši (např. po návratu do okna)
+    setTimeout(() => { if (g.isConnected && (pointerIn(g) || isHeld(g))) show(g); }, 40);
   }, true);
   // posun stránky / změna okna: popisky s position: fixed by se rozjely → zavřít (při dalším pohybu se ukážou znovu)
   window.addEventListener('scroll', (e) => {
@@ -5247,7 +5287,7 @@ createApp({
     layers.forEach((st, g) => {
       if (!g.isConnected) { hide(g, true); return; }
       if (isHeld(g) && siblingHovered(g)) { hide(g); return; }
-      if (!g.matches(':hover') && !isHeld(g)) { hide(g); return; }
+      if (!pointerIn(g) && !isHeld(g)) { hide(g); return; }
       const txt = (labelOf(g)?.textContent || '').trim();
       if (txt !== st.text) { show(g); return; }
       if (!st.raf && st.sync) st.sync();

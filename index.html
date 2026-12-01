@@ -472,7 +472,7 @@ Core UI Architecture:
         <div class="space-y-1 flex-1 min-w-[260px]">
           <div class="text-sm font-black text-white flex items-center gap-2 flex-wrap">
             <span class="bg-sky-500 text-slate-950 text-xs font-black px-2.5 py-0.5 rounded flex items-center gap-1 hb-sync-pulse"><span class="ico-box" v-html="ico('cog', 'w-3.5 h-3.5')"></span><span>SYSTEM_BUILD ({{ Number(state.binary_builder?.progress || 0).toFixed(0) }}%)</span></span>
-            <span>{{ t('sys_build_banner_hdr') }}</span>
+            <span>{{ t(state.binary_builder?.build_arch === 'arm64' ? 'sys_build_banner_hdr_arm' : 'sys_build_banner_hdr') }}</span>
             <span v-if="state.binary_builder?.assigned_worker" class="text-xs font-mono text-sky-300 bg-slate-950 px-2 py-0.5 rounded border border-sky-800">Worker: {{ state.binary_builder.assigned_worker }}</span>
           </div>
           <div class="text-xs text-sky-200 font-mono truncate">{{ state.binary_builder?.step_message || t('set_tool_preparing') }}</div>
@@ -1130,17 +1130,18 @@ Core UI Architecture:
             <span class="ico-box text-slate-400" v-html="ico(monToolsOpen ? 'chevron-up' : 'chevron-down', 'w-4 h-4')"></span>
           </button>
           <div v-if="monToolsOpen" class="pt-3">
-          <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            <div class="hb-card p-3.5 space-y-2.5">
+          <div class="grid grid-cols-1 gap-4" :class="state.binary_builder?.has_arm_workers ? 'lg:grid-cols-2 2xl:grid-cols-4' : 'lg:grid-cols-3'">
+            <div class="hb-card p-3.5 space-y-2.5" :class="builderWorkersList.length === 0 ? 'opacity-60' : ''">
               <div class="text-xs font-bold text-sky-400 uppercase tracking-wider flex items-center gap-1.5">
                 <span class="w-2 h-2 rounded-full bg-sky-400"></span><span>{{ t('mon_lin_bins') }}</span>
               </div>
+              <div v-if="builderWorkersList.length === 0" class="text-[11px] text-slate-400">{{ t('mon_bins_no_x86_linux') }}</div>
               <div class="flex items-center gap-1.5 flex-wrap">
                 <span v-for="toolKey in ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z']" :key="'lin-' + toolKey"
                       @click="switchTab('settings', 'binaries')"
-                      :class="getBinaryBarBadge('linux', toolKey).cls" :title="getBinaryBarBadge('linux', toolKey).tooltip"
+                      :class="(builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? 'bg-slate-900 border-slate-700 text-slate-500' : getBinaryBarBadge('linux', toolKey).cls" :title="(builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? t('mon_bins_no_x86_linux') : getBinaryBarBadge('linux', toolKey).tooltip"
                       class="border text-[11px] font-mono px-2.5 py-0.5 rounded-lg cursor-pointer transition">
-                  {{ toolDisplayLabel(toolKey) }}: <strong>{{ getBinaryBarBadge('linux', toolKey).text }}</strong>
+                  {{ toolDisplayLabel(toolKey) }}: <strong>{{ (builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? '—' : getBinaryBarBadge('linux', toolKey).text }}</strong>
                 </span>
               </div>
             </div>
@@ -1155,6 +1156,20 @@ Core UI Architecture:
                       :class="getBinaryBarBadge('windows', toolKey).cls" :title="getBinaryBarBadge('windows', toolKey).tooltip"
                       class="border text-[11px] font-mono px-2.5 py-0.5 rounded-lg cursor-pointer transition">
                   {{ toolDisplayLabel(toolKey) }}: <strong>{{ getBinaryBarBadge('windows', toolKey).text }}</strong>
+                </span>
+              </div>
+            </div>
+
+            <div v-if="state.binary_builder?.has_arm_workers" class="hb-card p-3.5 space-y-2.5">
+              <div class="text-xs font-bold text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-full bg-cyan-400"></span><span>{{ t('mon_arm_bins') }}</span>
+              </div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span v-for="toolKey in ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z']" :key="'arm-' + toolKey"
+                      @click="switchTab('settings', 'binaries')"
+                      :class="getBinaryBarBadge('linux_arm64', toolKey).cls" :title="getBinaryBarBadge('linux_arm64', toolKey).tooltip"
+                      class="border text-[11px] font-mono px-2.5 py-0.5 rounded-lg cursor-pointer transition">
+                  {{ toolDisplayLabel(toolKey) }}: <strong>{{ getBinaryBarBadge('linux_arm64', toolKey).text }}</strong>
                 </span>
               </div>
             </div>
@@ -1215,6 +1230,8 @@ Core UI Architecture:
                   <span class="ico-box" v-html="ico(workerOsInfo(w).icon, 'w-6 h-6')"></span>
                   <span class="hb-btn-expand hb-os-expand font-mono text-xs font-semibold text-slate-300 group-hover:text-slate-100">{{ workerOsInfo(w).label }}</span>
                 </span>
+                <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
+                <span v-if="w.waits_for_tools" :title="t('w_waits_arch_tools_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_arch_tools') }}</span>
                 <span v-if="needsWorkerUpdate(w)" :title="workerUpdateBadgeTitle(w)" class="bg-violet-600 text-white border border-violet-400 text-xs font-mono font-black px-2.5 py-0.5 rounded whitespace-nowrap cursor-help" :class="(w.active_jobs_count > 0 || workerUpdateBlockedUntil(w)) ? '' : 'hb-sync-pulse'">{{ workerUpdateBadgeText(w) }}</span>
                 <span v-else class="bg-indigo-950 border border-indigo-700 text-indigo-200 text-xs font-mono font-bold px-2 py-0.5 rounded">v{{ w.version || '?' }}</span>
                 <span v-if="w.is_online" class="bg-teal-950 border border-teal-700 text-teal-200 text-xs font-bold px-2 py-0.5 rounded">{{ w.telemetry?.power_mode_active || w.power_mode }}</span>
@@ -1494,6 +1511,8 @@ Core UI Architecture:
                     {{ workerOsInfo(w).label }}
                   </span>
                 </span>
+                <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
+                <span v-if="w.waits_for_tools" :title="t('w_waits_arch_tools_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_arch_tools') }}</span>
               </div>
 
               <!-- 4. OSTATNÍ ŠTÍTKY (ONLINE, VERZE, SLOTY, ATD.) -->
@@ -1714,7 +1733,7 @@ Core UI Architecture:
               </button>
 
               <!-- DOČASNĚ VYPNUTO (2.12.3): režim „před přihlášením“ běžel jako naplánovaná úloha Windows typu S4U; známá chyba Windows
-                   (DPAPI + S4U) při ní maže uživatelům uložená hesla – odhlášené aplikace, nefunkční síťové disky. Vrátit až s náhradou bez S4U (CLAUDE.md 8.17). -->
+                   (DPAPI + S4U) při ní maže uživatelům uložená hesla – odhlášené aplikace, nefunkční síťové disky. Vrátit až s náhradou bez S4U (CHANGELOG 2.12.3). -->
               <button v-if="false" type="button" @click="winCapBlocked(w, 'before_login') || (getWorkerWinDraft(w).autostart_mode = 'before_login')" :disabled="winCapBlocked(w, 'before_login')"
                       :title="winCapBlocked(w, 'before_login') ? t('wrk_cap_before_login_no_admin') : ''"
                       :class="winCapBlocked(w, 'before_login') ? 'opacity-50 cursor-not-allowed bg-slate-900/80 border-slate-800 text-slate-400' : getWorkerWinDraft(w).autostart_mode === 'before_login' ? 'bg-sky-950/70 border-sky-400 text-white ring-1 ring-sky-400/50' : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700'"
@@ -2362,8 +2381,12 @@ Core UI Architecture:
                 <div class="font-bold text-slate-200">Linux Builder Worker: <strong class="text-emerald-400 font-mono ml-1">{{ state.binary_builder?.active_auto_worker || 'None' }}</strong></div>
                 <select name="preferred_builder_worker" :aria-label="t('aria_pref_builder')" v-model="state.settings.preferred_builder_worker" @change="saveGlobalSettings()" class="hb-field font-bold shrink-0">
                   <option value="AUTO">{{ t('set_builder_auto_opt') }}</option>
-                  <option v-for="lw in linuxWorkersList" :key="lw.worker_name" :value="lw.worker_name">{{ lw.worker_name }} ({{ lw.is_online ? 'Online' : 'Offline' }} — {{ lw.telemetry?.cores || '?' }}t)</option>
+                  <option v-for="lw in builderWorkersList" :key="lw.worker_name" :value="lw.worker_name">{{ lw.worker_name }} ({{ lw.is_online ? 'Online' : 'Offline' }} — {{ lw.telemetry?.cores || '?' }}t)</option>
                 </select>
+              </div>
+              <div v-if="state.binary_builder?.has_arm_workers" class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-slate-800 pt-2.5">
+                <div class="font-bold text-slate-200">Linux ARM64 Builder Worker: <strong class="text-emerald-400 font-mono ml-1">{{ state.binary_builder?.active_arm_worker || 'None' }}</strong></div>
+                <div class="text-slate-400">{{ t('set_arm_builder_note') }}</div>
               </div>
             </div>
 
@@ -2383,7 +2406,7 @@ Core UI Architecture:
                 </div>
                 <div class="text-[11px] text-slate-400 leading-snug">{{ tc.desc }}</div>
                 <div class="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800/80 font-mono text-[11px] w-full">
-                  <span class="text-slate-300">{{ t('set_installed_lbl') }} <strong :class="(tc.isMissing && !isBuildRunning) ? 'text-rose-400' : (tc.isMissing && isBuildRunning ? 'text-sky-300' : 'text-emerald-300')">{{ tc.installedVer ? ('v' + tc.installedVer) : (isBuildRunning ? '⚙...' : '-') }}</strong></span>
+                  <span class="text-slate-300">{{ t('set_installed_lbl') }} <strong :class="(tc.isMissing && !isBuildRunning) ? 'text-rose-400' : (tc.isMissing && isBuildRunning ? 'text-sky-300' : 'text-emerald-300')">{{ tc.installedVer ? ('v' + tc.installedVer) : (isBuildRunning ? '⚙...' : '-') }}</strong><span v-if="tc.hasArm" class="text-cyan-300"> · ARM64 <strong>{{ tc.armVer ? ('v' + tc.armVer) : (isBuildRunning ? '⚙...' : '-') }}</strong></span></span>
                   <span class="text-slate-400">{{ t('set_available_lbl') }} <strong :class="tc.hasUpdate ? 'text-violet-300 font-black' : 'text-sky-300'">{{ tc.onlineVer ? ('v' + tc.onlineVer) : '?' }}</strong></span>
                 </div>
               </button>
@@ -2428,6 +2451,7 @@ Core UI Architecture:
                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <select name="manual_upload_os" :aria-label="t('aria_upload_os')" v-model="manualUploadOs" class="hb-field font-bold">
                     <option value="linux">Linux (staticx / x64)</option>
+                    <option value="linux_arm64">Linux ARM64 (aarch64)</option>
                     <option value="windows">Windows (x64 .exe/.dll)</option>
                   </select>
                   <select name="manual_upload_tool" :aria-label="t('aria_upload_tool')" v-model="manualUploadTool" class="hb-field font-bold">
@@ -3177,7 +3201,7 @@ Core UI Architecture:
                 <div class="text-[11px] text-slate-400 mt-0.5 leading-snug">{{ t('autostart_after_login_desc') }}</div>
               </div>
             </label>
-            <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CLAUDE.md 8.17 -->
+            <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CHANGELOG 2.12.3 -->
             <label v-if="false" @click="addWorkerModal.winAutostartMode = 'before_login'" :class="addWorkerModal.winAutostartMode === 'before_login' ? 'bg-sky-950/60 border-sky-500 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'" class="border rounded-xl p-2.5 flex items-start gap-3 cursor-pointer transition select-none">
               <input type="radio" name="win_autostart_mode" value="before_login" v-model="addWorkerModal.winAutostartMode" class="mt-0.5 text-sky-500 cursor-pointer">
               <div>
@@ -3623,7 +3647,7 @@ Core UI Architecture:
                       class="border rounded-lg p-2 text-left cursor-pointer transition text-[11px] font-bold">
                 {{ t('wrk_win_mode_after') }}
               </button>
-              <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CLAUDE.md 8.17 -->
+              <!-- DOČASNĚ VYPNUTO (2.12.3): „před přihlášením“ (úloha Windows S4U – chyba Windows maže uživatelům uložená hesla), CHANGELOG 2.12.3 -->
               <button v-if="false" type="button" @click="addWorkerModal.winAutostartMode = 'before_login'"
                       :class="addWorkerModal.winAutostartMode === 'before_login' ? 'bg-sky-950/70 border-sky-400 text-white' : 'bg-slate-950/60 border-slate-800 text-slate-300'"
                       class="border rounded-lg p-2 text-left cursor-pointer transition text-[11px] font-bold flex items-center justify-between gap-1.5 flex-wrap">

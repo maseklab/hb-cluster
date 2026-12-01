@@ -255,7 +255,7 @@ def _safe_autostart_mode(m) -> str:
     k NASu a nefunkční síťové disky. Potvrzeno u autora 30. 11. 2026 (po smazání úlohy S4U problém zmizel).
     Proto se každá hodnota „before_login“ (config, Manager, průvodce) převádí na „after_login“ a stávající
     instalace se jednou přepnou (_retire_before_login_mode, smaže úlohu S4U).
-    Vrátit až s bezpečnou náhradou bez S4U (služba Windows, nebo úloha s uloženým heslem) – viz CLAUDE.md 8.17.
+    Vrátit až s bezpečnou náhradou bez S4U (služba Windows, nebo úloha s uloženým heslem) – viz CHANGELOG 2.12.3.
     Kód úlohy (_create_before_login_task aj.) zůstává kvůli mazání starých úloh a pro budoucí náhradu."""
     m = str(m or "").strip().lower()
     if m == "before_login":
@@ -1370,7 +1370,7 @@ def _ensure_first_run_python_and_packages():
             activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
         )
         # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
-        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CLAUDE.md 8.17).
+        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CHANGELOG 2.12.3).
 
         lbl_smb_srv = tk.Label(smb_frame, text=_t("wiz_smb_srv"), bg="#111827", fg="#94a3b8", font=("Segoe UI", 8))
         lbl_smb_srv.grid(row=0, column=0, sticky="w")
@@ -4007,7 +4007,7 @@ class HandBrakeWorkerApp:
         self.rb_auto_after.pack(side=tk.LEFT, padx=(0, 14))
         self.rb_auto_before = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_before_short'), value="before_login", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
         # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
-        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CLAUDE.md 8.17).
+        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CHANGELOG 2.12.3).
 
         self.autostart_help_btn = tk.Label(
             drawer_boot, text=" [?] ", font=("Consolas", 8, "bold"),
@@ -6056,6 +6056,7 @@ class HandBrakeWorkerApp:
         self.cached_diag = {
             "ota": wc.update_retry_view(self.update_retry_state),   # O4: proč a do kdy čeká aktualizace
             "os": WINDOWS_VERSION_LABEL,
+            "arch": wc.normalize_cpu_arch(),   # podpora ARM (2.13.0): x64 Python i na Windows ARM hlásí amd64 = nástroje x64
             "cpu_model": WINDOWS_CPU_NAME,
             "net": wc.get_worker_network_info(self.config.get('server_url', '')),
             "is_hybrid_cpu": bool((self.hybrid_cpu or {}).get("is_hybrid")),

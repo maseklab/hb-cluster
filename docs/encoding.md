@@ -43,7 +43,8 @@ Sources can be single video files, **Blu-ray folders (`BDMV`)** or **`.iso` imag
 The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip** to all workers:
 
 - With a **Linux worker** online, the strongest one builds static Linux tools from source.
-- In a **Windows-only cluster** the Manager downloads the official Windows builds itself.
+- **ARM workers** (beta) get their own set, built by an ARM worker; the x86 set stays untouched – see [ARM](workers.md#arm-arm64--beta).
+- When no x86 Linux worker is online (for example a Windows-only cluster), the Manager downloads the official Windows builds itself.
 - Optionally the Manager checks for new tool versions and updates them automatically (**Settings → Tools**).
 
 ## Queue, monitoring and statistics

@@ -1,6 +1,25 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.13.0] - 2026-12-01
+### Added
+- **ARM (arm64) support is in beta.** The Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5, ARM NAS); see [Workers → ARM](docs/workers.md#arm-arm64--beta). 32-bit ARM is not supported.
+- **ARM (arm64) support, part 1 – workers and tools:** workers report their processor architecture, and the Workers tab shows an *ARM64* badge on ARM workers together with their board and cores (for example *Raspberry Pi 5 Model B (4× Cortex-A76)*). ARM workers get their own set of central tools (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip): an ARM worker in your cluster builds it automatically, and the x86 tools are never touched – an ARM worker can no longer replace them with versions your x86 workers cannot run. Settings → Tools shows the ARM builder; *build all* builds the x86 tools first and the ARM set right after. A Manager running on ARM uses the ARM set for its own work (disc scans, FFprobe, 7-Zip).
+- **ARM (arm64) support, part 2 – Docker images:** `ghcr.io/maseklab/hb-manager` and `ghcr.io/maseklab/hb-worker` are now published for both x86-64 and ARM64 under the same tags (`:dev`, `:latest`, version); Docker picks the right one on each device, nothing changes in your compose files – so the Manager itself can now run on a Raspberry Pi or an ARM NAS too. The ARM worker image leaves out the Windows launcher build tools, so it is smaller. Both architectures are built natively (no emulation), and every development build is tested automatically on a real ARM machine: Manager and worker start, the ARM tools are built (including HandBrakeCLI) and a short test video is encoded.
+
+### Changed
+- **Windows tools are ready in advance:** when no x86 Linux worker is online to build them (for example a cluster with only ARM workers), the Manager downloads the Windows tools by itself right away instead of reporting them as missing, so the first Windows worker can start immediately.
+- **No needless re-downloads:** when the Manager downloads Windows tools, other workers no longer delete and re-download all their own tools – they only fetch what actually changed. A full re-download still happens after *Force complete reinstall*.
+- **ARM workers encode with the same HandBrake as the rest of the cluster:** a new ARM worker gets no films until HandBrakeCLI is built for ARM, so it never encodes with the older HandBrake from its system packages (the result could differ from your other workers). The Workers tab shows *Waiting for tools* meanwhile. It waits only while a build for ARM is running or about to start, and at most 1 hour; if the build fails or is cancelled, the worker starts with its own tools right away.
+- **Tools overview for ARM:** Monitoring → Tools shows the ARM64 tool set next to the x86 and Windows sets; the x86 Linux set is greyed out when no x86 Linux worker is in the cluster (it is not needed). The tool cards in Settings → Tools show the ARM64 version too, and *Upload a tool manually* offers the ARM64 set.
+- **Build that can never start is cancelled:** a tool build waiting for a worker of a certain architecture (for example an ARM device switched off right after it joined) is cancelled after 10 minutes with a clear message, instead of blocking all further builds and updates.
+- **Safer releases:** Docker images are published only when all four images (Manager and worker, x86-64 and ARM64) are built and tested; until then no tag moves. Releases are never cancelled halfway by a newer push.
+
+### Fixed
+- **Uploaded tools must match their set:** the Manager now refuses an uploaded tool that does not fit the set (an ARM program in the x86 set, a Linux program in the Windows set and so on), both from builder workers and from manual upload.
+- **The Manager no longer uses a central tool it cannot run:** it tries each central tool once (again after every change) and falls back to its own built-in one when the tool does not run on it.
+- **Button labels no longer stay shown without the mouse:** after the page changed under a resting mouse (for example after deleting a worker), a button label in the header could stay visible until you hovered it again.
+
 ## [2.12.3] - 2026-11-30
 ### Important
 - **"Start before sign-in" on Windows workers is temporarily switched off.** It ran as a Windows scheduled task of the "S4U" type, and Windows has a known bug that deletes saved passwords while such a task exists: apps and browsers sign you out, and mapped network drives stop reconnecting after a restart. Workers that used it switch to "After sign-in" on their own after updating and remove the task (Windows asks for permission once). If you used this mode, sign in to your apps again and re-save your network drive password once; after that it stays. The mode will come back when there is a safe replacement.
