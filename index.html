@@ -2246,6 +2246,28 @@ Core UI Architecture:
               </div>
             </div>
 
+            <!-- Kodéry grafiky (2.14): předvolby HandBrake → Preferences → Video, které se do exportované fronty neukládají -->
+            <div class="pt-4 border-t border-slate-800 space-y-3">
+              <div>
+                <div class="text-sm font-bold text-slate-100 flex items-center gap-2 flex-wrap"><span class="ico-box text-sky-400" v-html="ico('gpu', 'w-4 h-4')"></span><span>{{ t('set_gpu_title') }}</span><span class="hb-beta">BETA</span></div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_gpu_desc') }}</div>
+              </div>
+              <button type="button" role="switch" :aria-checked="state.settings.gpu_hw_decode !== false" @click="state.settings.gpu_hw_decode = (state.settings.gpu_hw_decode === false); saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer">
+                <div :class="state.settings.gpu_hw_decode !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="state.settings.gpu_hw_decode !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                <div>
+                  <div class="text-sm font-bold text-slate-100">{{ t('set_gpu_hwdec_title') }}</div>
+                  <div class="text-xs text-slate-400 mt-0.5">{{ t('set_gpu_hwdec_desc') }}</div>
+                </div>
+              </button>
+              <button type="button" role="switch" :aria-checked="state.settings.qsv_low_power !== false" @click="state.settings.qsv_low_power = (state.settings.qsv_low_power === false); saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer">
+                <div :class="state.settings.qsv_low_power !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="state.settings.qsv_low_power !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                <div>
+                  <div class="text-sm font-bold text-slate-100">{{ t('set_qsv_lp_title') }}</div>
+                  <div class="text-xs text-slate-400 mt-0.5">{{ t('set_qsv_lp_desc') }}</div>
+                </div>
+              </button>
+            </div>
+
             <div class="pt-4 border-t border-slate-800 space-y-3">
               <div class="text-sm font-bold text-amber-300 flex items-center gap-2 flex-wrap">
                 <span class="ico-box" v-html="ico('alert', 'w-4 h-4')"></span>

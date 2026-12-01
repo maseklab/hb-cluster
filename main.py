@@ -2853,6 +2853,12 @@ def _get_next_job_locked(
 
                 jid = chosen.id
                 j_pl = copy.deepcopy(chosen.hb_json_payload)
+                # Předvolby HandBrake pro kodéry grafiky, které Windows GUI do exportované fronty neukládá (2.14).
+                # Čte je překladač ve workeru (worker_core.build_hb_cmd_from_windows_json); starší workery klíč ignorují.
+                _hw_item = j_pl[0] if (isinstance(j_pl, list) and j_pl and isinstance(j_pl[0], dict)) else j_pl
+                if isinstance(_hw_item, dict):
+                    _hw_item["HBClusterHW"] = {"hw_decode": bool(mc.AppState.gpu_hw_decode),
+                                               "qsv_low_power": bool(mc.AppState.qsv_low_power)}
                 orig_s = chosen.source_path or mc.extract_orig_source_from_payload(j_pl)
                 _, ver_rel_s, _ = mc.resolve_input_path_smart(orig_s, mc.get_manager_inputs_dir())
 
@@ -4168,6 +4174,8 @@ def api_v2_get_state(request: Request):
                 "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                 "write_mkv_stats": mc.AppState.write_mkv_stats,
                 "lpcm_passthru": mc.AppState.lpcm_passthru,
+                "gpu_hw_decode": mc.AppState.gpu_hw_decode,
+                "qsv_low_power": mc.AppState.qsv_low_power,
                 "smart_premux": mc.AppState.smart_premux,
                 "ineffective_action": mc.AppState.ineffective_action,
                 "ineffective_prefix": mc.AppState.ineffective_prefix,
@@ -5119,7 +5127,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 for bk in (
                     "onboarding_done",
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
-                    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru",
+                    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
                     "smart_premux", "auto_build_on_first_run", "auto_update_binaries", "auto_update_cluster",
                     "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full"
                 ):

@@ -4,6 +4,10 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 ## [2.14.0] - Unreleased
 ### Added
 - **Graphics card encoding (NVIDIA NVENC, Intel Quick Sync, AMD), part 1 – the queue knows where each job runs:** every job shows a *CPU*, *NVIDIA*, *Intel* or *AMD* badge (hover it for the exact encoder, click it to filter), and the filter panel can show only jobs for one kind of hardware (or all graphics cards together) when the queue mixes them. A job that uses a graphics card encoder is given only to a worker that has verified exactly that encoder; it never switches to another encoder or to the CPU, and jobs for the CPU below it are not held up. Until workers can test their graphics cards (next development builds), such jobs wait with a *No worker for …* badge. The quality badge shows the right scale for each encoder (RF, CQ, ICQ).
+- **Graphics card encoding, part 2 – exactly like HandBrake:** jobs for Intel QSV and NVIDIA NVENC are converted the same way as the HandBrake GUI does it, including two HandBrake preferences that the exported queue does not contain (*decode the source on the graphics card* and *Intel QSV Low Power mode*, both on by default). Set them in Settings → Video Processing the same way as in your HandBrake.
+
+### Fixed
+- **Video encoder from the queue is never replaced:** a queue that names the video encoder only by its display name (without the short name) was converted with HandBrake's default encoder instead.
 
 ## [2.13.0] - 2026-12-01
 ### Added

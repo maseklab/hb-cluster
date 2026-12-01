@@ -51,7 +51,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -381,6 +381,10 @@ class AppState:
     auto_extract_forced_subs = True
     write_mkv_stats = True
     lpcm_passthru = True
+    # Kodéry grafiky (2.14) – stejné předvolby jako HandBrake → Preferences → Video (do exportované fronty se neukládají),
+    # výchozí hodnoty jako v HandBrake: dekódovat na grafice (QSV / NVDEC) a Intel QSV v režimu Low Power.
+    gpu_hw_decode = True
+    qsv_low_power = True
     smart_premux = False  # beta – po instalaci vypnuto
     ineffective_action = "both"
     ineffective_prefix = "[HIGHER_BITRATE]_"
@@ -902,7 +906,7 @@ def get_effective_ui_prefs() -> dict:
 
 CONFIG_KEYS = (
     "ui_lang", "onboarding_done", "maintenance_mode", "auto_clean_history", "convert_ass_to_srt", "ass_srt_mode", "burn_in_subs", "dts_hd_mode", "auto_clean_empty_subs",
-    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "smart_premux",
+    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power", "smart_premux",
     "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "preferred_builder_worker", "auto_build_on_first_run", "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",

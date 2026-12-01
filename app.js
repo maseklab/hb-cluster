@@ -278,6 +278,7 @@ createApp({
           onboarding_done: false,
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
           auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, lpcm_passthru: true,
+          gpu_hw_decode: true, qsv_low_power: true,
           smart_premux: false, ineffective_action: 'both', ineffective_prefix: '[HIGHER_BITRATE]_',
           ineffective_subfolder: '_HIGHER_BITRATE_THAN_SOURCE', preferred_builder_worker: 'AUTO',
           auto_build_on_first_run: true, auto_update_binaries: true, auto_update_cluster: true,

@@ -6329,7 +6329,9 @@ def build_hb_cmd_from_windows_json(
         cli.append("--no-metadata")
 
     ve_o = job_node.get("VideoEncoder") or vid_d.get("Encoder") or ui_cfg.get("VideoEncoder")
-    ve_s = ve_o.get("ShortName") if isinstance(ve_o, dict) else ve_o
+    # Windows GUI má {ShortName, DisplayName}; bez ShortName se použije zobrazovaný název – HandBrakeCLI přijme oba
+    # (hb_video_encoder_get_from_name). Dřív by chybějící ShortName znamenal výchozí kodér HandBrake (tichá záměna).
+    ve_s = (ve_o.get("ShortName") or ve_o.get("DisplayName") or ve_o.get("Name")) if isinstance(ve_o, dict) else ve_o
     if ve_s:
         cli.extend(["-e", str(ve_s)])
 
@@ -6437,6 +6439,37 @@ def build_hb_cmd_from_windows_json(
         if "pools=" not in ex_a_str.lower():
             t_cnt = int(eco_threads) if (eco_threads and int(eco_threads) > 0) else max(1, (os.cpu_count() or 4) - 2)
             ex_a_str = f"{ex_a_str}:pools={t_cnt}" if ex_a_str else f"pools={t_cnt}"
+    # Kodéry grafiky (2.14) – stejně jako Windows HandBrake GUI při převodu (EncodeTaskFactory.CreateVideo, HandBrake 1.11.2).
+    # GUI přidává podle svých předvoleb (Preferences → Video) věci, které do exportované fronty NEUKLÁDÁ:
+    #  • Intel QSV: „lowpower=1“ (Enable Low Power QuickSync, výchozí zapnuto; vypnuto = „lowpower=0“), jen když si
+    #    úloha lowpower nenastavuje sama. Nepodporovanou volbu libhb jen zaloguje (qsv_common.c), takže je to bezpečné.
+    #  • dekódování na grafice: QSV úloha -> QSV dekodér (QSV | FORCE_HW), NVENC úloha -> NVDEC. CLI --enable-hw-decoding
+    #    přidá i FORCE_HW: když nejde celá cesta na grafice, GUI dekóduje procesorem a CLI grafikou – výsledek dekódování
+    #    je stejný, liší se jen zátěž. Když dekodér nejde spustit, libhb pokračuje dekódováním na procesoru (work.c).
+    #    Pro úlohy na procesoru se nic nepřidává (výchozí GUI: „Also use QuickSync decoding when not using…“ vypnuto).
+    # Volby posílá Manager v úloze (HBClusterHW: hw_decode, qsv_low_power; Nastavení → Zpracování videa). Fronta ve
+    # formátu libhb (Job.Video – export pro CLI) už obsahuje přesně to, co GUI předalo libhb -> bere se z ní.
+    hw_opts = r_item.get("HBClusterHW") if isinstance(r_item.get("HBClusterHW"), dict) else {}
+    ve_low = str(ve_s or "").lower()
+    is_qsv_enc = "qsv" in ve_low
+    is_nvenc_enc = "nvenc" in ve_low
+    gui_task = "VideoEncoder" in job_node
+    if gui_task and is_qsv_enc and "lowpower" not in ex_a_str:
+        lp_val = "1" if hw_opts.get("qsv_low_power", True) else "0"
+        ex_a_str = f"{ex_a_str}:lowpower={lp_val}" if ex_a_str else f"lowpower={lp_val}"
+    hw_dec = ""
+    if gui_task:
+        if hw_opts.get("hw_decode", True):
+            hw_dec = "qsv" if is_qsv_enc else ("nvdec" if is_nvenc_enc else "")
+    elif is_qsv_enc or is_nvenc_enc:
+        try:
+            hd_i = int(vid_d.get("HardwareDecode") or 0)
+        except (TypeError, ValueError):
+            hd_i = 0
+        hw_dec = "qsv" if (hd_i & 0x02) else ("nvdec" if (hd_i & 0x04) else "")
+    if hw_dec:
+        cli.extend(["--enable-hw-decoding", hw_dec])
+
     if ex_a_str:
         cli.extend(["--encopts", ex_a_str])
 
