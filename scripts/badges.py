@@ -53,6 +53,7 @@ ICONS = {
 STATIC_BADGES = [
     ("docker-manager.svg", "Docker", "hb-manager", "#0284c7", "docker"),
     ("docker-worker.svg", "Docker", "hb-worker", "#10b981", "docker"),
+    ("platforms.svg", "platforms", "amd64 | arm64 (beta)", "#0891b2", ""),
     ("license.svg", "License", "MIT", "#38bdf8", "law"),
     ("kofi.svg", "Ko-fi", "Support", "#f59e0b", "kofi"),
     ("kofi-cs.svg", "Ko-fi", "Podpora", "#f59e0b", "kofi"),
