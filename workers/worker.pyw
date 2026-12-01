@@ -3449,6 +3449,8 @@ class HandBrakeWorkerApp:
         # Test grafiky (2.14): které kodéry grafiky tento počítač opravdu převede → diag["gpu"] pro Manager
         self.gpu_probe = wc.GpuProbe(APP_ROOT_PATH, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
                                      busy_fn=self._gpu_job_running, log_fn=self.log)
+        # Vytížení grafiky (2.14) – jako CPU a RAM: celá grafika a podíl převodů HB → telemetrie "gpu"
+        self.gpu_load = wc.GpuLoadMonitor(devices_fn=self.gpu_probe.devices)
         self.remote_win_binaries = None
         self.remote_binary_gen = None
         self.handshake_state = {"verified": False, "inputs_ok": False, "outputs_ok": False}
@@ -3654,6 +3656,7 @@ class HandBrakeWorkerApp:
         threading.Thread(target=self.held_jobs_upload_loop, daemon=True).start()
         threading.Thread(target=self.worker_loop, daemon=True).start()
         self.gpu_probe.start()
+        self.gpu_load.start()
 
     def _gpu_job_running(self) -> bool:
         """Běží úloha na grafice? Test grafiky na ni počká (nepřekáží jí a neměří zpomalenou grafiku)."""
@@ -6221,6 +6224,7 @@ class HandBrakeWorkerApp:
                 "ram_hb_gb": ram_hb_gb,
                 "power_mode_active": eff_m,
                 "custom_cores": list(self.custom_cores or []),
+                "gpu": self.gpu_load.snapshot(),
                 "diag": self.cached_diag
             }
             self.telem_state["last_sample_ts"] = now_t
@@ -8975,7 +8979,7 @@ def run_selftest() -> int:
                    "update_retry_view", "build_hb_cmd_from_windows_json", "init_worker_identity", "init_manager_binding",
                    "win_install_root", "win_cmd_worker_target", "win_ref_is_ours_or_stale", "win_same_dir",
                    "win_path_inside", "win_path_inside_garbled", "decode_console_output", "default_ui_lang",
-                   "GpuProbe", "job_hw_encoder_name"):
+                   "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor"):
             if not callable(getattr(wc, fn, None)):
                 problems.append(f"worker_core.{fn} missing")
         for m in ("worker_loop", "heartbeat_loop", "collect_diagnostics", "request_update_now", "_ota_after_start"):

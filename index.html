@@ -1305,6 +1305,21 @@ Core UI Architecture:
                   <div class="absolute inset-y-0 left-0 bg-sky-500 transition-all duration-300" :style="{ width: ramHbPct(w.telemetry) + '%' }"></div>
                 </div>
               </div>
+              <!-- GRAFIKA (2.14): vytížení jako u CPU – převody HB (modře) uvnitř celé grafiky (šedě); bez celkového jen HB -->
+              <div v-for="g in workerGpuLoad(w)" :key="'gl-' + g.i" class="space-y-1">
+                <div class="flex justify-between text-xs font-mono tabular-nums font-bold gap-2" :title="gpuLoadTip(g)">
+                  <span class="text-slate-300 min-w-0 truncate">GPU <span class="font-sans font-semibold text-slate-400">{{ g.short }}</span></span>
+                  <span class="shrink-0">
+                    <span v-if="g.hb != null" class="text-sky-400">HB {{ g.hb.toFixed(1) }} %</span>
+                    <span v-if="g.hb != null && g.util != null" class="text-slate-500"> · </span>
+                    <span v-if="g.util != null" class="text-slate-300">{{ t('mon_system_short') }} {{ g.util.toFixed(1) }} %</span>
+                  </span>
+                </div>
+                <div class="relative w-full h-2.5 bg-slate-800 rounded overflow-hidden" :title="gpuLoadTip(g)">
+                  <div v-if="g.util != null" class="absolute inset-y-0 left-0 bg-slate-300/80 transition-all duration-300" :style="{ width: g.util + '%' }"></div>
+                  <div v-if="g.hb != null" class="absolute inset-y-0 left-0 bg-sky-500 transition-all duration-300" :style="{ width: g.hb + '%' }"></div>
+                </div>
+              </div>
               <!-- grafy posledních 5 minut – vždy vidět -->
               <div v-if="w.is_online && w.history && w.history.length > 1" class="grid grid-cols-2 gap-2 pt-1">
                 <div>
@@ -1323,6 +1338,15 @@ Core UI Architecture:
                     <polyline :points="buildHistorySvgPoints(w.history, 'ram_used_gb', w.telemetry?.ram_total_gb || 32, 360, 56).line" fill="none" stroke="#cbd5e1" stroke-width="1.5" />
                     <polygon :points="buildHistorySvgPoints(w.history, 'ram_hb_gb', w.telemetry?.ram_total_gb || 32, 360, 56).area" fill="rgba(14, 165, 233, 0.25)" />
                     <polyline :points="buildHistorySvgPoints(w.history, 'ram_hb_gb', w.telemetry?.ram_total_gb || 32, 360, 56).line" fill="none" stroke="#38bdf8" stroke-width="2" />
+                  </svg>
+                </div>
+                <div v-for="g in workerGpuLoad(w)" :key="'gh-' + g.i" class="min-w-0">
+                  <div class="text-[10px] font-mono text-slate-400 mb-0.5 truncate" :title="g.name">{{ t('mon_gpu_hist_5m', g.label) }}</div>
+                  <svg viewBox="0 0 360 56" class="w-full h-10 bg-slate-950 rounded border border-slate-800" preserveAspectRatio="none" aria-hidden="true">
+                    <polygon v-if="g.util != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i, 100, 360, 56).area" fill="rgba(203, 213, 225, 0.18)" />
+                    <polyline v-if="g.util != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i, 100, 360, 56).line" fill="none" stroke="#cbd5e1" stroke-width="1.5" />
+                    <polygon v-if="g.hb != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i + '_hb', 100, 360, 56).area" fill="rgba(14, 165, 233, 0.25)" />
+                    <polyline v-if="g.hb != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i + '_hb', 100, 360, 56).line" fill="none" stroke="#38bdf8" stroke-width="2" />
                   </svg>
                 </div>
               </div>

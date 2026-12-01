@@ -611,6 +611,7 @@ current_power_mode = "AUTO"
 current_custom_cores = []
 cached_diagnostics = {}
 gpu_probe = None   # test grafiky (2.14), vytvoří se při startu (wc.GpuProbe)
+gpu_load = None    # vytížení grafiky (2.14), wc.GpuLoadMonitor
 handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": False}
 last_logged_handshake_tuple = None
 manager_reachable = True
@@ -1536,6 +1537,7 @@ def sample_telemetry():
             "ram_total_gb": r_tot,
             "ram_hb_gb": round(hb_ram / (1024**3), 2),
             "power_mode_active": p_label,
+            "gpu": gpu_load.snapshot() if gpu_load is not None else [],
             "diag": cached_diagnostics
         }
         telemetry_state["last_sample_ts"] = now_t
@@ -4138,7 +4140,7 @@ def run_selftest() -> int:
     if str(getattr(wc, "CURRENT_VERSION", "")) != CURRENT_VERSION:
         problems.append(f"worker_core {getattr(wc, 'CURRENT_VERSION', '?')} != {CURRENT_VERSION}")
     for fn in ("build_hb_cmd_from_windows_json", "update_retry_note", "update_retry_view", "init_worker_identity",
-               "init_manager_binding", "prepare_worker_temp_dir", "T", "GpuProbe", "job_hw_encoder_name"):
+               "init_manager_binding", "prepare_worker_temp_dir", "T", "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor"):
         if not callable(getattr(wc, fn, None)):
             problems.append(f"worker_core.{fn} missing")
     if dsu is None:
@@ -4171,6 +4173,8 @@ if __name__ == "__main__":
         gpu_probe = wc.GpuProbe(WORKER_DATA_DIR, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
                                 busy_fn=_gpu_job_running, log_fn=log)
         gpu_probe.start()
+        gpu_load = wc.GpuLoadMonitor(devices_fn=gpu_probe.devices)
+        gpu_load.start()
     except Exception as e:
         log(wc.T('w_gpu_probe_error', str(e)[:200]))
     t_hb = threading.Thread(target=heartbeat_loop, daemon=True)

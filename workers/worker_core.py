@@ -21,6 +21,7 @@ from ctypes import wintypes
 import hashlib
 import threading
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 try:
@@ -7439,6 +7440,11 @@ class GpuProbe:
         res["ts"] = int(time.time())
         return res
 
+    def devices(self):
+        """Poslední zjištěné grafiky (kopie), None = ještě nezjištěno / nejde zjistit."""
+        with self._lock:
+            return None if self._devices is None else [dict(d) for d in self._devices]
+
     def verified_encoders(self) -> list:
         with self._lock:
             encs = dict(self._result.get("encoders") or {})
@@ -7468,3 +7474,409 @@ class GpuProbe:
             if self._prog:
                 out["prog"] = list(self._prog)
         return out
+
+
+# ==============================================================================
+# VYTÍŽENÍ GRAFIKY (2.14): jako CPU a RAM – celé grafiky („systém“) a převodů HB Clusteru („HB“)
+# ==============================================================================
+# Windows: čítače výkonu „GPU Engine“ (stejné jako Správce úloh: vytížení = nejvytíženější část grafiky,
+# např. 3D nebo kodér videa), názvy grafik přes DXGI v samostatném procesu (chyba ho nesloží celý worker).
+# Linux: NVIDIA nvidia-smi, AMD /sys …/gpu_busy_percent; podíl převodů HB z /proc/<pid>/fdinfo (Intel, AMD).
+# Intel na Linuxu celkové vytížení bez zvláštních oprávnění kontejneru neukáže → jen podíl HB.
+GPU_LOAD_INTERVAL_S = 4.0
+GPU_LOAD_STALE_S = 30.0
+GPU_WIN_ADAPTERS_REFRESH_S = 1800
+_PDH_ENG_RE = re.compile(r"pid_(\d+)_luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_(\d+)_eng_(\d+)_engtype_(.*)$", re.I)
+_PDH_MEM_RE = re.compile(r"luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_(\d+)$", re.I)
+_PDH_MORE_DATA = 0x800007D2
+_PDH_FMT_DOUBLE = 0x00000200
+_PDH_FMT_NOCAP100 = 0x00008000
+
+_DXGI_ADAPTERS_CODE = r'''
+import ctypes, json
+from ctypes import wintypes as W
+class LUID(ctypes.Structure): _fields_ = [("Low", W.DWORD), ("High", W.LONG)]
+class DESC1(ctypes.Structure): _fields_ = [("Description", W.WCHAR * 128), ("VendorId", W.UINT), ("DeviceId", W.UINT),
+    ("SubSysId", W.UINT), ("Revision", W.UINT), ("DedicatedVideoMemory", ctypes.c_size_t), ("DedicatedSystemMemory", ctypes.c_size_t),
+    ("SharedSystemMemory", ctypes.c_size_t), ("AdapterLuid", LUID), ("Flags", W.UINT)]
+class GUID(ctypes.Structure): _fields_ = [("a", W.DWORD), ("b", W.WORD), ("c", W.WORD), ("d", ctypes.c_ubyte * 8)]
+iid = GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+dxgi = ctypes.WinDLL("dxgi.dll")
+dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+fac = ctypes.c_void_p()
+out = []
+if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(fac)) == 0 and fac.value:
+    vt = ctypes.cast(ctypes.cast(fac, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    enum1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, W.UINT, ctypes.POINTER(ctypes.c_void_p))(vt[12])
+    for i in range(16):
+        ad = ctypes.c_void_p()
+        if enum1(fac, i, ctypes.byref(ad)) != 0 or not ad.value:
+            break
+        avt = ctypes.cast(ctypes.cast(ad, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        d = DESC1()
+        if ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DESC1))(avt[10])(ad, ctypes.byref(d)) == 0:
+            out.append({"name": d.Description, "ven": "%04x" % d.VendorId, "luid": "0x%08x_0x%08x" % (d.AdapterLuid.High & 0xFFFFFFFF, d.AdapterLuid.Low),
+                        "vram": int(d.DedicatedVideoMemory), "sw": bool(d.Flags & 2)})
+        ctypes.WINFUNCTYPE(W.ULONG, ctypes.c_void_p)(avt[2])(ad)
+    ctypes.WINFUNCTYPE(W.ULONG, ctypes.c_void_p)(vt[2])(fac)
+print(json.dumps(out))
+'''
+
+
+def windows_gpu_adapters():
+    """Grafické adaptéry z DXGI: [{name, ven, luid, vram, sw}] (luid ve tvaru čítačů výkonu), None = nejde zjistit."""
+    if os.name != "nt":
+        return None
+    exe_dir = os.path.dirname(sys.executable or "")
+    py = os.path.join(exe_dir, "python.exe")
+    if not os.path.isfile(py):
+        py = sys.executable
+    try:
+        r = subprocess.run([py, "-I", "-c", _DXGI_ADAPTERS_CODE], stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                           creationflags=SubprocFlags(True))
+        data = json.loads(decode_console_output(r.stdout or b"").strip() or "null")
+    except Exception:
+        return None
+    return [a for a in data if isinstance(a, dict)] if isinstance(data, list) else None
+
+
+class _PdhValueU(ctypes.Union):
+    _fields_ = [("longValue", ctypes.c_long), ("doubleValue", ctypes.c_double), ("largeValue", ctypes.c_longlong),
+                ("strValue", ctypes.c_void_p)]
+
+
+class _PdhValue(ctypes.Structure):
+    _fields_ = [("CStatus", ctypes.c_ulong), ("u", _PdhValueU)]
+
+
+class _PdhItem(ctypes.Structure):
+    _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _PdhValue)]
+
+
+_pdh_dll = None
+
+
+def _pdh():
+    global _pdh_dll
+    if _pdh_dll is None:
+        d = ctypes.WinDLL("pdh.dll")
+        H = ctypes.c_void_p
+        d.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(H)]
+        d.PdhAddEnglishCounterW.argtypes = [H, ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(H)]
+        d.PdhCollectQueryData.argtypes = [H]
+        d.PdhGetFormattedCounterArrayW.argtypes = [H, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                                   ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
+        d.PdhCloseQuery.argtypes = [H]
+        for fn in ("PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData", "PdhGetFormattedCounterArrayW", "PdhCloseQuery"):
+            getattr(d, fn).restype = ctypes.c_long
+        _pdh_dll = d
+    return _pdh_dll
+
+
+def _pdh_array(d, hc) -> list:
+    size, count = ctypes.c_ulong(0), ctypes.c_ulong(0)
+    fmt = _PDH_FMT_DOUBLE | _PDH_FMT_NOCAP100
+    st = d.PdhGetFormattedCounterArrayW(hc, fmt, ctypes.byref(size), ctypes.byref(count), None) & 0xFFFFFFFF
+    if st != _PDH_MORE_DATA or not size.value:
+        return []
+    buf = (ctypes.c_byte * size.value)()
+    if d.PdhGetFormattedCounterArrayW(hc, fmt, ctypes.byref(size), ctypes.byref(count), buf) != 0:
+        return []
+    items = ctypes.cast(buf, ctypes.POINTER(_PdhItem))
+    out = []
+    for i in range(count.value):
+        it = items[i]
+        if it.FmtValue.CStatus in (0, 1) and it.szName:
+            out.append((it.szName, float(it.FmtValue.u.doubleValue)))
+    return out
+
+
+def pdh_sample_gpu(wait_s: float = 1.0):
+    """Jeden vzorek čítačů „GPU Engine“ (vytížení) a „GPU Adapter Memory“ (vyhrazená paměť) – dvě měření s odstupem.
+    (engines [(instance, %)], memory [(instance, bajty)]) nebo None."""
+    if os.name != "nt":
+        return None
+    d = _pdh()
+    hq, he, hm = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    if d.PdhOpenQueryW(None, 0, ctypes.byref(hq)) != 0:
+        return None
+    try:
+        if d.PdhAddEnglishCounterW(hq, "\\GPU Engine(*)\\Utilization Percentage", 0, ctypes.byref(he)) != 0:
+            return None
+        mem_ok = d.PdhAddEnglishCounterW(hq, "\\GPU Adapter Memory(*)\\Dedicated Usage", 0, ctypes.byref(hm)) == 0
+        d.PdhCollectQueryData(hq)
+        time.sleep(max(0.2, float(wait_s)))
+        if d.PdhCollectQueryData(hq) != 0:
+            return None
+        return _pdh_array(d, he), (_pdh_array(d, hm) if mem_ok else [])
+    finally:
+        d.PdhCloseQuery(hq)
+
+
+def gpu_load_from_pdh(engines, memory, adapters, hb_pids) -> list:
+    """Z čítačů výkonu vytížení každé grafiky (jako Správce úloh: nejvytíženější část grafiky; každá část = součet procesů),
+    podíl procesů HB (hb_pids) a kodéru videa. adapters = windows_gpu_adapters() nebo None."""
+    per = {}
+    for name, val in engines or []:
+        m = _PDH_ENG_RE.search(str(name))
+        if not m:
+            continue
+        pid, luid, key, etype = int(m.group(1)), m.group(2).lower(), (m.group(3), m.group(4)), m.group(5)
+        eng = per.setdefault(luid, {}).setdefault(key, [0.0, 0.0, etype.lower()])
+        v = max(0.0, float(val))
+        eng[0] += v
+        if pid in hb_pids:
+            eng[1] += v
+    mem = {}
+    for name, val in memory or []:
+        m = _PDH_MEM_RE.search(str(name))
+        if m:
+            mem[m.group(1).lower()] = mem.get(m.group(1).lower(), 0.0) + max(0.0, float(val))
+    if adapters:
+        cand = [a for a in adapters if not a.get("sw") and GPU_PCI_VENDORS.get(str(a.get("ven") or "").lower())]
+    else:
+        cand = [{"name": f"GPU {i + 1}", "ven": "", "luid": luid, "vram": 0} for i, luid in enumerate(sorted(per))]
+    out, seen = [], set()
+    for a in cand:
+        luid = str(a.get("luid") or "").lower()
+        if not luid or luid in seen:
+            continue
+        seen.add(luid)
+        engs = per.get(luid, {})
+        vend = GPU_PCI_VENDORS.get(str(a.get("ven") or "").lower(), "")
+        ent = {"vendor": vend, "name": sanitize_display_name(a.get("name"), GPU_VENDOR_NAMES.get(vend, "GPU"))[:80],
+               "util": round(min(100.0, max([e[0] for e in engs.values()], default=0.0)), 1),
+               "hb": round(min(100.0, max([e[1] for e in engs.values()], default=0.0)), 1)}
+        encs = [e[0] for e in engs.values() if "encode" in e[2] or "codec" in e[2]]
+        if encs:
+            ent["enc"] = round(min(100.0, max(encs)), 1)
+        vram = int(a.get("vram") or 0)
+        if vram >= 512 * 1024 * 1024:
+            ent["mem_total_gb"] = round(vram / 1024 ** 3, 1)
+            if luid in mem:
+                ent["mem_used_gb"] = round(mem[luid] / 1024 ** 3, 2)
+        out.append(ent)
+    return out
+
+
+def read_drm_fdinfo(pids, proc_root: str = "/proc") -> dict:
+    """Čítače práce grafiky od procesů (Linux DRM fdinfo): {(pdev, client): {"ns": {část: ns}, "cap": {…}, "cyc": {…}, "tot": {…}}}.
+    i915 / amdgpu hlásí ns na část grafiky (render, video, enc…), xe počítá cykly."""
+    clients = {}
+    for pid in pids or ():
+        base = os.path.join(proc_root, str(pid), "fdinfo")
+        try:
+            fds = os.listdir(base)
+        except Exception:
+            continue
+        for fd in fds:
+            try:
+                with open(os.path.join(base, fd), "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read(8192)
+            except Exception:
+                continue
+            if "drm-client-id" not in txt:
+                continue
+            kv = {}
+            for ln in txt.splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    kv[k.strip()] = v.strip()
+            key = (kv.get("drm-pdev", ""), kv.get("drm-client-id", ""))
+            if key in clients:
+                continue
+            c = {"ns": {}, "cap": {}, "cyc": {}, "tot": {}}
+            for k, v in kv.items():
+                try:
+                    num = int(v.split()[0])
+                except (ValueError, IndexError):
+                    continue
+                if k.startswith("drm-engine-capacity-"):
+                    c["cap"][k[20:]] = max(1, num)
+                elif k.startswith("drm-engine-"):
+                    c["ns"][k[11:]] = num
+                elif k.startswith("drm-total-cycles-"):
+                    c["tot"][k[17:]] = num
+                elif k.startswith("drm-cycles-"):
+                    c["cyc"][k[11:]] = num
+            clients[key] = c
+    return clients
+
+
+class GpuLoadMonitor:
+    """Vytížení grafiky na pozadí (vlákno hb-gpu-load, každé ~5 s). snapshot() → telemetrie "gpu":
+    [{vendor, name, util (celá grafika, None = nejde změřit), hb (převody HB, None = nejde), enc?, mem_used_gb?, mem_total_gb?}]."""
+
+    def __init__(self, devices_fn=None, pids_fn=None, interval_s: float = GPU_LOAD_INTERVAL_S, sys_root: str = "/sys", proc_root: str = "/proc"):
+        self.devices_fn = devices_fn or (lambda: None)
+        self.pids_fn = pids_fn or hb_child_pids
+        self.interval_s = float(interval_s)
+        self.sys_root = sys_root
+        self.proc_root = proc_root
+        self._lock = threading.Lock()
+        self._last, self._last_ts = [], 0.0
+        self._stop = False
+        self._thread = None
+        self._win_adapters, self._win_adapters_ts = None, 0.0
+        self._fd_prev = {}
+        self._smi_fields = None
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._loop, name="hb-gpu-load", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+
+    def _loop(self):
+        while not self._stop:
+            t0 = time.time()
+            try:
+                res = self.sample()
+                with self._lock:
+                    self._last, self._last_ts = res, time.time()
+            except Exception:
+                pass
+            time.sleep(max(1.0, self.interval_s - (time.time() - t0)))
+
+    def snapshot(self) -> list:
+        with self._lock:
+            if not self._last or (time.time() - self._last_ts) > GPU_LOAD_STALE_S:
+                return []
+            return [dict(x) for x in self._last]
+
+    def sample(self) -> list:
+        devs = self.devices_fn()
+        if devs is not None and not devs:
+            return []
+        try:
+            pids = set(self.pids_fn() or ())
+        except Exception:
+            pids = set()
+        if os.name == "nt":
+            return self._sample_windows(pids)
+        return self._sample_linux(devs or [], pids)
+
+    def _sample_windows(self, pids) -> list:
+        now = time.time()
+        if self._win_adapters is None or (now - self._win_adapters_ts) >= GPU_WIN_ADAPTERS_REFRESH_S:
+            self._win_adapters, self._win_adapters_ts = windows_gpu_adapters(), now
+        smp = pdh_sample_gpu()
+        if not smp:
+            return []
+        engines, memory = smp
+        if self._win_adapters:
+            known = {str(a.get("luid") or "").lower() for a in self._win_adapters}
+            busy = {m.group(2).lower() for n, v in engines if v > 0.5 for m in [_PDH_ENG_RE.search(str(n))] if m}
+            if busy - known and (now - self._win_adapters_ts) >= 300:   # nová LUID (po restartu ovladače)
+                self._win_adapters, self._win_adapters_ts = windows_gpu_adapters(), now
+        return gpu_load_from_pdh(engines, memory, self._win_adapters, pids)
+
+    def _nvidia_smi(self) -> dict:
+        smi = shutil.which("nvidia-smi")
+        if not smi:
+            return {}
+        fields = self._smi_fields or "pci.bus_id,utilization.gpu,utilization.encoder,memory.used,memory.total"
+        try:
+            r = subprocess.run([smi, f"--query-gpu={fields}", "--format=csv,noheader,nounits"], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=10)
+        except Exception:
+            return {}
+        if r.returncode != 0 and "utilization.encoder" in fields:
+            self._smi_fields = "pci.bus_id,utilization.gpu,memory.used,memory.total"   # starší ovladač
+            return self._nvidia_smi()
+        out = {}
+        has_enc = "utilization.encoder" in fields
+        for ln in decode_console_output(r.stdout or b"").splitlines():
+            p = [x.strip() for x in ln.split(",")]
+            if len(p) < (5 if has_enc else 4):
+                continue
+
+            def num(x):
+                try:
+                    return float(x)
+                except ValueError:
+                    return None
+            ent = {"util": num(p[1])}
+            if has_enc:
+                ent["enc"] = num(p[2])
+            mu, mt = num(p[-2]), num(p[-1])
+            if mt:
+                ent["mem_total_gb"] = round(mt / 1024, 1)
+                if mu is not None:
+                    ent["mem_used_gb"] = round(mu / 1024, 2)
+            out[p[0].lower()[-7:]] = ent   # „01:00.0“
+        return out
+
+    def _fdinfo_hb(self, pids) -> dict:
+        """Podíl převodů HB na grafice z fdinfo: {pdev: %} (nejvytíženější část grafiky; jen klienti HB)."""
+        now = time.monotonic_ns()
+        cur = read_drm_fdinfo(pids, self.proc_root)
+        prev, nxt, per = self._fd_prev, {}, {}
+        for key, c in cur.items():
+            pdev = key[0]
+            for eng, ns in c["ns"].items():
+                nxt[(key, "ns", eng)] = (ns, now)
+                p = prev.get((key, "ns", eng))
+                if p and now > p[1] and ns >= p[0]:
+                    pct = (ns - p[0]) / (now - p[1]) * 100.0 / c["cap"].get(eng, 1)
+                    per.setdefault(pdev, {}).setdefault(eng, 0.0)
+                    per[pdev][eng] += pct
+            for eng, cyc in c["cyc"].items():
+                tot = c["tot"].get(eng)
+                if tot is None:
+                    continue
+                nxt[(key, "cyc", eng)] = (cyc, tot)
+                p = prev.get((key, "cyc", eng))
+                if p and tot > p[1] and cyc >= p[0]:
+                    pct = (cyc - p[0]) / (tot - p[1]) * 100.0
+                    per.setdefault(pdev, {}).setdefault(eng, 0.0)
+                    per[pdev][eng] += pct
+        self._fd_prev = nxt
+        return {pdev: round(min(100.0, max(engs.values(), default=0.0)), 1) for pdev, engs in per.items()}
+
+    def _sample_linux(self, devs, pids) -> list:
+        smi = self._nvidia_smi() if any(d.get("vendor") == "nvidia" for d in devs) else {}
+        hb_fd = self._fdinfo_hb(pids)
+        out, used_smi = [], set()
+        for d in devs:
+            vend, pci = d.get("vendor"), str(d.get("pci") or "").lower()
+            ent = {"vendor": vend, "name": str(d.get("name") or GPU_VENDOR_NAMES.get(vend, "GPU"))[:80], "util": None, "hb": None}
+            if vend == "nvidia":
+                s = smi.get(pci[-7:]) if pci else None
+                if s:
+                    used_smi.add(pci[-7:])
+                    ent.update(s)
+            elif vend == "amd" and pci:
+                dev_dir = os.path.join(self.sys_root, "bus", "pci", "devices", pci)
+                busy = _read_small(os.path.join(dev_dir, "gpu_busy_percent"))
+                if busy.isdigit():
+                    ent["util"] = float(min(100, int(busy)))
+                vu, vt = _read_small(os.path.join(dev_dir, "mem_info_vram_used")), _read_small(os.path.join(dev_dir, "mem_info_vram_total"))
+                if vt.isdigit() and int(vt) >= 512 * 1024 * 1024:
+                    ent["mem_total_gb"] = round(int(vt) / 1024 ** 3, 1)
+                    if vu.isdigit():
+                        ent["mem_used_gb"] = round(int(vu) / 1024 ** 3, 2)
+            if vend in ("intel", "amd") and pci:
+                if pci in hb_fd:
+                    ent["hb"] = hb_fd[pci]
+                elif d.get("access"):
+                    ent["hb"] = 0.0
+            if ent["util"] is None and ent["hb"] is None:
+                continue
+            out.append(ent)
+        for bus, s in smi.items():
+            if bus not in used_smi:
+                out.append(dict({"vendor": "nvidia", "name": "NVIDIA", "util": None, "hb": None}, **s))
+        return out
+
+
+def hb_child_pids() -> set:
+    """PID všech procesů spuštěných workerem (HandBrakeCLI, FFmpeg, mkvmerge…) – jejich podíl na vytížení grafiky = „HB“."""
+    try:
+        import psutil  # noqa: WPS433
+        return {p.pid for p in psutil.Process(os.getpid()).children(recursive=True)}
+    except Exception:
+        return set()

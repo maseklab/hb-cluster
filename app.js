@@ -2389,6 +2389,33 @@ createApp({
         this.toast(this.t('toast_update_failed'), 'error');
       }
     },
+    // ===== Vytížení grafiky (2.14): Monitoring – pruh a graf jako u CPU (telemetrie "gpu") =====
+    workerGpuLoad(w) {
+      const arr = Array.isArray(w?.telemetry?.gpu) ? w.telemetry.gpu : [];
+      const vendors = arr.map(g => g?.vendor || '');
+      return arr.filter(g => g && typeof g === 'object').map((g, i) => {
+        const short = String(g.name || '').replace(/\((R|TM)\)/gi, '').replace(/\s+/g, ' ').trim() || 'GPU';
+        const vl = HB_ENC_DEVICE_LABELS[g.vendor] || 'GPU';
+        const dup = vendors.filter(v => v === g.vendor).length > 1;
+        return {
+          ...g, i, short,
+          label: dup ? `${vl} ${vendors.slice(0, i + 1).filter(v => v === g.vendor).length}` : vl,
+          util: (typeof g.util === 'number') ? g.util : null,
+          hb: (typeof g.hb === 'number') ? g.hb : null,
+        };
+      });
+    },
+    gpuLoadTip(g) {
+      if (!g) return '';
+      const parts = [g.name || 'GPU'];
+      if (g.util != null) parts.push(this.t('mon_gpu_tip_util', g.util.toFixed(1)));
+      if (typeof g.enc === 'number') parts.push(this.t('mon_gpu_tip_enc', g.enc.toFixed(1)));
+      if (g.hb != null) parts.push(this.t('mon_gpu_tip_hb', g.hb.toFixed(1)));
+      if (g.mem_total_gb) parts.push(`VRAM ${Number(g.mem_used_gb || 0).toFixed(1)} / ${g.mem_total_gb} GB`);
+      if (g.util == null) parts.push(this.t('mon_gpu_no_util'));
+      if (g.hb == null) parts.push(this.t('mon_gpu_no_hb'));
+      return parts.join('\n');
+    },
     // ===== Test grafiky (2.14): řádek „Grafika“ na kartě workeru =====
     // w.gpu sestaví Manager (manager_core.worker_gpu_summary): grafiky, kodéry s popisky a stav testu.
     gpuEncShort(e) {

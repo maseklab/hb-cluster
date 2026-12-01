@@ -51,7 +51,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3652,9 +3652,53 @@ def enforce_premux_local_disk_guard(db_session):
     return True
 
 
+GPU_LOAD_MAX_ADAPTERS = 4
+
+
+def _clean_gpu_load(raw) -> list:
+    """Vytížení grafiky z telemetrie workeru (2.14): jen rozumné hodnoty, max 4 grafiky.
+    util / hb = None → nejde změřit (Intel na Linuxu celkové, NVIDIA na Linuxu podíl HB)."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+
+    def pct(v):
+        try:
+            return None if v is None else round(min(100.0, max(0.0, float(v))), 1)
+        except (TypeError, ValueError):
+            return None
+
+    def gb(v):
+        try:
+            return None if v is None else round(min(1024.0, max(0.0, float(v))), 2)
+        except (TypeError, ValueError):
+            return None
+    for g in raw[:16]:
+        if len(out) >= GPU_LOAD_MAX_ADAPTERS:
+            break
+        if not isinstance(g, dict):
+            continue
+        vend = str(g.get("vendor") or "")
+        ent = {"vendor": vend if vend in hbe.GPU_DEVICES else "", "name": str(g.get("name") or "GPU")[:80],
+               "util": pct(g.get("util")), "hb": pct(g.get("hb"))}
+        if ent["util"] is None and ent["hb"] is None:
+            continue
+        if pct(g.get("enc")) is not None:
+            ent["enc"] = pct(g.get("enc"))
+        mt, mu = gb(g.get("mem_total_gb")), gb(g.get("mem_used_gb"))
+        if mt:
+            ent["mem_total_gb"] = mt
+            if mu is not None:
+                ent["mem_used_gb"] = min(mu, mt)
+        out.append(ent)
+    return out
+
+
 def record_telemetry_sample(w_name: str, telem: dict):
     if not w_name or not isinstance(telem, dict):
         return
+    if "gpu" in telem:
+        telem["gpu"] = _clean_gpu_load(telem.get("gpu"))
     diag = telem.get("diag")
     if isinstance(diag, dict):
         if "inputs_ok" not in diag and "nas_dl_ok" in diag:
@@ -3678,6 +3722,8 @@ def record_telemetry_sample(w_name: str, telem: dict):
             "cpu_hb": telem.get("cpu_hb", 0.0),
             "ram_used_gb": telem.get("ram_used_gb", 0.0),
             "ram_hb_gb": telem.get("ram_hb_gb", 0.0),
+            **{f"gpu{i}{sfx}": (g.get(key) or 0.0)
+               for i, g in enumerate(telem.get("gpu") or []) for sfx, key in (("", "util"), ("_hb", "hb"))},
         })
 
 
