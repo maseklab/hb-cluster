@@ -1111,36 +1111,47 @@ createApp({
         return 45.0;
       };
       const profResBucket = (p) => normResBucket(p?.res_out || p?.res_in || p?.resolution);
+      // Rychlost podle stejného kodéru (2.14): převod na grafice je mnohonásobně rychlejší než x265 na CPU,
+      // takže se rychlosti grafiky a procesoru nikdy nemíchají (nejdřív stejný kodér, pak stejný druh CPU / grafika).
+      const encOf = (o) => String(o?.video_encoder || o?.enc_id || '').toLowerCase();
+      const isGpuEnc = (e) => /nvenc|qsv|vce|vcn|_amd|^mf_|^vt_/.test(e);
+      const avgFps = (arr) => {
+        const totJobs = arr.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
+        return arr.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
+      };
       const estimateFps = (job, workerName) => {
         const resBucket = normResBucket(job?.res_out || job?.res_in);
         const preset = String(job?.video_preset || job?.preset_name || '').trim();
         const wName = String(workerName || job?.worker_name || '').trim();
-
-        if (wName && preset) {
-          const exact = profiles.filter(p => p.worker_name === wName && (p.video_preset === preset || p.preset_name === preset) && profResBucket(p) === resBucket && Number(p.avg_fps || 0) > 0);
-          if (exact.length) {
-            const totJobs = exact.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
-            return exact.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
-          }
+        const jobEnc = encOf(job);
+        const jobGpu = HB_GPU_DEVICES.includes(job?.enc_device) || isGpuEnc(jobEnc);
+        const sameEnc = (p) => !jobEnc || encOf(p) === jobEnc;
+        const sameKind = (p) => isGpuEnc(encOf(p)) === jobGpu;
+        const okP = (p) => Number(p.avg_fps || 0) > 0 && profResBucket(p) === resBucket;
+        const tiers = [];
+        if (wName) {
+          if (preset) tiers.push(p => p.worker_name === wName && sameEnc(p) && (p.video_preset === preset || p.preset_name === preset));
+          tiers.push(p => p.worker_name === wName && sameEnc(p));
+          tiers.push(p => p.worker_name === wName && sameKind(p));
+        }
+        for (const tier of tiers) {
+          const hit = profiles.filter(p => okP(p) && tier(p));
+          if (hit.length) return avgFps(hit);
         }
         if (wName) {
-          const byWrkRes = profiles.filter(p => p.worker_name === wName && profResBucket(p) === resBucket && Number(p.avg_fps || 0) > 0);
-          if (byWrkRes.length) {
-            const totJobs = byWrkRes.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
-            return byWrkRes.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
-          }
-          const liveWrkJobs = queue.filter(q => q.worker_name === wName && q.status === 'IN_PROGRESS' && (Number(q.fps_avg || q.fps_current || 0) > 0));
+          const liveWrkJobs = queue.filter(q => q.worker_name === wName && q.status === 'IN_PROGRESS' && (Number(q.fps_avg || q.fps_current || 0) > 0)
+            && (HB_GPU_DEVICES.includes(q.enc_device) || isGpuEnc(encOf(q))) === jobGpu);
           if (liveWrkJobs.length) {
             const sameRes = liveWrkJobs.filter(q => normResBucket(q.res_out || q.res_in) === resBucket);
             const pool = sameRes.length ? sameRes : liveWrkJobs;
             return pool.reduce((s, q) => s + Number(q.fps_avg || q.fps_current || 0), 0) / pool.length;
           }
         }
-        const clusterRes = profiles.filter(p => profResBucket(p) === resBucket && Number(p.avg_fps || 0) > 0);
-        if (clusterRes.length) {
-          const totJobs = clusterRes.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
-          return clusterRes.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
+        for (const tier of [sameEnc, sameKind]) {
+          const hit = profiles.filter(p => okP(p) && tier(p));
+          if (hit.length) return avgFps(hit);
         }
+        if (jobGpu) return resBucket === '4K' ? 45.0 : (resBucket === '1080p' ? 160.0 : 320.0);
         return defaultFpsForRes(resBucket);
       };
 
@@ -1223,9 +1234,14 @@ createApp({
       const enabledOnline = (this.onlineWorkers || []).filter(w => w.is_enabled !== false);
       const workerPool = enabledOnline.length ? enabledOnline : (this.onlineWorkers || []);
       const workerSlotsMap = new Map();
+      // Sloty grafiky (2.14): každá grafika workeru má vlastní řadu míst, úlohy pro ni nezabírají sloty procesoru
+      const jobGpuDev = (j) => (HB_GPU_DEVICES.includes(j?.enc_device) ? j.enc_device : this.encDeviceOf(j?.enc_id || j?.video_encoder));
       for (const w of workerPool) {
         const maxSlots = Math.max(1, parseInt(w.max_slots || 1, 10) || 1);
-        workerSlotsMap.set(w.worker_name, { worker: w, slots: new Array(maxSlots).fill(0) });
+        const gSlots = Math.max(0, parseInt(w.gpu_slots ?? 1, 10) || 0);
+        const gpu = {};
+        if (gSlots > 0) for (const d of this.workerGpuDevices(w)) gpu[d] = new Array(gSlots).fill(0);
+        workerSlotsMap.set(w.worker_name, { worker: w, slots: new Array(maxSlots).fill(0), gpu });
       }
 
       let maxUnassignedActiveSec = 0;
@@ -1233,6 +1249,13 @@ createApp({
       for (const j of runningJobs) {
         const remSec = estimateActiveJobRemSec(j);
         const entry = j.worker_name ? workerSlotsMap.get(j.worker_name) : null;
+        const gDev = jobGpuDev(j);
+        if (entry && gDev) {
+          const lanes = entry.gpu[gDev] || (entry.gpu[gDev] = [0]);
+          const picked = pickEarliestSlots(lanes, 1);
+          lanes[picked.idxs[0]] = picked.availAt + remSec;
+          continue;
+        }
         if (entry && entry.slots.length > 0) {
           const picked = pickEarliestSlots(entry.slots, jobWeight(j));
           const finishAt = picked.availAt + remSec;
@@ -1253,6 +1276,24 @@ createApp({
         }
         for (const j of waitingJobs) {
           const allEntries = Array.from(workerSlotsMap.values());
+          const gDev = jobGpuDev(j);
+          if (gDev) {
+            // Úloha pro grafiku: jen worker s ověřeným kodérem a místem na té grafice; jinak ji nikdo nepřevede
+            const enc = String(j.enc_id || j.video_encoder || '').toLowerCase();
+            let best = null;
+            for (const entry of allEntries) {
+              const lanes = entry.gpu[gDev];
+              if (!lanes || !lanes.length || !(entry.worker.hw_encoders || []).includes(enc)) continue;
+              const capW = String(entry.worker?.capability || 'all').toLowerCase();
+              const w4k = jobWeight(j) >= 4;
+              if ((capW === '1080p' && w4k) || ((capW === 'sd' || capW === '720p') && jobWeight(j) > 1) || (capW === '4k' && !w4k)) continue;
+              const picked = pickEarliestSlots(lanes, 1);
+              const finishAt = picked.availAt + estimateFullEncodeSec(j, entry.worker.worker_name);
+              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt };
+            }
+            if (best) best.lanes[best.idx] = best.finishAt;
+            continue;
+          }
           const eligible = allEntries.filter(e => workerCanTakeJob(e.worker, j));
           const candidates = eligible.length > 0 ? eligible : allEntries;
           const wNeed = jobWeight(j);
@@ -1284,6 +1325,9 @@ createApp({
       for (const entry of workerSlotsMap.values()) {
         for (const tSec of entry.slots) {
           if (tSec > maxCompletionSec) maxCompletionSec = tSec;
+        }
+        for (const lanes of Object.values(entry.gpu || {})) {
+          for (const tSec of lanes) if (tSec > maxCompletionSec) maxCompletionSec = tSec;
         }
       }
       return Math.round(maxCompletionSec);
@@ -2389,6 +2433,16 @@ createApp({
         this.toast(this.t('toast_update_failed'), 'error');
       }
     },
+    // Úloha jen na část filmu (2.14): délka té části, celý film v popisku
+    jobDurLabel(job) {
+      const d = Number(job?.video_duration_sec || 0);
+      const f = Number(job?.source_duration_sec || 0);
+      return f > 0 ? this.t('q_part_of', this.formatSecondsHM(d), this.formatSecondsHM(f)) : this.formatSecondsHM(d);
+    },
+    jobDurTip(job) {
+      const f = Number(job?.source_duration_sec || 0);
+      return f > 0 ? this.t('q_part_tip', this.formatSecondsHM(Number(job?.video_duration_sec || 0)), this.formatSecondsHM(f)) : '';
+    },
     // ===== Vytížení grafiky (2.14): Monitoring – pruh a graf jako u CPU (telemetrie "gpu") =====
     workerGpuLoad(w) {
       const arr = Array.isArray(w?.telemetry?.gpu) ? w.telemetry.gpu : [];
@@ -2416,6 +2470,22 @@ createApp({
       if (g.hb == null) parts.push(this.t('mon_gpu_no_hb'));
       return parts.join('\n');
     },
+    // ===== Sloty grafiky (2.14): úlohy na grafice mimo sloty procesoru, gpu_slots míst na každé grafice =====
+    encDeviceOf(id) {
+      const e = String(id || '').toLowerCase();
+      return e.startsWith('nvenc_') ? 'nvidia' : (e.startsWith('qsv_') ? 'intel' : (e.startsWith('vce_') ? 'amd' : ''));
+    },
+    workerGpuDevices(w) {
+      return [...new Set((w?.hw_encoders || []).map(e => this.encDeviceOf(e)).filter(Boolean))];
+    },
+    workerHasGpu(w) { return this.workerGpuDevices(w).length > 0; },
+    gpuCapTotal(w) { return this.workerGpuDevices(w).length * Math.max(0, parseInt(w?.gpu_slots ?? 1, 10) || 0); },
+    gpuUsedTotal(w) { return Object.values(w?.gpu_used || {}).reduce((s, n) => s + (Number(n) || 0), 0); },
+    gpuUsedTip(w) {
+      const devs = this.workerGpuDevices(w);
+      const parts = devs.map(d => `${HB_ENC_DEVICE_LABELS[d] || d}: ${Number((w?.gpu_used || {})[d] || 0)}/${Math.max(0, parseInt(w?.gpu_slots ?? 1, 10) || 0)}`);
+      return [this.t('wrk_gpu_slots_tip'), ...parts].join('\n');
+    },
     // ===== Test grafiky (2.14): řádek „Grafika“ na kartě workeru =====
     // w.gpu sestaví Manager (manager_core.worker_gpu_summary): grafiky, kodéry s popisky a stav testu.
     gpuEncShort(e) {
@@ -2424,6 +2494,7 @@ createApp({
     gpuEncTip(e) {
       if (!e) return '';
       if (!e.ok) return this.t('wrk_gpu_enc_fail_tip', e.label || e.id, e.id, e.why || '?');
+      if (e.blocked_s > 0) return this.t('wrk_gpu_enc_blocked_tip', e.id, Math.ceil(e.blocked_s / 60));
       return e.fps != null ? this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id, e.fps) : this.t('wrk_gpu_enc_ok_tip_nofps', e.label || e.id, e.id);
     },
     workerGpuGroups(w) {
@@ -4260,6 +4331,7 @@ createApp({
           custom_cores: Array.isArray(w.custom_cores) ? w.custom_cores : undefined,
           prioritize_4k: w.prioritize_4k,
           use_local_temp: w.use_local_temp,
+          gpu_slots: (w.gpu_slots === undefined || w.gpu_slots === null || w.gpu_slots === '') ? undefined : Math.max(0, Math.min(4, parseInt(w.gpu_slots, 10) || 0)),
           is_enabled: w.is_enabled
         })
       });

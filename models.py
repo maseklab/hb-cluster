@@ -85,6 +85,7 @@ class Job(Base):
     dup_key = Column(String, nullable=True, index=True)
     is_disc_source = Column(Boolean, default=False)
     burned_subs = Column(Integer, default=-1)
+    range_duration_sec = Column(Float, default=-1.0)   # část filmu (s), 0 = celý film, -1 = ještě nespočítáno (2.14)
 
 
 # Alias pro sjednocený přístup k LPCM atributu
@@ -105,6 +106,7 @@ class WorkerPolicy(Base):
     staging_mode = Column(String, default="Všechny formáty")
     power_mode = Column(String, default="AUTO")
     custom_cores = Column(String, default="")
+    gpu_slots = Column(Integer, default=1)   # úlohy na grafice zároveň na každé grafice (2.14), 0 = grafiku nebere
 
 
 class EncodingStats(Base):

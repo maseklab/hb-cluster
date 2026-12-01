@@ -8252,6 +8252,11 @@ class HandBrakeWorkerApp:
                         do_stg = True
                     elif staging_mode == "ISO a BDMV" and (s_low.endswith(".iso") or s_low.endswith(".m2ts") or "bdmv" in s_low or "video_ts" in s_low or os.path.isdir(orig_s)):
                         do_stg = True
+                if do_stg and is_partial_job:
+                    # Úloha jen na část filmu: celý zdroj nekopírovat, HandBrake ze sdílené složky přečte jen potřebný úsek
+                    do_stg = False
+                    if _pm_try == 0:
+                        self.log(wc.T('w_id_staging_skip_partial', job_id))
 
                 is_disc = os.path.isdir(orig_s) or "bdmv" in s_low or "video_ts" in s_low or s_low.endswith(".iso")
                 if _pm_try == 0 and is_disc and smart_premux and premux_blocked_partial:

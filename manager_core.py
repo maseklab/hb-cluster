@@ -51,7 +51,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -634,6 +634,7 @@ DB_MIGRATION_COLS = [
     ("worker_policies", "power_mode", "VARCHAR DEFAULT 'AUTO'"),
     ("worker_policies", "custom_cores", "VARCHAR DEFAULT ''"),
     ("worker_policies", "allow_4k", "BOOLEAN DEFAULT 1"),
+    ("worker_policies", "gpu_slots", "INTEGER DEFAULT 1"),
     ("jobs", "worker_version", "VARCHAR"),
     ("jobs", "fps_current", "FLOAT DEFAULT 0.0"),
     ("jobs", "fps_avg", "FLOAT DEFAULT 0.0"),
@@ -674,6 +675,7 @@ DB_MIGRATION_COLS = [
     ("jobs", "dup_key", "VARCHAR"),
     ("jobs", "is_disc_source", "BOOLEAN DEFAULT 0"),
     ("jobs", "burned_subs", "INTEGER DEFAULT -1"),
+    ("jobs", "range_duration_sec", "FLOAT DEFAULT -1"),
     ("encoding_stats", "avg_v_bitrate_in_kbps", "INTEGER DEFAULT 0"),
     ("encoding_stats", "avg_v_bitrate_out_kbps", "INTEGER DEFAULT 0"),
 ]
@@ -1014,6 +1016,7 @@ def save_manager_config(db_session=None):
                         "custom_cores": parse_custom_cores_list(getattr(p, "custom_cores", "")),
                         "prioritize_4k": bool(p.prioritize_4k),
                         "use_local_temp": bool(p.use_local_temp),
+                        "gpu_slots": worker_gpu_slots(p),
                     }
             AppState.worker_policies_backup = wp_snap
         except Exception:
@@ -1519,6 +1522,7 @@ WORKER_GPU_RETEST_TTL_S = 900
 def request_worker_gpu_retest(w_name: str):
     if w_name:
         worker_gpu_retest[w_name] = time.time()
+        clear_worker_gpu_blocks(w_name)
 
 
 def take_worker_gpu_retest(w_name: str) -> bool:
@@ -3469,14 +3473,73 @@ def job_video_encoder_id(job) -> str:
     return hbe.canonical_encoder_id(enc) or "default"
 
 
-def worker_can_encode_job(w_name: str, job) -> bool:
-    """Smí worker úlohu převést kvůli kodéru? Úlohy pro CPU ano vždy, úlohy pro grafiku jen s ověřeným kodérem."""
+def worker_can_encode_job(w_name: str, job, gpu_slots=None) -> bool:
+    """Smí worker úlohu převést kvůli kodéru? Úlohy pro CPU ano vždy, úlohy pro grafiku jen s ověřeným kodérem,
+    který mu Manager zrovna nepozastavil po chybě, a jen když má worker sloty grafiky (gpu_slots 0 = grafiku nebere)."""
     if is_system_build_job(job):
         return True
     enc = job_video_encoder_id(job)
     if not hbe.needs_hw_encoder(enc):
         return True
+    if gpu_slots is not None and int(gpu_slots or 0) <= 0:
+        return False
+    if worker_gpu_block_left(w_name, enc) > 0:
+        return False
     return enc in worker_verified_encoders(w_name)
+
+
+# ------------------------------------------------------------------------------
+# Sloty grafiky (2.14): úlohy pro grafiku běží mimo sloty procesoru – každá grafika (výrobce) má vlastní
+# řadu `gpu_slots` míst (výchozí 1). Uživatel vidí jednu frontu; volné místo na grafice si vezme první úlohu
+# pro tu grafiku kdekoli ve frontě, volný slot procesoru první úlohu pro procesor.
+# ------------------------------------------------------------------------------
+GPU_SLOTS_DEFAULT = 1
+GPU_SLOTS_MAX = 4
+GPU_FAIL_BLOCK_S = 1800
+worker_gpu_blocks = {}   # (worker, kodér) -> do kdy je kodér workeru pozastavený po chybě převodu
+
+
+def job_gpu_device(job) -> str:
+    """nvidia / intel / amd pro úlohu s kodérem grafiky (řada slotů grafiky), jinak "" (úloha pro procesor)."""
+    if is_system_build_job(job):
+        return ""
+    enc = job_video_encoder_id(job)
+    if not hbe.needs_hw_encoder(enc):
+        return ""
+    dev = hbe.encoder_device(enc)
+    return dev if dev in hbe.GPU_DEVICES else ""
+
+
+def worker_gpu_slots(pol) -> int:
+    return clamp_num(getattr(pol, "gpu_slots", GPU_SLOTS_DEFAULT) if pol is not None else GPU_SLOTS_DEFAULT,
+                     0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True)
+
+
+def worker_gpu_block_left(w_name: str, enc: str) -> int:
+    until = worker_gpu_blocks.get((w_name, enc))
+    if not until:
+        return 0
+    left = int(until - time.time())
+    if left <= 0:
+        worker_gpu_blocks.pop((w_name, enc), None)
+        return 0
+    return left
+
+
+def note_gpu_job_failure(w_name: str, job) -> bool:
+    """Převod na grafice skončil chybou: kodér se tomuto workeru na 30 min pozastaví (úloha zkusí jiného workera
+    a worker dál bere ostatní úlohy). „Otestovat znovu“ pozastavení zruší. True = pozastaveno."""
+    if not w_name or not job_gpu_device(job):
+        return False
+    enc = job_video_encoder_id(job)
+    worker_gpu_blocks[(w_name, enc)] = time.time() + GPU_FAIL_BLOCK_S
+    append_manager_log(T("api_worker_gpu_enc_paused", w_name, enc, GPU_FAIL_BLOCK_S // 60))
+    return True
+
+
+def clear_worker_gpu_blocks(w_name: str):
+    for k in [k for k in worker_gpu_blocks if k[0] == w_name]:
+        worker_gpu_blocks.pop(k, None)
 
 
 worker_gpu_seen = {}   # worker → poslední ověřené kodéry grafiky (jen kvůli záznamu změny do logu)
@@ -3521,7 +3584,7 @@ def worker_gpu_summary(w_name: str):
             continue
         fps = r.get("fps")
         encs.append({"id": cid, "label": hbe.encoder_label(cid), "device": hbe.encoder_device(cid),
-                     "ok": r.get("ok") is True,
+                     "ok": r.get("ok") is True, "blocked_s": worker_gpu_block_left(w_name, cid),
                      "fps": round(float(fps), 1) if isinstance(fps, (int, float)) else None,
                      "why": "" if r.get("ok") is True else str(r.get("why") or "")[:120]})
     order = {d: i for i, d in enumerate(hbe.ALL_DEVICES)}
@@ -3538,7 +3601,7 @@ def hw_encoders_ready(worker_names) -> list:
     """Kodéry grafiky, které teď může převést aspoň jeden z uvedených workerů (online, s příjmem úloh)."""
     ready = set()
     for wn in worker_names or ():
-        ready |= worker_verified_encoders(wn)
+        ready |= {e for e in worker_verified_encoders(wn) if worker_gpu_block_left(wn, e) <= 0}
     return sorted(ready)
 
 
@@ -4645,6 +4708,73 @@ def rename_job_destination(db_session, job, suffix_tag):
     job.hb_json_payload = pl
 
 
+def _hms_to_sec(v) -> float:
+    """„01:35:00“ / „00:05:00.500“ → sekundy (0 = nejde)."""
+    try:
+        parts = [float(x) for x in str(v or "").strip().split(":")]
+    except ValueError:
+        return 0.0
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return 0.0
+
+
+def job_range_duration_sec(payload, full_dur: float = 0.0) -> float:
+    """Délka části filmu, kterou úloha převádí (HandBrake: sekundy, snímky nebo kapitoly). 0.0 = celý film
+    nebo délku nejde zjistit. Pro odhad času, délku ve frontě a statistiku rychlosti (fps) – jinak by se 5 minut
+    počítalo jako celý film."""
+    try:
+        it, jn = unwrap_job_payload_nodes(payload)
+        if not jn:
+            return 0.0
+        src = jn.get("Source") if isinstance(jn.get("Source"), dict) else {}
+        rng = src.get("Range") if isinstance(src.get("Range"), dict) else {}
+        stats = it.get("Statistics") if isinstance(it.get("Statistics"), dict) else {}
+        full = float(full_dur or 0.0) or _hms_to_sec(stats.get("SourceLength"))
+        gui = "PointToPointMode" in jn
+        if gui:
+            pt = int(jn.get("PointToPointMode") or 0)
+            s_v, e_v = jn.get("StartPoint"), jn.get("EndPoint")
+            rt = ""
+        else:
+            rt = str(rng.get("Type") or "chapter").lower()
+            pt = 0 if "chap" in rt else (1 if ("time" in rt or "sec" in rt) else (2 if "frame" in rt else -1))
+            s_v, e_v = rng.get("Start"), rng.get("End")
+        si = float(s_v) if s_v is not None else 0.0
+        ei = float(e_v) if e_v is not None else 0.0
+        dur = 0.0
+        if pt == 1:
+            if rt == "time" or ei > 500000 or si > 500000:   # libhb: 90 kHz
+                si, ei = si / 90000.0, ei / 90000.0
+            dur = (ei - si) if ei > 0 else ((full - si) if (full > 0 and si > 0) else 0.0)
+        elif pt == 2:
+            frames = (ei - si + (0 if gui else 1)) if ei > 0 else 0.0
+            dur = frames / 24.0 if frames > 0 else 0.0
+        elif pt == 0 and gui:
+            names = jn.get("ChapterNames") if isinstance(jn.get("ChapterNames"), list) else []
+            durs = [_hms_to_sec(c.get("Duration")) for c in names if isinstance(c, dict)]
+            a, b = max(1, int(si or 1)), int(ei or 0)
+            if b and len(durs) >= b and all(d > 0 for d in durs[a - 1:b]):
+                dur = sum(durs[a - 1:b])
+            elif b and len(durs) == (b - a + 1) and all(d > 0 for d in durs):
+                dur = sum(durs)
+            else:
+                dur = _hms_to_sec(stats.get("ContentLength"))
+        if dur <= 0 or (full > 0 and dur >= full - 5.0):
+            return 0.0
+        return round(dur, 1)
+    except Exception:
+        return 0.0
+
+
+def job_effective_duration_sec(job) -> float:
+    """Délka videa, kterou úloha opravdu převádí (část filmu, jinak celý film)."""
+    rd = float(getattr(job, "range_duration_sec", 0.0) or 0.0)
+    return rd if rd > 0 else float(getattr(job, "video_duration_sec", 0.0) or 0.0)
+
+
 def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True):
     if is_system_build_job(job):
         job.res_in, job.res_out, job.preset_name = "SYSTÉM", "CLUSTER", "SYSTEM_BUILD"
@@ -4658,6 +4788,7 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         job.res_in = in_l
         job.res_out = out_l
         job.video_duration_sec = dur_s if dur_s > 0 else 0.0
+        job.range_duration_sec = job_range_duration_sec(job.hb_json_payload, job.video_duration_sec)
         job.preset_name = "SYSTEM_BUILD (user)" if str(preset_n or "").strip() == "SYSTEM_BUILD" else preset_n
         job.encoder_summary = enc_sum
         job.video_encoder = v_enc
@@ -4736,6 +4867,30 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         pass
 
 
+def _fix_stats_for_partial_job(db_session, job: models.Job, range_dur: float):
+    """Jednorázová oprava statistiky rychlosti (2.14): dokončená úloha jen na část filmu se dřív započítala
+    celou délkou filmu (fps vyšlo mnohonásobně vyšší). Odečte rozdíl a přepočítá průměrné fps."""
+    if range_dur <= 0 or job.status != "COMPLETED" or is_system_build_job(job):
+        return
+    if (job.v_bitrate_in_kbps or 0) <= 0 or (job.src_size_bytes or 0) <= 0:
+        return   # do statistiky se nikdy nezapočítala
+    w_clean = re.sub(r"\s*\(v[\d\.]+\)$", "", str(job.worker_name or "").strip()) or "Unknown"
+    row = db_session.query(models.EncodingStats).filter(
+        models.EncodingStats.worker_name == w_clean,
+        models.EncodingStats.res_in == (job.res_in or "1080p"),
+        models.EncodingStats.res_out == (job.res_out or "1080p"),
+        models.EncodingStats.video_encoder == (job.video_encoder or "x265_10bit"),
+        models.EncodingStats.video_preset == (job.video_preset or "slow"),
+        models.EncodingStats.video_rf == job.video_rf
+    ).first()
+    full = float(job.video_duration_sec or 0.0)
+    if not row or full <= range_dur:
+        return
+    row.total_video_duration_sec = max(0.0, float(row.total_video_duration_sec or 0.0) - (full - range_dur))
+    if (row.total_encoding_sec or 0) > 0 and row.total_video_duration_sec > 0:
+        row.avg_fps = round((row.total_video_duration_sec * 24.0) / row.total_encoding_sec, 2)
+
+
 def record_job_to_encoding_stats(db_session, job: models.Job):
     if is_system_build_job(job) or (job.v_bitrate_in_kbps or 0) <= 0 or job.v_bitrate_in_kbps == 2500 or (job.src_size_bytes or 0) <= 0:
         return
@@ -4775,7 +4930,7 @@ def record_job_to_encoding_stats(db_session, job: models.Job):
         stat_row.total_src_bytes = (stat_row.total_src_bytes or 0) + int(job.src_size_bytes or 0)
         stat_row.total_out_bytes = (stat_row.total_out_bytes or 0) + int(job.out_size_bytes or 0)
         stat_row.total_encoding_sec = (stat_row.total_encoding_sec or 0) + int(job.duration_sec or 0)
-        stat_row.total_video_duration_sec = float(stat_row.total_video_duration_sec or 0.0) + float(job.video_duration_sec or 0.0)
+        stat_row.total_video_duration_sec = float(stat_row.total_video_duration_sec or 0.0) + job_effective_duration_sec(job)
         if stat_row.total_encoding_sec > 0 and stat_row.total_video_duration_sec > 0:
             stat_row.avg_fps = round((stat_row.total_video_duration_sec * 24.0) / stat_row.total_encoding_sec, 2)
 
@@ -4881,7 +5036,13 @@ def initialize_structured_metadata():
         with media_cache_lock:
             job_info_cache.clear()
         all_jobs = db.query(models.Job).all()
+        stats_existed = db.query(models.EncodingStats).count() > 0
         for j in all_jobs:
+            if getattr(j, "range_duration_sec", None) is None or float(j.range_duration_sec) < 0:
+                # 2.14: délka části filmu (dřív se nepočítala) – u dokončených i oprava statistiky rychlosti
+                j.range_duration_sec = job_range_duration_sec(j.hb_json_payload, j.video_duration_sec or 0.0)
+                if stats_existed and j.range_duration_sec > 0:
+                    _fix_stats_for_partial_job(db, j, j.range_duration_sec)
             if j.v_bitrate_in_kbps == 2500:
                 j.v_bitrate_in_kbps = 0
             if (j.video_duration_sec or 0) >= 1200 and (j.src_size_bytes or 0) < 100 * 1024 * 1024:
@@ -5248,6 +5409,7 @@ def restore_worker_policies_from_backup(db_session):
                 staging_mode=str(b_cfg.get("staging_mode") or AppState.default_staging_mode),
                 power_mode=str(b_cfg.get("power_mode") or AppState.default_power_mode),
                 custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
+                gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
             )
             db_session.add(pol)
         else:
@@ -5276,6 +5438,7 @@ def get_or_create_worker_policy(db_session, w_name: str):
             staging_mode=str(b_cfg.get("staging_mode") or AppState.default_staging_mode),
             power_mode=str(b_cfg.get("power_mode") or AppState.default_power_mode),
             custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
+            gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
         )
         try:
             db_session.add(pol)
@@ -5358,6 +5521,7 @@ def cleanup_deleted_worker_state(w_name: str):
     ):
         d.pop(w_name, None)
     _arch_tools_gate_reset(w_name)
+    clear_worker_gpu_blocks(w_name)
     with handshake_lock:
         worker_handshakes.pop(w_name, None)
         active_handshake_tokens.pop(w_name, None)
@@ -5769,6 +5933,11 @@ def serialize_job(j: models.Job) -> dict:
     eff_res_in = in_l if (in_l and in_l not in ("Neznámé", "Unknown")) else (j.res_in if (j.res_in and j.res_in not in ("Neznámé", "Unknown")) else T("job_unknown"))
     eff_res_out = out_l if out_l else (j.res_out or "1080p")
     eff_vid_dur = int(dur_s if dur_s > 0 else (j.video_duration_sec or 0))
+    # Úloha jen na část filmu (2.14): délka = ta část, celý film zvlášť (odhad času, délka ve frontě, velikosti)
+    rng_dur = 0.0 if sys_f else float(getattr(j, "range_duration_sec", 0.0) or 0.0)
+    src_vid_dur = 0
+    if rng_dur > 0:
+        src_vid_dur, eff_vid_dur = eff_vid_dur, int(round(rng_dur))
 
     rf_clean = None
     if j.video_rf is not None:
@@ -5799,9 +5968,10 @@ def serialize_job(j: models.Job) -> dict:
         if isinstance(c_hit, dict) and int(c_hit.get("src_bytes") or 0) > 0:
             src_b = int(c_hit["src_bytes"])
 
-    if not sys_f and src_b >= 100 * 1024 * 1024 and eff_vid_dur > 60 and is_disc and (v_in <= 0 or a_in <= 0):
+    full_vid_dur = src_vid_dur or eff_vid_dur   # velikost zdroje patří k celému filmu, ne k části
+    if not sys_f and src_b >= 100 * 1024 * 1024 and full_vid_dur > 60 and is_disc and (v_in <= 0 or a_in <= 0):
         est_v, est_a = estimate_disc_bitrates_from_size_and_duration(
-            src_b, float(eff_vid_dur), None, a_in
+            src_b, float(full_vid_dur), None, a_in
         )
         if est_v > 0 and (v_in <= 0 or (est_v >= 8000 and v_in < est_v * 0.55) or (v_in > est_v * 1.65)):
             v_in = est_v
@@ -5846,6 +6016,7 @@ def serialize_job(j: models.Job) -> dict:
         "res_in": eff_res_in,
         "res_out": eff_res_out,
         "video_duration_sec": eff_vid_dur,
+        "source_duration_sec": src_vid_dur,
         "preset_name": j.preset_name or preset_n,
         "encoder_summary": j.encoder_summary or "",
         "video_encoder": j.video_encoder or "",

@@ -786,7 +786,7 @@ Core UI Architecture:
                     <span v-if="jobEncNobody(job)" :title="t('q_enc_nobody_tip', job.enc_label)" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('q_enc_nobody', encDevLabel(jobEncDevice(job))) }}</span>
                     <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('q_4k_nobody') }}</span>
                     <span v-if="job.burned_subs > 0" :title="t(state.settings?.burn_in_subs === 'separate' ? 'q_burn_tip_separate' : 'q_burn_tip_respect')" :class="state.settings?.burn_in_subs === 'separate' ? 'bg-slate-800 border-slate-600 text-slate-300 line-through' : 'bg-fuchsia-950 border-fuchsia-700 text-fuchsia-200'" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">Burn-in</span>
-                    <span v-if="job.video_duration_sec > 0" class="bg-slate-800 text-slate-200 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatSecondsHM(job.video_duration_sec) }}</span>
+                    <span v-if="job.video_duration_sec > 0" :title="jobDurTip(job)" :class="job.source_duration_sec > 0 ? 'border-sky-700 cursor-help' : 'border-slate-700'" class="bg-slate-800 text-slate-200 border text-xs font-mono px-2 py-0.5 rounded">{{ jobDurLabel(job) }}</span>
                     <span v-if="job.src_size_bytes > 0" class="bg-slate-800 text-slate-300 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatBytes(job.src_size_bytes) }}</span>
                     <span v-if="job.out_size_bytes > 0" class="bg-amber-950 text-amber-200 border border-amber-700 text-xs font-mono font-bold px-2 py-0.5 rounded">Out: {{ formatBytes(job.out_size_bytes) }}</span>
                     <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="bg-sky-950/90 border border-sky-800 hover:border-sky-500 text-sky-200 text-xs font-mono px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
@@ -909,7 +909,7 @@ Core UI Architecture:
                     <span v-if="jobEncNobody(job)" :title="t('q_enc_nobody_tip', job.enc_label)" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('q_enc_nobody', encDevLabel(jobEncDevice(job))) }}</span>
                     <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('q_4k_nobody') }}</span>
                     <span v-if="job.burned_subs > 0" :title="t(state.settings?.burn_in_subs === 'separate' ? 'q_burn_tip_separate' : 'q_burn_tip_respect')" :class="state.settings?.burn_in_subs === 'separate' ? 'bg-slate-800 border-slate-600 text-slate-300 line-through' : 'bg-fuchsia-950 border-fuchsia-700 text-fuchsia-200'" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">Burn-in</span>
-                      <span v-if="job.video_duration_sec > 0" class="bg-slate-800 text-slate-200 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatSecondsHM(job.video_duration_sec) }}</span>
+                      <span v-if="job.video_duration_sec > 0" :title="jobDurTip(job)" :class="job.source_duration_sec > 0 ? 'border-sky-700 cursor-help' : 'border-slate-700'" class="bg-slate-800 text-slate-200 border text-xs font-mono px-2 py-0.5 rounded">{{ jobDurLabel(job) }}</span>
                       <span v-if="job.src_size_bytes > 0" class="bg-slate-800 text-slate-300 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatBytes(job.src_size_bytes) }}</span>
                       <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="bg-sky-950/90 border border-sky-800 hover:border-sky-500 text-sky-200 text-xs font-mono px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
                       <span v-else class="bg-slate-800/90 border border-slate-700 text-amber-300 text-xs font-mono px-2 py-0.5 rounded inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
@@ -1047,7 +1047,7 @@ Core UI Architecture:
                         <div @click="copyPath(h.source_path, 'Source')" :title="'Source: ' + h.source_path + '\nDest: ' + h.dest_path" class="font-bold text-sm text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ h.original_filename }}</div>
                         <div class="flex items-center gap-1.5 flex-wrap">
                           <span :class="h.res_out === '4K' ? 'bg-teal-950 border-teal-800 text-teal-200' : 'bg-indigo-950 border-indigo-800 text-indigo-200'" class="2xl:hidden border text-[11px] font-bold px-2 py-0.2 rounded whitespace-nowrap">{{ h.res_in }} → {{ h.res_out }}</span>
-                          <span v-if="h.video_duration_sec > 0" class="2xl:hidden bg-slate-800 text-slate-200 border border-slate-700 text-[11px] font-mono px-1.5 py-0.2 rounded whitespace-nowrap">{{ formatSecondsHM(h.video_duration_sec) }}</span>
+                          <span v-if="h.video_duration_sec > 0" :title="jobDurTip(h)" :class="h.source_duration_sec > 0 ? 'border-sky-700 cursor-help' : 'border-slate-700'" class="2xl:hidden bg-slate-800 text-slate-200 border text-[11px] font-mono px-1.5 py-0.2 rounded whitespace-nowrap">{{ jobDurLabel(h) }}</span>
                           <span v-if="h.duration_sec > 0" class="2xl:hidden bg-slate-900 text-cyan-300 border border-slate-700 text-[11px] font-mono px-1.5 py-0.2 rounded inline-flex items-center gap-1 whitespace-nowrap"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span><span>{{ formatSecondsHM(h.duration_sec) }}</span></span>
                           <button v-if="jobEncDevice(h)" type="button" @click="toggleEncFilter(jobEncDevice(h))" :title="jobEncTip(h)" :class="jobEncDevice(h) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="bg-transparent border text-[11px] font-bold px-1.5 py-0.2 rounded inline-flex items-center gap-1 cursor-pointer hover:border-slate-300 transition whitespace-nowrap"><span class="ico-box" v-html="ico(jobEncDevice(h) === 'cpu' ? 'cpu' : 'gpu', 'w-3 h-3')"></span><span>{{ encDevLabel(jobEncDevice(h)) }}</span></button>
                           <span v-if="h.preset_name" class="bg-purple-900/75 border border-purple-700/70 text-purple-100 text-[11px] px-2 py-0.2 rounded font-medium truncate max-w-[240px]">{{ h.preset_name }}</span>
@@ -1059,7 +1059,7 @@ Core UI Architecture:
                       <div class="hidden 2xl:block w-28 shrink-0 text-center whitespace-nowrap">
                         <span :class="h.res_out === '4K' ? 'bg-teal-950 border-teal-800 text-teal-200' : 'bg-indigo-950 border-indigo-800 text-indigo-200'" class="border px-2.5 py-0.5 rounded font-bold whitespace-nowrap">{{ h.res_in }} → {{ h.res_out }}</span>
                       </div>
-                      <div class="hidden 2xl:block w-16 shrink-0 text-center font-mono whitespace-nowrap">{{ h.video_duration_sec > 0 ? formatSecondsHM(h.video_duration_sec) : '-' }}</div>
+                      <div class="hidden 2xl:block w-16 shrink-0 text-center font-mono whitespace-nowrap" :title="jobDurTip(h)" :class="h.source_duration_sec > 0 ? 'text-sky-300 cursor-help' : ''">{{ h.video_duration_sec > 0 ? formatSecondsHM(h.video_duration_sec) : '-' }}</div>
                       <div class="hidden 2xl:block w-20 shrink-0 text-center font-mono whitespace-nowrap">{{ h.duration_sec > 0 ? formatSecondsHM(h.duration_sec) : '-' }}</div>
                     </div>
                   </div>
@@ -1561,6 +1561,7 @@ Core UI Architecture:
               <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="bg-amber-400 text-slate-950 text-xs font-black px-2.5 py-0.5 rounded hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>{{ t('wrk_draining_badge') }} ({{ w.active_jobs_count }}×)</span>
               <span v-else-if="w.active_jobs_count > 0" class="bg-emerald-950 border border-emerald-700 text-emerald-300 text-xs font-mono font-bold px-2.5 py-0.5 rounded">{{ t('wrk_active_badge') }}: {{ w.active_jobs_count }}×</span>
               <span :title="t('wrk_slots_weight_hint')" class="bg-slate-900 border border-slate-700 text-slate-300 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ t('wrk_used_slots_lbl') }}: {{ w.used_slots ?? 0 }}/{{ w.max_slots }}</span>
+              <span v-if="workerHasGpu(w)" :title="gpuUsedTip(w)" :class="gpuUsedTotal(w) > 0 ? 'border-emerald-700 text-emerald-200' : 'border-slate-700 text-slate-300'" class="bg-slate-900 border text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help inline-flex items-center gap-1"><span class="ico-box" v-html="ico('gpu', 'w-3.5 h-3.5')"></span>{{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }}</span>
               <span v-if="w.held_disk_jobs_count > 0" class="bg-amber-950 border border-amber-500 text-amber-200 text-xs font-mono font-bold px-2.5 py-0.5 rounded hb-sync-pulse">{{ t('wrk_held_disk_badge') }}: {{ w.held_disk_jobs_count }}×</span>
               <span v-if="workerPendingBinaries(w).length > 0" class="bg-sky-950 border border-sky-500 text-sky-200 text-xs font-mono font-bold px-2.5 py-0.5 rounded hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('download', 'w-3.5 h-3.5')"></span>{{ w.active_jobs_count > 0 ? t('wrk_pending_sync_badge') : 'Sync' }}: {{ workerPendingBinaries(w).join(', ') }}</span>
 
@@ -1637,7 +1638,10 @@ Core UI Architecture:
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 hb-well p-3.5 text-xs">
-            <div><label class="block text-slate-400 mb-1 font-semibold" :title="t('wrk_slots_weight_hint')">{{ t('wrk_max_slots_lbl') }} ({{ w.used_slots ?? 0 }}/{{ w.max_slots }})</label><input type="number" :name="'slots_' + w.worker_name" :aria-label="t('aria_max_slots_for', w.worker_name)" min="1" max="16" v-model.number="w.max_slots" @change="saveWorkerPolicy(w)" :title="t('wrk_slots_4k_tip')" :class="slotsFlash[w.worker_name] ? 'ring-2 ring-amber-400 hb-sync-pulse' : ''" class="w-full hb-field font-bold"></div>
+            <div class="flex gap-2 items-end">
+              <div class="flex-1 min-w-0"><label class="block text-slate-400 mb-1 font-semibold" :title="t('wrk_slots_weight_hint')">{{ t('wrk_max_slots_lbl') }} ({{ w.used_slots ?? 0 }}/{{ w.max_slots }})</label><input type="number" :name="'slots_' + w.worker_name" :aria-label="t('aria_max_slots_for', w.worker_name)" min="1" max="16" v-model.number="w.max_slots" @change="saveWorkerPolicy(w)" :title="t('wrk_slots_4k_tip')" :class="slotsFlash[w.worker_name] ? 'ring-2 ring-amber-400 hb-sync-pulse' : ''" class="w-full hb-field font-bold"></div>
+              <div v-if="workerHasGpu(w)" class="w-32 shrink-0"><label class="block text-slate-400 mb-1 font-semibold truncate" :title="gpuUsedTip(w)">{{ t('wrk_gpu_slots_lbl') }} ({{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }})</label><input type="number" :name="'gslots_' + w.worker_name" :aria-label="t('aria_gpu_slots_for', w.worker_name)" min="0" max="4" v-model.number="w.gpu_slots" @change="saveWorkerPolicy(w)" :title="t('wrk_gpu_slots_tip')" class="w-full hb-field font-bold"></div>
+            </div>
             <div>
               <label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_power_mode_lbl') }}</label>
               <div class="flex items-center gap-1.5">
@@ -1669,8 +1673,8 @@ Core UI Architecture:
                 <span class="font-semibold text-slate-200" :title="g.tip">{{ g.name }}</span>
                 <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help">{{ t('wrk_gpu_no_access') }}</span>
                 <span v-for="e in g.encoders" :key="'enc-' + e.id" :title="gpuEncTip(e)"
-                      :class="e.ok ? 'border-emerald-700 text-emerald-200 bg-emerald-950/40' : 'border-slate-700 text-slate-500 line-through'"
-                      class="border font-mono text-[11px] px-1.5 py-0.5 rounded cursor-help whitespace-nowrap">{{ gpuEncShort(e) }}</span>
+                      :class="!e.ok ? 'border-slate-700 text-slate-500 line-through' : (e.blocked_s > 0 ? 'border-amber-600 text-amber-200 bg-amber-950/40' : 'border-emerald-700 text-emerald-200 bg-emerald-950/40')"
+                      class="border font-mono text-[11px] px-1.5 py-0.5 rounded cursor-help whitespace-nowrap">{{ gpuEncShort(e) }}<template v-if="e.ok && e.blocked_s > 0"> · {{ t('wrk_gpu_enc_blocked', Math.ceil(e.blocked_s / 60)) }}</template></span>
               </div>
               <div v-if="workerGpuStatus(w)" :class="workerGpuStatus(w).cls" :title="workerGpuStatus(w).tip || ''" class="text-[11px] font-semibold flex items-center gap-1.5">
                 <span v-if="workerGpuStatus(w).busy" class="w-2 h-2 rounded-full bg-sky-400 hb-sync-pulse"></span>{{ workerGpuStatus(w).text }}
@@ -1722,12 +1726,15 @@ Core UI Architecture:
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div><label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_res_cap_lbl') }}</label><select :name="'cap_' + w.worker_name" :aria-label="t('aria_res_cap_for', w.worker_name)" v-model="w.capability" @change="onWorkerCapabilityChange(w)" class="w-full hb-field"><option value="all">{{ t('wrk_res_all') }}</option><option value="1080p">{{ t('wrk_res_1080p') }}</option><option value="sd">{{ t('wrk_res_sd') }}</option><option value="4k">{{ t('wrk_res_4k') }}</option></select></div>
-              <div><label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_local_stg_lbl') }}</label><select :name="'stg_' + w.worker_name" :aria-label="t('aria_staging_for', w.worker_name)" v-model="w.staging_mode" @change="saveWorkerPolicy(w)" class="w-full hb-field"><option value="Nikdy">{{ t('wrk_stg_never') }}</option><option value="Jen ISO">{{ t('wrk_stg_iso') }}</option><option value="ISO a BDMV">{{ t('wrk_stg_iso_bdmv') }}</option><option value="Všechny formáty">{{ t('wrk_stg_all') }}</option></select></div>
-              <div class="flex items-center pt-5">
-                <button type="button" role="switch" :aria-checked="Boolean(w.use_local_temp)" @click="w.use_local_temp = !w.use_local_temp; saveWorkerPolicy(w)" class="flex items-center gap-2 cursor-pointer">
-                  <div :class="w.use_local_temp ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="w.use_local_temp ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
+              <div><label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_local_stg_lbl') }}</label><select :name="'stg_' + w.worker_name" :aria-label="t('aria_staging_for', w.worker_name)" v-model="w.staging_mode" @change="saveWorkerPolicy(w)" class="w-full hb-field"><option value="Nikdy">{{ t('wrk_stg_never') }}</option><option value="Jen ISO">{{ t('wrk_stg_iso') }}</option><option value="ISO a BDMV">{{ t('wrk_stg_iso_bdmv') }}</option><option value="Všechny formáty">{{ t('wrk_stg_all') }}</option></select>
+                <p class="text-[11px] text-slate-500 mt-1 leading-snug">{{ t('wrk_stg_hint') }}</p></div>
+              <div class="sm:pt-5">
+                <button type="button" role="switch" :aria-checked="Boolean(w.use_local_temp)" @click="w.use_local_temp = !w.use_local_temp; saveWorkerPolicy(w)" class="flex items-center gap-2 cursor-pointer text-left">
+                  <div :class="w.use_local_temp ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm shrink-0"><div :class="w.use_local_temp ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
                   <span class="font-semibold text-slate-200">{{ t('wrk_use_local_disk_chk') }}</span>
                 </button>
+                <p class="text-[11px] text-slate-500 mt-1 leading-snug">{{ t('wrk_use_local_disk_hint') }}</p>
+                <p v-if="state.settings && state.settings.smart_premux && !w.use_local_temp" class="text-[11px] text-amber-300 mt-1 leading-snug">{{ t('wrk_premux_needs_local') }}</p>
               </div>
             </div>
           </div>
