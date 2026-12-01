@@ -1635,6 +1635,33 @@ Core UI Architecture:
             </div>
           </div>
 
+          <!-- GRAFIKA (2.14): test kodérů grafiky – co worker na grafice opravdu převede (zelené = ověřeno, šedé přeškrtnuté = nefunguje) -->
+          <div v-if="w.gpu" class="hb-well px-3.5 py-2.5 text-xs flex flex-wrap items-start gap-x-3 gap-y-2">
+            <div class="flex items-center gap-1.5 font-bold text-slate-300 shrink-0 pt-0.5">
+              <span class="ico-box text-slate-400" v-html="ico('gpu', 'w-4 h-4')"></span>{{ t('wrk_gpu_lbl') }}
+            </div>
+            <div class="flex-1 min-w-[12rem] space-y-1.5">
+              <div v-for="g in workerGpuGroups(w)" :key="'gpu-' + g.key" class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-slate-200" :title="g.tip">{{ g.name }}</span>
+                <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help">{{ t('wrk_gpu_no_access') }}</span>
+                <span v-for="e in g.encoders" :key="'enc-' + e.id" :title="gpuEncTip(e)"
+                      :class="e.ok ? 'border-emerald-700 text-emerald-200 bg-emerald-950/40' : 'border-slate-700 text-slate-500 line-through'"
+                      class="border font-mono text-[11px] px-1.5 py-0.5 rounded cursor-help whitespace-nowrap">{{ gpuEncShort(e) }}</span>
+              </div>
+              <div v-if="workerGpuStatus(w)" :class="workerGpuStatus(w).cls" :title="workerGpuStatus(w).tip || ''" class="text-[11px] font-semibold flex items-center gap-1.5">
+                <span v-if="workerGpuStatus(w).busy" class="w-2 h-2 rounded-full bg-sky-400 hb-sync-pulse"></span>{{ workerGpuStatus(w).text }}
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span v-if="w.gpu.ts" class="text-slate-500 text-[11px]">{{ t('wrk_gpu_tested', formatEpoch(w.gpu.ts)) }}</span>
+              <button type="button" @click="triggerGpuRetest(w)" :disabled="!w.is_online || (workerGpuStatus(w) && workerGpuStatus(w).busy)" :title="t('wrk_gpu_retest_tip')"
+                      :class="(!w.is_online || (workerGpuStatus(w) && workerGpuStatus(w).busy)) ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 hover:border-sky-500 text-slate-200 cursor-pointer'"
+                      class="border font-bold px-2.5 py-1 rounded-lg transition text-[11px] inline-flex items-center gap-1.5">
+                <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('wrk_gpu_retest_btn') }}
+              </button>
+            </div>
+          </div>
+
           <!-- LINUX KONTEJNER: co neumí (docker.sock, restart policy, omezená jádra) – závažné vždy, ostatní v Nastavení workeru -->
           <div v-if="linuxCapNotes(w).some(n => n.level === 'block' || expandedWorkerSettings[w.worker_name])" class="space-y-1">
             <div v-for="(n, ni) in linuxCapNotes(w).filter(n => n.level === 'block' || expandedWorkerSettings[w.worker_name])" :key="'lxcap' + ni"

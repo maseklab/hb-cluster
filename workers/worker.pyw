@@ -3446,6 +3446,9 @@ class HandBrakeWorkerApp:
         self.pending_pause_override = None
         self.active_eco_state = False
         self.cached_diag = {}
+        # Test grafiky (2.14): které kodéry grafiky tento počítač opravdu převede → diag["gpu"] pro Manager
+        self.gpu_probe = wc.GpuProbe(APP_ROOT_PATH, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
+                                     busy_fn=self._gpu_job_running, log_fn=self.log)
         self.remote_win_binaries = None
         self.remote_binary_gen = None
         self.handshake_state = {"verified": False, "inputs_ok": False, "outputs_ok": False}
@@ -3650,6 +3653,12 @@ class HandBrakeWorkerApp:
         threading.Thread(target=self.power_manager_loop, daemon=True).start()
         threading.Thread(target=self.held_jobs_upload_loop, daemon=True).start()
         threading.Thread(target=self.worker_loop, daemon=True).start()
+        self.gpu_probe.start()
+
+    def _gpu_job_running(self) -> bool:
+        """Běží úloha na grafice? Test grafiky na ni počká (nepřekáží jí a neměří zpomalenou grafiku)."""
+        with self.jobs_lock:
+            return any(jd.get("hw_enc") for jd in self.active_jobs.values())
 
     def _get_kofi_image(self, is_evening: bool, hover: bool):
         key = (bool(is_evening), bool(hover))
@@ -6180,6 +6189,10 @@ class HandBrakeWorkerApp:
                     self.cached_diag["temp_free_gb"] = round(free / (1024**3), 1)
                 except Exception:
                     pass
+            try:
+                self.cached_diag["gpu"] = self.gpu_probe.snapshot()
+            except Exception:
+                pass
 
             eco_t = max(1, cores - 2) if cores >= 4 else cores
             hyb = self.hybrid_cpu or {}
@@ -7258,6 +7271,8 @@ class HandBrakeWorkerApp:
                             self.sync_worker_lang(rd.get("ui_lang"))
                         if rd.get("update_now"):
                             self.request_update_now()
+                        if rd.get("gpu_retest"):
+                            self.gpu_probe.request_retest()
                         if rd.get("update_required") and time.time() >= self.update_blocked_until:
                             self.force_update_check = True
                         if rd.get("is_enabled") is not None:
@@ -7357,6 +7372,8 @@ class HandBrakeWorkerApp:
                             self.sync_worker_lang(rd.get("ui_lang"))
                         if rd.get("update_now"):
                             self.request_update_now()
+                        if rd.get("gpu_retest"):
+                            self.gpu_probe.request_retest()
                         if rd.get("update_required") and time.time() >= self.update_blocked_until:
                             self.force_update_check = True
                         if rd.get("is_enabled") is not None:
@@ -7872,6 +7889,8 @@ class HandBrakeWorkerApp:
                         self.sync_worker_lang(d.get("ui_lang"))
                     if d.get("update_now"):
                         self.request_update_now()
+                    if d.get("gpu_retest"):
+                        self.gpu_probe.request_retest()
                     if d.get("update_required") and time.time() >= self.update_blocked_until:
                         upd_pend = True
                         upd_target = str(d.get("target_version") or upd_target)
@@ -7922,6 +7941,7 @@ class HandBrakeWorkerApp:
 
                         with self.jobs_lock:
                             self.active_jobs[jid] = {
+                                "hw_enc": wc.job_hw_encoder_name(d.get("payload")),
                                 "progress": 0.0, "fps_current": 0.0, "fps_avg": 0.0, "speed_mbps": 0.0,
                                 "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
                                 "is_net_fallback": False, "net_fallback_reason": "",
@@ -8035,6 +8055,7 @@ class HandBrakeWorkerApp:
             prev_jd = self.active_jobs.get(job_id) or {}
             pause_guard_state = prev_jd.get("pause_guard_state") or {"suspended": False, "reason": "", "lock": threading.Lock()}
             self.active_jobs[job_id] = {
+                "hw_enc": wc.job_hw_encoder_name(payload),
                 "progress": 0.0, "fps_current": 0.0, "fps_avg": 0.0, "speed_mbps": 0.0,
                 "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
                 "is_net_fallback": False, "net_fallback_reason": "",
@@ -8953,7 +8974,8 @@ def run_selftest() -> int:
         for fn in ("stage_windows_update", "build_windows_update_bat", "evaluate_ota_attempt", "update_retry_note",
                    "update_retry_view", "build_hb_cmd_from_windows_json", "init_worker_identity", "init_manager_binding",
                    "win_install_root", "win_cmd_worker_target", "win_ref_is_ours_or_stale", "win_same_dir",
-                   "win_path_inside", "win_path_inside_garbled", "decode_console_output", "default_ui_lang"):
+                   "win_path_inside", "win_path_inside_garbled", "decode_console_output", "default_ui_lang",
+                   "GpuProbe", "job_hw_encoder_name"):
             if not callable(getattr(wc, fn, None)):
                 problems.append(f"worker_core.{fn} missing")
         for m in ("worker_loop", "heartbeat_loop", "collect_diagnostics", "request_update_now", "_ota_after_start"):

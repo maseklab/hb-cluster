@@ -201,6 +201,7 @@ createApp({
       confirmingWorkerStop: {},
       confirmingWorkerDelete: {},
       confirmingWorkerUpdate: {},
+      gpuRetestPending: {},   // test grafiky (2.14): worker_name -> {at, ts} po kliknutí na „Otestovat znovu“
       confirmingBulkAction: '',
       _bulkConfirmTimer: null,
       confirmingHistoryDelSel: false,
@@ -2387,6 +2388,71 @@ createApp({
       } else {
         this.toast(this.t('toast_update_failed'), 'error');
       }
+    },
+    // ===== Test grafiky (2.14): řádek „Grafika“ na kartě workeru =====
+    // w.gpu sestaví Manager (manager_core.worker_gpu_summary): grafiky, kodéry s popisky a stav testu.
+    gpuEncShort(e) {
+      return String(e?.label || e?.id || '').replace(/\s*\([^)]*\)\s*$/, '') || e?.id || '';
+    },
+    gpuEncTip(e) {
+      if (!e) return '';
+      if (!e.ok) return this.t('wrk_gpu_enc_fail_tip', e.label || e.id, e.id, e.why || '?');
+      return e.fps != null ? this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id, e.fps) : this.t('wrk_gpu_enc_ok_tip_nofps', e.label || e.id, e.id);
+    },
+    workerGpuGroups(w) {
+      const g = w?.gpu;
+      if (!g) return [];
+      const groups = [];
+      const byVendor = {};
+      for (const d of (g.devices || [])) {
+        let grp = byVendor[d.vendor];
+        if (!grp) {
+          grp = byVendor[d.vendor] = { key: d.vendor, names: [], tips: [], noAccess: false, encoders: [] };
+          groups.push(grp);
+        }
+        grp.names.push(d.name || d.label || d.vendor);
+        if (d.driver) grp.tips.push(`${d.name || d.label}: ${d.driver}`);
+        if (d.access === false) grp.noAccess = true;
+      }
+      for (const e of (g.encoders || [])) {
+        let grp = byVendor[e.device];
+        if (!grp) {
+          grp = byVendor[e.device] = { key: e.device, names: [HB_ENC_DEVICE_LABELS[e.device] || e.device], tips: [], noAccess: false, encoders: [] };
+          groups.push(grp);
+        }
+        grp.encoders.push(e);
+      }
+      return groups.map(x => ({ ...x, name: x.names.join(' + '), tip: x.tips.join('\n') }));
+    },
+    workerGpuStatus(w) {
+      const g = w?.gpu;
+      if (!g) return null;
+      const pend = this.gpuRetestPending[w.worker_name];
+      if (g.state === 'running' && Array.isArray(g.prog)) {
+        return { text: this.t('wrk_gpu_st_running', Math.min(g.prog[0] + 1, g.prog[1]), g.prog[1]), cls: 'text-sky-300', busy: true };
+      }
+      if (pend && pend.ts === (g.ts || 0) && Date.now() - pend.at < 180000) {
+        return { text: this.t('wrk_gpu_st_pending'), cls: 'text-sky-300', busy: true };
+      }
+      if (g.state === 'waiting') return { text: this.t('wrk_gpu_st_waiting'), cls: 'text-sky-300' };
+      if (g.state === 'pending' && !(g.encoders || []).length) return { text: this.t('wrk_gpu_st_pending'), cls: 'text-slate-400' };
+      if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300' };
+      if (g.state === 'no_hb') return { text: this.t('wrk_gpu_st_no_hb'), cls: 'text-amber-300' };
+      if (g.state === 'error') return { text: this.t('wrk_gpu_st_error', g.why || '?'), cls: 'text-amber-300' };
+      return null;
+    },
+    async triggerGpuRetest(w) {
+      const name = w.worker_name;
+      const r = await this.apiFetch(`/api/v2/workers/${encodeURIComponent(name)}/gpu_retest`, { method: 'POST' });
+      if (r.ok) {
+        const d = await r.json().catch(() => ({}));
+        if (d.queued) {
+          this.gpuRetestPending[name] = { at: Date.now(), ts: w.gpu?.ts || 0 };
+          this.toast(this.t('toast_gpu_retest_sent', name), 'success');
+          return;
+        }
+      }
+      this.toast(this.t('toast_action_failed'), 'error');
     },
     workersBubbleSignature() {
       return this.headerBubbleUniformWidthPx + ':' + this.onlineWorkers.map(w => [

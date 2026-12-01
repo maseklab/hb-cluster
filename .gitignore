@@ -27,6 +27,7 @@ worker_keys.json
 manager_identity.json
 worker_identity.json
 manager_binding.json
+gpu_probe.json
 *.pfx
 *.pass
 certs/

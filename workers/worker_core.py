@@ -21,6 +21,7 @@ from ctypes import wintypes
 import hashlib
 import threading
 import subprocess
+import tempfile
 import urllib.parse
 try:
     import requests
@@ -6972,3 +6973,498 @@ def build_hb_cmd_from_windows_json(
     cli.append("--markers" if (inc_m is None or inc_m) else "--no-markers")
 
     return cli
+
+# ==============================================================================
+# TEST KODÉRŮ GRAFIKY (2.14): které kodéry grafiky worker opravdu převede
+# ==============================================================================
+# Worker zjistí grafiky v počítači, zeptá se HandBrakeCLI, které kodéry grafiky nabízí, a každý krátce
+# vyzkouší (2s zkušební video). Výsledek (diag.gpu v telemetrii) rozhoduje, které úlohy pro grafiku mu Manager dá.
+# Opakuje se jen při změně HandBrakeCLI, grafiky nebo ovladače, nebo na tlačítko „Otestovat znovu“.
+GPU_PROBE_VERSION = 1
+GPU_PROBE_FILE = "gpu_probe.json"
+GPU_ENCODER_PREFIX_VENDOR = (("nvenc_", "nvidia"), ("qsv_", "intel"), ("vce_", "amd"))
+GPU_VENDOR_LOG_TOKEN = {"nvidia": "(nvenc)", "intel": "(intel qsv)", "amd": "(amd vce)"}
+GPU_PCI_VENDORS = {"10de": "nvidia", "8086": "intel", "1002": "amd", "1022": "amd"}
+GPU_VENDOR_NAMES = {"nvidia": "NVIDIA", "intel": "Intel", "amd": "AMD"}
+GPU_PROBE_TIMEOUT_S = 120
+GPU_PROBE_SAMPLE_S = 2
+GPU_PROBE_BITRATE_KBPS = 2500
+GPU_DEVICES_RECHECK_S = 1800
+GPU_PROBE_ERROR_RETRY_S = 600   # test, který neproběhl (chybí FFmpeg, HandBrakeCLI nejde spustit…), se zkusí znovu
+GPU_WHY_MAX = 110
+_GPU_FAIL_RE = re.compile(r"(error|fail|unsupported|not supported|cannot|can't|could not|unable|invalid|no device|"
+                          r"not available|not found|denied|incompatible)", re.I)
+_HB_LOG_TS_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*")
+
+
+def gpu_vendor_of_encoder(enc) -> str:
+    """nvidia / intel / amd podle krátkého názvu kodéru HandBrake (nvenc_*, qsv_*, vce_*), jinak ""."""
+    e = str(enc or "").strip().lower()
+    for pfx, v in GPU_ENCODER_PREFIX_VENDOR:
+        if e.startswith(pfx):
+            return v
+    return ""
+
+
+def job_hw_encoder_name(payload) -> str:
+    """Kodér grafiky úlohy (malými písmeny, i zobrazovaný název z GUI), nebo "" pro úlohu na CPU."""
+    try:
+        it = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(it, dict):
+            return ""
+        jn = it.get("Task") if isinstance(it.get("Task"), dict) else (it.get("Job") if isinstance(it.get("Job"), dict) else it)
+        vid = jn.get("Video") if isinstance(jn.get("Video"), dict) else {}
+        ui = it.get("uiSettings") if isinstance(it.get("uiSettings"), dict) else {}
+        ve = jn.get("VideoEncoder") or vid.get("Encoder") or ui.get("VideoEncoder")
+        if isinstance(ve, dict):
+            ve = ve.get("ShortName") or ve.get("DisplayName") or ve.get("Name")
+        s = str(ve or "").strip().lower()
+        return s if any(k in s for k in ("nvenc", "qsv", "vce")) else ""
+    except Exception:
+        return ""
+
+
+def hb_list_video_encoders(hb_bin: str, timeout: float = 45.0):
+    """Video kodéry, které HandBrakeCLI na tomto počítači nabízí (`--help` vypíše jen dostupné).
+    None = HandBrakeCLI nejde spustit nebo výpis nemá očekávaný tvar."""
+    if not hb_bin:
+        return None
+    try:
+        p = subprocess.run([hb_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                           creationflags=SubprocFlags(True))
+    except Exception:
+        return None
+    txt = decode_console_output(p.stdout or b"")
+    out, grab = [], False
+    for ln in txt.splitlines():
+        if not grab:
+            if "--encoder <string>" in ln and "video encoder" in ln.lower():
+                grab = True
+            continue
+        m = re.match(r"^\s{8,}([A-Za-z0-9_]+)\s*$", ln)
+        if not m:
+            break
+        out.append(m.group(1))
+    return out if grab else None
+
+
+def _read_small(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(4096).strip()
+    except Exception:
+        return ""
+
+
+def _detect_gpu_devices_windows():
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "@(Get-CimInstance Win32_VideoController | ForEach-Object { [pscustomobject]@{n=[string]$_.Name;"
+          "p=[string]$_.PNPDeviceID;d=[string]$_.DriverVersion} }) | ConvertTo-Json -Compress")
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30, creationflags=SubprocFlags(True))
+        raw = decode_console_output(r.stdout or b"").strip()
+        data = json.loads(raw) if raw else []
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        data = [data]
+    devs = []
+    for it in data if isinstance(data, list) else []:
+        if not isinstance(it, dict):
+            continue
+        pnp = str(it.get("p") or "")
+        mv = re.search(r"VEN_([0-9A-Fa-f]{4})", pnp)
+        md = re.search(r"DEV_([0-9A-Fa-f]{4})", pnp)
+        vend = GPU_PCI_VENDORS.get(mv.group(1).lower()) if mv else ""
+        if not vend:
+            continue
+        devs.append({
+            "vendor": vend,
+            "name": sanitize_display_name(it.get("n"), GPU_VENDOR_NAMES[vend])[:80],
+            "driver": str(it.get("d") or "")[:40],
+            "id": f"{mv.group(1).lower()}:{md.group(1).lower() if md else ''}",
+            "access": True,
+        })
+    return devs
+
+
+def _detect_gpu_devices_linux(sys_drm: str = "/sys/class/drm", dev_dri: str = "/dev/dri"):
+    """Grafiky z /sys (vidí i ty, které kontejner nemá předané) + přístup: /dev/dri/renderD* nebo /dev/nvidia*."""
+    if not os.path.isdir(sys_drm):
+        return None
+    devs, seen = [], set()
+    try:
+        cards = sorted(n for n in os.listdir(sys_drm) if re.match(r"^card\d+$", n))
+    except Exception:
+        return None
+    for card in cards:
+        dpath = os.path.join(sys_drm, card, "device")
+        ven = _read_small(os.path.join(dpath, "vendor")).lower().replace("0x", "")
+        vend = GPU_PCI_VENDORS.get(ven)
+        if not vend:
+            continue
+        pci = os.path.basename(os.path.realpath(dpath))
+        if pci in seen:
+            continue
+        seen.add(pci)
+        did = _read_small(os.path.join(dpath, "device")).lower().replace("0x", "")
+        drv = os.path.basename(os.path.realpath(os.path.join(dpath, "driver"))) if os.path.exists(os.path.join(dpath, "driver")) else ""
+        render = ""
+        try:
+            render = next((n for n in sorted(os.listdir(os.path.join(dpath, "drm"))) if n.startswith("renderD")), "")
+        except Exception:
+            pass
+        if vend == "nvidia":
+            access = os.path.exists("/dev/nvidiactl") or os.path.exists("/dev/nvidia0")
+        else:
+            access = bool(render) and os.path.exists(os.path.join(dev_dri, render))
+        name = _read_small(os.path.join(dpath, "product_name")) or f"{GPU_VENDOR_NAMES[vend]} GPU [{did}]"
+        devs.append({"vendor": vend, "name": sanitize_display_name(name, GPU_VENDOR_NAMES[vend])[:80], "driver": drv[:40],
+                     "id": f"{ven}:{did}", "access": bool(access), "pci": pci})
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            r = subprocess.run([smi, "--query-gpu=name,driver_version,pci.bus_id", "--format=csv,noheader"],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+            for ln in decode_console_output(r.stdout or b"").splitlines():
+                parts = [x.strip() for x in ln.split(",")]
+                if len(parts) < 3 or not parts[0]:
+                    continue
+                bus = parts[2].lower()[-12:]   # 00000000:01:00.0 → 0000:01:00.0
+                hit = next((d for d in devs if d["vendor"] == "nvidia" and d.get("pci", "").lower().endswith(bus[-7:])), None)
+                if hit:
+                    hit.update(name=parts[0][:80], driver=parts[1][:40], access=True)
+                else:
+                    devs.append({"vendor": "nvidia", "name": parts[0][:80], "driver": parts[1][:40], "id": "10de:",
+                                 "access": True, "pci": bus})
+        except Exception:
+            pass
+    return devs
+
+
+def detect_gpu_devices():
+    """Grafiky NVIDIA / Intel / AMD: [{vendor, name, driver, id, access}], None = nepodařilo se zjistit."""
+    try:
+        return _detect_gpu_devices_windows() if os.name == "nt" else _detect_gpu_devices_linux()
+    except Exception:
+        return None
+
+
+def make_gpu_probe_sample(ffmpeg_bin: str, out_path: str, seconds: int = GPU_PROBE_SAMPLE_S) -> bool:
+    """Krátké zkušební video (720p, MPEG-4 – dekóduje ho každý HandBrake) vyrobené FFmpegem."""
+    if not ffmpeg_bin:
+        return False
+    cmd = [ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+           "-i", f"testsrc2=size=1280x720:rate=24:duration={int(seconds)}", "-c:v", "mpeg4", "-q:v", "4",
+           "-pix_fmt", "yuv420p", "-an", "-y", out_path]
+    try:
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=SubprocFlags(True))
+    except Exception:
+        return False
+    try:
+        return os.path.getsize(out_path) > 1024
+    except OSError:
+        return False
+
+
+def _gpu_probe_fail_reason(log_txt: str, rc) -> str:
+    """Nejkonkrétnější chybový řádek z logu HandBrake (obecné „Encode failed (error N)“ jen když nic jiného není)."""
+    lines = [_HB_LOG_TS_RE.sub("", ln.strip()) for ln in str(log_txt or "").splitlines() if ln.strip()]
+    generic = ""
+    for ln in reversed(lines):
+        low = ln.lower()
+        if not _GPU_FAIL_RE.search(ln) or "encode done" in low:
+            continue
+        if re.match(r"^encode failed\b|^work: ", low):
+            generic = generic or ln
+            continue
+        return ln[:GPU_WHY_MAX]
+    return (generic or f"exit code {rc}")[:GPU_WHY_MAX]
+
+
+def _expected_codec_of_encoder(enc: str) -> str:
+    e = str(enc or "").lower()
+    if "av1" in e:
+        return "av1"
+    if "h265" in e or "hevc" in e:
+        return "hevc"
+    if "h264" in e:
+        return "h264"
+    return ""
+
+
+def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe_bin: str = "",
+                      qsv_low_power: bool = True, timeout: float = GPU_PROBE_TIMEOUT_S) -> dict:
+    """Jeden kodér grafiky: krátký převod zkušebního videa. {"ok": True, "fps": …} nebo {"ok": False, "why": …}.
+    Projde jen nulový návratový kód + výstup + řádek „+ encoder:“ s grafikou daného výrobce + správný kodek (ffprobe)."""
+    vend = gpu_vendor_of_encoder(enc)
+    out = os.path.join(work_dir, f"out_{re.sub(r'[^A-Za-z0-9_]', '_', enc)}.mkv")
+    try:
+        if os.path.exists(out):
+            os.remove(out)
+    except Exception:
+        pass
+    cmd = [hb_bin, "-i", sample, "-o", out, "-e", enc, "-b", str(GPU_PROBE_BITRATE_KBPS), "--no-markers"]
+    if vend == "intel":
+        # stejně jako úlohy z fronty (výchozí předvolba HandBrake „QSV Low Power“, viz HBClusterHW)
+        cmd += ["-x", "lowpower=1" if qsv_low_power else "lowpower=0"]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=SubprocFlags(True))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "why": f"timeout {int(timeout)} s"}
+    except Exception as e:
+        return {"ok": False, "why": str(e)[:GPU_WHY_MAX]}
+    log_txt = decode_console_output(p.stderr or b"") + "\n" + decode_console_output(p.stdout or b"")
+    secs = round(time.time() - t0, 1)
+    m_enc = re.search(r"^\s*(?:\[[\d:]+\]\s*)?\+ encoder:\s*(.+?)\s*$", log_txt, re.M)
+    used = (m_enc.group(1) if m_enc else "").strip()
+    size = os.path.getsize(out) if os.path.isfile(out) else 0
+    if p.returncode != 0 or size < 1024:
+        return {"ok": False, "why": _gpu_probe_fail_reason(log_txt, p.returncode), "s": secs}
+    tok = GPU_VENDOR_LOG_TOKEN.get(vend, "")
+    if not used or (tok and tok not in used.lower()):
+        return {"ok": False, "why": f"encoder used: {used or '?'}"[:GPU_WHY_MAX], "s": secs}
+    exp = _expected_codec_of_encoder(enc)
+    if ffprobe_bin and exp:
+        try:
+            r = subprocess.run([ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=codec_name,pix_fmt", "-of", "json", out],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30, creationflags=SubprocFlags(True))
+            st = ((json.loads(decode_console_output(r.stdout or b"") or "{}").get("streams") or [{}])[0]) if r.returncode == 0 else None
+        except Exception:
+            st = None
+        if isinstance(st, dict) and st.get("codec_name"):
+            if st.get("codec_name") != exp:
+                return {"ok": False, "why": f"output codec {st.get('codec_name')} (expected {exp})", "s": secs}
+            if "10bit" in enc.lower() and "10" not in str(st.get("pix_fmt") or ""):
+                return {"ok": False, "why": f"output is not 10-bit ({st.get('pix_fmt')})", "s": secs}
+    m_fps = re.search(r"average encoding speed for job is\s+([\d.]+)\s*fps", log_txt)
+    res = {"ok": True, "s": secs}
+    if m_fps:
+        try:
+            res["fps"] = round(float(m_fps.group(1)), 1)
+        except ValueError:
+            pass
+    return res
+
+
+def _gpu_file_sig(path: str) -> str:
+    try:
+        st = os.stat(path)
+        return f"{int(st.st_size)}:{int(st.st_mtime)}"
+    except OSError:
+        return ""
+
+
+def gpu_devices_sig(devs) -> str:
+    return "|".join(sorted(f"{d.get('vendor')}:{d.get('id')}:{d.get('driver')}:{int(bool(d.get('access')))}"
+                           for d in (devs or []) if isinstance(d, dict)))
+
+
+class GpuProbe:
+    """Test grafiky na pozadí. tools_fn() → (HandBrakeCLI, ffmpeg, ffprobe); busy_fn() → True, když běží úloha
+    na grafice (test počká, nepřekáží jí). snapshot() jde do telemetrie jako diag["gpu"]."""
+
+    def __init__(self, store_dir: str, tools_fn, busy_fn=None, log_fn=None, start_delay_s: float = 20.0,
+                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None):
+        self.path = os.path.join(store_dir or ".", GPU_PROBE_FILE)
+        self.tools_fn = tools_fn
+        self.busy_fn = busy_fn or (lambda: False)
+        self.log_fn = log_fn or (lambda m: None)
+        self.start_delay_s = float(start_delay_s)
+        self.detect_fn = detect_fn or detect_gpu_devices
+        self.list_fn = list_fn or hb_list_video_encoders
+        self.probe_fn = probe_fn or probe_gpu_encoder
+        self.sample_fn = sample_fn or make_gpu_probe_sample
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = False
+        self._force = False
+        self._thread = None
+        self._devices = None
+        self._devices_ts = 0.0
+        self._state = "pending"
+        self._prog = None
+        self._waiting_logged = False
+        self._result = self._load()
+
+    def _load(self) -> dict:
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) and d.get("v") == GPU_PROBE_VERSION else {}
+        except Exception:
+            return {}
+
+    def _save(self, res: dict):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._loop, name="hb-gpu-probe", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+        self._wake.set()
+
+    def request_retest(self):
+        """„Otestovat znovu“ z Manageru: test proběhne hned (po dokončení úloh na grafice), i když se nic nezměnilo."""
+        with self._lock:
+            self._force = True
+        self.log_fn(T('w_gpu_probe_retest_requested'))
+        self._wake.set()
+
+    def _loop(self):
+        if self._wake.wait(self.start_delay_s):
+            self._wake.clear()
+        while not self._stop:
+            try:
+                self.tick()
+            except Exception as e:
+                self.log_fn(T('w_gpu_probe_error', str(e)[:200]))
+            if self._wake.wait(60):
+                self._wake.clear()
+
+    def _tools(self):
+        try:
+            hb, ff, fp = self.tools_fn()
+        except Exception:
+            return "", "", ""
+
+        def _res(b):
+            if not b:
+                return ""
+            if os.path.isfile(str(b)):
+                return str(b)
+            return shutil.which(str(b)) or ""
+        return _res(hb), _res(ff), _res(fp)
+
+    def tick(self, now: float = None) -> bool:
+        """Jedno kolo: zjistí změny a případně spustí test. True = test proběhl."""
+        now = time.time() if now is None else now
+        hb, ff, fp = self._tools()
+        with self._lock:
+            force = self._force
+        if not hb:
+            self._set_state("no_hb")
+            return False
+        if force or self._devices is None or (now - self._devices_ts) >= GPU_DEVICES_RECHECK_S:
+            devs = self.detect_fn()
+            with self._lock:
+                self._devices = devs
+                self._devices_ts = now
+        with self._lock:
+            devs = self._devices
+        sig = f"{GPU_PROBE_VERSION}|{os.path.basename(hb)}:{_gpu_file_sig(hb)}|{gpu_devices_sig(devs) if devs is not None else '?'}"
+        failed_before = self._result.get("state") == "error" and (now - float(self._result.get("ts") or 0)) >= GPU_PROBE_ERROR_RETRY_S
+        if not force and self._result.get("sig") == sig and not failed_before:
+            self._set_state(self._result.get("state") or "ok")
+            return False
+        if self.busy_fn():
+            self._set_state("waiting")
+            if not self._waiting_logged:
+                self._waiting_logged = True
+                self.log_fn(T('w_gpu_probe_waiting_job'))
+            return False
+        self._waiting_logged = False
+        with self._lock:
+            self._force = False
+        res = self.run_probe(hb, ff, fp, devs)
+        res["sig"] = sig
+        with self._lock:
+            self._result = res
+            self._prog = None
+        self._save(res)
+        self._set_state(res.get("state") or "ok")
+        return True
+
+    def _set_state(self, st: str):
+        with self._lock:
+            self._state = st
+
+    def run_probe(self, hb: str, ff: str, fp: str, devs) -> dict:
+        res = {"v": GPU_PROBE_VERSION, "ts": int(time.time()), "devices": list(devs or []), "encoders": {},
+               "listed": [], "state": "ok", "why": ""}
+        if devs is not None and not devs:
+            res["state"] = "no_gpu"
+            return res
+        listed = self.list_fn(hb)
+        if listed is None:
+            res.update(state="error", why="HandBrakeCLI --help")
+            self.log_fn(T('w_gpu_probe_hb_failed'))
+            return res
+        cands = [e for e in listed if gpu_vendor_of_encoder(e)]
+        res["listed"] = cands
+        if not cands:
+            res["state"] = "no_encoders"
+            if devs:
+                self.log_fn(T('w_gpu_probe_no_encoders', ", ".join(d.get("name", "?") for d in devs)))
+            return res
+        if not ff:
+            res.update(state="error", why="ffmpeg")
+            self.log_fn(T('w_gpu_probe_no_ffmpeg'))
+            return res
+        self._set_state("running")
+        self.log_fn(T('w_gpu_probe_start', len(cands), ", ".join(cands)))
+        work = tempfile.mkdtemp(prefix="hb_gpu_probe_")
+        try:
+            sample = os.path.join(work, "sample.mkv")
+            if not self.sample_fn(ff, sample):
+                res.update(state="error", why="sample")
+                self.log_fn(T('w_gpu_probe_no_sample'))
+                return res
+            for i, enc in enumerate(cands):
+                with self._lock:
+                    self._prog = [i, len(cands)]
+                r = self.probe_fn(hb, enc, sample, work, fp)
+                res["encoders"][enc] = r
+                if r.get("ok"):
+                    self.log_fn(T('w_gpu_probe_item_ok', enc, r.get("fps", "?")))
+                else:
+                    self.log_fn(T('w_gpu_probe_item_fail', enc, r.get("why", "?")))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        ok_l = [e for e, r in res["encoders"].items() if r.get("ok")]
+        self.log_fn(T('w_gpu_probe_done', len(ok_l), len(cands), ", ".join(ok_l) or "—"))
+        res["ts"] = int(time.time())
+        return res
+
+    def verified_encoders(self) -> list:
+        with self._lock:
+            encs = dict(self._result.get("encoders") or {})
+        return sorted(e for e, r in encs.items() if isinstance(r, dict) and r.get("ok"))
+
+    def snapshot(self) -> dict:
+        """Stručný stav pro Manager (diag["gpu"]): grafiky, ověřené / neúspěšné kodéry, stav testu."""
+        with self._lock:
+            res = self._result or {}
+            devs = self._devices if self._devices is not None else res.get("devices")
+            out = {
+                "v": GPU_PROBE_VERSION,
+                "state": self._state,
+                "ts": int(res.get("ts") or 0),
+                "devices": [{k: d.get(k) for k in ("vendor", "name", "driver", "access")} for d in (devs or []) if isinstance(d, dict)],
+                "encoders": {},
+            }
+            for e, r in (res.get("encoders") or {}).items():
+                if not isinstance(r, dict):
+                    continue
+                if r.get("ok"):
+                    out["encoders"][e] = {"ok": True, "fps": r.get("fps")} if r.get("fps") is not None else {"ok": True}
+                else:
+                    out["encoders"][e] = {"ok": False, "why": str(r.get("why") or "")[:GPU_WHY_MAX]}
+            if res.get("why"):
+                out["why"] = str(res.get("why"))[:GPU_WHY_MAX]
+            if self._prog:
+                out["prog"] = list(self._prog)
+        return out

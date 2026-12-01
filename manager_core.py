@@ -51,7 +51,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1510,6 +1510,21 @@ def take_worker_update_now(w_name: str, version: str) -> bool:
         return False
     worker_update_now.pop(w_name, None)
     return True
+
+
+worker_gpu_retest = {}   # „Otestovat znovu“ (test grafiky, 2.14) – worker_name -> čas požadavku (doručí se 1×)
+WORKER_GPU_RETEST_TTL_S = 900
+
+
+def request_worker_gpu_retest(w_name: str):
+    if w_name:
+        worker_gpu_retest[w_name] = time.time()
+
+
+def take_worker_gpu_retest(w_name: str) -> bool:
+    """Jednorázový příkaz „Otestovat grafiku znovu“ pro worker (v odpovědi ping / jobs/next)."""
+    ts = worker_gpu_retest.pop(w_name, None) if w_name else None
+    return bool(ts) and (time.time() - ts) <= WORKER_GPU_RETEST_TTL_S
 
 
 worker_seen_ip_recent = {}   # worker → {adresa: kdy naposledy} – jen kvůli tichému střídání adres v logu
@@ -3464,6 +3479,61 @@ def worker_can_encode_job(w_name: str, job) -> bool:
     return enc in worker_verified_encoders(w_name)
 
 
+worker_gpu_seen = {}   # worker → poslední ověřené kodéry grafiky (jen kvůli záznamu změny do logu)
+
+
+def _note_worker_gpu_change(w_name: str):
+    """Do logu Manageru jen při změně: worker nově umí / už neumí nějaký kodér grafiky."""
+    try:
+        cur = frozenset(worker_verified_encoders(w_name))
+    except Exception:
+        return
+    prev = worker_gpu_seen.get(w_name)
+    if prev == cur:
+        return
+    worker_gpu_seen[w_name] = cur
+    if prev is None and not cur:
+        return
+    if cur:
+        append_manager_log(T("api_worker_gpu_verified", w_name, ", ".join(sorted(cur))))
+    else:
+        append_manager_log(T("api_worker_gpu_none", w_name))
+
+
+def worker_gpu_summary(w_name: str):
+    """Test grafiky pro kartu workeru: grafiky, kodéry (ověřené / neúspěšné) s popisky z katalogu, stav testu.
+    None = worker test grafiky neposílá (starší verze) nebo nemá grafiku ani kodéry grafiky."""
+    diag = (worker_telemetry.get(w_name) or {}).get("diag")
+    gpu = diag.get("gpu") if isinstance(diag, dict) else None
+    if not isinstance(gpu, dict):
+        return None
+    devs = []
+    for d in gpu.get("devices") or []:
+        if isinstance(d, dict) and d.get("vendor") in hbe.GPU_DEVICES:
+            devs.append({"vendor": d.get("vendor"), "label": hbe.DEVICE_LABELS.get(d.get("vendor"), d.get("vendor")),
+                         "name": str(d.get("name") or "")[:80], "driver": str(d.get("driver") or "")[:40],
+                         "access": d.get("access") is not False})
+    encs = []
+    raw = gpu.get("encoders") if isinstance(gpu.get("encoders"), dict) else {}
+    for eid, r in raw.items():
+        cid = hbe.canonical_encoder_id(eid)
+        if not cid or not isinstance(r, dict):
+            continue
+        fps = r.get("fps")
+        encs.append({"id": cid, "label": hbe.encoder_label(cid), "device": hbe.encoder_device(cid),
+                     "ok": r.get("ok") is True,
+                     "fps": round(float(fps), 1) if isinstance(fps, (int, float)) else None,
+                     "why": "" if r.get("ok") is True else str(r.get("why") or "")[:120]})
+    order = {d: i for i, d in enumerate(hbe.ALL_DEVICES)}
+    encs.sort(key=lambda e: (order.get(e["device"], 99), not e["ok"], e["label"]))
+    state = str(gpu.get("state") or "")
+    if not devs and not encs and state in ("no_gpu", "pending", ""):
+        return None
+    prog = gpu.get("prog") if isinstance(gpu.get("prog"), list) and len(gpu.get("prog")) == 2 else None
+    return {"state": state, "ts": int(gpu.get("ts") or 0), "devices": devs, "encoders": encs,
+            "why": str(gpu.get("why") or "")[:120], "prog": prog}
+
+
 def hw_encoders_ready(worker_names) -> list:
     """Kodéry grafiky, které teď může převést aspoň jeden z uvedených workerů (online, s příjmem úloh)."""
     ready = set()
@@ -3597,6 +3667,7 @@ def record_telemetry_sample(w_name: str, telem: dict):
             diag["nas_out_ok"] = bool(diag["outputs_ok"])
 
     worker_telemetry[w_name] = telem
+    _note_worker_gpu_change(w_name)
     hist = worker_telemetry_history.setdefault(w_name, deque(maxlen=60))
     now_ts = int(time.time())
     if not hist or (now_ts - hist[-1]["ts"]) >= 5:
@@ -5235,6 +5306,7 @@ def cleanup_deleted_worker_state(w_name: str):
         return
     for d in (
         active_workers, worker_versions, worker_seen_ip, worker_seen_ip_recent, worker_update_now,
+        worker_gpu_retest, worker_gpu_seen,
         worker_telemetry, worker_telemetry_history,
         worker_file_errors, worker_cooldown, worker_intake_off_reason,
     ):

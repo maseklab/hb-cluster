@@ -69,7 +69,7 @@ _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cac
 _IGNORED_SUFFIXES = (".pyc", ".log", ".tmp", ".bak", ".prev")
 # Soubory, které vznikají za běhu workeru spuštěného přímo z repozitáře (nejsou součástí balíčku)
 _IGNORED_FILES = {"update_attempt.json", "update_result.json", "ota_ok.txt", "ota_pid.txt", "selftest_result.json",
-                  "worker_identity.json", "manager_binding.json"}
+                  "worker_identity.json", "manager_binding.json", "gpu_probe.json"}
 
 
 def ota_file_entries():

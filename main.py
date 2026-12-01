@@ -1559,6 +1559,7 @@ def worker_ping(data: PingData, request: Request):
         "binary_generation": mc.AppState.binary_generation,
         "update_required": bool(data.version and data.version != mc.WORKER_VERSION),
         "update_now": mc.take_worker_update_now(data.worker_name, data.version),
+        "gpu_retest": mc.take_worker_gpu_retest(data.worker_name),
         "target_version": mc.WORKER_VERSION,
         "cleanup_held_job_ids": cleanup_held_ids,
         "win_default_inputs_dir": "" if is_lin_w else mc.AppState.win_default_inputs_dir,
@@ -2681,6 +2682,7 @@ def _get_next_job_locked(
             c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', ''))
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode)
             upd_now = mc.take_worker_update_now(worker_name, version)
+            gpu_rt = mc.take_worker_gpu_retest(worker_name)
             if upd_now:
                 update_blocked = False        # O4: „Aktualizovat teď“ – čekání po neúspěchu neplatí
             upd_req = bool(version and version != mc.WORKER_VERSION and not update_blocked)
@@ -2695,6 +2697,7 @@ def _get_next_job_locked(
                 "binary_generation": mc.AppState.binary_generation,
                 "update_required": upd_req,
                 "update_now": upd_now,
+                "gpu_retest": gpu_rt,
                 "target_version": mc.WORKER_VERSION,
                 "cleanup_held_job_ids": cleanup_held_ids,
                 "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
@@ -2900,6 +2903,7 @@ def _get_next_job_locked(
                     "binary_generation": mc.AppState.binary_generation,
                     "cleanup_held_job_ids": cleanup_held_ids,
                     "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
+                    "gpu_retest": gpu_rt,
                 }
 
             return idle_resp
@@ -4074,6 +4078,7 @@ def api_v2_get_state(request: Request):
             w_list.append({
                 "worker_name": w_name,
                 "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
+                "gpu": mc.worker_gpu_summary(w_name),
                 "is_online": on_flag,
                 "last_seen_ts": int(l_seen) if l_seen else 0,
                 "is_enabled": pol.is_enabled if pol else True,
@@ -5233,6 +5238,17 @@ def api_v2_worker_update_now(worker_name: str):
         return {"ok": True, "queued": False, "detail": "up_to_date"}
     mc.request_worker_update_now(worker_name)
     mc.append_manager_log(mc.T("api_worker_update_now_requested", worker_name, ver, mc.WORKER_VERSION))
+    return {"ok": True, "queued": True}
+
+
+@fastapi_app.post("/api/v2/workers/{worker_name}/gpu_retest")
+def api_v2_worker_gpu_retest(worker_name: str):
+    """„Otestovat znovu“ (test grafiky, 2.14): worker znovu vyzkouší kodéry grafiky, i když se nic nezměnilo
+    (např. po instalaci ovladače). Doručí se v nejbližším ping / jobs/next; běžící úlohu na grafice nepřeruší."""
+    if not mc.active_workers.get(worker_name):
+        return {"ok": True, "queued": False, "detail": "unknown_worker"}
+    mc.request_worker_gpu_retest(worker_name)
+    mc.append_manager_log(mc.T("api_worker_gpu_retest_requested", worker_name))
     return {"ok": True, "queued": True}
 
 
