@@ -10,7 +10,7 @@ Import the queue by dropping the `.json` file anywhere on the Manager page, with
 
 ## Weighted slots
 
-Each worker has a number of **slots**; a job takes slots by its target resolution – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker (4 slots) can therefore run 1× 4K, 2× 1080p, 1× 1080p + 2× SD or 4× SD at once. The Manager hands out jobs by queue order, free slots and the *Prefer 4K* setting, so strong machines get the heavy titles.
+Each worker has a number of **slots**; a job takes slots by its target resolution – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker (4 slots) can therefore run 1× 4K, 2× 1080p, 1× 1080p + 2× SD or 4× SD at once. The Manager hands out jobs by queue order, free slots and the *Prefer 4K* setting, so strong machines get the heavy titles. Jobs for a graphics card encoder do not use these slots – see [Graphics card encoding](#graphics-card-encoding-beta).
 
 ## CPU encoding into `.mkv`
 
@@ -26,6 +26,19 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 **Burned-in subtitles** (*Burn In* ticked in HandBrake) are burned into the picture by default, exactly as in HandBrake; you can keep them as a separate track instead. A job with such subtitles shows a **Burn-in** badge in the queue.
 
 All of this is set in **Settings → Video Processing**.
+
+## Graphics card encoding (beta)
+
+Jobs prepared in HandBrake with a graphics card encoder – **NVIDIA NVENC**, **Intel Quick Sync (QSV)** or **AMD (VCE / VCN)** – run in the cluster as well. Graphics card encoders are many times faster than x265 on the CPU, but at the same file size the picture is usually worse; they suit quick or compatibility encodes more than archiving.
+
+- **Only the exact encoder.** A job goes only to a worker that has tested exactly the encoder from the job. It never switches to another encoder or to the CPU, and CPU jobs below it in the queue are not held up. Every job shows a *CPU*, *NVIDIA*, *Intel* or *AMD* badge; while no worker has the encoder, the job waits with a *No worker for …* badge.
+- **Workers test their graphics cards.** Each worker finds its graphics cards and tries every graphics card encoder its HandBrakeCLI offers on a 2-second test video. The **Graphics** row on the worker card (Workers tab) shows the cards and the encoders that work or do not (hover for the reason). The test repeats by itself after a HandBrakeCLI, graphics card or driver change; **Test again** runs it on demand. When an encoder fails a job, the worker gets no jobs for it for 30 minutes (Test again cancels the pause).
+- **Exactly like HandBrake.** The job is converted like the HandBrake GUI does it. Two HandBrake preferences are not stored in the exported queue – *decode the source on the graphics card* and *Intel QSV Low Power mode* – so set them in **Settings → Video Processing** the same way as in your HandBrake (both are on by default, as in HandBrake).
+- **GPU slots.** Graphics card jobs do not take CPU slots: every graphics card has its own *GPU slots* (worker card, default 1 job per card, 0 = no graphics card jobs). A worker with an NVIDIA and an Intel card can run a job on each card and CPU jobs at the same time.
+- **Monitoring** shows the load of each graphics card next to CPU and RAM (whole card and HB Cluster jobs, 5-minute graph).
+- **Where it works now:** Windows workers – NVIDIA, Intel, AMD (AMD not tested on real hardware yet). Linux workers do not encode on graphics cards yet: their HandBrakeCLI is built without it. They show their graphics card, but get no graphics card jobs. Support for Linux is planned.
+
+A fast graphics card encoder often waits for the source: HandBrake reads the film from the NAS only as fast as it encodes, so over a slow or distant connection (VPN, another building) the network sets the speed. Use **Copy source to local disk** for such a worker, or check the graphics card load in Monitoring – a nearly idle video encoder means the source is the limit.
 
 ## Blu-ray folders and `.iso`
 
@@ -51,6 +64,7 @@ The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip**
 ## Queue, monitoring and statistics
 
 - Drag & drop ordering, move to top / bottom, postpone, requeue, cancel – with two-click confirmation for destructive actions.
-- **ETA** for the whole queue, live FPS and progress, live logs of the Manager and every worker.
+- **Time estimates** for every waiting job and for the whole queue. They learn from finished jobs: how fast each worker really encoded jobs with the same encoder, encoder preset, filters, resolution and RF (copying and pauses are not counted; jobs slowed down by the network count very little). Hover the ≈ badge to see the worker and how many similar jobs the estimate is based on. Monitoring shows how accurate the estimates have been.
+- Live FPS and progress, **live logs** of the Manager and every worker in one timeline (shown in your browser's time zone, kept after a Manager restart).
 - **Statistics** that survive clearing the history: total space saved and speed profiles of every worker by resolution, encoder, preset, RF and bitrate.
 - A `GET /api/stats` summary (online workers, running / waiting jobs) for dashboards such as Homepage, Homarr or Dashy.

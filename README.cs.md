@@ -39,6 +39,7 @@
 
 - 🎯 **Vaše nastavení pro každý film** – nic nerozhoduje jedno společné pravidlo, každá úloha si nese přesně to, co jste nastavili v HandBrake. Jde i celá složka s jedním presetem.
 - 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru; fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
+- 🎮 **I na grafické kartě (beta)** – úlohy pro kodéry NVIDIA NVENC, Intel Quick Sync nebo AMD dostanou jen workery, které si přesně ten kodér vyzkoušely; grafika má vlastní sloty vedle procesoru. *(Zatím Windows workery.)*
 - 💿 **Blu-ray složky a `.iso`** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, čisté titulky.
 - 📱 **Ovládání z jednoho místa** – fronta, monitoring, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace.
 - 🔄 **Aktualizuje se sám** – Manager i workery jedním klepnutím (nebo automaticky); workery napřed dokončí rozpracovanou úlohu.
@@ -112,12 +113,12 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 |---|---|---|
 | **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. |
 | **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Sestavuje statické HandBrakeCLI / FFmpeg pro celý cluster; ARM worker sestavuje nástroje pro ARM workery. Viz [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
-| **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. |
+| **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. Převod na grafické kartě (beta): NVIDIA, Intel, AMD. |
 | **Prohlížeč** | Aktuální Chrome, Edge, Firefox, Safari – počítač i mobil | Jde nainstalovat jako aplikace (PWA). |
 
 ## Dokumentace
 
-- **[Kódování a funkce](docs/cs/encoding.md)** – vážené sloty, CPU pipeline do `.mkv`, Blu-ray / ISO, Pre-Mux, titulky, HTTP relay, ochrana místa, nástroje.
+- **[Kódování a funkce](docs/cs/encoding.md)** – vážené sloty, CPU pipeline do `.mkv`, převod na grafické kartě (beta), odhady času, Blu-ray / ISO, Pre-Mux, titulky, HTTP relay, ochrana místa, nástroje.
 - **[Workery](docs/cs/workers.md)** – instalace pro Windows a Linux, režimy spouštění a výkonu, aktualizace.
 - **[Zabezpečení a přístup zvenku](docs/cs/security.md)** – přihlášení do webu, passkeys, schvalování workerů, HTTPS, reverse proxy, režim host.
 - **[Časté otázky a řešení potíží](docs/cs/faq.md)**
@@ -129,7 +130,7 @@ HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHu
 
 ## Plánovaný vývoj
 
-- **Kódování na grafice** – profily NVIDIA NVENC, Intel QuickSync, AMD vedle kódování na procesoru.
+- **Převod na grafické kartě i na Linux workerech** – Windows workery už převádějí na grafikách NVIDIA, Intel a AMD (beta); Linux workery budou následovat (Intel Quick Sync, NVIDIA).
 - **Tvorba úloh v prohlížeči** – výběr videí, stop a presetů přímo v Manageru bez exportu `.json`.
 - **Režim Turbo** – rozdělit jeden dlouhý film na části, převést je na všech workerech najednou a spojit.
 - **Motivy vzhledu** – světlý, tmavý, OLED černý a další.

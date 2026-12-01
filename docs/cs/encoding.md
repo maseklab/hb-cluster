@@ -10,7 +10,7 @@ Frontu importujete přetažením souboru `.json` kamkoli na stránku Manageru, t
 
 ## Vážené sloty
 
-Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozlišení – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K (4 sloty) tak naráz převádí 1× 4K, 2× 1080p, 1× 1080p + 2× SD nebo 4× SD. Manager rozděluje úlohy podle pořadí ve frontě, volných slotů a volby *Upřednostnit 4K*, takže silné stroje dostanou náročné tituly.
+Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozlišení – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K (4 sloty) tak naráz převádí 1× 4K, 2× 1080p, 1× 1080p + 2× SD nebo 4× SD. Manager rozděluje úlohy podle pořadí ve frontě, volných slotů a volby *Upřednostnit 4K*, takže silné stroje dostanou náročné tituly. Úlohy pro kodér grafiky tyto sloty nezabírají – viz [Převod na grafické kartě](#převod-na-grafické-kartě-beta).
 
 ## Kódování na procesoru do `.mkv`
 
@@ -26,6 +26,19 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 **Vypalované titulky** (zaškrtnuté *Burn In* v HandBrake) se ve výchozím stavu vypálí do obrazu přesně jako v HandBrake; můžete je ale přepnout tak, aby zůstaly jako samostatná vypínatelná stopa. Úloha s těmito titulky má ve frontě štítek **Burn-in**.
 
 Vše se nastavuje v **Nastavení → Zpracování videa**.
+
+## Převod na grafické kartě (beta)
+
+V clusteru běží i úlohy připravené v HandBrake s kodérem grafické karty – **NVIDIA NVENC**, **Intel Quick Sync (QSV)** nebo **AMD (VCE / VCN)**. Kodéry grafiky jsou mnohonásobně rychlejší než x265 na procesoru, ale při stejné velikosti souboru mají obvykle horší obraz; hodí se spíš na rychlé nebo kompatibilní převody než do archivu.
+
+- **Jen přesně ten kodér.** Úloha jde jen na worker, který si vyzkoušel přesně kodér z úlohy. Nikdy se nepřepne na jiný kodér ani na procesor a úlohy pro procesor pod ní ve frontě nečekají. Každá úloha má štítek *CPU*, *NVIDIA*, *Intel* nebo *AMD*; dokud kodér nemá žádný worker, úloha čeká se štítkem *Není worker pro …*.
+- **Workery si grafiku vyzkouší.** Každý worker najde své grafické karty a každý kodér grafiky, který jeho HandBrakeCLI nabízí, zkusí na 2sekundovém zkušebním videu. Řádek **Grafika** na kartě workeru (záložka Workery) ukazuje karty a kodéry, které fungují nebo nefungují (po najetí myší důvod). Test se sám zopakuje po změně HandBrakeCLI, grafiky nebo ovladače; **Otestovat znovu** ho spustí hned. Když kodér úlohu pokazí, worker na něj 30 minut nedostane další úlohu (Otestovat znovu pauzu zruší).
+- **Přesně jako HandBrake.** Úloha se převede stejně jako v HandBrake GUI. Dvě předvolby HandBrake se do exportované fronty neukládají – *dekódovat zdroj na grafické kartě* a *Intel QSV Low Power* – nastavte je proto v **Nastavení → Zpracování videa** stejně jako ve svém HandBrake (obě jsou jako v HandBrake ve výchozím stavu zapnuté).
+- **Sloty grafiky.** Úlohy pro grafiku nezabírají sloty procesoru: každá grafická karta má vlastní *sloty grafiky* (karta workeru, výchozí 1 úloha na kartu, 0 = žádné úlohy pro grafiku). Worker s grafikou NVIDIA i Intel tak může najednou převádět na každé kartě jednu úlohu a k tomu úlohy na procesoru.
+- **Monitoring** ukazuje vedle CPU a RAM i vytížení každé grafické karty (celá karta a úlohy HB Cluster, graf za 5 minut).
+- **Kde to teď funguje:** Windows workery – NVIDIA, Intel, AMD (AMD zatím bez ověření na skutečném hardwaru). Linux workery na grafice zatím nepřevádějí: jejich HandBrakeCLI je sestavený bez podpory grafiky. Grafickou kartu ukážou, ale úlohy pro grafiku nedostanou. Podpora pro Linux je v plánu.
+
+Rychlý kodér grafiky často čeká na zdroj: HandBrake čte film z NASu jen tak rychle, jak převádí, takže na pomalém nebo vzdáleném připojení (VPN, jiná budova) určuje rychlost síť. U takového workeru zapněte **Kopírovat zdroj na lokální disk**, nebo se podívejte na vytížení grafiky v Monitoringu – téměř nevytížený video kodér znamená, že brzdí zdroj.
 
 ## Blu-ray složky a `.iso`
 
@@ -51,6 +64,7 @@ Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a
 ## Fronta, monitoring a statistiky
 
 - Řazení přetažením, posun na začátek / konec, odložení, vrácení do fronty, zrušení – u nevratných akcí s potvrzením dvojím klepnutím.
-- **Odhad doby** pro celou frontu, živé FPS a průběh, živé logy Manageru i každého workeru.
+- **Odhad času** u každé čekající úlohy i pro celou frontu. Učí se z dokončených úloh: jak rychle který worker skutečně převáděl úlohy se stejným kodérem, předvolbou kodéru, filtry, rozlišením a RF (kopírování a pauzy se nepočítají; úlohy brzděné sítí mají malou váhu). Po najetí na štítek ≈ uvidíte workera a z kolika podobných úloh odhad vychází. Monitoring ukazuje, jak přesné odhady byly.
+- Živé FPS a průběh, **živé logy** Manageru i každého workeru v jedné časové ose (v čase vašeho prohlížeče, zachované i po restartu Manageru).
 - **Statistiky**, které přežijí i promazání historie: celková úspora místa a rychlostní profily každého workeru podle rozlišení, kodéru, presetu, RF a datového toku.
 - Souhrn `GET /api/stats` (online workery, běžící / čekající úlohy) pro dashboardy jako Homepage, Homarr nebo Dashy.

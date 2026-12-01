@@ -73,6 +73,7 @@ Počítejte s mnohem nižší rychlostí než u stolního PC: x265 na Raspberry 
   - **NIGHT** – FULL od 22:00 do 6:00, jinak ECO (nebo úsporná jádra).
   - **HYBRID ECO** – jen úsporná jádra u procesorů s P- a E-jádry.
   - **CUSTOM** – výběr konkrétních jader (P-jádra / E-jádra / SMT).
+- **Sloty grafiky** – kolik úloh pro grafiku běží najednou na každé grafické kartě workeru (výchozí 1, 0 = žádné úlohy pro grafiku). Jsou oddělené od slotů procesoru výše – viz [Převod na grafické kartě](encoding.md#převod-na-grafické-kartě-beta).
 - **Upřednostnit 4K** – worker bere nejdřív úlohy ve 4K.
 - **Příjem úloh** – worker s vypnutým příjmem dokončí rozpracované úlohy a nové už nebere. **Zastavit** jeho rozpracované úlohy hned zruší a příjem vypne.
 

@@ -73,6 +73,7 @@ Expect much lower speed than a desktop PC: x265 on a Raspberry Pi 5 encodes 1080
   - **NIGHT** – FULL from 22:00 to 06:00, otherwise ECO (or E-cores).
   - **HYBRID ECO** – only efficiency cores on CPUs with P- and E-cores.
   - **CUSTOM** – choose exact cores (P-cores / E-cores / SMT).
+- **GPU slots** – how many graphics card jobs run at once on each graphics card of the worker (default 1, 0 = no graphics card jobs). They are separate from the CPU slots above – see [Graphics card encoding](encoding.md#graphics-card-encoding-beta).
 - **Prefer 4K** – the worker takes 4K jobs first.
 - **Job intake** – a worker with intake off finishes its running jobs and takes no new ones. **Stop** cancels its running jobs immediately and turns intake off.
 
