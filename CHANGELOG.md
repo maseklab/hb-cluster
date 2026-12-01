@@ -12,10 +12,16 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 ### Changed
 - **Clearer local disk settings of a worker:** *Use local disk* is now *Output to local disk first* (the finished video is written to the worker first and copied to Outputs at the end) and *Local Staging* is *Copy source to local disk*, both with a short explanation. When Smart Pre-Mux is on, a worker without *Output to local disk first* shows that it will not use Pre-Mux.
 - **A job that encodes only part of a film never copies the whole film:** with *Copy source to local disk* on, a job limited to seconds, frames or some chapters now reads just that part from the shared folder instead of copying the whole source first.
+- **Time estimates learn from finished jobs:** every finished job records how fast the worker really encoded it (the encoding itself, without copying and pauses). The queue estimate uses the most similar finished jobs on that worker – same encoder, encoder preset, filters, resolution, RF and power mode – and counts with jobs running at the same time. Jobs slowed down by the network or a disk count very little. A worker that has not encoded a similar job yet is estimated from the other workers (adjusted by how fast it is compared with them); default values are used only without any data. After the update, the finished jobs already in the history are used as a starting point.
+- **Estimate for every waiting job:** a waiting job shows its estimated encoding time (≈); the tooltip says on which worker, how many similar finished jobs the estimate is based on and when the job should start. A dashed badge means a rough estimate. Monitoring shows how accurate the estimates have been.
+- **Live Logs keep their history** after a Manager restart or update: the Manager now also stores worker logs in its data folder and shows the last lines again after it starts.
+- **One timeline in Live Logs:** times from the Manager (a container without `TZ` runs in UTC) and from the workers are shown in your browser's time zone, so lines from all sources are in the right order.
 - **The queue knows how long a partial job is:** a job that encodes only part of a film shows that length (for example *00h 05m of 01h 35m*), and the queue time estimate counts only that part. The estimate also uses the speed of the same encoder – graphics card and CPU speeds are never mixed.
 
 ### Fixed
 - **Speed statistics of partial jobs:** a finished job that encoded only part of a film was counted as the whole film, so its speed (fps) came out many times higher. New jobs are counted correctly and the existing statistics are corrected automatically when the Manager starts.
+- **Queue estimate for 4K films encoded to 1080p:** such a job takes 2 slots, as the Manager counts it; the estimate counted it as 4K (4 slots) and left out workers with 2 slots.
+- **Graphics card test:** a working encoder no longer shows "0.0 fps" – HandBrake does not manage to measure the speed of the short test video.
 - **Video encoder from the queue is never replaced:** a queue that names the video encoder only by its display name (without the short name) was converted with HandBrake's default encoder instead.
 
 ## [2.13.0] - 2026-12-01

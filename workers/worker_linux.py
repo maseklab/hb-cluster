@@ -1373,6 +1373,7 @@ def collect_diagnostics():
         "os": "Linux (Docker)",
         "arch": WORKER_ARCH,
         "host_os": get_docker_host_os(),
+        "tz_off": wc.utc_offset_minutes(),   # časy v logu workeru (kontejner bez TZ = UTC)
         "net": wc.get_worker_network_info(MANAGER_URL),
         "cpu_model": get_cpu_model_name(),
         "is_hybrid_cpu": bool(topo.get("is_hybrid")),

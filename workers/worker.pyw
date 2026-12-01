@@ -6070,6 +6070,7 @@ class HandBrakeWorkerApp:
             "os": WINDOWS_VERSION_LABEL,
             "arch": wc.normalize_cpu_arch(),   # podpora ARM (2.13.0): x64 Python i na Windows ARM hlásí amd64 = nástroje x64
             "cpu_model": WINDOWS_CPU_NAME,
+            "tz_off": wc.utc_offset_minutes() if hasattr(wc, "utc_offset_minutes") else 0,   # časy v logu workeru (2.14)
             "net": wc.get_worker_network_info(self.config.get('server_url', '')),
             "is_hybrid_cpu": bool((self.hybrid_cpu or {}).get("is_hybrid")),
             "e_core_count": int((self.hybrid_cpu or {}).get("e_core_count") or 0),

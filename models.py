@@ -85,7 +85,8 @@ class Job(Base):
     dup_key = Column(String, nullable=True, index=True)
     is_disc_source = Column(Boolean, default=False)
     burned_subs = Column(Integer, default=-1)
-    range_duration_sec = Column(Float, default=-1.0)   # část filmu (s), 0 = celý film, -1 = ještě nespočítáno (2.14)
+    range_duration_sec = Column(Float, default=-1.0)
+    eta_feat = Column(String, nullable=True)        # 2.14: rysy úlohy pro odhad času (pixely, filtry, víc průchodů)   # část filmu (s), 0 = celý film, -1 = ještě nespočítáno (2.14)
 
 
 # Alias pro sjednocený přístup k LPCM atributu
@@ -107,6 +108,34 @@ class WorkerPolicy(Base):
     power_mode = Column(String, default="AUTO")
     custom_cores = Column(String, default="")
     gpu_slots = Column(Integer, default=1)   # úlohy na grafice zároveň na každé grafice (2.14), 0 = grafiku nebere
+
+
+class EncodeSample(Base):
+    """Jedna dokončená úloha pro odhad času převodu (2.14): rychlost workeru s daným kodérem a nastavením."""
+    __tablename__ = "encode_samples"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(Integer, index=True)
+    worker_name = Column(String, index=True)
+    encoder = Column(String, index=True)
+    preset = Column(String, default="")
+    rf = Column(Float, nullable=True)
+    px = Column(Integer, default=0)                 # odhad pixelů výstupního snímku (po ořezu)
+    filters = Column(String, default="")            # zapnuté náročné filtry (nlmeans, deint, …)
+    multipass = Column(Boolean, default=False)
+    dur_sec = Column(Float, default=0.0)            # převáděná délka videa (část filmu nebo celý)
+    enc_sec = Column(Float, default=0.0)            # čistý čas převodu (bez kopírování a pauz)
+    wall_sec = Column(Float, default=0.0)           # celý čas úlohy na workeru (vč. kopírování)
+    src_bytes = Column(BigInteger, default=0)
+    partial = Column(Boolean, default=False)
+    conc = Column(Float, nullable=True)             # průměrný počet souběžných úloh ve stejné řadě (CPU / grafika)
+    util = Column(Float, nullable=True)             # vytížení HandBrake (CPU nebo video kodér grafiky) v %
+    io_bound = Column(Boolean, default=False)       # převod brzdilo něco jiného (síť, disk) – menší váha
+    power_mode = Column(String, default="")
+    threads = Column(Integer, default=0)
+    legacy = Column(Boolean, default=False)         # doplněno z historie (méně přesné)
+    pred_sec = Column(Float, default=-1.0)          # odhad v okamžiku přidělení (přesnost odhadů)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 
 class EncodingStats(Base):

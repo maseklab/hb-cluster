@@ -2898,6 +2898,7 @@ def _get_next_job_locked(
 
                 mc.job_heartbeats[jid] = now_t
                 mc.job_assigned_time[jid] = now_t
+                mc.eta_note_assigned(chosen, worker_name, pol)
                 mc.append_manager_log(
                     mc.T("api_job_assigned_worker", jid, chosen.original_filename, worker_name)
                 )
@@ -3165,6 +3166,8 @@ def update_progress(job_id: int, data: ProgressData):
             st = job.status
             paused_flag = bool(getattr(job, "is_paused", False))
             force_up = (job_id in mc.manual_upload_release_ids)
+            if valid_w and job.worker_name == data.worker_name:
+                mc.eta_note_progress(job, data.worker_name, paused_flag, data.fps_current, data.fps_avg, now_t)
             db.commit()
             return {
                 "success": True,
@@ -3454,6 +3457,9 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     job.dest_path = data.final_dest_path
             mc.populate_job_static_metadata(job, allow_disk_probe=False)
             mc.record_job_to_encoding_stats(db, job)
+            _eta_pol = db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == job.worker_name).first() if job.worker_name else None
+            mc.eta_record_completed_job(db, job, float(data.duration_sec or 0) if data else 0.0,
+                                        getattr(_eta_pol, "power_mode", "") or "")
             mc.note_worker_job_success(job.worker_name or c_name)
             mc.append_manager_log(
                 mc.T("api_job_completed", job_id, job.original_filename, job.worker_name)
@@ -4101,6 +4107,13 @@ def api_v2_get_state(request: Request):
 
         pol_map = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}
         all_names = sorted(set(list(pol_map.keys()) + list(mc.active_workers.keys())))
+        # Odhad času převodu pro každou čekající úlohu a každý online worker, který ji smí převést (2.14)
+        eta_online = {n for n in all_names
+                      if (now_t - (mc.active_workers.get(n) or 0)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
+        try:
+            mc.annotate_queue_eta(sorted_q, q_ser, pol_map, eta_online)
+        except Exception as e:
+            mc.logger.error(f"Error estimating queue times: {e}")
 
         w_list = []
         for w_name in all_names:
@@ -4194,6 +4207,8 @@ def api_v2_get_state(request: Request):
             "server_time": int(now_t),
             "version": mc.MANAGER_VERSION,
             "manager_version": mc.MANAGER_VERSION,
+            "tz_offset_min": mc.utc_offset_minutes(),
+            "eta_accuracy": mc.eta_accuracy_summary(),
             "worker_target_version": mc.WORKER_VERSION,
             "maintenance_mode": mc.AppState.maintenance_mode,
             "output_storage": out_telem,

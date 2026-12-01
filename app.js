@@ -758,21 +758,48 @@ createApp({
         }
         return (h >>> 0).toString(36);
       };
+      // Časy v logu jsou v místním čase toho, kdo je zapsal (Manager v kontejneru bez TZ = UTC, Windows worker = čas PC).
+      // Pro společnou časovou osu se přepočítají na čas tohoto prohlížeče (posuny hlásí Manager a workery, 2.14).
+      const offOf = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+      const mgrOff = offOf(this.state?.tz_offset_min);
+      const wkOff = new Map();
+      for (const w of (this.state?.workers || [])) {
+        const o = offOf(w?.telemetry?.diag?.tz_off);
+        wkOff.set(w.worker_name, o !== null ? o : (w.is_windows ? null : 0));
+      }
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const toEpoch = (date, time, src) => {
+        const [y, mo, d] = date.split('-').map(Number);
+        const [h, mi, se] = time.split(':').map(Number);
+        const off = src === 'MANAGER' ? mgrOff : (wkOff.has(src) ? wkOff.get(src) : null);
+        if (off === null) return new Date(y, mo - 1, d, h, mi, se).getTime();
+        return Date.UTC(y, mo - 1, d, h, mi, se) - off * 60000;
+      };
       const parse = (raw, fallbackSrc) => {
         const s = String(raw || '');
         const m = s.match(re);
-        const ts = m ? (m[1] + ' ' + m[2]) : '';
         const src = m ? m[3].trim() : fallbackSrc;
         const msg = m ? m[4] : s;
+        let ep = 0, time = '', date = '';
+        if (m) {
+          ep = toEpoch(m[1], m[2], src);
+          const dt = new Date(ep);
+          if (Number.isFinite(ep) && !isNaN(dt.getTime())) {
+            time = pad2(dt.getHours()) + ':' + pad2(dt.getMinutes()) + ':' + pad2(dt.getSeconds());
+            date = dt.getFullYear() + '-' + pad2(dt.getMonth() + 1) + '-' + pad2(dt.getDate());
+          } else {
+            ep = 0; time = m[2]; date = m[1];
+          }
+        }
         const lvl = errRe.test(msg) ? 'err' : (warnRe.test(msg) ? 'warn' : 'info');
         const baseKey = fallbackSrc + '-' + hashLine(s) + '-' + s.length;
         const occ = (seenKeys.get(baseKey) || 0) + 1;
         seenKeys.set(baseKey, occ);
-        return { ts, time: m ? m[2] : '', date: m ? m[1] : '', src, msg, lvl, raw: s, key: baseKey + '-' + occ };
+        return { ts: date ? (date + ' ' + time) : '', ep, time, date, src, msg, lvl, raw: s, key: baseKey + '-' + occ };
       };
       const mgr = (this.logsData?.manager_logs || []).map((l) => parse(l, 'MANAGER'));
       const wrk = (this.logsData?.worker_logs || []).map((l) => parse(l, 'W'));
-      return mgr.concat(wrk).map((e, i) => ({ ...e, ord: i })).sort((a, b) => (a.ts === b.ts ? a.ord - b.ord : (a.ts < b.ts ? -1 : 1)));
+      return mgr.concat(wrk).map((e, i) => ({ ...e, ord: i })).sort((a, b) => (a.ep === b.ep ? a.ord - b.ord : a.ep - b.ep));
     },
     // Shrnutí nástrojů a úložiště pro sbalený řádek v Monitoringu
     monToolsSummary() {
@@ -843,6 +870,8 @@ createApp({
           color: 'text-amber-400',
           main: String(an.completed_count || 0),
           sub: `${this.t('mon_encoding_time')} <strong class="text-slate-200">${this.formatSecondsHM(an.total_encoding_sec || 0)}</strong>`
+            + ((this.state.eta_accuracy?.n >= 3 && this.state.eta_accuracy?.median_err_pct != null)
+              ? `<br><span class="text-slate-400">${this.t('mon_eta_acc', Math.round(this.state.eta_accuracy.median_err_pct), this.state.eta_accuracy.n)}</span>` : '')
         }
       ];
     },
@@ -1091,8 +1120,14 @@ createApp({
       return s > 0 ? Math.max(0, (100 - (o / s) * 100)).toFixed(1) : '0.0';
     },
     totalQueueEtaSec() {
+      return this.queueEtaSim.total;
+    },
+    // Simulace fronty (2.14): odhad konce celé fronty i odhad převodu a workeru pro každou čekající úlohu.
+    // Čas převodu na workeru počítá Manager z dokončených úloh (job.eta_w[worker] = [převod, mimo převod, podobných, základ]).
+    queueEtaSim() {
       const queue = (this.state.queue || []).filter(j => j && !j.is_system_job);
-      if (!queue.length) return 0;
+      const simJobs = {};
+      if (!queue.length) return { total: 0, jobs: simJobs };
 
       const profiles = Array.isArray(this.state.analytics?.profiles)
         ? this.state.analytics.profiles
@@ -1165,7 +1200,13 @@ createApp({
         return 5400;
       };
 
-      const estimateFullEncodeSec = (job, workerName) => {
+      const etaOf = (job, workerName) => {
+        const ew = job?.eta_w && workerName ? job.eta_w[workerName] : null;
+        return (Array.isArray(ew) && Number(ew[0]) > 0) ? ew : null;
+      };
+      const estimateFullEncodeSec = (job, workerName, withOverhead = true) => {
+        const ew = etaOf(job, workerName);
+        if (ew) return Number(ew[0]) + (withOverhead ? Number(ew[1] || 0) : 0);
         const durSec = estimateVideoDurationSec(job);
         const fps = Math.max(0.25, estimateFps(job, workerName));
         return Math.round((durSec * 24.0) / fps);
@@ -1192,7 +1233,7 @@ createApp({
         }
         if (st === 'STAGING' || st === 'PREMUX') {
           const transferRem = estimateTransferRemSec(job, 85.0);
-          const encodeSec = estimateFullEncodeSec(job, job?.worker_name);
+          const encodeSec = estimateFullEncodeSec(job, job?.worker_name, false);
           return transferRem + encodeSec;
         }
         if (st === 'COPYING') {
@@ -1201,11 +1242,11 @@ createApp({
         return 0;
       };
 
+      // Váha úlohy ve slotech podle výstupního rozlišení – stejně jako Manager (get_job_weight): 4K→1080p zabírá 2 sloty
       const jobWeight = (job) => {
-        const rIn = normResBucket(job?.res_in);
         const rOut = normResBucket(job?.res_out || job?.res_in);
-        if (rIn === '4K' || rOut === '4K') return 4;
-        if (rIn === '1080p' || rOut === '1080p') return 2;
+        if (rOut === '4K') return 4;
+        if (rOut === '1080p') return 2;
         return 1;
       };
 
@@ -1272,7 +1313,7 @@ createApp({
           for (const j of waitingJobs) {
             serialSec += estimateFullEncodeSec(j, '');
           }
-          return Math.round(serialSec);
+          return { total: Math.round(serialSec), jobs: simJobs };
         }
         for (const j of waitingJobs) {
           const allEntries = Array.from(workerSlotsMap.values());
@@ -1288,10 +1329,14 @@ createApp({
               const w4k = jobWeight(j) >= 4;
               if ((capW === '1080p' && w4k) || ((capW === 'sd' || capW === '720p') && jobWeight(j) > 1) || (capW === '4k' && !w4k)) continue;
               const picked = pickEarliestSlots(lanes, 1);
-              const finishAt = picked.availAt + estimateFullEncodeSec(j, entry.worker.worker_name);
-              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt };
+              const durW = estimateFullEncodeSec(j, entry.worker.worker_name);
+              const finishAt = picked.availAt + durW;
+              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt, durW, start: picked.availAt, w: entry.worker.worker_name };
             }
-            if (best) best.lanes[best.idx] = best.finishAt;
+            if (best) {
+              best.lanes[best.idx] = best.finishAt;
+              simJobs[j.id] = { sec: best.durW, start: best.start, worker: best.w, eta: etaOf(j, best.w) };
+            }
             continue;
           }
           const eligible = allEntries.filter(e => workerCanTakeJob(e.worker, j));
@@ -1302,6 +1347,7 @@ createApp({
           let bestPicked = null;
           let bestAvailAt = Infinity;
           let bestFinishAt = Infinity;
+          let bestDur = 0;
 
           for (const entry of candidates) {
             const jobDurOnWorker = estimateFullEncodeSec(j, entry.worker.worker_name);
@@ -1313,10 +1359,13 @@ createApp({
               bestFinishAt = finishAt;
               bestEntry = entry;
               bestPicked = picked;
+              bestDur = jobDurOnWorker;
             }
           }
           if (bestEntry && bestPicked) {
             for (const idx of bestPicked.idxs) bestEntry.slots[idx] = bestFinishAt;
+            const bw = bestEntry.worker.worker_name;
+            simJobs[j.id] = { sec: bestDur, start: bestAvailAt, worker: bw, eta: etaOf(j, bw) };
           }
         }
       }
@@ -1330,7 +1379,7 @@ createApp({
           for (const tSec of lanes) if (tSec > maxCompletionSec) maxCompletionSec = tSec;
         }
       }
-      return Math.round(maxCompletionSec);
+      return { total: Math.round(maxCompletionSec), jobs: simJobs };
     },
     generatedWinInstallPsCmd() {
       const m = this.addWorkerModal || {};
@@ -2434,6 +2483,29 @@ createApp({
       }
     },
     // Úloha jen na část filmu (2.14): délka té části, celý film v popisku
+    // Odhad převodu čekající úlohy ze simulace fronty (2.14)
+    jobEtaInfo(job) {
+      if (!job || job.status !== 'WAITING' || !this.showQueueEta) return null;
+      const r = this.queueEtaSim.jobs[job.id];
+      return (r && r.sec > 0) ? r : null;
+    },
+    jobEtaCls(job) {
+      const r = this.jobEtaInfo(job);
+      return (r && r.eta && Number(r.eta[3]) >= 2) ? 'border-amber-700 text-amber-200' : 'border-dashed border-slate-600 text-slate-400';
+    },
+    jobEtaTip(job) {
+      const r = this.jobEtaInfo(job);
+      if (!r) return '';
+      const n = r.eta ? Number(r.eta[2] || 0) : 0;
+      const basis = r.eta ? Number(r.eta[3] || 0) : 0;
+      const why = basis >= 2 ? this.t(n >= 3 ? 'q_eta_basis_many' : 'q_eta_basis_few', n)
+        : (basis === 1 ? this.t('q_eta_basis_others') : this.t('q_eta_basis_none'));
+      const ovh = r.eta ? Number(r.eta[1] || 0) : 0;
+      let tip = this.t('q_eta_tip', this.formatSecondsHM(r.sec), r.worker) + ' ' + why;
+      if (ovh > 60) tip += ' ' + this.t('q_eta_tip_copy', this.formatSecondsHM(ovh));
+      if (r.start > 60) tip += ' ' + this.t('q_eta_tip_start', this.formatSecondsHM(r.start));
+      return tip;
+    },
     jobDurLabel(job) {
       const d = Number(job?.video_duration_sec || 0);
       const f = Number(job?.source_duration_sec || 0);
@@ -2495,7 +2567,7 @@ createApp({
       if (!e) return '';
       if (!e.ok) return this.t('wrk_gpu_enc_fail_tip', e.label || e.id, e.id, e.why || '?');
       if (e.blocked_s > 0) return this.t('wrk_gpu_enc_blocked_tip', e.id, Math.ceil(e.blocked_s / 60));
-      return e.fps != null ? this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id, e.fps) : this.t('wrk_gpu_enc_ok_tip_nofps', e.label || e.id, e.id);
+      return Number(e.fps) > 0 ? this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id, e.fps) : this.t('wrk_gpu_enc_ok_tip_nofps', e.label || e.id, e.id);
     },
     workerGpuGroups(w) {
       const g = w?.gpu;

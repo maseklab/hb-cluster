@@ -6998,6 +6998,14 @@ _GPU_FAIL_RE = re.compile(r"(error|fail|unsupported|not supported|cannot|can't|c
 _HB_LOG_TS_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*")
 
 
+def utc_offset_minutes() -> int:
+    """Posun místního času workeru proti UTC v minutách (časy v jeho logu) – web podle něj sjednotí časovou osu logů."""
+    try:
+        return int(round(float(time.localtime().tm_gmtoff or 0) / 60.0))
+    except Exception:
+        return 0
+
+
 def gpu_vendor_of_encoder(enc) -> str:
     """nvidia / intel / amd podle krátkého názvu kodéru HandBrake (nvenc_*, qsv_*, vce_*), jinak ""."""
     e = str(enc or "").strip().lower()
@@ -7244,8 +7252,11 @@ def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe
     m_fps = re.search(r"average encoding speed for job is\s+([\d.]+)\s*fps", log_txt)
     res = {"ok": True, "s": secs}
     if m_fps:
+        # U krátkého zkušebního videa HandBrake rychlost často nestihne spočítat (0.0) – nulu nehlásit
         try:
-            res["fps"] = round(float(m_fps.group(1)), 1)
+            fps_v = round(float(m_fps.group(1)), 1)
+            if fps_v > 0:
+                res["fps"] = fps_v
         except ValueError:
             pass
     return res
@@ -7430,7 +7441,10 @@ class GpuProbe:
                 r = self.probe_fn(hb, enc, sample, work, fp)
                 res["encoders"][enc] = r
                 if r.get("ok"):
-                    self.log_fn(T('w_gpu_probe_item_ok', enc, r.get("fps", "?")))
+                    if r.get("fps"):
+                        self.log_fn(T('w_gpu_probe_item_ok', enc, r.get("fps")))
+                    else:
+                        self.log_fn(T('w_gpu_probe_item_ok_nofps', enc))
                 else:
                     self.log_fn(T('w_gpu_probe_item_fail', enc, r.get("why", "?")))
         finally:
