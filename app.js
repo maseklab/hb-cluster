@@ -61,6 +61,27 @@ function favGlyphRow(txt, inkH, sw, gapPx, fill, scaleX = 1.0) {
 const HB_GPU_DEVICES = ['nvidia', 'intel', 'amd'];
 const HB_ENC_DEVICE_ORDER = ['cpu', 'gpu', 'nvidia', 'intel', 'amd', 'mf', 'apple'];
 const HB_ENC_DEVICE_LABELS = { cpu: 'CPU', nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD', mf: 'MediaFoundation', apple: 'Apple' };
+// Loga výrobců: skutečný obrys cesty v SVG_ICONS (nápisy Intel / AMD / Arm mají ve čtverci 24×24 hodně prázdna).
+// Změří se jednou v prohlížeči, takže sedí i na logo, které někdo vymění; když měření selže, bere se celý čtverec.
+const _brandLogoBoxes = {};
+function brandLogoBox(key) {
+  if (Object.prototype.hasOwnProperty.call(_brandLogoBoxes, key)) return _brandLogoBoxes[key];
+  let box = null;
+  try {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('style', 'position:absolute;left:-9999px;top:0;width:24px;height:24px;visibility:hidden;pointer-events:none');
+    svg.innerHTML = SVG_ICONS[key] || '';
+    document.body.appendChild(svg);
+    const r = svg.getBBox();
+    svg.remove();
+    if (r && r.width > 0.5 && r.height > 0.5) box = { x: r.x, y: r.y, w: r.width, h: r.height };
+  } catch (e) {
+    box = null;
+  }
+  _brandLogoBoxes[key] = box;
+  return box;
+}
 
 // Volitelná loga výrobců na kartě workeru (štítky Procesor / Grafika): 'brand-intel', 'brand-amd', 'brand-nvidia', 'brand-arm'.
 // Vložte cestu SVG o rozměru 24×24 s fill="currentColor" stroke="none" (stejně jako 'windows'); bez nich štítek ukáže jen název.
@@ -239,7 +260,8 @@ createApp({
       isFileDragging: false,
       dragDepth: 0,
       selectedIds: [],
-      lastCheckedIdx: null,
+      lastCheckedId: null,
+      lastHistoryCheckedId: null,
       selectedHistoryIds: [],
       busyJobs: {},
       confirmingMap: {},
@@ -3080,11 +3102,40 @@ createApp({
     jobEncTip(j) {
       return this.t('q_enc_tip', j?.enc_label || j?.video_encoder || this.encDevLabel(this.jobEncDevice(j)));
     },
-    // Úloha pro grafiku, kterou teď nepřevede žádný připojený worker s příjmem úloh (nikdo kodér neověřil testem grafiky)
-    jobEncNobody(j) {
+    // Kodér bez závorky s knihovnou („H.265 10-bit (NVEnc)“ → „H.265 10-bit“) – kde převádí, říká štítek CPU / NVIDIA / Intel / AMD vedle
+    jobEncShort(j) {
+      return String(j?.enc_label || '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+    },
+    // Úloha pro grafiku, kterou teď nikdo nepřevede (kodér chybí v hw_encoders_ready): proč a kdo by ji vzal.
+    // null = je kdo ji převede; jinak štítek: kodér žádný worker neověřil (červeně), nebo ho umí worker, který teď nemůže
+    // (spí – fialově jako na kartě workeru; offline, vypnutý příjem, 0 slotů grafiky, kodér pozastavený – oranžově).
+    jobEncWait(j) {
       const dev = this.jobEncDevice(j);
-      if (!j || j.status !== 'WAITING' || !dev || dev === 'cpu') return false;
-      return !(this.state.hw_encoders_ready || []).includes(j.enc_id || j.video_encoder);
+      if (!j || j.status !== 'WAITING' || !dev || dev === 'cpu') return null;
+      const enc = j.enc_id || j.video_encoder;
+      if ((this.state.hw_encoders_ready || []).includes(enc)) return null;
+      const devLabel = this.encDevLabel(dev);
+      const encLabel = j.enc_label || enc;
+      const why = (w) => {
+        if (!w.is_online) return this.workerStatusInfo(w).sleeping ? 'sleep' : 'offline';
+        if (!w.is_enabled) return 'intake';
+        if (this.gpuSlotsFor(w, dev) <= 0) return 'slots';
+        const e = (w.gpu?.encoders || []).find(x => x.id === enc);
+        if (e && Number(e.blocked_s || 0) > 0) return 'paused';
+        return 'other';
+      };
+      const able = (this.state.workers || []).filter(w => (w.hw_encoders || []).includes(enc))
+        .map(w => ({ name: w.worker_name, why: why(w) }));
+      if (!able.length) {
+        return { text: this.t('q_enc_nobody', devLabel), tip: this.t('q_enc_nobody_tip', encLabel),
+                 cls: 'bg-rose-950 border-rose-700 text-rose-200' };
+      }
+      const one = able.length === 1 ? able[0] : null;
+      return {
+        text: one ? this.t('q_enc_one_' + one.why, one.name) : this.t('q_enc_unavail', devLabel),
+        tip: [this.t('q_enc_unavail_tip', encLabel), ...able.map(a => `• ${a.name}: ${this.t('q_enc_why_' + a.why)}`)].join('\n'),
+        cls: one && one.why === 'sleep' ? 'bg-indigo-950 border-indigo-700 text-indigo-200' : 'bg-amber-950 border-amber-700 text-amber-200',
+      };
     },
     focusWorkerCard(workerName) {
       if (!workerName) return;
@@ -4079,18 +4130,33 @@ createApp({
       }
       this.pausePollingUntil = 0; this.fetchState(true);
     },
+    // Zaškrtávátka ve frontě i v Dokončených: Shift + kliknutí dá celému úseku od posledního kliknutí stav kliknutého řádku
+    // (zaškrtnutí zaškrtne celý úsek, odškrtnutí odškrtne). Poslední kliknutí se pamatuje podle ID, takže úsek sedí i po
+    // obnovení seznamu; když řádek v seznamu už není (jiná stránka, filtr), je to obyčejné kliknutí.
+    rangeSelect(list, selected, lastId, id, ev) {
+      const on = !selected.includes(id);
+      const ids = (list || []).map(x => x.id);
+      const a = lastId == null ? -1 : ids.indexOf(lastId);
+      const b = ids.indexOf(id);
+      const set = new Set(selected);
+      if (ev && ev.shiftKey && a >= 0 && b >= 0) {
+        ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(x => (on ? set.add(x) : set.delete(x)));
+        try { window.getSelection()?.removeAllRanges(); } catch (e) { /* bez výběru textu */ }
+      } else if (on) {
+        set.add(id);
+      } else {
+        set.delete(id);
+      }
+      return Array.from(set);
+    },
     toggleSelectJob(jid, idx, ev) {
       const visibleList = this.activeTab === 'queue' ? this.paginatedOtherJobs : this.otherJobs;
-      if (ev.shiftKey && this.lastCheckedIdx !== null) {
-        const a = Math.min(this.lastCheckedIdx, idx); const b = Math.max(this.lastCheckedIdx, idx);
-        const set = new Set(this.selectedIds);
-        visibleList.slice(a, b + 1).forEach(j => set.add(j.id));
-        this.selectedIds = Array.from(set);
-      } else {
-        if (this.selectedIds.includes(jid)) this.selectedIds = this.selectedIds.filter(x => x !== jid);
-        else this.selectedIds.push(jid);
-      }
-      this.lastCheckedIdx = idx;
+      this.selectedIds = this.rangeSelect(visibleList, this.selectedIds, this.lastCheckedId, jid, ev);
+      this.lastCheckedId = jid;
+    },
+    toggleSelectHistory(hid, ev) {
+      this.selectedHistoryIds = this.rangeSelect(this.paginatedHistory, this.selectedHistoryIds, this.lastHistoryCheckedId, hid, ev);
+      this.lastHistoryCheckedId = hid;
     },
     selectAllVisibleWaiting() {
       const visibleList = this.activeTab === 'queue' ? this.paginatedOtherJobs : this.otherJobs;
@@ -4408,9 +4474,26 @@ createApp({
       return m ? `${m} · ${this.t('wrk_threads_n', thr)}` : this.t('wrk_threads_n', thr);
     },
     // Logo výrobce do štítku, jen když je v SVG_ICONS vložené ('brand-intel' …); jinak '' a štítek ukáže jen název
-    brandIco(vendor, sizeCls = 'w-3 h-3') {
+    // Ořízne se na obrys a kreslí v pevné výšce, šířka podle tvaru: nápis (Intel, AMD, Arm) 12 px, značka (oko NVIDIA) 15 px.
+    brandIco(vendor) {
+      const v = String(vendor || '').toLowerCase();
+      const k = 'brand-' + v;
+      if (!SVG_ICONS[k]) return '';
+      const b = brandLogoBox(k) || { x: 0, y: 0, w: 24, h: 24 };
+      const pad = 0.25;
+      const vw = b.w + 2 * pad, vh = b.h + 2 * pad;
+      const hPx = b.w / b.h >= 2 ? 12 : 15;
+      const wPx = Math.max(hPx, Math.round(hPx * vw / vh));
+      const name = HB_ENC_DEVICE_LABELS[v] || (v === 'arm' ? 'Arm' : String(vendor || ''));
+      const vb = [b.x - pad, b.y - pad, vw, vh].map(n => +n.toFixed(2)).join(' ');
+      return `<svg role="img" aria-label="${name}" style="height:${hPx}px;width:${wPx}px" fill="none" stroke="currentColor" stroke-width="2" viewBox="${vb}">${SVG_ICONS[k]}</svg>`;
+    },
+    // Logo je nápis (Intel, AMD, Arm) → štítek ukáže jen logo; u značky (NVIDIA) zůstane i název
+    brandIsWordmark(vendor) {
       const k = 'brand-' + String(vendor || '').toLowerCase();
-      return SVG_ICONS[k] ? this.ico(k, sizeCls) : '';
+      if (!SVG_ICONS[k]) return false;
+      const b = brandLogoBox(k);
+      return !!b && b.w / b.h >= 2;
     },
     // Grafika: název karty bez jména výrobce (výrobce ukazuje štítek vedle)
     gpuModelShort(g) {
