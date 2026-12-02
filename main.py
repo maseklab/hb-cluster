@@ -3570,8 +3570,10 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 err_code = data.error_code if (data and data.error_code) else "ERR_HB_FAILED"
                 raw_det = data.error_detail if (data and data.error_detail) else ""
                 err_det = f"[{w_name}] {raw_det}".strip() if w_name else raw_det
-                # Převod na grafice selhal: kodér se tomuto workeru na chvíli pozastaví, úloha zkusí jiného (2.14)
-                if err_code == "ERR_HB_FAILED" and w_name:
+                # Převod na grafice selhal: kodér se tomuto workeru na chvíli pozastaví, úloha zkusí jiného (2.14).
+                # Neprošlá kontrola výstupu (jiná délka / stopy, než úloha čeká) není chyba kodéru – nepozastavovat.
+                audit_fail = any(m in raw_det for m in ("[AUDIT STOP", "[STREAM AUDIT"))
+                if err_code == "ERR_HB_FAILED" and w_name and not audit_fail:
                     mc.note_gpu_job_failure(w_name, job)
                 if job.attempt_count >= 3:
                     job.status = "ERROR"

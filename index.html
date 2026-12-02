@@ -381,7 +381,7 @@ Core UI Architecture:
                   class="group text-xs px-2 sm:px-3 py-1.5 rounded-lg transition-all flex items-center justify-center cursor-pointer shadow">
             <span class="ico-box" v-html="ico(allActiveFrozen ? 'play-circle' : 'pause-circle', 'w-4 h-4')"></span>
             <span class="hidden sm:inline font-mono font-black ml-1.5">({{ allActiveFrozen ? totalFrozenActiveCount : totalActiveCount }})</span>
-            <span :class="(allActiveFrozen || totalFrozenActiveCount > 0) ? 'is-confirm' : ''" class="bulk-stop-expand font-sans">
+            <span class="bulk-stop-expand font-sans">
               {{ allActiveFrozen ? t('unfreeze_running') : t('freeze_running') }}
             </span>
           </button>
@@ -392,7 +392,7 @@ Core UI Architecture:
                   class="group text-xs px-2 sm:px-3 py-1.5 rounded-lg transition-all flex items-center justify-center cursor-pointer shadow">
             <span class="ico-box" v-html="ico(isClusterIntakeActive ? 'gate-open' : 'gate-closed', 'w-4 h-4')"></span>
             <span v-if="state.workers && state.workers.length > 0" class="hidden sm:inline font-mono font-black ml-1.5">({{ enabledWorkersCount }}/{{ state.workers.length }})</span>
-            <span :class="!isClusterIntakeActive ? 'is-confirm' : ''" class="bulk-stop-expand font-sans">
+            <span class="bulk-stop-expand font-sans">
               {{ !isClusterIntakeActive ? t('accept_workers') : t('drain_workers') }}
             </span>
           </button>
