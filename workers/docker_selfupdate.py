@@ -15,7 +15,6 @@
 import os
 import re
 import json
-import shutil
 import copy
 import time
 import socket
@@ -845,7 +844,7 @@ def run_image_selftest(image_ref: str, cmd: list, env: list = None, timeout: flo
 
 
 _HELPER_SCRIPT = r'''
-import io, os, json, time, shutil, socket, tarfile, http.client, urllib.parse
+import io, os, json, time, socket, tarfile, http.client, urllib.parse
 
 class UConn(http.client.HTTPConnection):
     def __init__(self, timeout=180):
@@ -871,62 +870,6 @@ def req(m, p, b=None):
         return r.status, d
     except Exception as e:
         return 0, str(e)
-    finally:
-        c.close()
-
-def migrate_job_temp(old_cid, src_path, dst_cnt_temp="/data/temp"):
-    c = UConn(timeout=1800)
-    try:
-        c.request("GET", f"/containers/{old_cid}/archive?path={q(src_path)}", headers={"Host": "localhost"})
-        r = c.getresponse()
-        if r.status != 200:
-            print(f"[hb-self-updater] temp archive HTTP {r.status}, skipping migration", flush=True)
-            return True
-        copied = 0
-        touched_meta = []
-        with tarfile.open(fileobj=r, mode="r|") as tf:
-            for mem in tf:
-                rel_raw = str(mem.name or "").lstrip("./")
-                if "/" not in rel_raw:
-                    continue
-                _, sub = rel_raw.split("/", 1)
-                sub = sub.lstrip("/")
-                if not sub or not sub.startswith("job_"):
-                    continue
-                parts = [p for p in sub.split("/") if p and p != "."]
-                if not parts or any(p == ".." for p in parts):
-                    continue
-                dst_root = "/mnt_hb_data/temp" if os.path.isdir("/mnt_hb_data") else "/mnt_hb_temp"
-                dst_p = os.path.join(dst_root, *parts)
-                if mem.isdir():
-                    os.makedirs(dst_p, exist_ok=True)
-                elif mem.isreg():
-                    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
-                    sf = tf.extractfile(mem)
-                    if sf is not None:
-                        with sf, open(dst_p, "wb") as wf:
-                            shutil.copyfileobj(sf, wf, length=1024 * 1024)
-                        copied += 1
-                        if parts[-1] == "held_job_meta.json":
-                            touched_meta.append((parts[0], dst_p))
-        for j_folder, mp in touched_meta:
-            try:
-                with open(mp, "r", encoding="utf-8") as rf:
-                    md = json.load(rf)
-                if isinstance(md, dict):
-                    new_jdir = dst_cnt_temp.rstrip("/") + "/" + j_folder
-                    md["job_temp_dir"] = new_jdir
-                    if md.get("w_dest"):
-                        md["w_dest"] = new_jdir + "/" + os.path.basename(str(md["w_dest"]))
-                    with open(mp, "w", encoding="utf-8") as wf:
-                        json.dump(md, wf, indent=2)
-            except Exception:
-                pass
-        print(f"[hb-self-updater] migrated {copied} file(s) from {src_path} to {dst_cnt_temp}", flush=True)
-        return True
-    except Exception as e:
-        print(f"[hb-self-updater] temp migration failed: {e}", flush=True)
-        return False
     finally:
         c.close()
 
@@ -1052,9 +995,6 @@ name = os.environ.get("HB_CONTAINER_NAME", "")
 spec = json.loads(os.environ["HB_CREATE_SPEC"])
 extra = json.loads(os.environ.get("HB_EXTRA_NETWORKS") or "{}")
 stop_t = int(os.environ.get("HB_STOP_TIMEOUT") or "30")
-mig_src = os.environ.get("HB_MIGRATE_TEMP_SRC", "").strip()
-mig_dst = os.environ.get("HB_MIGRATE_TEMP_DST", "/data/temp").strip() or "/data/temp"
-cleanup_vols = [v.strip() for v in (os.environ.get("HB_CLEANUP_VOLUMES") or "").split(",") if v.strip()]
 role = os.environ.get("HB_ROLE", "worker")
 verify_s = int(os.environ.get("HB_VERIFY_TIMEOUT") or "60")
 old_img = os.environ.get("HB_OLD_IMAGE_ID", "")
@@ -1064,38 +1004,35 @@ ready_file = os.environ.get("HB_READY_FILE") or "/tmp/hb_worker_ready"
 check_url = os.environ.get("HB_CHECK_URL") or "http://127.0.0.1:8383/api/update/version"
 print(f"[hb-self-updater] stopping {name or old_id[:12]} ...", flush=True)
 req("POST", f"/containers/{old_id}/stop?t={stop_t}")
-mig_ok = migrate_job_temp(old_id, mig_src, mig_dst) if mig_src else True
+# 2.14.0-dev.14 (8.23 D1): přesun /temp/job_* do /data/temp a mazání svazků hb_temp_* (stav z 2.11.4) zrušen –
+# u vlastní Temp vznikaly kopie hotových převodů, které nový kontejner nepoužil ani neuklidil.
 renamed = False
 st, body, new_id, ok = 0, "", None, False
 fail = None
-if mig_ok:
-    if name:
-        st, _ = req("POST", f"/containers/{old_id}/rename?name={q(name + '-hbold-' + str(int(time.time())))}")
-        renamed = st in (200, 204)
-    if name and not renamed:
-        fail = {"ok": False, "stage": "rename", "reason": f"Could not rename old container '{name}' (HTTP {st})", "log_tail": []}
-        print(f"[hb-self-updater] rename failed (HTTP {st}) -> rollback", flush=True)
-    else:
-        qn = f"?name={q(name)}" if (name and renamed) else ""
-        st, body = req("POST", f"/containers/create{qn}", spec)
-        if st in (200, 201):
-            new_id = jload(body).get("Id")
-        if new_id:
-            for net_name, ep in extra.items():
-                req("POST", f"/networks/{q(net_name)}/connect", {"Container": new_id, "EndpointConfig": ep or {}})
-            st2, body2 = req("POST", f"/containers/{new_id}/start")
-            ok = st2 in (204, 304)
-            if not ok:
-                st, body = st2, body2
+if name:
+    st, _ = req("POST", f"/containers/{old_id}/rename?name={q(name + '-hbold-' + str(int(time.time())))}")
+    renamed = st in (200, 204)
+if name and not renamed:
+    fail = {"ok": False, "stage": "rename", "reason": f"Could not rename old container '{name}' (HTTP {st})", "log_tail": []}
+    print(f"[hb-self-updater] rename failed (HTTP {st}) -> rollback", flush=True)
+else:
+    qn = f"?name={q(name)}" if (name and renamed) else ""
+    st, body = req("POST", f"/containers/create{qn}", spec)
+    if st in (200, 201):
+        new_id = jload(body).get("Id")
+    if new_id:
+        for net_name, ep in extra.items():
+            req("POST", f"/networks/{q(net_name)}/connect", {"Container": new_id, "EndpointConfig": ep or {}})
+        st2, body2 = req("POST", f"/containers/{new_id}/start")
+        ok = st2 in (204, 304)
+        if not ok:
+            st, body = st2, body2
 if ok:
     print(f"[hb-self-updater] new container {new_id[:12]} started, verifying (max {verify_s} s) ...", flush=True)
     good, why = verify(new_id)
     if good:
         print(f"[hb-self-updater] new container verified ({why}), removing old {old_id[:12]}", flush=True)
         req("DELETE", f"/containers/{old_id}?force=true")
-        for vn in cleanup_vols:
-            vst, _ = req("DELETE", f"/volumes/{q(vn)}")
-            print(f"[hb-self-updater] removed legacy volume {vn} (HTTP {vst})", flush=True)
         remove_old_image(new_id)
     else:
         tail = log_tail(new_id)
@@ -1107,8 +1044,8 @@ if ok:
         ok = False
 if not ok:
     if fail is None:
-        fail = {"ok": False, "stage": "create" if mig_ok else "migrate", "reason": f"HTTP {st}: {str(body)[:300]}", "log_tail": []}
-        print(f"[hb-self-updater] create/start/migration failed (HTTP {st}: {str(body)[:300]}) -> rollback", flush=True)
+        fail = {"ok": False, "stage": "create", "reason": f"HTTP {st}: {str(body)[:300]}", "log_tail": []}
+        print(f"[hb-self-updater] create/start failed (HTTP {st}: {str(body)[:300]}) -> rollback", flush=True)
     if new_id:
         req("DELETE", f"/containers/{new_id}?force=true")
     if renamed:
@@ -1200,119 +1137,6 @@ def trigger_self_recreate(target_image: str, log_fn=None, user_agent: str = "HB-
         or "hb-worker" in target_ref.lower()
         or any(e.startswith("WORKER_NAME=") for e in orig_env)
     )
-    migrate_temp_src = ""
-    migrate_temp_dst = "/data/temp"
-    helper_binds = []
-    cleanup_volumes = []
-
-    if is_worker_container:
-        safe_cname = re.sub(r"[^a-zA-Z0-9_.-]+", "_", c_name or short_id).strip("._-") or short_id
-        legacy_vol_Set = {f"hb_temp_{safe_cname}"}
-
-        def _extract_bind_src_dst(bind_str: str):
-            pts = str(bind_str or "").split(":")
-            if len(pts) < 2:
-                return "", ""
-            last_seg = pts[-1].strip()
-            dst = pts[-2] if (len(pts) >= 3 and not last_seg.startswith("/")) else last_seg
-            src = ":".join(pts[:-2]) if (len(pts) >= 3 and not last_seg.startswith("/")) else ":".join(pts[:-1])
-            return src.strip(), (dst.strip().rstrip("/") or "/")
-
-        # 1. Odebrat staré hb_temp_* svazky z HostConfig.Binds a HostConfig.Mounts nového kontejneru
-        orig_binds = list(host_cfg.get("Binds") or [])
-        cleaned_binds = []
-        for b in orig_binds:
-            b_src, b_dst = _extract_bind_src_dst(b)
-            if b_src.startswith("hb_temp_"):
-                legacy_vol_Set.add(b_src)
-                continue
-            cleaned_binds.append(b)
-        if orig_binds or cleaned_binds:
-            host_cfg["Binds"] = cleaned_binds
-
-        if isinstance(host_cfg.get("Mounts"), list):
-            cleaned_mounts = []
-            for m in host_cfg["Mounts"]:
-                if isinstance(m, dict) and str(m.get("Source") or "").startswith("hb_temp_"):
-                    legacy_vol_Set.add(str(m.get("Source")))
-                    continue
-                cleaned_mounts.append(m)
-            host_cfg["Mounts"] = cleaned_mounts
-
-        data_host_src = ""
-        data_cnt_dst = "/data"
-        for m in (info.get("Mounts") or []):
-            if not isinstance(m, dict):
-                continue
-            m_dst = str(m.get("Destination") or "").rstrip("/")
-            m_name = str(m.get("Name") or "")
-            m_src = str(m.get("Source") or "")
-            if m_name.startswith("hb_temp_"):
-                legacy_vol_Set.add(m_name)
-            if m_dst in ("/data", "/app/data"):
-                data_cnt_dst = m_dst
-                data_host_src = m_name if (str(m.get("Type") or "") == "volume" and m_name) else m_src
-
-        if not data_host_src:
-            for b in cleaned_binds:
-                b_src, b_dst = _extract_bind_src_dst(b)
-                if b_dst in ("/data", "/app/data") and b_src:
-                    data_cnt_dst = b_dst
-                    data_host_src = b_src
-                    break
-
-        cleanup_volumes = sorted(legacy_vol_Set)
-        migrate_temp_dst = f"{data_cnt_dst}/temp"
-
-        # 2. Pokud jsou ve starém /temp držené úlohy job_*, migrovat je do /data/temp
-        try:
-            if os.path.isdir("/temp") and os.path.abspath("/temp") != os.path.abspath(migrate_temp_dst):
-                has_jobs_in_temp = any(
-                    n.startswith("job_") and os.path.isdir(os.path.join("/temp", n))
-                    for n in os.listdir("/temp")
-                )
-                if has_jobs_in_temp:
-                    copied_locally = False
-                    if os.path.isdir(data_cnt_dst):
-                        os.makedirs(migrate_temp_dst, exist_ok=True)
-                        for n in os.listdir("/temp"):
-                            s_p = os.path.join("/temp", n)
-                            d_p = os.path.join(migrate_temp_dst, n)
-                            if n.startswith("job_") and os.path.isdir(s_p) and not os.path.exists(d_p):
-                                shutil.copytree(s_p, d_p)
-                                mp = os.path.join(d_p, "held_job_meta.json")
-                                if os.path.isfile(mp):
-                                    try:
-                                        with open(mp, "r", encoding="utf-8") as rf:
-                                            md = json.load(rf)
-                                        if isinstance(md, dict):
-                                            md["job_temp_dir"] = d_p
-                                            if md.get("w_dest"):
-                                                md["w_dest"] = os.path.join(d_p, os.path.basename(str(md["w_dest"])))
-                                            with open(mp, "w", encoding="utf-8") as wf:
-                                                json.dump(md, wf, indent=2)
-                                    except Exception:
-                                        pass
-                        copied_locally = True
-                    if not copied_locally and data_host_src:
-                        migrate_temp_src = "/temp"
-                        if data_host_src.startswith("/"):
-                            helper_binds.append(f"{data_host_src.rstrip('/')}/temp:/mnt_hb_temp")
-                        else:
-                            # Docker named volume: připojit do /mnt_hb_data a rozbalit do /mnt_hb_data/temp
-                            helper_binds.append(f"{data_host_src}:/mnt_hb_data")
-                    if not migrate_temp_src and not copied_locally:
-                        # Držené úlohy nemáme kam bezpečně přesunout -> starý svazek NESMAZAT.
-                        cleanup_volumes = []
-                        _log("[SELF-UPDATE] Held job_* folders in /temp could not be migrated (no /data mount) - legacy volumes are kept.")
-                    else:
-                        _log(f"[SELF-UPDATE] Migrating held job_* folders from /temp to {migrate_temp_dst} and scheduling cleanup of {', '.join(cleanup_volumes)}.")
-        except Exception as mig_e:
-            # Migrace selhala -> žádné mazání starých svazků, jinak by se ztratily hotové převody.
-            cleanup_volumes = []
-            migrate_temp_src = ""
-            _log(f"[SELF-UPDATE] Migration of held jobs from /temp failed ({mig_e}) - legacy volumes are kept.")
-
     create_spec["HostConfig"] = host_cfg
 
     # O1: novou verzi nejdřív zkusmo načíst v dočasném kontejneru – když se nenačte, nic se nezastaví ani nepřetvoří.
@@ -1369,9 +1193,6 @@ def trigger_self_recreate(target_image: str, log_fn=None, user_agent: str = "HB-
             f"HB_CREATE_SPEC={json.dumps(create_spec)}",
             f"HB_EXTRA_NETWORKS={json.dumps(extra_networks)}",
             f"HB_STOP_TIMEOUT={int(stop_timeout)}",
-            f"HB_MIGRATE_TEMP_SRC={migrate_temp_src}",
-            f"HB_MIGRATE_TEMP_DST={migrate_temp_dst}",
-            f"HB_CLEANUP_VOLUMES={','.join(cleanup_volumes)}",
             f"HB_ROLE={verify_role or ('worker' if is_worker_container else 'manager')}",
             f"HB_VERIFY_TIMEOUT={int(verify_timeout)}",
             f"HB_OLD_IMAGE_ID={cur_image_id}",
@@ -1383,7 +1204,7 @@ def trigger_self_recreate(target_image: str, log_fn=None, user_agent: str = "HB-
         "HostConfig": {
             "AutoRemove": True,
             "NetworkMode": "none",
-            "Binds": [f"{host_sock_src}:{DOCKER_SOCK_PATH}"] + helper_binds,
+            "Binds": [f"{host_sock_src}:{DOCKER_SOCK_PATH}"],
         },
     }
     hc_code, hc_body = docker_api_request("POST", f"/containers/create?name={helper_name}", body=helper_spec, timeout=30.0, user_agent=user_agent)

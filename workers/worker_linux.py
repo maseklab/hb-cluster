@@ -78,18 +78,9 @@ def _resolve_worker_data_dir() -> str:
 
 
 def _is_custom_temp_mount() -> bool:
+    # Vlastní složka Temp připojená do /temp. 2.14.0-dev.14 (8.23 D1): výjimka pro starý svazek hb_temp_* (2.11.4) zrušena.
     try:
-        if not os.path.ismount("/temp"):
-            return False
-        if os.path.isfile("/proc/mounts"):
-            with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
-                for ln in f:
-                    pts = ln.split()
-                    if len(pts) >= 2 and pts[1] == "/temp":
-                        if "/volumes/hb_temp_" in pts[0]:
-                            return False
-                        return True
-        return True
+        return os.path.ismount("/temp")
     except Exception:
         return False
 
