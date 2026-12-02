@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
-## [2.14.0] - Unreleased
+## [2.14.0] - 2026-12-02
 ### Added
 - **Graphics card encoding (beta, Windows workers):** jobs you prepare in HandBrake with an NVIDIA NVENC, Intel Quick Sync or AMD encoder now run in the cluster. Such a job goes only to a worker that has tested exactly that encoder – it is never switched to another encoder or to the CPU, and CPU jobs below it in the queue are not held up. Jobs are converted the same way as in the HandBrake GUI, including two HandBrake preferences the exported queue does not contain (*decode the source on the graphics card* and *Intel QSV Low Power mode*) – set them in Settings → Video Processing as in your HandBrake. AMD encoders have not been tried on real hardware yet. Linux workers do not encode on graphics cards yet; this is planned for the next version.
 - **Graphics card test and slots:** every worker finds its graphics cards and briefly tries each encoder its HandBrakeCLI offers; the worker card lists the cards with the encoders that work and those that do not (hover for the reason) and a *Test again* button. Each card has its own slots (default 1 job, 0 = the card takes no jobs), separate from the CPU slots, so one worker can encode on its CPU and on several cards at once. The worker's *Resolution* setting applies to CPU jobs only. When HandBrake fails with a graphics card encoder, the worker gets no jobs for it until it has tested it again – it does so by itself as soon as the card is free.
