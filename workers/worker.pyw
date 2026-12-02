@@ -8555,7 +8555,7 @@ class HandBrakeWorkerApp:
                     if pm_done and _pm_try == 0:
                         self.log(wc.T('w_id_premux_audit_fallback', job_id, hb_err_msg))
                         continue
-                    raise RuntimeError(hb_err_msg)
+                    raise wc.HandBrakeFailure(hb_err_msg)
 
                 if not self.is_running:
                     break
@@ -8564,7 +8564,7 @@ class HandBrakeWorkerApp:
                     if pm_done and _pm_try == 0:
                         self.log(wc.T('w_id_premux_audit_fallback', job_id, "Output video file was not created!"))
                         continue
-                    raise RuntimeError("Output video file was not created!")
+                    raise wc.HandBrakeFailure("Output video file was not created!")
                 encode_completed_ok = True
 
                 if not lpcm_tr:
@@ -8653,7 +8653,7 @@ class HandBrakeWorkerApp:
                     if pm_done and _pm_try == 0 and not _check_cancel(False):
                         self.log(wc.T('w_id_premux_audit_fallback', job_id, audit_detail))
                         continue
-                    raise RuntimeError(err_audit_msg)
+                    raise wc.OutputCheckFailure(err_audit_msg)
                 elif audit_detail == wc.STREAM_AUDIT_SKIPPED:
                     self.log(wc.T('w_id_stream_audit_skipped', job_id))
                 else:
@@ -8922,7 +8922,7 @@ class HandBrakeWorkerApp:
                 else:
                     self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
                     try:
-                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "version": CURRENT_VERSION}, timeout=5)
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                     except Exception:
                         pass
         finally:
@@ -8985,7 +8985,8 @@ def run_selftest() -> int:
                    "update_retry_view", "build_hb_cmd_from_windows_json", "init_worker_identity", "init_manager_binding",
                    "win_install_root", "win_cmd_worker_target", "win_ref_is_ours_or_stale", "win_same_dir",
                    "win_path_inside", "win_path_inside_garbled", "decode_console_output", "default_ui_lang",
-                   "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor"):
+                   "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor", "HandBrakeFailure", "OutputCheckFailure",
+                   "job_error_phase", "job_range_from_manager"):
             if not callable(getattr(wc, fn, None)):
                 problems.append(f"worker_core.{fn} missing")
         for m in ("worker_loop", "heartbeat_loop", "collect_diagnostics", "request_update_now", "_ota_after_start"):

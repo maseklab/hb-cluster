@@ -3333,7 +3333,7 @@ def process_job_thread(
                 if pm_done and _pm_try == 0:
                     log(wc.T('w_id_premux_audit_fallback', job_id, hb_err_msg))
                     continue
-                raise RuntimeError(hb_err_msg)
+                raise wc.HandBrakeFailure(hb_err_msg)
 
             if not is_running:
                 break
@@ -3342,7 +3342,7 @@ def process_job_thread(
                 if pm_done and _pm_try == 0:
                     log(wc.T('w_id_premux_audit_fallback', job_id, "Output video file was not created!"))
                     continue
-                raise RuntimeError("Output video file was not created!")
+                raise wc.HandBrakeFailure("Output video file was not created!")
             encode_completed_ok = True
 
             if not lpcm_tr:
@@ -3423,7 +3423,7 @@ def process_job_thread(
                 if pm_done and _pm_try == 0 and not _check_cancel(False):
                     log(wc.T('w_id_premux_audit_fallback', job_id, audit_detail))
                     continue
-                raise RuntimeError(err_audit_msg)
+                raise wc.OutputCheckFailure(err_audit_msg)
             elif audit_detail == wc.STREAM_AUDIT_SKIPPED:
                 log(wc.T('w_id_stream_audit_skipped', job_id))
             else:
@@ -3667,7 +3667,7 @@ def process_job_thread(
             else:
                 log(wc.T('w_critical_error_job', job_id, e))
                 try:
-                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "version": CURRENT_VERSION}, timeout=5)
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                 except Exception:
                     pass
     finally:
@@ -4146,7 +4146,8 @@ def run_selftest() -> int:
     if str(getattr(wc, "CURRENT_VERSION", "")) != CURRENT_VERSION:
         problems.append(f"worker_core {getattr(wc, 'CURRENT_VERSION', '?')} != {CURRENT_VERSION}")
     for fn in ("build_hb_cmd_from_windows_json", "update_retry_note", "update_retry_view", "init_worker_identity",
-               "init_manager_binding", "prepare_worker_temp_dir", "T", "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor"):
+               "init_manager_binding", "prepare_worker_temp_dir", "T", "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor",
+               "HandBrakeFailure", "OutputCheckFailure", "job_error_phase", "job_range_from_manager"):
         if not callable(getattr(wc, fn, None)):
             problems.append(f"worker_core.{fn} missing")
     if dsu is None:

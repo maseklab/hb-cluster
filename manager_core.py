@@ -27,6 +27,7 @@ import requests
 from collections import deque, OrderedDict
 from sqlalchemy import text, func, Column, Integer, BigInteger, Float, String, Boolean, DateTime
 from sqlalchemy.orm import defer
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm.attributes import InstrumentedAttribute
 from sqlalchemy.exc import IntegrityError
 
@@ -51,7 +52,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0-dev.8"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.9"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -867,6 +868,73 @@ def init_database_and_migrations():
             except Exception:
                 setattr(cls, col_n, def_val)
 
+    try:
+        ensure_jobs_ids_never_reused()
+    except Exception as e:
+        logger.error(f"Job table conversion (never reuse job numbers) failed: {e}")
+
+
+# ------------------------------------------------------------------------------
+# Čísla úloh se nikdy nepoužijí znovu (2.14): workery úlohy poznají jen podle čísla. SQLite bez AUTOINCREMENT dával
+# nové úloze číslo „nejvyšší + 1“, takže po smazání posledních úloh a novém importu dostaly nové úlohy stejná čísla.
+# Worker, který byl zrovna offline, pak mohl k nové úloze nahrát hotový výstup smazané úlohy (podržený výstup)
+# nebo jí dokončit rozběhnutý převod (audit 2.14.0, nález 1). Nové databáze vznikají rovnou s AUTOINCREMENT
+# (models.Job), starší se jednou přestaví: nová tabulka, zkopírovat řádky, vyměnit, obnovit indexy – v jedné transakci,
+# před tím záloha databáze. Počítadlo začne s rezervou nad nejvyšším známým číslem, aby se nevrátila ani čísla úloh
+# smazaných těsně před převodem (ta může mít u sebe offline worker).
+# ------------------------------------------------------------------------------
+JOB_ID_RESERVE = 1000
+
+
+def jobs_table_has_autoincrement() -> bool:
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")).fetchone()
+    return bool(row and row[0] and "AUTOINCREMENT" in str(row[0]).upper())
+
+
+def ensure_jobs_ids_never_reused() -> bool:
+    """Jednou převede tabulku jobs na AUTOINCREMENT. True = převod právě proběhl."""
+    if jobs_table_has_autoincrement():
+        return False
+    try:
+        backup_database("update")
+    except Exception:
+        pass
+    tbl = models.Job.__table__
+    with engine.begin() as conn:
+        row = conn.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")).fetchone()
+        if not row or "AUTOINCREMENT" in str(row[0] or "").upper():
+            return False
+        old_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(jobs)")).fetchall()}
+        cols = [c.name for c in tbl.columns if c.name in old_cols]
+        n_rows = int(conn.execute(text("SELECT COUNT(*) FROM jobs")).scalar() or 0)
+        max_id = int(conn.execute(text("SELECT COALESCE(MAX(id), 0) FROM jobs")).scalar() or 0)
+        try:
+            max_s = int(conn.execute(text("SELECT COALESCE(MAX(job_id), 0) FROM encode_samples")).scalar() or 0)
+        except Exception:
+            max_s = 0
+        ddl = str(CreateTable(tbl).compile(dialect=engine.dialect))
+        ddl_new = re.sub(r"^(\s*CREATE TABLE\s+)jobs\b", r"\g<1>jobs_ai_new", ddl, count=1)
+        if ddl_new == ddl or "AUTOINCREMENT" not in ddl_new.upper():
+            raise RuntimeError("unexpected CREATE TABLE for jobs")
+        conn.execute(text("DROP TABLE IF EXISTS jobs_ai_new"))
+        conn.execute(text(ddl_new))
+        col_sql = ", ".join('"' + c + '"' for c in cols)
+        conn.execute(text(f"INSERT INTO jobs_ai_new ({col_sql}) SELECT {col_sql} FROM jobs"))
+        if int(conn.execute(text("SELECT COUNT(*) FROM jobs_ai_new")).scalar() or 0) != n_rows:
+            raise RuntimeError("row count mismatch")
+        conn.execute(text("DROP TABLE jobs"))
+        conn.execute(text("ALTER TABLE jobs_ai_new RENAME TO jobs"))
+        for idx in tbl.indexes:
+            idx.create(conn, checkfirst=True)
+        for idx_sql in DB_MIGRATION_INDEXES:
+            conn.execute(text(idx_sql))
+        seq = max(max_id, max_s) + JOB_ID_RESERVE
+        conn.execute(text("DELETE FROM sqlite_sequence WHERE name IN ('jobs', 'jobs_ai_new')"))
+        conn.execute(text("INSERT INTO sqlite_sequence (name, seq) VALUES ('jobs', :seq)"), {"seq": seq})
+    append_manager_log(T("mgr_jobs_ids_converted", n_rows, seq + 1))
+    return True
+
 
 # ==============================================================================
 # 3. PODSLOŽKA /app/workers/ A KONFIGURACE MANAGERA
@@ -1607,10 +1675,13 @@ worker_gpu_retest = {}   # „Otestovat znovu“ (test grafiky, 2.14) – worker
 WORKER_GPU_RETEST_TTL_S = 900
 
 
-def request_worker_gpu_retest(w_name: str):
+def request_worker_gpu_retest(w_name: str, clear_blocks: bool = True):
+    """„Otestovat znovu“ (tlačítko: zruší i pozastavení kodérů) nebo automatický test po selhání HandBrake
+    (clear_blocks=False – pozastavení skončí, až nový test kodér ověří, viz release_gpu_blocks_after_retest)."""
     if w_name:
         worker_gpu_retest[w_name] = time.time()
-        clear_worker_gpu_blocks(w_name)
+        if clear_blocks:
+            clear_worker_gpu_blocks(w_name)
 
 
 def take_worker_gpu_retest(w_name: str) -> bool:
@@ -3585,7 +3656,9 @@ def worker_can_encode_job(w_name: str, job, gpu_slots=None) -> bool:
 GPU_SLOTS_DEFAULT = 1
 GPU_SLOTS_MAX = 4
 GPU_FAIL_BLOCK_S = 1800
-worker_gpu_blocks = {}   # (worker, kodér) -> do kdy je kodér workeru pozastavený po chybě převodu
+worker_gpu_blocks = {}       # (worker, kodér) -> do kdy je kodér workeru pozastavený po selhání HandBrake
+worker_gpu_block_info = {}   # (worker, kodér) -> {"job": úloha, která to způsobila, "probe_ts": test grafiky při pozastavení}
+job_gpu_fail_workers = OrderedDict()   # job_id -> {worker: kodér} – kde úloha selhala v HandBrake (vadná úloha × kodér)
 
 
 def job_gpu_device(job) -> str:
@@ -3611,24 +3684,188 @@ def worker_gpu_block_left(w_name: str, enc: str) -> int:
     left = int(until - time.time())
     if left <= 0:
         worker_gpu_blocks.pop((w_name, enc), None)
+        worker_gpu_block_info.pop((w_name, enc), None)
         return 0
     return left
 
 
+def _worker_gpu_probe(w_name: str) -> dict:
+    diag = (worker_telemetry.get(w_name) or {}).get("diag")
+    gpu = diag.get("gpu") if isinstance(diag, dict) else None
+    return gpu if isinstance(gpu, dict) else {}
+
+
+def _worker_gpu_probe_ts(w_name: str) -> int:
+    try:
+        return int(_worker_gpu_probe(w_name).get("ts") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def note_gpu_job_failure(w_name: str, job) -> bool:
-    """Převod na grafice skončil chybou: kodér se tomuto workeru na 30 min pozastaví (úloha zkusí jiného workera
-    a worker dál bere ostatní úlohy). „Otestovat znovu“ pozastavení zruší. True = pozastaveno."""
+    """HandBrake s kodérem grafiky selhal (2.14): kodér se tomuto workeru pozastaví a worker ho hned znovu otestuje
+    (test proběhne, jakmile na jeho grafice nic neběží). Když test projde, pozastavení skončí (release_gpu_blocks_after_retest),
+    jinak nejdéle po 30 min. Volá se jen pro selhání samotného HandBrake – ne pro kopírování, ukládání nebo kontrolu výstupu.
+    Když stejná úloha selhala v HandBrake už na jiném workeru, je chyba spíš v úloze než v kodéru: kodér se nepozastaví
+    a pozastavení, které úloha způsobila dřív, se zruší. True = kodér pozastaven."""
     if not w_name or not job_gpu_device(job):
         return False
     enc = job_video_encoder_id(job)
+    jid = getattr(job, "id", None)
+    prev = dict(job_gpu_fail_workers.get(jid) or {}) if jid is not None else {}
+    if jid is not None:
+        rec = dict(prev)
+        rec[w_name] = enc
+        _lru_set(job_gpu_fail_workers, jid, rec, 2000)
+    others = sorted(w for w in prev if w != w_name)
+    if others:
+        for key, info in list(worker_gpu_block_info.items()):
+            if info.get("job") == jid:
+                worker_gpu_blocks.pop(key, None)
+                worker_gpu_block_info.pop(key, None)
+        append_manager_log(T("api_worker_gpu_enc_job_fault", jid, enc, ", ".join(others + [w_name])))
+        return False
     worker_gpu_blocks[(w_name, enc)] = time.time() + GPU_FAIL_BLOCK_S
+    worker_gpu_block_info[(w_name, enc)] = {"job": jid, "probe_ts": _worker_gpu_probe_ts(w_name) or None}
+    request_worker_gpu_retest(w_name, clear_blocks=False)
     append_manager_log(T("api_worker_gpu_enc_paused", w_name, enc, GPU_FAIL_BLOCK_S // 60))
     return True
+
+
+def release_gpu_blocks_after_retest(w_name: str):
+    """Nový výsledek testu grafiky po pozastavení kodéru (2.14): kodér, který testem prošel, pokračuje hned.
+    Neprošel-li, pozastavení také skončí – kodér pak mezi ověřenými chybí, takže úlohy pro něj worker stejně nedostane."""
+    keys = [k for k in worker_gpu_blocks if k[0] == w_name]
+    if not keys:
+        return
+    gpu = _worker_gpu_probe(w_name)
+    if not gpu or str(gpu.get("state") or "") in ("running", "waiting", "pending"):
+        return
+    ts = _worker_gpu_probe_ts(w_name)
+    encs = gpu.get("encoders") if isinstance(gpu.get("encoders"), dict) else {}
+    for k in keys:
+        info = worker_gpu_block_info.get(k)
+        if info is None or not ts:
+            continue
+        if info.get("probe_ts") is None:      # při pozastavení ještě žádný výsledek testu – čekat na další změnu
+            info["probe_ts"] = ts
+            continue
+        if ts == int(info.get("probe_ts") or 0):
+            continue                          # nový test ještě neproběhl
+        r = next((rv for eid, rv in encs.items() if hbe.canonical_encoder_id(eid) == k[1]), None)
+        worker_gpu_blocks.pop(k, None)
+        worker_gpu_block_info.pop(k, None)
+        if isinstance(r, dict) and r.get("ok") is True:
+            append_manager_log(T("api_worker_gpu_enc_resumed", w_name, k[1]))
 
 
 def clear_worker_gpu_blocks(w_name: str):
     for k in [k for k in worker_gpu_blocks if k[0] == w_name]:
         worker_gpu_blocks.pop(k, None)
+        worker_gpu_block_info.pop(k, None)
+
+
+# ------------------------------------------------------------------------------
+# Opakování úlohy po chybě (2.14, audit nález 5): úloha, která na workeru selhala, jde přednostně na jiný worker
+# (JOB_RETRY_OTHER_WORKER_S, jen když nějaký jiný online worker úlohu opravdu může vzít). Po neprošlé kontrole
+# výstupu se zkusí nejvýš jednou znovu, a to na jiném workeru – na stejném PC by neprošla znovu.
+# Po restartu Manageru zůstane z paměti jen poslední selhání v error_detail („[worker] …“).
+# ------------------------------------------------------------------------------
+JOB_RETRY_OTHER_WORKER_S = 900
+job_failed_on = OrderedDict()   # job_id -> {worker: {"ts": čas selhání, "audit": neprošla kontrola výstupu}}
+
+
+def is_output_check_failure_text(s) -> bool:
+    """Text chyby neprošlé kontroly výstupu od workeru (česky i anglicky; starší workery neposílají error_phase)."""
+    return any(m in str(s or "") for m in ("[AUDIT STOP", "[STREAM AUDIT"))
+
+
+def job_failure_record(job) -> dict:
+    jid = getattr(job, "id", None)
+    rec = job_failed_on.get(jid) if jid is not None else None
+    if rec is not None:
+        return rec
+    det = str(getattr(job, "error_detail", "") or "")
+    if int(getattr(job, "attempt_count", 0) or 0) > 0 and det.startswith("["):
+        m = re.match(r"^\[([^\]]+)\]\s*(.*)$", det, re.S)
+        if m and is_output_check_failure_text(m.group(2)):
+            return {m.group(1): {"ts": 0.0, "audit": True}}
+    return {}
+
+
+def note_job_failure(job, w_name: str, audit: bool = False):
+    jid = getattr(job, "id", None)
+    if jid is None or not w_name:
+        return
+    rec = {k: dict(v) for k, v in job_failure_record(job).items()}
+    prev = rec.get(w_name) or {}
+    rec[w_name] = {"ts": time.time(), "audit": bool(audit or prev.get("audit"))}
+    _lru_set(job_failed_on, jid, rec, 5000)
+
+
+def job_output_check_failures(job) -> int:
+    return sum(1 for v in job_failure_record(job).values() if v.get("audit"))
+
+
+def job_avoids_worker(job, w_name: str, now: float = None) -> int:
+    """0 = worker smí úlohu vzít, 1 = přednostně jiný worker (selhala tu nedávno), 2 = nikdy (tady neprošla kontrola výstupu)."""
+    r = job_failure_record(job).get(w_name)
+    if not r:
+        return 0
+    if r.get("audit"):
+        return 2
+    now = time.time() if now is None else now
+    return 1 if (now - float(r.get("ts") or 0.0)) < JOB_RETRY_OTHER_WORKER_S else 0
+
+
+def clear_job_failure_record(job_id):
+    job_failed_on.pop(job_id, None)
+    job_gpu_fail_workers.pop(job_id, None)
+
+
+def worker_takes_job_resolution(pol, job) -> bool:
+    """Nastavení „Rozlišení“ workeru (Všechna / Max 1080p / Jen SD / 720p / Jen 4K) a 4K pravidlo.
+    Platí jen pro převod na procesoru (2.14): úloha pro grafiku v jakémkoli rozlišení zabere jeden slot grafiky
+    a 4K zvládne každá grafika, kterou HandBrake podporuje – úlohy pro grafiku řídí sloty grafiky a test kodérů."""
+    if job_gpu_device(job):
+        return True
+    jw = get_job_weight(job)
+    is_4k = jw >= 4
+    cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower() if pol is not None else "all"
+    if (not worker_allows_4k(pol) or cap_low in ("1080p", "sd", "720p")) and is_4k:
+        return False
+    if cap_low in ("sd", "720p") and jw > 1:
+        return False
+    if cap_low == "4k" and not is_4k:
+        return False
+    return True
+
+
+def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list:
+    """Online workery s příjmem úloh (kromě exclude), které by úlohu mohly převést (kodér grafiky, rozlišení, Pre-Mux,
+    neprošlá kontrola výstupu u nich). Rozhoduje, jestli úlohu po chybě zkusit jinde."""
+    now = time.time() if now is None else now
+    if AppState.maintenance_mode or is_system_build_job(job):
+        return []
+    excl = set(exclude or ())
+    pols = {p.worker_name: p for p in db_session.query(models.WorkerPolicy).all()}
+    out = []
+    for w_name, seen in list(active_workers.items()):
+        if w_name in excl or not seen or (now - seen) > 45:
+            continue
+        pol = pols.get(w_name)
+        if pol is None or not pol.is_enabled:
+            continue
+        if not worker_can_encode_job(w_name, job, worker_gpu_slots(pol)):
+            continue
+        if not worker_takes_job_resolution(pol, job):
+            continue
+        if AppState.smart_premux and is_job_disc_or_iso(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
+            continue
+        if job_avoids_worker(job, w_name, now) == 2:
+            continue
+        out.append(w_name)
+    return out
 
 
 worker_gpu_seen = {}   # worker → poslední ověřené kodéry grafiky (jen kvůli záznamu změny do logu)
@@ -3864,6 +4101,7 @@ def record_telemetry_sample(w_name: str, telem: dict):
 
     worker_telemetry[w_name] = telem
     _note_worker_gpu_change(w_name)
+    release_gpu_blocks_after_retest(w_name)
     hist = worker_telemetry_history.setdefault(w_name, deque(maxlen=60))
     now_ts = int(time.time())
     if not hist or (now_ts - hist[-1]["ts"]) >= 5:
@@ -4856,6 +5094,22 @@ def job_range_duration_sec(payload, full_dur: float = 0.0) -> float:
         return round(dur, 1)
     except Exception:
         return 0.0
+
+
+def job_range_is_exact(payload) -> bool:
+    """Je délka části z job_range_duration_sec přesná? Kapitoly (z délek kapitol) a sekundy ano, snímky ne (počítá se
+    s 24 fps) – worker podle toho rozhodne, jestli kontrolou výstupu porovnat délku s délkou části (2.14)."""
+    try:
+        _it, jn = unwrap_job_payload_nodes(payload)
+        if not jn:
+            return False
+        if "PointToPointMode" in jn:
+            return int(jn.get("PointToPointMode") or 0) in (0, 1)
+        src = jn.get("Source") if isinstance(jn.get("Source"), dict) else {}
+        rng = src.get("Range") if isinstance(src.get("Range"), dict) else {}
+        return "frame" not in str(rng.get("Type") or "chapter").lower()
+    except Exception:
+        return False
 
 
 def job_effective_duration_sec(job) -> float:
@@ -6276,6 +6530,8 @@ def reset_job_for_requeue(job, priority=None, reset_attempts: bool = False, clea
     setattr(job, "disk_hold_reason", "")
     if reset_attempts:
         job.attempt_count = 0
+        if getattr(job, "id", None) is not None:
+            clear_job_failure_record(job.id)
     if clear_errors:
         job.error_code = None
         job.error_detail = None

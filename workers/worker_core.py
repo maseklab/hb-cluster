@@ -1377,6 +1377,32 @@ def is_job_nonzero_start(job_node: dict, root_item: dict = None) -> bool:
     return si > 0
 
 
+def hms_to_seconds(v) -> float:
+    """„01:35:00“ / „00:04:45.500“ / „04:45“ → sekundy (0 = nejde přečíst)."""
+    try:
+        parts = [float(x) for x in str(v or "").strip().split(":")]
+    except ValueError:
+        return 0.0
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return 0.0
+
+
+def job_range_from_manager(root_item: dict):
+    """(délka části v s, přesná?) z HBClusterRange, který do úlohy vkládá Manager (2.14). (0.0, False) = celý film
+    nebo údaj chybí (starší Manager). „Přesná“ = kapitoly nebo sekundy; u snímků Manager počítá s 24 fps."""
+    d = root_item.get("HBClusterRange") if isinstance(root_item, dict) else None
+    if not isinstance(d, dict):
+        return 0.0, False
+    try:
+        v = float(d.get("range_sec") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0, False
+    return (v, bool(d.get("exact"))) if v > 0 else (0.0, False)
+
+
 def is_job_partial_range(job_node: dict, root_item: dict = None):
     """Vrátí (is_partial, is_chapter_range): True jen tehdy, když úloha skutečně kóduje výřez (ne celý film 1..N)."""
     if not isinstance(job_node, dict):
@@ -1392,6 +1418,12 @@ def is_job_partial_range(job_node: dict, root_item: dict = None):
     if pt_m is None:
         rt = str(rng.get("Type") or ui_cfg.get("PtoPType") or "chapter").lower()
         pt_m = 0 if "chap" in rt else (1 if ("time" in rt or "sec" in rt) else (2 if "frame" in rt else 0))
+
+    # Délka části spočítaná Managerem (2.14, HBClusterRange v úloze): fronta z HandBrake GUI má údaje o titulu
+    # (SourceTitleInfo) jen u některých úloh – bez nich by úloha na kapitoly 1–N vypadala jako celý film
+    # (kopírování celého zdroje, neprávem neprošlá kontrola výstupu). Starší Manager klíč neposílá.
+    if job_range_from_manager(r_it)[0] > 0:
+        return True, pt_m == 0
 
     p_start = job_node.get("StartPoint") if job_node.get("StartPoint") is not None else (
         job_node.get("ChapterStart") if job_node.get("ChapterStart") is not None else rng.get("Start")
@@ -1415,6 +1447,15 @@ def is_job_partial_range(job_node: dict, root_item: dict = None):
         ch_list = t_meta.get("ChapterList") or s_info.get("Chapters") or []
         total_ch = len(ch_list) if isinstance(ch_list, list) else 0
         partial_ch = (si > 1) or (total_ch > 0 and ei > 0 and ei < total_ch)
+        if not partial_ch and total_ch == 0 and ei > 0:
+            # Bez údajů o titulu (2.14): součet délek vybraných kapitol (Task.ChapterNames) proti délce celého filmu
+            names = job_node.get("ChapterNames") if isinstance(job_node.get("ChapterNames"), list) else []
+            durs = [hms_to_seconds(c.get("Duration")) for c in names if isinstance(c, dict)]
+            a = max(1, si)
+            sel = durs[a - 1:ei] if len(durs) >= ei else (durs if len(durs) == (ei - a + 1) else [])
+            full = extract_job_duration_seconds(job_node, r_it)
+            if sel and all(d > 0 for d in sel) and full > 0 and sum(sel) < full - 5.0:
+                partial_ch = True
         return partial_ch, partial_ch
     if pt_m == 1:
         rt_low = str((src_d.get("Range") or {}).get("Type") or "").lower()
@@ -1916,6 +1957,10 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         exp_dur = extract_job_duration_seconds(job_node, r_it)
 
         is_partial_range, _ = is_job_partial_range(job_node, r_it)
+        rng_sec, rng_exact = job_range_from_manager(r_it)
+        if is_partial_range and rng_exact and rng_sec > 0:
+            # Úloha jen na část filmu (2.14): délku výstupu porovnat s délkou té části (dřív se u částí nekontrolovala)
+            exp_dur, is_partial_range = rng_sec, False
 
         if not is_partial_range and exp_dur > 600.0 and out_dur > 0.0 and out_dur < exp_dur * 0.85:
             return False, f"Output duration ({out_dur:.0f}s) is much shorter than expected ({exp_dur:.0f}s)!"
@@ -7004,6 +7049,23 @@ def utc_offset_minutes() -> int:
         return int(round(float(time.localtime().tm_gmtoff or 0) / 60.0))
     except Exception:
         return 0
+
+
+class HandBrakeFailure(RuntimeError):
+    """HandBrakeCLI skončil chybou nebo nevytvořil výstup (2.14). Jen po takové chybě Manager pozastaví kodér grafiky."""
+
+
+class OutputCheckFailure(RuntimeError):
+    """Hotový výstup neprošel kontrolou stop / délky (2.14) – není to chyba kodéru, Manager úlohu zkusí jinde."""
+
+
+def job_error_phase(exc) -> str:
+    """Fáze, ve které úloha selhala, pro hlášení Manageru (pole error_phase): encode / audit / other."""
+    if isinstance(exc, HandBrakeFailure):
+        return "encode"
+    if isinstance(exc, OutputCheckFailure):
+        return "audit"
+    return "other"
 
 
 def gpu_vendor_of_encoder(enc) -> str:

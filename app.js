@@ -1325,9 +1325,7 @@ createApp({
             for (const entry of allEntries) {
               const lanes = entry.gpu[gDev];
               if (!lanes || !lanes.length || !(entry.worker.hw_encoders || []).includes(enc)) continue;
-              const capW = String(entry.worker?.capability || 'all').toLowerCase();
-              const w4k = jobWeight(j) >= 4;
-              if ((capW === '1080p' && w4k) || ((capW === 'sd' || capW === '720p') && jobWeight(j) > 1) || (capW === '4k' && !w4k)) continue;
+              // „Rozlišení“ workeru platí jen pro procesor (2.14) – úloha pro grafiku v jakémkoli rozlišení zabere jeden slot grafiky
               const picked = pickEarliestSlots(lanes, 1);
               const durW = estimateFullEncodeSec(j, entry.worker.worker_name);
               const finishAt = picked.availAt + durW;
@@ -2037,7 +2035,8 @@ createApp({
       if (r.ok) { const d = await r.json().catch(() => ({})); this.dbBackups = Array.isArray(d.backups) ? d.backups : []; }
     },
     job4kNobody(job) {
-      return !!job && job.status === 'WAITING' && job.res_out === '4K' && this.state.queue_4k_unservable === true;
+      // Jen úlohy pro procesor – „Rozlišení“ a 4K pravidlo workeru platí jen pro procesor (2.14); úloha pro grafiku má štítek „Není worker pro …“
+      return !!job && job.status === 'WAITING' && job.res_out === '4K' && !HB_GPU_DEVICES.includes(job.enc_device) && this.state.queue_4k_unservable === true;
     },
     workerCooldownMin(w) {
       const s = Number(w?.cooldown_left_s || 0);
@@ -3918,7 +3917,14 @@ createApp({
       });
     },
     downloadLogs() {
-      const lines = this.visibleLogEntries.map(e => e.raw).join('\n') + '\n';
+      // Stejné časy jako na obrazovce (2.14): čas prohlížeče místo původních časů zdrojů (Manager / Linux v UTC, Windows místní čas)
+      const offMin = -new Date().getTimezoneOffset();
+      const pad2 = (n) => String(Math.floor(Math.abs(n))).padStart(2, '0');
+      let tzName = '';
+      try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { tzName = ''; }
+      const tzLbl = `UTC${offMin < 0 ? '-' : '+'}${pad2(offMin / 60)}:${pad2(offMin % 60)}${tzName ? ' (' + tzName + ')' : ''}`;
+      const head = '# ' + this.t('logs_download_tz', tzLbl);
+      const lines = [head].concat(this.visibleLogEntries.map(e => (e.date && e.time) ? `[${e.date} ${e.time}] [${e.src}] ${e.msg}` : e.raw)).join('\n') + '\n';
       const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
       const d = new Date();
       const pad = (n) => String(n).padStart(2, '0');

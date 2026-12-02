@@ -65,7 +65,7 @@ Expect much lower speed than a desktop PC: x265 on a Raspberry Pi 5 encodes 1080
 
 ## Slots, power and priority
 
-- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card.
+- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting on the card sets which jobs the worker takes for CPU encoding; graphics card jobs follow the *GPU slots* below.
 - **Power mode** (worker card in the Manager or the worker window):
   - **AUTO** – on Windows ECO while you use the computer and FULL after 3 minutes of inactivity; FULL on Linux.
   - **FULL** – all threads, below-normal priority.

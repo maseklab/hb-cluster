@@ -65,7 +65,7 @@ Počítejte s mnohem nižší rychlostí než u stolního PC: x265 na Raspberry 
 
 ## Sloty, výkon a priorita
 
-- **Sloty** – úloha zabere sloty podle cílového rozlišení: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K má ve výchozím stavu 4 sloty (1× 4K, 2× 1080p, 4× SD…), worker pro 1080p 2, worker jen pro SD 1. Změníte to na kartě workeru.
+- **Sloty** – úloha zabere sloty podle cílového rozlišení: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K má ve výchozím stavu 4 sloty (1× 4K, 2× 1080p, 4× SD…), worker pro 1080p 2, worker jen pro SD 1. Změníte to na kartě workeru. Nastavení *Rozlišení* na kartě určuje, jaké úlohy worker bere pro převod na procesoru; úlohy pro grafiku řídí *Sloty grafiky* níže.
 - **Režim výkonu** (karta workeru v Manageru nebo okno workeru):
   - **AUTO** – na Windows ECO, když s počítačem pracujete, a FULL po 3 minutách nečinnosti; na Linuxu FULL.
   - **FULL** – všechna vlákna, snížená priorita.

@@ -790,6 +790,7 @@ class ErrorData(BaseModel):
     worker_name: Optional[str] = None
     error_code: Optional[str] = None
     error_detail: Optional[str] = None
+    error_phase: Optional[str] = None   # 2.14: encode (HandBrake) / audit (kontrola výstupu) / other; starší workery neposílají
 
 
 class JobCancelRequest(BaseModel):
@@ -1455,8 +1456,6 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
     try:
         if not pol.is_enabled or mc.AppState.maintenance_mode:
             return 0
-        can_4k = mc.worker_allows_4k(pol)
-        cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
         can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
         n = 0
         for j in (
@@ -1471,13 +1470,9 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
                 continue
             if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots(pol)):   # kodér grafiky, který worker neověřil (2.14)
                 continue
-            jw = mc.get_job_weight(j)
-            is_4k = jw >= 4
-            if (not can_4k or cap_low in ("1080p", "sd", "720p")) and is_4k:
+            if not mc.worker_takes_job_resolution(pol, j):        # „Rozlišení“ / 4K jen pro úlohy na procesoru (2.14)
                 continue
-            if cap_low in ("sd", "720p") and jw > 1:
-                continue
-            if cap_low == "4k" and not is_4k:
+            if mc.job_avoids_worker(j, worker_name) == 2:          # tady neprošla kontrola výstupu (2.14)
                 continue
             n += 1
         return n
@@ -2829,23 +2824,22 @@ def _get_next_job_locked(
             if mc.AppState.smart_premux and not can_premux:
                 wait_list = [j for j in wait_list if not mc.is_job_disc_or_iso(j)]
 
+            # Opakování po chybě (2.14): úloha, která tu selhala, jde přednostně na jiný worker – jen když ji nějaký
+            # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (na stejném PC by neprošla).
+            def _skip_failed_here(j) -> bool:
+                a = mc.job_avoids_worker(j, worker_name, now_t)
+                if a == 0:
+                    return False
+                return a == 2 or bool(mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t))
+            wait_list = [j for j in wait_list if not _skip_failed_here(j)]
+
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
 
-            def _cap_ok(jw: int) -> bool:
-                is_4k = (jw >= 4)
-                if (not can_4k or cap_low in ("1080p", "sd", "720p")) and is_4k:
-                    return False
-                if cap_low in ("sd", "720p") and jw > 1:
-                    return False
-                if cap_low == "4k" and not is_4k:
-                    return False
-                return True
-
-            # 1) Volné místo na grafice si vezme první úlohu pro tu grafiku kdekoli ve frontě (i pod úlohami pro CPU)
+            # 1) Volné místo na grafice si vezme první úlohu pro tu grafiku kdekoli ve frontě (i pod úlohami pro CPU).
+            #    „Rozlišení“ a 4K pravidlo workeru platí jen pro procesor (2.14) – úloha pro grafiku zabere jeden slot grafiky.
             if gpu_free_devs:
-                chosen = next((j for j in wait_list if mc.job_gpu_device(j) in gpu_free_devs
-                               and _cap_ok(mc.get_job_weight(j))), None)
+                chosen = next((j for j in wait_list if mc.job_gpu_device(j) in gpu_free_devs), None)
 
             # 2) Volný slot procesoru: první úloha pro procesor (úlohy pro grafiku se tu přeskakují)
             if not chosen and cpu_free:
@@ -2862,7 +2856,7 @@ def _get_next_job_locked(
                 if not chosen:
                     for j_cand in cpu_list:
                         jw = mc.get_job_weight(j_cand)
-                        if not _cap_ok(jw):
+                        if not mc.worker_takes_job_resolution(pol, j_cand):
                             continue
                         if used_slots + jw > max_slots:
                             continue
@@ -2893,6 +2887,12 @@ def _get_next_job_locked(
                 if isinstance(_hw_item, dict):
                     _hw_item["HBClusterHW"] = {"hw_decode": bool(mc.AppState.gpu_hw_decode),
                                                "qsv_low_power": bool(mc.AppState.qsv_low_power)}
+                    # Délka části filmu (2.14): worker podle ní pozná úlohu jen na část (bez kopírování celého zdroje)
+                    # a kontrola výstupu porovná délku s touto částí. 0 = celý film / nejde zjistit. Starší workery klíč ignorují.
+                    _rng = float(getattr(chosen, "range_duration_sec", 0) or 0)
+                    _hw_item["HBClusterRange"] = {"range_sec": round(_rng, 1) if _rng > 0 else 0.0,
+                                                  "full_sec": round(float(chosen.video_duration_sec or 0), 1),
+                                                  "exact": mc.job_range_is_exact(j_pl)}
                 orig_s = chosen.source_path or mc.extract_orig_source_from_payload(j_pl)
                 _, ver_rel_s, _ = mc.resolve_input_path_smart(orig_s, mc.get_manager_inputs_dir())
 
@@ -3461,6 +3461,7 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
             mc.eta_record_completed_job(db, job, float(data.duration_sec or 0) if data else 0.0,
                                         getattr(_eta_pol, "power_mode", "") or "")
             mc.note_worker_job_success(job.worker_name or c_name)
+            mc.clear_job_failure_record(job_id)
             mc.append_manager_log(
                 mc.T("api_job_completed", job_id, job.original_filename, job.worker_name)
             )
@@ -3570,21 +3571,40 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 err_code = data.error_code if (data and data.error_code) else "ERR_HB_FAILED"
                 raw_det = data.error_detail if (data and data.error_detail) else ""
                 err_det = f"[{w_name}] {raw_det}".strip() if w_name else raw_det
-                # Převod na grafice selhal: kodér se tomuto workeru na chvíli pozastaví, úloha zkusí jiného (2.14).
-                # Neprošlá kontrola výstupu (jiná délka / stopy, než úloha čeká) není chyba kodéru – nepozastavovat.
-                audit_fail = any(m in raw_det for m in ("[AUDIT STOP", "[STREAM AUDIT"))
-                if err_code == "ERR_HB_FAILED" and w_name and not audit_fail:
+                # Fáze chyby (2.14): worker hlásí, jestli selhal samotný HandBrake (encode), kontrola výstupu (audit),
+                # nebo něco jiného (kopírování zdroje, síť, ukládání). Starší workery fázi neposílají – podle textu.
+                phase = str(getattr(data, "error_phase", "") or "").strip().lower() if data else ""
+                audit_fail = phase == "audit" or (not phase and mc.is_output_check_failure_text(raw_det))
+                hb_fail = phase == "encode" or (not phase and any(
+                    m in raw_det for m in ("HandBrake failed (code", "Output video file was not created")))
+                # Kodér grafiky se pozastaví jen po selhání HandBrake – chyba sítě, ukládání nebo kontroly výstupu
+                # za kodér nemůže. Worker kodér hned znovu otestuje a když test projde, pokračuje (note_gpu_job_failure).
+                if err_code == "ERR_HB_FAILED" and w_name and hb_fail:
                     mc.note_gpu_job_failure(w_name, job)
-                if job.attempt_count >= 3:
+                if w_name:
+                    mc.note_job_failure(job, w_name, audit=audit_fail)
+                # Neprošlá kontrola výstupu (2.14): nejvýš jeden další pokus, a to na jiném workeru
+                stop_reason = ""
+                if audit_fail and job.attempt_count < 3:
+                    if mc.job_output_check_failures(job) >= 2:
+                        stop_reason = mc.T("api_job_output_check_reason_second")
+                    elif not mc.job_other_candidates(db, job, exclude={w_name} if w_name else ()):
+                        stop_reason = mc.T("api_job_output_check_reason_no_other")
+                if job.attempt_count >= 3 or stop_reason:
                     job.status = "ERROR"
                     job.error_code = err_code
-                    job.error_detail = err_det
+                    job.error_detail = f"{err_det} – {stop_reason}" if stop_reason else err_det
                     mc.job_heartbeats.pop(job.id, None)
                     mc.job_assigned_time.pop(job.id, None)
+                    if stop_reason:
+                        mc.append_manager_log(mc.T("api_job_output_check_stop", job_id, job.original_filename, stop_reason))
                 else:
                     mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
                     job.error_code = err_code
                     job.error_detail = err_det
+                    if w_name and mc.job_other_candidates(db, job, exclude={w_name}):
+                        mc.append_manager_log(mc.T("api_job_retry_other_audit" if audit_fail else "api_job_retry_other",
+                                                   job_id, w_name))
 
             mc.append_manager_log(
                 mc.T("api_job_error", job_id, job.original_filename, w_name, job.error_code, job.error_detail or '')
@@ -4651,6 +4671,11 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                             j.status = "PAUSED"
                             aff += 1
             elif act == "delete":
+                del_rows = (
+                    db.query(models.Job.id, models.Job.original_filename, models.Job.preset_name)
+                    .filter(models.Job.id.in_(req.job_ids))
+                    .all()
+                )
                 sys_rows = (
                     db.query(models.Job)
                     .options(defer(models.Job.hb_json_payload))
@@ -4669,8 +4694,16 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     mc.job_heartbeats.pop(jid, None)
                     mc.job_assigned_time.pop(jid, None)
                     mc.release_output_upload_slot(jid)
+                    mc.clear_job_failure_record(jid)
                 aff = db.query(models.Job).filter(models.Job.id.in_(req.job_ids)).delete(synchronize_session=False)
                 mc.invalidate_analytics_cache()
+                # Smazané úlohy do logu Manageru (2.14) – jinak z logu nejde poznat, proč úloha zmizela
+                user_rows = [r for r in del_rows if str(r.preset_name or "") != "SYSTEM_BUILD"]
+                if user_rows:
+                    shown = ", ".join(f"#{r.id} {r.original_filename or ''}".strip() for r in user_rows[:5])
+                    if len(user_rows) > 5:
+                        shown += " " + mc.T("api_jobs_deleted_more", len(user_rows) - 5)
+                    mc.append_manager_log(mc.T("api_jobs_deleted_user", len(user_rows), shown))
     except HTTPException:
         raise
     except Exception as e:

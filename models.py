@@ -15,6 +15,10 @@ class Job(Base):
         Index("ix_jobs_status_priority", "status", "priority", "created_at", "id"),
         Index("ix_jobs_status_completed", "status", "completed_at"),
         Index("ix_jobs_status_worker", "status", "worker_name"),
+        # Čísla úloh se nikdy nepoužijí znovu (2.14): workery úlohy poznají jen podle čísla – bez AUTOINCREMENT by SQLite
+        # po smazání posledních úloh dal novým úlohám stejná čísla a hotový výstup nebo rozběhnutý převod smazané úlohy
+        # by se přiřadil nové. Starší databáze převede jednou manager_core.ensure_jobs_ids_never_reused().
+        {"sqlite_autoincrement": True},
     )
 
     id = Column(Integer, primary_key=True, index=True)
@@ -85,8 +89,8 @@ class Job(Base):
     dup_key = Column(String, nullable=True, index=True)
     is_disc_source = Column(Boolean, default=False)
     burned_subs = Column(Integer, default=-1)
-    range_duration_sec = Column(Float, default=-1.0)
-    eta_feat = Column(String, nullable=True)        # 2.14: rysy úlohy pro odhad času (pixely, filtry, víc průchodů)   # část filmu (s), 0 = celý film, -1 = ještě nespočítáno (2.14)
+    range_duration_sec = Column(Float, default=-1.0)   # část filmu (s), 0 = celý film, -1 = ještě nespočítáno (2.14)
+    eta_feat = Column(String, nullable=True)        # 2.14: rysy úlohy pro odhad času (pixely, filtry, víc průchodů)
 
 
 # Alias pro sjednocený přístup k LPCM atributu
