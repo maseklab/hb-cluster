@@ -1337,6 +1337,15 @@ createApp({
         }
       }
 
+      // Worker, který čeká na aktualizaci, si nic nového nevezme, dokud nedoběhnou jeho rozběhnuté převody a neaktualizuje se
+      // (≈ 1,5 min) – všechny jeho řady (procesor i grafika) jsou do té doby obsazené.
+      for (const entry of workerSlotsMap.values()) {
+        if (!this.workerWaitsForUpdate(entry.worker)) continue;
+        const rows = [entry.slots, ...Object.values(entry.gpu)];
+        const freeAt = Math.max(0, ...rows.flat()) + 90;
+        for (const arr of rows) for (let i = 0; i < arr.length; i++) arr[i] = Math.max(arr[i], freeAt);
+      }
+
       const waitingJobs = queue.filter(j => j.status === 'WAITING');
       if (waitingJobs.length > 0) {
         if (workerSlotsMap.size === 0) {
@@ -2474,6 +2483,11 @@ createApp({
       const mch = this.state.ghcr_images?.channel || this.state.github_updater?.channel;
       return Boolean(w?.is_windows === false && wch && mch && wch !== mch);
     },
+    // Worker se má aktualizovat a není v čekání po neúspěchu: nic nového si nevezme, dokud nedokončí rozběhnuté
+    // převody a neaktualizuje se (stejně jako mc.worker_waits_for_update v Manageru)
+    workerWaitsForUpdate(w) {
+      return this.needsWorkerUpdate(w) && !this.workerUpdateBlockedUntil(w);
+    },
     workerUpdateBlockedUntil(w) {
       const until = Number(this.workerOta(w).blocked_until || 0);
       return (until * 1000 > Date.now()) ? until : 0;
@@ -3108,7 +3122,8 @@ createApp({
     },
     // Úloha pro grafiku, kterou teď nikdo nepřevede (kodér chybí v hw_encoders_ready): proč a kdo by ji vzal.
     // null = je kdo ji převede; jinak štítek: kodér žádný worker neověřil (červeně), nebo ho umí worker, který teď nemůže
-    // (spí – fialově jako na kartě workeru; offline, vypnutý příjem, 0 slotů grafiky, kodér pozastavený – oranžově).
+    // (spí – modrofialově jako na kartě workeru; čeká na aktualizaci – fialově jako štítek verze; offline, vypnutý příjem,
+    // 0 slotů grafiky, kodér pozastavený – oranžově).
     jobEncWait(j) {
       const dev = this.jobEncDevice(j);
       if (!j || j.status !== 'WAITING' || !dev || dev === 'cpu') return null;
@@ -3122,6 +3137,7 @@ createApp({
         if (this.gpuSlotsFor(w, dev) <= 0) return 'slots';
         const e = (w.gpu?.encoders || []).find(x => x.id === enc);
         if (e && Number(e.blocked_s || 0) > 0) return 'paused';
+        if (this.workerWaitsForUpdate(w)) return Number(w.active_jobs_count || 0) > 0 ? 'update_busy' : 'updating';
         return 'other';
       };
       const able = (this.state.workers || []).filter(w => (w.hw_encoders || []).includes(enc))
@@ -3134,7 +3150,8 @@ createApp({
       return {
         text: one ? this.t('q_enc_one_' + one.why, one.name) : this.t('q_enc_unavail', devLabel),
         tip: [this.t('q_enc_unavail_tip', encLabel), ...able.map(a => `• ${a.name}: ${this.t('q_enc_why_' + a.why)}`)].join('\n'),
-        cls: one && one.why === 'sleep' ? 'bg-indigo-950 border-indigo-700 text-indigo-200' : 'bg-amber-950 border-amber-700 text-amber-200',
+        cls: one && one.why === 'sleep' ? 'bg-indigo-950 border-indigo-700 text-indigo-200'
+          : (one && ['update_busy', 'updating'].includes(one.why) ? 'bg-violet-950 border-violet-700 text-violet-200' : 'bg-amber-950 border-amber-700 text-amber-200'),
       };
     },
     focusWorkerCard(workerName) {

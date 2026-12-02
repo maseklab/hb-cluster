@@ -2700,7 +2700,10 @@ def _get_next_job_locked(
                 "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
             }
 
-            if upd_req and len(rep_run) == 0 and not update_blocked:
+            # Worker, který se má aktualizovat, novou úlohu nedostane ani s rozběhnutými převody: odpověď s
+            # update_required celou přeskočí (worker.pyw / worker_linux.py: upd_pend → continue), takže by mu přidělená
+            # úloha visela, než by ji Manager vrátil do fronty. Dokončí rozběhnuté, aktualizuje se a pak si řekne.
+            if upd_req:
                 return idle_resp
 
             auto_build_tick_async("heartbeat")
@@ -4292,9 +4295,11 @@ def api_v2_get_state(request: Request):
             "security": {**SEC.summary(request), "workers": WREG.summary()},
             "workers_bound_elsewhere": bound_elsewhere_list(),
             "workers_name_clash": worker_name_clashes(),
-            # Kodéry grafiky, které teď převede aspoň jeden připojený worker s příjmem úloh (štítek „Chybí worker s …“)
+            # Kodéry grafiky, které teď převede aspoň jeden připojený worker s příjmem úloh (štítek u čekající úlohy).
+            # Worker, který čeká na aktualizaci, si do ní nevezme nic (nejdřív dokončí rozběhnuté převody) – nepočítá se.
             "hw_encoders_ready": mc.hw_encoders_ready(
-                {w["worker_name"]: w.get("gpu_slots_dev") or {} for w in w_list if w.get("is_online") and w.get("is_enabled")}),
+                {w["worker_name"]: w.get("gpu_slots_dev") or {} for w in w_list
+                 if w.get("is_online") and w.get("is_enabled") and not mc.worker_waits_for_update(w)}),
             "queue_4k_unservable": bool(w_list) and not any(
                 bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
             "workers": w_list,

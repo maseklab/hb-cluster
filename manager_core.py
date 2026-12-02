@@ -52,7 +52,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0-dev.12"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.13"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3952,6 +3952,22 @@ def worker_gpu_summary(w_name: str):
     prog = gpu.get("prog") if isinstance(gpu.get("prog"), list) and len(gpu.get("prog")) == 2 else None
     return {"state": state, "ts": int(gpu.get("ts") or 0), "devices": devs, "encoders": encs,
             "why": str(gpu.get("why") or "")[:120], "prog": prog}
+
+
+def worker_waits_for_update(w: dict, now: float = None) -> bool:
+    """Worker se má aktualizovat (jiná verze než WORKER_VERSION) a není v čekání po neúspěšném pokusu:
+    novou úlohu si nevezme, dokud nedokončí rozběhnuté převody a neaktualizuje se. w = položka workers[] ze stavu."""
+    ver = str((w or {}).get("version") or "")
+    if not ver or ver == "?" or ver == WORKER_VERSION:
+        return False
+    ota = (((w or {}).get("telemetry") or {}).get("diag") or {}).get("ota")
+    if isinstance(ota, dict):
+        try:
+            if float(ota.get("blocked_until") or 0) > (time.time() if now is None else now):
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
 
 
 def hw_encoders_ready(workers) -> list:
