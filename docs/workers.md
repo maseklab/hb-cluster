@@ -65,15 +65,17 @@ Expect much lower speed than a desktop PC: x265 on a Raspberry Pi 5 encodes 1080
 
 ## Slots, power and priority
 
-- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting on the card sets which jobs the worker takes for CPU encoding; graphics card jobs follow the *GPU slots* below.
+The worker card has two parts: **CPU** (slots, *Resolution*, power mode, *Prefer 4K*) and **Graphics** (every graphics card with its own slots and the encoders it tested).
+
+- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting sets which jobs the worker takes for CPU encoding; graphics card jobs follow the slots of each graphics card below.
 - **Power mode** (worker card in the Manager or the worker window):
   - **AUTO** – on Windows ECO while you use the computer and FULL after 3 minutes of inactivity; FULL on Linux.
   - **FULL** – all threads, below-normal priority.
   - **ECO** – fewer threads, lower priority; the computer stays usable.
   - **NIGHT** – FULL from 22:00 to 06:00, otherwise ECO (or E-cores).
   - **HYBRID ECO** – only efficiency cores on CPUs with P- and E-cores.
-  - **CUSTOM** – choose exact cores (P-cores / E-cores / SMT).
-- **GPU slots** – how many graphics card jobs run at once on each graphics card of the worker (default 1, 0 = no graphics card jobs). They are separate from the CPU slots above – see [Graphics card encoding](encoding.md#graphics-card-encoding-beta).
+  - **CUSTOM** – choose exact cores (P-cores / E-cores / SMT); the core selection appears on the worker card when you choose CUSTOM.
+- **Graphics card slots** – how many jobs run at once on a graphics card, set separately for each card (default 1, 0 = that card takes no jobs). They are separate from the CPU slots above – see [Graphics card encoding](encoding.md#graphics-card-encoding-beta).
 - **Prefer 4K** – the worker takes 4K jobs first.
 - **Job intake** – a worker with intake off finishes its running jobs and takes no new ones. **Stop** cancels its running jobs immediately and turns intake off.
 

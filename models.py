@@ -112,6 +112,7 @@ class WorkerPolicy(Base):
     power_mode = Column(String, default="AUTO")
     custom_cores = Column(String, default="")
     gpu_slots = Column(Integer, default=1)   # úlohy na grafice zároveň na každé grafice (2.14), 0 = grafiku nebere
+    gpu_slots_dev = Column(String, nullable=True)   # 2.14: sloty po výrobcích grafiky, JSON {"nvidia": 1, "intel": 2}; chybí = gpu_slots
 
 
 class EncodeSample(Base):

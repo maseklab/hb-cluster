@@ -23,7 +23,7 @@ import datetime
 import threading
 import urllib.parse
 import ipaddress
-from typing import Optional, List
+from typing import Optional, List, Dict
 import anyio
 from sqlalchemy import or_
 from sqlalchemy.exc import OperationalError
@@ -826,6 +826,7 @@ class V2WorkerPolicyRequest(BaseModel):
     use_local_temp: Optional[bool] = None
     is_enabled: Optional[bool] = None
     gpu_slots: Optional[int] = None
+    gpu_slots_dev: Optional[Dict[str, int]] = None   # 2.14: sloty po výrobcích grafiky {"nvidia": 1, "intel": 2}
 
 
 class V2WorkerWindowsSettingsRequest(BaseModel):
@@ -1468,7 +1469,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
                 continue
             if mc.AppState.smart_premux and not can_premux and mc.is_job_disc_or_iso(j):
                 continue
-            if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots(pol)):   # kodér grafiky, který worker neověřil (2.14)
+            if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots_map(pol)):   # kodér grafiky, který worker neověřil (2.14)
                 continue
             if not mc.worker_takes_job_resolution(pol, j):        # „Rozlišení“ / 4K jen pro úlohy na procesoru (2.14)
                 continue
@@ -2786,7 +2787,7 @@ def _get_next_job_locked(
             ).count()
 
             # Sloty grafiky (2.14): úlohy na grafice se do slotů procesoru nepočítají – každá grafika (výrobce)
-            # má vlastní řadu `gpu_slots` míst. Uživatel vidí jednu frontu.
+            # má vlastní řadu míst (worker_gpu_slots_map, každá karta svoje číslo). Uživatel vidí jednu frontu.
             gpu_used = {}
             cpu_jobs = []
             for cj in compute_jobs:
@@ -2796,7 +2797,7 @@ def _get_next_job_locked(
                 else:
                     cpu_jobs.append(cj)
             used_slots = sum(mc.get_job_weight(j) for j in cpu_jobs)
-            gpu_slots = mc.worker_gpu_slots(pol)
+            gpu_slots = mc.worker_gpu_slots_map(pol)
             can_4k = mc.worker_allows_4k(pol)
             def_ms = mc.default_slots_for_worker(pol)
             max_slots = mc.clamp_num(getattr(pol, "max_slots", def_ms), 1, 16, def_ms, as_int=True)
@@ -2809,10 +2810,8 @@ def _get_next_job_locked(
                     return idle_resp
 
             cpu_free = used_slots < max_slots
-            gpu_free_devs = set()
-            if gpu_slots > 0:
-                gpu_free_devs = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(worker_name)}
-                gpu_free_devs = {d for d in gpu_free_devs if d in hbe.GPU_DEVICES and gpu_used.get(d, 0) < gpu_slots}
+            gpu_free_devs = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(worker_name)}
+            gpu_free_devs = {d for d in gpu_free_devs if d in hbe.GPU_DEVICES and gpu_used.get(d, 0) < gpu_slots.get(d, 0)}
             if not cpu_free and not gpu_free_devs:
                 return idle_resp
 
@@ -4162,6 +4161,7 @@ def api_v2_get_state(request: Request):
                 "active_jobs_count": act_by_w.get(w_name, 0),
                 "used_slots": used_slots_by_w.get(w_name, 0),
                 "gpu_slots": mc.worker_gpu_slots(pol) if pol else mc.GPU_SLOTS_DEFAULT,
+                "gpu_slots_dev": mc.worker_gpu_slots_map(pol),
                 "gpu_used": gpu_used_by_w.get(w_name, {}),
                 "held_disk_jobs_count": held_by_w.get(w_name, 0),
                 "max_slots": int(pol.max_slots if pol else def_ms),
@@ -4294,7 +4294,7 @@ def api_v2_get_state(request: Request):
             "workers_name_clash": worker_name_clashes(),
             # Kodéry grafiky, které teď převede aspoň jeden připojený worker s příjmem úloh (štítek „Chybí worker s …“)
             "hw_encoders_ready": mc.hw_encoders_ready(
-                [w["worker_name"] for w in w_list if w.get("is_online") and w.get("is_enabled") and int(w.get("gpu_slots") or 0) > 0]),
+                {w["worker_name"]: w.get("gpu_slots_dev") or {} for w in w_list if w.get("is_online") and w.get("is_enabled")}),
             "queue_4k_unservable": bool(w_list) and not any(
                 bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
             "workers": w_list,
@@ -4960,7 +4960,7 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
         if w_bound and w_bound != worker_name:
             mc.append_manager_log(f"[SECURITY] Worker „{w_bound}“ se pokusil změnit politiku cizího workeru „{worker_name}“.")
             raise HTTPException(status_code=403, detail="worker_policy_not_allowed")
-        if any(getattr(req, f) is not None for f in ("capability", "allow_4k", "max_slots", "staging_mode", "prioritize_4k", "use_local_temp", "gpu_slots")):
+        if any(getattr(req, f) is not None for f in ("capability", "allow_4k", "max_slots", "staging_mode", "prioritize_4k", "use_local_temp", "gpu_slots", "gpu_slots_dev")):
             mc.append_manager_log(f"[SECURITY] Worker „{w_bound or worker_name}“ se pokusil změnit vyhrazené pole politiky.")
             raise HTTPException(status_code=403, detail="worker_policy_field_not_allowed")
     try:
@@ -4993,6 +4993,10 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
                 pol.use_local_temp = bool(req.use_local_temp)
             if req.gpu_slots is not None:
                 pol.gpu_slots = mc.clamp_num(req.gpu_slots, 0, mc.GPU_SLOTS_MAX, mc.GPU_SLOTS_DEFAULT, as_int=True)
+            if req.gpu_slots_dev is not None:
+                dev_m = mc.parse_gpu_slots_dev(pol.gpu_slots_dev)
+                dev_m.update(mc.parse_gpu_slots_dev(req.gpu_slots_dev))
+                pol.gpu_slots_dev = json.dumps(dev_m, sort_keys=True) if dev_m else None
             if req.is_enabled is not None:
                 pol.is_enabled = bool(req.is_enabled)
             if req.is_enabled is True:
@@ -5005,7 +5009,7 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
             return {"ok": True, "smart_premux": mc.AppState.smart_premux, "premux_allowed": pm_ok, "note": note,
                     "policy": {"max_slots": int(pol.max_slots or 0), "capability": pol.capability or "all",
                                "allow_4k": mc.worker_allows_4k(pol), "prioritize_4k": bool(pol.prioritize_4k),
-                               "gpu_slots": mc.worker_gpu_slots(pol)}}
+                               "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol)}}
     except HTTPException:
         raise
     except Exception as e:

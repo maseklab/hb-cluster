@@ -7595,12 +7595,40 @@ if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(fac)) == 0 and fac.va
                         "vram": int(d.DedicatedVideoMemory), "sw": bool(d.Flags & 2)})
         ctypes.WINFUNCTYPE(W.ULONG, ctypes.c_void_p)(avt[2])(ad)
     ctypes.WINFUNCTYPE(W.ULONG, ctypes.c_void_p)(vt[2])(fac)
+# Typ adaptéru z jádra Windows (D3DKMT): Vzdálená plocha (a jiné virtuální displeje) má vlastní adaptér, který DXGI hlásí
+# pod jménem karty, jež za něj kreslí – sám nekreslí (bez Render) a je to nepřímý displej (IndirectDisplay).
+class KAI(ctypes.Structure): _fields_ = [("hAdapter", W.UINT), ("AdapterLuid", LUID), ("NumOfSources", W.ULONG), ("bPrecise", W.BOOL)]
+class KEA2(ctypes.Structure): _fields_ = [("NumAdapters", W.ULONG), ("pAdapters", ctypes.POINTER(KAI))]
+class KQAI(ctypes.Structure): _fields_ = [("hAdapter", W.UINT), ("Type", ctypes.c_int), ("pData", ctypes.c_void_p), ("Size", W.UINT)]
+class KCA(ctypes.Structure): _fields_ = [("hAdapter", W.UINT)]
+kt = {}
+try:
+    gdi = ctypes.WinDLL("gdi32.dll")
+    e = KEA2()
+    if (gdi.D3DKMTEnumAdapters2(ctypes.byref(e)) & 0xFFFFFFFF) in (0, 0xC0000023) and 0 < e.NumAdapters <= 64:
+        arr = (KAI * e.NumAdapters)()
+        e.pAdapters = arr
+        if (gdi.D3DKMTEnumAdapters2(ctypes.byref(e)) & 0xFFFFFFFF) == 0:
+            for k in range(min(e.NumAdapters, 64)):
+                ka = arr[k]
+                tv = W.UINT(0)
+                q = KQAI(ka.hAdapter, 15, ctypes.cast(ctypes.byref(tv), ctypes.c_void_p), ctypes.sizeof(tv))   # KMTQAITYPE_ADAPTERTYPE
+                if (gdi.D3DKMTQueryAdapterInfo(ctypes.byref(q)) & 0xFFFFFFFF) == 0:
+                    kt["0x%08x_0x%08x" % (ka.AdapterLuid.High & 0xFFFFFFFF, ka.AdapterLuid.Low)] = int(tv.value)
+                gdi.D3DKMTCloseAdapter(ctypes.byref(KCA(ka.hAdapter)))
+except Exception:
+    kt = {}
+for a in out:
+    t = kt.get(a["luid"])
+    if t is not None:
+        a["render"], a["indirect"] = bool(t & 1), bool(t & 64)
 print(json.dumps(out))
 '''
 
 
 def windows_gpu_adapters():
-    """Grafické adaptéry z DXGI: [{name, ven, luid, vram, sw}] (luid ve tvaru čítačů výkonu), None = nejde zjistit."""
+    """Grafické adaptéry z DXGI: [{name, ven, luid, vram, sw, render?, indirect?}] (luid ve tvaru čítačů výkonu), None = nejde zjistit.
+    render / indirect jsou z jádra Windows (D3DKMT) – chybí, když se ho nejde zeptat."""
     if os.name != "nt":
         return None
     exe_dir = os.path.dirname(sys.executable or "")
@@ -7709,7 +7737,9 @@ def gpu_load_from_pdh(engines, memory, adapters, hb_pids) -> list:
         if m:
             mem[m.group(1).lower()] = mem.get(m.group(1).lower(), 0.0) + max(0.0, float(val))
     if adapters:
-        cand = [a for a in adapters if not a.get("sw") and GPU_PCI_VENDORS.get(str(a.get("ven") or "").lower())]
+        # Bez softwarového adaptéru a bez virtuálních displejů (Vzdálená plocha: DXGI ho hlásí jménem skutečné karty → karta 2×)
+        cand = [a for a in adapters if not a.get("sw") and GPU_PCI_VENDORS.get(str(a.get("ven") or "").lower())
+                and not a.get("indirect") and a.get("render") is not False]
     else:
         cand = [{"name": f"GPU {i + 1}", "ven": "", "luid": luid, "vram": 0} for i, luid in enumerate(sorted(per))]
     out, seen = [], set()

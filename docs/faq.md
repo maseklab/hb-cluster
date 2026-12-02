@@ -33,7 +33,7 @@ Yes, in beta: the Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4
 In the **Live Logs** tab (Manager and all workers, in your browser's time zone). On disk: `cluster_manager.log` and `cluster_workers.log` in the Manager's `/data`, `worker.log` in a Linux worker's `/data`, `app\cluster_debug.log` in a Windows worker's folder. The Manager writes its log in UTC unless you set `TZ` for its container.
 
 **A graphics card job waits with "No worker for …".**
-Only a worker that has tested exactly that encoder gets the job. Check the **Graphics** row on the worker card (Workers tab): is the encoder green, are the worker's *GPU slots* above 0 and is its job intake on? A Linux worker cannot encode on a graphics card yet. After a driver update use **Test again**.
+Only a worker that has tested exactly that encoder gets the job. Check the **Graphics** part of the worker card (Workers tab): is the encoder green, are the slots of that card above 0 and is the worker's job intake on? A Linux worker cannot encode on a graphics card yet. After a driver update use **Test again**.
 
 **A graphics card job is not much faster than expected.**
 HandBrake reads the source only as fast as it encodes. Over a slow or distant connection (VPN, another building) the network is the limit, not the graphics card – a nearly idle video encoder in Monitoring shows it. Turn on **Copy source to local disk** for such a worker.

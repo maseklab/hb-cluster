@@ -33,7 +33,7 @@ Ano, v betě: Manager i Linux worker běží na 64bitovém ARM (Raspberry Pi 4 /
 Na záložce **Živé logy** (Manager i všechny workery, v čase vašeho prohlížeče). Na disku: `cluster_manager.log` a `cluster_workers.log` v `/data` Manageru, `worker.log` v `/data` Linux workeru, `app\cluster_debug.log` ve složce Windows workeru. Manager zapisuje svůj log v UTC, pokud jeho kontejneru nenastavíte `TZ`.
 
 **Úloha pro grafiku čeká se štítkem „Není worker pro …“.**
-Úlohu dostane jen worker, který si přesně ten kodér vyzkoušel. Podívejte se na řádek **Grafika** na kartě workeru (záložka Workery): je kodér zelený, má worker *sloty grafiky* větší než 0 a zapnutý příjem úloh? Linux worker na grafice zatím převádět neumí. Po aktualizaci ovladače použijte **Otestovat znovu**.
+Úlohu dostane jen worker, který si přesně ten kodér vyzkoušel. Podívejte se na část **Grafika** na kartě workeru (záložka Workery): je kodér zelený, má ta karta sloty větší než 0 a má worker zapnutý příjem úloh? Linux worker na grafice zatím převádět neumí. Po aktualizaci ovladače použijte **Otestovat znovu**.
 
 **Úloha pro grafiku není o moc rychlejší.**
 HandBrake čte zdroj jen tak rychle, jak převádí. Na pomalém nebo vzdáleném připojení (VPN, jiná budova) brzdí síť, ne grafika – v Monitoringu to poznáte podle téměř nevytíženého video kodéru. U takového workeru zapněte **Kopírovat zdroj na lokální disk**.

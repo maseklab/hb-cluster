@@ -52,7 +52,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0-dev.9"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.14.0-dev.10"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -723,6 +723,7 @@ DB_MIGRATION_COLS = [
     ("worker_policies", "custom_cores", "VARCHAR DEFAULT ''"),
     ("worker_policies", "allow_4k", "BOOLEAN DEFAULT 1"),
     ("worker_policies", "gpu_slots", "INTEGER DEFAULT 1"),
+    ("worker_policies", "gpu_slots_dev", "VARCHAR"),
     ("jobs", "worker_version", "VARCHAR"),
     ("jobs", "fps_current", "FLOAT DEFAULT 0.0"),
     ("jobs", "fps_avg", "FLOAT DEFAULT 0.0"),
@@ -1173,6 +1174,7 @@ def save_manager_config(db_session=None):
                         "prioritize_4k": bool(p.prioritize_4k),
                         "use_local_temp": bool(p.use_local_temp),
                         "gpu_slots": worker_gpu_slots(p),
+                        "gpu_slots_dev": parse_gpu_slots_dev(getattr(p, "gpu_slots_dev", None)),
                     }
             AppState.worker_policies_backup = wp_snap
         except Exception:
@@ -3635,14 +3637,17 @@ def job_video_encoder_id(job) -> str:
 
 def worker_can_encode_job(w_name: str, job, gpu_slots=None) -> bool:
     """Smí worker úlohu převést kvůli kodéru? Úlohy pro CPU ano vždy, úlohy pro grafiku jen s ověřeným kodérem,
-    který mu Manager zrovna nepozastavil po chybě, a jen když má worker sloty grafiky (gpu_slots 0 = grafiku nebere)."""
+    který mu Manager zrovna nepozastavil po chybě, a jen když má worker na té grafice sloty (0 = grafiku nebere).
+    gpu_slots: sloty po výrobcích {"nvidia": 1, …} (worker_gpu_slots_map) nebo jedno číslo pro všechny grafiky."""
     if is_system_build_job(job):
         return True
     enc = job_video_encoder_id(job)
     if not hbe.needs_hw_encoder(enc):
         return True
-    if gpu_slots is not None and int(gpu_slots or 0) <= 0:
-        return False
+    if gpu_slots is not None:
+        n = gpu_slots.get(hbe.encoder_device(enc), 0) if isinstance(gpu_slots, dict) else gpu_slots
+        if int(n or 0) <= 0:
+            return False
     if worker_gpu_block_left(w_name, enc) > 0:
         return False
     return enc in worker_verified_encoders(w_name)
@@ -3673,8 +3678,34 @@ def job_gpu_device(job) -> str:
 
 
 def worker_gpu_slots(pol) -> int:
+    """Výchozí sloty grafiky workeru (platí pro výrobce, kterému uživatel sloty zvlášť nenastavil)."""
     return clamp_num(getattr(pol, "gpu_slots", GPU_SLOTS_DEFAULT) if pol is not None else GPU_SLOTS_DEFAULT,
                      0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True)
+
+
+def parse_gpu_slots_dev(raw) -> dict:
+    """Sloty po výrobcích grafiky z JSON (nebo slovníku): {"nvidia": 1, "intel": 2}; jen známí výrobci, 0–GPU_SLOTS_MAX."""
+    try:
+        d = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
+    except (TypeError, ValueError):
+        d = None
+    out = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            dev = str(k or "").strip().lower()
+            if dev in hbe.GPU_DEVICES and v is not None and not isinstance(v, bool):
+                out[dev] = clamp_num(v, 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True)
+    return out
+
+
+def worker_gpu_slots_for(pol, dev: str) -> int:
+    """Kolik úloh worker převádí zároveň na grafice daného výrobce (2.14: každá karta vlastní sloty)."""
+    m = parse_gpu_slots_dev(getattr(pol, "gpu_slots_dev", None)) if pol is not None else {}
+    return m[dev] if dev in m else worker_gpu_slots(pol)
+
+
+def worker_gpu_slots_map(pol) -> dict:
+    return {d: worker_gpu_slots_for(pol, d) for d in hbe.GPU_DEVICES}
 
 
 def worker_gpu_block_left(w_name: str, enc: str) -> int:
@@ -3856,7 +3887,7 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
         pol = pols.get(w_name)
         if pol is None or not pol.is_enabled:
             continue
-        if not worker_can_encode_job(w_name, job, worker_gpu_slots(pol)):
+        if not worker_can_encode_job(w_name, job, worker_gpu_slots_map(pol)):
             continue
         if not worker_takes_job_resolution(pol, job):
             continue
@@ -3923,11 +3954,18 @@ def worker_gpu_summary(w_name: str):
             "why": str(gpu.get("why") or "")[:120], "prog": prog}
 
 
-def hw_encoders_ready(worker_names) -> list:
-    """Kodéry grafiky, které teď může převést aspoň jeden z uvedených workerů (online, s příjmem úloh)."""
+def hw_encoders_ready(workers) -> list:
+    """Kodéry grafiky, které teď může převést aspoň jeden z uvedených workerů (online, s příjmem úloh).
+    workers: {jméno: sloty po výrobcích grafiky} – grafika s 0 sloty se nepočítá; nebo jen seznam jmen."""
     ready = set()
-    for wn in worker_names or ():
-        ready |= {e for e in worker_verified_encoders(wn) if worker_gpu_block_left(wn, e) <= 0}
+    items = workers.items() if isinstance(workers, dict) else ((wn, None) for wn in (workers or ()))
+    for wn, slots in items:
+        for e in worker_verified_encoders(wn):
+            if worker_gpu_block_left(wn, e) > 0:
+                continue
+            if isinstance(slots, dict) and int(slots.get(hbe.encoder_device(e), 0) or 0) <= 0:
+                continue
+            ready.add(e)
     return sorted(ready)
 
 
@@ -5701,8 +5739,9 @@ def eta_predict_overhead(w_name: str, src_bytes: int, partial: bool) -> float:
 
 def _eta_job_lane_conc(pol, job) -> float:
     """Kolik úloh stejného druhu poběží na workeru najednou (podle slotů)."""
-    if job_gpu_device(job):
-        return float(max(1, worker_gpu_slots(pol) if pol is not None else GPU_SLOTS_DEFAULT))
+    dev = job_gpu_device(job)
+    if dev:
+        return float(max(1, worker_gpu_slots_for(pol, dev) if pol is not None else GPU_SLOTS_DEFAULT))
     ms = int(getattr(pol, "max_slots", 0) or 0) if pol is not None else 0
     if ms <= 0:
         return 1.0
@@ -5740,7 +5779,7 @@ def annotate_queue_eta(sorted_q, q_ser, pol_map: dict, online: set):
         out = {}
         for w in names:
             pol = pol_map.get(w)
-            if j.status == "WAITING" and not worker_can_encode_job(w, j, worker_gpu_slots(pol) if pol is not None else None):
+            if j.status == "WAITING" and not worker_can_encode_job(w, j, worker_gpu_slots_map(pol) if pol is not None else None):
                 continue
             try:
                 p = eta_job_prediction(j, w, pol)
@@ -6382,6 +6421,7 @@ def restore_worker_policies_from_backup(db_session):
                 power_mode=str(b_cfg.get("power_mode") or AppState.default_power_mode),
                 custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
                 gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
+                gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
             )
             db_session.add(pol)
         else:
@@ -6411,6 +6451,7 @@ def get_or_create_worker_policy(db_session, w_name: str):
             power_mode=str(b_cfg.get("power_mode") or AppState.default_power_mode),
             custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
             gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
+            gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
         )
         try:
             db_session.add(pol)

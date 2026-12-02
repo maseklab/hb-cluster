@@ -62,6 +62,8 @@ const HB_GPU_DEVICES = ['nvidia', 'intel', 'amd'];
 const HB_ENC_DEVICE_ORDER = ['cpu', 'gpu', 'nvidia', 'intel', 'amd', 'mf', 'apple'];
 const HB_ENC_DEVICE_LABELS = { cpu: 'CPU', nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD', mf: 'MediaFoundation', apple: 'Apple' };
 
+// Volitelná loga výrobců na kartě workeru (štítky Procesor / Grafika): 'brand-intel', 'brand-amd', 'brand-nvidia', 'brand-arm'.
+// Vložte cestu SVG o rozměru 24×24 s fill="currentColor" stroke="none" (stejně jako 'windows'); bez nich štítek ukáže jen název.
 const SVG_ICONS = {
   'list': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>',
   'chart': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/>',
@@ -117,7 +119,12 @@ const SVG_ICONS = {
   'arrow-up': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 19.5v-15m0 0l-6.75 6.75M12 4.5l6.75 6.75"/>',
   'docker': '<rect x="4" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="7.6" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="11.2" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="14.8" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="7.6" y="6" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="11.2" y="6" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="11.2" y="3" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><path stroke-linecap="round" stroke-linejoin="round" d="M2.5 12.5h15.5c.8 0 1.5-.4 2-1.1.7.2 1.6.1 2.2-.4-.3-.8-1.1-1.3-2-1.3-.2-.7-.7-1.4-1.4-1.7-.4.6-.5 1.4-.3 2.1M2.5 12.5c-.3 3.5 2.2 6.5 6.5 6.5 5 0 8.5-2.5 9.7-6.5"/>',
   'tux': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 3c-2.2 0-3.5 1.8-3.5 4 0 1.2.4 2.2 1 3-.5 1-2 2.5-3.5 4-1.2 1.2-1 3.5.5 4.5 1.5 1 4 .5 5.5.5s4 .5 5.5-.5c1.5-1 1.7-3.3.5-4.5-1.5-1.5-3-3-3.5-4 .6-.8 1-1.8 1-3 0-2.2-1.3-4-3.5-4z"/><circle cx="10" cy="7" r="0.75" fill="currentColor"/><circle cx="14" cy="7" r="0.75" fill="currentColor"/><path stroke-linecap="round" stroke-linejoin="round" d="M11 9.5c.3.3.7.5 1 .5s.7-.2 1-.5"/>',
-  'scale': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 3v17.25m0 0c-1.472 0-2.882.265-4.185.75M12 20.25c1.472 0 2.882.265 4.185.75M18.75 4.97A48.416 48.416 0 0012 4.5c-2.291 0-4.545.16-6.75.47m13.5 0c1.01.143 2.01.317 3 .52m-3-.52l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.988 5.988 0 01-2.031.352 5.988 5.988 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L18.75 4.971zm-16.5.52c.99-.203 1.99-.377 3-.52m0 0l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.989 5.989 0 01-2.031.352 5.989 5.989 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L5.25 4.971z"/>'
+  'scale': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 3v17.25m0 0c-1.472 0-2.882.265-4.185.75M12 20.25c1.472 0 2.882.265 4.185.75M18.75 4.97A48.416 48.416 0 0012 4.5c-2.291 0-4.545.16-6.75.47m13.5 0c1.01.143 2.01.317 3 .52m-3-.52l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.988 5.988 0 01-2.031.352 5.988 5.988 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L18.75 4.971zm-16.5.52c.99-.203 1.99-.377 3-.52m0 0l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.989 5.989 0 01-2.031.352 5.989 5.989 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L5.25 4.971z"/>',
+  // Loga výrobců ze Simple Icons (24×24, CC0-1.0)
+  'brand-intel': '<path d="M20.42 7.345v9.18h1.651v-9.18zM0 7.475v1.737h1.737V7.474zm9.78.352v6.053c0 .513.044.945.13 1.292.087.34.235.618.44.828.203.21.475.359.803.451.334.093.754.136 1.255.136h.216v-1.533c-.24 0-.445-.012-.593-.037a.672.672 0 0 1-.39-.173.693.693 0 0 1-.173-.377 4.002 4.002 0 0 1-.037-.606v-2.182h1.193v-1.416h-1.193V7.827zm-3.505 2.312c-.396 0-.76.08-1.082.241-.327.161-.6.384-.822.668l-.087.117v-.902H2.658v6.256h1.639v-3.214c.018-.588.16-1.02.433-1.299.29-.297.642-.445 1.044-.445.476 0 .841.149 1.082.433.235.284.359.686.359 1.2v3.324h1.663V12.97c.006-.89-.229-1.595-.686-2.09-.458-.495-1.1-.742-1.917-.742zm10.065.006a3.252 3.252 0 0 0-2.306.946c-.29.29-.525.637-.692 1.033a3.145 3.145 0 0 0-.254 1.273c0 .452.08.878.241 1.274.161.395.39.742.674 1.032.284.29.637.526 1.045.693.408.173.86.26 1.342.26 1.397 0 2.262-.637 2.782-1.23l-1.187-.904c-.248.297-.841.699-1.583.699-.464 0-.847-.105-1.138-.321a1.588 1.588 0 0 1-.593-.872l-.019-.056h4.915v-.587c0-.451-.08-.872-.235-1.267a3.393 3.393 0 0 0-.661-1.033 3.013 3.013 0 0 0-1.02-.692 3.345 3.345 0 0 0-1.311-.248zm-16.297.118v6.256h1.651v-6.256zm16.278 1.286c1.132 0 1.664.797 1.664 1.255l-3.32.006c0-.458.525-1.255 1.656-1.261zm7.073 3.814a.606.606 0 0 0-.606.606.606.606 0 0 0 .606.606.606.606 0 0 0 .606-.606.606.606 0 0 0-.606-.606zm-.008.105a.5.5 0 0 1 .002 0 .5.5 0 0 1 .5.501.5.5 0 0 1-.5.5.5.5 0 0 1-.5-.5.5.5 0 0 1 .498-.5zm-.233.155v.699h.13v-.285h.093l.173.285h.136l-.18-.297a.191.191 0 0 0 .118-.056c.03-.03.05-.074.05-.136 0-.068-.02-.117-.063-.154-.037-.038-.105-.056-.185-.056zm.13.099h.154c.019 0 .037.006.056.012a.064.064 0 0 1 .037.031c.013.013.012.031.012.056a.124.124 0 0 1-.012.055.164.164 0 0 1-.037.031c-.019.006-.037.013-.056.013h-.154Z" fill="currentColor" stroke="none"/>',
+  'brand-amd': '<path d="M18.324 9.137l1.559 1.56h2.556v2.557L24 14.814V9.137zM2 9.52l-2 4.96h1.309l.37-.982H3.9l.408.982h1.338L3.432 9.52zm4.209 0v4.955h1.238v-3.092l1.338 1.562h.188l1.338-1.556v3.091h1.238V9.52H10.47l-1.592 1.845L7.287 9.52zm6.283 0v4.96h2.057c1.979 0 2.88-1.046 2.88-2.472 0-1.36-.937-2.488-2.747-2.488zm1.237.91h.792c1.17 0 1.63.711 1.63 1.57 0 .728-.372 1.572-1.616 1.572h-.806zm-10.985.273l.791 1.932H2.008zm17.137.307l-1.604 1.603v2.25h2.246l1.604-1.607h-2.246z" fill="currentColor" stroke="none"/>',
+  'brand-nvidia': '<path d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z" fill="currentColor" stroke="none"/>',
+  'brand-arm': '<path d="M5.419 8.534h1.614v6.911H5.419v-.72c-.71.822-1.573.933-2.07.933C1.218 15.658 0 13.882 0 11.985c0-2.253 1.542-3.633 3.37-3.633.507 0 1.4.132 2.049.984zm-3.765 3.491c0 1.198.751 2.202 1.918 2.202 1.015 0 1.959-.74 1.959-2.181 0-1.512-.934-2.233-1.959-2.233-1.167-.01-1.918.974-1.918 2.212zm7.297-3.49h1.613v.618a3 3 0 0 1 .67-.578c.314-.183.619-.233.984-.233.396 0 .822.06 1.269.324l-.66 1.462a1.432 1.432 0 0 0-.822-.244c-.345 0-.69.05-1.005.376-.446.477-.446 1.136-.446 1.593v3.582H8.94zm5.56 0h1.614v.639c.538-.66 1.177-.822 1.705-.822.72 0 1.4.345 1.786 1.015.579-.822 1.441-1.015 2.05-1.015.842 0 1.573.396 1.969 1.086.132.233.365.74.365 1.745v4.272h-1.614V11.65c0-.771-.08-1.086-.152-1.228-.101-.264-.345-.609-.923-.609-.396 0-.741.213-.954.508-.284.395-.315.984-.315 1.572v3.562H18.43V11.65c0-.771-.081-1.086-.152-1.228-.102-.264-.345-.609-.924-.609-.396 0-.74.213-.954.508-.284.395-.314.984-.314 1.572v3.562h-1.573z" fill="currentColor" stroke="none"/>'
 };
 
 createApp({
@@ -1279,9 +1286,11 @@ createApp({
       const jobGpuDev = (j) => (HB_GPU_DEVICES.includes(j?.enc_device) ? j.enc_device : this.encDeviceOf(j?.enc_id || j?.video_encoder));
       for (const w of workerPool) {
         const maxSlots = Math.max(1, parseInt(w.max_slots || 1, 10) || 1);
-        const gSlots = Math.max(0, parseInt(w.gpu_slots ?? 1, 10) || 0);
         const gpu = {};
-        if (gSlots > 0) for (const d of this.workerGpuDevices(w)) gpu[d] = new Array(gSlots).fill(0);
+        for (const d of this.workerGpuDevices(w)) {
+          const gSlots = this.gpuSlotsFor(w, d);
+          if (gSlots > 0) gpu[d] = new Array(gSlots).fill(0);
+        }
         workerSlotsMap.set(w.worker_name, { worker: w, slots: new Array(maxSlots).fill(0), gpu });
       }
 
@@ -2550,11 +2559,22 @@ createApp({
       return [...new Set((w?.hw_encoders || []).map(e => this.encDeviceOf(e)).filter(Boolean))];
     },
     workerHasGpu(w) { return this.workerGpuDevices(w).length > 0; },
-    gpuCapTotal(w) { return this.workerGpuDevices(w).length * Math.max(0, parseInt(w?.gpu_slots ?? 1, 10) || 0); },
+    // Sloty grafiky po kartách (2.14): výrobce grafiky → počet úloh najednou; chybí = společné gpu_slots
+    gpuSlotsFor(w, dev) {
+      const m = w?.gpu_slots_dev || {};
+      const v = (m[dev] !== undefined && m[dev] !== null) ? m[dev] : (w?.gpu_slots ?? 1);
+      return Math.max(0, Math.min(4, parseInt(v, 10) || 0));
+    },
+    setGpuSlotsFor(w, dev, val) {
+      const n = Math.max(0, Math.min(4, parseInt(val, 10) || 0));
+      w.gpu_slots_dev = { ...(w.gpu_slots_dev || {}), [dev]: n };
+      this.saveWorkerPolicy(w, { gpu_slots_dev: { [dev]: n } });
+    },
+    gpuCapTotal(w) { return this.workerGpuDevices(w).reduce((s, d) => s + this.gpuSlotsFor(w, d), 0); },
     gpuUsedTotal(w) { return Object.values(w?.gpu_used || {}).reduce((s, n) => s + (Number(n) || 0), 0); },
     gpuUsedTip(w) {
       const devs = this.workerGpuDevices(w);
-      const parts = devs.map(d => `${HB_ENC_DEVICE_LABELS[d] || d}: ${Number((w?.gpu_used || {})[d] || 0)}/${Math.max(0, parseInt(w?.gpu_slots ?? 1, 10) || 0)}`);
+      const parts = devs.map(d => `${HB_ENC_DEVICE_LABELS[d] || d}: ${Number((w?.gpu_used || {})[d] || 0)}/${this.gpuSlotsFor(w, d)}`);
       return [this.t('wrk_gpu_slots_tip'), ...parts].join('\n');
     },
     // ===== Test grafiky (2.14): řádek „Grafika“ na kartě workeru =====
@@ -2605,6 +2625,8 @@ createApp({
       }
       if (g.state === 'waiting') return { text: this.t('wrk_gpu_st_waiting'), cls: 'text-sky-300' };
       if (g.state === 'pending' && !(g.encoders || []).length) return { text: this.t('wrk_gpu_st_pending'), cls: 'text-slate-400' };
+      // Linux worker na grafice zatím nepřevádí – není to chyba, jen informace (Windows bez kodérů = skutečný problém)
+      if (g.state === 'no_encoders' && w.is_windows === false) return { text: this.t('wrk_gpu_linux_soon'), cls: 'text-slate-400' };
       if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300' };
       if (g.state === 'no_hb') return { text: this.t('wrk_gpu_st_no_hb'), cls: 'text-amber-300' };
       if (g.state === 'error') return { text: this.t('wrk_gpu_st_error', g.why || '?'), cls: 'text-amber-300' };
@@ -4357,8 +4379,33 @@ createApp({
       this.expandedWorkerSettings[w.worker_name] = open;
     },
     onWorkerPowerModeChange(w) {
-      this.saveWorkerPolicy(w);
-      if (w.power_mode === 'CUSTOM' && !this.expandedWorkerSettings[w.worker_name]) this.toggleWorkerSettingsPanel(w);
+      this.saveWorkerPolicy(w);   // výběr jader se u CUSTOM ukáže přímo v části Procesor
+    },
+    // Část Procesor na kartě workeru (2.14): výrobce procesoru jako neutrální štítek, model bez jména výrobce
+    cpuVendor(w) {
+      const m = String(w?.telemetry?.diag?.cpu_model || '');
+      if (/\bintel\b/i.test(m)) return 'Intel';
+      if (/\b(amd|ryzen|epyc|threadripper|athlon)\b/i.test(m)) return 'AMD';
+      if (this.workerArch(w) === 'arm64' || /\b(cortex|neoverse|arm)\b/i.test(m)) return 'ARM';
+      return '';
+    },
+    workerCpuShort(w) {
+      const m = String(w?.telemetry?.diag?.cpu_model || '').replace(/\((R|TM)\)/gi, ' ').replace(/\b\d+(th|st|nd|rd) Gen\b/i, ' ')
+        .replace(/\b(Intel|AMD)\b/gi, ' ').replace(/\b\d+-Core\b/i, ' ').replace(/\bProcessor\b/i, ' ').replace(/\bCPU\b/g, ' ')
+        .replace(/\s+/g, ' ').trim();
+      const thr = this.getWorkerCpuTopology(w).total_threads;
+      return m ? `${m} · ${this.t('wrk_threads_n', thr)}` : this.t('wrk_threads_n', thr);
+    },
+    // Logo výrobce do štítku, jen když je v SVG_ICONS vložené ('brand-intel' …); jinak '' a štítek ukáže jen název
+    brandIco(vendor, sizeCls = 'w-3 h-3') {
+      const k = 'brand-' + String(vendor || '').toLowerCase();
+      return SVG_ICONS[k] ? this.ico(k, sizeCls) : '';
+    },
+    // Grafika: název karty bez jména výrobce (výrobce ukazuje štítek vedle)
+    gpuModelShort(g) {
+      const strip = (n) => String(n || '').replace(/\((R|TM)\)/gi, ' ').replace(/^\s*(NVIDIA|Intel|AMD)\b/i, ' ').replace(/\s+/g, ' ').trim();
+      const names = (g?.names || []).map(strip).filter(Boolean);
+      return names.length ? names.join(' + ') : (g?.name || '');
     },
     async applyWorkerCpuPreset(w, preset) {
       if (!w) return;
@@ -4387,7 +4434,7 @@ createApp({
       this.expandedCustomCpu[w.worker_name] = true;
       await this.saveWorkerPolicy(w);
     },
-    async saveWorkerPolicy(w) {
+    async saveWorkerPolicy(w, extra = null) {
       const defSlots = this.defaultSlotsForCap(w.capability);
       w.max_slots = Math.max(1, Math.min(16, parseInt(w.max_slots || defSlots, 10) || defSlots));
       this.workerCapPrev[w.worker_name] = w.capability || 'all';
@@ -4410,7 +4457,8 @@ createApp({
           prioritize_4k: w.prioritize_4k,
           use_local_temp: w.use_local_temp,
           gpu_slots: (w.gpu_slots === undefined || w.gpu_slots === null || w.gpu_slots === '') ? undefined : Math.max(0, Math.min(4, parseInt(w.gpu_slots, 10) || 0)),
-          is_enabled: w.is_enabled
+          is_enabled: w.is_enabled,
+          ...(extra || {})
         })
       });
       this.pausePollingUntil = 0;
