@@ -169,6 +169,7 @@ createApp({
       isFetchingLogs: false,
       availableLangs: window.HB_AVAILABLE_LANGS || [{code:'en', label:'English'}, {code:'cs', label:'Čeština'}],
       activeTab: 'queue',
+      progTick: 0,                   // plynulý průběh běžících úloh – zvyšuje se po 500 ms (_progTickRun)
       pulseAddBtn: false,
       pulseAddWorkerBtn: false,      // „+“ Přidat worker na záložce Workery (bez workerů chvíli pulzuje)
       monToolsUserToggled: null,     // null = auto-rozbalit jen při chybě nástrojů/úložiště, true/false = volba uživatele
@@ -1698,6 +1699,65 @@ createApp({
       }
       return s;
     },
+    // Plynulý průběh běžících úloh (2.14.0-dev.15): worker posílá stav jednou za 5 s, takže rychlý převod na grafice
+    // „poskakoval“ po ~5 %. Mezi hlášeními se procenta, uplynulý čas a ETA dopočítávají rychlostí podle ETA z HandBrake
+    // a plynule se dorovnávají k odhadu (bez zastavení u hlášení, nikdy zpět, nejvýš ~6 s dopředu). Jen zobrazení –
+    // worker, Manager ani log se nemění. Přepočet jednou za tik (progTick), ať nezáleží na počtu volání v šabloně.
+    _jobLive(job) {
+      void this.progTick;                       // překreslení každých 500 ms (timer v mounted)
+      if (!this._progSm) this._progSm = new Map();
+      if (!job || job.status !== 'IN_PROGRESS' || this.isJobFrozenOrDiskPaused(job)) {
+        if (job) this._progSm.delete(job.id);
+        return null;
+      }
+      const now = Date.now();
+      const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
+      const e = Math.max(0, Number(job.elapsed_sec) || 0);
+      const eta = Math.max(0, Number(job.eta_sec) || 0);
+      let s = this._progSm.get(job.id);
+      if (!s || p < s.p - 1) {                  // nová úloha nebo spuštěná znovu od začátku
+        s = { p, tp: now, e, eta, te: now, shown: p, elShown: e, last: now, tick: this.progTick, now };
+        this._progSm.set(job.id, s);
+        return s;
+      }
+      if (p !== s.p) { s.p = p; s.tp = now; }
+      if (e !== s.e) { s.e = e; s.eta = eta; s.te = now; }
+      if (s.tick !== this.progTick) {
+        const d = Math.max(0, Math.min(2, (now - s.last) / 1000));
+        const age = (now - s.tp) / 1000;          // stáří posledního hlášení (normálně do ~7 s: 5 s worker + 2 s dotaz)
+        const rate = s.eta > 0 ? (100 - s.p) / s.eta : (s.e > 5 && s.p > 0 ? s.p / s.e : 0);   // % za sekundu
+        const target = s.p + rate * Math.min(6, age);
+        const nat = s.shown + rate * Math.max(0, Math.min(1, (8 - age) / 2)) * d;   // bez hlášení se po 6–8 s zastaví
+        // dorovnání k odhadu: dopředu rychleji (0,5), při náskoku jen zpomalit (0,25) – nikdy zpět, bez skoků
+        s.shown = Math.min(99.9, Math.max(s.shown, nat + (target > nat ? 0.5 : 0.25) * (target - nat)));
+        s.elShown = Math.max(s.elShown, s.e + Math.min(6, (now - s.te) / 1000));
+        s.last = now;
+        s.tick = this.progTick;
+      }
+      s.now = now;
+      return s;
+    },
+    jobProg(job) {
+      const s = this._jobLive(job);
+      return s ? s.shown : Math.max(0, Math.min(100, Number(job?.progress) || 0));
+    },
+    jobElapsedLive(job) {
+      const s = this._jobLive(job);
+      return s ? Math.floor(s.elShown) : (Number(job?.elapsed_sec) || 0);
+    },
+    jobEtaLive(job) {
+      const s = this._jobLive(job);
+      return s ? Math.max(0, Math.ceil(s.eta - Math.min(6, (s.now - s.te) / 1000))) : (Number(job?.eta_sec) || 0);
+    },
+    _progTickRun() {
+      if (document.hidden || !['queue', 'monitoring'].includes(this.activeTab)) return;
+      const live = (this.state?.queue || []).filter(j => j.status === 'IN_PROGRESS' && !this.isJobFrozenOrDiskPaused(j));
+      if (this._progSm && this._progSm.size) {
+        const ids = new Set(live.map(j => j.id));
+        Array.from(this._progSm.keys()).forEach(id => { if (!ids.has(id)) this._progSm.delete(id); });
+      }
+      if (live.length) this.progTick++;
+    },
     isJobFrozenOrDiskPaused(job) {
       if (!job) return false;
       if (job.is_paused) return true;
@@ -2758,8 +2818,10 @@ createApp({
       const needsUpd = this.needsWorkerUpdate(w);
       const pendingTools = this.workerPendingToolNames(w);
       const syncingTools = pendingTools.length > 0;
+      // vypnutý příjem úloh: vysvětlení hodin „(1×)“ / „(Pauza)“ v bublině hlavičky (dotaz autora 2.14.0-dev.14)
+      const intakeOff = !w.is_enabled || !!this.state?.maintenance_mode;
       const tipW = 310;
-      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0);
+      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0) + (intakeOff ? 40 : 0);
       let left = rect.left + (rect.width / 2) - (tipW / 2);
       left = Math.max(12, Math.min((window.innerWidth || 1280) - tipW - 12, left));
       let top = rect.bottom + 10;
@@ -2774,6 +2836,7 @@ createApp({
         version: String(w.version || '?'),
         targetVersion: String(this.state?.worker_target_version || '?'),
         needsUpdate: needsUpd,
+        intakeOff,
         syncingTools,
         pendingTools,
         pendingToolsCount: pendingTools.length,
@@ -3150,8 +3213,10 @@ createApp({
       return {
         text: one ? this.t('q_enc_one_' + one.why, one.name) : this.t('q_enc_unavail', devLabel),
         tip: [this.t('q_enc_unavail_tip', encLabel), ...able.map(a => `• ${a.name}: ${this.t('q_enc_why_' + a.why)}`)].join('\n'),
-        cls: one && one.why === 'sleep' ? 'bg-indigo-950 border-indigo-700 text-indigo-200'
-          : (one && ['update_busy', 'updating'].includes(one.why) ? 'bg-violet-950 border-violet-700 text-violet-200' : 'bg-amber-950 border-amber-700 text-amber-200'),
+        // spánek a čekání na aktualizaci plnou barvou – tmavě fialové splývaly se štítky „4K → 1080p“ a předvolby
+        // (hlášení autora 2.14.0-dev.14)
+        cls: one && one.why === 'sleep' ? 'bg-indigo-500 border-indigo-300 text-white'
+          : (one && ['update_busy', 'updating'].includes(one.why) ? 'bg-sky-500 border-sky-300 text-slate-950' : 'bg-amber-950 border-amber-700 text-amber-200'),
       };
     },
     focusWorkerCard(workerName) {
@@ -5380,9 +5445,11 @@ createApp({
     this.ghcrTimer = setInterval(() => this.checkGhcrUpdate(false, true), 5 * 60 * 1000);
     this.kofiTimer = setInterval(() => { this.kofiHour = new Date().getHours(); }, 60000);
     this.idlePanelTimer = setInterval(() => this.closeIdleWorkerPanels(), 10000);
+    this.progTimer = setInterval(() => this._progTickRun(), 500);
   },
   beforeUnmount() {
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.progTimer) clearInterval(this.progTimer);
     if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
     if (this.ghcrTimer) clearInterval(this.ghcrTimer);
     if (this.kofiTimer) clearInterval(this.kofiTimer);
@@ -5554,6 +5621,12 @@ createApp({
       // stejná barva jako průhledné tlačítko nad pozadím.
       const opRaw = parseFloat(cs.opacity);
       const op = isNaN(opRaw) ? 1 : Math.max(0, Math.min(1, opRaw));
+      // Jas tlačítka (pulz hbBtnPulse u potvrzení „Stop?“ apod., stisk .hb-pop-pressed) → stejný na obrysu i textu.
+      // Pulz jasem místo průhlednosti: průhledné tlačítko nad přechodovým pozadím karty (běžící úlohy) se předem
+      // smíchanou barvou napodobit nedalo → šev mezi popiskem a tlačítkem (hlášení autora 2.14.0-dev.14).
+      const flt = (cs.filter && cs.filter !== 'none') ? cs.filter : '';
+      if (svg.style.filter !== flt) svg.style.filter = flt;
+      if (capEl.style.filter !== flt) capEl.style.filter = flt;
       let fOut = f, sOut = cachedStroke, tOut = cs.color;
       if (op < 0.999) {
         const back = solidBg(g.parentElement);

@@ -13,6 +13,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Jobs for part of a film:** the queue shows the length of the part (for example *00h 05m of 01h 35m*), the estimate counts only that part, and with *Copy source to local disk* on the worker reads just that part from the shared folder instead of copying the whole film first.
 - **Clearer worker card:** the settings are split into *CPU* and *Graphics*, each with its load, slots and settings, with a manufacturer badge for the processor and every graphics card; hover *Power mode* to see what each mode does. *Use local disk* is now *Output to local disk first* and *Local Staging* is *Copy source to local disk*, both with a short explanation.
 - **A failed job is retried on another worker first;** the same worker takes it again only when no other one is available or after 15 minutes. After a failed output check the job gets one more attempt, always on another worker.
+- **Smoother progress of running jobs:** the percentage, the progress bar, the elapsed time and the ETA move continuously between the worker's updates (every 5 seconds), so a fast graphics card job no longer jumps by several percent at a time.
 - **Live Logs keep their history** after a Manager restart or update and show all sources in your browser's time zone, so lines from the Manager and the workers are in the right order (on the screen and in the downloaded file). Deleted jobs are written to the Manager log.
 
 ### Fixed
@@ -21,7 +22,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **No new job for a worker that is waiting to update:** while it finishes its running jobs before the update, the Manager no longer assigns it a job that it would not start.
 - **Linux worker with its own Temp folder:** an update no longer copies finished encodes that wait for upload from your Temp folder to `/data/temp`, where nothing used or deleted them (a whole film each). This applies to updates from 2.14.0 on – the update to 2.14.0 is still done by the previous version. If your Linux worker uses its own Temp folder, `job_*` folders in its `/data/temp` are such copies and can be deleted.
 - **Video encoder from the queue is never replaced:** a queue that names the video encoder only by its display name was converted with HandBrake's default encoder instead.
-- **Smaller fixes:** Shift + click selects a range in Completed too; long windows (*Add worker*, job details, duplicates) keep their close button at the top while you scroll; header buttons no longer keep their label open after you turn job intake off or pause jobs; the queue estimate counts a 4K film encoded to 1080p with 2 slots, as the Manager does.
+- **Smaller fixes:** Shift + click selects a range in Completed too; long windows (*Add worker*, job details, duplicates) keep their close button at the top while you scroll; header buttons no longer keep their label open after you turn job intake off or pause jobs; the queue estimate counts a 4K film encoded to 1080p with 2 slots, as the Manager does; the label of a pulsing button (for example *Stop?* on a running job) no longer shows a seam between the label and the button.
 
 ## [2.13.0] - 2026-12-01
 ### Added
