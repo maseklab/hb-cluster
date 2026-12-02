@@ -43,6 +43,8 @@ Core UI Architecture:
     ::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
     .hb-card { background: #0f172a; border: 1px solid #1e293b; border-radius: 0.75rem; box-shadow: 0 4px 12px rgba(0,0,0,0.35); }
     .hb-well { background: #090d16; border: 1px solid #1e293b; border-radius: 0.5rem; }
+    /* Hlavička okna s křížkem zůstane při posouvání nahoře (okna s p-5) */
+    .hb-modal-head { position: sticky; top: -1.25rem; z-index: 10; background: #0f172a; margin-top: -1.25rem; padding-top: 1.25rem; }
     .hb-btn-sq { display: inline-flex; align-items: center; justify-content: center; width: 2.15rem; height: 2.15rem; border-radius: 0.5rem; border: 1px solid #334155; background: #0f172a; transition: all 0.15s; cursor: pointer; }
     .hb-btn-sq:hover:not(:disabled):not(.is-locked) { background: #1e293b; border-color: #475569; transform: translateY(-1px); }
     .hb-btn-sq:disabled, .hb-btn-sq.is-locked { opacity: 0.35; cursor: not-allowed; }
@@ -70,6 +72,14 @@ Core UI Architecture:
       50% { opacity: 0.42; }
     }
     .hb-sync-pulse { animation: hbSyncPulse 2000ms ease-in-out infinite; }
+    /* pulzující tlačítko s popiskem T/L (potvrzení „Stop?“, pozastavená úloha …): jas místo průhlednosti – průhledné
+       tlačítko nad přechodovým pozadím karty běžící úlohy popisek nenapodobil a mezi nimi byl vidět šev (2.14.0-dev.15);
+       initHbPop kopíruje jas tlačítka na popisek */
+    @keyframes hbBtnPulse {
+      0%, 100% { filter: brightness(1); }
+      50% { filter: brightness(0.62); }
+    }
+    [data-hb-pop] .group.hb-sync-pulse { animation-name: hbBtnPulse; }
     /* tlačítko + u prázdné fronty: pulzuje výplní i září (ne jen průhledností) */
     @keyframes hbAddPulse {
       0%, 100% { background-color: rgba(15, 23, 42, 0.9); border-color: rgba(56, 189, 248, 0.55); box-shadow: 0 0 0 rgba(56, 189, 248, 0); color: rgb(125, 211, 252); }
@@ -381,7 +391,7 @@ Core UI Architecture:
                   class="group text-xs px-2 sm:px-3 py-1.5 rounded-lg transition-all flex items-center justify-center cursor-pointer shadow">
             <span class="ico-box" v-html="ico(allActiveFrozen ? 'play-circle' : 'pause-circle', 'w-4 h-4')"></span>
             <span class="hidden sm:inline font-mono font-black ml-1.5">({{ allActiveFrozen ? totalFrozenActiveCount : totalActiveCount }})</span>
-            <span :class="(allActiveFrozen || totalFrozenActiveCount > 0) ? 'is-confirm' : ''" class="bulk-stop-expand font-sans">
+            <span class="bulk-stop-expand font-sans">
               {{ allActiveFrozen ? t('unfreeze_running') : t('freeze_running') }}
             </span>
           </button>
@@ -392,7 +402,7 @@ Core UI Architecture:
                   class="group text-xs px-2 sm:px-3 py-1.5 rounded-lg transition-all flex items-center justify-center cursor-pointer shadow">
             <span class="ico-box" v-html="ico(isClusterIntakeActive ? 'gate-open' : 'gate-closed', 'w-4 h-4')"></span>
             <span v-if="state.workers && state.workers.length > 0" class="hidden sm:inline font-mono font-black ml-1.5">({{ enabledWorkersCount }}/{{ state.workers.length }})</span>
-            <span :class="!isClusterIntakeActive ? 'is-confirm' : ''" class="bulk-stop-expand font-sans">
+            <span class="bulk-stop-expand font-sans">
               {{ !isClusterIntakeActive ? t('accept_workers') : t('drain_workers') }}
             </span>
           </button>
@@ -690,6 +700,12 @@ Core UI Architecture:
                         @click="toggleResFilter(item.label)"
                         :class="[item.label.includes('4K') ? 'border-teal-600 text-teal-200 bg-teal-950/70' : 'border-indigo-600 text-indigo-200 bg-indigo-950/70', filterRes === item.label ? 'ring-2 ring-sky-400 font-black' : 'hover:brightness-125']"
                         class="border text-xs font-bold px-2.5 py-1 rounded-md transition cursor-pointer">{{ item.label }}: {{ item.count }}×</button>
+                <template v-if="unifiedFilterStats.encList.length > 1">
+                  <button v-for="item in unifiedFilterStats.encList" :key="'fenc-' + item.key" type="button" :tabindex="isSearchPanelOpen ? 0 : -1"
+                          @click="toggleEncFilter(item.key)"
+                          :class="filterEncDev === item.key ? 'ring-2 ring-sky-400 font-black border-slate-300 text-white' : 'border-slate-500 text-slate-200 hover:border-slate-300'"
+                          class="bg-transparent border text-xs font-bold px-2.5 py-1 rounded-md transition cursor-pointer inline-flex items-center gap-1"><span class="ico-box" v-html="ico(item.key === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ item.label }}: {{ item.count }}×</span></button>
+                </template>
                 <button v-if="unifiedFilterStats.premuxOk > 0" type="button" :tabindex="isSearchPanelOpen ? 0 : -1"
                         @click="togglePremuxFilter('OK')"
                         :class="filterPremux === 'OK' ? 'ring-2 ring-sky-400 font-black bg-teal-900 border-teal-400 text-white' : 'bg-teal-950/80 border-teal-700 text-teal-300 hover:brightness-125'"
@@ -776,9 +792,11 @@ Core UI Architecture:
 
                   <div v-if="!job.is_system_job" class="flex items-center gap-1.5 flex-wrap pt-0.5">
                     <span :class="job.res_out === '4K' ? 'bg-teal-900 text-teal-100 border-teal-700' : 'bg-indigo-900 text-indigo-100 border-indigo-700'" class="border text-xs font-bold px-2 py-0.5 rounded">{{ job.res_in }} → {{ job.res_out }}</span>
+                    <button v-if="jobEncDevice(job)" type="button" @click="toggleEncFilter(jobEncDevice(job))" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="bg-transparent border text-xs font-bold px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer hover:border-slate-300 transition"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ encDevLabel(jobEncDevice(job)) }}</span></button>
+                    <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><span v-if="ew" :title="ew.tip" :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ ew.text }}</span></template>
                     <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('q_4k_nobody') }}</span>
                     <span v-if="job.burned_subs > 0" :title="t(state.settings?.burn_in_subs === 'separate' ? 'q_burn_tip_separate' : 'q_burn_tip_respect')" :class="state.settings?.burn_in_subs === 'separate' ? 'bg-slate-800 border-slate-600 text-slate-300 line-through' : 'bg-fuchsia-950 border-fuchsia-700 text-fuchsia-200'" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">Burn-in</span>
-                    <span v-if="job.video_duration_sec > 0" class="bg-slate-800 text-slate-200 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatSecondsHM(job.video_duration_sec) }}</span>
+                    <span v-if="job.video_duration_sec > 0" :title="jobDurTip(job)" :class="job.source_duration_sec > 0 ? 'border-sky-700 cursor-help' : 'border-slate-700'" class="bg-slate-800 text-slate-200 border text-xs font-mono px-2 py-0.5 rounded">{{ jobDurLabel(job) }}</span>
                     <span v-if="job.src_size_bytes > 0" class="bg-slate-800 text-slate-300 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatBytes(job.src_size_bytes) }}</span>
                     <span v-if="job.out_size_bytes > 0" class="bg-amber-950 text-amber-200 border border-amber-700 text-xs font-mono font-bold px-2 py-0.5 rounded">Out: {{ formatBytes(job.out_size_bytes) }}</span>
                     <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="bg-sky-950/90 border border-sky-800 hover:border-sky-500 text-sky-200 text-xs font-mono px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
@@ -801,7 +819,7 @@ Core UI Architecture:
               <div class="w-full xl:w-[490px] shrink-0 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 pt-2 xl:pt-0 border-t border-slate-800 xl:border-t-0">
                 <div class="w-full sm:w-auto flex-1 min-w-0 flex flex-col gap-1.5">
                   <div class="flex items-end justify-between gap-1.5 flex-wrap">
-                    <span class="font-mono font-bold text-sm sm:text-base" :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'text-amber-400 hb-sync-pulse' : 'text-emerald-400'">{{ Number(job.progress || 0).toFixed(1) }}%</span>
+                    <span class="font-mono font-bold text-sm sm:text-base" :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'text-amber-400 hb-sync-pulse' : 'text-emerald-400'">{{ jobProg(job).toFixed(1) }}%</span>
                     <div class="flex items-center gap-1.5 flex-wrap justify-end text-xs">
                       <button v-if="job.status === 'WAITING_DISK'" @click="jobAction(job.id, 'release_disk')" class="bg-amber-400 hover:bg-amber-300 text-slate-950 font-black px-3 py-1 rounded-lg shadow flex items-center gap-1.5 cursor-pointer">
                         <span class="ico-box" v-html="ico('upload', 'w-4 h-4')"></span>
@@ -817,15 +835,15 @@ Core UI Architecture:
                         <span class="bg-slate-700 text-white px-2 py-0.5 rounded text-[11px] font-mono font-bold">{{ formatBytes(job.transferred_bytes) }}<template v-if="job.src_size_bytes > 0"> / {{ formatBytes(job.src_size_bytes) }}</template></span>
                       </template>
                       <template v-else-if="job.status !== 'WAITING_DISK' && (job.elapsed_sec > 0 || job.eta_sec > 0)">
-                        <span class="bg-slate-700 text-slate-200 px-2 py-0.5 rounded text-[11px] font-mono">{{ formatSecondsHMS(job.elapsed_sec) }}</span>
-                        <span v-if="job.eta_sec > 0" class="bg-amber-400 text-slate-950 px-2 py-0.5 rounded text-[11px] font-mono font-black">ETA: {{ formatSecondsHMS(job.eta_sec) }}</span>
+                        <span class="bg-slate-700 text-slate-200 px-2 py-0.5 rounded text-[11px] font-mono">{{ formatSecondsHMS(jobElapsedLive(job)) }}</span>
+                        <span v-if="job.eta_sec > 0" class="bg-amber-400 text-slate-950 px-2 py-0.5 rounded text-[11px] font-mono font-black">ETA: {{ formatSecondsHMS(jobEtaLive(job)) }}</span>
                       </template>
                     </div>
                   </div>
                   <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
-                    <div :style="{ width: Math.min(100, Math.max(0, job.progress || 0)) + '%' }"
+                    <div :style="{ width: jobProg(job) + '%' }"
                          :class="(job.is_system_job || job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'bg-amber-400 hb-sync-pulse' : job.status === 'COPYING' ? 'bg-cyan-500' : job.status === 'STAGING' ? 'bg-purple-500' : job.status === 'PREMUX' ? 'bg-teal-500' : 'bg-emerald-500'"
-                         class="h-full transition-all duration-300 rounded-full"></div>
+                         class="h-full transition-all duration-500 ease-linear rounded-full"></div>
                   </div>
                 </div>
                 <div data-hb-pop="end" class="self-end sm:self-auto flex items-center gap-1.5 shrink-0">
@@ -897,9 +915,12 @@ Core UI Architecture:
                     <div v-else-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500">↳</span><span class="truncate">{{ job.dest_filename }}</span></div>
                     <div v-if="!job.is_system_job" class="flex items-center gap-1.5 flex-wrap pt-0.5">
                       <span :class="job.res_out === '4K' ? 'bg-teal-900 text-teal-100 border-teal-700' : 'bg-indigo-900 text-indigo-100 border-indigo-700'" class="border text-xs font-bold px-2 py-0.5 rounded">{{ job.res_in }} → {{ job.res_out }}</span>
-                      <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('q_4k_nobody') }}</span>
+                      <button v-if="jobEncDevice(job)" type="button" @click="toggleEncFilter(jobEncDevice(job))" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="bg-transparent border text-xs font-bold px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer hover:border-slate-300 transition"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ encDevLabel(jobEncDevice(job)) }}</span></button>
+                    <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><span v-if="ew" :title="ew.tip" :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ ew.text }}</span></template>
+                    <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('q_4k_nobody') }}</span>
                     <span v-if="job.burned_subs > 0" :title="t(state.settings?.burn_in_subs === 'separate' ? 'q_burn_tip_separate' : 'q_burn_tip_respect')" :class="state.settings?.burn_in_subs === 'separate' ? 'bg-slate-800 border-slate-600 text-slate-300 line-through' : 'bg-fuchsia-950 border-fuchsia-700 text-fuchsia-200'" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">Burn-in</span>
-                      <span v-if="job.video_duration_sec > 0" class="bg-slate-800 text-slate-200 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatSecondsHM(job.video_duration_sec) }}</span>
+                      <span v-if="job.video_duration_sec > 0" :title="jobDurTip(job)" :class="job.source_duration_sec > 0 ? 'border-sky-700 cursor-help' : 'border-slate-700'" class="bg-slate-800 text-slate-200 border text-xs font-mono px-2 py-0.5 rounded">{{ jobDurLabel(job) }}</span>
+                      <span v-if="jobEtaInfo(job)" :title="jobEtaTip(job)" :class="jobEtaCls(job)" class="bg-slate-800 border text-xs font-mono px-2 py-0.5 rounded cursor-help inline-flex items-center gap-1"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>≈ {{ formatSecondsHM(jobEtaInfo(job).sec) }}</span>
                       <span v-if="job.src_size_bytes > 0" class="bg-slate-800 text-slate-300 border border-slate-700 text-xs font-mono px-2 py-0.5 rounded">{{ formatBytes(job.src_size_bytes) }}</span>
                       <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="bg-sky-950/90 border border-sky-800 hover:border-sky-500 text-sky-200 text-xs font-mono px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
                       <span v-else class="bg-slate-800/90 border border-slate-700 text-amber-300 text-xs font-mono px-2 py-0.5 rounded inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
@@ -1010,7 +1031,7 @@ Core UI Architecture:
                 <div v-for="h in paginatedHistory" :key="h.id" class="p-3 hover:bg-slate-800/40 transition flex flex-col lg:flex-row lg:items-center justify-between gap-3 w-full">
                   <div class="flex items-start sm:items-center gap-2.5 flex-1 min-w-0">
                     <div class="w-5 shrink-0 pt-1 sm:pt-0 flex items-center">
-                      <input type="checkbox" :name="'sel_hist_' + h.id" :aria-label="t('aria_select_job', h.id)" :value="h.id" v-model="selectedHistoryIds" class="w-4 h-4 rounded bg-slate-950 border-slate-600 text-sky-500 cursor-pointer">
+                      <input type="checkbox" :name="'sel_hist_' + h.id" :aria-label="t('aria_select_job', h.id)" :checked="selectedHistoryIds.includes(h.id)" @click="toggleSelectHistory(h.id, $event)" class="w-4 h-4 rounded bg-slate-950 border-slate-600 text-sky-500 cursor-pointer">
                     </div>
 
                     <div class="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1 min-w-0">
@@ -1037,10 +1058,11 @@ Core UI Architecture:
                         <div @click="copyPath(h.source_path, 'Source')" :title="'Source: ' + h.source_path + '\nDest: ' + h.dest_path" class="font-bold text-sm text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ h.original_filename }}</div>
                         <div class="flex items-center gap-1.5 flex-wrap">
                           <span :class="h.res_out === '4K' ? 'bg-teal-950 border-teal-800 text-teal-200' : 'bg-indigo-950 border-indigo-800 text-indigo-200'" class="2xl:hidden border text-[11px] font-bold px-2 py-0.2 rounded whitespace-nowrap">{{ h.res_in }} → {{ h.res_out }}</span>
-                          <span v-if="h.video_duration_sec > 0" class="2xl:hidden bg-slate-800 text-slate-200 border border-slate-700 text-[11px] font-mono px-1.5 py-0.2 rounded whitespace-nowrap">{{ formatSecondsHM(h.video_duration_sec) }}</span>
+                          <span v-if="h.video_duration_sec > 0" :title="jobDurTip(h)" :class="h.source_duration_sec > 0 ? 'border-sky-700 cursor-help' : 'border-slate-700'" class="2xl:hidden bg-slate-800 text-slate-200 border text-[11px] font-mono px-1.5 py-0.2 rounded whitespace-nowrap">{{ jobDurLabel(h) }}</span>
                           <span v-if="h.duration_sec > 0" class="2xl:hidden bg-slate-900 text-cyan-300 border border-slate-700 text-[11px] font-mono px-1.5 py-0.2 rounded inline-flex items-center gap-1 whitespace-nowrap"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span><span>{{ formatSecondsHM(h.duration_sec) }}</span></span>
+                          <button v-if="jobEncDevice(h)" type="button" @click="toggleEncFilter(jobEncDevice(h))" :title="jobEncTip(h)" :class="jobEncDevice(h) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="bg-transparent border text-[11px] font-bold px-1.5 py-0.2 rounded inline-flex items-center gap-1 cursor-pointer hover:border-slate-300 transition whitespace-nowrap"><span class="ico-box" v-html="ico(jobEncDevice(h) === 'cpu' ? 'cpu' : 'gpu', 'w-3 h-3')"></span><span>{{ encDevLabel(jobEncDevice(h)) }}</span></button>
                           <span v-if="h.preset_name" class="bg-purple-900/75 border border-purple-700/70 text-purple-100 text-[11px] px-2 py-0.2 rounded font-medium truncate max-w-[240px]">{{ h.preset_name }}</span>
-                          <span v-if="h.video_rf !== undefined && h.video_rf !== null" class="bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono px-1.5 py-0.2 rounded whitespace-nowrap">RF:{{ h.video_rf }}</span>
+                          <span v-if="h.video_rf !== undefined && h.video_rf !== null" class="bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono px-1.5 py-0.2 rounded whitespace-nowrap">{{ h.enc_quality || 'RF' }}:{{ h.video_rf }}</span>
                         </div>
                         <div v-if="h.is_ineffective" @click="copyPath(h.dest_path, 'Dest')" class="text-[11px] font-mono text-amber-300 hover:underline cursor-pointer truncate">↳ {{ h.dest_path }}</div>
                       </div>
@@ -1048,7 +1070,7 @@ Core UI Architecture:
                       <div class="hidden 2xl:block w-28 shrink-0 text-center whitespace-nowrap">
                         <span :class="h.res_out === '4K' ? 'bg-teal-950 border-teal-800 text-teal-200' : 'bg-indigo-950 border-indigo-800 text-indigo-200'" class="border px-2.5 py-0.5 rounded font-bold whitespace-nowrap">{{ h.res_in }} → {{ h.res_out }}</span>
                       </div>
-                      <div class="hidden 2xl:block w-16 shrink-0 text-center font-mono whitespace-nowrap">{{ h.video_duration_sec > 0 ? formatSecondsHM(h.video_duration_sec) : '-' }}</div>
+                      <div class="hidden 2xl:block w-16 shrink-0 text-center font-mono whitespace-nowrap" :title="jobDurTip(h)" :class="h.source_duration_sec > 0 ? 'text-sky-300 cursor-help' : ''">{{ h.video_duration_sec > 0 ? formatSecondsHM(h.video_duration_sec) : '-' }}</div>
                       <div class="hidden 2xl:block w-20 shrink-0 text-center font-mono whitespace-nowrap">{{ h.duration_sec > 0 ? formatSecondsHM(h.duration_sec) : '-' }}</div>
                     </div>
                   </div>
@@ -1259,13 +1281,14 @@ Core UI Architecture:
               <div v-for="job in workerActiveJobs(w)" :key="'mj-' + job.id" class="space-y-1">
                 <div class="flex items-center justify-between gap-2 text-xs">
                   <span class="font-bold text-slate-100 truncate" :title="job.original_filename">{{ job.original_filename }}</span>
-                  <span class="font-mono font-bold tabular-nums shrink-0" :class="isJobFrozenOrDiskPaused(job) ? 'text-amber-300' : 'text-emerald-300'">{{ Math.round(job.progress || 0) }} %</span>
+                  <span class="font-mono font-bold tabular-nums shrink-0" :class="isJobFrozenOrDiskPaused(job) ? 'text-amber-300' : 'text-emerald-300'">{{ Math.floor(jobProg(job)) }} %</span>
                 </div>
                 <div class="w-full h-2 bg-slate-800 rounded overflow-hidden">
-                  <div :style="{ width: Math.min(100, Math.max(0, job.progress || 0)) + '%' }" :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400' : 'bg-emerald-500'" class="h-full transition-all duration-500"></div>
+                  <div :style="{ width: jobProg(job) + '%' }" :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400' : 'bg-emerald-500'" class="h-full transition-all duration-500 ease-linear"></div>
                 </div>
                 <div class="flex items-center gap-2 text-[11px] font-mono text-slate-400 flex-wrap">
                   <span :class="statusBadgeClass(job.status)" class="px-1.5 rounded">{{ statusLabel(job.status) }}</span>
+                  <span v-if="jobEncDevice(job)" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="border px-1.5 rounded inline-flex items-center gap-1 font-sans font-bold cursor-help"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span>{{ encDevLabel(jobEncDevice(job)) }}<span v-if="jobEncShort(job)" class="font-normal text-slate-400">· {{ jobEncShort(job) }}</span></span>
                   <span v-if="job.fps_current > 0">{{ job.fps_current.toFixed(1) }} fps</span>
                   <span v-if="job.eta_sec > 0">{{ t('mon_eta_left', formatSecondsHM(job.eta_sec)) }}</span>
                 </div>
@@ -1294,6 +1317,21 @@ Core UI Architecture:
                   <div class="absolute inset-y-0 left-0 bg-sky-500 transition-all duration-300" :style="{ width: ramHbPct(w.telemetry) + '%' }"></div>
                 </div>
               </div>
+              <!-- GRAFIKA (2.14): vytížení jako u CPU – převody HB (modře) uvnitř celé grafiky (šedě); bez celkového jen HB -->
+              <div v-for="g in workerGpuLoad(w)" :key="'gl-' + g.i" class="space-y-1">
+                <div class="flex justify-between text-xs font-mono tabular-nums font-bold gap-2" :title="gpuLoadTip(g)">
+                  <span class="text-slate-300 min-w-0 truncate">GPU <span class="font-sans font-semibold text-slate-400">{{ g.short }}</span></span>
+                  <span class="shrink-0">
+                    <span v-if="g.hb != null" class="text-sky-400">HB {{ g.hb.toFixed(1) }} %</span>
+                    <span v-if="g.hb != null && g.util != null" class="text-slate-500"> · </span>
+                    <span v-if="g.util != null" class="text-slate-300">{{ t('mon_system_short') }} {{ g.util.toFixed(1) }} %</span>
+                  </span>
+                </div>
+                <div class="relative w-full h-2.5 bg-slate-800 rounded overflow-hidden" :title="gpuLoadTip(g)">
+                  <div v-if="g.util != null" class="absolute inset-y-0 left-0 bg-slate-300/80 transition-all duration-300" :style="{ width: g.util + '%' }"></div>
+                  <div v-if="g.hb != null" class="absolute inset-y-0 left-0 bg-sky-500 transition-all duration-300" :style="{ width: g.hb + '%' }"></div>
+                </div>
+              </div>
               <!-- grafy posledních 5 minut – vždy vidět -->
               <div v-if="w.is_online && w.history && w.history.length > 1" class="grid grid-cols-2 gap-2 pt-1">
                 <div>
@@ -1312,6 +1350,15 @@ Core UI Architecture:
                     <polyline :points="buildHistorySvgPoints(w.history, 'ram_used_gb', w.telemetry?.ram_total_gb || 32, 360, 56).line" fill="none" stroke="#cbd5e1" stroke-width="1.5" />
                     <polygon :points="buildHistorySvgPoints(w.history, 'ram_hb_gb', w.telemetry?.ram_total_gb || 32, 360, 56).area" fill="rgba(14, 165, 233, 0.25)" />
                     <polyline :points="buildHistorySvgPoints(w.history, 'ram_hb_gb', w.telemetry?.ram_total_gb || 32, 360, 56).line" fill="none" stroke="#38bdf8" stroke-width="2" />
+                  </svg>
+                </div>
+                <div v-for="g in workerGpuLoad(w)" :key="'gh-' + g.i" class="min-w-0">
+                  <div class="text-[10px] font-mono text-slate-400 mb-0.5 truncate" :title="g.name">{{ t('mon_gpu_hist_5m', g.label) }}</div>
+                  <svg viewBox="0 0 360 56" class="w-full h-10 bg-slate-950 rounded border border-slate-800" preserveAspectRatio="none" aria-hidden="true">
+                    <polygon v-if="g.util != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i, 100, 360, 56).area" fill="rgba(203, 213, 225, 0.18)" />
+                    <polyline v-if="g.util != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i, 100, 360, 56).line" fill="none" stroke="#cbd5e1" stroke-width="1.5" />
+                    <polygon v-if="g.hb != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i + '_hb', 100, 360, 56).area" fill="rgba(14, 165, 233, 0.25)" />
+                    <polyline v-if="g.hb != null" :points="buildHistorySvgPoints(w.history, 'gpu' + g.i + '_hb', 100, 360, 56).line" fill="none" stroke="#38bdf8" stroke-width="2" />
                   </svg>
                 </div>
               </div>
@@ -1525,28 +1572,11 @@ Core UI Architecture:
               <span v-if="workerChannelMismatch(w)" :title="t('wrk_channel_tip', workerOta(w).channel, state.ghcr_images?.channel || state.github_updater?.channel)" class="bg-amber-950 border border-amber-600 text-amber-200 text-xs font-bold px-2.5 py-0.5 rounded cursor-help">{{ t('wrk_channel_badge') }}</span>
               <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="bg-amber-400 text-slate-950 text-xs font-black px-2.5 py-0.5 rounded hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>{{ t('wrk_draining_badge') }} ({{ w.active_jobs_count }}×)</span>
               <span v-else-if="w.active_jobs_count > 0" class="bg-emerald-950 border border-emerald-700 text-emerald-300 text-xs font-mono font-bold px-2.5 py-0.5 rounded">{{ t('wrk_active_badge') }}: {{ w.active_jobs_count }}×</span>
-              <span :title="t('wrk_slots_weight_hint')" class="bg-slate-900 border border-slate-700 text-slate-300 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ t('wrk_used_slots_lbl') }}: {{ w.used_slots ?? 0 }}/{{ w.max_slots }}</span>
+              <span :title="t('wrk_cpu_slots_badge_tip', w.used_slots ?? 0, w.max_slots)" :class="(w.used_slots ?? 0) > 0 ? 'border-emerald-700 text-emerald-200' : 'border-slate-700 text-slate-300'" class="bg-slate-900 border text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help inline-flex items-center gap-1"><span class="ico-box" v-html="ico('cpu', 'w-4 h-4')"></span>{{ w.used_slots ?? 0 }}/{{ w.max_slots }}</span>
+              <span v-if="workerHasGpu(w)" :title="gpuUsedTip(w)" :class="gpuUsedTotal(w) > 0 ? 'border-emerald-700 text-emerald-200' : 'border-slate-700 text-slate-300'" class="bg-slate-900 border text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help inline-flex items-center gap-1"><span class="ico-box" v-html="ico('gpu', 'w-4 h-4')"></span>{{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }}</span>
               <span v-if="w.held_disk_jobs_count > 0" class="bg-amber-950 border border-amber-500 text-amber-200 text-xs font-mono font-bold px-2.5 py-0.5 rounded hb-sync-pulse">{{ t('wrk_held_disk_badge') }}: {{ w.held_disk_jobs_count }}×</span>
               <span v-if="workerPendingBinaries(w).length > 0" class="bg-sky-950 border border-sky-500 text-sky-200 text-xs font-mono font-bold px-2.5 py-0.5 rounded hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('download', 'w-3.5 h-3.5')"></span>{{ w.active_jobs_count > 0 ? t('wrk_pending_sync_badge') : 'Sync' }}: {{ workerPendingBinaries(w).join(', ') }}</span>
 
-              <!-- KOMPAKTNÍ ŽIVÝ MINI-INDIKÁTOR VYTÍŽENÍ CPU (%) A RAM (GB / %) S PEVNOU ŠÍŘKOU (BEZ POSKAKOVÁNÍ) -->
-              <div v-if="w.is_online && w.telemetry && w.telemetry.cpu_total !== undefined" class="flex items-center gap-2 bg-slate-950/90 border border-slate-800 rounded-lg px-2.5 py-1 text-[11px] font-mono tabular-nums">
-                <div class="flex items-center gap-1.5" :title="'System CPU: ' + Number(w.telemetry.cpu_total || 0).toFixed(1) + '% | HandBrake CPU: ' + Number(w.telemetry.cpu_hb || 0).toFixed(1) + '%'">
-                  <span class="text-slate-400 font-bold">CPU</span>
-                  <div class="w-12 h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-700/80 shrink-0">
-                    <div :class="'bg-sky-400'" class="h-full transition-all duration-300" :style="{ width: Math.min(100, Math.max(0, Number(w.telemetry.cpu_total || 0))) + '%' }"></div>
-                  </div>
-                  <span class="text-sky-300 font-bold inline-block w-[46px] text-right">{{ Number(w.telemetry.cpu_total || 0).toFixed(1) }}%</span>
-                </div>
-                <span class="text-slate-700">|</span>
-                <div class="flex items-center gap-1.5" :title="'System RAM: ' + Number(w.telemetry.ram_used_gb || 0).toFixed(1) + ' / ' + Number(w.telemetry.ram_total_gb || 0).toFixed(1) + ' GB | HandBrake RAM: ' + Number(w.telemetry.ram_hb_gb || 0).toFixed(2) + ' GB'">
-                  <span class="text-slate-400 font-bold">RAM</span>
-                  <div class="w-12 h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-700/80 shrink-0">
-                    <div :class="ramLevelBarCls(w.telemetry, 'bg-slate-300')" class="h-full transition-all duration-300" :style="{ width: (w.telemetry.ram_total_gb > 0 ? Math.min(100, Math.max(0, (w.telemetry.ram_used_gb / w.telemetry.ram_total_gb) * 100)) : 0) + '%' }"></div>
-                  </div>
-                  <span class="text-emerald-300 font-bold inline-block w-[112px] text-right">{{ Number(w.telemetry.ram_used_gb || 0).toFixed(1) }}/{{ Number(w.telemetry.ram_total_gb || 0).toFixed(0) }}G ({{ w.telemetry.ram_total_gb > 0 ? Math.round((w.telemetry.ram_used_gb / w.telemetry.ram_total_gb) * 100) : 0 }}%)</span>
-                </div>
-              </div>
             </div>
 
             <!-- PRAVÁ ČÁST: AKČNÍ TLAČÍTKA – TEXT SE VYSUNE PŘES SOUSEDY (data-hb-pop) -->
@@ -1601,26 +1631,131 @@ Core UI Architecture:
             </div>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 hb-well p-3.5 text-xs">
-            <div><label class="block text-slate-400 mb-1 font-semibold" :title="t('wrk_slots_weight_hint')">{{ t('wrk_max_slots_lbl') }} ({{ w.used_slots ?? 0 }}/{{ w.max_slots }})</label><input type="number" :name="'slots_' + w.worker_name" :aria-label="t('aria_max_slots_for', w.worker_name)" min="1" max="16" v-model.number="w.max_slots" @change="saveWorkerPolicy(w)" :title="t('wrk_slots_4k_tip')" :class="slotsFlash[w.worker_name] ? 'ring-2 ring-amber-400 hb-sync-pulse' : ''" class="w-full hb-field font-bold"></div>
-            <div>
-              <label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_power_mode_lbl') }}</label>
-              <div class="flex items-center gap-1.5">
-                <select :name="'pwr_' + w.worker_name" :aria-label="t('aria_power_mode_for', w.worker_name)" v-model="w.power_mode" @change="onWorkerPowerModeChange(w)" class="flex-1 hb-field">
-                  <option value="AUTO">{{ w.is_windows === false ? 'AUTO (Full)' : 'AUTO (Eco/Full)' }}</option>
-                  <option value="FULL">FULL (100%)</option>
-                  <option value="ECO">ECO</option>
-                  <option value="NIGHT">NIGHT (22:00–06:00 Full)</option>
-                  <option v-if="w.telemetry?.diag?.is_hybrid_cpu || w.power_mode === 'HYBRID_ECO'" value="HYBRID_ECO">HYBRID ECO (E-cores)</option>
-                  <option value="CUSTOM">CUSTOM ({{ getWorkerCustomCoresList(w).length }}/{{ getWorkerCpuTopology(w).total_threads }}t)</option>
-                </select>
+          <!-- PROCESOR A GRAFIKA (2.14): dvě části, každá s vlastními sloty – procesor (x265, x264, SVT-AV1…) a grafika (NVENC, Quick Sync, AMD) -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+            <!-- PROCESOR: sloty, rozlišení, výkon, 4K; u CUSTOM rovnou výběr jader -->
+            <div class="hb-well p-3.5 space-y-3" :class="w.gpu ? '' : 'lg:col-span-2'">
+              <div class="flex items-center justify-between gap-2 min-w-0">
+                <div class="flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-1 min-w-0">
+                  <span class="border border-slate-600 text-slate-200 font-bold px-2 py-0.5 rounded inline-flex items-center gap-1 shrink-0"><span class="ico-box" v-html="ico('cpu', 'w-4 h-4')"></span>{{ t('wrk_cpu_sec') }}</span>
+                  <span v-if="cpuVendor(w)" :title="cpuVendor(w)" class="border border-slate-700 text-slate-300 text-[11px] font-bold px-1.5 h-[22px] rounded shrink-0 inline-flex items-center gap-1"><span v-if="brandIco(cpuVendor(w))" class="ico-box" v-html="brandIco(cpuVendor(w))"></span><span v-if="!brandIsWordmark(cpuVendor(w))">{{ cpuVendor(w) }}</span></span>
+                  <span class="basis-full sm:basis-auto text-slate-400 font-semibold min-w-0 line-clamp-2 sm:truncate" :title="w.telemetry?.diag?.cpu_model || ''">{{ workerCpuShort(w) }}</span>
+                </div>
+                <span :title="t('wrk_slots_weight_hint')" class="shrink-0 font-mono text-[11px] text-slate-400 cursor-help">{{ t('wrk_slots_busy_lbl') }} <strong :class="(w.used_slots || 0) > 0 ? 'text-emerald-300' : 'text-slate-200'">{{ w.used_slots ?? 0 }}/{{ w.max_slots }}</strong></span>
+              </div>
+              <!-- VYTÍŽENÍ PROCESORU A PAMĚTI (dřív v hlavičce karty): šedě celý počítač, modře převody HB -->
+              <div v-if="w.is_online && w.telemetry && w.telemetry.cpu_total !== undefined" class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] font-mono tabular-nums">
+                <div class="flex items-center gap-1.5 cursor-help" :title="t('wrk_load_cpu_tip', Number(w.telemetry.cpu_total || 0).toFixed(1), Number(w.telemetry.cpu_hb || 0).toFixed(1))">
+                  <span class="text-slate-400 font-bold">CPU</span>
+                  <div class="relative w-20 h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-700/80 shrink-0">
+                    <div class="absolute inset-y-0 left-0 bg-slate-300/80 transition-all duration-300" :style="{ width: Math.min(100, Math.max(0, Number(w.telemetry.cpu_total || 0))) + '%' }"></div>
+                    <div class="absolute inset-y-0 left-0 bg-sky-500 transition-all duration-300" :style="{ width: Math.min(100, Math.max(0, Number(w.telemetry.cpu_hb || 0))) + '%' }"></div>
+                  </div>
+                  <span class="text-slate-200 font-bold">{{ Number(w.telemetry.cpu_total || 0).toFixed(1) }} %</span>
+                  <span class="text-sky-400">HB {{ Number(w.telemetry.cpu_hb || 0).toFixed(1) }} %</span>
+                </div>
+                <div class="flex items-center gap-1.5 cursor-help" :title="t('wrk_load_ram_tip', Number(w.telemetry.ram_used_gb || 0).toFixed(1), Number(w.telemetry.ram_total_gb || 0).toFixed(1), Number(w.telemetry.ram_hb_gb || 0).toFixed(2))">
+                  <span class="text-slate-400 font-bold">RAM</span>
+                  <div class="relative w-20 h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-700/80 shrink-0">
+                    <div :class="ramLevelBarCls(w.telemetry, 'bg-slate-300/80')" class="absolute inset-y-0 left-0 transition-all duration-300" :style="{ width: ramPct(w.telemetry) + '%' }"></div>
+                    <div class="absolute inset-y-0 left-0 bg-sky-500 transition-all duration-300" :style="{ width: ramHbPct(w.telemetry) + '%' }"></div>
+                  </div>
+                  <span :class="ramLevelTextCls(w.telemetry)" class="font-bold">{{ Number(w.telemetry.ram_used_gb || 0).toFixed(1) }} / {{ Number(w.telemetry.ram_total_gb || 0).toFixed(0) }} GB</span>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-end gap-x-3 gap-y-2.5">
+                <div class="w-16"><label class="block text-slate-400 mb-1 font-semibold cursor-help" :title="t('wrk_slots_4k_tip')">{{ t('wrk_used_slots_lbl') }}</label><input type="number" :name="'slots_' + w.worker_name" :aria-label="t('aria_max_slots_for', w.worker_name)" min="1" max="16" v-model.number="w.max_slots" @change="saveWorkerPolicy(w)" :class="slotsFlash[w.worker_name] ? 'ring-2 ring-amber-400 hb-sync-pulse' : ''" class="w-full hb-field font-bold text-center"></div>
+                <div class="w-36"><label class="block text-slate-400 mb-1 font-semibold cursor-help" :title="t('wrk_res_cap_tip')">{{ t('wrk_res_cap_lbl') }}</label><select :name="'cap_' + w.worker_name" :aria-label="t('aria_res_cap_for', w.worker_name)" v-model="w.capability" @change="onWorkerCapabilityChange(w)" class="w-full hb-field"><option value="all">{{ t('wrk_res_all') }}</option><option value="1080p">{{ t('wrk_res_1080p') }}</option><option value="sd">{{ t('wrk_res_sd') }}</option><option value="4k">{{ t('wrk_res_4k') }}</option></select></div>
+                <div class="w-48"><label class="block text-slate-400 mb-1 font-semibold cursor-help" :title="t('wrk_power_mode_tip')">{{ t('wrk_power_mode_lbl') }}</label>
+                  <select :name="'pwr_' + w.worker_name" :aria-label="t('aria_power_mode_for', w.worker_name)" v-model="w.power_mode" @change="onWorkerPowerModeChange(w)" class="w-full hb-field">
+                    <option value="AUTO">{{ w.is_windows === false ? 'AUTO (Full)' : 'AUTO (Eco/Full)' }}</option>
+                    <option value="FULL">FULL (100%)</option>
+                    <option value="ECO">ECO</option>
+                    <option value="NIGHT">NIGHT (22:00–06:00 Full)</option>
+                    <option v-if="w.telemetry?.diag?.is_hybrid_cpu || w.power_mode === 'HYBRID_ECO'" value="HYBRID_ECO">HYBRID ECO (E-cores)</option>
+                    <option value="CUSTOM">CUSTOM ({{ getWorkerCustomCoresList(w).length }}/{{ getWorkerCpuTopology(w).total_threads }}t)</option>
+                  </select>
+                </div>
+                <button type="button" role="switch" :aria-checked="Boolean(w.prioritize_4k)" @click="w.prioritize_4k = !w.prioritize_4k; saveWorkerPolicy(w)" :title="t('wrk_prio_4k_tip')" class="flex items-center gap-2 cursor-pointer h-[34px]">
+                  <div :class="w.prioritize_4k ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="w.prioritize_4k ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
+                  <span class="font-semibold text-slate-200">{{ t('wrk_prio_4k_chk') }}</span>
+                </button>
+              </div>
+              <!-- CUSTOM: výběr jader rovnou tady (dřív v Nastavení workeru, vidět i bez CUSTOM) -->
+              <div v-if="w.power_mode === 'CUSTOM'" class="border-t border-slate-800 pt-2.5 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-slate-400 font-mono text-[11px]">{{ formatWorkerCpuTopoBadge(w) }} · {{ t('wrk_cpu_selected_lbl') }}: <strong class="text-white">{{ getWorkerCustomCoresList(w).length }} / {{ getWorkerCpuTopology(w).total_threads }}</strong></span>
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <button v-if="getWorkerCpuTopology(w).is_hybrid" type="button" @click="applyWorkerCpuPreset(w, 'p_only')" class="bg-sky-900/80 hover:bg-sky-700 border border-sky-500 text-sky-100 font-bold px-2 py-0.5 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_p') }}</button>
+                    <button v-if="getWorkerCpuTopology(w).is_hybrid" type="button" @click="applyWorkerCpuPreset(w, 'e_only')" class="bg-emerald-900/80 hover:bg-emerald-700 border border-emerald-500 text-emerald-100 font-bold px-2 py-0.5 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_e') }}</button>
+                    <button v-if="getWorkerCpuTopology(w).has_smt" type="button" @click="applyWorkerCpuPreset(w, 'no_smt')" class="bg-amber-900/80 hover:bg-amber-700 border border-amber-500 text-amber-100 font-bold px-2 py-0.5 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_no_smt') }}</button>
+                    <button type="button" @click="applyWorkerCpuPreset(w, 'all')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold px-2 py-0.5 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_all') }}</button>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button v-for="cIdx in getWorkerCpuTopology(w).total_threads" :key="'core-' + w.worker_name + '-' + (cIdx - 1)" type="button" @click="toggleWorkerCustomCore(w, cIdx - 1)"
+                          :class="isWorkerCoreSelected(w, cIdx - 1) ? (isWorkerCoreECore(w, cIdx - 1) ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm' : 'bg-sky-600 text-white border-sky-400 shadow-sm') : 'bg-slate-900 text-slate-500 border-slate-800 hover:border-slate-600 hover:text-slate-300'"
+                          class="border font-mono font-bold text-[11px] px-1.5 py-0.5 rounded-md cursor-pointer transition tabular-nums min-w-[2.25rem] text-center">#{{ cIdx - 1 }}<span v-if="getWorkerCpuTopology(w).is_hybrid" class="text-[9px] ml-0.5 opacity-90">{{ isWorkerCoreECore(w, cIdx - 1) ? 'E' : 'P' }}</span></button>
+                </div>
               </div>
             </div>
-            <div class="flex items-center pt-5">
-              <button type="button" role="switch" :aria-checked="Boolean(w.prioritize_4k)" @click="w.prioritize_4k = !w.prioritize_4k; saveWorkerPolicy(w)" class="flex items-center gap-2 cursor-pointer">
-                <div :class="w.prioritize_4k ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="w.prioritize_4k ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
-                <span class="font-semibold text-slate-200">{{ t('wrk_prio_4k_chk') }}</span>
-              </button>
+
+            <!-- GRAFIKA: každá karta vlastní řádek se sloty a ověřenými kodéry; test grafiky -->
+            <div v-if="w.gpu" class="hb-well p-3.5 space-y-2.5">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-2">
+                  <span class="border border-slate-400 text-slate-100 font-bold px-2 py-0.5 rounded inline-flex items-center gap-1"><span class="ico-box" v-html="ico('gpu', 'w-4 h-4')"></span>{{ t('wrk_gpu_lbl') }}</span>
+                  <span v-if="gpuCapTotal(w) > 0" :title="gpuUsedTip(w)" class="font-mono text-[11px] text-slate-400 cursor-help">{{ t('wrk_slots_busy_lbl') }} <strong :class="gpuUsedTotal(w) > 0 ? 'text-emerald-300' : 'text-slate-200'">{{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }}</strong></span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span v-if="w.gpu.ts" class="text-slate-500 text-[11px]">{{ t('wrk_gpu_tested', formatEpoch(w.gpu.ts)) }}</span>
+                  <button type="button" @click="triggerGpuRetest(w)" :disabled="!w.is_online || (workerGpuStatus(w) && workerGpuStatus(w).busy)" :title="t('wrk_gpu_retest_tip')"
+                          :class="(!w.is_online || (workerGpuStatus(w) && workerGpuStatus(w).busy)) ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 hover:border-sky-500 text-slate-200 cursor-pointer'"
+                          class="border font-bold px-2.5 py-1 rounded-lg transition text-[11px] inline-flex items-center gap-1.5">
+                    <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('wrk_gpu_retest_btn') }}
+                  </button>
+                </div>
+              </div>
+              <div v-for="g in workerGpuGroups(w)" :key="'gpu-' + g.key" class="border-t border-slate-800/80 pt-2.5 space-y-1.5">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span :class="brandIco(g.key) ? 'w-24' : 'w-14'" class="shrink-0"><span :title="encDevLabel(g.key)" class="border border-slate-600 text-slate-200 text-[11px] font-bold px-1.5 h-[22px] rounded inline-flex items-center gap-1"><span v-if="brandIco(g.key)" class="ico-box" v-html="brandIco(g.key)"></span><span v-if="!brandIsWordmark(g.key)">{{ encDevLabel(g.key) }}</span></span></span>
+                  <span class="font-semibold text-slate-200 min-w-0" :title="g.tip || ''">{{ gpuModelShort(g) }}</span>
+                  <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help shrink-0">{{ t('wrk_gpu_no_access') }}</span>
+                </div>
+                <!-- VYTÍŽENÍ GRAFIKY A JEJÍ PAMĚTI: stejně jako CPU a RAM v části Procesor (šedě celá grafika, modře převody HB) -->
+                <template v-for="gl in [w.is_online ? gpuGroupLoad(w, g.key) : null]" :key="'gl-' + g.key">
+                  <div v-if="gl" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] font-mono tabular-nums">
+                    <div class="flex items-center gap-1.5 cursor-help" :title="gpuLoadTip(gl)">
+                      <span class="text-slate-400 font-bold min-w-[4ch]">GPU</span>
+                      <div class="relative w-20 h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-700/80 shrink-0">
+                        <div v-if="gl.util != null" class="absolute inset-y-0 left-0 bg-slate-300/80 transition-all duration-300" :style="{ width: Math.min(100, Math.max(0, gl.util)) + '%' }"></div>
+                        <div v-if="gl.hb != null" class="absolute inset-y-0 left-0 bg-sky-500 transition-all duration-300" :style="{ width: Math.min(100, Math.max(0, gl.hb)) + '%' }"></div>
+                      </div>
+                      <span v-if="gl.util != null" class="text-slate-200 font-bold">{{ gl.util.toFixed(1) }} %</span>
+                      <span v-if="gl.hb != null" class="text-sky-400">HB {{ gl.hb.toFixed(1) }} %</span>
+                    </div>
+                    <div v-if="gl.vram" class="flex items-center gap-1.5 cursor-help" :title="t('wrk_load_vram_tip', gl.vram.txt)">
+                      <span class="text-slate-400 font-bold min-w-[4ch]">VRAM</span>
+                      <div class="relative w-20 h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-700/80 shrink-0">
+                        <div :class="ramLevelBarCls(gl.vram, 'bg-slate-300/80')" class="absolute inset-y-0 left-0 transition-all duration-300" :style="{ width: ramPct(gl.vram) + '%' }"></div>
+                      </div>
+                      <span :class="ramLevelTextCls(gl.vram)" class="font-bold">{{ gl.vram.txt }}</span>
+                    </div>
+                  </div>
+                </template>
+                <div v-if="g.encoders.length" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" class="flex flex-wrap items-center gap-1.5">
+                  <label v-if="g.encoders.some(e => e.ok)" class="inline-flex items-center gap-1.5 text-slate-400 font-semibold cursor-help mr-1.5" :title="t('wrk_gpu_card_slots_tip')">
+                    {{ t('wrk_used_slots_lbl') }}
+                    <input type="number" min="0" max="4" :name="'gslots_' + g.key + '_' + w.worker_name" :value="gpuSlotsFor(w, g.key)" @change="setGpuSlotsFor(w, g.key, $event.target.value)" :aria-label="t('aria_gpu_slots_for', w.worker_name) + ' · ' + encDevLabel(g.key)" class="w-14 hb-field font-bold text-center">
+                  </label>
+                  <span v-for="e in g.encoders" :key="'enc-' + e.id" :title="gpuEncTip(e)"
+                        :class="!e.ok ? 'border-slate-700 text-slate-500 line-through' : (e.blocked_s > 0 ? 'border-amber-600 text-amber-200 bg-amber-950/40' : (gpuSlotsFor(w, g.key) > 0 ? 'border-emerald-700 text-emerald-200 bg-emerald-950/40' : 'border-slate-600 text-slate-400'))"
+                        class="border font-mono text-[11px] px-1.5 py-0.5 rounded cursor-help whitespace-nowrap">{{ gpuEncShort(e) }}<template v-if="e.ok && e.blocked_s > 0"> · {{ t('wrk_gpu_enc_blocked', Math.ceil(e.blocked_s / 60)) }}</template></span>
+                </div>
+              </div>
+              <div v-if="workerGpuStatus(w)" :class="workerGpuStatus(w).cls" :title="workerGpuStatus(w).tip || ''" class="text-[11px] font-semibold flex items-center gap-1.5 border-t border-slate-800/80 pt-2">
+                <span v-if="workerGpuStatus(w).busy" class="w-2 h-2 rounded-full bg-sky-400 hb-sync-pulse"></span>{{ workerGpuStatus(w).text }}
+              </div>
             </div>
           </div>
 
@@ -1642,7 +1777,7 @@ Core UI Architecture:
                     class="shrink-0 border font-bold px-2.5 py-1 rounded-lg transition text-[11px]">{{ winAutostartAlert(w).repairLabel }}</button>
           </div>
 
-          <!-- NASTAVENÍ WORKERU (KOLEČKO): ROZLIŠENÍ, STAGING, LOKÁLNÍ DISK -->
+          <!-- NASTAVENÍ WORKERU (KOLEČKO): KOPÍROVÁNÍ ZDROJE, LOKÁLNÍ DISK, WINDOWS (rozlišení a jádra jsou v části Procesor) -->
           <!-- všechny panely Nastavení workeru pohromadě, odsazené se svislou linkou → je jasné, ke kterému workeru patří -->
           <transition name="hb-slide">
           <div v-if="expandedWorkerSettings[w.worker_name]" class="ml-1 sm:ml-3 pl-3 sm:pl-4 border-l-2 border-sky-700/60 space-y-3">
@@ -1658,42 +1793,17 @@ Core UI Architecture:
                 <span class="text-slate-500 font-bold">{{ t('w_ip_lbl') }}</span><span>{{ workerIpInfo(w).ip }}</span><span class="ico-box opacity-70" v-html="ico('copy', 'w-3 h-3')"></span>
               </button>
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div><label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_res_cap_lbl') }}</label><select :name="'cap_' + w.worker_name" :aria-label="t('aria_res_cap_for', w.worker_name)" v-model="w.capability" @change="onWorkerCapabilityChange(w)" class="w-full hb-field"><option value="all">{{ t('wrk_res_all') }}</option><option value="1080p">{{ t('wrk_res_1080p') }}</option><option value="sd">{{ t('wrk_res_sd') }}</option><option value="4k">{{ t('wrk_res_4k') }}</option></select></div>
-              <div><label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_local_stg_lbl') }}</label><select :name="'stg_' + w.worker_name" :aria-label="t('aria_staging_for', w.worker_name)" v-model="w.staging_mode" @change="saveWorkerPolicy(w)" class="w-full hb-field"><option value="Nikdy">{{ t('wrk_stg_never') }}</option><option value="Jen ISO">{{ t('wrk_stg_iso') }}</option><option value="ISO a BDMV">{{ t('wrk_stg_iso_bdmv') }}</option><option value="Všechny formáty">{{ t('wrk_stg_all') }}</option></select></div>
-              <div class="flex items-center pt-5">
-                <button type="button" role="switch" :aria-checked="Boolean(w.use_local_temp)" @click="w.use_local_temp = !w.use_local_temp; saveWorkerPolicy(w)" class="flex items-center gap-2 cursor-pointer">
-                  <div :class="w.use_local_temp ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="w.use_local_temp ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div><label class="block text-slate-400 mb-1 font-semibold">{{ t('wrk_local_stg_lbl') }}</label><select :name="'stg_' + w.worker_name" :aria-label="t('aria_staging_for', w.worker_name)" v-model="w.staging_mode" @change="saveWorkerPolicy(w)" class="w-full sm:w-56 hb-field"><option value="Nikdy">{{ t('wrk_stg_never') }}</option><option value="Jen ISO">{{ t('wrk_stg_iso') }}</option><option value="ISO a BDMV">{{ t('wrk_stg_iso_bdmv') }}</option><option value="Všechny formáty">{{ t('wrk_stg_all') }}</option></select>
+                <p class="text-[11px] text-slate-500 mt-1 leading-snug">{{ t('wrk_stg_hint') }}</p></div>
+              <div class="sm:pt-5">
+                <button type="button" role="switch" :aria-checked="Boolean(w.use_local_temp)" @click="w.use_local_temp = !w.use_local_temp; saveWorkerPolicy(w)" class="flex items-center gap-2 cursor-pointer text-left">
+                  <div :class="w.use_local_temp ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm shrink-0"><div :class="w.use_local_temp ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
                   <span class="font-semibold text-slate-200">{{ t('wrk_use_local_disk_chk') }}</span>
                 </button>
+                <p class="text-[11px] text-slate-500 mt-1 leading-snug">{{ t('wrk_use_local_disk_hint') }}</p>
+                <p v-if="state.settings && state.settings.smart_premux && !w.use_local_temp" class="text-[11px] text-amber-300 mt-1 leading-snug">{{ t('wrk_premux_needs_local') }}</p>
               </div>
-            </div>
-          </div>
-
-          <!-- KONFIGURACE VLASTNÍCH JADER CPU (CUSTOM: P-CORES / E-CORES / BEZ HT/SMT) -->
-          <div v-if="expandedWorkerSettings[w.worker_name]" class="hb-well p-3.5 space-y-2.5 border-sky-800/80 bg-slate-950/75 text-xs">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2 flex-wrap">
-                <span class="ico-box text-sky-400" v-html="ico('cpu', 'w-4 h-4')"></span>
-                <span class="font-black text-sky-300">{{ t('wrk_cpu_custom_hdr') }}</span>
-                <span class="bg-sky-950 border border-sky-700 text-sky-200 font-mono font-bold px-2 py-0.5 rounded text-[11px]">{{ formatWorkerCpuTopoBadge(w) }}</span>
-                <span class="text-slate-400 font-mono text-[11px]">{{ t('wrk_cpu_selected_lbl') }}: <strong class="text-white">{{ getWorkerCustomCoresList(w).length }} / {{ getWorkerCpuTopology(w).total_threads }}</strong></span>
-              </div>
-              <div class="flex items-center gap-1.5 flex-wrap">
-                <button v-if="getWorkerCpuTopology(w).is_hybrid" type="button" @click="applyWorkerCpuPreset(w, 'p_only')" class="bg-sky-900/80 hover:bg-sky-700 border border-sky-500 text-sky-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_p') }}</button>
-                <button v-if="getWorkerCpuTopology(w).is_hybrid" type="button" @click="applyWorkerCpuPreset(w, 'e_only')" class="bg-emerald-900/80 hover:bg-emerald-700 border border-emerald-500 text-emerald-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_e') }}</button>
-                <button v-if="getWorkerCpuTopology(w).has_smt" type="button" @click="applyWorkerCpuPreset(w, 'no_smt')" class="bg-amber-900/80 hover:bg-amber-700 border border-amber-500 text-amber-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_no_smt') }}</button>
-                <button type="button" @click="applyWorkerCpuPreset(w, 'all')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold px-2.5 py-1 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_all') }}</button>
-              </div>
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5 pt-1">
-              <button v-for="cIdx in getWorkerCpuTopology(w).total_threads" :key="'core-' + w.worker_name + '-' + (cIdx - 1)"
-                      type="button"
-                      @click="toggleWorkerCustomCore(w, cIdx - 1)"
-                      :class="isWorkerCoreSelected(w, cIdx - 1) ? (isWorkerCoreECore(w, cIdx - 1) ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm' : 'bg-sky-600 text-white border-sky-400 shadow-sm') : 'bg-slate-900 text-slate-500 border-slate-800 hover:border-slate-600 hover:text-slate-300'"
-                      class="border font-mono font-bold text-[11px] px-2 py-1 rounded-md cursor-pointer transition tabular-nums min-w-[2.25rem] text-center">
-                #{{ cIdx - 1 }}<span v-if="getWorkerCpuTopology(w).is_hybrid" class="text-[9px] ml-0.5 opacity-90">{{ isWorkerCoreECore(w, cIdx - 1) ? 'E' : 'P' }}</span>
-              </button>
             </div>
           </div>
 
@@ -2233,6 +2343,28 @@ Core UI Architecture:
                   <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_burn_separate_desc') }}</div>
                 </button>
               </div>
+            </div>
+
+            <!-- Kodéry grafiky (2.14): předvolby HandBrake → Preferences → Video, které se do exportované fronty neukládají -->
+            <div class="pt-4 border-t border-slate-800 space-y-3">
+              <div>
+                <div class="text-sm font-bold text-slate-100 flex items-center gap-2 flex-wrap"><span class="ico-box text-sky-400" v-html="ico('gpu', 'w-4 h-4')"></span><span>{{ t('set_gpu_title') }}</span><span class="hb-beta">BETA</span></div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_gpu_desc') }}</div>
+              </div>
+              <button type="button" role="switch" :aria-checked="state.settings.gpu_hw_decode !== false" @click="state.settings.gpu_hw_decode = (state.settings.gpu_hw_decode === false); saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer">
+                <div :class="state.settings.gpu_hw_decode !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="state.settings.gpu_hw_decode !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                <div>
+                  <div class="text-sm font-bold text-slate-100">{{ t('set_gpu_hwdec_title') }}</div>
+                  <div class="text-xs text-slate-400 mt-0.5">{{ t('set_gpu_hwdec_desc') }}</div>
+                </div>
+              </button>
+              <button type="button" role="switch" :aria-checked="state.settings.qsv_low_power !== false" @click="state.settings.qsv_low_power = (state.settings.qsv_low_power === false); saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer">
+                <div :class="state.settings.qsv_low_power !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="state.settings.qsv_low_power !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                <div>
+                  <div class="text-sm font-bold text-slate-100">{{ t('set_qsv_lp_title') }}</div>
+                  <div class="text-xs text-slate-400 mt-0.5">{{ t('set_qsv_lp_desc') }}</div>
+                </div>
+              </button>
             </div>
 
             <div class="pt-4 border-t border-slate-800 space-y-3">
@@ -3000,7 +3132,7 @@ Core UI Architecture:
   <!-- MODAL: DETAIL ÚLOHY -->
   <div v-if="inspectModal.open" v-cloak role="dialog" aria-modal="true" @click.self="inspectModal.open = false" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="hb-card max-w-3xl w-full max-h-[88vh] overflow-y-auto p-5 space-y-4">
-      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+      <div class="hb-modal-head flex items-center justify-between border-b border-slate-800 pb-3">
         <h3 class="text-base font-bold text-white truncate">{{ t('modal_job_hdr') }}{{ inspectModal.data?.job?.id }} — {{ inspectModal.data?.job?.original_filename }}</h3>
         <button type="button" @click="inspectModal.open = false" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1">✕</button>
       </div>
@@ -3072,7 +3204,7 @@ Core UI Architecture:
   <!-- MODAL: DUPLICITY -->
   <div v-if="dupModal.open" v-cloak role="dialog" aria-modal="true" @click.self="dupModal.open = false" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="hb-card max-w-3xl w-full max-h-[85vh] overflow-y-auto p-5 space-y-4 text-xs">
-      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+      <div class="hb-modal-head flex items-center justify-between border-b border-slate-800 pb-3">
         <h3 class="text-base font-bold text-rose-400">{{ t('modal_dup_title', dupModal.exact.length, dupModal.diff.length) }}</h3>
         <button type="button" @click="dupModal.open = false" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1">✕</button>
       </div>
@@ -3098,7 +3230,7 @@ Core UI Architecture:
   <!-- MODAL: PŘIDAT WORKER (PRŮVODCE PRO WINDOWS .ZIP A LINUX DOCKER/DOCKGE/PORTAINER) -->
   <div v-if="addWorkerModal.open" v-cloak role="dialog" aria-modal="true" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="hb-card max-w-3xl w-full max-h-[92vh] overflow-y-auto p-5 space-y-4 text-xs">
-      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+      <div class="hb-modal-head flex items-center justify-between border-b border-slate-800 pb-3">
         <div class="flex items-center gap-2">
           <span class="ico-box text-sky-400" v-html="ico('plus', 'w-5 h-5')"></span>
           <h3 class="text-base font-black text-white">{{ t('add_wrk_title') }}</h3>
@@ -4112,6 +4244,9 @@ Core UI Architecture:
     </div>
     <div v-if="workerBubbleTip.needsUpdate" class="bg-violet-950/80 border border-violet-500/70 text-violet-200 text-[11px] font-bold px-2 py-1 rounded-lg">
       ↑ {{ t('wrk_bubble_upd_tooltip', workerBubbleTip.version, workerBubbleTip.targetVersion) }}
+    </div>
+    <div v-if="workerBubbleTip.intakeOff" class="bg-amber-950/80 border border-amber-500/70 text-amber-200 text-[11px] font-bold px-2 py-1 rounded-lg">
+      {{ workerBubbleTip.activeJobs > 0 ? t('wrk_bubble_draining', workerBubbleTip.activeJobs) : t('wrk_bubble_intake_off') }}
     </div>
     <div v-if="workerBubbleTip.syncingTools" class="bg-sky-950/80 border border-sky-500/70 text-sky-200 text-[11px] font-bold px-2 py-1 rounded-lg">
       ↓ {{ t('wrk_bubble_sync_tooltip', workerBubbleTip.pendingToolsCount, workerBubbleTip.pendingTools.join(', ')) }}

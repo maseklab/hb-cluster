@@ -110,12 +110,19 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      # Přihlášení až na 3 pokusy (2.14.0-dev.14): build dev.13 jednou spadl hned tady („Get https://ghcr.io/v2/: EOF“ –
+      # krátký výpadek spojení na straně GitHubu) a docker/login-action sám znovu nezkouší.
       - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3; do
+            if printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin; then exit 0; fi
+            if [ "$i" -lt 3 ]; then echo "::warning::GHCR login failed (attempt $i of 3), retrying in 20 s"; sleep 20; fi
+          done
+          echo "::error::GHCR login failed 3 times"
+          exit 1
 
       # main -> :latest + :<verze>, dev -> :dev. Tag v* značky nevytváří: verzi už vydal běh z main
       # (release.py pushuje main i tag) – druhý běh by :<verze> přepsal jinými (znovu sestavenými) kusy.
@@ -158,12 +165,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      # Přihlášení až na 3 pokusy (2.14.0-dev.14): build dev.13 jednou spadl hned tady („Get https://ghcr.io/v2/: EOF“ –
+      # krátký výpadek spojení na straně GitHubu) a docker/login-action sám znovu nezkouší.
       - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3; do
+            if printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin; then exit 0; fi
+            if [ "$i" -lt 3 ]; then echo "::warning::GHCR login failed (attempt $i of 3), retrying in 20 s"; sleep 20; fi
+          done
+          echo "::error::GHCR login failed 3 times"
+          exit 1
 
       # Release se zveřejní až ve chvíli, kdy běh z main vydal obrazy této verze pro obě architektury
       # (nejvýš 45 min). Když se neobjeví (build z main selhal), Release nevznikne a běh zčervená.

@@ -36,6 +36,7 @@ ota_ok.txt
 ota_pid.txt
 workers/worker_identity.json
 workers/manager_binding.json
+workers/gpu_probe.json
 bin/
 HB_Temp/
 local_hold/

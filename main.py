@@ -23,7 +23,7 @@ import datetime
 import threading
 import urllib.parse
 import ipaddress
-from typing import Optional, List
+from typing import Optional, List, Dict
 import anyio
 from sqlalchemy import or_
 from sqlalchemy.exc import OperationalError
@@ -33,6 +33,7 @@ import models
 from database import SessionLocal, DATA_DIR, DATA_DIR_PERSISTENT, set_tx_immediate, SELFTEST
 import manager_core as mc
 import package_layout as pkg  # jediný seznam souborů Windows balíčku (workers/package_layout.py)
+import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_encoders.py, 2.14)
 import security as sec       # volitelné přihlášení do webu (Nastavení → Zabezpečení)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
@@ -789,6 +790,7 @@ class ErrorData(BaseModel):
     worker_name: Optional[str] = None
     error_code: Optional[str] = None
     error_detail: Optional[str] = None
+    error_phase: Optional[str] = None   # 2.14: encode (HandBrake) / audit (kontrola výstupu) / other; starší workery neposílají
 
 
 class JobCancelRequest(BaseModel):
@@ -823,6 +825,8 @@ class V2WorkerPolicyRequest(BaseModel):
     prioritize_4k: Optional[bool] = None
     use_local_temp: Optional[bool] = None
     is_enabled: Optional[bool] = None
+    gpu_slots: Optional[int] = None
+    gpu_slots_dev: Optional[Dict[str, int]] = None   # 2.14: sloty po výrobcích grafiky {"nvidia": 1, "intel": 2}
 
 
 class V2WorkerWindowsSettingsRequest(BaseModel):
@@ -1453,8 +1457,6 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
     try:
         if not pol.is_enabled or mc.AppState.maintenance_mode:
             return 0
-        can_4k = mc.worker_allows_4k(pol)
-        cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
         can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
         n = 0
         for j in (
@@ -1467,13 +1469,11 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
                 continue
             if mc.AppState.smart_premux and not can_premux and mc.is_job_disc_or_iso(j):
                 continue
-            jw = mc.get_job_weight(j)
-            is_4k = jw >= 4
-            if (not can_4k or cap_low in ("1080p", "sd", "720p")) and is_4k:
+            if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots_map(pol)):   # kodér grafiky, který worker neověřil (2.14)
                 continue
-            if cap_low in ("sd", "720p") and jw > 1:
+            if not mc.worker_takes_job_resolution(pol, j):        # „Rozlišení“ / 4K jen pro úlohy na procesoru (2.14)
                 continue
-            if cap_low == "4k" and not is_4k:
+            if mc.job_avoids_worker(j, worker_name) == 2:          # tady neprošla kontrola výstupu (2.14)
                 continue
             n += 1
         return n
@@ -1556,6 +1556,7 @@ def worker_ping(data: PingData, request: Request):
         "binary_generation": mc.AppState.binary_generation,
         "update_required": bool(data.version and data.version != mc.WORKER_VERSION),
         "update_now": mc.take_worker_update_now(data.worker_name, data.version),
+        "gpu_retest": mc.take_worker_gpu_retest(data.worker_name),
         "target_version": mc.WORKER_VERSION,
         "cleanup_held_job_ids": cleanup_held_ids,
         "win_default_inputs_dir": "" if is_lin_w else mc.AppState.win_default_inputs_dir,
@@ -2678,6 +2679,7 @@ def _get_next_job_locked(
             c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', ''))
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode)
             upd_now = mc.take_worker_update_now(worker_name, version)
+            gpu_rt = mc.take_worker_gpu_retest(worker_name)
             if upd_now:
                 update_blocked = False        # O4: „Aktualizovat teď“ – čekání po neúspěchu neplatí
             upd_req = bool(version and version != mc.WORKER_VERSION and not update_blocked)
@@ -2692,12 +2694,16 @@ def _get_next_job_locked(
                 "binary_generation": mc.AppState.binary_generation,
                 "update_required": upd_req,
                 "update_now": upd_now,
+                "gpu_retest": gpu_rt,
                 "target_version": mc.WORKER_VERSION,
                 "cleanup_held_job_ids": cleanup_held_ids,
                 "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
             }
 
-            if upd_req and len(rep_run) == 0 and not update_blocked:
+            # Worker, který se má aktualizovat, novou úlohu nedostane ani s rozběhnutými převody: odpověď s
+            # update_required celou přeskočí (worker.pyw / worker_linux.py: upd_pend → continue), takže by mu přidělená
+            # úloha visela, než by ji Manager vrátil do fronty. Dokončí rozběhnuté, aktualizuje se a pak si řekne.
+            if upd_req:
                 return idle_resp
 
             auto_build_tick_async("heartbeat")
@@ -2783,7 +2789,18 @@ def _get_next_job_locked(
                 models.Job.worker_name == worker_name
             ).count()
 
-            used_slots = sum(mc.get_job_weight(j) for j in compute_jobs)
+            # Sloty grafiky (2.14): úlohy na grafice se do slotů procesoru nepočítají – každá grafika (výrobce)
+            # má vlastní řadu míst (worker_gpu_slots_map, každá karta svoje číslo). Uživatel vidí jednu frontu.
+            gpu_used = {}
+            cpu_jobs = []
+            for cj in compute_jobs:
+                g_dev = mc.job_gpu_device(cj)
+                if g_dev:
+                    gpu_used[g_dev] = gpu_used.get(g_dev, 0) + 1
+                else:
+                    cpu_jobs.append(cj)
+            used_slots = sum(mc.get_job_weight(j) for j in cpu_jobs)
+            gpu_slots = mc.worker_gpu_slots_map(pol)
             can_4k = mc.worker_allows_4k(pol)
             def_ms = mc.default_slots_for_worker(pol)
             max_slots = mc.clamp_num(getattr(pol, "max_slots", def_ms), 1, 16, def_ms, as_int=True)
@@ -2795,39 +2812,58 @@ def _get_next_job_locked(
                 if w_free_temp < 25.0:
                     return idle_resp
 
-            if used_slots >= max_slots:
+            cpu_free = used_slots < max_slots
+            gpu_free_devs = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(worker_name)}
+            gpu_free_devs = {d for d in gpu_free_devs if d in hbe.GPU_DEVICES and gpu_used.get(d, 0) < gpu_slots.get(d, 0)}
+            if not cpu_free and not gpu_free_devs:
                 return idle_resp
 
             wait_list = [j for j in wait_all if not mc.is_system_build_job(j)]
+            # Úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér ověřil testem (2.14).
+            # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
+            wait_list = [j for j in wait_list if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
             if mc.AppState.smart_premux and not can_premux:
                 wait_list = [j for j in wait_list if not mc.is_job_disc_or_iso(j)]
 
+            # Opakování po chybě (2.14): úloha, která tu selhala, jde přednostně na jiný worker – jen když ji nějaký
+            # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (na stejném PC by neprošla).
+            def _skip_failed_here(j) -> bool:
+                a = mc.job_avoids_worker(j, worker_name, now_t)
+                if a == 0:
+                    return False
+                return a == 2 or bool(mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t))
+            wait_list = [j for j in wait_list if not _skip_failed_here(j)]
+
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
-            # Upřednostnit 4K jen u workeru se 4+ sloty – jinak by 4K nikdy nevzal a čekal by donekonečna bez práce (P2)
-            if pol.prioritize_4k and can_4k and max_slots >= 4 and cap_low not in ("1080p", "sd", "720p") and wait_list:
-                f_4k = next((j for j in wait_list if mc.get_job_weight(j) >= 4), None)
-                if f_4k:
-                    if used_slots + 4 <= max_slots:
-                        chosen = f_4k
-                    else:
-                        return idle_resp
 
-            if not chosen:
-                for j_cand in wait_list:
-                    jw = mc.get_job_weight(j_cand)
-                    is_4k = (jw >= 4)
-                    if (not can_4k or cap_low in ("1080p", "sd", "720p")) and is_4k:
-                        continue
-                    if cap_low in ("sd", "720p") and jw > 1:
-                        continue
-                    if cap_low == "4k" and not is_4k:
-                        continue
-                    if used_slots + jw > max_slots:
-                        continue
-                    chosen = j_cand
-                    break
+            # 1) Volné místo na grafice si vezme první úlohu pro tu grafiku kdekoli ve frontě (i pod úlohami pro CPU).
+            #    „Rozlišení“ a 4K pravidlo workeru platí jen pro procesor (2.14) – úloha pro grafiku zabere jeden slot grafiky.
+            if gpu_free_devs:
+                chosen = next((j for j in wait_list if mc.job_gpu_device(j) in gpu_free_devs), None)
+
+            # 2) Volný slot procesoru: první úloha pro procesor (úlohy pro grafiku se tu přeskakují)
+            if not chosen and cpu_free:
+                cpu_list = [j for j in wait_list if not mc.job_gpu_device(j)]
+                # Upřednostnit 4K jen u workeru se 4+ sloty – jinak by 4K nikdy nevzal a čekal by donekonečna bez práce (P2)
+                if pol.prioritize_4k and can_4k and max_slots >= 4 and cap_low not in ("1080p", "sd", "720p") and cpu_list:
+                    f_4k = next((j for j in cpu_list if mc.get_job_weight(j) >= 4), None)
+                    if f_4k:
+                        if used_slots + 4 <= max_slots:
+                            chosen = f_4k
+                        else:
+                            return idle_resp
+
+                if not chosen:
+                    for j_cand in cpu_list:
+                        jw = mc.get_job_weight(j_cand)
+                        if not mc.worker_takes_job_resolution(pol, j_cand):
+                            continue
+                        if used_slots + jw > max_slots:
+                            continue
+                        chosen = j_cand
+                        break
 
             if chosen:
                 if not _claim_waiting_job(db, chosen.id):
@@ -2847,11 +2883,24 @@ def _get_next_job_locked(
 
                 jid = chosen.id
                 j_pl = copy.deepcopy(chosen.hb_json_payload)
+                # Předvolby HandBrake pro kodéry grafiky, které Windows GUI do exportované fronty neukládá (2.14).
+                # Čte je překladač ve workeru (worker_core.build_hb_cmd_from_windows_json); starší workery klíč ignorují.
+                _hw_item = j_pl[0] if (isinstance(j_pl, list) and j_pl and isinstance(j_pl[0], dict)) else j_pl
+                if isinstance(_hw_item, dict):
+                    _hw_item["HBClusterHW"] = {"hw_decode": bool(mc.AppState.gpu_hw_decode),
+                                               "qsv_low_power": bool(mc.AppState.qsv_low_power)}
+                    # Délka části filmu (2.14): worker podle ní pozná úlohu jen na část (bez kopírování celého zdroje)
+                    # a kontrola výstupu porovná délku s touto částí. 0 = celý film / nejde zjistit. Starší workery klíč ignorují.
+                    _rng = float(getattr(chosen, "range_duration_sec", 0) or 0)
+                    _hw_item["HBClusterRange"] = {"range_sec": round(_rng, 1) if _rng > 0 else 0.0,
+                                                  "full_sec": round(float(chosen.video_duration_sec or 0), 1),
+                                                  "exact": mc.job_range_is_exact(j_pl)}
                 orig_s = chosen.source_path or mc.extract_orig_source_from_payload(j_pl)
                 _, ver_rel_s, _ = mc.resolve_input_path_smart(orig_s, mc.get_manager_inputs_dir())
 
                 mc.job_heartbeats[jid] = now_t
                 mc.job_assigned_time[jid] = now_t
+                mc.eta_note_assigned(chosen, worker_name, pol)
                 mc.append_manager_log(
                     mc.T("api_job_assigned_worker", jid, chosen.original_filename, worker_name)
                 )
@@ -2888,6 +2937,7 @@ def _get_next_job_locked(
                     "binary_generation": mc.AppState.binary_generation,
                     "cleanup_held_job_ids": cleanup_held_ids,
                     "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
+                    "gpu_retest": gpu_rt,
                 }
 
             return idle_resp
@@ -3118,6 +3168,8 @@ def update_progress(job_id: int, data: ProgressData):
             st = job.status
             paused_flag = bool(getattr(job, "is_paused", False))
             force_up = (job_id in mc.manual_upload_release_ids)
+            if valid_w and job.worker_name == data.worker_name:
+                mc.eta_note_progress(job, data.worker_name, paused_flag, data.fps_current, data.fps_avg, now_t)
             db.commit()
             return {
                 "success": True,
@@ -3407,7 +3459,11 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     job.dest_path = data.final_dest_path
             mc.populate_job_static_metadata(job, allow_disk_probe=False)
             mc.record_job_to_encoding_stats(db, job)
+            _eta_pol = db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == job.worker_name).first() if job.worker_name else None
+            mc.eta_record_completed_job(db, job, float(data.duration_sec or 0) if data else 0.0,
+                                        getattr(_eta_pol, "power_mode", "") or "")
             mc.note_worker_job_success(job.worker_name or c_name)
+            mc.clear_job_failure_record(job_id)
             mc.append_manager_log(
                 mc.T("api_job_completed", job_id, job.original_filename, job.worker_name)
             )
@@ -3517,16 +3573,40 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 err_code = data.error_code if (data and data.error_code) else "ERR_HB_FAILED"
                 raw_det = data.error_detail if (data and data.error_detail) else ""
                 err_det = f"[{w_name}] {raw_det}".strip() if w_name else raw_det
-                if job.attempt_count >= 3:
+                # Fáze chyby (2.14): worker hlásí, jestli selhal samotný HandBrake (encode), kontrola výstupu (audit),
+                # nebo něco jiného (kopírování zdroje, síť, ukládání). Starší workery fázi neposílají – podle textu.
+                phase = str(getattr(data, "error_phase", "") or "").strip().lower() if data else ""
+                audit_fail = phase == "audit" or (not phase and mc.is_output_check_failure_text(raw_det))
+                hb_fail = phase == "encode" or (not phase and any(
+                    m in raw_det for m in ("HandBrake failed (code", "Output video file was not created")))
+                # Kodér grafiky se pozastaví jen po selhání HandBrake – chyba sítě, ukládání nebo kontroly výstupu
+                # za kodér nemůže. Worker kodér hned znovu otestuje a když test projde, pokračuje (note_gpu_job_failure).
+                if err_code == "ERR_HB_FAILED" and w_name and hb_fail:
+                    mc.note_gpu_job_failure(w_name, job)
+                if w_name:
+                    mc.note_job_failure(job, w_name, audit=audit_fail)
+                # Neprošlá kontrola výstupu (2.14): nejvýš jeden další pokus, a to na jiném workeru
+                stop_reason = ""
+                if audit_fail and job.attempt_count < 3:
+                    if mc.job_output_check_failures(job) >= 2:
+                        stop_reason = mc.T("api_job_output_check_reason_second")
+                    elif not mc.job_other_candidates(db, job, exclude={w_name} if w_name else ()):
+                        stop_reason = mc.T("api_job_output_check_reason_no_other")
+                if job.attempt_count >= 3 or stop_reason:
                     job.status = "ERROR"
                     job.error_code = err_code
-                    job.error_detail = err_det
+                    job.error_detail = f"{err_det} – {stop_reason}" if stop_reason else err_det
                     mc.job_heartbeats.pop(job.id, None)
                     mc.job_assigned_time.pop(job.id, None)
+                    if stop_reason:
+                        mc.append_manager_log(mc.T("api_job_output_check_stop", job_id, job.original_filename, stop_reason))
                 else:
                     mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
                     job.error_code = err_code
                     job.error_detail = err_det
+                    if w_name and mc.job_other_candidates(db, job, exclude={w_name}):
+                        mc.append_manager_log(mc.T("api_job_retry_other_audit" if audit_fail else "api_job_retry_other",
+                                                   job_id, w_name))
 
             mc.append_manager_log(
                 mc.T("api_job_error", job_id, job.original_filename, w_name, job.error_code, job.error_detail or '')
@@ -4036,16 +4116,28 @@ def api_v2_get_state(request: Request):
                 disp_pos += 1
         mc.annotate_queue_duplicates(db, sorted_q, q_ser)
 
-        act_by_w, held_by_w, used_slots_by_w = {}, {}, {}
+        act_by_w, held_by_w, used_slots_by_w, gpu_used_by_w = {}, {}, {}, {}
         for j in raw_q:
             if j.status in mc.COMPUTE_ACTIVE_STATUSES and j.worker_name:
                 act_by_w[j.worker_name] = act_by_w.get(j.worker_name, 0) + 1
-                used_slots_by_w[j.worker_name] = used_slots_by_w.get(j.worker_name, 0) + mc.get_job_weight(j)
+                g_dev = mc.job_gpu_device(j)
+                if g_dev:   # úloha na grafice: mimo sloty procesoru (2.14)
+                    gu = gpu_used_by_w.setdefault(j.worker_name, {})
+                    gu[g_dev] = gu.get(g_dev, 0) + 1
+                else:
+                    used_slots_by_w[j.worker_name] = used_slots_by_w.get(j.worker_name, 0) + mc.get_job_weight(j)
             elif j.status == "WAITING_DISK" and j.worker_name:
                 held_by_w[j.worker_name] = held_by_w.get(j.worker_name, 0) + 1
 
         pol_map = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}
         all_names = sorted(set(list(pol_map.keys()) + list(mc.active_workers.keys())))
+        # Odhad času převodu pro každou čekající úlohu a každý online worker, který ji smí převést (2.14)
+        eta_online = {n for n in all_names
+                      if (now_t - (mc.active_workers.get(n) or 0)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
+        try:
+            mc.annotate_queue_eta(sorted_q, q_ser, pol_map, eta_online)
+        except Exception as e:
+            mc.logger.error(f"Error estimating queue times: {e}")
 
         w_list = []
         for w_name in all_names:
@@ -4061,6 +4153,8 @@ def api_v2_get_state(request: Request):
             def_ms = mc.default_slots_for_worker(pol) if pol else 4
             w_list.append({
                 "worker_name": w_name,
+                "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
+                "gpu": mc.worker_gpu_summary(w_name),
                 "is_online": on_flag,
                 "last_seen_ts": int(l_seen) if l_seen else 0,
                 "is_enabled": pol.is_enabled if pol else True,
@@ -4069,6 +4163,9 @@ def api_v2_get_state(request: Request):
                 "intake_off_reason": "" if (not pol or pol.is_enabled) else mc.worker_intake_off_reason.get(w_name, ""),
                 "active_jobs_count": act_by_w.get(w_name, 0),
                 "used_slots": used_slots_by_w.get(w_name, 0),
+                "gpu_slots": mc.worker_gpu_slots(pol) if pol else mc.GPU_SLOTS_DEFAULT,
+                "gpu_slots_dev": mc.worker_gpu_slots_map(pol),
+                "gpu_used": gpu_used_by_w.get(w_name, {}),
                 "held_disk_jobs_count": held_by_w.get(w_name, 0),
                 "max_slots": int(pol.max_slots if pol else def_ms),
                 "capability": cap_v,
@@ -4135,6 +4232,8 @@ def api_v2_get_state(request: Request):
             "server_time": int(now_t),
             "version": mc.MANAGER_VERSION,
             "manager_version": mc.MANAGER_VERSION,
+            "tz_offset_min": mc.utc_offset_minutes(),
+            "eta_accuracy": mc.eta_accuracy_summary(),
             "worker_target_version": mc.WORKER_VERSION,
             "maintenance_mode": mc.AppState.maintenance_mode,
             "output_storage": out_telem,
@@ -4161,6 +4260,8 @@ def api_v2_get_state(request: Request):
                 "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                 "write_mkv_stats": mc.AppState.write_mkv_stats,
                 "lpcm_passthru": mc.AppState.lpcm_passthru,
+                "gpu_hw_decode": mc.AppState.gpu_hw_decode,
+                "qsv_low_power": mc.AppState.qsv_low_power,
                 "smart_premux": mc.AppState.smart_premux,
                 "ineffective_action": mc.AppState.ineffective_action,
                 "ineffective_prefix": mc.AppState.ineffective_prefix,
@@ -4194,6 +4295,11 @@ def api_v2_get_state(request: Request):
             "security": {**SEC.summary(request), "workers": WREG.summary()},
             "workers_bound_elsewhere": bound_elsewhere_list(),
             "workers_name_clash": worker_name_clashes(),
+            # Kodéry grafiky, které teď převede aspoň jeden připojený worker s příjmem úloh (štítek u čekající úlohy).
+            # Worker, který čeká na aktualizaci, si do ní nevezme nic (nejdřív dokončí rozběhnuté převody) – nepočítá se.
+            "hw_encoders_ready": mc.hw_encoders_ready(
+                {w["worker_name"]: w.get("gpu_slots_dev") or {} for w in w_list
+                 if w.get("is_online") and w.get("is_enabled") and not mc.worker_waits_for_update(w)}),
             "queue_4k_unservable": bool(w_list) and not any(
                 bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
             "workers": w_list,
@@ -4211,6 +4317,25 @@ def api_v2_get_logs(worker_name: str = "ALL"):
 def api_v2_clear_logs(req: V2ClearLogsRequest):
     mc.clear_logs_buffer(req.target)
     return {"ok": True}
+
+
+@fastapi_app.get("/api/v2/encoders")
+def api_v2_encoders():
+    """Katalog video kodérů HandBrake (workers/hb_encoders.py) a kodéry grafiky, které jednotliví workery ověřili.
+    Pro web a budoucí zakládání úloh: nabídnout jen kodéry, které v clusteru někdo opravdu převede."""
+    now_t = time.time()
+    workers = {}
+    for w_name in sorted(set(list(mc.active_workers.keys()) + list(mc.worker_telemetry.keys()))):
+        seen = mc.active_workers.get(w_name, 0)
+        workers[w_name] = {
+            "online": bool(seen) and (now_t - seen) <= 45,
+            "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
+        }
+    return {
+        "catalog": hbe.catalog_for_api(),
+        "devices": [{"id": d, "label": hbe.DEVICE_LABELS[d], "gpu": hbe.is_gpu_device(d)} for d in hbe.ALL_DEVICES],
+        "workers": workers,
+    }
 
 
 @fastapi_app.get("/api/v2/history")
@@ -4551,6 +4676,11 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                             j.status = "PAUSED"
                             aff += 1
             elif act == "delete":
+                del_rows = (
+                    db.query(models.Job.id, models.Job.original_filename, models.Job.preset_name)
+                    .filter(models.Job.id.in_(req.job_ids))
+                    .all()
+                )
                 sys_rows = (
                     db.query(models.Job)
                     .options(defer(models.Job.hb_json_payload))
@@ -4569,8 +4699,16 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     mc.job_heartbeats.pop(jid, None)
                     mc.job_assigned_time.pop(jid, None)
                     mc.release_output_upload_slot(jid)
+                    mc.clear_job_failure_record(jid)
                 aff = db.query(models.Job).filter(models.Job.id.in_(req.job_ids)).delete(synchronize_session=False)
                 mc.invalidate_analytics_cache()
+                # Smazané úlohy do logu Manageru (2.14) – jinak z logu nejde poznat, proč úloha zmizela
+                user_rows = [r for r in del_rows if str(r.preset_name or "") != "SYSTEM_BUILD"]
+                if user_rows:
+                    shown = ", ".join(f"#{r.id} {r.original_filename or ''}".strip() for r in user_rows[:5])
+                    if len(user_rows) > 5:
+                        shown += " " + mc.T("api_jobs_deleted_more", len(user_rows) - 5)
+                    mc.append_manager_log(mc.T("api_jobs_deleted_user", len(user_rows), shown))
     except HTTPException:
         raise
     except Exception as e:
@@ -4827,7 +4965,7 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
         if w_bound and w_bound != worker_name:
             mc.append_manager_log(f"[SECURITY] Worker „{w_bound}“ se pokusil změnit politiku cizího workeru „{worker_name}“.")
             raise HTTPException(status_code=403, detail="worker_policy_not_allowed")
-        if any(getattr(req, f) is not None for f in ("capability", "allow_4k", "max_slots", "staging_mode", "prioritize_4k", "use_local_temp")):
+        if any(getattr(req, f) is not None for f in ("capability", "allow_4k", "max_slots", "staging_mode", "prioritize_4k", "use_local_temp", "gpu_slots", "gpu_slots_dev")):
             mc.append_manager_log(f"[SECURITY] Worker „{w_bound or worker_name}“ se pokusil změnit vyhrazené pole politiky.")
             raise HTTPException(status_code=403, detail="worker_policy_field_not_allowed")
     try:
@@ -4858,6 +4996,12 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
                 pol.prioritize_4k = bool(req.prioritize_4k)
             if req.use_local_temp is not None:
                 pol.use_local_temp = bool(req.use_local_temp)
+            if req.gpu_slots is not None:
+                pol.gpu_slots = mc.clamp_num(req.gpu_slots, 0, mc.GPU_SLOTS_MAX, mc.GPU_SLOTS_DEFAULT, as_int=True)
+            if req.gpu_slots_dev is not None:
+                dev_m = mc.parse_gpu_slots_dev(pol.gpu_slots_dev)
+                dev_m.update(mc.parse_gpu_slots_dev(req.gpu_slots_dev))
+                pol.gpu_slots_dev = json.dumps(dev_m, sort_keys=True) if dev_m else None
             if req.is_enabled is not None:
                 pol.is_enabled = bool(req.is_enabled)
             if req.is_enabled is True:
@@ -4869,7 +5013,8 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
             mc.save_manager_config(db)
             return {"ok": True, "smart_premux": mc.AppState.smart_premux, "premux_allowed": pm_ok, "note": note,
                     "policy": {"max_slots": int(pol.max_slots or 0), "capability": pol.capability or "all",
-                               "allow_4k": mc.worker_allows_4k(pol), "prioritize_4k": bool(pol.prioritize_4k)}}
+                               "allow_4k": mc.worker_allows_4k(pol), "prioritize_4k": bool(pol.prioritize_4k),
+                               "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol)}}
     except HTTPException:
         raise
     except Exception as e:
@@ -5090,7 +5235,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 for bk in (
                     "onboarding_done",
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
-                    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru",
+                    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
                     "smart_premux", "auto_build_on_first_run", "auto_update_binaries", "auto_update_cluster",
                     "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full"
                 ):
@@ -5196,6 +5341,17 @@ def api_v2_worker_update_now(worker_name: str):
         return {"ok": True, "queued": False, "detail": "up_to_date"}
     mc.request_worker_update_now(worker_name)
     mc.append_manager_log(mc.T("api_worker_update_now_requested", worker_name, ver, mc.WORKER_VERSION))
+    return {"ok": True, "queued": True}
+
+
+@fastapi_app.post("/api/v2/workers/{worker_name}/gpu_retest")
+def api_v2_worker_gpu_retest(worker_name: str):
+    """„Otestovat znovu“ (test grafiky, 2.14): worker znovu vyzkouší kodéry grafiky, i když se nic nezměnilo
+    (např. po instalaci ovladače). Doručí se v nejbližším ping / jobs/next; běžící úlohu na grafice nepřeruší."""
+    if not mc.active_workers.get(worker_name):
+        return {"ok": True, "queued": False, "detail": "unknown_worker"}
+    mc.request_worker_gpu_retest(worker_name)
+    mc.append_manager_log(mc.T("api_worker_gpu_retest_requested", worker_name))
     return {"ok": True, "queued": True}
 
 

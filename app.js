@@ -57,6 +57,34 @@ function favGlyphRow(txt, inkH, sw, gapPx, fill, scaleX = 1.0) {
   return out;
 }
 
+// Na čem úloha pojede (2.14) – pořadí a názvy jako v katalogu kodérů workers/hb_encoders.py (DEVICE_LABELS)
+const HB_GPU_DEVICES = ['nvidia', 'intel', 'amd'];
+const HB_ENC_DEVICE_ORDER = ['cpu', 'gpu', 'nvidia', 'intel', 'amd', 'mf', 'apple'];
+const HB_ENC_DEVICE_LABELS = { cpu: 'CPU', nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD', mf: 'MediaFoundation', apple: 'Apple' };
+// Loga výrobců: skutečný obrys cesty v SVG_ICONS (nápisy Intel / AMD / Arm mají ve čtverci 24×24 hodně prázdna).
+// Změří se jednou v prohlížeči, takže sedí i na logo, které někdo vymění; když měření selže, bere se celý čtverec.
+const _brandLogoBoxes = {};
+function brandLogoBox(key) {
+  if (Object.prototype.hasOwnProperty.call(_brandLogoBoxes, key)) return _brandLogoBoxes[key];
+  let box = null;
+  try {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('style', 'position:absolute;left:-9999px;top:0;width:24px;height:24px;visibility:hidden;pointer-events:none');
+    svg.innerHTML = SVG_ICONS[key] || '';
+    document.body.appendChild(svg);
+    const r = svg.getBBox();
+    svg.remove();
+    if (r && r.width > 0.5 && r.height > 0.5) box = { x: r.x, y: r.y, w: r.width, h: r.height };
+  } catch (e) {
+    box = null;
+  }
+  _brandLogoBoxes[key] = box;
+  return box;
+}
+
+// Volitelná loga výrobců na kartě workeru (štítky Procesor / Grafika): 'brand-intel', 'brand-amd', 'brand-nvidia', 'brand-arm'.
+// Vložte cestu SVG o rozměru 24×24 s fill="currentColor" stroke="none" (stejně jako 'windows'); bez nich štítek ukáže jen název.
 const SVG_ICONS = {
   'list': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>',
   'chart': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/>',
@@ -64,6 +92,7 @@ const SVG_ICONS = {
   'moon': '<path stroke-linecap="round" stroke-linejoin="round" d="M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z"/>',
   'upload': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>',
   'download': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/>',
+  'gpu': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 5.25v14.25M3 7.5h16.5a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H3m4.5 0v2.25h9V16.5m-6-2.25a2.25 2.25 0 100-4.5 2.25 2.25 0 000 4.5zm5.25-3.75v3m2.25-3v3"/>',
   'cpu': '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25zm.75-12h9v9h-9v-9z"/>',
   'copy': '<path stroke-linecap="round" stroke-linejoin="round" d="M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75"/>',
   'dots': '<path stroke-linecap="round" stroke-linejoin="round" d="M6.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM12.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM18.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0z"/>',
@@ -111,7 +140,12 @@ const SVG_ICONS = {
   'arrow-up': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 19.5v-15m0 0l-6.75 6.75M12 4.5l6.75 6.75"/>',
   'docker': '<rect x="4" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="7.6" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="11.2" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="14.8" y="9" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="7.6" y="6" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="11.2" y="6" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><rect x="11.2" y="3" width="2.6" height="2.2" rx="0.3" fill="currentColor"/><path stroke-linecap="round" stroke-linejoin="round" d="M2.5 12.5h15.5c.8 0 1.5-.4 2-1.1.7.2 1.6.1 2.2-.4-.3-.8-1.1-1.3-2-1.3-.2-.7-.7-1.4-1.4-1.7-.4.6-.5 1.4-.3 2.1M2.5 12.5c-.3 3.5 2.2 6.5 6.5 6.5 5 0 8.5-2.5 9.7-6.5"/>',
   'tux': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 3c-2.2 0-3.5 1.8-3.5 4 0 1.2.4 2.2 1 3-.5 1-2 2.5-3.5 4-1.2 1.2-1 3.5.5 4.5 1.5 1 4 .5 5.5.5s4 .5 5.5-.5c1.5-1 1.7-3.3.5-4.5-1.5-1.5-3-3-3.5-4 .6-.8 1-1.8 1-3 0-2.2-1.3-4-3.5-4z"/><circle cx="10" cy="7" r="0.75" fill="currentColor"/><circle cx="14" cy="7" r="0.75" fill="currentColor"/><path stroke-linecap="round" stroke-linejoin="round" d="M11 9.5c.3.3.7.5 1 .5s.7-.2 1-.5"/>',
-  'scale': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 3v17.25m0 0c-1.472 0-2.882.265-4.185.75M12 20.25c1.472 0 2.882.265 4.185.75M18.75 4.97A48.416 48.416 0 0012 4.5c-2.291 0-4.545.16-6.75.47m13.5 0c1.01.143 2.01.317 3 .52m-3-.52l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.988 5.988 0 01-2.031.352 5.988 5.988 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L18.75 4.971zm-16.5.52c.99-.203 1.99-.377 3-.52m0 0l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.989 5.989 0 01-2.031.352 5.989 5.989 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L5.25 4.971z"/>'
+  'scale': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 3v17.25m0 0c-1.472 0-2.882.265-4.185.75M12 20.25c1.472 0 2.882.265 4.185.75M18.75 4.97A48.416 48.416 0 0012 4.5c-2.291 0-4.545.16-6.75.47m13.5 0c1.01.143 2.01.317 3 .52m-3-.52l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.988 5.988 0 01-2.031.352 5.988 5.988 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L18.75 4.971zm-16.5.52c.99-.203 1.99-.377 3-.52m0 0l2.62 10.726c.122.499-.106 1.028-.589 1.202a5.989 5.989 0 01-2.031.352 5.989 5.989 0 01-2.031-.352c-.483-.174-.711-.703-.59-1.202L5.25 4.971z"/>',
+  // Loga výrobců ze Simple Icons (24×24, CC0-1.0)
+  'brand-intel': '<path d="M20.42 7.345v9.18h1.651v-9.18zM0 7.475v1.737h1.737V7.474zm9.78.352v6.053c0 .513.044.945.13 1.292.087.34.235.618.44.828.203.21.475.359.803.451.334.093.754.136 1.255.136h.216v-1.533c-.24 0-.445-.012-.593-.037a.672.672 0 0 1-.39-.173.693.693 0 0 1-.173-.377 4.002 4.002 0 0 1-.037-.606v-2.182h1.193v-1.416h-1.193V7.827zm-3.505 2.312c-.396 0-.76.08-1.082.241-.327.161-.6.384-.822.668l-.087.117v-.902H2.658v6.256h1.639v-3.214c.018-.588.16-1.02.433-1.299.29-.297.642-.445 1.044-.445.476 0 .841.149 1.082.433.235.284.359.686.359 1.2v3.324h1.663V12.97c.006-.89-.229-1.595-.686-2.09-.458-.495-1.1-.742-1.917-.742zm10.065.006a3.252 3.252 0 0 0-2.306.946c-.29.29-.525.637-.692 1.033a3.145 3.145 0 0 0-.254 1.273c0 .452.08.878.241 1.274.161.395.39.742.674 1.032.284.29.637.526 1.045.693.408.173.86.26 1.342.26 1.397 0 2.262-.637 2.782-1.23l-1.187-.904c-.248.297-.841.699-1.583.699-.464 0-.847-.105-1.138-.321a1.588 1.588 0 0 1-.593-.872l-.019-.056h4.915v-.587c0-.451-.08-.872-.235-1.267a3.393 3.393 0 0 0-.661-1.033 3.013 3.013 0 0 0-1.02-.692 3.345 3.345 0 0 0-1.311-.248zm-16.297.118v6.256h1.651v-6.256zm16.278 1.286c1.132 0 1.664.797 1.664 1.255l-3.32.006c0-.458.525-1.255 1.656-1.261zm7.073 3.814a.606.606 0 0 0-.606.606.606.606 0 0 0 .606.606.606.606 0 0 0 .606-.606.606.606 0 0 0-.606-.606zm-.008.105a.5.5 0 0 1 .002 0 .5.5 0 0 1 .5.501.5.5 0 0 1-.5.5.5.5 0 0 1-.5-.5.5.5 0 0 1 .498-.5zm-.233.155v.699h.13v-.285h.093l.173.285h.136l-.18-.297a.191.191 0 0 0 .118-.056c.03-.03.05-.074.05-.136 0-.068-.02-.117-.063-.154-.037-.038-.105-.056-.185-.056zm.13.099h.154c.019 0 .037.006.056.012a.064.064 0 0 1 .037.031c.013.013.012.031.012.056a.124.124 0 0 1-.012.055.164.164 0 0 1-.037.031c-.019.006-.037.013-.056.013h-.154Z" fill="currentColor" stroke="none"/>',
+  'brand-amd': '<path d="M18.324 9.137l1.559 1.56h2.556v2.557L24 14.814V9.137zM2 9.52l-2 4.96h1.309l.37-.982H3.9l.408.982h1.338L3.432 9.52zm4.209 0v4.955h1.238v-3.092l1.338 1.562h.188l1.338-1.556v3.091h1.238V9.52H10.47l-1.592 1.845L7.287 9.52zm6.283 0v4.96h2.057c1.979 0 2.88-1.046 2.88-2.472 0-1.36-.937-2.488-2.747-2.488zm1.237.91h.792c1.17 0 1.63.711 1.63 1.57 0 .728-.372 1.572-1.616 1.572h-.806zm-10.985.273l.791 1.932H2.008zm17.137.307l-1.604 1.603v2.25h2.246l1.604-1.607h-2.246z" fill="currentColor" stroke="none"/>',
+  'brand-nvidia': '<path d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z" fill="currentColor" stroke="none"/>',
+  'brand-arm': '<path d="M5.419 8.534h1.614v6.911H5.419v-.72c-.71.822-1.573.933-2.07.933C1.218 15.658 0 13.882 0 11.985c0-2.253 1.542-3.633 3.37-3.633.507 0 1.4.132 2.049.984zm-3.765 3.491c0 1.198.751 2.202 1.918 2.202 1.015 0 1.959-.74 1.959-2.181 0-1.512-.934-2.233-1.959-2.233-1.167-.01-1.918.974-1.918 2.212zm7.297-3.49h1.613v.618a3 3 0 0 1 .67-.578c.314-.183.619-.233.984-.233.396 0 .822.06 1.269.324l-.66 1.462a1.432 1.432 0 0 0-.822-.244c-.345 0-.69.05-1.005.376-.446.477-.446 1.136-.446 1.593v3.582H8.94zm5.56 0h1.614v.639c.538-.66 1.177-.822 1.705-.822.72 0 1.4.345 1.786 1.015.579-.822 1.441-1.015 2.05-1.015.842 0 1.573.396 1.969 1.086.132.233.365.74.365 1.745v4.272h-1.614V11.65c0-.771-.08-1.086-.152-1.228-.101-.264-.345-.609-.923-.609-.396 0-.741.213-.954.508-.284.395-.315.984-.315 1.572v3.562H18.43V11.65c0-.771-.081-1.086-.152-1.228-.102-.264-.345-.609-.924-.609-.396 0-.74.213-.954.508-.284.395-.314.984-.314 1.572v3.562h-1.573z" fill="currentColor" stroke="none"/>'
 };
 
 createApp({
@@ -135,6 +169,7 @@ createApp({
       isFetchingLogs: false,
       availableLangs: window.HB_AVAILABLE_LANGS || [{code:'en', label:'English'}, {code:'cs', label:'Čeština'}],
       activeTab: 'queue',
+      progTick: 0,                   // plynulý průběh běžících úloh – zvyšuje se po 500 ms (_progTickRun)
       pulseAddBtn: false,
       pulseAddWorkerBtn: false,      // „+“ Přidat worker na záložce Workery (bez workerů chvíli pulzuje)
       monToolsUserToggled: null,     // null = auto-rozbalit jen při chybě nástrojů/úložiště, true/false = volba uživatele
@@ -165,6 +200,7 @@ createApp({
       filterWorker: '',
       filterVersion: '',
       filterPremux: '',
+      filterEncDev: '',              // filtr „Na čem“: cpu / gpu (všechny grafiky) / nvidia / intel / amd / mf / apple (2.14)
       filterNetFallback: false,
       filterIneffective: false,
       historySortKey: 'completed_at',
@@ -194,6 +230,7 @@ createApp({
       confirmingWorkerStop: {},
       confirmingWorkerDelete: {},
       confirmingWorkerUpdate: {},
+      gpuRetestPending: {},   // test grafiky (2.14): worker_name -> {at, ts} po kliknutí na „Otestovat znovu“
       confirmingBulkAction: '',
       _bulkConfirmTimer: null,
       confirmingHistoryDelSel: false,
@@ -224,7 +261,8 @@ createApp({
       isFileDragging: false,
       dragDepth: 0,
       selectedIds: [],
-      lastCheckedIdx: null,
+      lastCheckedId: null,
+      lastHistoryCheckedId: null,
       selectedHistoryIds: [],
       busyJobs: {},
       confirmingMap: {},
@@ -271,6 +309,7 @@ createApp({
           onboarding_done: false,
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
           auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, lpcm_passthru: true,
+          gpu_hw_decode: true, qsv_low_power: true,
           smart_premux: false, ineffective_action: 'both', ineffective_prefix: '[HIGHER_BITRATE]_',
           ineffective_subfolder: '_HIGHER_BITRATE_THAN_SOURCE', preferred_builder_worker: 'AUTO',
           auto_build_on_first_run: true, auto_update_binaries: true, auto_update_cluster: true,
@@ -688,8 +727,11 @@ createApp({
       let premuxFb = 0;
       let netFallback = 0;
       let ineffective = 0;
+      const encMap = {};
 
       for (const j of this.searchableJobsPool) {
+        const encDev = this.jobEncDevice(j);
+        if (encDev) encMap[encDev] = (encMap[encDev] || 0) + 1;
         if (j.res_in && j.res_out) {
           const rk = `${j.res_in} → ${j.res_out}`;
           resMap[rk] = (resMap[rk] || 0) + 1;
@@ -713,10 +755,16 @@ createApp({
         .sort((a, b) => ((resRank[a.label] || 99) - (resRank[b.label] || 99)) || a.label.localeCompare(b.label));
       const versions = Array.from(verSet).sort().reverse();
       if (hasLegacyVer) versions.push('LEGACY');
+      // Filtr „Na čem“: CPU, pak souhrn všech grafik (jen když jsou ve frontě aspoň dvě různé), pak jednotliví výrobci
+      const gpuDevs = HB_GPU_DEVICES.filter(d => encMap[d] > 0);
+      if (gpuDevs.length >= 2) encMap.gpu = gpuDevs.reduce((sum, d) => sum + encMap[d], 0);
+      const encList = HB_ENC_DEVICE_ORDER.filter(d => encMap[d] > 0).map(d => ({ key: d, label: this.encDevLabel(d), count: encMap[d] }));
 
       return {
         resList,
         resMap,
+        encList,
+        encMap,
         premuxOk,
         premuxFb,
         netFallback,
@@ -740,21 +788,48 @@ createApp({
         }
         return (h >>> 0).toString(36);
       };
+      // Časy v logu jsou v místním čase toho, kdo je zapsal (Manager v kontejneru bez TZ = UTC, Windows worker = čas PC).
+      // Pro společnou časovou osu se přepočítají na čas tohoto prohlížeče (posuny hlásí Manager a workery, 2.14).
+      const offOf = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+      const mgrOff = offOf(this.state?.tz_offset_min);
+      const wkOff = new Map();
+      for (const w of (this.state?.workers || [])) {
+        const o = offOf(w?.telemetry?.diag?.tz_off);
+        wkOff.set(w.worker_name, o !== null ? o : (w.is_windows ? null : 0));
+      }
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const toEpoch = (date, time, src) => {
+        const [y, mo, d] = date.split('-').map(Number);
+        const [h, mi, se] = time.split(':').map(Number);
+        const off = src === 'MANAGER' ? mgrOff : (wkOff.has(src) ? wkOff.get(src) : null);
+        if (off === null) return new Date(y, mo - 1, d, h, mi, se).getTime();
+        return Date.UTC(y, mo - 1, d, h, mi, se) - off * 60000;
+      };
       const parse = (raw, fallbackSrc) => {
         const s = String(raw || '');
         const m = s.match(re);
-        const ts = m ? (m[1] + ' ' + m[2]) : '';
         const src = m ? m[3].trim() : fallbackSrc;
         const msg = m ? m[4] : s;
+        let ep = 0, time = '', date = '';
+        if (m) {
+          ep = toEpoch(m[1], m[2], src);
+          const dt = new Date(ep);
+          if (Number.isFinite(ep) && !isNaN(dt.getTime())) {
+            time = pad2(dt.getHours()) + ':' + pad2(dt.getMinutes()) + ':' + pad2(dt.getSeconds());
+            date = dt.getFullYear() + '-' + pad2(dt.getMonth() + 1) + '-' + pad2(dt.getDate());
+          } else {
+            ep = 0; time = m[2]; date = m[1];
+          }
+        }
         const lvl = errRe.test(msg) ? 'err' : (warnRe.test(msg) ? 'warn' : 'info');
         const baseKey = fallbackSrc + '-' + hashLine(s) + '-' + s.length;
         const occ = (seenKeys.get(baseKey) || 0) + 1;
         seenKeys.set(baseKey, occ);
-        return { ts, time: m ? m[2] : '', date: m ? m[1] : '', src, msg, lvl, raw: s, key: baseKey + '-' + occ };
+        return { ts: date ? (date + ' ' + time) : '', ep, time, date, src, msg, lvl, raw: s, key: baseKey + '-' + occ };
       };
       const mgr = (this.logsData?.manager_logs || []).map((l) => parse(l, 'MANAGER'));
       const wrk = (this.logsData?.worker_logs || []).map((l) => parse(l, 'W'));
-      return mgr.concat(wrk).map((e, i) => ({ ...e, ord: i })).sort((a, b) => (a.ts === b.ts ? a.ord - b.ord : (a.ts < b.ts ? -1 : 1)));
+      return mgr.concat(wrk).map((e, i) => ({ ...e, ord: i })).sort((a, b) => (a.ep === b.ep ? a.ord - b.ord : a.ep - b.ep));
     },
     // Shrnutí nástrojů a úložiště pro sbalený řádek v Monitoringu
     monToolsSummary() {
@@ -825,6 +900,8 @@ createApp({
           color: 'text-amber-400',
           main: String(an.completed_count || 0),
           sub: `${this.t('mon_encoding_time')} <strong class="text-slate-200">${this.formatSecondsHM(an.total_encoding_sec || 0)}</strong>`
+            + ((this.state.eta_accuracy?.n >= 3 && this.state.eta_accuracy?.median_err_pct != null)
+              ? `<br><span class="text-slate-400">${this.t('mon_eta_acc', Math.round(this.state.eta_accuracy.median_err_pct), this.state.eta_accuracy.n)}</span>` : '')
         }
       ];
     },
@@ -921,6 +998,7 @@ createApp({
         this.filterWorker ||
         this.filterVersion ||
         this.filterPremux ||
+        this.filterEncDev ||
         this.filterNetFallback ||
         this.filterIneffective
       );
@@ -933,6 +1011,7 @@ createApp({
       if (this.filterWorker) n++;
       if (this.filterVersion) n++;
       if (this.filterPremux) n++;
+      if (this.filterEncDev) n++;
       if (this.filterNetFallback) n++;
       if (this.filterIneffective) n++;
       if (this.searchInCompleted) n++;
@@ -956,6 +1035,7 @@ createApp({
       if (this.filterWorker) out.push({ key: 'worker', label: 'Worker: ' + this.filterWorker });
       if (this.filterVersion) out.push({ key: 'version', label: this.filterVersion === 'LEGACY' ? 'Legacy' : 'v' + this.filterVersion });
       if (this.filterRes) out.push({ key: 'res', label: this.filterRes });
+      if (this.filterEncDev) out.push({ key: 'enc', label: this.encDevLabel(this.filterEncDev) });
       if (this.filterPremux) out.push({ key: 'premux', label: this.filterPremux === 'OK' ? this.t('premux_ok') : this.t('filter_premux_fb') });
       if (this.filterNetFallback) out.push({ key: 'net', label: this.t('filter_temp_save') });
       if (this.filterIneffective) out.push({ key: 'ineffective', label: this.t('hist_higher_br') });
@@ -969,7 +1049,7 @@ createApp({
     },
     moreFiltersCount() {
       let n = 0;
-      ['filterPreset', 'filterWorker', 'filterVersion', 'filterRes', 'filterPremux', 'filterNetFallback', 'filterIneffective'].forEach(k => { if (this[k]) n++; });
+      ['filterPreset', 'filterWorker', 'filterVersion', 'filterRes', 'filterPremux', 'filterEncDev', 'filterNetFallback', 'filterIneffective'].forEach(k => { if (this[k]) n++; });
       return n;
     },
     filteredQueue() {
@@ -1070,8 +1150,14 @@ createApp({
       return s > 0 ? Math.max(0, (100 - (o / s) * 100)).toFixed(1) : '0.0';
     },
     totalQueueEtaSec() {
+      return this.queueEtaSim.total;
+    },
+    // Simulace fronty (2.14): odhad konce celé fronty i odhad převodu a workeru pro každou čekající úlohu.
+    // Čas převodu na workeru počítá Manager z dokončených úloh (job.eta_w[worker] = [převod, mimo převod, podobných, základ]).
+    queueEtaSim() {
       const queue = (this.state.queue || []).filter(j => j && !j.is_system_job);
-      if (!queue.length) return 0;
+      const simJobs = {};
+      if (!queue.length) return { total: 0, jobs: simJobs };
 
       const profiles = Array.isArray(this.state.analytics?.profiles)
         ? this.state.analytics.profiles
@@ -1090,36 +1176,47 @@ createApp({
         return 45.0;
       };
       const profResBucket = (p) => normResBucket(p?.res_out || p?.res_in || p?.resolution);
+      // Rychlost podle stejného kodéru (2.14): převod na grafice je mnohonásobně rychlejší než x265 na CPU,
+      // takže se rychlosti grafiky a procesoru nikdy nemíchají (nejdřív stejný kodér, pak stejný druh CPU / grafika).
+      const encOf = (o) => String(o?.video_encoder || o?.enc_id || '').toLowerCase();
+      const isGpuEnc = (e) => /nvenc|qsv|vce|vcn|_amd|^mf_|^vt_/.test(e);
+      const avgFps = (arr) => {
+        const totJobs = arr.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
+        return arr.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
+      };
       const estimateFps = (job, workerName) => {
         const resBucket = normResBucket(job?.res_out || job?.res_in);
         const preset = String(job?.video_preset || job?.preset_name || '').trim();
         const wName = String(workerName || job?.worker_name || '').trim();
-
-        if (wName && preset) {
-          const exact = profiles.filter(p => p.worker_name === wName && (p.video_preset === preset || p.preset_name === preset) && profResBucket(p) === resBucket && Number(p.avg_fps || 0) > 0);
-          if (exact.length) {
-            const totJobs = exact.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
-            return exact.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
-          }
+        const jobEnc = encOf(job);
+        const jobGpu = HB_GPU_DEVICES.includes(job?.enc_device) || isGpuEnc(jobEnc);
+        const sameEnc = (p) => !jobEnc || encOf(p) === jobEnc;
+        const sameKind = (p) => isGpuEnc(encOf(p)) === jobGpu;
+        const okP = (p) => Number(p.avg_fps || 0) > 0 && profResBucket(p) === resBucket;
+        const tiers = [];
+        if (wName) {
+          if (preset) tiers.push(p => p.worker_name === wName && sameEnc(p) && (p.video_preset === preset || p.preset_name === preset));
+          tiers.push(p => p.worker_name === wName && sameEnc(p));
+          tiers.push(p => p.worker_name === wName && sameKind(p));
+        }
+        for (const tier of tiers) {
+          const hit = profiles.filter(p => okP(p) && tier(p));
+          if (hit.length) return avgFps(hit);
         }
         if (wName) {
-          const byWrkRes = profiles.filter(p => p.worker_name === wName && profResBucket(p) === resBucket && Number(p.avg_fps || 0) > 0);
-          if (byWrkRes.length) {
-            const totJobs = byWrkRes.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
-            return byWrkRes.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
-          }
-          const liveWrkJobs = queue.filter(q => q.worker_name === wName && q.status === 'IN_PROGRESS' && (Number(q.fps_avg || q.fps_current || 0) > 0));
+          const liveWrkJobs = queue.filter(q => q.worker_name === wName && q.status === 'IN_PROGRESS' && (Number(q.fps_avg || q.fps_current || 0) > 0)
+            && (HB_GPU_DEVICES.includes(q.enc_device) || isGpuEnc(encOf(q))) === jobGpu);
           if (liveWrkJobs.length) {
             const sameRes = liveWrkJobs.filter(q => normResBucket(q.res_out || q.res_in) === resBucket);
             const pool = sameRes.length ? sameRes : liveWrkJobs;
             return pool.reduce((s, q) => s + Number(q.fps_avg || q.fps_current || 0), 0) / pool.length;
           }
         }
-        const clusterRes = profiles.filter(p => profResBucket(p) === resBucket && Number(p.avg_fps || 0) > 0);
-        if (clusterRes.length) {
-          const totJobs = clusterRes.reduce((s, p) => s + (Number(p.jobs_count) || 1), 0);
-          return clusterRes.reduce((s, p) => s + Number(p.avg_fps) * (Number(p.jobs_count) || 1), 0) / Math.max(1, totJobs);
+        for (const tier of [sameEnc, sameKind]) {
+          const hit = profiles.filter(p => okP(p) && tier(p));
+          if (hit.length) return avgFps(hit);
         }
+        if (jobGpu) return resBucket === '4K' ? 45.0 : (resBucket === '1080p' ? 160.0 : 320.0);
         return defaultFpsForRes(resBucket);
       };
 
@@ -1133,7 +1230,13 @@ createApp({
         return 5400;
       };
 
-      const estimateFullEncodeSec = (job, workerName) => {
+      const etaOf = (job, workerName) => {
+        const ew = job?.eta_w && workerName ? job.eta_w[workerName] : null;
+        return (Array.isArray(ew) && Number(ew[0]) > 0) ? ew : null;
+      };
+      const estimateFullEncodeSec = (job, workerName, withOverhead = true) => {
+        const ew = etaOf(job, workerName);
+        if (ew) return Number(ew[0]) + (withOverhead ? Number(ew[1] || 0) : 0);
         const durSec = estimateVideoDurationSec(job);
         const fps = Math.max(0.25, estimateFps(job, workerName));
         return Math.round((durSec * 24.0) / fps);
@@ -1160,7 +1263,7 @@ createApp({
         }
         if (st === 'STAGING' || st === 'PREMUX') {
           const transferRem = estimateTransferRemSec(job, 85.0);
-          const encodeSec = estimateFullEncodeSec(job, job?.worker_name);
+          const encodeSec = estimateFullEncodeSec(job, job?.worker_name, false);
           return transferRem + encodeSec;
         }
         if (st === 'COPYING') {
@@ -1169,11 +1272,11 @@ createApp({
         return 0;
       };
 
+      // Váha úlohy ve slotech podle výstupního rozlišení – stejně jako Manager (get_job_weight): 4K→1080p zabírá 2 sloty
       const jobWeight = (job) => {
-        const rIn = normResBucket(job?.res_in);
         const rOut = normResBucket(job?.res_out || job?.res_in);
-        if (rIn === '4K' || rOut === '4K') return 4;
-        if (rIn === '1080p' || rOut === '1080p') return 2;
+        if (rOut === '4K') return 4;
+        if (rOut === '1080p') return 2;
         return 1;
       };
 
@@ -1202,9 +1305,16 @@ createApp({
       const enabledOnline = (this.onlineWorkers || []).filter(w => w.is_enabled !== false);
       const workerPool = enabledOnline.length ? enabledOnline : (this.onlineWorkers || []);
       const workerSlotsMap = new Map();
+      // Sloty grafiky (2.14): každá grafika workeru má vlastní řadu míst, úlohy pro ni nezabírají sloty procesoru
+      const jobGpuDev = (j) => (HB_GPU_DEVICES.includes(j?.enc_device) ? j.enc_device : this.encDeviceOf(j?.enc_id || j?.video_encoder));
       for (const w of workerPool) {
         const maxSlots = Math.max(1, parseInt(w.max_slots || 1, 10) || 1);
-        workerSlotsMap.set(w.worker_name, { worker: w, slots: new Array(maxSlots).fill(0) });
+        const gpu = {};
+        for (const d of this.workerGpuDevices(w)) {
+          const gSlots = this.gpuSlotsFor(w, d);
+          if (gSlots > 0) gpu[d] = new Array(gSlots).fill(0);
+        }
+        workerSlotsMap.set(w.worker_name, { worker: w, slots: new Array(maxSlots).fill(0), gpu });
       }
 
       let maxUnassignedActiveSec = 0;
@@ -1212,6 +1322,13 @@ createApp({
       for (const j of runningJobs) {
         const remSec = estimateActiveJobRemSec(j);
         const entry = j.worker_name ? workerSlotsMap.get(j.worker_name) : null;
+        const gDev = jobGpuDev(j);
+        if (entry && gDev) {
+          const lanes = entry.gpu[gDev] || (entry.gpu[gDev] = [0]);
+          const picked = pickEarliestSlots(lanes, 1);
+          lanes[picked.idxs[0]] = picked.availAt + remSec;
+          continue;
+        }
         if (entry && entry.slots.length > 0) {
           const picked = pickEarliestSlots(entry.slots, jobWeight(j));
           const finishAt = picked.availAt + remSec;
@@ -1221,6 +1338,15 @@ createApp({
         }
       }
 
+      // Worker, který čeká na aktualizaci, si nic nového nevezme, dokud nedoběhnou jeho rozběhnuté převody a neaktualizuje se
+      // (≈ 1,5 min) – všechny jeho řady (procesor i grafika) jsou do té doby obsazené.
+      for (const entry of workerSlotsMap.values()) {
+        if (!this.workerWaitsForUpdate(entry.worker)) continue;
+        const rows = [entry.slots, ...Object.values(entry.gpu)];
+        const freeAt = Math.max(0, ...rows.flat()) + 90;
+        for (const arr of rows) for (let i = 0; i < arr.length; i++) arr[i] = Math.max(arr[i], freeAt);
+      }
+
       const waitingJobs = queue.filter(j => j.status === 'WAITING');
       if (waitingJobs.length > 0) {
         if (workerSlotsMap.size === 0) {
@@ -1228,10 +1354,30 @@ createApp({
           for (const j of waitingJobs) {
             serialSec += estimateFullEncodeSec(j, '');
           }
-          return Math.round(serialSec);
+          return { total: Math.round(serialSec), jobs: simJobs };
         }
         for (const j of waitingJobs) {
           const allEntries = Array.from(workerSlotsMap.values());
+          const gDev = jobGpuDev(j);
+          if (gDev) {
+            // Úloha pro grafiku: jen worker s ověřeným kodérem a místem na té grafice; jinak ji nikdo nepřevede
+            const enc = String(j.enc_id || j.video_encoder || '').toLowerCase();
+            let best = null;
+            for (const entry of allEntries) {
+              const lanes = entry.gpu[gDev];
+              if (!lanes || !lanes.length || !(entry.worker.hw_encoders || []).includes(enc)) continue;
+              // „Rozlišení“ workeru platí jen pro procesor (2.14) – úloha pro grafiku v jakémkoli rozlišení zabere jeden slot grafiky
+              const picked = pickEarliestSlots(lanes, 1);
+              const durW = estimateFullEncodeSec(j, entry.worker.worker_name);
+              const finishAt = picked.availAt + durW;
+              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt, durW, start: picked.availAt, w: entry.worker.worker_name };
+            }
+            if (best) {
+              best.lanes[best.idx] = best.finishAt;
+              simJobs[j.id] = { sec: best.durW, start: best.start, worker: best.w, eta: etaOf(j, best.w) };
+            }
+            continue;
+          }
           const eligible = allEntries.filter(e => workerCanTakeJob(e.worker, j));
           const candidates = eligible.length > 0 ? eligible : allEntries;
           const wNeed = jobWeight(j);
@@ -1240,6 +1386,7 @@ createApp({
           let bestPicked = null;
           let bestAvailAt = Infinity;
           let bestFinishAt = Infinity;
+          let bestDur = 0;
 
           for (const entry of candidates) {
             const jobDurOnWorker = estimateFullEncodeSec(j, entry.worker.worker_name);
@@ -1251,10 +1398,13 @@ createApp({
               bestFinishAt = finishAt;
               bestEntry = entry;
               bestPicked = picked;
+              bestDur = jobDurOnWorker;
             }
           }
           if (bestEntry && bestPicked) {
             for (const idx of bestPicked.idxs) bestEntry.slots[idx] = bestFinishAt;
+            const bw = bestEntry.worker.worker_name;
+            simJobs[j.id] = { sec: bestDur, start: bestAvailAt, worker: bw, eta: etaOf(j, bw) };
           }
         }
       }
@@ -1264,8 +1414,11 @@ createApp({
         for (const tSec of entry.slots) {
           if (tSec > maxCompletionSec) maxCompletionSec = tSec;
         }
+        for (const lanes of Object.values(entry.gpu || {})) {
+          for (const tSec of lanes) if (tSec > maxCompletionSec) maxCompletionSec = tSec;
+        }
       }
-      return Math.round(maxCompletionSec);
+      return { total: Math.round(maxCompletionSec), jobs: simJobs };
     },
     generatedWinInstallPsCmd() {
       const m = this.addWorkerModal || {};
@@ -1546,6 +1699,65 @@ createApp({
       }
       return s;
     },
+    // Plynulý průběh běžících úloh (2.14.0-dev.15): worker posílá stav jednou za 5 s, takže rychlý převod na grafice
+    // „poskakoval“ po ~5 %. Mezi hlášeními se procenta, uplynulý čas a ETA dopočítávají rychlostí podle ETA z HandBrake
+    // a plynule se dorovnávají k odhadu (bez zastavení u hlášení, nikdy zpět, nejvýš ~6 s dopředu). Jen zobrazení –
+    // worker, Manager ani log se nemění. Přepočet jednou za tik (progTick), ať nezáleží na počtu volání v šabloně.
+    _jobLive(job) {
+      void this.progTick;                       // překreslení každých 500 ms (timer v mounted)
+      if (!this._progSm) this._progSm = new Map();
+      if (!job || job.status !== 'IN_PROGRESS' || this.isJobFrozenOrDiskPaused(job)) {
+        if (job) this._progSm.delete(job.id);
+        return null;
+      }
+      const now = Date.now();
+      const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
+      const e = Math.max(0, Number(job.elapsed_sec) || 0);
+      const eta = Math.max(0, Number(job.eta_sec) || 0);
+      let s = this._progSm.get(job.id);
+      if (!s || p < s.p - 1) {                  // nová úloha nebo spuštěná znovu od začátku
+        s = { p, tp: now, e, eta, te: now, shown: p, elShown: e, last: now, tick: this.progTick, now };
+        this._progSm.set(job.id, s);
+        return s;
+      }
+      if (p !== s.p) { s.p = p; s.tp = now; }
+      if (e !== s.e) { s.e = e; s.eta = eta; s.te = now; }
+      if (s.tick !== this.progTick) {
+        const d = Math.max(0, Math.min(2, (now - s.last) / 1000));
+        const age = (now - s.tp) / 1000;          // stáří posledního hlášení (normálně do ~7 s: 5 s worker + 2 s dotaz)
+        const rate = s.eta > 0 ? (100 - s.p) / s.eta : (s.e > 5 && s.p > 0 ? s.p / s.e : 0);   // % za sekundu
+        const target = s.p + rate * Math.min(6, age);
+        const nat = s.shown + rate * Math.max(0, Math.min(1, (8 - age) / 2)) * d;   // bez hlášení se po 6–8 s zastaví
+        // dorovnání k odhadu: dopředu rychleji (0,5), při náskoku jen zpomalit (0,25) – nikdy zpět, bez skoků
+        s.shown = Math.min(99.9, Math.max(s.shown, nat + (target > nat ? 0.5 : 0.25) * (target - nat)));
+        s.elShown = Math.max(s.elShown, s.e + Math.min(6, (now - s.te) / 1000));
+        s.last = now;
+        s.tick = this.progTick;
+      }
+      s.now = now;
+      return s;
+    },
+    jobProg(job) {
+      const s = this._jobLive(job);
+      return s ? s.shown : Math.max(0, Math.min(100, Number(job?.progress) || 0));
+    },
+    jobElapsedLive(job) {
+      const s = this._jobLive(job);
+      return s ? Math.floor(s.elShown) : (Number(job?.elapsed_sec) || 0);
+    },
+    jobEtaLive(job) {
+      const s = this._jobLive(job);
+      return s ? Math.max(0, Math.ceil(s.eta - Math.min(6, (s.now - s.te) / 1000))) : (Number(job?.eta_sec) || 0);
+    },
+    _progTickRun() {
+      if (document.hidden || !['queue', 'monitoring'].includes(this.activeTab)) return;
+      const live = (this.state?.queue || []).filter(j => j.status === 'IN_PROGRESS' && !this.isJobFrozenOrDiskPaused(j));
+      if (this._progSm && this._progSm.size) {
+        const ids = new Set(live.map(j => j.id));
+        Array.from(this._progSm.keys()).forEach(id => { if (!ids.has(id)) this._progSm.delete(id); });
+      }
+      if (live.length) this.progTick++;
+    },
     isJobFrozenOrDiskPaused(job) {
       if (!job) return false;
       if (job.is_paused) return true;
@@ -1817,6 +2029,7 @@ createApp({
       if (this.filterRes && `${j.res_in} → ${j.res_out}` !== this.filterRes) return false;
       if (this.filterWorker && j.worker_name !== this.filterWorker) return false;
       if (this.filterPremux === 'OK' && !(j.premux_status === 'OK' || j.premux_applied)) return false;
+      if (this.filterEncDev && !this.jobMatchesEncDev(j, this.filterEncDev)) return false;
       if (this.filterPremux === 'FALLBACK' && !(j.premux_status === 'FALLBACK' || (j.is_disc_source && !j.premux_applied && j.premux_status !== 'OK'))) return false;
       if (this.filterNetFallback && !j.is_net_fallback) return false;
       if (this.filterIneffective && !j.is_ineffective) return false;
@@ -1845,6 +2058,7 @@ createApp({
       if (this.filterRes && !st.resMap[this.filterRes]) this.filterRes = '';
       if (this.filterPremux === 'OK' && st.premuxOk <= 0) this.filterPremux = '';
       if (this.filterPremux === 'FALLBACK' && st.premuxFb <= 0) this.filterPremux = '';
+      if (this.filterEncDev && !(st.encMap[this.filterEncDev] > 0)) this.filterEncDev = '';
       if (this.filterNetFallback && st.netFallback <= 0) this.filterNetFallback = false;
       if (this.filterIneffective && st.ineffective <= 0) this.filterIneffective = false;
       if (this.filterPreset && !st.presets.includes(this.filterPreset)) this.filterPreset = '';
@@ -1921,7 +2135,8 @@ createApp({
       if (r.ok) { const d = await r.json().catch(() => ({})); this.dbBackups = Array.isArray(d.backups) ? d.backups : []; }
     },
     job4kNobody(job) {
-      return !!job && job.status === 'WAITING' && job.res_out === '4K' && this.state.queue_4k_unservable === true;
+      // Jen úlohy pro procesor – „Rozlišení“ a 4K pravidlo workeru platí jen pro procesor (2.14); úloha pro grafiku má štítek „Není worker pro …“
+      return !!job && job.status === 'WAITING' && job.res_out === '4K' && !HB_GPU_DEVICES.includes(job.enc_device) && this.state.queue_4k_unservable === true;
     },
     workerCooldownMin(w) {
       const s = Number(w?.cooldown_left_s || 0);
@@ -2328,6 +2543,11 @@ createApp({
       const mch = this.state.ghcr_images?.channel || this.state.github_updater?.channel;
       return Boolean(w?.is_windows === false && wch && mch && wch !== mch);
     },
+    // Worker se má aktualizovat a není v čekání po neúspěchu: nic nového si nevezme, dokud nedokončí rozběhnuté
+    // převody a neaktualizuje se (stejně jako mc.worker_waits_for_update v Manageru)
+    workerWaitsForUpdate(w) {
+      return this.needsWorkerUpdate(w) && !this.workerUpdateBlockedUntil(w);
+    },
     workerUpdateBlockedUntil(w) {
       const until = Number(this.workerOta(w).blocked_until || 0);
       return (until * 1000 > Date.now()) ? until : 0;
@@ -2365,6 +2585,172 @@ createApp({
       } else {
         this.toast(this.t('toast_update_failed'), 'error');
       }
+    },
+    // Úloha jen na část filmu (2.14): délka té části, celý film v popisku
+    // Odhad převodu čekající úlohy ze simulace fronty (2.14)
+    jobEtaInfo(job) {
+      if (!job || job.status !== 'WAITING' || !this.showQueueEta) return null;
+      const r = this.queueEtaSim.jobs[job.id];
+      return (r && r.sec > 0) ? r : null;
+    },
+    jobEtaCls(job) {
+      const r = this.jobEtaInfo(job);
+      return (r && r.eta && Number(r.eta[3]) >= 2) ? 'border-amber-700 text-amber-200' : 'border-dashed border-slate-600 text-slate-400';
+    },
+    jobEtaTip(job) {
+      const r = this.jobEtaInfo(job);
+      if (!r) return '';
+      const n = r.eta ? Number(r.eta[2] || 0) : 0;
+      const basis = r.eta ? Number(r.eta[3] || 0) : 0;
+      const why = basis >= 2 ? this.t(n >= 3 ? 'q_eta_basis_many' : 'q_eta_basis_few', n)
+        : (basis === 1 ? this.t('q_eta_basis_others') : this.t('q_eta_basis_none'));
+      const ovh = r.eta ? Number(r.eta[1] || 0) : 0;
+      let tip = this.t('q_eta_tip', this.formatSecondsHM(r.sec), r.worker) + ' ' + why;
+      if (ovh > 60) tip += ' ' + this.t('q_eta_tip_copy', this.formatSecondsHM(ovh));
+      if (r.start > 60) tip += ' ' + this.t('q_eta_tip_start', this.formatSecondsHM(r.start));
+      return tip;
+    },
+    jobDurLabel(job) {
+      const d = Number(job?.video_duration_sec || 0);
+      const f = Number(job?.source_duration_sec || 0);
+      return f > 0 ? this.t('q_part_of', this.formatSecondsHM(d), this.formatSecondsHM(f)) : this.formatSecondsHM(d);
+    },
+    jobDurTip(job) {
+      const f = Number(job?.source_duration_sec || 0);
+      return f > 0 ? this.t('q_part_tip', this.formatSecondsHM(Number(job?.video_duration_sec || 0)), this.formatSecondsHM(f)) : '';
+    },
+    // ===== Vytížení grafiky (2.14): Monitoring – pruh a graf jako u CPU (telemetrie "gpu") =====
+    workerGpuLoad(w) {
+      const arr = Array.isArray(w?.telemetry?.gpu) ? w.telemetry.gpu : [];
+      const vendors = arr.map(g => g?.vendor || '');
+      return arr.filter(g => g && typeof g === 'object').map((g, i) => {
+        const short = String(g.name || '').replace(/\((R|TM)\)/gi, '').replace(/\s+/g, ' ').trim() || 'GPU';
+        const vl = HB_ENC_DEVICE_LABELS[g.vendor] || 'GPU';
+        const dup = vendors.filter(v => v === g.vendor).length > 1;
+        return {
+          ...g, i, short,
+          label: dup ? `${vl} ${vendors.slice(0, i + 1).filter(v => v === g.vendor).length}` : vl,
+          util: (typeof g.util === 'number') ? g.util : null,
+          hb: (typeof g.hb === 'number') ? g.hb : null,
+        };
+      });
+    },
+    // Vytížení jedné grafiky na kartě workeru (část Grafika): víc karet stejného výrobce → ta nejvytíženější.
+    // vram = vlastní paměť karty ve tvaru jako RAM (ramPct, ramLevelBarCls); integrované grafiky ji nemají (sdílí RAM).
+    gpuGroupLoad(w, key) {
+      const arr = this.workerGpuLoad(w).filter(g => g.vendor === key);
+      if (!arr.length) return null;
+      const g = arr.reduce((a, b) => ((b.util ?? b.hb ?? 0) > (a.util ?? a.hb ?? 0) ? b : a));
+      const tot = Number(g.mem_total_gb || 0);
+      if (!(tot > 0)) return { ...g, vram: null };
+      const used = Number(g.mem_used_gb || 0);
+      return { ...g, vram: { ram_used_gb: used, ram_total_gb: tot, txt: `${used.toFixed(1)} / ${tot >= 4 ? tot.toFixed(0) : tot.toFixed(1)} GB` } };
+    },
+    gpuLoadTip(g) {
+      if (!g) return '';
+      const parts = [g.name || 'GPU'];
+      if (g.util != null) parts.push(this.t('mon_gpu_tip_util', g.util.toFixed(1)));
+      if (typeof g.enc === 'number') parts.push(this.t('mon_gpu_tip_enc', g.enc.toFixed(1)));
+      if (g.hb != null) parts.push(this.t('mon_gpu_tip_hb', g.hb.toFixed(1)));
+      if (g.mem_total_gb) parts.push(`VRAM ${Number(g.mem_used_gb || 0).toFixed(1)} / ${g.mem_total_gb} GB`);
+      if (g.util == null) parts.push(this.t('mon_gpu_no_util'));
+      if (g.hb == null) parts.push(this.t('mon_gpu_no_hb'));
+      return parts.join('\n');
+    },
+    // ===== Sloty grafiky (2.14): úlohy na grafice mimo sloty procesoru, gpu_slots míst na každé grafice =====
+    encDeviceOf(id) {
+      const e = String(id || '').toLowerCase();
+      return e.startsWith('nvenc_') ? 'nvidia' : (e.startsWith('qsv_') ? 'intel' : (e.startsWith('vce_') ? 'amd' : ''));
+    },
+    workerGpuDevices(w) {
+      return [...new Set((w?.hw_encoders || []).map(e => this.encDeviceOf(e)).filter(Boolean))];
+    },
+    workerHasGpu(w) { return this.workerGpuDevices(w).length > 0; },
+    // Sloty grafiky po kartách (2.14): výrobce grafiky → počet úloh najednou; chybí = společné gpu_slots
+    gpuSlotsFor(w, dev) {
+      const m = w?.gpu_slots_dev || {};
+      const v = (m[dev] !== undefined && m[dev] !== null) ? m[dev] : (w?.gpu_slots ?? 1);
+      return Math.max(0, Math.min(4, parseInt(v, 10) || 0));
+    },
+    setGpuSlotsFor(w, dev, val) {
+      const n = Math.max(0, Math.min(4, parseInt(val, 10) || 0));
+      w.gpu_slots_dev = { ...(w.gpu_slots_dev || {}), [dev]: n };
+      this.saveWorkerPolicy(w, { gpu_slots_dev: { [dev]: n } });
+    },
+    gpuCapTotal(w) { return this.workerGpuDevices(w).reduce((s, d) => s + this.gpuSlotsFor(w, d), 0); },
+    gpuUsedTotal(w) { return Object.values(w?.gpu_used || {}).reduce((s, n) => s + (Number(n) || 0), 0); },
+    gpuUsedTip(w) {
+      const devs = this.workerGpuDevices(w);
+      const parts = devs.map(d => `${HB_ENC_DEVICE_LABELS[d] || d}: ${Number((w?.gpu_used || {})[d] || 0)}/${this.gpuSlotsFor(w, d)}`);
+      return [this.t('wrk_gpu_slots_tip'), ...parts].join('\n');
+    },
+    // ===== Test grafiky (2.14): řádek „Grafika“ na kartě workeru =====
+    // w.gpu sestaví Manager (manager_core.worker_gpu_summary): grafiky, kodéry s popisky a stav testu.
+    gpuEncShort(e) {
+      return String(e?.label || e?.id || '').replace(/\s*\([^)]*\)\s*$/, '') || e?.id || '';
+    },
+    gpuEncTip(e) {
+      if (!e) return '';
+      if (!e.ok) return this.t('wrk_gpu_enc_fail_tip', e.label || e.id, e.id, e.why || '?');
+      if (e.blocked_s > 0) return this.t('wrk_gpu_enc_blocked_tip', e.id, Math.ceil(e.blocked_s / 60));
+      return Number(e.fps) > 0 ? this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id, e.fps) : this.t('wrk_gpu_enc_ok_tip_nofps', e.label || e.id, e.id);
+    },
+    workerGpuGroups(w) {
+      const g = w?.gpu;
+      if (!g) return [];
+      const groups = [];
+      const byVendor = {};
+      for (const d of (g.devices || [])) {
+        let grp = byVendor[d.vendor];
+        if (!grp) {
+          grp = byVendor[d.vendor] = { key: d.vendor, names: [], tips: [], noAccess: false, encoders: [] };
+          groups.push(grp);
+        }
+        grp.names.push(d.name || d.label || d.vendor);
+        if (d.driver) grp.tips.push(`${d.name || d.label}: ${d.driver}`);
+        if (d.access === false) grp.noAccess = true;
+      }
+      for (const e of (g.encoders || [])) {
+        let grp = byVendor[e.device];
+        if (!grp) {
+          grp = byVendor[e.device] = { key: e.device, names: [HB_ENC_DEVICE_LABELS[e.device] || e.device], tips: [], noAccess: false, encoders: [] };
+          groups.push(grp);
+        }
+        grp.encoders.push(e);
+      }
+      return groups.map(x => ({ ...x, name: x.names.join(' + '), tip: x.tips.join('\n') }));
+    },
+    workerGpuStatus(w) {
+      const g = w?.gpu;
+      if (!g) return null;
+      const pend = this.gpuRetestPending[w.worker_name];
+      if (g.state === 'running' && Array.isArray(g.prog)) {
+        return { text: this.t('wrk_gpu_st_running', Math.min(g.prog[0] + 1, g.prog[1]), g.prog[1]), cls: 'text-sky-300', busy: true };
+      }
+      if (pend && pend.ts === (g.ts || 0) && Date.now() - pend.at < 180000) {
+        return { text: this.t('wrk_gpu_st_pending'), cls: 'text-sky-300', busy: true };
+      }
+      if (g.state === 'waiting') return { text: this.t('wrk_gpu_st_waiting'), cls: 'text-sky-300' };
+      if (g.state === 'pending' && !(g.encoders || []).length) return { text: this.t('wrk_gpu_st_pending'), cls: 'text-slate-400' };
+      // Linux worker na grafice zatím nepřevádí – není to chyba, jen informace (Windows bez kodérů = skutečný problém)
+      if (g.state === 'no_encoders' && w.is_windows === false) return { text: this.t('wrk_gpu_linux_soon'), cls: 'text-slate-400' };
+      if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300' };
+      if (g.state === 'no_hb') return { text: this.t('wrk_gpu_st_no_hb'), cls: 'text-amber-300' };
+      if (g.state === 'error') return { text: this.t('wrk_gpu_st_error', g.why || '?'), cls: 'text-amber-300' };
+      return null;
+    },
+    async triggerGpuRetest(w) {
+      const name = w.worker_name;
+      const r = await this.apiFetch(`/api/v2/workers/${encodeURIComponent(name)}/gpu_retest`, { method: 'POST' });
+      if (r.ok) {
+        const d = await r.json().catch(() => ({}));
+        if (d.queued) {
+          this.gpuRetestPending[name] = { at: Date.now(), ts: w.gpu?.ts || 0 };
+          this.toast(this.t('toast_gpu_retest_sent', name), 'success');
+          return;
+        }
+      }
+      this.toast(this.t('toast_action_failed'), 'error');
     },
     workersBubbleSignature() {
       return this.headerBubbleUniformWidthPx + ':' + this.onlineWorkers.map(w => [
@@ -2432,8 +2818,10 @@ createApp({
       const needsUpd = this.needsWorkerUpdate(w);
       const pendingTools = this.workerPendingToolNames(w);
       const syncingTools = pendingTools.length > 0;
+      // vypnutý příjem úloh: vysvětlení hodin „(1×)“ / „(Pauza)“ v bublině hlavičky (dotaz autora 2.14.0-dev.14)
+      const intakeOff = !w.is_enabled || !!this.state?.maintenance_mode;
       const tipW = 310;
-      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0);
+      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0) + (intakeOff ? 40 : 0);
       let left = rect.left + (rect.width / 2) - (tipW / 2);
       left = Math.max(12, Math.min((window.innerWidth || 1280) - tipW - 12, left));
       let top = rect.bottom + 10;
@@ -2448,6 +2836,7 @@ createApp({
         version: String(w.version || '?'),
         targetVersion: String(this.state?.worker_target_version || '?'),
         needsUpdate: needsUpd,
+        intakeOff,
         syncingTools,
         pendingTools,
         pendingToolsCount: pendingTools.length,
@@ -2749,7 +3138,7 @@ createApp({
     clearFilterChip(key) {
       if (key === 'status') { this.filterStatus = 'ALL'; this.queuePage = 1; return; }
       const map = { search: ['searchQuery', ''], preset: ['filterPreset', ''], worker: ['filterWorker', ''], version: ['filterVersion', ''],
-        res: ['filterRes', ''], premux: ['filterPremux', ''], net: ['filterNetFallback', false], ineffective: ['filterIneffective', false] };
+        res: ['filterRes', ''], premux: ['filterPremux', ''], enc: ['filterEncDev', ''], net: ['filterNetFallback', false], ineffective: ['filterIneffective', false] };
       if (map[key]) { this[map[key][0]] = map[key][1]; this.resetFilterPages(); }
     },
     // Nabídka ⋯: duplicity hned, mazání historie vždy až na druhé kliknutí (nevratné)
@@ -2771,6 +3160,65 @@ createApp({
     toggleStatusFilter(st) { this.filterStatus = (this.filterStatus === st) ? 'ALL' : st; this.queuePage = 1; },
     toggleResFilter(r) { this.filterRes = (this.filterRes === r) ? '' : r; this.resetFilterPages(); },
     togglePremuxFilter(val) { this.filterPremux = (this.filterPremux === val) ? '' : val; this.resetFilterPages(); },
+    toggleEncFilter(dev) { if (!dev) return; this.filterEncDev = (this.filterEncDev === dev) ? '' : dev; this.resetFilterPages(); },
+    // Na čem úloha pojede (2.14): cpu / nvidia / intel / amd (mf, apple = hardware, který žádný worker HB Clusteru nemá).
+    // Starší Manager pole enc_device neposílá -> CPU; systémové sestavení nástrojů štítek nemá.
+    jobEncDevice(j) {
+      if (!j || j.is_system_job) return '';
+      return j.enc_device || 'cpu';
+    },
+    jobMatchesEncDev(j, key) {
+      const dev = this.jobEncDevice(j);
+      if (!dev) return false;
+      return key === 'gpu' ? HB_GPU_DEVICES.includes(dev) : dev === key;
+    },
+    encDevLabel(dev) {
+      if (dev === 'gpu') return this.t('enc_filter_gpu');
+      return HB_ENC_DEVICE_LABELS[dev] || dev || '';
+    },
+    jobEncTip(j) {
+      return this.t('q_enc_tip', j?.enc_label || j?.video_encoder || this.encDevLabel(this.jobEncDevice(j)));
+    },
+    // Kodér bez závorky s knihovnou („H.265 10-bit (NVEnc)“ → „H.265 10-bit“) – kde převádí, říká štítek CPU / NVIDIA / Intel / AMD vedle
+    jobEncShort(j) {
+      return String(j?.enc_label || '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+    },
+    // Úloha pro grafiku, kterou teď nikdo nepřevede (kodér chybí v hw_encoders_ready): proč a kdo by ji vzal.
+    // null = je kdo ji převede; jinak štítek: kodér žádný worker neověřil (červeně), nebo ho umí worker, který teď nemůže
+    // (spí – modrofialově jako na kartě workeru; čeká na aktualizaci – fialově jako štítek verze; offline, vypnutý příjem,
+    // 0 slotů grafiky, kodér pozastavený – oranžově).
+    jobEncWait(j) {
+      const dev = this.jobEncDevice(j);
+      if (!j || j.status !== 'WAITING' || !dev || dev === 'cpu') return null;
+      const enc = j.enc_id || j.video_encoder;
+      if ((this.state.hw_encoders_ready || []).includes(enc)) return null;
+      const devLabel = this.encDevLabel(dev);
+      const encLabel = j.enc_label || enc;
+      const why = (w) => {
+        if (!w.is_online) return this.workerStatusInfo(w).sleeping ? 'sleep' : 'offline';
+        if (!w.is_enabled) return 'intake';
+        if (this.gpuSlotsFor(w, dev) <= 0) return 'slots';
+        const e = (w.gpu?.encoders || []).find(x => x.id === enc);
+        if (e && Number(e.blocked_s || 0) > 0) return 'paused';
+        if (this.workerWaitsForUpdate(w)) return Number(w.active_jobs_count || 0) > 0 ? 'update_busy' : 'updating';
+        return 'other';
+      };
+      const able = (this.state.workers || []).filter(w => (w.hw_encoders || []).includes(enc))
+        .map(w => ({ name: w.worker_name, why: why(w) }));
+      if (!able.length) {
+        return { text: this.t('q_enc_nobody', devLabel), tip: this.t('q_enc_nobody_tip', encLabel),
+                 cls: 'bg-rose-950 border-rose-700 text-rose-200' };
+      }
+      const one = able.length === 1 ? able[0] : null;
+      return {
+        text: one ? this.t('q_enc_one_' + one.why, one.name) : this.t('q_enc_unavail', devLabel),
+        tip: [this.t('q_enc_unavail_tip', encLabel), ...able.map(a => `• ${a.name}: ${this.t('q_enc_why_' + a.why)}`)].join('\n'),
+        // spánek a čekání na aktualizaci plnou barvou – tmavě fialové splývaly se štítky „4K → 1080p“ a předvolby
+        // (hlášení autora 2.14.0-dev.14)
+        cls: one && one.why === 'sleep' ? 'bg-indigo-500 border-indigo-300 text-white'
+          : (one && ['update_busy', 'updating'].includes(one.why) ? 'bg-sky-500 border-sky-300 text-slate-950' : 'bg-amber-950 border-amber-700 text-amber-200'),
+      };
+    },
     focusWorkerCard(workerName) {
       if (!workerName) return;
       this.hideWorkerBubbleTip();
@@ -2796,6 +3244,7 @@ createApp({
       this.filterWorker = '';
       this.filterVersion = '';
       this.filterPremux = '';
+      this.filterEncDev = '';
       this.filterNetFallback = false;
       this.filterIneffective = false;
       this.resetFilterPages();
@@ -2815,7 +3264,7 @@ createApp({
     getTechBadges(j) {
       if (j.video_encoder) {
         const arr = [j.video_encoder];
-        if (j.video_rf !== undefined && j.video_rf !== null) arr.push(`RF:${j.video_rf}`);
+        if (j.video_rf !== undefined && j.video_rf !== null) arr.push(`${j.enc_quality || 'RF'}:${j.video_rf}`);
         if (j.video_preset) arr.push(j.video_preset);
         if (j.audio_count !== undefined) arr.push(`Audio:${j.audio_count}×`);
         if (j.subs_count !== undefined) arr.push(`Sub:${j.subs_count}×`);
@@ -3634,7 +4083,14 @@ createApp({
       });
     },
     downloadLogs() {
-      const lines = this.visibleLogEntries.map(e => e.raw).join('\n') + '\n';
+      // Stejné časy jako na obrazovce (2.14): čas prohlížeče místo původních časů zdrojů (Manager / Linux v UTC, Windows místní čas)
+      const offMin = -new Date().getTimezoneOffset();
+      const pad2 = (n) => String(Math.floor(Math.abs(n))).padStart(2, '0');
+      let tzName = '';
+      try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { tzName = ''; }
+      const tzLbl = `UTC${offMin < 0 ? '-' : '+'}${pad2(offMin / 60)}:${pad2(offMin % 60)}${tzName ? ' (' + tzName + ')' : ''}`;
+      const head = '# ' + this.t('logs_download_tz', tzLbl);
+      const lines = [head].concat(this.visibleLogEntries.map(e => (e.date && e.time) ? `[${e.date} ${e.time}] [${e.src}] ${e.msg}` : e.raw)).join('\n') + '\n';
       const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
       const d = new Date();
       const pad = (n) => String(n).padStart(2, '0');
@@ -3756,18 +4212,33 @@ createApp({
       }
       this.pausePollingUntil = 0; this.fetchState(true);
     },
+    // Zaškrtávátka ve frontě i v Dokončených: Shift + kliknutí dá celému úseku od posledního kliknutí stav kliknutého řádku
+    // (zaškrtnutí zaškrtne celý úsek, odškrtnutí odškrtne). Poslední kliknutí se pamatuje podle ID, takže úsek sedí i po
+    // obnovení seznamu; když řádek v seznamu už není (jiná stránka, filtr), je to obyčejné kliknutí.
+    rangeSelect(list, selected, lastId, id, ev) {
+      const on = !selected.includes(id);
+      const ids = (list || []).map(x => x.id);
+      const a = lastId == null ? -1 : ids.indexOf(lastId);
+      const b = ids.indexOf(id);
+      const set = new Set(selected);
+      if (ev && ev.shiftKey && a >= 0 && b >= 0) {
+        ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(x => (on ? set.add(x) : set.delete(x)));
+        try { window.getSelection()?.removeAllRanges(); } catch (e) { /* bez výběru textu */ }
+      } else if (on) {
+        set.add(id);
+      } else {
+        set.delete(id);
+      }
+      return Array.from(set);
+    },
     toggleSelectJob(jid, idx, ev) {
       const visibleList = this.activeTab === 'queue' ? this.paginatedOtherJobs : this.otherJobs;
-      if (ev.shiftKey && this.lastCheckedIdx !== null) {
-        const a = Math.min(this.lastCheckedIdx, idx); const b = Math.max(this.lastCheckedIdx, idx);
-        const set = new Set(this.selectedIds);
-        visibleList.slice(a, b + 1).forEach(j => set.add(j.id));
-        this.selectedIds = Array.from(set);
-      } else {
-        if (this.selectedIds.includes(jid)) this.selectedIds = this.selectedIds.filter(x => x !== jid);
-        else this.selectedIds.push(jid);
-      }
-      this.lastCheckedIdx = idx;
+      this.selectedIds = this.rangeSelect(visibleList, this.selectedIds, this.lastCheckedId, jid, ev);
+      this.lastCheckedId = jid;
+    },
+    toggleSelectHistory(hid, ev) {
+      this.selectedHistoryIds = this.rangeSelect(this.paginatedHistory, this.selectedHistoryIds, this.lastHistoryCheckedId, hid, ev);
+      this.lastHistoryCheckedId = hid;
     },
     selectAllVisibleWaiting() {
       const visibleList = this.activeTab === 'queue' ? this.paginatedOtherJobs : this.otherJobs;
@@ -4067,8 +4538,50 @@ createApp({
       this.expandedWorkerSettings[w.worker_name] = open;
     },
     onWorkerPowerModeChange(w) {
-      this.saveWorkerPolicy(w);
-      if (w.power_mode === 'CUSTOM' && !this.expandedWorkerSettings[w.worker_name]) this.toggleWorkerSettingsPanel(w);
+      this.saveWorkerPolicy(w);   // výběr jader se u CUSTOM ukáže přímo v části Procesor
+    },
+    // Část Procesor na kartě workeru (2.14): výrobce procesoru jako neutrální štítek, model bez jména výrobce
+    cpuVendor(w) {
+      const m = String(w?.telemetry?.diag?.cpu_model || '');
+      if (/\bintel\b/i.test(m)) return 'Intel';
+      if (/\b(amd|ryzen|epyc|threadripper|athlon)\b/i.test(m)) return 'AMD';
+      if (this.workerArch(w) === 'arm64' || /\b(cortex|neoverse|arm)\b/i.test(m)) return 'ARM';
+      return '';
+    },
+    workerCpuShort(w) {
+      const m = String(w?.telemetry?.diag?.cpu_model || '').replace(/\((R|TM)\)/gi, ' ').replace(/\b\d+(th|st|nd|rd) Gen\b/i, ' ')
+        .replace(/\b(Intel|AMD)\b/gi, ' ').replace(/\b\d+-Core\b/i, ' ').replace(/\bProcessor\b/i, ' ').replace(/\bCPU\b/g, ' ')
+        .replace(/\s+/g, ' ').trim();
+      const thr = this.getWorkerCpuTopology(w).total_threads;
+      return m ? `${m} · ${this.t('wrk_threads_n', thr)}` : this.t('wrk_threads_n', thr);
+    },
+    // Logo výrobce do štítku, jen když je v SVG_ICONS vložené ('brand-intel' …); jinak '' a štítek ukáže jen název
+    // Ořízne se na obrys a kreslí v pevné výšce, šířka podle tvaru: nápis (Intel, AMD, Arm) 12 px, značka (oko NVIDIA) 15 px.
+    brandIco(vendor) {
+      const v = String(vendor || '').toLowerCase();
+      const k = 'brand-' + v;
+      if (!SVG_ICONS[k]) return '';
+      const b = brandLogoBox(k) || { x: 0, y: 0, w: 24, h: 24 };
+      const pad = 0.25;
+      const vw = b.w + 2 * pad, vh = b.h + 2 * pad;
+      const hPx = b.w / b.h >= 2 ? 12 : 15;
+      const wPx = Math.max(hPx, Math.round(hPx * vw / vh));
+      const name = HB_ENC_DEVICE_LABELS[v] || (v === 'arm' ? 'Arm' : String(vendor || ''));
+      const vb = [b.x - pad, b.y - pad, vw, vh].map(n => +n.toFixed(2)).join(' ');
+      return `<svg role="img" aria-label="${name}" style="height:${hPx}px;width:${wPx}px" fill="none" stroke="currentColor" stroke-width="2" viewBox="${vb}">${SVG_ICONS[k]}</svg>`;
+    },
+    // Logo je nápis (Intel, AMD, Arm) → štítek ukáže jen logo; u značky (NVIDIA) zůstane i název
+    brandIsWordmark(vendor) {
+      const k = 'brand-' + String(vendor || '').toLowerCase();
+      if (!SVG_ICONS[k]) return false;
+      const b = brandLogoBox(k);
+      return !!b && b.w / b.h >= 2;
+    },
+    // Grafika: název karty bez jména výrobce (výrobce ukazuje štítek vedle)
+    gpuModelShort(g) {
+      const strip = (n) => String(n || '').replace(/\((R|TM)\)/gi, ' ').replace(/^\s*(NVIDIA|Intel|AMD)\b/i, ' ').replace(/\s+/g, ' ').trim();
+      const names = (g?.names || []).map(strip).filter(Boolean);
+      return names.length ? names.join(' + ') : (g?.name || '');
     },
     async applyWorkerCpuPreset(w, preset) {
       if (!w) return;
@@ -4097,7 +4610,7 @@ createApp({
       this.expandedCustomCpu[w.worker_name] = true;
       await this.saveWorkerPolicy(w);
     },
-    async saveWorkerPolicy(w) {
+    async saveWorkerPolicy(w, extra = null) {
       const defSlots = this.defaultSlotsForCap(w.capability);
       w.max_slots = Math.max(1, Math.min(16, parseInt(w.max_slots || defSlots, 10) || defSlots));
       this.workerCapPrev[w.worker_name] = w.capability || 'all';
@@ -4119,7 +4632,9 @@ createApp({
           custom_cores: Array.isArray(w.custom_cores) ? w.custom_cores : undefined,
           prioritize_4k: w.prioritize_4k,
           use_local_temp: w.use_local_temp,
-          is_enabled: w.is_enabled
+          gpu_slots: (w.gpu_slots === undefined || w.gpu_slots === null || w.gpu_slots === '') ? undefined : Math.max(0, Math.min(4, parseInt(w.gpu_slots, 10) || 0)),
+          is_enabled: w.is_enabled,
+          ...(extra || {})
         })
       });
       this.pausePollingUntil = 0;
@@ -4930,9 +5445,11 @@ createApp({
     this.ghcrTimer = setInterval(() => this.checkGhcrUpdate(false, true), 5 * 60 * 1000);
     this.kofiTimer = setInterval(() => { this.kofiHour = new Date().getHours(); }, 60000);
     this.idlePanelTimer = setInterval(() => this.closeIdleWorkerPanels(), 10000);
+    this.progTimer = setInterval(() => this._progTickRun(), 500);
   },
   beforeUnmount() {
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.progTimer) clearInterval(this.progTimer);
     if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
     if (this.ghcrTimer) clearInterval(this.ghcrTimer);
     if (this.kofiTimer) clearInterval(this.kofiTimer);
@@ -5104,6 +5621,12 @@ createApp({
       // stejná barva jako průhledné tlačítko nad pozadím.
       const opRaw = parseFloat(cs.opacity);
       const op = isNaN(opRaw) ? 1 : Math.max(0, Math.min(1, opRaw));
+      // Jas tlačítka (pulz hbBtnPulse u potvrzení „Stop?“ apod., stisk .hb-pop-pressed) → stejný na obrysu i textu.
+      // Pulz jasem místo průhlednosti: průhledné tlačítko nad přechodovým pozadím karty (běžící úlohy) se předem
+      // smíchanou barvou napodobit nedalo → šev mezi popiskem a tlačítkem (hlášení autora 2.14.0-dev.14).
+      const flt = (cs.filter && cs.filter !== 'none') ? cs.filter : '';
+      if (svg.style.filter !== flt) svg.style.filter = flt;
+      if (capEl.style.filter !== flt) capEl.style.filter = flt;
       let fOut = f, sOut = cachedStroke, tOut = cs.color;
       if (op < 0.999) {
         const back = solidBg(g.parentElement);

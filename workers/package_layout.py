@@ -62,13 +62,14 @@ NOT_PACKAGED = {
     "workers/VERSION": "kopie kořenového VERSION",
     "workers/config.json": "lokální vývojová konfigurace (není v gitu)",
     "workers/hbw.ico": "kopie static/hbw.ico pro spuštění workeru přímo z repozitáře",
+    "workers/hb_encoders.py": "katalog kodérů – zatím jen Manager a Linux obraz (Windows worker ho dostane s testem grafiky, 2.14)",
 }
 
 _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cache", "ota_stage"}
 _IGNORED_SUFFIXES = (".pyc", ".log", ".tmp", ".bak", ".prev")
 # Soubory, které vznikají za běhu workeru spuštěného přímo z repozitáře (nejsou součástí balíčku)
 _IGNORED_FILES = {"update_attempt.json", "update_result.json", "ota_ok.txt", "ota_pid.txt", "selftest_result.json",
-                  "worker_identity.json", "manager_binding.json"}
+                  "worker_identity.json", "manager_binding.json", "gpu_probe.json"}
 
 
 def ota_file_entries():

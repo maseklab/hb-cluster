@@ -78,18 +78,9 @@ def _resolve_worker_data_dir() -> str:
 
 
 def _is_custom_temp_mount() -> bool:
+    # Vlastní složka Temp připojená do /temp. 2.14.0-dev.14 (8.23 D1): výjimka pro starý svazek hb_temp_* (2.11.4) zrušena.
     try:
-        if not os.path.ismount("/temp"):
-            return False
-        if os.path.isfile("/proc/mounts"):
-            with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
-                for ln in f:
-                    pts = ln.split()
-                    if len(pts) >= 2 and pts[1] == "/temp":
-                        if "/volumes/hb_temp_" in pts[0]:
-                            return False
-                        return True
-        return True
+        return os.path.ismount("/temp")
     except Exception:
         return False
 
@@ -610,6 +601,8 @@ force_update_check = True
 current_power_mode = "AUTO"
 current_custom_cores = []
 cached_diagnostics = {}
+gpu_probe = None   # test grafiky (2.14), vytvoří se při startu (wc.GpuProbe)
+gpu_load = None    # vytížení grafiky (2.14), wc.GpuLoadMonitor
 handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": False}
 last_logged_handshake_tuple = None
 manager_reachable = True
@@ -1371,6 +1364,7 @@ def collect_diagnostics():
         "os": "Linux (Docker)",
         "arch": WORKER_ARCH,
         "host_os": get_docker_host_os(),
+        "tz_off": wc.utc_offset_minutes(),   # časy v logu workeru (kontejner bez TZ = UTC)
         "net": wc.get_worker_network_info(MANAGER_URL),
         "cpu_model": get_cpu_model_name(),
         "is_hybrid_cpu": bool(topo.get("is_hybrid")),
@@ -1506,6 +1500,11 @@ def sample_telemetry():
             cached_diagnostics["linux_caps"] = get_linux_caps()
         except Exception:
             pass
+        if gpu_probe is not None:
+            try:
+                cached_diagnostics["gpu"] = gpu_probe.snapshot()
+            except Exception:
+                pass
         try:
             # O4: stav aktualizace pro kartu workeru (kanál, proč a do kdy čeká po neúspěchu)
             cached_diagnostics["ota"] = wc.update_retry_view(update_retry_state, get_own_channel() if dsu else "")
@@ -1530,6 +1529,7 @@ def sample_telemetry():
             "ram_total_gb": r_tot,
             "ram_hb_gb": round(hb_ram / (1024**3), 2),
             "power_mode_active": p_label,
+            "gpu": gpu_load.snapshot() if gpu_load is not None else [],
             "diag": cached_diagnostics
         }
         telemetry_state["last_sample_ts"] = now_t
@@ -1901,6 +1901,8 @@ def heartbeat_loop():
                         sync_worker_lang(rd.get("ui_lang"))
                     if rd.get("update_now"):
                         request_update_now()
+                    if rd.get("gpu_retest") and gpu_probe is not None:
+                        gpu_probe.request_retest()
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
                     pm = rd.get("power_mode")
@@ -1947,6 +1949,8 @@ def heartbeat_loop():
                         sync_worker_lang(rd.get("ui_lang"))
                     if rd.get("update_now"):
                         request_update_now()
+                    if rd.get("gpu_retest") and gpu_probe is not None:
+                        gpu_probe.request_retest()
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
                     if (rd.get("power_mode") and rd.get("power_mode") != current_power_mode) or (rd.get("custom_cores") is not None and wc.normalize_custom_cores(rd.get("custom_cores"), get_effective_cpu_cores()) != current_custom_cores):
@@ -2875,6 +2879,7 @@ def process_job_thread(
     with jobs_lock:
         prev_jd = active_jobs.get(job_id) or {}
         active_jobs[job_id] = {
+            "hw_enc": wc.job_hw_encoder_name(payload),
             "progress": 0.0, "fps_current": 0.0, "fps_avg": 0.0, "speed_mbps": 0.0,
             "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
             "is_net_fallback": False, "net_fallback_reason": "", "v_bitrate_in_kbps": 0, "a_bitrate_in_kbps": 0,
@@ -3053,6 +3058,11 @@ def process_job_thread(
                     do_stg = True
                 elif staging_mode == "ISO a BDMV" and (s_low.endswith(".iso") or s_low.endswith(".m2ts") or "bdmv" in s_low or "video_ts" in s_low or os.path.isdir(orig_s)):
                     do_stg = True
+            if do_stg and is_partial_job:
+                # Úloha jen na část filmu: celý zdroj nekopírovat, HandBrake ze sdílené složky přečte jen potřebný úsek
+                do_stg = False
+                if _pm_try == 0:
+                    log(wc.T('w_id_staging_skip_partial', job_id))
 
             is_disc = os.path.isdir(orig_s) or "bdmv" in s_low or "video_ts" in s_low or s_low.endswith(".iso")
             if _pm_try == 0 and is_disc and smart_premux and premux_blocked_partial:
@@ -3314,7 +3324,7 @@ def process_job_thread(
                 if pm_done and _pm_try == 0:
                     log(wc.T('w_id_premux_audit_fallback', job_id, hb_err_msg))
                     continue
-                raise RuntimeError(hb_err_msg)
+                raise wc.HandBrakeFailure(hb_err_msg)
 
             if not is_running:
                 break
@@ -3323,7 +3333,7 @@ def process_job_thread(
                 if pm_done and _pm_try == 0:
                     log(wc.T('w_id_premux_audit_fallback', job_id, "Output video file was not created!"))
                     continue
-                raise RuntimeError("Output video file was not created!")
+                raise wc.HandBrakeFailure("Output video file was not created!")
             encode_completed_ok = True
 
             if not lpcm_tr:
@@ -3404,7 +3414,7 @@ def process_job_thread(
                 if pm_done and _pm_try == 0 and not _check_cancel(False):
                     log(wc.T('w_id_premux_audit_fallback', job_id, audit_detail))
                     continue
-                raise RuntimeError(err_audit_msg)
+                raise wc.OutputCheckFailure(err_audit_msg)
             elif audit_detail == wc.STREAM_AUDIT_SKIPPED:
                 log(wc.T('w_id_stream_audit_skipped', job_id))
             else:
@@ -3648,7 +3658,7 @@ def process_job_thread(
             else:
                 log(wc.T('w_critical_error_job', job_id, e))
                 try:
-                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "version": CURRENT_VERSION}, timeout=5)
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                 except Exception:
                     pass
     finally:
@@ -4051,6 +4061,8 @@ def worker_loop():
                     sync_worker_lang(d.get("ui_lang"))
                 if d.get("update_now"):
                     request_update_now()
+                if d.get("gpu_retest") and gpu_probe is not None:
+                    gpu_probe.request_retest()
                 if d.get("update_required") and time.time() >= update_blocked_until:
                     upd_pend = True
                     upd_target = str(d.get("target_version") or upd_target)
@@ -4073,6 +4085,7 @@ def worker_loop():
 
                     with jobs_lock:
                         active_jobs[jid] = {
+                            "hw_enc": "" if is_sb else wc.job_hw_encoder_name(j_pl),
                             "progress": 0.0, "fps_current": 0.0, "fps_avg": 0.0, "speed_mbps": 0.0,
                             "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
                             "is_net_fallback": False, "net_fallback_reason": "", "v_bitrate_in_kbps": 0, "a_bitrate_in_kbps": 0,
@@ -4110,6 +4123,12 @@ def worker_loop():
         time.sleep(5)
 
 
+def _gpu_job_running() -> bool:
+    """Běží úloha na grafice? Test grafiky na ni počká."""
+    with jobs_lock:
+        return any(jd.get("hw_enc") for jd in active_jobs.values())
+
+
 def run_selftest() -> int:
     """O1: zkušební načtení této verze. Spouští ho STARÝ worker před aktualizací v dočasném kontejneru
     z nového obrazu (bez sítě a bez svazků). Modul je už celý načtený; ověří se sdílené jádro, překlady
@@ -4118,7 +4137,8 @@ def run_selftest() -> int:
     if str(getattr(wc, "CURRENT_VERSION", "")) != CURRENT_VERSION:
         problems.append(f"worker_core {getattr(wc, 'CURRENT_VERSION', '?')} != {CURRENT_VERSION}")
     for fn in ("build_hb_cmd_from_windows_json", "update_retry_note", "update_retry_view", "init_worker_identity",
-               "init_manager_binding", "prepare_worker_temp_dir", "T"):
+               "init_manager_binding", "prepare_worker_temp_dir", "T", "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor",
+               "HandBrakeFailure", "OutputCheckFailure", "job_error_phase", "job_range_from_manager"):
         if not callable(getattr(wc, fn, None)):
             problems.append(f"worker_core.{fn} missing")
     if dsu is None:
@@ -4147,6 +4167,14 @@ if __name__ == "__main__":
     if SELFTEST:
         os._exit(run_selftest())
     restore_held_jobs_on_startup()
+    try:
+        gpu_probe = wc.GpuProbe(WORKER_DATA_DIR, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
+                                busy_fn=_gpu_job_running, log_fn=log)
+        gpu_probe.start()
+        gpu_load = wc.GpuLoadMonitor(devices_fn=gpu_probe.devices)
+        gpu_load.start()
+    except Exception as e:
+        log(wc.T('w_gpu_probe_error', str(e)[:200]))
     t_hb = threading.Thread(target=heartbeat_loop, daemon=True)
     t_hb.start()
     t_up = threading.Thread(target=held_jobs_upload_loop, daemon=True)

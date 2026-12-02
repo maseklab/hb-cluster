@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="196" height="20" role="img" aria-label="platforms: amd64 | arm64 (beta)">
+<title>platforms: amd64 | arm64 (beta)</title>
+<defs>
+<linearGradient id="l" x1="50%" y1="0%" x2="50%" y2="100%"><stop stop-color="#444D56" offset="0%"/><stop stop-color="#24292E" offset="100%"/></linearGradient>
+<linearGradient id="r" x1="50%" y1="0%" x2="50%" y2="100%"><stop stop-color="#34A5C0" offset="0%"/><stop stop-color="#0891B2" offset="100%"/></linearGradient>
+</defs>
+<path fill="url(#l)" d="M3 0h61v20H3a3 3 0 0 1-3-3V3a3 3 0 0 1 3-3z"/>
+<path fill="url(#r)" d="M64 0h129a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3h-129z"/>
+<g font-family="'DejaVu Sans',Verdana,Geneva,sans-serif" font-size="11"><text fill="#010101" fill-opacity=".3" aria-hidden="true" x="6" textLength="52.7" lengthAdjust="spacingAndGlyphs" y="15">platforms</text><text fill="#FFFFFF" x="6" textLength="52.7" lengthAdjust="spacingAndGlyphs" y="14">platforms</text><text fill="#010101" fill-opacity=".3" aria-hidden="true" x="69" textLength="122" lengthAdjust="spacingAndGlyphs" y="15">amd64 | arm64 (beta)</text><text fill="#FFFFFF" x="69" textLength="122" lengthAdjust="spacingAndGlyphs" y="14">amd64 | arm64 (beta)</text></g>
+</svg>

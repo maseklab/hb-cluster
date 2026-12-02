@@ -53,6 +53,7 @@ Their own dependencies are installed by `pip` from PyPI (or `apt` from Debian) u
 | [Vue.js](https://vuejs.org/) | MIT |
 | [SortableJS](https://sortablejs.github.io/Sortable/) | MIT |
 | [Tailwind CSS](https://tailwindcss.com/) (build-time, generated CSS) | MIT |
+| [Simple Icons](https://simpleicons.org/) (Intel, AMD, NVIDIA, Arm hardware badges) | CC0-1.0 (trademarks belong to their respective owners) |
 
 ## Build-time only
 

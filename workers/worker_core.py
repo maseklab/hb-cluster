@@ -21,6 +21,8 @@ from ctypes import wintypes
 import hashlib
 import threading
 import subprocess
+import sys
+import tempfile
 import urllib.parse
 try:
     import requests
@@ -1375,6 +1377,32 @@ def is_job_nonzero_start(job_node: dict, root_item: dict = None) -> bool:
     return si > 0
 
 
+def hms_to_seconds(v) -> float:
+    """„01:35:00“ / „00:04:45.500“ / „04:45“ → sekundy (0 = nejde přečíst)."""
+    try:
+        parts = [float(x) for x in str(v or "").strip().split(":")]
+    except ValueError:
+        return 0.0
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return 0.0
+
+
+def job_range_from_manager(root_item: dict):
+    """(délka části v s, přesná?) z HBClusterRange, který do úlohy vkládá Manager (2.14). (0.0, False) = celý film
+    nebo údaj chybí (starší Manager). „Přesná“ = kapitoly nebo sekundy; u snímků Manager počítá s 24 fps."""
+    d = root_item.get("HBClusterRange") if isinstance(root_item, dict) else None
+    if not isinstance(d, dict):
+        return 0.0, False
+    try:
+        v = float(d.get("range_sec") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0, False
+    return (v, bool(d.get("exact"))) if v > 0 else (0.0, False)
+
+
 def is_job_partial_range(job_node: dict, root_item: dict = None):
     """Vrátí (is_partial, is_chapter_range): True jen tehdy, když úloha skutečně kóduje výřez (ne celý film 1..N)."""
     if not isinstance(job_node, dict):
@@ -1390,6 +1418,12 @@ def is_job_partial_range(job_node: dict, root_item: dict = None):
     if pt_m is None:
         rt = str(rng.get("Type") or ui_cfg.get("PtoPType") or "chapter").lower()
         pt_m = 0 if "chap" in rt else (1 if ("time" in rt or "sec" in rt) else (2 if "frame" in rt else 0))
+
+    # Délka části spočítaná Managerem (2.14, HBClusterRange v úloze): fronta z HandBrake GUI má údaje o titulu
+    # (SourceTitleInfo) jen u některých úloh – bez nich by úloha na kapitoly 1–N vypadala jako celý film
+    # (kopírování celého zdroje, neprávem neprošlá kontrola výstupu). Starší Manager klíč neposílá.
+    if job_range_from_manager(r_it)[0] > 0:
+        return True, pt_m == 0
 
     p_start = job_node.get("StartPoint") if job_node.get("StartPoint") is not None else (
         job_node.get("ChapterStart") if job_node.get("ChapterStart") is not None else rng.get("Start")
@@ -1413,6 +1447,15 @@ def is_job_partial_range(job_node: dict, root_item: dict = None):
         ch_list = t_meta.get("ChapterList") or s_info.get("Chapters") or []
         total_ch = len(ch_list) if isinstance(ch_list, list) else 0
         partial_ch = (si > 1) or (total_ch > 0 and ei > 0 and ei < total_ch)
+        if not partial_ch and total_ch == 0 and ei > 0:
+            # Bez údajů o titulu (2.14): součet délek vybraných kapitol (Task.ChapterNames) proti délce celého filmu
+            names = job_node.get("ChapterNames") if isinstance(job_node.get("ChapterNames"), list) else []
+            durs = [hms_to_seconds(c.get("Duration")) for c in names if isinstance(c, dict)]
+            a = max(1, si)
+            sel = durs[a - 1:ei] if len(durs) >= ei else (durs if len(durs) == (ei - a + 1) else [])
+            full = extract_job_duration_seconds(job_node, r_it)
+            if sel and all(d > 0 for d in sel) and full > 0 and sum(sel) < full - 5.0:
+                partial_ch = True
         return partial_ch, partial_ch
     if pt_m == 1:
         rt_low = str((src_d.get("Range") or {}).get("Type") or "").lower()
@@ -1914,6 +1957,10 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         exp_dur = extract_job_duration_seconds(job_node, r_it)
 
         is_partial_range, _ = is_job_partial_range(job_node, r_it)
+        rng_sec, rng_exact = job_range_from_manager(r_it)
+        if is_partial_range and rng_exact and rng_sec > 0:
+            # Úloha jen na část filmu (2.14): délku výstupu porovnat s délkou té části (dřív se u částí nekontrolovala)
+            exp_dur, is_partial_range = rng_sec, False
 
         if not is_partial_range and exp_dur > 600.0 and out_dur > 0.0 and out_dur < exp_dur * 0.85:
             return False, f"Output duration ({out_dur:.0f}s) is much shorter than expected ({exp_dur:.0f}s)!"
@@ -6329,7 +6376,9 @@ def build_hb_cmd_from_windows_json(
         cli.append("--no-metadata")
 
     ve_o = job_node.get("VideoEncoder") or vid_d.get("Encoder") or ui_cfg.get("VideoEncoder")
-    ve_s = ve_o.get("ShortName") if isinstance(ve_o, dict) else ve_o
+    # Windows GUI má {ShortName, DisplayName}; bez ShortName se použije zobrazovaný název – HandBrakeCLI přijme oba
+    # (hb_video_encoder_get_from_name). Dřív by chybějící ShortName znamenal výchozí kodér HandBrake (tichá záměna).
+    ve_s = (ve_o.get("ShortName") or ve_o.get("DisplayName") or ve_o.get("Name")) if isinstance(ve_o, dict) else ve_o
     if ve_s:
         cli.extend(["-e", str(ve_s)])
 
@@ -6437,6 +6486,37 @@ def build_hb_cmd_from_windows_json(
         if "pools=" not in ex_a_str.lower():
             t_cnt = int(eco_threads) if (eco_threads and int(eco_threads) > 0) else max(1, (os.cpu_count() or 4) - 2)
             ex_a_str = f"{ex_a_str}:pools={t_cnt}" if ex_a_str else f"pools={t_cnt}"
+    # Kodéry grafiky (2.14) – stejně jako Windows HandBrake GUI při převodu (EncodeTaskFactory.CreateVideo, HandBrake 1.11.2).
+    # GUI přidává podle svých předvoleb (Preferences → Video) věci, které do exportované fronty NEUKLÁDÁ:
+    #  • Intel QSV: „lowpower=1“ (Enable Low Power QuickSync, výchozí zapnuto; vypnuto = „lowpower=0“), jen když si
+    #    úloha lowpower nenastavuje sama. Nepodporovanou volbu libhb jen zaloguje (qsv_common.c), takže je to bezpečné.
+    #  • dekódování na grafice: QSV úloha -> QSV dekodér (QSV | FORCE_HW), NVENC úloha -> NVDEC. CLI --enable-hw-decoding
+    #    přidá i FORCE_HW: když nejde celá cesta na grafice, GUI dekóduje procesorem a CLI grafikou – výsledek dekódování
+    #    je stejný, liší se jen zátěž. Když dekodér nejde spustit, libhb pokračuje dekódováním na procesoru (work.c).
+    #    Pro úlohy na procesoru se nic nepřidává (výchozí GUI: „Also use QuickSync decoding when not using…“ vypnuto).
+    # Volby posílá Manager v úloze (HBClusterHW: hw_decode, qsv_low_power; Nastavení → Zpracování videa). Fronta ve
+    # formátu libhb (Job.Video – export pro CLI) už obsahuje přesně to, co GUI předalo libhb -> bere se z ní.
+    hw_opts = r_item.get("HBClusterHW") if isinstance(r_item.get("HBClusterHW"), dict) else {}
+    ve_low = str(ve_s or "").lower()
+    is_qsv_enc = "qsv" in ve_low
+    is_nvenc_enc = "nvenc" in ve_low
+    gui_task = "VideoEncoder" in job_node
+    if gui_task and is_qsv_enc and "lowpower" not in ex_a_str:
+        lp_val = "1" if hw_opts.get("qsv_low_power", True) else "0"
+        ex_a_str = f"{ex_a_str}:lowpower={lp_val}" if ex_a_str else f"lowpower={lp_val}"
+    hw_dec = ""
+    if gui_task:
+        if hw_opts.get("hw_decode", True):
+            hw_dec = "qsv" if is_qsv_enc else ("nvdec" if is_nvenc_enc else "")
+    elif is_qsv_enc or is_nvenc_enc:
+        try:
+            hd_i = int(vid_d.get("HardwareDecode") or 0)
+        except (TypeError, ValueError):
+            hd_i = 0
+        hw_dec = "qsv" if (hd_i & 0x02) else ("nvdec" if (hd_i & 0x04) else "")
+    if hw_dec:
+        cli.extend(["--enable-hw-decoding", hw_dec])
+
     if ex_a_str:
         cli.extend(["--encopts", ex_a_str])
 
@@ -6939,3 +7019,970 @@ def build_hb_cmd_from_windows_json(
     cli.append("--markers" if (inc_m is None or inc_m) else "--no-markers")
 
     return cli
+
+# ==============================================================================
+# TEST KODÉRŮ GRAFIKY (2.14): které kodéry grafiky worker opravdu převede
+# ==============================================================================
+# Worker zjistí grafiky v počítači, zeptá se HandBrakeCLI, které kodéry grafiky nabízí, a každý krátce
+# vyzkouší (2s zkušební video). Výsledek (diag.gpu v telemetrii) rozhoduje, které úlohy pro grafiku mu Manager dá.
+# Opakuje se jen při změně HandBrakeCLI, grafiky nebo ovladače, nebo na tlačítko „Otestovat znovu“.
+GPU_PROBE_VERSION = 1
+GPU_PROBE_FILE = "gpu_probe.json"
+GPU_ENCODER_PREFIX_VENDOR = (("nvenc_", "nvidia"), ("qsv_", "intel"), ("vce_", "amd"))
+GPU_VENDOR_LOG_TOKEN = {"nvidia": "(nvenc)", "intel": "(intel qsv)", "amd": "(amd vce)"}
+GPU_PCI_VENDORS = {"10de": "nvidia", "8086": "intel", "1002": "amd", "1022": "amd"}
+GPU_VENDOR_NAMES = {"nvidia": "NVIDIA", "intel": "Intel", "amd": "AMD"}
+GPU_PROBE_TIMEOUT_S = 120
+GPU_PROBE_SAMPLE_S = 2
+GPU_PROBE_BITRATE_KBPS = 2500
+GPU_DEVICES_RECHECK_S = 1800
+GPU_PROBE_ERROR_RETRY_S = 600   # test, který neproběhl (chybí FFmpeg, HandBrakeCLI nejde spustit…), se zkusí znovu
+GPU_WHY_MAX = 110
+_GPU_FAIL_RE = re.compile(r"(error|fail|unsupported|not supported|cannot|can't|could not|unable|invalid|no device|"
+                          r"not available|not found|denied|incompatible)", re.I)
+_HB_LOG_TS_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*")
+
+
+def utc_offset_minutes() -> int:
+    """Posun místního času workeru proti UTC v minutách (časy v jeho logu) – web podle něj sjednotí časovou osu logů."""
+    try:
+        return int(round(float(time.localtime().tm_gmtoff or 0) / 60.0))
+    except Exception:
+        return 0
+
+
+class HandBrakeFailure(RuntimeError):
+    """HandBrakeCLI skončil chybou nebo nevytvořil výstup (2.14). Jen po takové chybě Manager pozastaví kodér grafiky."""
+
+
+class OutputCheckFailure(RuntimeError):
+    """Hotový výstup neprošel kontrolou stop / délky (2.14) – není to chyba kodéru, Manager úlohu zkusí jinde."""
+
+
+def job_error_phase(exc) -> str:
+    """Fáze, ve které úloha selhala, pro hlášení Manageru (pole error_phase): encode / audit / other."""
+    if isinstance(exc, HandBrakeFailure):
+        return "encode"
+    if isinstance(exc, OutputCheckFailure):
+        return "audit"
+    return "other"
+
+
+def gpu_vendor_of_encoder(enc) -> str:
+    """nvidia / intel / amd podle krátkého názvu kodéru HandBrake (nvenc_*, qsv_*, vce_*), jinak ""."""
+    e = str(enc or "").strip().lower()
+    for pfx, v in GPU_ENCODER_PREFIX_VENDOR:
+        if e.startswith(pfx):
+            return v
+    return ""
+
+
+def job_hw_encoder_name(payload) -> str:
+    """Kodér grafiky úlohy (malými písmeny, i zobrazovaný název z GUI), nebo "" pro úlohu na CPU."""
+    try:
+        it = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(it, dict):
+            return ""
+        jn = it.get("Task") if isinstance(it.get("Task"), dict) else (it.get("Job") if isinstance(it.get("Job"), dict) else it)
+        vid = jn.get("Video") if isinstance(jn.get("Video"), dict) else {}
+        ui = it.get("uiSettings") if isinstance(it.get("uiSettings"), dict) else {}
+        ve = jn.get("VideoEncoder") or vid.get("Encoder") or ui.get("VideoEncoder")
+        if isinstance(ve, dict):
+            ve = ve.get("ShortName") or ve.get("DisplayName") or ve.get("Name")
+        s = str(ve or "").strip().lower()
+        return s if any(k in s for k in ("nvenc", "qsv", "vce")) else ""
+    except Exception:
+        return ""
+
+
+def hb_list_video_encoders(hb_bin: str, timeout: float = 45.0):
+    """Video kodéry, které HandBrakeCLI na tomto počítači nabízí (`--help` vypíše jen dostupné).
+    None = HandBrakeCLI nejde spustit nebo výpis nemá očekávaný tvar."""
+    if not hb_bin:
+        return None
+    try:
+        p = subprocess.run([hb_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                           creationflags=SubprocFlags(True))
+    except Exception:
+        return None
+    txt = decode_console_output(p.stdout or b"")
+    out, grab = [], False
+    for ln in txt.splitlines():
+        if not grab:
+            if "--encoder <string>" in ln and "video encoder" in ln.lower():
+                grab = True
+            continue
+        m = re.match(r"^\s{8,}([A-Za-z0-9_]+)\s*$", ln)
+        if not m:
+            break
+        out.append(m.group(1))
+    return out if grab else None
+
+
+def _read_small(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(4096).strip()
+    except Exception:
+        return ""
+
+
+def _detect_gpu_devices_windows():
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "@(Get-CimInstance Win32_VideoController | ForEach-Object { [pscustomobject]@{n=[string]$_.Name;"
+          "p=[string]$_.PNPDeviceID;d=[string]$_.DriverVersion} }) | ConvertTo-Json -Compress")
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30, creationflags=SubprocFlags(True))
+        raw = decode_console_output(r.stdout or b"").strip()
+        data = json.loads(raw) if raw else []
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        data = [data]
+    devs = []
+    for it in data if isinstance(data, list) else []:
+        if not isinstance(it, dict):
+            continue
+        pnp = str(it.get("p") or "")
+        mv = re.search(r"VEN_([0-9A-Fa-f]{4})", pnp)
+        md = re.search(r"DEV_([0-9A-Fa-f]{4})", pnp)
+        vend = GPU_PCI_VENDORS.get(mv.group(1).lower()) if mv else ""
+        if not vend:
+            continue
+        devs.append({
+            "vendor": vend,
+            "name": sanitize_display_name(it.get("n"), GPU_VENDOR_NAMES[vend])[:80],
+            "driver": str(it.get("d") or "")[:40],
+            "id": f"{mv.group(1).lower()}:{md.group(1).lower() if md else ''}",
+            "access": True,
+        })
+    return devs
+
+
+def _detect_gpu_devices_linux(sys_drm: str = "/sys/class/drm", dev_dri: str = "/dev/dri"):
+    """Grafiky z /sys (vidí i ty, které kontejner nemá předané) + přístup: /dev/dri/renderD* nebo /dev/nvidia*."""
+    if not os.path.isdir(sys_drm):
+        return None
+    devs, seen = [], set()
+    try:
+        cards = sorted(n for n in os.listdir(sys_drm) if re.match(r"^card\d+$", n))
+    except Exception:
+        return None
+    for card in cards:
+        dpath = os.path.join(sys_drm, card, "device")
+        ven = _read_small(os.path.join(dpath, "vendor")).lower().replace("0x", "")
+        vend = GPU_PCI_VENDORS.get(ven)
+        if not vend:
+            continue
+        pci = os.path.basename(os.path.realpath(dpath))
+        if pci in seen:
+            continue
+        seen.add(pci)
+        did = _read_small(os.path.join(dpath, "device")).lower().replace("0x", "")
+        drv = os.path.basename(os.path.realpath(os.path.join(dpath, "driver"))) if os.path.exists(os.path.join(dpath, "driver")) else ""
+        render = ""
+        try:
+            render = next((n for n in sorted(os.listdir(os.path.join(dpath, "drm"))) if n.startswith("renderD")), "")
+        except Exception:
+            pass
+        if vend == "nvidia":
+            access = os.path.exists("/dev/nvidiactl") or os.path.exists("/dev/nvidia0")
+        else:
+            access = bool(render) and os.path.exists(os.path.join(dev_dri, render))
+        name = _read_small(os.path.join(dpath, "product_name")) or f"{GPU_VENDOR_NAMES[vend]} GPU [{did}]"
+        devs.append({"vendor": vend, "name": sanitize_display_name(name, GPU_VENDOR_NAMES[vend])[:80], "driver": drv[:40],
+                     "id": f"{ven}:{did}", "access": bool(access), "pci": pci})
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            r = subprocess.run([smi, "--query-gpu=name,driver_version,pci.bus_id", "--format=csv,noheader"],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+            for ln in decode_console_output(r.stdout or b"").splitlines():
+                parts = [x.strip() for x in ln.split(",")]
+                if len(parts) < 3 or not parts[0]:
+                    continue
+                bus = parts[2].lower()[-12:]   # 00000000:01:00.0 → 0000:01:00.0
+                hit = next((d for d in devs if d["vendor"] == "nvidia" and d.get("pci", "").lower().endswith(bus[-7:])), None)
+                if hit:
+                    hit.update(name=parts[0][:80], driver=parts[1][:40], access=True)
+                else:
+                    devs.append({"vendor": "nvidia", "name": parts[0][:80], "driver": parts[1][:40], "id": "10de:",
+                                 "access": True, "pci": bus})
+        except Exception:
+            pass
+    return devs
+
+
+def detect_gpu_devices():
+    """Grafiky NVIDIA / Intel / AMD: [{vendor, name, driver, id, access}], None = nepodařilo se zjistit."""
+    try:
+        return _detect_gpu_devices_windows() if os.name == "nt" else _detect_gpu_devices_linux()
+    except Exception:
+        return None
+
+
+def make_gpu_probe_sample(ffmpeg_bin: str, out_path: str, seconds: int = GPU_PROBE_SAMPLE_S) -> bool:
+    """Krátké zkušební video (720p, MPEG-4 – dekóduje ho každý HandBrake) vyrobené FFmpegem."""
+    if not ffmpeg_bin:
+        return False
+    cmd = [ffmpeg_bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+           "-i", f"testsrc2=size=1280x720:rate=24:duration={int(seconds)}", "-c:v", "mpeg4", "-q:v", "4",
+           "-pix_fmt", "yuv420p", "-an", "-y", out_path]
+    try:
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=SubprocFlags(True))
+    except Exception:
+        return False
+    try:
+        return os.path.getsize(out_path) > 1024
+    except OSError:
+        return False
+
+
+def _gpu_probe_fail_reason(log_txt: str, rc) -> str:
+    """Nejkonkrétnější chybový řádek z logu HandBrake (obecné „Encode failed (error N)“ jen když nic jiného není)."""
+    lines = [_HB_LOG_TS_RE.sub("", ln.strip()) for ln in str(log_txt or "").splitlines() if ln.strip()]
+    generic = ""
+    for ln in reversed(lines):
+        low = ln.lower()
+        if not _GPU_FAIL_RE.search(ln) or "encode done" in low:
+            continue
+        if re.match(r"^encode failed\b|^work: ", low):
+            generic = generic or ln
+            continue
+        return ln[:GPU_WHY_MAX]
+    return (generic or f"exit code {rc}")[:GPU_WHY_MAX]
+
+
+def _expected_codec_of_encoder(enc: str) -> str:
+    e = str(enc or "").lower()
+    if "av1" in e:
+        return "av1"
+    if "h265" in e or "hevc" in e:
+        return "hevc"
+    if "h264" in e:
+        return "h264"
+    return ""
+
+
+def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe_bin: str = "",
+                      qsv_low_power: bool = True, timeout: float = GPU_PROBE_TIMEOUT_S) -> dict:
+    """Jeden kodér grafiky: krátký převod zkušebního videa. {"ok": True, "fps": …} nebo {"ok": False, "why": …}.
+    Projde jen nulový návratový kód + výstup + řádek „+ encoder:“ s grafikou daného výrobce + správný kodek (ffprobe)."""
+    vend = gpu_vendor_of_encoder(enc)
+    out = os.path.join(work_dir, f"out_{re.sub(r'[^A-Za-z0-9_]', '_', enc)}.mkv")
+    try:
+        if os.path.exists(out):
+            os.remove(out)
+    except Exception:
+        pass
+    cmd = [hb_bin, "-i", sample, "-o", out, "-e", enc, "-b", str(GPU_PROBE_BITRATE_KBPS), "--no-markers"]
+    if vend == "intel":
+        # stejně jako úlohy z fronty (výchozí předvolba HandBrake „QSV Low Power“, viz HBClusterHW)
+        cmd += ["-x", "lowpower=1" if qsv_low_power else "lowpower=0"]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=SubprocFlags(True))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "why": f"timeout {int(timeout)} s"}
+    except Exception as e:
+        return {"ok": False, "why": str(e)[:GPU_WHY_MAX]}
+    log_txt = decode_console_output(p.stderr or b"") + "\n" + decode_console_output(p.stdout or b"")
+    secs = round(time.time() - t0, 1)
+    m_enc = re.search(r"^\s*(?:\[[\d:]+\]\s*)?\+ encoder:\s*(.+?)\s*$", log_txt, re.M)
+    used = (m_enc.group(1) if m_enc else "").strip()
+    size = os.path.getsize(out) if os.path.isfile(out) else 0
+    if p.returncode != 0 or size < 1024:
+        return {"ok": False, "why": _gpu_probe_fail_reason(log_txt, p.returncode), "s": secs}
+    tok = GPU_VENDOR_LOG_TOKEN.get(vend, "")
+    if not used or (tok and tok not in used.lower()):
+        return {"ok": False, "why": f"encoder used: {used or '?'}"[:GPU_WHY_MAX], "s": secs}
+    exp = _expected_codec_of_encoder(enc)
+    if ffprobe_bin and exp:
+        try:
+            r = subprocess.run([ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=codec_name,pix_fmt", "-of", "json", out],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30, creationflags=SubprocFlags(True))
+            st = ((json.loads(decode_console_output(r.stdout or b"") or "{}").get("streams") or [{}])[0]) if r.returncode == 0 else None
+        except Exception:
+            st = None
+        if isinstance(st, dict) and st.get("codec_name"):
+            if st.get("codec_name") != exp:
+                return {"ok": False, "why": f"output codec {st.get('codec_name')} (expected {exp})", "s": secs}
+            if "10bit" in enc.lower() and "10" not in str(st.get("pix_fmt") or ""):
+                return {"ok": False, "why": f"output is not 10-bit ({st.get('pix_fmt')})", "s": secs}
+    m_fps = re.search(r"average encoding speed for job is\s+([\d.]+)\s*fps", log_txt)
+    res = {"ok": True, "s": secs}
+    if m_fps:
+        # U krátkého zkušebního videa HandBrake rychlost často nestihne spočítat (0.0) – nulu nehlásit
+        try:
+            fps_v = round(float(m_fps.group(1)), 1)
+            if fps_v > 0:
+                res["fps"] = fps_v
+        except ValueError:
+            pass
+    return res
+
+
+def _gpu_file_sig(path: str) -> str:
+    try:
+        st = os.stat(path)
+        return f"{int(st.st_size)}:{int(st.st_mtime)}"
+    except OSError:
+        return ""
+
+
+def gpu_devices_sig(devs) -> str:
+    return "|".join(sorted(f"{d.get('vendor')}:{d.get('id')}:{d.get('driver')}:{int(bool(d.get('access')))}"
+                           for d in (devs or []) if isinstance(d, dict)))
+
+
+class GpuProbe:
+    """Test grafiky na pozadí. tools_fn() → (HandBrakeCLI, ffmpeg, ffprobe); busy_fn() → True, když běží úloha
+    na grafice (test počká, nepřekáží jí). snapshot() jde do telemetrie jako diag["gpu"]."""
+
+    def __init__(self, store_dir: str, tools_fn, busy_fn=None, log_fn=None, start_delay_s: float = 20.0,
+                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None):
+        self.path = os.path.join(store_dir or ".", GPU_PROBE_FILE)
+        self.tools_fn = tools_fn
+        self.busy_fn = busy_fn or (lambda: False)
+        self.log_fn = log_fn or (lambda m: None)
+        self.start_delay_s = float(start_delay_s)
+        self.detect_fn = detect_fn or detect_gpu_devices
+        self.list_fn = list_fn or hb_list_video_encoders
+        self.probe_fn = probe_fn or probe_gpu_encoder
+        self.sample_fn = sample_fn or make_gpu_probe_sample
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = False
+        self._force = False
+        self._thread = None
+        self._devices = None
+        self._devices_ts = 0.0
+        self._state = "pending"
+        self._prog = None
+        self._waiting_logged = False
+        self._result = self._load()
+
+    def _load(self) -> dict:
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) and d.get("v") == GPU_PROBE_VERSION else {}
+        except Exception:
+            return {}
+
+    def _save(self, res: dict):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._loop, name="hb-gpu-probe", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+        self._wake.set()
+
+    def request_retest(self):
+        """„Otestovat znovu“ z Manageru: test proběhne hned (po dokončení úloh na grafice), i když se nic nezměnilo."""
+        with self._lock:
+            self._force = True
+        self.log_fn(T('w_gpu_probe_retest_requested'))
+        self._wake.set()
+
+    def _loop(self):
+        if self._wake.wait(self.start_delay_s):
+            self._wake.clear()
+        while not self._stop:
+            try:
+                self.tick()
+            except Exception as e:
+                self.log_fn(T('w_gpu_probe_error', str(e)[:200]))
+            if self._wake.wait(60):
+                self._wake.clear()
+
+    def _tools(self):
+        try:
+            hb, ff, fp = self.tools_fn()
+        except Exception:
+            return "", "", ""
+
+        def _res(b):
+            if not b:
+                return ""
+            if os.path.isfile(str(b)):
+                return str(b)
+            return shutil.which(str(b)) or ""
+        return _res(hb), _res(ff), _res(fp)
+
+    def tick(self, now: float = None) -> bool:
+        """Jedno kolo: zjistí změny a případně spustí test. True = test proběhl."""
+        now = time.time() if now is None else now
+        hb, ff, fp = self._tools()
+        with self._lock:
+            force = self._force
+        if not hb:
+            self._set_state("no_hb")
+            return False
+        if force or self._devices is None or (now - self._devices_ts) >= GPU_DEVICES_RECHECK_S:
+            devs = self.detect_fn()
+            with self._lock:
+                self._devices = devs
+                self._devices_ts = now
+        with self._lock:
+            devs = self._devices
+        sig = f"{GPU_PROBE_VERSION}|{os.path.basename(hb)}:{_gpu_file_sig(hb)}|{gpu_devices_sig(devs) if devs is not None else '?'}"
+        failed_before = self._result.get("state") == "error" and (now - float(self._result.get("ts") or 0)) >= GPU_PROBE_ERROR_RETRY_S
+        if not force and self._result.get("sig") == sig and not failed_before:
+            self._set_state(self._result.get("state") or "ok")
+            return False
+        if self.busy_fn():
+            self._set_state("waiting")
+            if not self._waiting_logged:
+                self._waiting_logged = True
+                self.log_fn(T('w_gpu_probe_waiting_job'))
+            return False
+        self._waiting_logged = False
+        with self._lock:
+            self._force = False
+        res = self.run_probe(hb, ff, fp, devs)
+        res["sig"] = sig
+        with self._lock:
+            self._result = res
+            self._prog = None
+        self._save(res)
+        self._set_state(res.get("state") or "ok")
+        return True
+
+    def _set_state(self, st: str):
+        with self._lock:
+            self._state = st
+
+    def run_probe(self, hb: str, ff: str, fp: str, devs) -> dict:
+        res = {"v": GPU_PROBE_VERSION, "ts": int(time.time()), "devices": list(devs or []), "encoders": {},
+               "listed": [], "state": "ok", "why": ""}
+        if devs is not None and not devs:
+            res["state"] = "no_gpu"
+            return res
+        listed = self.list_fn(hb)
+        if listed is None:
+            res.update(state="error", why="HandBrakeCLI --help")
+            self.log_fn(T('w_gpu_probe_hb_failed'))
+            return res
+        cands = [e for e in listed if gpu_vendor_of_encoder(e)]
+        res["listed"] = cands
+        if not cands:
+            res["state"] = "no_encoders"
+            if devs:
+                self.log_fn(T('w_gpu_probe_no_encoders', ", ".join(d.get("name", "?") for d in devs)))
+            return res
+        if not ff:
+            res.update(state="error", why="ffmpeg")
+            self.log_fn(T('w_gpu_probe_no_ffmpeg'))
+            return res
+        self._set_state("running")
+        self.log_fn(T('w_gpu_probe_start', len(cands), ", ".join(cands)))
+        work = tempfile.mkdtemp(prefix="hb_gpu_probe_")
+        try:
+            sample = os.path.join(work, "sample.mkv")
+            if not self.sample_fn(ff, sample):
+                res.update(state="error", why="sample")
+                self.log_fn(T('w_gpu_probe_no_sample'))
+                return res
+            for i, enc in enumerate(cands):
+                with self._lock:
+                    self._prog = [i, len(cands)]
+                r = self.probe_fn(hb, enc, sample, work, fp)
+                res["encoders"][enc] = r
+                if r.get("ok"):
+                    if r.get("fps"):
+                        self.log_fn(T('w_gpu_probe_item_ok', enc, r.get("fps")))
+                    else:
+                        self.log_fn(T('w_gpu_probe_item_ok_nofps', enc))
+                else:
+                    self.log_fn(T('w_gpu_probe_item_fail', enc, r.get("why", "?")))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        ok_l = [e for e, r in res["encoders"].items() if r.get("ok")]
+        self.log_fn(T('w_gpu_probe_done', len(ok_l), len(cands), ", ".join(ok_l) or "—"))
+        res["ts"] = int(time.time())
+        return res
+
+    def devices(self):
+        """Poslední zjištěné grafiky (kopie), None = ještě nezjištěno / nejde zjistit."""
+        with self._lock:
+            return None if self._devices is None else [dict(d) for d in self._devices]
+
+    def verified_encoders(self) -> list:
+        with self._lock:
+            encs = dict(self._result.get("encoders") or {})
+        return sorted(e for e, r in encs.items() if isinstance(r, dict) and r.get("ok"))
+
+    def snapshot(self) -> dict:
+        """Stručný stav pro Manager (diag["gpu"]): grafiky, ověřené / neúspěšné kodéry, stav testu."""
+        with self._lock:
+            res = self._result or {}
+            devs = self._devices if self._devices is not None else res.get("devices")
+            out = {
+                "v": GPU_PROBE_VERSION,
+                "state": self._state,
+                "ts": int(res.get("ts") or 0),
+                "devices": [{k: d.get(k) for k in ("vendor", "name", "driver", "access")} for d in (devs or []) if isinstance(d, dict)],
+                "encoders": {},
+            }
+            for e, r in (res.get("encoders") or {}).items():
+                if not isinstance(r, dict):
+                    continue
+                if r.get("ok"):
+                    out["encoders"][e] = {"ok": True, "fps": r.get("fps")} if r.get("fps") is not None else {"ok": True}
+                else:
+                    out["encoders"][e] = {"ok": False, "why": str(r.get("why") or "")[:GPU_WHY_MAX]}
+            if res.get("why"):
+                out["why"] = str(res.get("why"))[:GPU_WHY_MAX]
+            if self._prog:
+                out["prog"] = list(self._prog)
+        return out
+
+
+# ==============================================================================
+# VYTÍŽENÍ GRAFIKY (2.14): jako CPU a RAM – celé grafiky („systém“) a převodů HB Clusteru („HB“)
+# ==============================================================================
+# Windows: čítače výkonu „GPU Engine“ (stejné jako Správce úloh: vytížení = nejvytíženější část grafiky,
+# např. 3D nebo kodér videa), názvy grafik přes DXGI v samostatném procesu (chyba ho nesloží celý worker).
+# Linux: NVIDIA nvidia-smi, AMD /sys …/gpu_busy_percent; podíl převodů HB z /proc/<pid>/fdinfo (Intel, AMD).
+# Intel na Linuxu celkové vytížení bez zvláštních oprávnění kontejneru neukáže → jen podíl HB.
+GPU_LOAD_INTERVAL_S = 4.0
+GPU_LOAD_STALE_S = 30.0
+GPU_WIN_ADAPTERS_REFRESH_S = 1800
+_PDH_ENG_RE = re.compile(r"pid_(\d+)_luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_(\d+)_eng_(\d+)_engtype_(.*)$", re.I)
+_PDH_MEM_RE = re.compile(r"luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_(\d+)$", re.I)
+_PDH_MORE_DATA = 0x800007D2
+_PDH_FMT_DOUBLE = 0x00000200
+_PDH_FMT_NOCAP100 = 0x00008000
+
+_DXGI_ADAPTERS_CODE = r'''
+import ctypes, json
+from ctypes import wintypes as W
+class LUID(ctypes.Structure): _fields_ = [("Low", W.DWORD), ("High", W.LONG)]
+class DESC1(ctypes.Structure): _fields_ = [("Description", W.WCHAR * 128), ("VendorId", W.UINT), ("DeviceId", W.UINT),
+    ("SubSysId", W.UINT), ("Revision", W.UINT), ("DedicatedVideoMemory", ctypes.c_size_t), ("DedicatedSystemMemory", ctypes.c_size_t),
+    ("SharedSystemMemory", ctypes.c_size_t), ("AdapterLuid", LUID), ("Flags", W.UINT)]
+class GUID(ctypes.Structure): _fields_ = [("a", W.DWORD), ("b", W.WORD), ("c", W.WORD), ("d", ctypes.c_ubyte * 8)]
+iid = GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+dxgi = ctypes.WinDLL("dxgi.dll")
+dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+fac = ctypes.c_void_p()
+out = []
+if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(fac)) == 0 and fac.value:
+    vt = ctypes.cast(ctypes.cast(fac, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    enum1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, W.UINT, ctypes.POINTER(ctypes.c_void_p))(vt[12])
+    for i in range(16):
+        ad = ctypes.c_void_p()
+        if enum1(fac, i, ctypes.byref(ad)) != 0 or not ad.value:
+            break
+        avt = ctypes.cast(ctypes.cast(ad, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        d = DESC1()
+        if ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DESC1))(avt[10])(ad, ctypes.byref(d)) == 0:
+            out.append({"name": d.Description, "ven": "%04x" % d.VendorId, "luid": "0x%08x_0x%08x" % (d.AdapterLuid.High & 0xFFFFFFFF, d.AdapterLuid.Low),
+                        "vram": int(d.DedicatedVideoMemory), "sw": bool(d.Flags & 2)})
+        ctypes.WINFUNCTYPE(W.ULONG, ctypes.c_void_p)(avt[2])(ad)
+    ctypes.WINFUNCTYPE(W.ULONG, ctypes.c_void_p)(vt[2])(fac)
+# Typ adaptéru z jádra Windows (D3DKMT): Vzdálená plocha (a jiné virtuální displeje) má vlastní adaptér, který DXGI hlásí
+# pod jménem karty, jež za něj kreslí – sám nekreslí (bez Render) a je to nepřímý displej (IndirectDisplay).
+class KAI(ctypes.Structure): _fields_ = [("hAdapter", W.UINT), ("AdapterLuid", LUID), ("NumOfSources", W.ULONG), ("bPrecise", W.BOOL)]
+class KEA2(ctypes.Structure): _fields_ = [("NumAdapters", W.ULONG), ("pAdapters", ctypes.POINTER(KAI))]
+class KQAI(ctypes.Structure): _fields_ = [("hAdapter", W.UINT), ("Type", ctypes.c_int), ("pData", ctypes.c_void_p), ("Size", W.UINT)]
+class KCA(ctypes.Structure): _fields_ = [("hAdapter", W.UINT)]
+kt = {}
+try:
+    gdi = ctypes.WinDLL("gdi32.dll")
+    e = KEA2()
+    if (gdi.D3DKMTEnumAdapters2(ctypes.byref(e)) & 0xFFFFFFFF) in (0, 0xC0000023) and 0 < e.NumAdapters <= 64:
+        arr = (KAI * e.NumAdapters)()
+        e.pAdapters = arr
+        if (gdi.D3DKMTEnumAdapters2(ctypes.byref(e)) & 0xFFFFFFFF) == 0:
+            for k in range(min(e.NumAdapters, 64)):
+                ka = arr[k]
+                tv = W.UINT(0)
+                q = KQAI(ka.hAdapter, 15, ctypes.cast(ctypes.byref(tv), ctypes.c_void_p), ctypes.sizeof(tv))   # KMTQAITYPE_ADAPTERTYPE
+                if (gdi.D3DKMTQueryAdapterInfo(ctypes.byref(q)) & 0xFFFFFFFF) == 0:
+                    kt["0x%08x_0x%08x" % (ka.AdapterLuid.High & 0xFFFFFFFF, ka.AdapterLuid.Low)] = int(tv.value)
+                gdi.D3DKMTCloseAdapter(ctypes.byref(KCA(ka.hAdapter)))
+except Exception:
+    kt = {}
+for a in out:
+    t = kt.get(a["luid"])
+    if t is not None:
+        a["render"], a["indirect"] = bool(t & 1), bool(t & 64)
+print(json.dumps(out))
+'''
+
+
+def windows_gpu_adapters():
+    """Grafické adaptéry z DXGI: [{name, ven, luid, vram, sw, render?, indirect?}] (luid ve tvaru čítačů výkonu), None = nejde zjistit.
+    render / indirect jsou z jádra Windows (D3DKMT) – chybí, když se ho nejde zeptat."""
+    if os.name != "nt":
+        return None
+    exe_dir = os.path.dirname(sys.executable or "")
+    py = os.path.join(exe_dir, "python.exe")
+    if not os.path.isfile(py):
+        py = sys.executable
+    try:
+        r = subprocess.run([py, "-I", "-c", _DXGI_ADAPTERS_CODE], stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                           creationflags=SubprocFlags(True))
+        data = json.loads(decode_console_output(r.stdout or b"").strip() or "null")
+    except Exception:
+        return None
+    return [a for a in data if isinstance(a, dict)] if isinstance(data, list) else None
+
+
+class _PdhValueU(ctypes.Union):
+    _fields_ = [("longValue", ctypes.c_long), ("doubleValue", ctypes.c_double), ("largeValue", ctypes.c_longlong),
+                ("strValue", ctypes.c_void_p)]
+
+
+class _PdhValue(ctypes.Structure):
+    _fields_ = [("CStatus", ctypes.c_ulong), ("u", _PdhValueU)]
+
+
+class _PdhItem(ctypes.Structure):
+    _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _PdhValue)]
+
+
+_pdh_dll = None
+
+
+def _pdh():
+    global _pdh_dll
+    if _pdh_dll is None:
+        d = ctypes.WinDLL("pdh.dll")
+        H = ctypes.c_void_p
+        d.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(H)]
+        d.PdhAddEnglishCounterW.argtypes = [H, ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(H)]
+        d.PdhCollectQueryData.argtypes = [H]
+        d.PdhGetFormattedCounterArrayW.argtypes = [H, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                                   ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
+        d.PdhCloseQuery.argtypes = [H]
+        for fn in ("PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData", "PdhGetFormattedCounterArrayW", "PdhCloseQuery"):
+            getattr(d, fn).restype = ctypes.c_long
+        _pdh_dll = d
+    return _pdh_dll
+
+
+def _pdh_array(d, hc) -> list:
+    size, count = ctypes.c_ulong(0), ctypes.c_ulong(0)
+    fmt = _PDH_FMT_DOUBLE | _PDH_FMT_NOCAP100
+    st = d.PdhGetFormattedCounterArrayW(hc, fmt, ctypes.byref(size), ctypes.byref(count), None) & 0xFFFFFFFF
+    if st != _PDH_MORE_DATA or not size.value:
+        return []
+    buf = (ctypes.c_byte * size.value)()
+    if d.PdhGetFormattedCounterArrayW(hc, fmt, ctypes.byref(size), ctypes.byref(count), buf) != 0:
+        return []
+    items = ctypes.cast(buf, ctypes.POINTER(_PdhItem))
+    out = []
+    for i in range(count.value):
+        it = items[i]
+        if it.FmtValue.CStatus in (0, 1) and it.szName:
+            out.append((it.szName, float(it.FmtValue.u.doubleValue)))
+    return out
+
+
+def pdh_sample_gpu(wait_s: float = 1.0):
+    """Jeden vzorek čítačů „GPU Engine“ (vytížení) a „GPU Adapter Memory“ (vyhrazená paměť) – dvě měření s odstupem.
+    (engines [(instance, %)], memory [(instance, bajty)]) nebo None."""
+    if os.name != "nt":
+        return None
+    d = _pdh()
+    hq, he, hm = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    if d.PdhOpenQueryW(None, 0, ctypes.byref(hq)) != 0:
+        return None
+    try:
+        if d.PdhAddEnglishCounterW(hq, "\\GPU Engine(*)\\Utilization Percentage", 0, ctypes.byref(he)) != 0:
+            return None
+        mem_ok = d.PdhAddEnglishCounterW(hq, "\\GPU Adapter Memory(*)\\Dedicated Usage", 0, ctypes.byref(hm)) == 0
+        d.PdhCollectQueryData(hq)
+        time.sleep(max(0.2, float(wait_s)))
+        if d.PdhCollectQueryData(hq) != 0:
+            return None
+        return _pdh_array(d, he), (_pdh_array(d, hm) if mem_ok else [])
+    finally:
+        d.PdhCloseQuery(hq)
+
+
+def gpu_load_from_pdh(engines, memory, adapters, hb_pids) -> list:
+    """Z čítačů výkonu vytížení každé grafiky (jako Správce úloh: nejvytíženější část grafiky; každá část = součet procesů),
+    podíl procesů HB (hb_pids) a kodéru videa. adapters = windows_gpu_adapters() nebo None."""
+    per = {}
+    for name, val in engines or []:
+        m = _PDH_ENG_RE.search(str(name))
+        if not m:
+            continue
+        pid, luid, key, etype = int(m.group(1)), m.group(2).lower(), (m.group(3), m.group(4)), m.group(5)
+        eng = per.setdefault(luid, {}).setdefault(key, [0.0, 0.0, etype.lower()])
+        v = max(0.0, float(val))
+        eng[0] += v
+        if pid in hb_pids:
+            eng[1] += v
+    mem = {}
+    for name, val in memory or []:
+        m = _PDH_MEM_RE.search(str(name))
+        if m:
+            mem[m.group(1).lower()] = mem.get(m.group(1).lower(), 0.0) + max(0.0, float(val))
+    if adapters:
+        # Bez softwarového adaptéru a bez virtuálních displejů (Vzdálená plocha: DXGI ho hlásí jménem skutečné karty → karta 2×)
+        cand = [a for a in adapters if not a.get("sw") and GPU_PCI_VENDORS.get(str(a.get("ven") or "").lower())
+                and not a.get("indirect") and a.get("render") is not False]
+    else:
+        cand = [{"name": f"GPU {i + 1}", "ven": "", "luid": luid, "vram": 0} for i, luid in enumerate(sorted(per))]
+    out, seen = [], set()
+    for a in cand:
+        luid = str(a.get("luid") or "").lower()
+        if not luid or luid in seen:
+            continue
+        seen.add(luid)
+        engs = per.get(luid, {})
+        vend = GPU_PCI_VENDORS.get(str(a.get("ven") or "").lower(), "")
+        ent = {"vendor": vend, "name": sanitize_display_name(a.get("name"), GPU_VENDOR_NAMES.get(vend, "GPU"))[:80],
+               "util": round(min(100.0, max([e[0] for e in engs.values()], default=0.0)), 1),
+               "hb": round(min(100.0, max([e[1] for e in engs.values()], default=0.0)), 1)}
+        encs = [e[0] for e in engs.values() if "encode" in e[2] or "codec" in e[2]]
+        if encs:
+            ent["enc"] = round(min(100.0, max(encs)), 1)
+        vram = int(a.get("vram") or 0)
+        if vram >= 512 * 1024 * 1024:
+            ent["mem_total_gb"] = round(vram / 1024 ** 3, 1)
+            if luid in mem:
+                ent["mem_used_gb"] = round(mem[luid] / 1024 ** 3, 2)
+        out.append(ent)
+    return out
+
+
+def read_drm_fdinfo(pids, proc_root: str = "/proc") -> dict:
+    """Čítače práce grafiky od procesů (Linux DRM fdinfo): {(pdev, client): {"ns": {část: ns}, "cap": {…}, "cyc": {…}, "tot": {…}}}.
+    i915 / amdgpu hlásí ns na část grafiky (render, video, enc…), xe počítá cykly."""
+    clients = {}
+    for pid in pids or ():
+        base = os.path.join(proc_root, str(pid), "fdinfo")
+        try:
+            fds = os.listdir(base)
+        except Exception:
+            continue
+        for fd in fds:
+            try:
+                with open(os.path.join(base, fd), "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read(8192)
+            except Exception:
+                continue
+            if "drm-client-id" not in txt:
+                continue
+            kv = {}
+            for ln in txt.splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    kv[k.strip()] = v.strip()
+            key = (kv.get("drm-pdev", ""), kv.get("drm-client-id", ""))
+            if key in clients:
+                continue
+            c = {"ns": {}, "cap": {}, "cyc": {}, "tot": {}}
+            for k, v in kv.items():
+                try:
+                    num = int(v.split()[0])
+                except (ValueError, IndexError):
+                    continue
+                if k.startswith("drm-engine-capacity-"):
+                    c["cap"][k[20:]] = max(1, num)
+                elif k.startswith("drm-engine-"):
+                    c["ns"][k[11:]] = num
+                elif k.startswith("drm-total-cycles-"):
+                    c["tot"][k[17:]] = num
+                elif k.startswith("drm-cycles-"):
+                    c["cyc"][k[11:]] = num
+            clients[key] = c
+    return clients
+
+
+class GpuLoadMonitor:
+    """Vytížení grafiky na pozadí (vlákno hb-gpu-load, každé ~5 s). snapshot() → telemetrie "gpu":
+    [{vendor, name, util (celá grafika, None = nejde změřit), hb (převody HB, None = nejde), enc?, mem_used_gb?, mem_total_gb?}]."""
+
+    def __init__(self, devices_fn=None, pids_fn=None, interval_s: float = GPU_LOAD_INTERVAL_S, sys_root: str = "/sys", proc_root: str = "/proc"):
+        self.devices_fn = devices_fn or (lambda: None)
+        self.pids_fn = pids_fn or hb_child_pids
+        self.interval_s = float(interval_s)
+        self.sys_root = sys_root
+        self.proc_root = proc_root
+        self._lock = threading.Lock()
+        self._last, self._last_ts = [], 0.0
+        self._stop = False
+        self._thread = None
+        self._win_adapters, self._win_adapters_ts = None, 0.0
+        self._fd_prev = {}
+        self._smi_fields = None
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._loop, name="hb-gpu-load", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+
+    def _loop(self):
+        while not self._stop:
+            t0 = time.time()
+            try:
+                res = self.sample()
+                with self._lock:
+                    self._last, self._last_ts = res, time.time()
+            except Exception:
+                pass
+            time.sleep(max(1.0, self.interval_s - (time.time() - t0)))
+
+    def snapshot(self) -> list:
+        with self._lock:
+            if not self._last or (time.time() - self._last_ts) > GPU_LOAD_STALE_S:
+                return []
+            return [dict(x) for x in self._last]
+
+    def sample(self) -> list:
+        devs = self.devices_fn()
+        if devs is not None and not devs:
+            return []
+        try:
+            pids = set(self.pids_fn() or ())
+        except Exception:
+            pids = set()
+        if os.name == "nt":
+            return self._sample_windows(pids)
+        return self._sample_linux(devs or [], pids)
+
+    def _sample_windows(self, pids) -> list:
+        now = time.time()
+        if self._win_adapters is None or (now - self._win_adapters_ts) >= GPU_WIN_ADAPTERS_REFRESH_S:
+            self._win_adapters, self._win_adapters_ts = windows_gpu_adapters(), now
+        smp = pdh_sample_gpu()
+        if not smp:
+            return []
+        engines, memory = smp
+        if self._win_adapters:
+            known = {str(a.get("luid") or "").lower() for a in self._win_adapters}
+            busy = {m.group(2).lower() for n, v in engines if v > 0.5 for m in [_PDH_ENG_RE.search(str(n))] if m}
+            if busy - known and (now - self._win_adapters_ts) >= 300:   # nová LUID (po restartu ovladače)
+                self._win_adapters, self._win_adapters_ts = windows_gpu_adapters(), now
+        return gpu_load_from_pdh(engines, memory, self._win_adapters, pids)
+
+    def _nvidia_smi(self) -> dict:
+        smi = shutil.which("nvidia-smi")
+        if not smi:
+            return {}
+        fields = self._smi_fields or "pci.bus_id,utilization.gpu,utilization.encoder,memory.used,memory.total"
+        try:
+            r = subprocess.run([smi, f"--query-gpu={fields}", "--format=csv,noheader,nounits"], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=10)
+        except Exception:
+            return {}
+        if r.returncode != 0 and "utilization.encoder" in fields:
+            self._smi_fields = "pci.bus_id,utilization.gpu,memory.used,memory.total"   # starší ovladač
+            return self._nvidia_smi()
+        out = {}
+        has_enc = "utilization.encoder" in fields
+        for ln in decode_console_output(r.stdout or b"").splitlines():
+            p = [x.strip() for x in ln.split(",")]
+            if len(p) < (5 if has_enc else 4):
+                continue
+
+            def num(x):
+                try:
+                    return float(x)
+                except ValueError:
+                    return None
+            ent = {"util": num(p[1])}
+            if has_enc:
+                ent["enc"] = num(p[2])
+            mu, mt = num(p[-2]), num(p[-1])
+            if mt:
+                ent["mem_total_gb"] = round(mt / 1024, 1)
+                if mu is not None:
+                    ent["mem_used_gb"] = round(mu / 1024, 2)
+            out[p[0].lower()[-7:]] = ent   # „01:00.0“
+        return out
+
+    def _fdinfo_hb(self, pids) -> dict:
+        """Podíl převodů HB na grafice z fdinfo: {pdev: %} (nejvytíženější část grafiky; jen klienti HB)."""
+        now = time.monotonic_ns()
+        cur = read_drm_fdinfo(pids, self.proc_root)
+        prev, nxt, per = self._fd_prev, {}, {}
+        for key, c in cur.items():
+            pdev = key[0]
+            for eng, ns in c["ns"].items():
+                nxt[(key, "ns", eng)] = (ns, now)
+                p = prev.get((key, "ns", eng))
+                if p and now > p[1] and ns >= p[0]:
+                    pct = (ns - p[0]) / (now - p[1]) * 100.0 / c["cap"].get(eng, 1)
+                    per.setdefault(pdev, {}).setdefault(eng, 0.0)
+                    per[pdev][eng] += pct
+            for eng, cyc in c["cyc"].items():
+                tot = c["tot"].get(eng)
+                if tot is None:
+                    continue
+                nxt[(key, "cyc", eng)] = (cyc, tot)
+                p = prev.get((key, "cyc", eng))
+                if p and tot > p[1] and cyc >= p[0]:
+                    pct = (cyc - p[0]) / (tot - p[1]) * 100.0
+                    per.setdefault(pdev, {}).setdefault(eng, 0.0)
+                    per[pdev][eng] += pct
+        self._fd_prev = nxt
+        return {pdev: round(min(100.0, max(engs.values(), default=0.0)), 1) for pdev, engs in per.items()}
+
+    def _sample_linux(self, devs, pids) -> list:
+        smi = self._nvidia_smi() if any(d.get("vendor") == "nvidia" for d in devs) else {}
+        hb_fd = self._fdinfo_hb(pids)
+        out, used_smi = [], set()
+        for d in devs:
+            vend, pci = d.get("vendor"), str(d.get("pci") or "").lower()
+            ent = {"vendor": vend, "name": str(d.get("name") or GPU_VENDOR_NAMES.get(vend, "GPU"))[:80], "util": None, "hb": None}
+            if vend == "nvidia":
+                s = smi.get(pci[-7:]) if pci else None
+                if s:
+                    used_smi.add(pci[-7:])
+                    ent.update(s)
+            elif vend == "amd" and pci:
+                dev_dir = os.path.join(self.sys_root, "bus", "pci", "devices", pci)
+                busy = _read_small(os.path.join(dev_dir, "gpu_busy_percent"))
+                if busy.isdigit():
+                    ent["util"] = float(min(100, int(busy)))
+                vu, vt = _read_small(os.path.join(dev_dir, "mem_info_vram_used")), _read_small(os.path.join(dev_dir, "mem_info_vram_total"))
+                if vt.isdigit() and int(vt) >= 512 * 1024 * 1024:
+                    ent["mem_total_gb"] = round(int(vt) / 1024 ** 3, 1)
+                    if vu.isdigit():
+                        ent["mem_used_gb"] = round(int(vu) / 1024 ** 3, 2)
+            if vend in ("intel", "amd") and pci:
+                if pci in hb_fd:
+                    ent["hb"] = hb_fd[pci]
+                elif d.get("access"):
+                    ent["hb"] = 0.0
+            if ent["util"] is None and ent["hb"] is None:
+                continue
+            out.append(ent)
+        for bus, s in smi.items():
+            if bus not in used_smi:
+                out.append(dict({"vendor": "nvidia", "name": "NVIDIA", "util": None, "hb": None}, **s))
+        return out
+
+
+def hb_child_pids() -> set:
+    """PID všech procesů spuštěných workerem (HandBrakeCLI, FFmpeg, mkvmerge…) – jejich podíl na vytížení grafiky = „HB“."""
+    try:
+        import psutil  # noqa: WPS433
+        return {p.pid for p in psutil.Process(os.getpid()).children(recursive=True)}
+    except Exception:
+        return set()
