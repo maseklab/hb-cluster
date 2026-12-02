@@ -2539,6 +2539,17 @@ createApp({
         };
       });
     },
+    // Vytížení jedné grafiky na kartě workeru (část Grafika): víc karet stejného výrobce → ta nejvytíženější.
+    // vram = vlastní paměť karty ve tvaru jako RAM (ramPct, ramLevelBarCls); integrované grafiky ji nemají (sdílí RAM).
+    gpuGroupLoad(w, key) {
+      const arr = this.workerGpuLoad(w).filter(g => g.vendor === key);
+      if (!arr.length) return null;
+      const g = arr.reduce((a, b) => ((b.util ?? b.hb ?? 0) > (a.util ?? a.hb ?? 0) ? b : a));
+      const tot = Number(g.mem_total_gb || 0);
+      if (!(tot > 0)) return { ...g, vram: null };
+      const used = Number(g.mem_used_gb || 0);
+      return { ...g, vram: { ram_used_gb: used, ram_total_gb: tot, txt: `${used.toFixed(1)} / ${tot >= 4 ? tot.toFixed(0) : tot.toFixed(1)} GB` } };
+    },
     gpuLoadTip(g) {
       if (!g) return '';
       const parts = [g.name || 'GPU'];
