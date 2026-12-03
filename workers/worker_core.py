@@ -2266,8 +2266,11 @@ def evaluate_disk_space_strategy(
     smart_premux: bool,
     is_disc: bool,
     is_iso: bool,
-    use_relay_mode: bool = False
+    use_relay_mode: bool = False,
+    staging_shared: bool = False
 ) -> dict:
+    """staging_shared = zdroj už kopíruje (nebo zkopírovala) jiná úloha na tomto workeru (2.15, D-1) →
+    na kopii zdroje není potřeba další místo, jen rezerva na převod."""
     free_temp_b = 0
     try:
         os.makedirs(local_temp_dir, exist_ok=True)
@@ -2303,7 +2306,7 @@ def evaluate_disk_space_strategy(
             res["premux_skip_reason"] = T("wc_pre_mux_skipped_direct", f'{free_temp_b / 1024 ** 3:.1f}', f'{req_premux_b / 1024 ** 3:.1f}')
 
     if res["allow_staging"] and not use_relay_mode:
-        req_staging_b = int(phys_src_bytes) + int(min_encode_reserve_b)
+        req_staging_b = (0 if staging_shared else int(phys_src_bytes)) + int(min_encode_reserve_b)
         if free_temp_b < req_staging_b:
             res["allow_staging"] = False
             res["is_net_fallback"] = True
@@ -3692,7 +3695,7 @@ def _has_foreign_entries(d: str) -> bool:
     """Je ve složce něco jiného než značka, podsložka HB_Temp a složky úloh job_*?"""
     try:
         for item in os.listdir(d):
-            if item in (HB_TEMP_MARKER, HB_TEMP_SUBDIR):
+            if item in (HB_TEMP_MARKER, HB_TEMP_SUBDIR, SHARED_SOURCE_DIRNAME):
                 continue
             if _JOB_DIR_RE.match(item) and os.path.isdir(os.path.join(d, item)):
                 continue
@@ -3780,6 +3783,32 @@ def prepare_worker_temp_dir(chosen_dir: str, default_dirs=(), log_fn=None) -> st
     return sub
 
 
+def _cleanup_shared_source_dir(d: str, now_t: float, min_age_sec: float):
+    """Sdílené kopie zdroje (D-1): smazat jen ty, které žádná úloha nepoužívá (po pádu workeru, starší běh)."""
+    live = SHARED_SOURCES.live_folder_names()
+    try:
+        items = os.listdir(d)
+    except Exception:
+        return
+    for item in items:
+        if item == HB_TEMP_MARKER or item in live:
+            continue
+        ip = os.path.join(d, item)
+        if min_age_sec > 0.0:
+            try:
+                if (now_t - os.path.getmtime(ip)) < min_age_sec:
+                    continue
+            except Exception:
+                continue
+        try:
+            if os.path.isdir(ip) and not os.path.islink(ip):
+                shutil.rmtree(ip, ignore_errors=True)
+            else:
+                os.remove(ip)
+        except Exception:
+            pass
+
+
 def cleanup_orphaned_job_temp_dirs(local_temp_dir: str, active_ids, held_ids, uploading_id=None, live_check_fn=None, min_age_sec: float = 0.0):
     """Uklidí složku Temp workeru: osiřelé složky úloh job_* vždy, ostatní zbytky (spadlé převody, starší verze)
     jen ve složce se značkou HB – cizí soubory ve složce bez značky zůstanou netknuté.
@@ -3799,6 +3828,9 @@ def cleanup_orphaned_job_temp_dirs(local_temp_dir: str, active_ids, held_ids, up
             if item == HB_TEMP_MARKER:
                 continue
             ip = os.path.join(local_temp_dir, item)
+            if item == SHARED_SOURCE_DIRNAME and os.path.isdir(ip) and not os.path.islink(ip):
+                _cleanup_shared_source_dir(ip, now_t, min_age_sec)
+                continue
             mj = _JOB_DIR_RE.match(item)
             if mj and os.path.isdir(ip):
                 jid = int(mj.group(1))
@@ -6135,6 +6167,200 @@ def copy_path_with_progress(src_path: str, dst_path: str, total_bytes: int, is_c
                     _copy_single(sf, os.path.join(dd, f))
         if total_bytes > 0 and copied_prior_files < total_bytes * 0.98:
             raise RuntimeError("Directory copy incomplete.")
+
+
+# ==============================================================================
+# SDÍLENÁ KOPIE ZDROJE NA LOKÁLNÍM DISKU (2.15, D-1)
+# ==============================================================================
+# Dřív si každá úloha kopírovala zdroj do své složky job_<id>/SOURCE. Dvě souběžné úlohy ze stejného filmu
+# (např. převod na procesoru i na grafice) tak kopírovaly dvě kopie najednou a obě pomaleji (test 2. 12.:
+# 2× 1,3 GB, 9,8 + 6,1 MB/s). Teď zdroj kopíruje jen první úloha („vlastník“), další úlohy se stejným zdrojem
+# počkají a použijí stejnou kopii; smaže ji až poslední úloha, která ji používá. Stejný zdroj = stejná cesta,
+# velikost a čas změny. Když vlastník kopírování nedokončí (zrušení, chyba), převezme ho čekající úloha
+# (po kontrole místa na disku). Kopie leží v Temp workeru ve složce SHARED_SOURCE_DIRNAME – úklid Tempu
+# maže jen kopie, které žádná úloha nepoužívá. Platí jen pro jeden worker (jeden proces), ne mezi workery.
+SHARED_SOURCE_DIRNAME = "hb_shared_sources"
+
+
+def shared_source_key(src_path: str, phys_bytes: int) -> str:
+    """Klíč sdílené kopie: cesta + velikost + čas změny zdroje (změněný soubor = nová kopie)."""
+    p = str(src_path or "").rstrip("\\/")
+    try:
+        mt = int(os.stat(p).st_mtime)
+    except Exception:
+        mt = 0
+    try:
+        norm = os.path.normcase(os.path.abspath(p))
+    except Exception:
+        norm = p
+    return f"{norm}|{int(phys_bytes or 0)}|{mt}"
+
+
+class SharedSourceCopy:
+    """Jedna sdílená kopie zdroje (stav: copying → ready / failed)."""
+
+    def __init__(self, key: str, folder: str, path: str, owner):
+        self.key = key
+        self.folder = folder
+        self.path = path
+        self.owner = owner
+        self.users = {owner}
+        self.state = "copying"
+        self.prog = 0.0
+        self.spd = 0.0
+        self.copied = 0
+        self.elap = 0
+
+
+class SharedSourceRegistry:
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._items = {}
+        self._seq = 0
+
+    def has_live(self, key: str) -> bool:
+        """Existuje kopie, která se kopíruje nebo je hotová? (Úloha pak na disku nepotřebuje místo na další kopii.)"""
+        with self._cv:
+            e = self._items.get(key)
+            return e is not None and e.state in ("copying", "ready")
+
+    def acquire(self, key: str, job_id, base_dir: str, name: str):
+        """(záznam, je_vlastník). Vlastník kopíruje, ostatní na záznam čekají (wait)."""
+        with self._cv:
+            e = self._items.get(key)
+            if e is not None and e.state in ("copying", "ready"):
+                e.users.add(job_id)
+                return e, False
+            self._seq += 1
+            h = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+            root = os.path.join(base_dir, SHARED_SOURCE_DIRNAME)
+            folder = os.path.join(root, f"{h}_{os.getpid()}_{self._seq}")
+            e = SharedSourceCopy(key, folder, os.path.join(folder, name or "SOURCE"), job_id)
+            self._items[key] = e
+        _mark_temp_dir(root)
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception:
+            pass
+        return e, True
+
+    def note_progress(self, e, prog, spd, copied_b, elap_s):
+        with self._cv:
+            e.prog, e.spd, e.copied, e.elap = float(prog or 0.0), float(spd or 0.0), int(copied_b or 0), int(elap_s or 0)
+            self._cv.notify_all()
+
+    def mark_ready(self, e):
+        with self._cv:
+            e.state = "ready"
+            e.prog = 100.0
+            self._cv.notify_all()
+
+    def mark_failed(self, e):
+        """Kopírování nedoběhlo: nedokončenou kopii smazat (nikdo ji nečte), čekající úlohy to poznají a jedna převezme."""
+        with self._cv:
+            e.state = "failed"
+            if self._items.get(e.key) is e:
+                self._items.pop(e.key, None)
+            self._cv.notify_all()
+        shutil.rmtree(e.folder, ignore_errors=True)
+
+    def wait(self, e, cancel_fn, on_wait=None, poll_s: float = 0.5) -> bool:
+        """Počká na kopii vlastníka: True = hotová, False = nedoběhla. Zrušení úlohy → InterruptedError.
+        on_wait(prog, spd, copied_b, now_t, owner) – průběh kopírování vlastníka pro kartu úlohy."""
+        last_remote = time.time()
+        while True:
+            with self._cv:
+                st = e.state
+                snap = (e.prog, e.spd, e.copied, e.owner)
+            if st == "ready":
+                return True
+            if st == "failed":
+                return False
+            now_t = time.time()
+            rc = (now_t - last_remote) >= 12.0
+            if rc:
+                last_remote = now_t
+            if cancel_fn(rc):
+                raise InterruptedError("Cancelled")
+            if on_wait is not None:
+                try:
+                    on_wait(snap[0], snap[1], snap[2], now_t, snap[3])
+                except Exception:
+                    pass
+            with self._cv:
+                if e.state == "copying":
+                    self._cv.wait(poll_s)
+
+    def release(self, e, job_id):
+        """Úloha kopii už nepotřebuje. Poslední úloha hotovou kopii smaže. Opakované volání nevadí."""
+        if e is None:
+            return
+        rm = False
+        with self._cv:
+            e.users.discard(job_id)
+            if not e.users and e.state != "copying":
+                if self._items.get(e.key) is e:
+                    self._items.pop(e.key, None)
+                rm = (e.state == "ready")
+        if rm:
+            shutil.rmtree(e.folder, ignore_errors=True)
+
+    def live_folder_names(self) -> set:
+        with self._cv:
+            return {os.path.basename(e.folder) for e in self._items.values()}
+
+
+SHARED_SOURCES = SharedSourceRegistry()
+
+
+def stage_source_shared(orig_s: str, phys_sz: int, job_id, local_temp_dir: str, cancel_fn, on_copy, on_wait=None,
+                        space_ok_fn=None, log_fn=None, space_checked: bool = True, copy_fn=None, registry=None):
+    """Zkopíruje zdroj na lokální disk – jednou pro všechny souběžné úlohy se stejným zdrojem (D-1).
+    Vrátí (cesta ke kopii, záznam); úloha záznam na konci pustí: SHARED_SOURCES.release(záznam, job_id).
+    (None, None) = kopírování převzala úloha, pro kterou na disku není místo → čte zdroj ze sdílené složky.
+    log_fn(událost, id_vlastníka): "copy" (kopíruje tato úloha), "wait" (čeká na kopii jiné úlohy),
+    "ready" (kopie už je hotová), "takeover" (vlastník kopírování nedokončil, kopíruje tato úloha)."""
+    reg = registry or SHARED_SOURCES
+    cp = copy_fn or copy_path_with_progress
+    key = shared_source_key(orig_s, phys_sz)
+    name = os.path.basename(str(orig_s).rstrip("\\/")) or "SOURCE"
+    told = False
+    while True:
+        e, owner = reg.acquire(key, job_id, local_temp_dir, name)
+        if owner:
+            if not space_checked and space_ok_fn is not None and not space_ok_fn():
+                reg.mark_failed(e)
+                reg.release(e, job_id)
+                return None, None
+            if log_fn is not None:
+                log_fn("copy", job_id)
+
+            def _prog(prog, spd, copied_b, elap_s, now_t, _e=e):
+                reg.note_progress(_e, prog, spd, copied_b, elap_s)
+                on_copy(prog, spd, copied_b, elap_s, now_t)
+
+            try:
+                cp(orig_s, e.path, phys_sz, cancel_fn, _prog)
+            except BaseException:
+                reg.mark_failed(e)
+                reg.release(e, job_id)
+                raise
+            reg.mark_ready(e)
+            return e.path, e
+        if e.owner != job_id and not told and log_fn is not None:
+            log_fn("ready" if e.state == "ready" else "wait", e.owner)
+            told = True
+        try:
+            done = reg.wait(e, cancel_fn, on_wait)
+        except BaseException:
+            reg.release(e, job_id)
+            raise
+        if done:
+            return e.path, e
+        reg.release(e, job_id)
+        space_checked = False
+        if log_fn is not None:
+            log_fn("takeover", e.owner)
 
 
 # Kodeky, které HandBrakeCLI zná v --audio-copy-mask (libhb common.c: "copy:<kodek>"). Neznámý název by CLI

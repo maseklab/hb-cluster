@@ -2913,6 +2913,7 @@ def process_job_thread(
     pm_done = False
     pm_stat = ""
     use_relay_mode = False
+    shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
 
     def _check_cancel(remote_check: bool) -> bool:
         if not is_running or is_job_cancelled(job_id):
@@ -3082,9 +3083,12 @@ def process_job_thread(
                 log(wc.T('w_id_premux_skip_partial_audio', job_id))
 
             is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
+            # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
+            shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
             sp_plan = wc.evaluate_disk_space_strategy(
                 LOCAL_TEMP_DIR, out_r, phys_sz, src_sz, is_4k_job,
-                use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode
+                use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
+                staging_shared=shared_hint
             )
 
             if sp_plan["premux_skip_reason"]:
@@ -3162,10 +3166,6 @@ def process_job_thread(
             os.makedirs(os.path.dirname(w_dest), exist_ok=True)
 
             if do_stg:
-                s_dir = os.path.join(j_tmp, "SOURCE")
-                os.makedirs(s_dir, exist_ok=True)
-                s_base = os.path.basename(orig_s.rstrip("\\/")) or "SOURCE"
-                s_src = os.path.join(s_dir, s_base)
                 try:
                     api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/staging", timeout=5)
                 except Exception:
@@ -3183,14 +3183,59 @@ def process_job_thread(
                             active_jobs[job_id]["transferred_bytes"] = copied_b
                             active_jobs[job_id]["src_size_bytes"] = phys_sz
                             active_jobs[job_id]["elapsed_sec"] = elap_s
+                            active_jobs[job_id]["step_message"] = ""
                     if int(prog) >= last_stg_log[1] + 5 and now_t - last_stg_log[0] > 5.0:
                         log(wc.T('w_staging_job_mb_s_2', job_id, f'{prog:.1f}', f'{spd:.1f}'))
                         last_stg_log[0] = now_t
                         last_stg_log[1] = int(prog)
 
-                wc.copy_path_with_progress(orig_s, s_src, phys_sz, _check_cancel, _on_stg_prog)
-                orig_s = s_src
-                if orig_s.lower().endswith(".iso"):
+                def _on_stg_wait(prog, spd, copied_b, now_t, owner_id):
+                    # Úloha čeká na kopii jiné úlohy (D-1): karta ukáže stejný průběh a štítek „Sdílená kopie (ID …)“
+                    with jobs_lock:
+                        if job_id in active_jobs:
+                            active_jobs[job_id]["progress"] = prog
+                            active_jobs[job_id]["fps_current"] = 0.0
+                            active_jobs[job_id]["fps_avg"] = 0.0
+                            active_jobs[job_id]["speed_mbps"] = round(spd, 2)
+                            active_jobs[job_id]["transferred_bytes"] = copied_b
+                            active_jobs[job_id]["src_size_bytes"] = phys_sz
+                            active_jobs[job_id]["step_message"] = wc.T('w_shared_source_step', owner_id)
+
+                stg_plan_box = [None]
+
+                def _stg_space_ok():
+                    stg_plan_box[0] = wc.evaluate_disk_space_strategy(
+                        LOCAL_TEMP_DIR, out_r, phys_sz, src_sz, is_4k_job,
+                        use_local_write, True, False, is_disc, s_low.endswith(".iso"), use_relay_mode
+                    )
+                    return bool(stg_plan_box[0]["allow_staging"])
+
+                def _stg_log(ev, other_id):
+                    if ev in ("wait", "ready", "takeover"):
+                        log(wc.T('w_id_shared_source_' + ev, job_id, other_id))
+
+                s_src, sh_e = wc.stage_source_shared(
+                    orig_s, phys_sz, job_id, LOCAL_TEMP_DIR, _check_cancel, _on_stg_prog, _on_stg_wait,
+                    space_ok_fn=_stg_space_ok, log_fn=_stg_log, space_checked=not shared_hint
+                )
+                if sh_e is not None:
+                    shared_src_e = sh_e
+                if not s_src:
+                    # kopírování převzala tato úloha, ale na disku není místo → zdroj čte ze sdílené složky
+                    pl = stg_plan_box[0] or {}
+                    log(wc.T('w_id_shared_source_no_space', job_id))
+                    if pl.get("staging_skip_reason"):
+                        log(f"ID {job_id}: {pl['staging_skip_reason']}")
+                    fb_net = True
+                    fb_reason = pl.get("net_fallback_reason", "")
+                    with jobs_lock:
+                        if job_id in active_jobs:
+                            active_jobs[job_id]["is_net_fallback"] = True
+                            active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                            active_jobs[job_id]["step_message"] = ""
+                else:
+                    orig_s = s_src
+                if s_src and orig_s.lower().endswith(".iso"):
                     nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=SEVENZIP_CLI)
                     if nv_b >= 5 * 1024 * 1024:
                         src_sz = nv_b
@@ -3352,6 +3397,8 @@ def process_job_thread(
             if not lpcm_tr:
                 if not use_relay_mode:
                     shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
+                shared_src_e = None
                 pm_tmp_f = os.path.join(j_tmp, "premux_source.mkv")
                 if os.path.isfile(pm_tmp_f) and os.path.abspath(pm_tmp_f) != os.path.abspath(w_dest):
                     try:
@@ -3436,6 +3483,8 @@ def process_job_thread(
 
         if encode_completed_ok and is_running:
             shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+            wc.SHARED_SOURCES.release(shared_src_e, job_id)
+            shared_src_e = None
 
             m_stats_ok = False
             if write_mkv_stats:
@@ -3676,6 +3725,7 @@ def process_job_thread(
                     pass
     finally:
         try:
+            wc.SHARED_SOURCES.release(shared_src_e, job_id)      # sdílenou kopii zdroje pustit vždy (i při chybě a zrušení)
             wc.clear_pending_audio_titles(w_dest)
             if not keep_temp_for_disk_hold:
                 try:

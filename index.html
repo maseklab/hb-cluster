@@ -828,6 +828,7 @@ Core UI Architecture:
                       <span v-else-if="job.is_system_job" class="text-amber-300 font-mono font-bold">GitHub + staticx</span>
                       <template v-else-if="job.status === 'STAGING' || job.status === 'PREMUX' || job.status === 'COPYING'">
                         <span v-if="job.status === 'PREMUX' && job.disk_hold_reason" class="bg-teal-950 border border-teal-700 text-teal-200 px-2 py-0.5 rounded text-[11px] font-mono font-bold">{{ job.disk_hold_reason }}</span>
+                        <span v-else-if="job.status === 'STAGING' && job.disk_hold_reason" class="bg-purple-950 border border-purple-700 text-purple-200 px-2 py-0.5 rounded text-[11px] font-mono font-bold">{{ job.disk_hold_reason }}</span>
                         <span class="text-cyan-300 font-mono font-bold">{{ job.speed_mbps > 0 ? job.speed_mbps.toFixed(1) + ' MB/s' : (job.status === 'PREMUX' && !job.disk_hold_reason ? 'Pre-Mux' : '') }}</span>
                       </template>
                       <span v-else-if="job.fps_current > 0" class="text-slate-200 font-mono font-semibold">{{ job.fps_current.toFixed(1) }} fps <span v-if="job.fps_avg > 0" class="text-slate-400">(avg {{ job.fps_avg.toFixed(1) }})</span></span>

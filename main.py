@@ -3123,7 +3123,8 @@ def update_progress(job_id: int, data: ProgressData):
                 if data.step_message:
                     mc.update_checklist_from_step_message(data.step_message)
                     mc.append_build_console_line(data.step_message)
-            elif job.status in ("PREMUX", "IN_PROGRESS") and data.step_message is not None:
+            elif job.status in ("PREMUX", "IN_PROGRESS", "STAGING") and data.step_message is not None:
+                # STAGING (2.15, D-1): „Sdílená kopie (ID …)“ – úloha čeká na kopii zdroje, kterou dělá jiná úloha
                 setattr(job, "disk_hold_reason", data.step_message)
 
             st = job.status

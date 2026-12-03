@@ -48,7 +48,7 @@ Zdrojem může být jeden video soubor, **Blu-ray složka (`BDMV`)** nebo **obra
 
 - Workery s přístupem ke sdíleným `/inputs` a `/outputs` čtou zdroj přímo z NASu, převádějí na rychlém lokálním disku (temp) a hotový soubor nahrají zpět.
 - Worker bez přístupu k NASu (např. notebook jinde) posílá zdroj i výsledek **přes Manager (HTTP relay)** – bez dalšího nastavování.
-- Co worker ukládá na svůj lokální disk, řídí dvě nastavení workeru: **Výstup nejdřív na lokální disk** (hotové video se zapíše u workeru a na konci se zkopíruje do Outputs; potřebuje ho Smart Pre-Mux) a **Kopírovat zdroj na lokální disk** (*Nikdy*, *Jen ISO*, *ISO a BDMV*, *Všechny formáty* – před převodem se zkopíruje celý zdroj). Úloha jen na část filmu (sekundy, snímky nebo některé kapitoly) nikdy nekopíruje celý zdroj; HandBrake si ze sdílené složky přečte jen potřebný úsek.
+- Co worker ukládá na svůj lokální disk, řídí dvě nastavení workeru: **Výstup nejdřív na lokální disk** (hotové video se zapíše u workeru a na konci se zkopíruje do Outputs; potřebuje ho Smart Pre-Mux) a **Kopírovat zdroj na lokální disk** (*Nikdy*, *Jen ISO*, *ISO a BDMV*, *Všechny formáty* – před převodem se zkopíruje celý zdroj). Úlohy na jednom workeru se stejným zdrojem sdílejí jednu kopii: zdroj se zkopíruje jen jednou a ostatní úlohy na ni počkají. Úloha jen na část filmu (sekundy, snímky nebo některé kapitoly) nikdy nekopíruje celý zdroj; HandBrake si ze sdílené složky přečte jen potřebný úsek.
 - Když je lokální temp na úlohu malý, worker čte nebo zapisuje přímo přes síť.
 - **Ochrana místa** – když na výstupním disku klesne volné místo pod minimum, workery si hotové filmy nechají u sebe (dokud mají v temp aspoň 25 GB volno) a nahrají je, jakmile místo uvolníte.
 

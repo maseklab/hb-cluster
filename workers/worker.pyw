@@ -8129,6 +8129,7 @@ class HandBrakeWorkerApp:
         pm_stat = ""
         keep_temp_for_disk_hold = False
         use_relay_mode = False
+        shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
         encode_completed_ok = False
         saved_meta_obj = None
         w_dest = ""
@@ -8346,9 +8347,12 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_premux_skip_partial_audio', job_id))
 
                 is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
+                # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
+                shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
                 sp_plan = wc.evaluate_disk_space_strategy(
                     LOCAL_TEMP_DIR, st_p, phys_sz, src_sz, is_4k_job,
-                    use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode
+                    use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
+                    staging_shared=shared_hint
                 )
 
                 if sp_plan["premux_skip_reason"]:
@@ -8428,14 +8432,9 @@ class HandBrakeWorkerApp:
                 os.makedirs(os.path.dirname(w_dest), exist_ok=True)
 
                 if do_stg:
-                    s_dir = os.path.join(j_tmp, "SOURCE")
-                    os.makedirs(s_dir, exist_ok=True)
-                    s_base = os.path.basename(orig_s.rstrip("\\/")) or "SOURCE"
-                    s_src = os.path.join(s_dir, s_base)
                     stg_lbl = f"[{wc.T('w_staging_2')}] {ui_m_lbl}"
 
                     self.update_job_ui(job_id, stg_lbl, 0.0, "", wc.T('w_staging'))
-                    self.log(wc.T('w_id_starting_local_source', job_id, f'{phys_sz / 1024 ** 3:.2f}'))
                     try:
                         api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/staging", timeout=5)
                     except Exception:
@@ -8453,6 +8452,7 @@ class HandBrakeWorkerApp:
                                 self.active_jobs[job_id]["transferred_bytes"] = copied_b
                                 self.active_jobs[job_id]["src_size_bytes"] = phys_sz
                                 self.active_jobs[job_id]["elapsed_sec"] = elap_s
+                                self.active_jobs[job_id]["step_message"] = ""
                         if now_t - last_stg_ui[0] > 0.6:
                             self.update_job_ui(job_id, stg_lbl, prog, f"{spd:.1f} MB/s", f"{copied_b/(1024**3):.1f} / {phys_sz/(1024**3):.1f} GB")
                             last_stg_ui[0] = now_t
@@ -8461,9 +8461,58 @@ class HandBrakeWorkerApp:
                             last_stg_ui[1] = int(prog)
                             last_stg_ui[2] = now_t
 
-                    wc.copy_path_with_progress(orig_s, s_src, phys_sz, _check_cancel, _on_stg_prog)
-                    orig_s = s_src
-                    if orig_s.lower().endswith(".iso"):
+                    def _on_stg_wait(prog, spd, copied_b, now_t, owner_id):
+                        # Úloha čeká na kopii jiné úlohy (D-1): karta ukáže stejný průběh a štítek „Sdílená kopie (ID …)“
+                        with self.jobs_lock:
+                            if job_id in self.active_jobs:
+                                self.active_jobs[job_id]["progress"] = prog
+                                self.active_jobs[job_id]["fps_current"] = 0.0
+                                self.active_jobs[job_id]["fps_avg"] = 0.0
+                                self.active_jobs[job_id]["speed_mbps"] = round(spd, 2)
+                                self.active_jobs[job_id]["transferred_bytes"] = copied_b
+                                self.active_jobs[job_id]["src_size_bytes"] = phys_sz
+                                self.active_jobs[job_id]["step_message"] = wc.T('w_shared_source_step', owner_id)
+                        if now_t - last_stg_ui[0] > 0.6:
+                            self.update_job_ui(job_id, stg_lbl, prog, wc.T('w_shared_source_col', owner_id), f"{copied_b/(1024**3):.1f} / {phys_sz/(1024**3):.1f} GB")
+                            last_stg_ui[0] = now_t
+
+                    stg_plan_box = [None]
+
+                    def _stg_space_ok():
+                        stg_plan_box[0] = wc.evaluate_disk_space_strategy(
+                            LOCAL_TEMP_DIR, st_p, phys_sz, src_sz, is_4k_job,
+                            use_local_write, True, False, is_disc, s_low.endswith(".iso"), use_relay_mode
+                        )
+                        return bool(stg_plan_box[0]["allow_staging"])
+
+                    def _stg_log(ev, other_id):
+                        if ev == "copy":
+                            self.log(wc.T('w_id_starting_local_source', job_id, f'{phys_sz / 1024 ** 3:.2f}'))
+                        else:
+                            self.log(wc.T('w_id_shared_source_' + ev, job_id, other_id))
+
+                    s_src, sh_e = wc.stage_source_shared(
+                        orig_s, phys_sz, job_id, LOCAL_TEMP_DIR, _check_cancel, _on_stg_prog, _on_stg_wait,
+                        space_ok_fn=_stg_space_ok, log_fn=_stg_log, space_checked=not shared_hint
+                    )
+                    if sh_e is not None:
+                        shared_src_e = sh_e
+                    if not s_src:
+                        # kopírování převzala tato úloha, ale na disku není místo → zdroj čte ze sdílené složky
+                        pl = stg_plan_box[0] or {}
+                        self.log(wc.T('w_id_shared_source_no_space', job_id))
+                        if pl.get("staging_skip_reason"):
+                            self.log(f"ID {job_id}: {pl['staging_skip_reason']}")
+                        fb_net = True
+                        fb_reason = pl.get("net_fallback_reason", "")
+                        with self.jobs_lock:
+                            if job_id in self.active_jobs:
+                                self.active_jobs[job_id]["is_net_fallback"] = True
+                                self.active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                                self.active_jobs[job_id]["step_message"] = ""
+                    else:
+                        orig_s = s_src
+                    if s_src and orig_s.lower().endswith(".iso"):
                         nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=SEVENZIP_CLI)
                         if nv_b >= 5 * 1024 * 1024:
                             src_sz = nv_b
@@ -8652,6 +8701,8 @@ class HandBrakeWorkerApp:
                 if not lpcm_tr:
                     if not use_relay_mode:
                         shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                    wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
+                    shared_src_e = None
                     pm_tmp_f = os.path.join(j_tmp, "premux_source.mkv")
                     if os.path.isfile(pm_tmp_f) and os.path.abspath(pm_tmp_f) != os.path.abspath(w_dest):
                         try:
@@ -8744,6 +8795,8 @@ class HandBrakeWorkerApp:
 
             if encode_completed_ok and self.is_running:
                 shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                wc.SHARED_SOURCES.release(shared_src_e, job_id)
+                shared_src_e = None
 
                 # Zápis MKV statistik a měření výsledného bitratu (pouze pro .mkv)
                 m_stats_ok = False
@@ -9009,6 +9062,7 @@ class HandBrakeWorkerApp:
                         pass
         finally:
             try:
+                wc.SHARED_SOURCES.release(shared_src_e, job_id)      # sdílenou kopii zdroje pustit vždy (i při chybě a zrušení)
                 wc.clear_pending_audio_titles(w_dest)
                 if not keep_temp_for_disk_hold:
                     try:
