@@ -27,7 +27,7 @@ Každý worker si při prvním spuštění vytvoří vlastní náhodný klíč (
 - **Schvalovat automaticky 15 minut** – při přidávání více strojů najednou.
 - Windows worker z **+ Přidat worker** jde **předschválit na 1 hodinu**; odkaz ke stažení i instalační příkaz také platí hodinu.
 - Aktualizace zůstávají dostupné všem workerům, takže se aktualizuje i starší worker.
-- Sestavené nástroje smí worker nahrát jen během systémového sestavení, které mu Manager přidělil, a jen nástroje z tohoto sestavení. Ruční nahrání v **Nastavení → Nástroje → Pokročilé** je pak dostupné jen po přihlášení.
+- Workery nástroje nahrávat nemohou vůbec. Manager bere kódovací nástroje jen ze sad nástrojů na GitHubu (SHA-256 každého souboru ověřený) nebo z ručního nahrání v **Nastavení → Nástroje → Pokročilé**, které je dostupné jen po přihlášení.
 
 ## Workery zůstávají u svého Manageru
 

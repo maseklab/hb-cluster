@@ -48,13 +48,11 @@ PUBLIC_PREFIX = ("/static/",)
 WORKER_PUBLIC_EXACT = {
     "/api/workers/handshake", "/api/workers/ping", "/api/locales",
     "/api/v2/cluster/action", "/api/v2/jobs/action",
-    "/api/v2/binaries/build_progress",
     "/api/v2/workers/package/windows", "/api/v2/workers/download_windows_package", "/api/worker/download_windows_zip",
 }
 WORKER_PUBLIC_PREFIX = (
     "/api/jobs/",            # next, progress, complete, relay_* … (web používá /api/v2/jobs/…)
     "/api/update/",          # OTA balíčky, binárky, certifikát
-    "/api/v2/binaries/upload/",
 )
 
 
@@ -84,12 +82,10 @@ def worker_guard_kind(path: str):
     parts = p.strip("/").split("/")
     if len(parts) == 5 and parts[:3] == ["api", "v2", "workers"] and parts[4] == "policy":
         return "shared"
-    if p in ("/api/workers/handshake", "/api/workers/ping", "/api/v2/binaries/build_progress"):
+    if p in ("/api/workers/handshake", "/api/workers/ping"):
         return "worker"
     if len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "config":
         return "worker"
-    if p.startswith("/api/v2/binaries/upload/"):
-        return "shared"                       # builder (worker) i ruční nahrání z webu; builder hlídá main._builder_upload_refusal
     if p.startswith("/api/jobs/"):
         return "worker"
     return None

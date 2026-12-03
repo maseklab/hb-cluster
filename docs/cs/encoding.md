@@ -36,7 +36,7 @@ V clusteru běží i úlohy připravené v HandBrake s kodérem grafické karty 
 - **Přesně jako HandBrake.** Úloha se převede stejně jako v HandBrake GUI. Dvě předvolby HandBrake se do exportované fronty neukládají – *dekódovat zdroj na grafické kartě* a *Intel QSV Low Power* – nastavte je proto v **Nastavení → Zpracování videa** stejně jako ve svém HandBrake (obě jsou jako v HandBrake ve výchozím stavu zapnuté).
 - **Sloty grafiky.** Úlohy pro grafiku nezabírají sloty procesoru: každá grafická karta má vlastní sloty, nastavíte je u každé karty zvlášť v části *Grafika* na kartě workeru (výchozí 1 úloha na kartu, 0 = karta úlohy nebere). Worker s grafikou NVIDIA i Intel tak může najednou převádět na každé kartě jednu úlohu a k tomu úlohy na procesoru. Nastavení *Rozlišení* na kartě workeru a pravidlo 4 slotů pro 4K platí jen pro úlohy na procesoru – úlohu pro grafiku v jakémkoli rozlišení dostane každý worker, který si její kodér vyzkoušel.
 - **Monitoring** ukazuje vedle CPU a RAM i vytížení každé grafické karty (celá karta a úlohy HB Cluster, graf za 5 minut).
-- **Kde to teď funguje:** Windows workery – NVIDIA, Intel, AMD (AMD zatím bez ověření na skutečném hardwaru). Linux workery na grafice zatím nepřevádějí: jejich HandBrakeCLI je sestavený bez podpory grafiky. Grafickou kartu ukážou, ale úlohy pro grafiku nedostanou. Podpora pro Linux je v plánu; do té doby grafiku do kontejneru workeru předávat nemusíte.
+- **Kde to teď funguje:** Windows workery – NVIDIA, Intel, AMD (AMD zatím bez ověření na skutečném hardwaru). Linux workery na grafice zatím nepřevádějí: HandBrakeCLI ze sady nástrojů (x86-64) už Intel QSV, NVIDIA NVENC i AMD VCE obsahuje a worker je vyzkouší, jeho kontejner ale zatím nemá ovladače grafiky, takže zkouška neprojde a úlohy pro grafiku nedostane. Podpora pro Linux je v plánu; do té doby grafiku do kontejneru workeru předávat nemusíte.
 
 Rychlý kodér grafiky často čeká na zdroj: HandBrake čte film z NASu jen tak rychle, jak převádí, takže na pomalém nebo vzdáleném připojení (VPN, jiná budova) určuje rychlost síť. U takového workeru zapněte **Kopírovat zdroj na lokální disk**, nebo se podívejte na vytížení grafiky v Monitoringu – téměř nevytížený video kodér znamená, že brzdí zdroj.
 
@@ -54,12 +54,13 @@ Zdrojem může být jeden video soubor, **Blu-ray složka (`BDMV`)** nebo **obra
 
 ## Kódovací nástroje
 
-Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a 7-Zip**:
+Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a 7-Zip** jako jednu **sadu nástrojů**:
 
-- Když je online **Linux worker**, ten nejsilnější sestaví statické nástroje pro Linux ze zdrojových kódů.
-- **ARM workery** (beta) mají vlastní sadu, kterou sestaví ARM worker; sada pro x86 zůstane netknutá – viz [ARM](workers.md#arm-arm64--beta).
-- Když není online žádný x86 Linux worker (například čistě Windows cluster), stáhne Manager oficiální sestavení pro Windows sám.
-- Volitelně Manager hlídá nové verze nástrojů a aktualizuje je automaticky (**Nastavení → Nástroje**).
+- Sady staví z oficiálních zdrojových kódů a testuje GitHub Actions v tomto repozitáři a vydává je jako vydání `tools-…`: archiv pro Linux x86-64, Linux ARM64 a Windows x64, `tools.json` se SHA-256 každého souboru a kompletní zdrojové kódy.
+- Manager stáhne jen platformy, které cluster používá (svoji a platformu každého workeru), ověří SHA-256 archivu i každého souboru a rozdá nástroje workerům. Když se připojí worker jiné platformy, Manager stáhne tuto platformu téže sady; dokud worker nástroje nemá, ukazuje *Čeká na nástroje*.
+- **Všechny workery převádějí stejnými verzemi:** worker dostane filmy jen s nástroji ze sady. Obraz workeru ani Windows worker jiné nainstalované kopie HandBrake nebo FFmpeg nepoužijí.
+- **Která sada:** vydání Manageru používá sadu, se kterou bylo otestované. Vývojový kanál (`:dev`) sleduje nejnovější sadu na GitHubu – automaticky, nebo jedním klepnutím, když je vypnuté *Přecházet na nové sady nástrojů automaticky* (**Nastavení → Nástroje**). Přechod nic nepřeruší: rozběhnuté převody doběhnou se starými nástroji a worker si nové stáhne, jakmile nemá žádný rozběhnutý převod (do té doby nové filmy nedostane).
+- **Bez internetu** nahrajte archiv každé platformy ručně v **Nastavení → Nástroje → Pokročilé** (z vydání `tools-…` na GitHubu); s `tools.json` téže sady ho Manager ověří.
 
 ## Fronta, monitoring a statistiky
 

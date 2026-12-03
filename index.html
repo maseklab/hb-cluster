@@ -342,9 +342,9 @@ Core UI Architecture:
                 <svg v-else-if="workerPendingBinaries(w).length > 0" class="w-3.5 h-3.5 text-sky-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m0 0-6-6m6 6 6-6"/></svg>
                 <span v-if="hasStorageIssue(w)" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded shrink-0">Relay</span>
                 <span v-if="w.held_disk_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">! Disk ({{ w.held_disk_jobs_count }}×)</span>
-                <span v-if="workerMissingTools(w).length > 0 && !isBuildRunning" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
-                <span v-else-if="workerMissingTools(w).length > 0 && isBuildRunning" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">Build...</span>
-                <span v-if="state.settings?.smart_premux && !isWorkerPremuxReady(w) && !isBuildRunning" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
+                <span v-if="workerMissingTools(w).length > 0 && !workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
+                <span v-else-if="workerMissingTools(w).length > 0 && workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">⬇ Tools</span>
+                <span v-if="state.settings?.smart_premux && !isWorkerPremuxReady(w) && !workerToolsComing(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
                 <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse flex items-center gap-1 shrink-0"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span>({{ w.active_jobs_count }}×)</span>
                 <span v-else-if="!w.is_enabled || state.maintenance_mode" class="text-[10px] text-amber-200 hb-sync-pulse shrink-0">({{ t('paused_short') }})</span>
               </div>
@@ -478,30 +478,30 @@ Core UI Architecture:
         </button>
       </div>
 
-      <div v-if="isBuildRunning && (activeTab === 'queue' || activeTab === 'monitoring' || activeTab === 'settings')" class="mb-4 bg-gradient-to-r from-sky-950/90 via-slate-900 to-indigo-950/80 border-2 border-sky-400 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+      <div v-if="toolsetDownloading && (activeTab === 'queue' || activeTab === 'monitoring')" class="mb-4 bg-gradient-to-r from-sky-950/90 via-slate-900 to-indigo-950/80 border-2 border-sky-400 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
         <div class="space-y-1 flex-1 min-w-[260px]">
           <div class="text-sm font-black text-white flex items-center gap-2 flex-wrap">
-            <span class="bg-sky-500 text-slate-950 text-xs font-black px-2.5 py-0.5 rounded flex items-center gap-1 hb-sync-pulse"><span class="ico-box" v-html="ico('cog', 'w-3.5 h-3.5')"></span><span>SYSTEM_BUILD ({{ Number(state.binary_builder?.progress || 0).toFixed(0) }}%)</span></span>
-            <span>{{ t(state.binary_builder?.build_arch === 'arm64' ? 'sys_build_banner_hdr_arm' : 'sys_build_banner_hdr') }}</span>
-            <span v-if="state.binary_builder?.assigned_worker" class="text-xs font-mono text-sky-300 bg-slate-950 px-2 py-0.5 rounded border border-sky-800">Worker: {{ state.binary_builder.assigned_worker }}</span>
+            <span class="bg-sky-500 text-slate-950 text-xs font-black px-2.5 py-0.5 rounded flex items-center gap-1 hb-sync-pulse"><span class="ico-box" v-html="ico('download', 'w-3.5 h-3.5')"></span><span>{{ toolsetProgressPct }} %</span></span>
+            <span>{{ t('ts_banner_hdr', state.toolset?.busy_set || '', toolsetPlatformLabel(state.toolset?.platform)) }}</span>
           </div>
-          <div class="text-xs text-sky-200 font-mono truncate">{{ state.binary_builder?.step_message || t('set_tool_preparing') }}</div>
+          <div class="text-xs text-sky-200">{{ t('ts_banner_sub') }}</div>
         </div>
-        <button v-if="activeTab !== 'queue'" @click="switchTab('queue')" class="bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs px-3.5 py-2 rounded-lg shadow transition cursor-pointer shrink-0">
-          {{ t('tab_queue') }} →
+        <button @click="switchTab('settings', 'binaries')" class="bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-xs px-3.5 py-2 rounded-lg shadow transition cursor-pointer shrink-0">
+          {{ t('set_nav_binaries') }} →
         </button>
       </div>
 
-      <div v-if="missingBinariesCount > 0 && !isBuildRunning && (activeTab === 'queue' || activeTab === 'monitoring')" class="mb-4 bg-gradient-to-r from-rose-950/90 via-slate-900 to-amber-950/80 border-2 border-amber-400 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
-        <div class="space-y-0.5">
-          <div class="text-sm font-black text-white flex items-center gap-2">
+      <div v-if="missingBinariesCount > 0 && !toolsetDownloading && (activeTab === 'queue' || activeTab === 'monitoring')" class="mb-4 bg-gradient-to-r from-rose-950/90 via-slate-900 to-amber-950/80 border-2 border-amber-400 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+        <div class="space-y-0.5 flex-1 min-w-[260px]">
+          <div class="text-sm font-black text-white flex items-center gap-2 flex-wrap">
             <span class="bg-rose-600 text-white text-xs px-2 py-0.5 rounded flex items-center gap-1"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ t('missing_tools_hdr') }} ({{ missingBinariesCount }})</span>
             <span>{{ t('missing_tools_banner') }}</span>
           </div>
-          <div class="text-xs text-amber-200 font-mono">{{ (state.binary_builder?.missing_binaries || []).join(', ') }}</div>
+          <div v-if="state.toolset?.error" class="text-xs text-amber-200 break-words">{{ state.toolset.error }}</div>
+          <div class="text-xs text-amber-200 font-mono">{{ (state.toolset?.missing_binaries || []).join(', ') }}</div>
         </div>
-        <button @click="startOutdatedBinaryBuild()" class="bg-sky-600 hover:bg-sky-500 text-white font-black text-xs px-4 py-2 rounded-lg shadow transition flex items-center gap-2 shrink-0 cursor-pointer">
-          <span class="ico-box" v-html="ico('cog', 'w-4 h-4')"></span><span>{{ t('build_all_btn') }}</span>
+        <button @click="switchTab('settings', 'binaries')" class="bg-sky-600 hover:bg-sky-500 text-white font-black text-xs px-4 py-2 rounded-lg shadow transition flex items-center gap-2 shrink-0 cursor-pointer">
+          <span class="ico-box" v-html="ico('wrench', 'w-4 h-4')"></span><span>{{ t('set_nav_binaries') }}</span>
         </button>
       </div>
 
@@ -753,7 +753,7 @@ Core UI Architecture:
           </div>
           <div v-if="activeJobs.length > 0" class="space-y-3 w-full">
           <div v-for="job in activeJobs" :key="'act-' + job.id"
-               :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'border-l-amber-400 border-amber-500/90 to-amber-950/50 ring-1 ring-amber-500/40' : (job.is_system_job ? 'border-l-amber-400 border-slate-700 to-amber-950/40' : 'border-l-sky-500 border-slate-700 to-indigo-950/50')"
+               :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'border-l-amber-400 border-amber-500/90 to-amber-950/50 ring-1 ring-amber-500/40' : 'border-l-sky-500 border-slate-700 to-indigo-950/50'"
                class="w-full p-3.5 bg-gradient-to-r from-slate-900 via-slate-900 border-l-4 border rounded-xl flex flex-col gap-3 shadow-md transition-all">
             <div class="flex flex-col xl:flex-row xl:items-center gap-3 w-full">
               <div class="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
@@ -761,11 +761,10 @@ Core UI Architecture:
                   <div class="flex items-center gap-1.5">
                     <span class="bg-blue-900 text-white text-xs font-mono font-bold px-2 py-0.5 rounded">ID:{{ job.id }}</span>
                     <span v-if="searchQuery.trim()" class="bg-sky-900/90 border border-sky-500 text-sky-200 text-[10px] font-mono font-black px-1.5 py-0.5 rounded">{{ t('search_badge_queue') }}</span>
-                    <span v-if="job.is_system_job" class="bg-amber-400 text-slate-950 text-xs font-mono font-black px-2 py-0.5 rounded">Pri:MAX</span>
                     <span v-if="job.attempt_count > 0" :title="retryTooltip(job)" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-1.5 py-0.5 rounded ml-auto cursor-help">{{ job.attempt_count }}/3</span>
                   </div>
-                  <div :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400 text-slate-950 font-black hb-sync-pulse' : (job.is_system_job ? 'bg-amber-400 text-slate-950 font-black' : statusBadgeClass(job.status))" class="text-xs text-center py-0.5 px-2.5 rounded tracking-wide">
-                    {{ isJobFrozenOrDiskPaused(job) ? t('frozen_lbl') : (job.is_system_job ? t('sys_build_lbl') : statusLabel(job.status)) }}
+                  <div :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400 text-slate-950 font-black hb-sync-pulse' : statusBadgeClass(job.status)" class="text-xs text-center py-0.5 px-2.5 rounded tracking-wide">
+                    {{ isJobFrozenOrDiskPaused(job) ? t('frozen_lbl') : statusLabel(job.status) }}
                   </div>
                   <div v-if="job.worker_name" :title="job.worker_name + (job.worker_version ? ' · v' + job.worker_version : '')" class="flex items-center justify-between gap-1.5 bg-indigo-950/90 border border-indigo-800 rounded px-2 py-0.5 whitespace-nowrap overflow-hidden min-w-0">
                     <div class="flex items-center gap-1.5 min-w-0">
@@ -778,8 +777,7 @@ Core UI Architecture:
 
                 <div class="flex-1 min-w-0 space-y-1">
                   <div @click="copyPath(job.source_path, 'Path')" :title="job.source_path" class="text-sm sm:text-base font-bold text-white hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
-                  <div v-if="job.is_system_job" class="text-xs font-mono text-amber-300 font-bold truncate flex items-center gap-1.5"><span class="ico-box" v-html="ico('bolt', 'w-3.5 h-3.5')"></span><span>{{ job.encoder_summary || job.dest_filename }}</span></div>
-                  <div v-else-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-300 hover:text-white cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-400">↳</span><span class="truncate">{{ job.dest_filename }}</span></div>
+                  <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-300 hover:text-white cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-400">↳</span><span class="truncate">{{ job.dest_filename }}</span></div>
 
                   <div v-if="job.status === 'WAITING_DISK'" class="text-xs font-mono text-amber-300 font-bold flex items-center gap-1.5 pt-0.5">
                     <span class="ico-box" v-html="ico('alert', 'w-4 h-4')"></span>
@@ -790,7 +788,7 @@ Core UI Architecture:
                     <span>{{ job.disk_hold_reason || t('frozen_default_msg') }}</span>
                   </div>
 
-                  <div v-if="!job.is_system_job" class="flex items-center gap-1.5 flex-wrap pt-0.5">
+                  <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
                     <span :class="job.res_out === '4K' ? 'bg-teal-900 text-teal-100 border-teal-700' : 'bg-indigo-900 text-indigo-100 border-indigo-700'" class="border text-xs font-bold px-2 py-0.5 rounded">{{ job.res_in }} → {{ job.res_out }}</span>
                     <button v-if="jobEncDevice(job)" type="button" @click="toggleEncFilter(jobEncDevice(job))" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="bg-transparent border text-xs font-bold px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer hover:border-slate-300 transition"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ encDevLabel(jobEncDevice(job)) }}</span></button>
                     <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><span v-if="ew" :title="ew.tip" :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ ew.text }}</span></template>
@@ -804,7 +802,7 @@ Core UI Architecture:
                     <span v-if="cardShowPreset" class="bg-purple-900/80 border border-purple-700 text-purple-100 text-xs font-medium px-2.5 py-0.5 rounded truncate">{{ job.preset_name }}</span>
                     <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="bg-amber-950/90 border border-amber-600 text-amber-200 text-xs font-bold px-1.5 py-0.5 rounded cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
                   </div>
-                  <div v-if="!job.is_system_job && ((cardShowTechBadges && getTechBadges(job).length > 0) || job.premux_applied || job.premux_status || job.is_net_fallback)" class="flex items-center gap-1.5 flex-wrap pt-0.5">
+                  <div v-if="(cardShowTechBadges && getTechBadges(job).length > 0) || job.premux_applied || job.premux_status || job.is_net_fallback" class="flex items-center gap-1.5 flex-wrap pt-0.5">
                     <template v-if="cardShowTechBadges">
                       <span v-for="(badge, bIdx) in getTechBadges(job)" :key="bIdx" class="bg-slate-950/90 border border-slate-700/80 text-slate-300 text-[11px] font-mono px-2 py-0.2 rounded">{{ badge }}</span>
                     </template>
@@ -825,7 +823,6 @@ Core UI Architecture:
                         <span class="ico-box" v-html="ico('upload', 'w-4 h-4')"></span>
                         <span>{{ t('upload_now_btn') }}</span>
                       </button>
-                      <span v-else-if="job.is_system_job" class="text-amber-300 font-mono font-bold">GitHub + staticx</span>
                       <template v-else-if="job.status === 'STAGING' || job.status === 'PREMUX' || job.status === 'COPYING'">
                         <span v-if="job.status === 'PREMUX' && job.disk_hold_reason" class="bg-teal-950 border border-teal-700 text-teal-200 px-2 py-0.5 rounded text-[11px] font-mono font-bold">{{ job.disk_hold_reason }}</span>
                         <span v-else-if="job.status === 'STAGING' && job.disk_hold_reason" class="bg-purple-950 border border-purple-700 text-purple-200 px-2 py-0.5 rounded text-[11px] font-mono font-bold">{{ job.disk_hold_reason }}</span>
@@ -843,13 +840,13 @@ Core UI Architecture:
                   </div>
                   <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
                     <div :style="{ width: jobProg(job) + '%' }"
-                         :class="(job.is_system_job || job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'bg-amber-400 hb-sync-pulse' : job.status === 'COPYING' ? 'bg-cyan-500' : job.status === 'STAGING' ? 'bg-purple-500' : job.status === 'PREMUX' ? 'bg-teal-500' : 'bg-emerald-500'"
+                         :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'bg-amber-400 hb-sync-pulse' : job.status === 'COPYING' ? 'bg-cyan-500' : job.status === 'STAGING' ? 'bg-purple-500' : job.status === 'PREMUX' ? 'bg-teal-500' : 'bg-emerald-500'"
                          class="h-full transition-all duration-500 ease-linear rounded-full"></div>
                   </div>
                 </div>
                 <div data-hb-pop="end" class="self-end sm:self-auto flex items-center gap-1.5 shrink-0">
                   <button @click="inspectJob(job.id)" class="group hb-btn-sq text-sky-400 hover:text-sky-300" :aria-label="t('act_detail')"><span class="ico-box" v-html="ico('info', 'w-5 h-5')"></span><span class="hb-btn-expand">{{ t('act_detail') }}</span></button>
-                  <button v-if="!job.is_system_job && job.status !== 'WAITING_DISK'"
+                  <button v-if="job.status !== 'WAITING_DISK'"
                           @click="jobAction(job.id, job.is_paused ? 'unfreeze' : 'freeze')"
                           :disabled="busyJobs[job.id]"
                           :class="job.is_paused ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-black px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs flex items-center gap-1 cursor-pointer' : 'hb-btn-sq text-amber-400 hover:text-amber-300'"
@@ -865,20 +862,6 @@ Core UI Architecture:
                 </div>
               </div>
             </div>
-
-            <div v-if="job.is_system_job && state.binary_builder?.checklist?.length" class="pt-2.5 border-t border-slate-800/90 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs font-mono">
-              <div v-for="step in state.binary_builder.checklist" :key="step.id"
-                   :class="step.status === 'done' ? 'bg-emerald-950/60 border-emerald-700/80 text-emerald-200' : (step.status === 'running' ? 'bg-amber-950/70 border-amber-500 text-amber-200 hb-sync-pulse' : 'bg-slate-950/60 border-slate-800 text-slate-400')"
-                   class="border rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2 min-w-0">
-                  <span v-if="step.status === 'done'" class="text-emerald-400 font-black">✓</span>
-                  <span v-else-if="step.status === 'running'" class="w-2 h-2 rounded-full bg-amber-400 animate-ping"></span>
-                  <span v-else class="text-slate-600">○</span>
-                  <span class="truncate">{{ step.label }}</span>
-                </div>
-                <span v-if="step.detail" class="text-[10px] bg-slate-900 px-1.5 py-0.2 rounded text-sky-300 shrink-0">{{ step.detail }}</span>
-              </div>
-            </div>
           </div>
         </div>
 
@@ -889,7 +872,7 @@ Core UI Architecture:
         </div>
 
         <div ref="sortableContainer" class="space-y-2.5 w-full">
-          <div v-for="(job, idx) in (activeTab === 'queue' ? paginatedOtherJobs : otherJobs)" :key="job.id" :data-id="job.id" :class="selectedIds.includes(job.id) ? 'border-sky-500 bg-slate-900' : (job.status === 'ERROR' ? 'border-rose-600/80 bg-slate-900/95' : (job.is_system_job ? 'border-amber-400/80 bg-slate-900' : 'border-slate-800 bg-slate-900/90 hover:border-slate-700'))" class="w-full p-3 border rounded-xl flex flex-col gap-2.5 transition shadow">
+          <div v-for="(job, idx) in (activeTab === 'queue' ? paginatedOtherJobs : otherJobs)" :key="job.id" :data-id="job.id" :class="selectedIds.includes(job.id) ? 'border-sky-500 bg-slate-900' : (job.status === 'ERROR' ? 'border-rose-600/80 bg-slate-900/95' : 'border-slate-800 bg-slate-900/90 hover:border-slate-700')" class="w-full p-3 border rounded-xl flex flex-col gap-2.5 transition shadow">
             <div class="flex flex-col xl:flex-row xl:items-center gap-3 w-full">
               <div class="flex items-start sm:items-center gap-3 flex-1 min-w-0">
                 <div class="flex items-center gap-2 shrink-0 pt-1 sm:pt-0">
@@ -902,8 +885,7 @@ Core UI Architecture:
                     <div class="flex items-center gap-1.5">
                       <span class="bg-blue-900 text-white text-xs font-mono font-bold px-2 py-0.5 rounded">ID:{{ job.id }}</span>
                       <span v-if="searchQuery.trim()" class="bg-sky-900/90 border border-sky-500 text-sky-200 text-[10px] font-mono font-black px-1.5 py-0.5 rounded">{{ t('search_badge_queue') }}</span>
-                      <span v-if="job.is_system_job" class="bg-amber-400 text-slate-950 text-xs font-mono font-black px-2 py-0.5 rounded">Pri:MAX</span>
-                      <span v-else-if="job.status === 'WAITING' || job.status === 'PAUSED'" class="bg-slate-800 text-sky-300 border border-slate-700 text-xs font-mono font-bold px-2 py-0.5 rounded">#{{ job.priority }}</span>
+                      <span v-if="job.status === 'WAITING' || job.status === 'PAUSED'" class="bg-slate-800 text-sky-300 border border-slate-700 text-xs font-mono font-bold px-2 py-0.5 rounded">#{{ job.priority }}</span>
                       <span v-if="job.attempt_count > 0" :title="retryTooltip(job)" class="bg-rose-950 border border-rose-700 text-rose-200 text-xs font-bold px-1.5 py-0.5 rounded cursor-help">{{ job.attempt_count }}/3</span>
                     </div>
                     <div :class="statusBadgeClass(job.status)" class="text-xs text-center py-0.5 px-2 rounded tracking-wide">{{ statusLabel(job.status) }}</div>
@@ -912,9 +894,8 @@ Core UI Architecture:
 
                   <div class="flex-1 min-w-0 space-y-1">
                     <div @click="copyPath(job.source_path, 'Path')" :title="job.source_path" class="text-sm sm:text-base font-bold text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
-                    <div v-if="job.is_system_job" class="text-xs font-mono text-amber-300 truncate">{{ job.encoder_summary || job.dest_filename }}</div>
-                    <div v-else-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500">↳</span><span class="truncate">{{ job.dest_filename }}</span></div>
-                    <div v-if="!job.is_system_job" class="flex items-center gap-1.5 flex-wrap pt-0.5">
+                    <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500">↳</span><span class="truncate">{{ job.dest_filename }}</span></div>
+                    <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
                       <span :class="job.res_out === '4K' ? 'bg-teal-900 text-teal-100 border-teal-700' : 'bg-indigo-900 text-indigo-100 border-indigo-700'" class="border text-xs font-bold px-2 py-0.5 rounded">{{ job.res_in }} → {{ job.res_out }}</span>
                       <button v-if="jobEncDevice(job)" type="button" @click="toggleEncFilter(jobEncDevice(job))" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="bg-transparent border text-xs font-bold px-2 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer hover:border-slate-300 transition"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ encDevLabel(jobEncDevice(job)) }}</span></button>
                     <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><span v-if="ew" :title="ew.tip" :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ ew.text }}</span></template>
@@ -930,7 +911,7 @@ Core UI Architecture:
                       <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="bg-amber-950/90 border border-amber-600 text-amber-200 text-xs font-bold px-1.5 py-0.5 rounded cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
                       <span v-if="job.error_code" class="text-xs text-rose-300 font-semibold truncate">{{ translateError(job) }}</span>
                     </div>
-                    <div v-if="!job.is_system_job && ((cardShowTechBadges && getTechBadges(job).length > 0) || job.is_net_fallback)" class="flex items-center gap-1.5 flex-wrap pt-0.5">
+                    <div v-if="(cardShowTechBadges && getTechBadges(job).length > 0) || job.is_net_fallback" class="flex items-center gap-1.5 flex-wrap pt-0.5">
                       <template v-if="cardShowTechBadges">
                         <span v-for="(badge, bIdx) in getTechBadges(job)" :key="bIdx" class="bg-slate-950/90 border border-slate-700/80 text-slate-300 text-[11px] font-mono px-2 py-0.2 rounded">{{ badge }}</span>
                       </template>
@@ -942,10 +923,8 @@ Core UI Architecture:
 
               <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 xl:ml-auto pt-2 xl:pt-0 border-t border-slate-800/60 xl:border-t-0">
                 <button @click="inspectJob(job.id)" class="group hb-btn-sq text-sky-400 hover:text-sky-300" :aria-label="t('act_detail')"><span class="ico-box" v-html="ico('info', 'w-5 h-5')"></span><span class="hb-btn-expand">{{ t('act_detail') }}</span></button>
-                <template v-if="!job.is_system_job">
-                  <button v-for="mv in moveButtons" :key="mv.act" type="button" @click="jobAction(job.id, mv.act)" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-slate-200 hover:text-white" :aria-label="t(mv.tipKey)"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t(mv.tipKey) }}</span></button>
-                  <button v-if="job.status === 'WAITING'" @click="jobAction(job.id, 'pause')" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-indigo-400 hover:text-indigo-300" :aria-label="t('act_postpone')"><span class="ico-box" v-html="ico('pause', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_postpone') }}</span></button>
-                </template>
+                <button v-for="mv in moveButtons" :key="mv.act" type="button" @click="jobAction(job.id, mv.act)" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-slate-200 hover:text-white" :aria-label="t(mv.tipKey)"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t(mv.tipKey) }}</span></button>
+                <button v-if="job.status === 'WAITING'" @click="jobAction(job.id, 'pause')" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-indigo-400 hover:text-indigo-300" :aria-label="t('act_postpone')"><span class="ico-box" v-html="ico('pause', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_postpone') }}</span></button>
                 <button v-if="job.status === 'CANCELLED' || job.status === 'ERROR' || job.status === 'PAUSED'" @click="jobAction(job.id, 'requeue')" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-emerald-400 hover:text-emerald-300" :aria-label="t('act_requeue')"><span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_requeue') }}</span></button>
                 <button v-if="job.status !== 'CANCELLED' && job.status !== 'ERROR'" @click="triggerDestructiveAction(job.id, 'cancel')" :disabled="busyJobs[job.id]" :class="confirmingMap[job.id] === 'cancel' ? 'bg-rose-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs font-bold' : 'hb-btn-stop'" class="group" :aria-label="t('act_stop')">
                   <span v-if="confirmingMap[job.id] === 'cancel'">Stop?</span><span v-else class="ico-box" v-html="ico('stop-sign', 'w-5 h-5')"></span>
@@ -1154,27 +1133,30 @@ Core UI Architecture:
             <span class="ico-box text-slate-400" v-html="ico(monToolsOpen ? 'chevron-up' : 'chevron-down', 'w-4 h-4')"></span>
           </button>
           <div v-if="monToolsOpen" class="pt-3">
-          <div class="grid grid-cols-1 gap-4" :class="state.binary_builder?.has_arm_workers ? 'lg:grid-cols-2 2xl:grid-cols-4' : 'lg:grid-cols-3'">
-            <div class="hb-card p-3.5 space-y-2.5" :class="builderWorkersList.length === 0 ? 'opacity-60' : ''">
-              <div class="text-xs font-bold text-sky-400 uppercase tracking-wider flex items-center gap-1.5">
+          <div class="grid grid-cols-1 gap-4" :class="toolsetPlatformShown('linux_arm64') ? 'lg:grid-cols-2 2xl:grid-cols-4' : 'lg:grid-cols-3'">
+            <div class="hb-card p-3.5 space-y-2.5" :class="toolsetPlatformShown('linux') ? '' : 'opacity-60'">
+              <div class="text-xs font-bold text-sky-400 uppercase tracking-wider flex items-center gap-1.5 flex-wrap">
                 <span class="w-2 h-2 rounded-full bg-sky-400"></span><span>{{ t('mon_lin_bins') }}</span>
+                <span v-if="state.toolset?.platforms?.linux?.set" class="normal-case tracking-normal font-mono font-normal text-[10px] text-slate-400">{{ state.toolset.platforms.linux.set }}</span>
               </div>
-              <div v-if="builderWorkersList.length === 0" class="text-[11px] text-slate-400">{{ t('mon_bins_no_x86_linux') }}</div>
-              <div class="flex items-center gap-1.5 flex-wrap">
+              <div v-if="!toolsetPlatformShown('linux')" class="text-[11px] text-slate-400">{{ t('mon_bins_not_needed') }}</div>
+              <div v-else class="flex items-center gap-1.5 flex-wrap">
                 <span v-for="toolKey in ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z']" :key="'lin-' + toolKey"
                       @click="switchTab('settings', 'binaries')"
-                      :class="(builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? 'bg-slate-900 border-slate-700 text-slate-500' : getBinaryBarBadge('linux', toolKey).cls" :title="(builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? t('mon_bins_no_x86_linux') : getBinaryBarBadge('linux', toolKey).tooltip"
+                      :class="getBinaryBarBadge('linux', toolKey).cls" :title="getBinaryBarBadge('linux', toolKey).tooltip"
                       class="border text-[11px] font-mono px-2.5 py-0.5 rounded-lg cursor-pointer transition">
-                  {{ toolDisplayLabel(toolKey) }}: <strong>{{ (builderWorkersList.length === 0 && !state.binaries?.linux?.[toolKey]?.available) ? '—' : getBinaryBarBadge('linux', toolKey).text }}</strong>
+                  {{ toolDisplayLabel(toolKey) }}: <strong>{{ getBinaryBarBadge('linux', toolKey).text }}</strong>
                 </span>
               </div>
             </div>
 
-            <div class="hb-card p-3.5 space-y-2.5">
-              <div class="text-xs font-bold text-indigo-400 uppercase tracking-wider flex items-center gap-1.5">
+            <div class="hb-card p-3.5 space-y-2.5" :class="toolsetPlatformShown('windows') ? '' : 'opacity-60'">
+              <div class="text-xs font-bold text-indigo-400 uppercase tracking-wider flex items-center gap-1.5 flex-wrap">
                 <span class="w-2 h-2 rounded-full bg-indigo-400"></span><span>{{ t('mon_win_bins') }}</span>
+                <span v-if="state.toolset?.platforms?.windows?.set" class="normal-case tracking-normal font-mono font-normal text-[10px] text-slate-400">{{ state.toolset.platforms.windows.set }}</span>
               </div>
-              <div class="flex items-center gap-1.5 flex-wrap">
+              <div v-if="!toolsetPlatformShown('windows')" class="text-[11px] text-slate-400">{{ t('mon_bins_not_needed') }}</div>
+              <div v-else class="flex items-center gap-1.5 flex-wrap">
                 <span v-for="toolKey in ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z']" :key="'win-' + toolKey"
                       @click="switchTab('settings', 'binaries')"
                       :class="getBinaryBarBadge('windows', toolKey).cls" :title="getBinaryBarBadge('windows', toolKey).tooltip"
@@ -1184,11 +1166,13 @@ Core UI Architecture:
               </div>
             </div>
 
-            <div v-if="state.binary_builder?.has_arm_workers" class="hb-card p-3.5 space-y-2.5">
-              <div class="text-xs font-bold text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+            <div v-if="toolsetPlatformShown('linux_arm64')" class="hb-card p-3.5 space-y-2.5" :class="toolsetPlatformShown('linux_arm64') ? '' : 'opacity-60'">
+              <div class="text-xs font-bold text-cyan-400 uppercase tracking-wider flex items-center gap-1.5 flex-wrap">
                 <span class="w-2 h-2 rounded-full bg-cyan-400"></span><span>{{ t('mon_arm_bins') }}</span>
+                <span v-if="state.toolset?.platforms?.linux_arm64?.set" class="normal-case tracking-normal font-mono font-normal text-[10px] text-slate-400">{{ state.toolset.platforms.linux_arm64.set }}</span>
               </div>
-              <div class="flex items-center gap-1.5 flex-wrap">
+              <div v-if="!toolsetPlatformShown('linux_arm64')" class="text-[11px] text-slate-400">{{ t('mon_bins_not_needed') }}</div>
+              <div v-else class="flex items-center gap-1.5 flex-wrap">
                 <span v-for="toolKey in ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z']" :key="'arm-' + toolKey"
                       @click="switchTab('settings', 'binaries')"
                       :class="getBinaryBarBadge('linux_arm64', toolKey).cls" :title="getBinaryBarBadge('linux_arm64', toolKey).tooltip"
@@ -1255,7 +1239,7 @@ Core UI Architecture:
                   <span class="hb-btn-expand hb-os-expand font-mono text-xs font-semibold text-slate-300 group-hover:text-slate-100">{{ workerOsInfo(w).label }}</span>
                 </span>
                 <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
-                <span v-if="w.waits_for_tools" :title="t('w_waits_arch_tools_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_arch_tools') }}</span>
+                <span v-if="w.waits_for_tools" :title="workerWaitsToolsTip(w)" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_tools') }}</span>
                 <span v-if="needsWorkerUpdate(w)" :title="workerUpdateBadgeTitle(w)" class="bg-violet-600 text-white border border-violet-400 text-xs font-mono font-black px-2.5 py-0.5 rounded whitespace-nowrap cursor-help" :class="(w.active_jobs_count > 0 || workerUpdateBlockedUntil(w)) ? '' : 'hb-sync-pulse'">{{ workerUpdateBadgeText(w) }}</span>
                 <span v-else class="bg-indigo-950 border border-indigo-700 text-indigo-200 text-xs font-mono font-bold px-2 py-0.5 rounded">v{{ w.version || '?' }}</span>
                 <span v-if="w.is_online" class="bg-teal-950 border border-teal-700 text-teal-200 text-xs font-bold px-2 py-0.5 rounded">{{ w.telemetry?.power_mode_active || w.power_mode }}</span>
@@ -1561,7 +1545,7 @@ Core UI Architecture:
                   </span>
                 </span>
                 <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
-                <span v-if="w.waits_for_tools" :title="t('w_waits_arch_tools_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_arch_tools') }}</span>
+                <span v-if="w.waits_for_tools" :title="workerWaitsToolsTip(w)" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_tools') }}</span>
               </div>
 
               <!-- 4. OSTATNÍ ŠTÍTKY (ONLINE, VERZE, SLOTY, ATD.) -->
@@ -2036,8 +2020,8 @@ Core UI Architecture:
               <div class="min-w-0 flex-1">
                 <div class="text-xs sm:text-sm font-bold leading-snug flex items-center justify-between gap-2">
                   <span class="truncate">{{ nav.label }}</span>
-                  <span v-if="nav.id === 'binaries' && missingBinariesCount > 0 && !isBuildRunning" class="w-2 h-2 rounded-full bg-rose-500 hb-sync-pulse shrink-0"></span>
-                  <span v-else-if="nav.id === 'binaries' && anyToolNeedsUpdate && !isBuildRunning" class="w-2 h-2 rounded-full bg-violet-400 hb-sync-pulse shrink-0"></span>
+                  <span v-if="nav.id === 'binaries' && missingBinariesCount > 0 && !toolsetDownloading" class="w-2 h-2 rounded-full bg-rose-500 hb-sync-pulse shrink-0"></span>
+                  <span v-else-if="nav.id === 'binaries' && anyToolNeedsUpdate && !toolsetDownloading" class="w-2 h-2 rounded-full bg-violet-400 hb-sync-pulse shrink-0"></span>
                   <span v-else-if="nav.id === 'about' && (state.github_updater?.update_available || hasUnseenChangelog)" class="w-2 h-2 rounded-full bg-violet-400 hb-sync-pulse shrink-0"></span>
                 </div>
                 <div class="hb-set-nav-desc text-[11px] text-slate-400 leading-tight mt-0.5 line-clamp-2">{{ nav.desc }}</div>
@@ -2505,58 +2489,71 @@ Core UI Architecture:
                 </h2>
                 <p class="text-xs text-slate-400 leading-relaxed">{{ t('set_bins_subtitle') }}</p>
               </div>
-              <button type="button" @click="checkUpstreamVersions" class="text-xs font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer shrink-0">
-                <span class="ico-box" v-html="ico('search', 'w-4 h-4')"></span><span>{{ t('set_check_vers') }}</span>
+              <button v-if="state.toolset?.channel === 'dev' && !state.toolset?.pinned" type="button" @click="toolsetCheck()" :disabled="state.toolset?.busy" class="text-xs font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50">
+                <span class="ico-box" v-html="ico('search', 'w-4 h-4')"></span><span>{{ t('ts_check_btn') }}</span>
               </button>
             </div>
 
-            <div class="hb-well p-3.5 space-y-2.5 text-xs">
-              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div class="font-bold text-slate-200">Linux Builder Worker: <strong class="text-emerald-400 font-mono ml-1">{{ state.binary_builder?.active_auto_worker || 'None' }}</strong></div>
-                <select name="preferred_builder_worker" :aria-label="t('aria_pref_builder')" v-model="state.settings.preferred_builder_worker" @change="saveGlobalSettings()" class="hb-field font-bold shrink-0">
-                  <option value="AUTO">{{ t('set_builder_auto_opt') }}</option>
-                  <option v-for="lw in builderWorkersList" :key="lw.worker_name" :value="lw.worker_name">{{ lw.worker_name }} ({{ lw.is_online ? 'Online' : 'Offline' }} — {{ lw.telemetry?.cores || '?' }}t)</option>
-                </select>
-              </div>
-              <div v-if="state.binary_builder?.has_arm_workers" class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-slate-800 pt-2.5">
-                <div class="font-bold text-slate-200">Linux ARM64 Builder Worker: <strong class="text-emerald-400 font-mono ml-1">{{ state.binary_builder?.active_arm_worker || 'None' }}</strong></div>
-                <div class="text-slate-400">{{ t('set_arm_builder_note') }}</div>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <button type="button" v-for="tc in toolUpdateCards" :key="tc.target"
-                      @click="startBinaryBuild([tc.target], false)"
-                      :disabled="isBuildRunning"
-                      :title="t('set_tool_click_hint')"
-                      :class="(tc.isMissing && !isBuildRunning) ? 'bg-rose-950/60 border-rose-500 hover:bg-rose-900/70' : (tc.isUpdating || (tc.isMissing && isBuildRunning) ? 'bg-sky-950/60 border-sky-400 ring-1 ring-sky-400/50' : (tc.hasUpdate ? 'bg-amber-950/60 border-amber-400 hover:bg-amber-900/70 ring-1 ring-amber-400/50' : 'bg-slate-950/90 border-slate-800 hover:border-sky-500/70 hover:bg-slate-900'))"
-                      class="border rounded-xl p-3 text-left flex flex-col justify-between gap-2 transition disabled:opacity-70 cursor-pointer group">
-                <div class="flex items-center justify-between gap-1.5 w-full">
-                  <span class="font-black text-sm text-white group-hover:text-sky-300 transition">{{ tc.title }}</span>
-                  <span v-if="tc.isUpdating || (tc.isMissing && isBuildRunning)" class="bg-sky-500 text-slate-950 font-mono font-black text-[10px] px-2 py-0.5 rounded hb-sync-pulse">⚙️ {{ t('set_tool_preparing') }}</span>
-                  <span v-else-if="tc.isMissing" class="bg-rose-600 text-white font-mono font-black text-[10px] px-2 py-0.5 rounded hb-sync-pulse">{{ t('set_tool_missing') }}</span>
-                  <span v-else-if="tc.hasUpdate" class="bg-violet-600 text-white font-mono font-black text-[10px] px-2 py-0.5 rounded hb-sync-pulse">{{ t('set_tool_update_avail') }} v{{ tc.onlineVer }}</span>
-                  <span v-else class="bg-emerald-950 border border-emerald-700 text-emerald-300 font-mono font-bold text-[10px] px-2 py-0.5 rounded">{{ t('set_tool_uptodate') }}</span>
+            <!-- AKTIVNÍ SADA -->
+            <div class="hb-well p-3.5 space-y-2 text-xs">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="font-bold text-slate-200 flex items-center gap-2 flex-wrap">
+                  <span>{{ t('ts_active_lbl') }}</span>
+                  <strong v-if="state.toolset?.active" class="font-mono text-emerald-300 text-sm">{{ state.toolset.active.set }}</strong>
+                  <strong v-else class="text-amber-300">{{ t('ts_none') }}</strong>
+                  <span v-if="state.toolset?.active" :class="state.toolset.active.unverified ? 'bg-amber-950 border-amber-600 text-amber-200' : 'bg-slate-900 border-slate-700 text-slate-300'" class="border text-[10px] font-bold px-2 py-0.5 rounded">{{ toolsetSourceLabel() }}</span>
                 </div>
-                <div class="text-[11px] text-slate-400 leading-snug">{{ tc.desc }}</div>
-                <div class="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800/80 font-mono text-[11px] w-full">
-                  <span class="text-slate-300">{{ t('set_installed_lbl') }} <strong :class="(tc.isMissing && !isBuildRunning) ? 'text-rose-400' : (tc.isMissing && isBuildRunning ? 'text-sky-300' : 'text-emerald-300')">{{ tc.installedVer ? ('v' + tc.installedVer) : (isBuildRunning ? '⚙...' : '-') }}</strong><span v-if="tc.hasArm" class="text-cyan-300"> · ARM64 <strong>{{ tc.armVer ? ('v' + tc.armVer) : (isBuildRunning ? '⚙...' : '-') }}</strong></span></span>
-                  <span class="text-slate-400">{{ t('set_available_lbl') }} <strong :class="tc.hasUpdate ? 'text-violet-300 font-black' : 'text-sky-300'">{{ tc.onlineVer ? ('v' + tc.onlineVer) : '?' }}</strong></span>
+                <a v-if="state.toolset?.active?.url" :href="state.toolset.active.url" target="_blank" rel="noopener" class="text-sky-400 hover:text-sky-300 underline-offset-2 hover:underline">{{ t('ts_release_link') }}</a>
+              </div>
+              <div v-if="state.toolset?.active" class="font-mono text-slate-300">{{ toolsetVersionsText(state.toolset.active) }}</div>
+              <div class="text-slate-400 leading-relaxed">{{ state.toolset?.channel === 'dev' ? t('ts_channel_dev') : t('ts_channel_latest', state.toolset?.image_set?.set || '?') }}</div>
+              <div v-if="state.toolset?.channel === 'dev' && state.toolset?.checked_at" class="text-slate-500">{{ t('ts_last_check', formatDateTime(state.toolset.checked_at * 1000)) }}<span v-if="state.toolset?.newest"> · {{ t('ts_newest_lbl') }} <span class="font-mono">{{ state.toolset.newest.set }}</span></span></div>
+              <div v-if="state.toolset?.check_error" class="text-amber-300 break-words">{{ t('ts_check_failed_lbl') }} {{ state.toolset.check_error }}</div>
+            </div>
+
+            <!-- PRŮBĚH / CHYBA -->
+            <div v-if="state.toolset?.busy && state.toolset?.phase !== 'check'" class="hb-well p-3.5 space-y-2 text-xs border-sky-700">
+              <div class="flex items-center justify-between gap-2 font-bold text-sky-200">
+                <span>{{ state.toolset.phase === 'download' ? t('ts_phase_download', state.toolset.busy_set, toolsetPlatformLabel(state.toolset.platform)) : t('ts_phase_install', state.toolset.busy_set, toolsetPlatformLabel(state.toolset.platform)) }}</span>
+                <span class="font-mono">{{ toolsetProgressPct }} %</span>
+              </div>
+              <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden"><div class="h-full bg-sky-500 rounded-full transition-all duration-500" :style="{ width: toolsetProgressPct + '%' }"></div></div>
+              <div v-if="state.toolset.phase === 'download' && state.toolset.total > 0" class="font-mono text-slate-400">{{ formatBytes(state.toolset.done) }} / {{ formatBytes(state.toolset.total) }}</div>
+            </div>
+            <div v-else-if="state.toolset?.busy" class="text-xs text-slate-400 flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-sky-400 animate-ping"></span><span>{{ t('ts_phase_check') }}</span></div>
+            <div v-if="state.toolset?.error && !state.toolset?.busy" class="hb-well p-3.5 space-y-2 text-xs border-rose-700">
+              <div class="font-bold text-rose-300">{{ t('ts_error_hdr') }}</div>
+              <div class="text-rose-200 break-words">{{ state.toolset.error }}</div>
+              <div class="text-slate-400">{{ t('ts_error_hint', state.toolset.next_attempt_at ? formatDateTime(state.toolset.next_attempt_at * 1000) : '-') }}</div>
+              <button type="button" @click="toolsetRetry()" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold px-3 py-1.5 rounded-lg transition cursor-pointer">{{ t('ts_retry_btn') }}</button>
+            </div>
+
+            <!-- NOVÁ SADA / PŘIPNUTÁ SADA -->
+            <div v-if="state.toolset?.pinned" class="hb-well p-3.5 space-y-2 text-xs border-amber-700">
+              <div class="font-bold text-amber-200">{{ t('ts_pinned_hdr') }}</div>
+              <div class="text-slate-300 leading-relaxed">{{ t('ts_pinned_desc') }}</div>
+              <button type="button" @click="toolsetUnpin()" class="bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-black px-3 py-1.5 rounded-lg transition cursor-pointer">{{ t('ts_unpin_btn') }}</button>
+            </div>
+            <div v-else-if="state.toolset?.update_available" class="hb-well p-3.5 space-y-2 text-xs border-violet-600">
+              <div class="font-bold text-violet-200">{{ t('ts_update_hdr', state.toolset.newest?.set || '') }}</div>
+              <div class="font-mono text-slate-300">{{ toolsetVersionsText(state.toolset.newest) }}</div>
+              <div class="text-slate-400 leading-relaxed">{{ t('ts_update_desc') }}</div>
+              <button type="button" @click="toolsetSwitch()" :disabled="state.toolset?.busy" class="bg-violet-600 hover:bg-violet-500 text-white font-black px-3 py-1.5 rounded-lg transition cursor-pointer disabled:opacity-50">{{ t('ts_switch_btn') }}</button>
+            </div>
+
+            <!-- PLATFORMY -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div v-for="pk in ['linux', 'linux_arm64', 'windows']" :key="'tsp-' + pk" class="border rounded-xl p-3 space-y-1.5" :class="state.toolset?.platforms?.[pk]?.needed ? 'bg-slate-950/90 border-slate-700' : 'bg-slate-950/50 border-slate-800 opacity-70'">
+                <div class="flex items-center justify-between gap-1.5">
+                  <span class="font-black text-sm text-white">{{ toolsetPlatformLabel(pk) }}</span>
+                  <span :class="toolsetPlatformBadge(pk).cls" class="border font-mono font-bold text-[10px] px-2 py-0.5 rounded">{{ toolsetPlatformBadge(pk).text }}</span>
                 </div>
-              </button>
+                <div class="text-slate-400">{{ state.toolset?.platforms?.[pk]?.needed ? t('ts_pl_needed') : t('ts_pl_not_needed_desc') }}</div>
+                <div v-if="state.toolset?.platforms?.[pk]?.set" class="font-mono text-slate-300">{{ state.toolset.platforms[pk].set }}<span v-if="!state.toolset.platforms[pk].verified" class="text-amber-300"> · {{ t('ts_src_unverified') }}</span></div>
+              </div>
             </div>
 
-            <div class="space-y-2 text-xs pt-1">
-              <button type="button" @click="handleMainBuildBtn()"
-                      :disabled="isBuildRunning"
-                      :class="[mainBuildButtonState.cls, isBuildRunning ? 'pointer-events-none opacity-75 cursor-not-allowed' : 'cursor-pointer']"
-                      class="w-full font-bold py-2.5 px-4 rounded-xl shadow transition flex items-center justify-center gap-2">
-                <span class="ico-box" v-html="ico(mainBuildButtonState.icon, 'w-5 h-5')"></span>
-                <span>{{ mainBuildButtonState.text }}</span>
-              </button>
-            </div>
-
-            <button type="button" role="switch" :aria-checked="Boolean(state.settings.auto_update_binaries)" @click="state.settings.auto_update_binaries = !state.settings.auto_update_binaries; saveGlobalSettings()" class="w-full text-left hb-well p-3.5 flex items-start gap-3 cursor-pointer border-sky-900/60">
+            <button v-if="state.toolset?.channel === 'dev'" type="button" role="switch" :aria-checked="Boolean(state.settings.auto_update_binaries)" @click="state.settings.auto_update_binaries = !state.settings.auto_update_binaries; saveGlobalSettings()" class="w-full text-left hb-well p-3.5 flex items-start gap-3 cursor-pointer border-sky-900/60">
               <div :class="state.settings.auto_update_binaries ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="state.settings.auto_update_binaries ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
               <div>
                 <div class="text-xs sm:text-sm font-bold text-slate-100">{{ t('set_autoupdate_bins') }}</div>
@@ -2564,53 +2561,36 @@ Core UI Architecture:
               </div>
             </button>
 
-            <!-- ČISTĚ ODDĚLENÁ ČÁST: RUČNÍ NAHRÁNÍ BINÁRKY & VYNUCENÁ PŘEINSTALACE -->
-            <div class="pt-4 border-t border-slate-800 space-y-4">
-              <div class="text-xs font-black uppercase tracking-wider text-slate-400">{{ t('set_manual_reinstall_title') }}</div>
-
-              <button type="button" role="switch" :aria-checked="Boolean(state.settings.auto_build_on_first_run)" @click="state.settings.auto_build_on_first_run = !state.settings.auto_build_on_first_run; saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer">
-                <div :class="state.settings.auto_build_on_first_run ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm mt-0.5"><div :class="state.settings.auto_build_on_first_run ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
-                <div class="text-xs font-bold text-slate-200">{{ t('set_autobuild_first') }}</div>
-              </button>
-
-              <!-- Ruční nahrání nástroje = nouzová cesta, proto ve výchozím stavu sbalené („Pokročilé“) -->
-              <details class="hb-well text-xs border-slate-800 group">
-                <summary class="p-3.5 cursor-pointer select-none font-bold text-slate-300 hover:text-white flex items-center gap-2 list-none [&::-webkit-details-marker]:hidden">
-                  <span class="ico-box text-slate-400 transition-transform group-open:rotate-90" v-html="ico('chevron-right', 'w-4 h-4')"></span>
-                  <span>{{ t('set_manual_upload_adv') }}</span>
-                </summary>
-              <div class="px-3.5 pb-3.5 space-y-3">
-                <div class="font-bold text-sky-300">{{ t('set_manual_upload_title') }}</div>
-                <div class="text-slate-400 leading-relaxed">{{ t('set_manual_upload_desc') }}</div>
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <select name="manual_upload_os" :aria-label="t('aria_upload_os')" v-model="manualUploadOs" class="hb-field font-bold">
-                    <option value="linux">Linux (staticx / x64)</option>
-                    <option value="linux_arm64">Linux ARM64 (aarch64)</option>
-                    <option value="windows">Windows (x64 .exe/.dll)</option>
-                  </select>
-                  <select name="manual_upload_tool" :aria-label="t('aria_upload_tool')" v-model="manualUploadTool" class="hb-field font-bold">
-                    <option value="hbcli">HandBrakeCLI</option>
-                    <option value="ffmpeg">FFmpeg</option>
-                    <option value="ffprobe">FFprobe</option>
-                    <option value="mkvmerge">mkvmerge</option>
-                    <option value="mkvpropedit">mkvpropedit</option>
-                    <option value="7z">7-Zip (7zz / 7z.exe)</option>
-                    <option v-if="manualUploadOs === 'windows'" value="7z_dll">7z.dll (Windows)</option>
-                  </select>
-                  <input type="text" name="manual_upload_version" :aria-label="t('aria_upload_version')" v-model="manualUploadVersion" :placeholder="t('set_ver_opt_ph')" class="hb-field font-mono">
+            <!-- POKROČILÉ: RUČNÍ NAHRÁNÍ SADY (BEZ INTERNETU) A NOVÉ STAŽENÍ -->
+            <details class="hb-well text-xs border-slate-800 group">
+              <summary class="p-3.5 cursor-pointer select-none font-bold text-slate-300 hover:text-white flex items-center gap-2 list-none [&::-webkit-details-marker]:hidden">
+                <span class="ico-box text-slate-400 transition-transform group-open:rotate-90" v-html="ico('chevron-right', 'w-4 h-4')"></span>
+                <span>{{ t('set_manual_upload_adv') }}</span>
+              </summary>
+              <div class="px-3.5 pb-3.5 space-y-4">
+                <div class="space-y-2">
+                  <div class="font-bold text-sky-300">{{ t('ts_upload_title') }}</div>
+                  <div class="text-slate-400 leading-relaxed">{{ t('ts_upload_desc') }}</div>
+                  <a :href="state.toolset?.repo_url || '#'" target="_blank" rel="noopener" class="inline-block text-sky-400 hover:text-sky-300 underline-offset-2 hover:underline">{{ t('ts_releases_link') }}</a>
+                  <label class="w-full bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 py-2 px-3 rounded-lg flex items-center gap-2 cursor-pointer transition">
+                    <span class="ico-box text-slate-400" v-html="ico('doc', 'w-4 h-4')"></span>
+                    <span class="truncate">{{ toolsetUploadJson ? toolsetUploadJson.name : t('ts_upload_json_btn') }}</span>
+                    <input type="file" name="toolset_tools_json" accept=".json,application/json" :aria-label="t('ts_upload_json_btn')" @change="pickToolsetJson" class="hidden">
+                  </label>
+                  <label class="w-full bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold py-2 px-3 rounded-lg flex items-center justify-center gap-2 cursor-pointer transition">
+                    <span class="ico-box text-sky-400" v-html="ico('upload', 'w-4 h-4')"></span>
+                    <span>{{ isUploadingToolset ? t('set_uploading_btn') : t('ts_upload_btn') }}</span>
+                    <input type="file" name="toolset_archive" accept=".xz,.zip" :aria-label="t('ts_upload_btn')" @change="uploadToolsetArchive" :disabled="isUploadingToolset" class="hidden">
+                  </label>
                 </div>
-                <label class="w-full bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold py-2 px-3 rounded-lg flex items-center justify-center gap-2 cursor-pointer transition">
-                  <span class="ico-box text-sky-400" v-html="ico('upload', 'w-4 h-4')"></span>
-                  <span>{{ isUploadingCustomBinary ? t('set_uploading_btn') : t('set_select_upload_btn') }}</span>
-                  <input type="file" name="manual_binary_file" :aria-label="t('aria_upload_binary_file')" @change="uploadCustomBinary" :disabled="isUploadingCustomBinary" class="hidden">
-                </label>
+                <div class="space-y-2 pt-3 border-t border-slate-800">
+                  <div class="text-slate-400 leading-relaxed">{{ t('ts_reinstall_desc') }}</div>
+                  <button type="button" @click="toolsetReinstall()" :disabled="state.toolset?.busy || !state.toolset?.active" :class="confirmingForceReinstall ? 'bg-rose-600 hover:bg-rose-500 text-white hb-sync-pulse' : 'bg-amber-500/90 hover:bg-amber-400 text-slate-950'" class="w-full disabled:opacity-40 font-black text-xs py-2.5 px-4 rounded-xl shadow transition flex items-center justify-center gap-2 cursor-pointer">
+                    <span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span>{{ confirmingForceReinstall ? t('ts_reinstall_confirm') : t('ts_reinstall_btn') }}</span>
+                  </button>
+                </div>
               </div>
-              </details>
-
-              <button type="button" @click="triggerForceReinstallAll()" :disabled="isBuildRunning" :class="confirmingForceReinstall ? 'bg-rose-600 hover:bg-rose-500 text-white hb-sync-pulse' : 'bg-amber-500/90 hover:bg-amber-400 text-slate-950'" class="w-full disabled:opacity-40 font-black text-xs py-2.5 px-4 rounded-xl shadow transition flex items-center justify-center gap-2 cursor-pointer">
-                <span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span>{{ confirmingForceReinstall ? t('set_build_fresh_confirm') : t('set_build_fresh') }}</span>
-              </button>
-            </div>
+            </details>
           </div>
 
           <!-- SEKCE: ZABEZPEČENÍ (krok 1: přihlášení do webu; workery se připojují dál bez hesla) -->
@@ -3080,9 +3060,9 @@ Core UI Architecture:
             <svg v-else-if="workerPendingBinaries(w).length > 0" class="w-3.5 h-3.5 text-sky-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m0 0-6-6m6 6 6-6"/></svg>
             <span v-if="hasStorageIssue(w)" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded shrink-0">Relay</span>
             <span v-if="w.held_disk_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">! Disk ({{ w.held_disk_jobs_count }}×)</span>
-            <span v-if="workerMissingTools(w).length > 0 && !isBuildRunning" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
-            <span v-else-if="workerMissingTools(w).length > 0 && isBuildRunning" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">⚙️ Build...</span>
-            <span v-if="state.settings?.smart_premux && !isWorkerPremuxReady(w) && !isBuildRunning" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
+            <span v-if="workerMissingTools(w).length > 0 && !workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
+            <span v-else-if="workerMissingTools(w).length > 0 && workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">⬇ Tools</span>
+            <span v-if="state.settings?.smart_premux && !isWorkerPremuxReady(w) && !workerToolsComing(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
             <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse flex items-center gap-1 shrink-0"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span>({{ w.active_jobs_count }}×)</span>
             <span v-else-if="!w.is_enabled || state.maintenance_mode" class="text-[10px] text-amber-200 hb-sync-pulse shrink-0">({{ t('paused_short') }})</span>
           </div>
@@ -3139,35 +3119,7 @@ Core UI Architecture:
         <button type="button" @click="inspectModal.open = false" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1">✕</button>
       </div>
 
-      <div v-if="inspectModal.data?.is_system_build" class="space-y-4 text-xs">
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('status_lbl') }}</div><div class="font-bold text-amber-400 mt-0.5">{{ inspectModal.data.job.status }} ({{ inspectModal.data.job.progress }}%)</div></div>
-          <div class="hb-well p-2.5"><div class="text-slate-400">Linux Builder Worker</div><div class="font-bold text-cyan-300 mt-0.5">{{ inspectModal.data.job.worker_name || state.binary_builder?.assigned_worker || 'AUTO' }}</div></div>
-          <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('modal_elapsed') }}</div><div class="font-mono font-bold text-emerald-300 mt-0.5">{{ formatSecondsHMS(inspectModal.data.job.elapsed_sec) }}</div></div>
-        </div>
-
-        <div class="space-y-1.5">
-          <div class="font-bold text-slate-300 uppercase">{{ t('modal_checklist_hdr') }}</div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono">
-            <div v-for="step in (state.binary_builder?.checklist || inspectModal.data.checklist || [])" :key="step.id"
-                 :class="step.status === 'done' ? 'bg-emerald-950/60 border-emerald-700 text-emerald-200' : (step.status === 'running' ? 'bg-amber-950/70 border-amber-500 text-amber-200' : 'hb-well text-slate-400')"
-                 class="border rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-              <span>{{ step.status === 'done' ? '✓' : (step.status === 'running' ? '⚙' : '○') }} {{ step.label }}</span>
-              <span v-if="step.detail" class="text-[10px] text-sky-300">{{ step.detail }}</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="space-y-1.5">
-          <div class="font-bold text-slate-300 uppercase">{{ t('modal_console_hdr') }}</div>
-          <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5 font-mono text-[11px] text-sky-300 max-h-64 overflow-y-auto space-y-1">
-            <div v-for="(ln, lIdx) in (state.binary_builder?.console_lines || inspectModal.data.console_lines || [])" :key="lIdx">{{ ln }}</div>
-            <div v-if="!(state.binary_builder?.console_lines?.length)" class="text-slate-500 italic">...</div>
-          </div>
-        </div>
-      </div>
-
-      <div v-else-if="inspectModal.data" class="space-y-3 text-xs">
+      <div v-if="inspectModal.data" class="space-y-3 text-xs">
         <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
           <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('status_lbl') }}</div><div class="font-bold text-white mt-0.5">{{ statusLabel(inspectModal.data.job.status) }}</div></div>
           <div class="hb-well p-2.5"><div class="text-slate-400">Worker</div><div class="font-bold text-cyan-300 mt-0.5">{{ inspectModal.data.job.worker_name || '-' }}</div></div>
@@ -4328,7 +4280,7 @@ Core UI Architecture:
               class="relative flex flex-col items-center justify-center gap-0.5 min-h-[56px] cursor-pointer">
         <span class="ico-box" v-html="ico('dots', 'w-6 h-6')"></span>
         <span class="text-[10px] font-bold uppercase tracking-wide leading-none">{{ t('mobile_more_btn') }}</span>
-        <span v-if="mobileMoreItems.some(m => (m.badgeText || m.iconCls) && m.id === 'settings')" :class="isBuildRunning ? 'bg-sky-400 hb-sync-pulse' : 'bg-violet-400'" class="absolute top-1.5 left-1/2 ml-2 w-2 h-2 rounded-full"></span>
+        <span v-if="mobileMoreItems.some(m => (m.badgeText || m.iconCls) && m.id === 'settings')" :class="toolsetDownloading ? 'bg-sky-400 hb-sync-pulse' : 'bg-violet-400'" class="absolute top-1.5 left-1/2 ml-2 w-2 h-2 rounded-full"></span>
       </button>
     </div>
   </nav>

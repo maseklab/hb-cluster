@@ -112,7 +112,7 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 | Část | Běží na | Poznámka |
 |---|---|---|
 | **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. |
-| **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Sestavuje statické HandBrakeCLI / FFmpeg pro celý cluster; ARM worker sestavuje nástroje pro ARM workery. Viz [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
+| **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Kódovací nástroje dostává od Manageru (sada nástrojů sestavená GitHub Actions). Viz [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
 | **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. Převod na grafické kartě (beta): NVIDIA, Intel, AMD. |
 | **Prohlížeč** | Aktuální Chrome, Edge, Firefox, Safari – počítač i mobil | Jde nainstalovat jako aplikace (PWA). |
 
@@ -126,7 +126,7 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 ## Soukromí
 
-HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHubu (kontrola aktualizací, Docker obrazy) a k oficiálním zdrojům kódovacích nástrojů (HandBrake, FFmpeg, MKVToolNix, 7-Zip), když je sestavuje nebo aktualizuje. Workery komunikují jen s vaším Managerem; Windows worker navíc doinstaluje Python z wingetu nebo python.org, pokud chybí.
+HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHubu (kontrola aktualizací, Docker obrazy, sady s kódovacími nástroji). Workery komunikují jen s vaším Managerem; Windows worker navíc doinstaluje Python z wingetu nebo python.org, pokud chybí.
 
 ## Plánovaný vývoj
 
@@ -151,10 +151,10 @@ Našli jste chybu nebo máte nápad? Založte [issue](https://github.com/masekla
 
 Software je poskytován **„tak, jak je“**, bez jakékoli záruky. Používáte ho na vlastní riziko; před smazáním originálů vždy zkontrolujte převedené soubory. Autor neodpovídá za ztrátu dat, poškozené soubory ani opotřebení hardwaru při dlouhé a vysoké zátěži.
 
-HB Cluster je samostatný nástroj pro řízení převodů. Stahuje nebo sestavuje neupravené nástroje třetích stran z jejich oficiálních zdrojů; zůstávají majetkem svých autorů a řídí se vlastními licencemi:
+HB Cluster je samostatný nástroj pro řízení převodů. Kódovací nástroje třetích stran sestavuje z jejich neupravených oficiálních zdrojů GitHub Actions v tomto repozitáři a vydává je jako sady nástrojů (vydání `tools-…` i s kompletními zdrojovými kódy); Manager si je stahuje odtud. Zůstávají majetkem svých autorů a řídí se vlastními licencemi:
 
 - [HandBrake / HandBrakeCLI](https://handbrake.fr/) – GPL-2.0
-- [FFmpeg / FFprobe](https://ffmpeg.org/) – LGPL-2.1+ / GPL-2.0+ (statická sestavení)
+- [FFmpeg / FFprobe](https://ffmpeg.org/) – LGPL-2.1+ (vlastní sestavení bez částí pod GPL)
 - [MKVToolNix](https://mkvtoolnix.download/) (`mkvmerge`, `mkvpropedit`) – GPL-2.0
 - [7-Zip](https://www.7-zip.org/) (`7z`, `7zz`) – LGPL-2.1+ / BSD-3-Clause
 - Webové rozhraní: [Vue.js](https://vuejs.org/), [SortableJS](https://sortablejs.github.io/Sortable/), [Tailwind CSS](https://tailwindcss.com/) – MIT

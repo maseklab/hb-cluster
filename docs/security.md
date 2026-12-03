@@ -27,7 +27,7 @@ Every worker creates its own random key on first start (`worker_identity.json`) 
 - **Approve automatically for 15 min** – handy when adding several machines.
 - A Windows worker from **+ Add Worker** can be **pre-approved for 1 hour**; the download link and install command are valid for 1 hour as well.
 - Updates stay available to every worker, so even an older worker can update itself.
-- A worker can upload built tools only while it runs the system build assigned to it, and only the tools of that build. A manual upload in **Settings → Tools → Advanced** is then available only after signing in.
+- Workers cannot upload tools at all. The Manager takes the encoding tools only from tool sets on GitHub (SHA-256 of every file checked) or from a manual upload in **Settings → Tools → Advanced**, which is available only after signing in.
 
 ## Workers stay with their Manager
 

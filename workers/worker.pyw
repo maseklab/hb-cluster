@@ -2030,15 +2030,15 @@ MARKER_7Z_MANAGER = os.path.join(BIN_DIR, ".7z_from_manager")
 MARKER_7Z_DLL_MANAGER = os.path.join(BIN_DIR, ".7z_dll_from_manager")
 MARKER_LAUNCHER_MANAGER = os.path.join(BIN_DIR, ".launcher_from_manager")
 
-HANDBRAKE_CLI = "HandBrakeCLI.exe"
-FFMPEG_CLI = "ffmpeg.exe"
-FFPROBE_CLI = "ffprobe.exe"
+HANDBRAKE_CLI = LOCAL_HB_EXE
+FFMPEG_CLI = None
+FFPROBE_CLI = None
 MKVPROPEDIT_CLI = None
 MKVMERGE_CLI = None
 SEVENZIP_CLI = None
 
-HB_BINARY_SOURCE = "Manager (bin/)"
-FFMPEG_BINARY_SOURCE = "Manager (bin/)"
+HB_BINARY_SOURCE = "MISSING!"
+FFMPEG_BINARY_SOURCE = "MISSING!"
 
 _bin_probe_cache = {}
 log_file_lock = threading.Lock()
@@ -3124,48 +3124,17 @@ def sync_and_resolve_binaries(server_url=None, allow_download=False, allow_hb_up
                             if log_fn:
                                 log_fn(wc.T('w_cannot_download_manager', lbl, e))
 
-        if os.path.isfile(LOCAL_HB_EXE):
-            HANDBRAKE_CLI = LOCAL_HB_EXE
-            HB_BINARY_SOURCE = "Manager (bin/)"
-        else:
-            shb = shutil.which("HandBrakeCLI.exe") or shutil.which("HandBrakeCLI")
-            HANDBRAKE_CLI = shb if shb else "HandBrakeCLI.exe"
-            HB_BINARY_SOURCE = "System (PATH)" if shb else "MISSING!"
-
-        if os.path.isfile(LOCAL_FFMPEG_EXE):
-            FFMPEG_CLI = LOCAL_FFMPEG_EXE
-            FFMPEG_BINARY_SOURCE = "Manager (bin/)"
-        else:
-            sff = shutil.which("ffmpeg.exe") or shutil.which("ffmpeg")
-            FFMPEG_CLI = sff if sff else None
-            FFMPEG_BINARY_SOURCE = "System (PATH)" if sff else "MISSING!"
-
-        FFPROBE_CLI = LOCAL_FFPROBE_EXE if os.path.isfile(LOCAL_FFPROBE_EXE) else (shutil.which("ffprobe.exe") or shutil.which("ffprobe"))
-
-        if os.path.isfile(LOCAL_MKVPROPEDIT_EXE):
-            MKVPROPEDIT_CLI = LOCAL_MKVPROPEDIT_EXE
-        else:
-            smp = shutil.which("mkvpropedit.exe") or shutil.which("mkvpropedit")
-            dmp = r"C:\Program Files\MKVToolNix\mkvpropedit.exe"
-            MKVPROPEDIT_CLI = smp if smp else (dmp if os.path.isfile(dmp) else None)
-
-        if os.path.isfile(LOCAL_MKVMERGE_EXE):
-            MKVMERGE_CLI = LOCAL_MKVMERGE_EXE
-        else:
-            smm = shutil.which("mkvmerge.exe") or shutil.which("mkvmerge")
-            dmm = r"C:\Program Files\MKVToolNix\mkvmerge.exe"
-            MKVMERGE_CLI = smm if smm else (dmm if os.path.isfile(dmm) else None)
-
-        d7z = r"C:\Program Files\7-Zip\7z.exe"
-        if os.path.isfile(LOCAL_7Z_EXE) and os.path.isfile(LOCAL_7Z_DLL):
-            SEVENZIP_CLI = LOCAL_7Z_EXE
-        elif os.path.isfile(d7z):
-            SEVENZIP_CLI = d7z
-        elif os.path.isfile(LOCAL_7Z_EXE):
-            SEVENZIP_CLI = LOCAL_7Z_EXE
-        else:
-            SEVENZIP_CLI = shutil.which("7z.exe") or shutil.which("7za.exe") or shutil.which("7z")
-
+        # Jen nástroje ze sady od Manageru (2.15): HandBrake, FFmpeg, MKVToolNix ani 7-Zip nainstalované v systému
+        # (PATH, Program Files) se nepoužijí – celý cluster převádí stejnými verzemi. Dokud je worker nemá, Manager
+        # mu nedá žádný film (worker_waits_for_tools).
+        HANDBRAKE_CLI = LOCAL_HB_EXE
+        HB_BINARY_SOURCE = "Manager (bin/)" if os.path.isfile(LOCAL_HB_EXE) else "MISSING!"
+        FFMPEG_CLI = LOCAL_FFMPEG_EXE if os.path.isfile(LOCAL_FFMPEG_EXE) else None
+        FFMPEG_BINARY_SOURCE = "Manager (bin/)" if FFMPEG_CLI else "MISSING!"
+        FFPROBE_CLI = LOCAL_FFPROBE_EXE if os.path.isfile(LOCAL_FFPROBE_EXE) else None
+        MKVPROPEDIT_CLI = LOCAL_MKVPROPEDIT_EXE if os.path.isfile(LOCAL_MKVPROPEDIT_EXE) else None
+        MKVMERGE_CLI = LOCAL_MKVMERGE_EXE if os.path.isfile(LOCAL_MKVMERGE_EXE) else None
+        SEVENZIP_CLI = LOCAL_7Z_EXE if (os.path.isfile(LOCAL_7Z_EXE) and os.path.isfile(LOCAL_7Z_DLL)) else None
         return HANDBRAKE_CLI
 
 def _kofi_bezier_pts(p0, p1, p2, p3, steps: int = 20):
@@ -6008,16 +5977,16 @@ class HandBrakeWorkerApp:
         hb_ver = "MISSING"
         x265_ver = "N/A"
         hb_bin = sync_and_resolve_binaries(self.config.get("server_url"), allow_download=False)
-        hb_res = hb_bin if (hb_bin and os.path.isfile(hb_bin)) else shutil.which(hb_bin or "HandBrakeCLI.exe")
+        hb_res = hb_bin if (hb_bin and os.path.isfile(hb_bin)) else None
         if hb_res:
             hb_ver = probe_win_binary_version(hb_res, "--version", r"HandBrake\s+([\d\.]+)", "OK")
             x265_ver = wc.extract_x265_version(hb_res) or ("4.1" if hb_ver.startswith(("1.9", "1.10", "1.11", "1.12")) else ("4.0" if hb_ver.startswith("1.8") else "3.5"))
 
-        ff_res = FFMPEG_CLI if (FFMPEG_CLI and os.path.isfile(FFMPEG_CLI)) else shutil.which(FFMPEG_CLI or "ffmpeg.exe")
-        fp_res = FFPROBE_CLI if (FFPROBE_CLI and os.path.isfile(FFPROBE_CLI)) else shutil.which(FFPROBE_CLI or "ffprobe.exe")
-        mp_res = MKVPROPEDIT_CLI if (MKVPROPEDIT_CLI and os.path.isfile(MKVPROPEDIT_CLI)) else shutil.which(MKVPROPEDIT_CLI or "mkvpropedit.exe")
-        mm_res = MKVMERGE_CLI if (MKVMERGE_CLI and os.path.isfile(MKVMERGE_CLI)) else shutil.which(MKVMERGE_CLI or "mkvmerge.exe")
-        sz_res = SEVENZIP_CLI if (SEVENZIP_CLI and os.path.isfile(SEVENZIP_CLI)) else shutil.which(SEVENZIP_CLI or "7z.exe")
+        ff_res = FFMPEG_CLI if (FFMPEG_CLI and os.path.isfile(FFMPEG_CLI)) else None
+        fp_res = FFPROBE_CLI if (FFPROBE_CLI and os.path.isfile(FFPROBE_CLI)) else None
+        mp_res = MKVPROPEDIT_CLI if (MKVPROPEDIT_CLI and os.path.isfile(MKVPROPEDIT_CLI)) else None
+        mm_res = MKVMERGE_CLI if (MKVMERGE_CLI and os.path.isfile(MKVMERGE_CLI)) else None
+        sz_res = SEVENZIP_CLI if (SEVENZIP_CLI and os.path.isfile(SEVENZIP_CLI)) else None
 
         ff_ok = bool(ff_res)
         fp_ok = bool(fp_res)
@@ -7523,7 +7492,7 @@ class HandBrakeWorkerApp:
             return bool(jd and jd.get("user_paused"))
 
     def extract_iso_playlist_for_premux(self, job_id: int, iso_path: str, mpls_name: str, job_temp_dir: str, expected_bytes: int = 0, orig_display_name: str = ""):
-        sz_b = SEVENZIP_CLI or shutil.which("7z.exe") or shutil.which("7za.exe") or shutil.which("7z")
+        sz_b = SEVENZIP_CLI
         if not sz_b or not mpls_name:
             return "", 0, []
 
@@ -7683,7 +7652,7 @@ class HandBrakeWorkerApp:
         return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog)
 
     def run_local_mkvmerge_premux(self, job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, orig_display_name: str = "", job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
-        mm_b = MKVMERGE_CLI or shutil.which("mkvmerge.exe") or shutil.which("mkvmerge")
+        mm_b = MKVMERGE_CLI
         if not mm_b:
             return ""
 
@@ -8718,8 +8687,7 @@ class HandBrakeWorkerApp:
                     )
 
                 s_rem, s_stat, lpcm_c = 0, "OK", 0
-                ff_p = FFMPEG_CLI or shutil.which("ffmpeg")
-                fp_p = FFPROBE_CLI or shutil.which("ffprobe")
+                ff_p, fp_p = FFMPEG_CLI, FFPROBE_CLI
                 is_mkv_output = w_dest.lower().endswith(".mkv")
 
                 if is_mkv_output and ff_p and fp_p:

@@ -20,10 +20,6 @@ import datetime
 import threading
 import subprocess
 import tempfile
-import urllib.parse
-import urllib.request
-import zipfile
-import requests
 from collections import deque, OrderedDict
 from sqlalchemy import text, func, Column, Integer, BigInteger, Float, String, Boolean, DateTime
 from sqlalchemy.orm import defer
@@ -44,6 +40,7 @@ def is_safe_version_string(val) -> bool:
     return bool(s and SAFE_VERSION_RE.match(s))
 
 import models
+import toolsets  # sady nástrojů z GitHubu (2.15)
 from database import engine, SessionLocal, DATA_DIR, set_tx_immediate, run_sqlite_pragma
 
 _WORKERS_DIR_FOR_IMPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers")
@@ -52,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.5"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -391,9 +388,7 @@ class AppState:
     ineffective_action = "both"
     ineffective_prefix = "[HIGHER_BITRATE]_"
     ineffective_subfolder = "_HIGHER_BITRATE_THAN_SOURCE"
-    preferred_builder_worker = "AUTO"
-    auto_build_on_first_run = True
-    auto_update_binaries = True
+    auto_update_binaries = True   # kanál dev: přecházet na novou sadu nástrojů z GitHubu automaticky (2.15)
     auto_update_cluster = True
     default_staging_mode = "Všechny formáty"
     default_power_mode = "AUTO"
@@ -824,6 +819,21 @@ def init_database_and_migrations():
         ensure_jobs_ids_never_reused()
     except Exception as e:
         logger.error(f"Job table conversion (never reuse job numbers) failed: {e}")
+    try:
+        purge_system_build_jobs()
+    except Exception as e:
+        logger.error(f"Removing tool build jobs from 2.14 failed: {e}")
+
+
+def purge_system_build_jobs() -> int:
+    """Přechod z 2.14: nástroje už nestaví workery (systémové úlohy SYSTEM_BUILD), Manager si stahuje hotové sady
+    (2.15). Úlohy stavby z 2.14 – čekající, rozběhnuté i hotové – se smažou, ve frontě ani v historii nemají co dělat.
+    Pozná se podle zadání, které zakládal jen Manager: předvolba SYSTEM_BUILD a job_hash „sys_build_…“."""
+    with engine.begin() as conn:
+        n = conn.execute(text("DELETE FROM jobs WHERE preset_name = 'SYSTEM_BUILD' AND job_hash LIKE 'sys!_build!_%' ESCAPE '!'")).rowcount
+    if n:
+        append_manager_log(T("mgr_system_build_jobs_removed", n))
+    return int(n or 0)
 
 
 # ------------------------------------------------------------------------------
@@ -980,7 +990,7 @@ CONFIG_KEYS = (
     "ui_lang", "onboarding_done", "maintenance_mode", "auto_clean_history", "convert_ass_to_srt", "ass_srt_mode", "burn_in_subs", "dts_hd_mode", "auto_clean_empty_subs",
     "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power", "smart_premux",
     "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
-    "preferred_builder_worker", "auto_build_on_first_run", "auto_update_binaries", "auto_update_cluster",
+    "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
     "default_prioritize_4k", "min_free_output_gb", "continue_encoding_on_disk_full",
     "telemetry_source", "worker_cpu_source", "worker_ram_source", "ram_format",
@@ -1111,7 +1121,6 @@ def save_manager_config(db_session=None):
 #         stavu Idle; Windows Workery si stáhnou klientské soubory z API Managera.
 DOCKER_SOCK_PATH = dsu.DOCKER_SOCK_PATH
 GHCR_CHECK_MIN_INTERVAL_S = 300       # lehký manifest dotaz na ghcr.io každých 5 minut
-UPSTREAM_CHECK_MIN_INTERVAL_S = 3600  # kontrola externích nástrojů přes GitHub API každých 60 minut
 
 github_update_state = {
     "image": GHCR_MANAGER_REPO + ":latest",
@@ -1924,7 +1933,6 @@ CODESIGN_PFX_FILE = os.path.join(ROOT_CERTS_DIR, "maseklab_codesign.pfx")
 CODESIGN_PASS_FILE = os.path.join(ROOT_CERTS_DIR, "maseklab_codesign.pass")
 ROOT_CODESIGN_CER_FILE = os.path.join(ROOT_CERTS_DIR, "maseklab_codesign.cer")
 PREBUILT_WIN_LAUNCHER = os.path.join(APP_BASE_DIR, "prebuilt", "HBWorker.exe")
-VERSIONS_JSON_FILE = os.path.join(BINARIES_ROOT_DIR, "versions.json")
 
 CANONICAL_BINARY_FILENAMES = {
     ("linux", "hbcli"): "HandBrakeCLI",
@@ -1946,7 +1954,6 @@ CANONICAL_BINARY_FILENAMES = {
 CANONICAL_BINARY_FILENAMES.update({("linux_arm64", t): fn for (o, t), fn in list(CANONICAL_BINARY_FILENAMES.items()) if o == "linux"})
 
 binary_hash_cache = {}
-binary_versions_store = {}
 
 
 def ensure_binary_dirs():
@@ -1980,7 +1987,17 @@ def _archive_legacy_codesign_files():
 
 
 codesign_cert_lock = threading.RLock()
-binary_meta_lock = threading.RLock()
+# Podepsaný spouštěč HBWorker.exe v /data/binaries/windows: pro jakou verzi workeru je (po aktualizaci Manageru se podepíše znovu)
+LAUNCHER_META_FILE = os.path.join(BINARIES_ROOT_DIR, "launcher.json")
+
+
+def read_launcher_meta() -> dict:
+    try:
+        with open(LAUNCHER_META_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
 
 
 def ensure_codesign_cert_on_manager() -> bool:
@@ -2128,8 +2145,7 @@ def ensure_signed_windows_launcher_on_manager(force: bool = False) -> bool:
         dst_exe = get_canonical_binary_path("windows", "launcher")
         if not dst_exe:
             return False
-        with binary_meta_lock:
-            rec = dict(binary_versions_store.get("windows_launcher") or {})
+        rec = read_launcher_meta()
         cur_ver = str(rec.get("version") or "").lstrip("v")
         if not force and os.path.isfile(dst_exe) and os.path.getsize(dst_exe) > 10000 and cur_ver == WORKER_VERSION:
             return True
@@ -2166,14 +2182,8 @@ def ensure_signed_windows_launcher_on_manager(force: bool = False) -> bool:
             binary_hash_cache.pop("key_" + dst_exe, None)
             binary_hash_cache.pop("md5_" + dst_exe, None)
             md5, _ = get_file_md5_cached(dst_exe)
-            with binary_meta_lock:
-                binary_versions_store["windows_launcher"] = {
-                    "version": WORKER_VERSION,
-                    "md5": md5,
-                    "is_custom": False,
-                    "updated_at": int(time.time()),
-                }
-            save_binary_versions_store()
+            atomic_write_json(LAUNCHER_META_FILE, {"version": WORKER_VERSION, "md5": md5, "updated_at": int(time.time())},
+                              mode=0o644)
             logger.info(f"Prepared signed Windows launcher HBWorker.exe v{WORKER_VERSION} on Manager (signed={signed_ok}).")
             return True
         except Exception as e:
@@ -2186,27 +2196,6 @@ def ensure_signed_windows_launcher_on_manager(force: bool = False) -> bool:
                         os.remove(tp)
                     except Exception:
                         pass
-
-
-def load_binary_versions_store():
-    with binary_meta_lock:
-        if os.path.isfile(VERSIONS_JSON_FILE):
-            try:
-                with open(VERSIONS_JSON_FILE, "r", encoding="utf-8-sig") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        binary_versions_store.update(loaded)
-            except Exception:
-                pass
-
-
-def save_binary_versions_store():
-    with binary_meta_lock:
-        try:
-            os.makedirs(BINARIES_ROOT_DIR, exist_ok=True)
-            atomic_write_json(VERSIONS_JSON_FILE, dict(binary_versions_store), mode=0o644, indent=2)
-        except Exception:
-            pass
 
 
 def get_canonical_binary_path(os_type: str, tool: str) -> str:
@@ -2235,9 +2224,9 @@ def tool_version_output_ok(tool: str, returncode: int, out: str) -> bool:
 
 def resolve_manager_own_tool(tool: str):
     """Centrální nástroj, který Manager spouští SÁM (sada jeho architektury; na ARM Manageru ne x86 sada).
-    Před prvním použitím (a po každé změně souboru) se jednou zkusí spustit – nefunkční binárka (např. dynamicky
-    linkovaná z ARM stavitele bez staticx, které v obrazu Manageru chybí knihovny) se nepoužije a Manager vezme
-    systémový nástroj z obrazu (audit 2.13.0)."""
+    Před prvním použitím (a po každé změně souboru) se jednou zkusí spustit – nástroj, který na tomto Manageru nejde
+    spustit (jiná architektura, poškozený soubor, chybějící knihovny), se nepoužije a Manager vezme systémový nástroj
+    z obrazu (audit 2.13.0)."""
     p = resolve_manager_binary_path(MANAGER_LINUX_SET, tool) if MANAGER_LINUX_SET else None
     if not p:
         return None
@@ -2266,33 +2255,6 @@ def resolve_manager_own_tool(tool: str):
     return p if ok else None
 
 
-_ELF_MACHINE = {"linux": 62, "linux_arm64": 183}   # EM_X86_64, EM_AARCH64
-
-
-def binary_header_mismatch(os_type: str, path: str) -> str:
-    """Kontrola, že nahraný nástroj je opravdu pro danou sadu (audit 2.13.0): "linux" = ELF x86-64,
-    "linux_arm64" = ELF AArch64, "windows" = program / knihovna Windows (MZ). Vrací důvod odmítnutí, nebo ""."""
-    try:
-        with open(path, "rb") as f:
-            h = f.read(64)
-    except Exception as e:
-        return f"cannot read file: {e}"
-    o = str(os_type or "").lower()
-    if o == "windows":
-        return "" if h[:2] == b"MZ" else "not a Windows executable (missing MZ header)"
-    want = _ELF_MACHINE.get(o)
-    if want is None:
-        return ""
-    if len(h) < 20 or h[:4] != b"\x7fELF":
-        return "not a Linux ELF executable"
-    if h[4] != 2 or h[5] != 1:   # obě sady jsou 64bitové little-endian (x86-64, aarch64) – ne 32bit / big-endian
-        return f"ELF class/endianness {h[4]}/{h[5]} is not 64-bit little-endian"
-    e_machine = int.from_bytes(h[18:20], "little")
-    if e_machine != want:
-        return f"ELF machine {e_machine} does not match set {o} (expected {want})"
-    return ""
-
-
 def get_file_md5_cached(filepath):
     if not filepath or not os.path.isfile(filepath):
         return None, 0
@@ -2316,167 +2278,6 @@ def get_file_md5_cached(filepath):
         return None, 0
 
 
-def is_ffmpeg_nightly_version(ver_str: str) -> bool:
-    s = str(ver_str or "").strip().lstrip("v")
-    if not s:
-        return False
-    low = s.lower()
-    if s.startswith("N-") or low.startswith(("master", "git-", "autobuild")):
-        return True
-    return bool(re.match(r"^\d{4}-\d{2}-\d{2}$", s))
-
-
-def normalize_ffmpeg_stable_branch(raw_str: str) -> str:
-    """Normalizes FFmpeg release strings (e.g. 'n8.0.1-12-gabc' -> '8.0') while preserving nightly markers."""
-    s = str(raw_str or "").strip().lstrip("v")
-    if not s:
-        return ""
-    if is_ffmpeg_nightly_version(s):
-        return s[:14]
-    m_st = re.match(r"^n?(\d+\.\d+)(?:\.\d+)?(?:[-+].*)?$", s, re.IGNORECASE)
-    if m_st:
-        return m_st.group(1)
-    return s[:14]
-
-
-# Skutečné názvy assetů BtbN/FFmpeg-Builds (release tag "latest"):
-#   ffmpeg-n8.0-latest-linux64-gpl-8.0.tar.xz / ffmpeg-n8.0-latest-win64-gpl-8.0.zip
-#   (alternativně i bez přípony verze: ffmpeg-n7.1-latest-linux64-gpl.tar.xz)
-BTBN_ASSET_RE = re.compile(
-    r"^ffmpeg-n(?P<br>\d+\.\d+)(?:\.\d+)?-(?P<tag>latest|\d+-g[0-9a-f]+)-(?P<plat>linux64|win64)-gpl"
-    r"(?:-(?P<sfx>\d+\.\d+(?:\.\d+)?))?\.(?P<ext>tar\.xz|zip)$",
-    re.IGNORECASE,
-)
-# Repozitář BtbN/FFmpeg-Builds byl přesunut na FFmpeg-Builds/FFmpeg-Builds (staré URL GitHub přesměrovává).
-BTBN_DOWNLOAD_BASE = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/"
-# BtbN drží jen 2 nejnovější stabilní větve -> sondy sestupně od nejvyšší možné.
-BTBN_FALLBACK_BRANCHES = tuple(f"{mj}.{mn}" for mj in (10, 9, 8, 7) for mn in (2, 1, 0))
-
-
-def pick_best_btbn_stable_ffmpeg_assets(releases_list: list) -> dict:
-    """Najde nejvyšší stabilní větev nX.Y (linux64 tar.xz + win64 zip, GPL; ignoruje master/shared/lgpl)."""
-    branches = {}
-    for rel in (releases_list or []):
-        if not isinstance(rel, dict):
-            continue
-        for asset in (rel.get("assets") or []):
-            if not isinstance(asset, dict):
-                continue
-            name = str(asset.get("name") or "").strip()
-            url = str(asset.get("browser_download_url") or "").strip()
-            if not name or not url:
-                continue
-            m = BTBN_ASSET_RE.match(name)
-            if not m:
-                continue
-            plat = m.group("plat").lower()
-            ext = m.group("ext").lower()
-            if (plat == "linux64" and ext != "tar.xz") or (plat == "win64" and ext != "zip"):
-                continue
-            key = "lin_url" if plat == "linux64" else "win_url"
-            slot = branches.setdefault(m.group("br"), {})
-            if key not in slot or m.group("tag").lower() == "latest":
-                slot[key] = url
-    best_ver = None
-    best_tuple = ()
-    for br, slot in branches.items():
-        if not (slot.get("lin_url") and slot.get("win_url")):
-            continue
-        try:
-            ver_t = tuple(int(p) for p in br.split("."))
-        except Exception:
-            continue
-        if ver_t > best_tuple:
-            best_tuple = ver_t
-            best_ver = br
-    if not best_ver:
-        return {}
-    return {
-        "version": best_ver,
-        "linux_url": branches[best_ver]["lin_url"],
-        "win_url": branches[best_ver]["win_url"],
-    }
-
-
-def probe_btbn_stable_branch_direct(hdrs: dict) -> str:
-    """Fallback bez GitHub API (rate-limit 403/429): HEAD na deterministické /releases/download/latest/ URL."""
-    for br in BTBN_FALLBACK_BRANCHES:
-        url = f"{BTBN_DOWNLOAD_BASE}ffmpeg-n{br}-latest-linux64-gpl-{br}.tar.xz"
-        try:
-            r = requests.head(url, headers=hdrs, allow_redirects=True, timeout=6)
-            if r.status_code == 200:
-                return br
-        except Exception:
-            return ""  # výpadek sítě: nezdržovat dalšími sondami
-    return ""
-
-
-def probe_binary_version_string(os_type: str, tool: str, filepath: str, md5_hash: str):
-    s_key = f"{os_type.lower()}_{tool.lower()}"
-    rec = binary_versions_store.get(s_key)
-    is_cust = False
-    if isinstance(rec, dict):
-        is_cust = bool(rec.get("is_custom", False))
-        if rec.get("md5") == md5_hash and rec.get("version"):
-            v_str = str(rec["version"]).lstrip("v")
-            if tool in ("ffmpeg", "ffprobe"):
-                v_str = normalize_ffmpeg_stable_branch(v_str)
-            return v_str, is_cust
-
-    if MANAGER_LINUX_SET and os_type.lower() == MANAGER_LINUX_SET and filepath and os.path.isfile(filepath):
-        try:
-            os.chmod(filepath, 0o777)
-            args = ["--version"] if tool in ("hbcli", "mkvpropedit", "mkvmerge") else (["-version"] if tool in ("ffmpeg", "ffprobe") else ["i"])
-            res = subprocess.run([filepath] + args, capture_output=True, text=True, timeout=6)
-            out = (res.stdout or "") + "\n" + (res.stderr or "")
-            ver_s = ""
-            if tool == "hbcli":
-                m = re.search(r"HandBrake\s+([\d\.]+)", out)
-                if m:
-                    ver_s = m.group(1)
-            elif tool in ("mkvpropedit", "mkvmerge"):
-                m = re.search(r"v(\d+\.\d+(?:\.\d+)?)", out)
-                if m:
-                    ver_s = m.group(1)
-            elif tool in ("ffmpeg", "ffprobe"):
-                m = re.search(r"version\s+([^\s]+)", out)
-                if m:
-                    ver_s = normalize_ffmpeg_stable_branch(m.group(1))
-            elif tool == "7z":
-                m = re.search(r"7-Zip\s+(?:[\(\[][^\)\]]+[\)\]]\s+)?(\d+\.\d+)", out, re.IGNORECASE)
-                if m:
-                    ver_s = m.group(1)
-            if ver_s:
-                binary_versions_store[s_key] = {"version": ver_s, "md5": md5_hash, "is_custom": is_cust}
-                save_binary_versions_store()
-                return ver_s, is_cust
-        except Exception:
-            pass
-
-    for _, telem in worker_telemetry.items():
-        diag = (telem or {}).get("diag") or {}
-        if "linux" in str(diag.get("os") or "").lower():
-            w_os = linux_set_for_arch(diag.get("arch") or "amd64")   # starší workery bez arch = x86
-        else:
-            w_os = "windows"
-        if w_os == os_type.lower():
-            if tool == "hbcli" and diag.get("hb_md5") == md5_hash and diag.get("hb_version") not in (None, "", "CHYBÍ", "MISSING", "OK"):
-                return str(diag.get("hb_version")).lstrip("v"), is_cust
-            if tool in ("ffmpeg", "ffprobe") and diag.get("ffmpeg_md5") == md5_hash and diag.get("ffmpeg_version"):
-                return normalize_ffmpeg_stable_branch(str(diag.get("ffmpeg_version"))), is_cust
-            if tool in ("mkvmerge", "mkvpropedit") and diag.get("mkvmerge_md5") == md5_hash and diag.get("mkv_version"):
-                return str(diag.get("mkv_version")).lstrip("v"), is_cust
-            if tool == "7z" and diag.get("sevenzip_md5") == md5_hash and diag.get("sevenzip_version"):
-                return str(diag.get("sevenzip_version")).lstrip("v"), is_cust
-
-    if isinstance(rec, dict) and rec.get("version"):
-        v_str = str(rec["version"]).lstrip("v")
-        if tool in ("ffmpeg", "ffprobe"):
-            v_str = normalize_ffmpeg_stable_branch(v_str)
-        return v_str, is_cust
-    return "", is_cust
-
-
 def worker_arch(w_name: str) -> str:
     """Architektura workeru z telemetrie (diag["arch"]). Podpora ARM, 2.13.0 krok 1:
     starší workery (do 2.12.x) architekturu neposílají a existovaly jen pro x86 → 'amd64'."""
@@ -2489,70 +2290,6 @@ def is_x86_linux_worker(w_name: str) -> bool:
     """Linux worker s x86-64 (amd64). Jen ten smí stavět a používat centrální sadu nástrojů "linux"
     (+ Windows nástroje). ARM worker má vlastní sadu "linux_arm64" (podpora ARM, 2.13.0)."""
     return is_linux_worker(w_name) and worker_arch(w_name) == "amd64"
-
-
-ARCH_TOOLS_GATE_MAX_S = 3600     # nejdéle čeká worker na sestavení pro svou architekturu
-ARCH_TOOLS_GATE_START_S = 180    # když nic neběží: tolik času má automatika na založení sestavení
-_arch_tools_gate_since = {}
-_arch_tools_gate_logged = set()
-_arch_tools_gate_seen_build = set()   # workery, u kterých brána viděla běžet sestavení jejich architektury
-
-
-def _arch_tools_gate_reset(w_name: str):
-    _arch_tools_gate_since.pop(w_name, None)
-    _arch_tools_gate_logged.discard(w_name)
-    _arch_tools_gate_seen_build.discard(w_name)
-
-
-def worker_waits_for_arch_tools(w_name: str, mutate: bool = True) -> bool:
-    """Volba autora (audit 2.13.0): Linux worker jiné architektury než x86 (ARM) nedostává filmy, dokud pro jeho
-    architekturu není na Manageru HandBrakeCLI z centrální sady – jinak by převáděl starým systémovým HandBrake
-    z Debianu (1.6) s jiným výsledkem než ostatní workery. Pojistky: čeká nejvýš 1 h od prvního čekání, a vůbec
-    ne, když poslední sestavení pro tuto architekturu skončilo chybou nebo když worker už HandBrakeCLI z Manageru
-    používá. Čeká se jen na skutečné sestavení: běží / čeká ve frontě / navazuje po x86 (řetěz). Když skončí bez
-    HandBrakeCLI (chyba, zrušení, zahození po 10 min), čekání končí hned. Když nic neběží, dostane automatika
-    3 min na založení sestavení, pak worker začne s vlastními nástroji (review 2.13.0 N3).
-    x86 workery beze změny. mutate=False jen čte (pro zobrazení ve webu)."""
-    if not is_linux_worker(w_name):
-        return False
-    arch = worker_arch(w_name)
-    lset = linux_set_for_arch(arch)
-    if arch == "amd64" or not lset:
-        return False
-    if resolve_manager_binary_path(lset, "hbcli"):
-        if mutate:
-            _arch_tools_gate_reset(w_name)
-        return False
-    diag = (worker_telemetry.get(w_name) or {}).get("diag") or {}
-    if "manager" in str(diag.get("hb_source") or "").lower():
-        return False
-    with build_lock:
-        st = binary_build_state.get("status")
-        b_arch = binary_build_state.get("build_arch")
-        building = st in ("QUEUED", "BUILDING") and b_arch == arch
-        failed = st == "ERROR" and b_arch == arch
-        chained = bool(binary_build_state.get("chain_arm64")) and arch == "arm64"
-    now = time.time()
-    since = _arch_tools_gate_since.get(w_name)
-    if building and mutate:
-        _arch_tools_gate_seen_build.add(w_name)
-    if not (building or chained):
-        if w_name in _arch_tools_gate_seen_build or failed:
-            return False   # sestavení pro tuto architekturu skončilo a HandBrakeCLI nepřineslo
-        if not (AppState.auto_update_binaries or AppState.auto_build_on_first_run):
-            return False   # automatika vypnutá – sestavení je na uživateli
-        if since is not None and now - since > ARCH_TOOLS_GATE_START_S:
-            return False   # automatika za 3 min nic nezaložila
-    if since is None:
-        if not mutate:
-            return True
-        since = _arch_tools_gate_since[w_name] = now
-    if now - since > ARCH_TOOLS_GATE_MAX_S:
-        return False
-    if mutate and w_name not in _arch_tools_gate_logged:
-        _arch_tools_gate_logged.add(w_name)
-        append_manager_log(T("mgr_worker_waits_arch_tools", w_name, arch))
-    return True
 
 
 def has_any_linux_worker(arch: str = "amd64") -> bool:
@@ -2586,236 +2323,142 @@ def has_any_connected_or_registered_worker() -> bool:
     return False
 
 
-def create_initial_build_checklist(targets: list, windows_only: bool = False, arch: str = "amd64"):
-    t_set = set(targets or ["all"])
-    do_all = "all" in t_set
-    items = []
-    if normalize_cpu_arch(arch) == "arm64":
-        # Sestavení sady linux_arm64 na ARM workeru: jen nástroje pro Linux (stejná id položek jako x86)
-        items.append({"id": "env", "label": T("mgr_preparing_build_environment_gcc"), "status": "pending", "detail": ""})
-        if do_all or "7z" in t_set:
-            items.append({"id": "lin_7z", "label": "Linux ARM64 7-Zip (7zz)", "status": "pending", "detail": ""})
-        if do_all or "mkvtoolnix" in t_set:
-            items.append({"id": "lin_mkv", "label": "Linux ARM64 MKVToolNix (mkvmerge + mkvpropedit)", "status": "pending", "detail": ""})
-        if do_all or "ffmpeg" in t_set:
-            items.append({"id": "lin_ff", "label": "Linux ARM64 FFmpeg & FFprobe (static GPL build)", "status": "pending", "detail": ""})
-        if do_all or "hbcli" in t_set:
-            items.append({"id": "lin_hb", "label": "Linux ARM64 HandBrakeCLI (source compilation)", "status": "pending", "detail": ""})
-        return items
-    if not windows_only:
-        items.append({"id": "env", "label": T("mgr_preparing_build_environment_gcc"), "status": "pending", "detail": ""})
-    if do_all or "7z" in t_set:
-        if not windows_only:
-            items.append({"id": "lin_7z", "label": "Linux 7-Zip (7zz)", "status": "pending", "detail": ""})
-        items.append({"id": "win_7z", "label": "Windows 7-Zip (7z.exe + 7z.dll)", "status": "pending", "detail": ""})
-    if do_all or "mkvtoolnix" in t_set:
-        if not windows_only:
-            items.append({"id": "lin_mkv", "label": "Linux MKVToolNix (mkvmerge + mkvpropedit via staticx)", "status": "pending", "detail": ""})
-        items.append({"id": "win_mkv", "label": "Windows MKVToolNix (mkvmerge.exe + mkvpropedit.exe)", "status": "pending", "detail": ""})
-    if do_all or "ffmpeg" in t_set:
-        if not windows_only:
-            items.append({"id": "lin_ff", "label": "Linux FFmpeg & FFprobe (static GPL build)", "status": "pending", "detail": ""})
-        items.append({"id": "win_ff", "label": "Windows FFmpeg.exe & FFprobe.exe", "status": "pending", "detail": ""})
-    if do_all or "hbcli" in t_set:
-        items.append({"id": "win_hb", "label": "Windows HandBrakeCLI.exe (official release)", "status": "pending", "detail": ""})
-        if not windows_only:
-            items.append({"id": "lin_hb", "label": T("mgr_linux_handbrakecli_source_compil"), "status": "pending", "detail": ""})
-    if do_all or "launcher" in t_set:
-        items.append({"id": "win_launcher", "label": "Windows Native Launcher (HBWorker.exe)", "status": "pending", "detail": ""})
-    return items
+TOOL_PRODUCT = {"hbcli": "handbrake", "ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "mkvmerge": "mkvtoolnix",
+                "mkvpropedit": "mkvtoolnix", "7z": "7zip", "7z_dll": "7zip"}
 
 
-binary_build_state = {
-    "status": "IDLE",
-    "job_id": None,
-    "assigned_worker": "",
-    "assigned_key_sha": "",      # otisk klíče workeru, který SYSTEM_BUILD převzal (nahrávat nástroje smí jen on)
-    "preferred_worker": "AUTO",
-    "fallback_used": False,
-    "progress": 0.0,
-    "step_message": "",
-    "updating_tools": [],
-    "checklist": [],
-    "console_lines": deque(maxlen=80),
-    "started_at": 0,
-    "finished_at": 0,
-    "build_arch": "amd64",       # pro jakou architekturu běží / běželo poslední sestavení (podpora ARM, 2.13.0)
-    "chain_arm64": None,         # ruční „sestavit vše“: po x86 sestavení naváže sada linux_arm64 (main.auto_build_tick)
-    "upstream_versions": {
-        "hb_latest": "",
-        "mkvtoolnix_latest": "",
-        "ffmpeg_latest": "",
-        "sevenzip_latest": "",
-        "checked_at": 0
-    }
-}
-build_lock = threading.Lock()
+def toolset_needed_platforms() -> set:
+    """Platformy, pro které Manager potřebuje sadu nástrojů (2.15): vždy svou (sken disků a ISO, ffprobe, 7-Zip)
+    a platformy workerů v clusteru (i offline – po zapnutí mají nástroje hned)."""
+    need = {MANAGER_LINUX_SET} if MANAGER_LINUX_SET else set()
+    if has_any_linux_worker("amd64"):
+        need.add("linux")
+    if has_any_linux_worker("arm64"):
+        need.add("linux_arm64")
+    if has_any_windows_worker():
+        need.add("windows")
+    return need
 
 
-def append_build_console_line(msg: str):
-    if not msg:
-        return
-    ts = datetime.datetime.now().strftime("%H:%M:%S")
-    line = f"[{ts}] {msg}"
-    with build_lock:
-        if not binary_build_state["console_lines"] or binary_build_state["console_lines"][-1] != line:
-            binary_build_state["console_lines"].append(line)
+def _on_toolset_changed(platforms, force=False):
+    """Po instalaci sady si workery nové nástroje stáhnou samy podle MD5 (mezi převody, brána worker_waits_for_tools
+    jim do té doby nedá nové filmy). „Stáhnout znovu“ navíc zvýší generaci nástrojů: workery smažou svoje kopie
+    a stáhnou je znovu."""
+    if force:
+        AppState.binary_generation = int(AppState.binary_generation or 1) + 1
+        save_manager_config()
 
 
-def update_checklist_from_step_message(step_msg: str):
-    if not step_msg:
-        return
-    low = step_msg.lower()
-    with build_lock:
-        cl = binary_build_state.get("checklist") or []
-        active_id = None
-        if "1/5" in low or "překladače" in low or "compilers" in low:
-            active_id = "env"
-        elif "2/5" in low or "7-zip" in low:
-            active_id = "lin_7z"
-        elif "3/5" in low and "windows" in low:
-            active_id = "win_mkv"
-        elif "3/5" in low:
-            active_id = "lin_mkv"
-        elif "4/5" in low and "windows" in low:
-            active_id = "win_ff"
-        elif "4/5" in low:
-            active_id = "lin_ff"
-        elif "5/5" in low and "windows" in low:
-            active_id = "win_hb"
-        elif "5/5" in low:
-            active_id = "lin_hb"
-
-        if active_id:
-            for it in cl:
-                if it["id"] == "env" and active_id != "env" and it["status"] == "running":
-                    it["status"] = "done"
-                if it["id"] == active_id and it["status"] == "pending":
-                    it["status"] = "running"
+def configure_toolsets():
+    toolsets.configure(root=BINARIES_ROOT_DIR, app_dir=APP_BASE_DIR, channel_fn=get_update_channel,
+                       auto_fn=lambda: bool(AppState.auto_update_binaries), needed_fn=toolset_needed_platforms,
+                       log_fn=append_manager_log, t_fn=T, changed_fn=_on_toolset_changed,
+                       user_agent=f"HB-Cluster-Manager/{MANAGER_VERSION}")
+    toolsets.load_state()
 
 
-def mark_checklist_binary_uploaded(os_k: str, tool_k: str, ver_s: str, size_b: int):
-    mb_s = f"{size_b / (1024 * 1024):.1f} MB"
-    det = f"v{ver_s} ({mb_s})" if ver_s else mb_s
-    map_id = {
-        ("linux", "7z"): "lin_7z",
-        ("windows", "7z"): "win_7z",
-        ("windows", "7z_dll"): "win_7z",
-        ("linux", "mkvmerge"): "lin_mkv",
-        ("linux", "mkvpropedit"): "lin_mkv",
-        ("windows", "mkvmerge"): "win_mkv",
-        ("windows", "mkvpropedit"): "win_mkv",
-        ("linux", "ffmpeg"): "lin_ff",
-        ("linux", "ffprobe"): "lin_ff",
-        ("windows", "ffmpeg"): "win_ff",
-        ("windows", "ffprobe"): "win_ff",
-        ("windows", "hbcli"): "win_hb",
-        ("linux", "hbcli"): "lin_hb",
-        ("windows", "launcher"): "win_launcher",
-    }.get(("linux" if os_k == "linux_arm64" else os_k, tool_k))   # sada ARM má stejné položky jako x86
-
-    with build_lock:
-        for it in (binary_build_state.get("checklist") or []):
-            if it["id"] == "env" and it["status"] != "done":
-                it["status"] = "done"
-            if it["id"] == map_id:
-                it["status"] = "done"
-                it["detail"] = det
+def worker_tools_platform(w_name: str) -> str:
+    """Platforma sady nástrojů workeru: linux / linux_arm64 / windows ("" = pro jeho platformu sada není)."""
+    if is_linux_worker(w_name):
+        return linux_set_for_arch(worker_arch(w_name))
+    os_s = str((((worker_telemetry.get(w_name) or {}).get("diag")) or {}).get("os") or "").lower()
+    return "windows" if "win" in os_s else ""
 
 
-def check_upstream_tool_versions():
-    hdrs = {"User-Agent": f"HB-Cluster-Manager/{MANAGER_VERSION}"}
-    hb_v, mkv_v, ff_v, sz_v = "", "", "", ""
-    try:
-        r_hb = requests.get("https://api.github.com/repos/HandBrake/HandBrake/releases/latest", headers=hdrs, timeout=6)
-        if r_hb.status_code == 200:
-            hb_v = str(r_hb.json().get("tag_name") or "").lstrip("v").strip()
-    except Exception:
-        pass
-    try:
-        r_news = requests.get("https://mkvtoolnix.download/doc/NEWS.md", headers=hdrs, timeout=6)
-        if r_news.status_code == 200:
-            m_rel = re.search(r"#\s*Version\s+(\d+\.\d+(?:\.\d+)?)", r_news.text, re.IGNORECASE)
-            if m_rel:
-                mkv_v = m_rel.group(1).strip()
-    except Exception:
-        pass
-    rel_items = []
-    for api_url in (
-        "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest",
-        "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10",
-    ):
-        try:
-            r_ff = requests.get(api_url, headers=hdrs, timeout=8)
-            if r_ff.status_code == 200:
-                payload_ff = r_ff.json()
-                if isinstance(payload_ff, dict):
-                    rel_items.append(payload_ff)
-                elif isinstance(payload_ff, list):
-                    rel_items.extend([x for x in payload_ff if isinstance(x, dict)])
-                if pick_best_btbn_stable_ffmpeg_assets(rel_items):
-                    break
-        except Exception:
-            continue
-    best_ff = pick_best_btbn_stable_ffmpeg_assets(rel_items)
-    ff_v = best_ff.get("version") or probe_btbn_stable_branch_direct(hdrs)
-    try:
-        r_sz = requests.get("https://api.github.com/repos/ip7z/7zip/releases/latest", headers=hdrs, timeout=6)
-        if r_sz.status_code == 200:
-            sz_v = str(r_sz.json().get("tag_name") or "").lstrip("v").strip()
-    except Exception:
-        pass
+_WORKER_TOOL_MD5_KEYS = (("hbcli", "hb_md5"), ("ffmpeg", "ffmpeg_md5"), ("mkvmerge", "mkvmerge_md5"), ("7z", "sevenzip_md5"))
 
-    with build_lock:
-        if hb_v:
-            binary_build_state["upstream_versions"]["hb_latest"] = hb_v
-        if mkv_v:
-            binary_build_state["upstream_versions"]["mkvtoolnix_latest"] = mkv_v
-        if ff_v:
-            binary_build_state["upstream_versions"]["ffmpeg_latest"] = ff_v
-        if sz_v:
-            binary_build_state["upstream_versions"]["sevenzip_latest"] = sz_v
-        binary_build_state["upstream_versions"]["checked_at"] = int(time.time())
-    return binary_build_state["upstream_versions"]
+
+def worker_waits_for_tools(w_name: str) -> bool:
+    """Worker dostane film, až má nástroje ze sady pro svou platformu (2.15, všechny platformy): Manager je má
+    a worker hlásí stejné soubory (MD5 HandBrakeCLI, FFmpeg, mkvmerge, 7-Zip). Po výměně sady tak rozběhnuté převody
+    doběhnou starými nástroji a nový film už worker převede novými. Worker platformy, pro kterou sada není, čeká."""
+    plat = worker_tools_platform(w_name)
+    if not plat:
+        return True
+    diag = (worker_telemetry.get(w_name) or {}).get("diag") or {}
+    # HandBrakeCLI od Manageru, který se u workeru opravdu spustil (soubor se stejným MD5, ale nefunkční, nestačí)
+    if "manager" not in str(diag.get("hb_source") or "").lower() \
+            or str(diag.get("hb_version") or "").upper() in ("", "MISSING", "CHYBÍ"):
+        return True
+    for tool, d_key in _WORKER_TOOL_MD5_KEYS:
+        p = resolve_manager_binary_path(plat, tool)
+        md5 = get_file_md5_cached(p)[0] if p else None
+        if not md5 or str(diag.get(d_key) or "").lower() != md5:
+            return True
+    return False
+
+
+TOOLS_SYNC_GRACE_S = 600          # worker bez nástrojů, které Manager má: do 10 min „stahuje nástroje“ (modře), pak chyba
+worker_tools_wait_since = {}      # worker -> od kdy čeká na nástroje ze sady (ping, /api/jobs/next)
+
+
+def note_worker_tools_wait(w_name: str) -> bool:
+    """worker_waits_for_tools + zapamatovat si, od kdy worker na nástroje čeká (web pak rozliší „stahuje“ od chyby)."""
+    waits = worker_waits_for_tools(w_name)
+    if waits:
+        worker_tools_wait_since.setdefault(w_name, time.time())
+    else:
+        worker_tools_wait_since.pop(w_name, None)
+    return waits
+
+
+def worker_tools_syncing(w_name: str) -> bool:
+    """Worker zatím nemá nástroje ze sady, ale dostane je – to není chyba (web: modře „Stahuje nástroje“, ne červeně):
+    Manager sadu pro jeho platformu právě stahuje, nebo ji má (či ji teprve začne stahovat) a worker si nástroje vezme
+    při nejbližší synchronizaci. Chyba je, když stažení sady selhalo, pro platformu sada není, nebo to trvá přes
+    TOOLS_SYNC_GRACE_S (worker si nástroje nedokáže stáhnout)."""
+    since = worker_tools_wait_since.get(w_name)
+    plat = worker_tools_platform(w_name)
+    if since is None or not plat:
+        return False
+    if toolsets.platform_updating(plat):
+        return True
+    if time.time() - since >= TOOLS_SYNC_GRACE_S:
+        return False
+    return toolsets.platform_ready(plat) or toolsets.busy() or not toolsets.last_error()
 
 
 def get_all_binaries_manifest():
+    """Nástroje, které Manager rozdává workerům (/api/update/hbcli/info): MD5 a velikost souborů, verze ze sady nástrojů
+    (2.15: MANIFEST.json nainstalované sady; soubory neznámého původu – např. nástroje postavené ve 2.14 – verzi nemají)."""
     manifest = {"linux": {}, "linux_arm64": {}, "windows": {}, "binary_generation": AppState.binary_generation}
-    with build_lock:
-        upd_set = set(binary_build_state.get("updating_tools") or [])
     for os_type in ALL_BINARY_OS_KEYS:
-        for tool in ALL_TOOLS:
+        vers = toolsets.platform_versions(os_type)
+        set_tag = toolsets.platform_set(os_type)
+        upd = toolsets.platform_updating(os_type)
+        for tool in ALL_TOOLS + (("7z_dll",) if os_type == "windows" else ()):
             p = resolve_manager_binary_path(os_type, tool)
             md5, sz = get_file_md5_cached(p) if p else (None, 0)
-            ver, is_c = probe_binary_version_string(os_type, tool, p, md5) if (p and md5) else ("", False)
             manifest[os_type][tool] = {
                 "available": bool(p and md5),
                 "md5": md5,
                 "size": sz,
-                "version": ver,
-                "is_custom": is_c,
-                "updating": f"{os_type}_{tool}" in upd_set,
+                "version": (vers.get(TOOL_PRODUCT[tool]) or "") if (p and md5) else "",
+                "set": set_tag if (p and md5) else "",
+                "updating": upd,
                 "filename": p or ""
             }
-    dll_p = resolve_manager_binary_path("windows", "7z_dll")
-    dll_md5, dll_sz = get_file_md5_cached(dll_p) if dll_p else (None, 0)
-    manifest["windows"]["7z_dll"] = {
-        "available": bool(dll_p and dll_md5),
-        "md5": dll_md5,
-        "size": dll_sz,
-        "filename": dll_p or ""
-    }
     lnch_p = resolve_manager_binary_path("windows", "launcher")
     lnch_md5, lnch_sz = get_file_md5_cached(lnch_p) if lnch_p else (None, 0)
-    lnch_ver, _ = probe_binary_version_string("windows", "launcher", lnch_p, lnch_md5) if (lnch_p and lnch_md5) else ("", False)
+    l_meta = read_launcher_meta()
     manifest["windows"]["launcher"] = {
         "available": bool(lnch_p and lnch_md5),
         "md5": lnch_md5,
         "size": lnch_sz,
-        "version": lnch_ver,
+        "version": str(l_meta.get("version") or "") if (lnch_md5 and l_meta.get("md5") == lnch_md5) else "",
         "filename": lnch_p or ""
     }
     return manifest
+
+
+def missing_needed_tools() -> list:
+    """Nástroje, které Manager pro potřebné platformy nemá („platforma_nástroj“) – červený pruh v Nastavení a Monitoringu."""
+    out = []
+    for os_type in sorted(toolset_needed_platforms()):
+        for tool in ALL_TOOLS + (("7z_dll",) if os_type == "windows" else ()):
+            if not resolve_manager_binary_path(os_type, tool):
+                out.append(f"{os_type}_{tool}")
+    return out
 
 
 def get_manager_engine_status(manifest: dict):
@@ -2847,401 +2490,6 @@ def get_manager_engine_status(manifest: dict):
     }
 
 
-def evaluate_binaries_health(manifest: dict):
-    missing = []
-    check_lin = has_any_linux_worker()
-    check_any = has_any_connected_or_registered_worker()
-    os_types_to_check = ("linux", "windows") if check_lin else (("windows",) if check_any else ())
-    check_arm = has_any_linux_worker("arm64")
-    if check_arm:
-        os_types_to_check = os_types_to_check + ("linux_arm64",)
-    for os_type in os_types_to_check:
-        for tool in ALL_TOOLS:
-            t_obj = (manifest.get(os_type) or {}).get(tool) or {}
-            if not t_obj.get("available"):
-                missing.append(f"{os_type}_{tool}")
-        if os_type == "windows":
-            dll_obj = (manifest.get("windows") or {}).get("7z_dll") or {}
-            if not dll_obj.get("available") and "windows_7z" not in missing:
-                missing.append("windows_7z")
-
-    with build_lock:
-        up = dict(binary_build_state["upstream_versions"])
-
-    updates = []
-    hb_up = up.get("hb_latest")
-    mkv_up = up.get("mkvtoolnix_latest")
-    ff_up = up.get("ffmpeg_latest")
-    sz_up = up.get("sevenzip_latest")
-
-    for os_type in (("linux", "windows") if check_lin else ("windows",)) + (("linux_arm64",) if check_arm else ()):
-        hb_cur = ((manifest.get(os_type) or {}).get("hbcli") or {}).get("version") or ""
-        if hb_up and hb_cur and hb_cur != hb_up:
-            updates.append(f"{os_type}_hbcli ({hb_cur} -> {hb_up})")
-        mkv_cur = ((manifest.get(os_type) or {}).get("mkvmerge") or {}).get("version") or ""
-        if mkv_up and mkv_cur and mkv_cur != mkv_up:
-            updates.append(f"{os_type}_mkvtoolnix ({mkv_cur} -> {mkv_up})")
-        ff_cur = ((manifest.get(os_type) or {}).get("ffmpeg") or {}).get("version") or ""
-        if ff_cur and (is_ffmpeg_nightly_version(ff_cur) or (ff_up and ff_up != "latest" and ff_cur != ff_up)):
-            updates.append(f"{os_type}_ffmpeg ({ff_cur} -> {ff_up or 'stable'})")
-        sz_cur = ((manifest.get(os_type) or {}).get("7z") or {}).get("version") or ""
-        if sz_up and sz_cur and sz_cur != sz_up:
-            updates.append(f"{os_type}_7z ({sz_cur} -> {sz_up})")
-
-    return missing, updates
-
-
-FFMPEG_AUTO_MIN_AGE_DAYS = 30
-
-
-def is_ffmpeg_recent_enough_to_skip_auto(manifest: dict) -> bool:
-    """
-    FFmpeg nyní sleduje výhradně stabilní větev (např. 8.0 / 7.1 místo denního masteru).
-    Starší noční buildy (N-... / vN-...) se nikdy nepřeskakují, aby okamžitě přešly na stabilní větev.
-    """
-    with build_lock:
-        ff_up = str(binary_build_state["upstream_versions"].get("ffmpeg_latest") or "").strip()
-    os_types = ("linux", "windows") if has_any_linux_worker() else ("windows",)
-    if has_any_linux_worker("arm64"):
-        os_types = os_types + ("linux_arm64",)   # zastaralý FFmpeg jen v ARM sadě nesmí web schovat (audit 2.13.0)
-    for os_type in os_types:
-        for tool in ("ffmpeg", "ffprobe"):
-            t_obj = (manifest.get(os_type) or {}).get(tool) or {}
-            if not t_obj.get("available"):
-                return False
-            ver = str(t_obj.get("version") or "").strip()
-            if not ver or is_ffmpeg_nightly_version(ver):
-                return False
-            if ff_up and ff_up != "latest" and not is_ffmpeg_nightly_version(ff_up) and ver != ff_up:
-                return False
-    return True
-
-
-def get_outdated_or_missing_build_targets(manifest: dict = None, auto: bool = False, windows_only: bool = False) -> list:
-    if manifest is None:
-        manifest = get_all_binaries_manifest()
-    with build_lock:
-        up = dict(binary_build_state["upstream_versions"])
-
-    hb_up = up.get("hb_latest") or ""
-    mkv_up = up.get("mkvtoolnix_latest") or ""
-    ff_up = up.get("ffmpeg_latest") or ""
-    sz_up = up.get("sevenzip_latest") or ""
-
-    check_lin = (not windows_only) and has_any_linux_worker()
-    lin = manifest.get("linux") or {}
-    win = manifest.get("windows") or {}
-
-    targets = []
-    if (check_lin and not (lin.get("7z") or {}).get("available")) or not (win.get("7z") or {}).get("available") or not (win.get("7z_dll") or {}).get("available"):
-        targets.append("7z")
-    elif sz_up and ((check_lin and ((lin.get("7z") or {}).get("version") or "") != sz_up) or ((win.get("7z") or {}).get("version") or "") != sz_up):
-        targets.append("7z")
-
-    if any((check_lin and not (lin.get(k) or {}).get("available")) or not (win.get(k) or {}).get("available") for k in ("mkvmerge", "mkvpropedit")):
-        targets.append("mkvtoolnix")
-    elif mkv_up and ((check_lin and ((lin.get("mkvmerge") or {}).get("version") or "") != mkv_up) or ((win.get("mkvmerge") or {}).get("version") or "") != mkv_up):
-        targets.append("mkvtoolnix")
-
-    lin_ff_v = (lin.get("ffmpeg") or {}).get("version") or ""
-    win_ff_v = (win.get("ffmpeg") or {}).get("version") or ""
-    if any((check_lin and not (lin.get(k) or {}).get("available")) or not (win.get(k) or {}).get("available") for k in ("ffmpeg", "ffprobe")):
-        targets.append("ffmpeg")
-    elif (check_lin and is_ffmpeg_nightly_version(lin_ff_v)) or is_ffmpeg_nightly_version(win_ff_v):
-        targets.append("ffmpeg")
-    elif ff_up and ff_up != "latest" and not is_ffmpeg_nightly_version(ff_up) and ((check_lin and lin_ff_v != ff_up) or win_ff_v != ff_up):
-        targets.append("ffmpeg")
-
-    if (check_lin and not (lin.get("hbcli") or {}).get("available")) or not (win.get("hbcli") or {}).get("available"):
-        targets.append("hbcli")
-    elif hb_up and ((check_lin and ((lin.get("hbcli") or {}).get("version") or "") != hb_up) or ((win.get("hbcli") or {}).get("version") or "") != hb_up):
-        targets.append("hbcli")
-
-    lnch = win.get("launcher") or {}
-    if not lnch.get("available"):
-        targets.append("launcher")
-    elif str(lnch.get("version") or "").lstrip("v") != WORKER_VERSION:
-        targets.append("launcher")
-
-    return targets
-
-
-def get_arm64_build_targets(manifest: dict = None) -> list:
-    """Které nástroje sady linux_arm64 chybí nebo jsou zastaralé (podpora ARM, 2.13.0).
-    Jen nástroje pro Linux – Windows nástroje a HBWorker.exe staví x86 worker (nebo stáhne Manager)."""
-    if manifest is None:
-        manifest = get_all_binaries_manifest()
-    with build_lock:
-        up = dict(binary_build_state["upstream_versions"])
-    arm = manifest.get("linux_arm64") or {}
-
-    def _miss(*keys):
-        return any(not (arm.get(k) or {}).get("available") for k in keys)
-
-    def _ver(k):
-        return str((arm.get(k) or {}).get("version") or "")
-
-    targets = []
-    if _miss("7z") or (up.get("sevenzip_latest") and _ver("7z") != up.get("sevenzip_latest")):
-        targets.append("7z")
-    if _miss("mkvmerge", "mkvpropedit") or (up.get("mkvtoolnix_latest") and _ver("mkvmerge") != up.get("mkvtoolnix_latest")):
-        targets.append("mkvtoolnix")
-    ff_up = str(up.get("ffmpeg_latest") or "")
-    ff_v = _ver("ffmpeg")
-    if _miss("ffmpeg", "ffprobe") or is_ffmpeg_nightly_version(ff_v) or (
-            ff_up and ff_up != "latest" and not is_ffmpeg_nightly_version(ff_up) and ff_v != ff_up):
-        targets.append("ffmpeg")
-    if _miss("hbcli") or (up.get("hb_latest") and _ver("hbcli") != up.get("hb_latest")):
-        targets.append("hbcli")
-    return targets
-
-
-def _store_downloaded_windows_binary(tool_key: str, src_file: str, version_str: str) -> bool:
-    dst_p = get_canonical_binary_path("windows", tool_key)
-    if not dst_p or not os.path.isfile(src_file) or os.path.getsize(src_file) <= 10000:
-        return False
-    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
-    tmp_dst = dst_p + ".mgr.tmp"
-    shutil.copy2(src_file, tmp_dst)
-    os.replace(tmp_dst, dst_p)
-    safe_chmod_777(dst_p)
-    binary_hash_cache.pop("key_" + dst_p, None)
-    binary_hash_cache.pop("md5_" + dst_p, None)
-    md5, sz = get_file_md5_cached(dst_p)
-    clean_v = str(version_str or "").strip().lstrip("v")
-    if tool_key in ("ffmpeg", "ffprobe"):
-        clean_v = normalize_ffmpeg_stable_branch(clean_v)
-    binary_versions_store[f"windows_{tool_key}"] = {
-        "version": clean_v,
-        "md5": md5,
-        "is_custom": False,
-        "updated_at": int(time.time()),
-    }
-    save_binary_versions_store()
-    mark_checklist_binary_uploaded("windows", tool_key, clean_v, sz)
-    return True
-
-
-def _set_checklist_item_status(item_id: str, status: str, detail: str = None):
-    with build_lock:
-        for it in (binary_build_state.get("checklist") or []):
-            if it.get("id") == item_id:
-                it["status"] = status
-                if detail is not None:
-                    it["detail"] = detail
-
-
-def start_manager_windows_binaries_download(targets: list = None, force_rebuild: bool = False) -> dict:
-    """
-    Režim pro klastr bez Linux workeru (NAS Manager + pouze Windows workery):
-    Manager ve vlastním vlákně na pozadí stáhne a rozbalí Windows binárky
-    (7z.exe, 7z.dll, mkvmerge.exe, mkvpropedit.exe, ffmpeg.exe, ffprobe.exe, HandBrakeCLI.exe)
-    a podepíše HBWorker.exe přímo do /data/binaries/windows/.
-    """
-    ensure_signed_windows_launcher_on_manager()
-    t_list = [str(x).lower().strip() for x in (targets or ["all"]) if str(x).strip()]
-    if not t_list:
-        t_list = ["all"]
-    if not force_rebuild and t_list == ["all"]:
-        needed = get_outdated_or_missing_build_targets(auto=False, windows_only=True)
-        if not needed:
-            return {"ok": True, "already_up_to_date": True, "targets": []}
-        t_list = needed
-
-    t_set = set(t_list)
-    do_all = "all" in t_set
-    upd_tools = []
-    if do_all or "hbcli" in t_set:
-        upd_tools.append("windows_hbcli")
-    if do_all or "ffmpeg" in t_set:
-        upd_tools.extend(["windows_ffmpeg", "windows_ffprobe"])
-    if do_all or "mkvtoolnix" in t_set:
-        upd_tools.extend(["windows_mkvmerge", "windows_mkvpropedit"])
-    if do_all or "7z" in t_set:
-        upd_tools.append("windows_7z")
-
-    with build_lock:
-        if binary_build_state.get("status") in ("QUEUED", "BUILDING"):
-            return {"ok": False, "already_running": True, "assigned_worker": binary_build_state.get("assigned_worker") or "HB Manager"}
-        binary_build_state["status"] = "BUILDING"
-        binary_build_state["job_id"] = None
-        binary_build_state["build_arch"] = "amd64"   # Windows nástroje (x64) – ne sestavení pro ARM
-        binary_build_state["assigned_worker"] = "HB Manager"
-        binary_build_state["fallback_used"] = False
-        binary_build_state["progress"] = 2.0
-        binary_build_state["step_message"] = T("mgr_win_prep")
-        binary_build_state["updating_tools"] = upd_tools
-        binary_build_state["checklist"] = create_initial_build_checklist(t_list, windows_only=True)
-        binary_build_state["console_lines"].clear()
-        binary_build_state["started_at"] = int(time.time())
-        binary_build_state["finished_at"] = 0
-
-    def _worker_fn():
-        work_dir = tempfile.mkdtemp(prefix="hb_mgr_win_dl_")
-        sz_bin = shutil.which("7zz") or shutil.which("7z") or resolve_manager_own_tool("7z")
-        headers = {"User-Agent": f"HB-Cluster-Manager/{MANAGER_VERSION}"}
-
-        def _set_step(prog: float, msg: str):
-            with build_lock:
-                binary_build_state["progress"] = round(float(prog), 1)
-                binary_build_state["step_message"] = msg
-            append_build_console_line(msg)
-
-        def _download_url(url: str, dst_path: str):
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=180) as r, open(dst_path, "wb") as f:
-                shutil.copyfileobj(r, f)
-
-        try:
-            _set_step(5.0, T("mgr_win_query_versions"))
-            up = check_upstream_tool_versions()
-            hb_ver = str(up.get("hb_latest") or "1.9.2").lstrip("v")
-            mkv_ver = str(up.get("mkvtoolnix_latest") or "89.0").lstrip("v")
-            ff_ver = str(up.get("ffmpeg_latest") or "7.1").lstrip("v")
-            sz_ver = str(up.get("sevenzip_latest") or "24.09").lstrip("v")
-
-            # 1. Windows 7-Zip (7z.exe + 7z.dll)
-            if do_all or "7z" in t_set:
-                _set_checklist_item_status("win_7z", "running")
-                _set_step(15.0, T("mgr_win_dl_7z", sz_ver))
-                sz_nodot = sz_ver.replace(".", "")
-                sz_exe_dl = os.path.join(work_dir, "7z_win_setup.exe")
-                sz_ext_dir = os.path.join(work_dir, "7z_ext")
-                os.makedirs(sz_ext_dir, exist_ok=True)
-                try:
-                    _download_url(f"https://www.7-zip.org/a/7z{sz_nodot}-x64.exe", sz_exe_dl)
-                except Exception:
-                    sz_ver = "24.09"
-                    _download_url("https://www.7-zip.org/a/7z2409-x64.exe", sz_exe_dl)
-                if not sz_bin:
-                    raise RuntimeError(T("mgr_win_err_7z_missing"))
-                subprocess.run([sz_bin, "e", "-y", sz_exe_dl, f"-o{sz_ext_dir}", "7z.exe", "7z.dll", "-r"],
-                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-                _store_downloaded_windows_binary("7z", os.path.join(sz_ext_dir, "7z.exe"), sz_ver)
-                _store_downloaded_windows_binary("7z_dll", os.path.join(sz_ext_dir, "7z.dll"), sz_ver)
-                _set_checklist_item_status("win_7z", "done")
-
-            # 2. Windows MKVToolNix (mkvmerge.exe + mkvpropedit.exe)
-            if do_all or "mkvtoolnix" in t_set:
-                _set_checklist_item_status("win_mkv", "running")
-                _set_step(35.0, T("mgr_win_dl_mkv", mkv_ver))
-                mkv_7z_dl = os.path.join(work_dir, "mkv_win.7z")
-                mkv_ext_dir = os.path.join(work_dir, "mkv_ext")
-                os.makedirs(mkv_ext_dir, exist_ok=True)
-                _download_url(f"https://mkvtoolnix.download/windows/releases/{mkv_ver}/mkvtoolnix-64-bit-{mkv_ver}.7z", mkv_7z_dl)
-                if not sz_bin:
-                    raise RuntimeError(T("mgr_win_err_mkv_7z_missing"))
-                subprocess.run([sz_bin, "e", "-y", mkv_7z_dl, f"-o{mkv_ext_dir}", "mkvmerge.exe", "mkvpropedit.exe", "-r"],
-                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-                _store_downloaded_windows_binary("mkvmerge", os.path.join(mkv_ext_dir, "mkvmerge.exe"), mkv_ver)
-                _store_downloaded_windows_binary("mkvpropedit", os.path.join(mkv_ext_dir, "mkvpropedit.exe"), mkv_ver)
-                _set_checklist_item_status("win_mkv", "done")
-
-            # 3. Windows FFmpeg & FFprobe
-            if do_all or "ffmpeg" in t_set:
-                _set_checklist_item_status("win_ff", "running")
-                _set_step(60.0, T("mgr_win_dl_ff", ff_ver))
-                ff_zip_dl = os.path.join(work_dir, "ffmpeg_win.zip")
-                ff_ext_dir = os.path.join(work_dir, "ff_ext")
-                os.makedirs(ff_ext_dir, exist_ok=True)
-                ff_urls = []
-                if ff_ver and ff_ver != "latest":
-                    ff_urls.append(f"https://github.com/GyanD/codexffmpeg/releases/download/{ff_ver}/ffmpeg-{ff_ver}-full_build.zip")
-                ff_urls.append("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
-                dl_ok = False
-                for u in ff_urls:
-                    try:
-                        _download_url(u, ff_zip_dl)
-                        if os.path.isfile(ff_zip_dl) and os.path.getsize(ff_zip_dl) > 10_000_000:
-                            dl_ok = True
-                            break
-                    except Exception:
-                        pass
-                if not dl_ok:
-                    raise RuntimeError(T("mgr_win_err_ff_dl"))
-                with zipfile.ZipFile(ff_zip_dl, "r") as zf:
-                    for m in zf.namelist():
-                        bn = os.path.basename(m).lower()
-                        if bn in ("ffmpeg.exe", "ffprobe.exe"):
-                            with zf.open(m) as src_s, open(os.path.join(ff_ext_dir, bn), "wb") as dst_s:
-                                shutil.copyfileobj(src_s, dst_s)
-                _store_downloaded_windows_binary("ffmpeg", os.path.join(ff_ext_dir, "ffmpeg.exe"), ff_ver)
-                _store_downloaded_windows_binary("ffprobe", os.path.join(ff_ext_dir, "ffprobe.exe"), ff_ver)
-                _set_checklist_item_status("win_ff", "done")
-
-            # 4. Windows HandBrakeCLI.exe
-            if do_all or "hbcli" in t_set:
-                _set_checklist_item_status("win_hb", "running")
-                _set_step(85.0, T("mgr_win_dl_hb", hb_ver))
-                hb_zip_dl = os.path.join(work_dir, "hb_win.zip")
-                hb_ext_dir = os.path.join(work_dir, "hb_ext")
-                os.makedirs(hb_ext_dir, exist_ok=True)
-                _download_url(f"https://github.com/HandBrake/HandBrake/releases/download/{hb_ver}/HandBrakeCLI-{hb_ver}-win-x86_64.zip", hb_zip_dl)
-                with zipfile.ZipFile(hb_zip_dl, "r") as zf:
-                    for m in zf.namelist():
-                        if os.path.basename(m).lower() == "handbrakecli.exe":
-                            with zf.open(m) as src_s, open(os.path.join(hb_ext_dir, "HandBrakeCLI.exe"), "wb") as dst_s:
-                                shutil.copyfileobj(src_s, dst_s)
-                _store_downloaded_windows_binary("hbcli", os.path.join(hb_ext_dir, "HandBrakeCLI.exe"), hb_ver)
-                _set_checklist_item_status("win_hb", "done")
-
-            # 5. Windows Native Launcher (HBWorker.exe)
-            if do_all or "launcher" in t_set:
-                _set_checklist_item_status("win_launcher", "running")
-                _set_step(95.0, T("mgr_win_sign_launcher", WORKER_VERSION))
-                if ensure_signed_windows_launcher_on_manager(force=True):
-                    lp = resolve_manager_binary_path("windows", "launcher")
-                    _, l_sz = get_file_md5_cached(lp) if lp else (None, 0)
-                    mark_checklist_binary_uploaded("windows", "launcher", WORKER_VERSION, l_sz)
-                    _set_checklist_item_status("win_launcher", "done")
-
-            # Novou „generaci“ (= všechny workery si smažou a znovu stáhnou VŠECHNY nástroje) jen při vynuceném
-            # přeinstalování. Běžnou aktualizaci workery poznají podle kontrolního součtu (md5) a stáhnou jen
-            # změněný nástroj (2.13.0 – dřív si např. ARM / Linux workery zbytečně stahovaly ~300 MB znovu).
-            if force_rebuild:
-                AppState.binary_generation = int(getattr(AppState, "binary_generation", 1) or 1) + 1
-                save_manager_config()
-            save_binary_versions_store()
-            with build_lock:
-                binary_build_state["status"] = "COMPLETED"
-                binary_build_state["progress"] = 100.0
-                binary_build_state["updating_tools"] = []
-                binary_build_state["step_message"] = T("mgr_win_completed_step")
-                binary_build_state["finished_at"] = int(time.time())
-            append_build_console_line(T("mgr_win_completed_console"))
-            append_manager_log(T("mgr_win_completed_log"))
-        except Exception as e:
-            err_msg = T("mgr_win_error_log", e)
-            logger.error(err_msg)
-            append_build_console_line(f"ERROR: {err_msg}")
-            append_manager_log(f"[Binaries] {err_msg}")
-            with build_lock:
-                for it in (binary_build_state.get("checklist") or []):
-                    if it.get("status") == "running":
-                        it["status"] = "error"
-                        it["detail"] = str(e)[:120]
-                binary_build_state["status"] = "ERROR"
-                binary_build_state["updating_tools"] = []
-                binary_build_state["step_message"] = err_msg
-                binary_build_state["finished_at"] = int(time.time())
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
-
-    def _guarded_worker_fn():
-        # Pojistka: chyba mimo vnitřní try (např. při přípravě work_dir) nesmí nechat stav viset v "BUILDING".
-        try:
-            _worker_fn()
-        except Exception as e:
-            logger.exception("[Binaries] Manager Windows download thread crashed")
-            with build_lock:
-                if binary_build_state.get("status") == "BUILDING":
-                    binary_build_state["status"] = "ERROR"
-                    binary_build_state["updating_tools"] = []
-                    binary_build_state["step_message"] = T("mgr_win_error_log", e)
-                    binary_build_state["finished_at"] = int(time.time())
-
-    threading.Thread(target=_guarded_worker_fn, daemon=True).start()
-    return {"ok": True, "manager_direct": True, "assigned_worker": "HB Manager", "targets": t_list}
 # ==============================================================================
 # 6. PARSOVÁNÍ MÉDIÍ, UDF .ISO ČTEČKA, STATISTIKY A POMOCNÉ FUNKCE FRONTY
 # ==============================================================================
@@ -3298,8 +2546,8 @@ def bootstrap_manager_runtime():
         preload_ui_lang()
         init_database_and_migrations()
         load_manager_config()
-        load_binary_versions_store()
         ensure_binary_dirs()
+        configure_toolsets()
         ensure_signed_windows_launcher_on_manager()
         load_media_cache()
         load_persisted_logs()
@@ -3329,14 +2577,6 @@ def _to_int(v):
         return 0
 
 
-def is_system_build_job(job: models.Job) -> bool:
-    if not job:
-        return False
-    # Systémovou build úlohu zakládá výhradně Manager (preset_name == "SYSTEM_BUILD");
-    # importovaný JSON z fronty se za SYSTEM_BUILD nikdy nesmí vydávat.
-    return getattr(job, "preset_name", None) == "SYSTEM_BUILD"
-
-
 def renumber_waiting_queue(db_session):
     waiting = (
         db_session.query(models.Job)
@@ -3348,23 +2588,16 @@ def renumber_waiting_queue(db_session):
 
     pos = 1
     for j in waiting:
-        if is_system_build_job(j):
-            if j.priority != 0:
-                j.priority = 0
-        else:
-            if j.priority != pos:
-                j.priority = pos
-            pos += 1
+        if j.priority != pos:
+            j.priority = pos
+        pos += 1
 
 
 def next_top_priority(db_session) -> int:
     """Vrátí prioritu pro zařazení běžné úlohy na začátek fronty bez přepisování celé fronty (O(1) zápis)."""
     row = (
         db_session.query(func.min(models.Job.priority))
-        .filter(
-            models.Job.status.in_(["WAITING", "PAUSED"]),
-            models.Job.preset_name != "SYSTEM_BUILD",
-        )
+        .filter(models.Job.status.in_(["WAITING", "PAUSED"]))
         .first()
     )
     min_p = row[0] if (row and row[0] is not None) else None
@@ -3377,10 +2610,7 @@ def next_bottom_priority(db_session) -> int:
     """Vrátí prioritu pro zařazení běžné úlohy na konec fronty bez přepisování celé fronty (O(1) zápis)."""
     row = (
         db_session.query(func.max(models.Job.priority))
-        .filter(
-            models.Job.status.in_(["WAITING", "PAUSED"]),
-            models.Job.preset_name != "SYSTEM_BUILD",
-        )
+        .filter(models.Job.status.in_(["WAITING", "PAUSED"]))
         .first()
     )
     max_p = row[0] if (row and row[0] is not None) else 0
@@ -3390,69 +2620,6 @@ def next_bottom_priority(db_session) -> int:
 def is_linux_worker(w_name: str) -> bool:
     diag = (worker_telemetry.get(w_name) or {}).get("diag") or {}
     return "linux" in str(diag.get("os") or "").lower()
-
-
-def select_best_linux_builder_worker(db_session, arch: str = "amd64"):
-    """
-    2-tier Linux builder selection:
-    Tier 1: Strongest IDLE online Linux worker (0 active compute jobs).
-    Tier 2: Strongest BUSY online Linux worker (runs SYSTEM_BUILD concurrently, bypassing slot limits).
-    Jen Linux workery dané architektury (podpora ARM, 2.13.0): amd64 staví sadu "linux" + Windows nástroje,
-    arm64 staví sadu "linux_arm64". ARM worker nikdy nestaví sadu pro x86 (ani když ho uživatel zvolí).
-    Ruční volba stavitele (preferred_builder_worker) platí jen pro x86.
-    """
-    want_arch = normalize_cpu_arch(arch)
-    now_ts = time.time()
-    online_lin = [w for w, t in active_workers.items()
-                  if (now_ts - t) <= 45 and is_linux_worker(w) and worker_arch(w) == want_arch]
-    if not online_lin:
-        return None, False, []
-
-    busy_workers = set()
-    if db_session is not None:
-        try:
-            active_rows = (
-                db_session.query(models.Job.worker_name)
-                .filter(
-                    models.Job.status.in_(COMPUTE_ACTIVE_STATUSES),
-                    models.Job.preset_name != "SYSTEM_BUILD",
-                    models.Job.worker_name.isnot(None),
-                )
-                .all()
-            )
-            busy_workers = {str(r[0]) for r in active_rows if r and r[0]}
-        except Exception:
-            busy_workers = set()
-
-    scored = []
-    for w_name in online_lin:
-        telem = worker_telemetry.get(w_name) or {}
-        diag = telem.get("diag") or {}
-        cores = float(telem.get("cores") or 1.0)
-        free_gb = float(diag.get("temp_free_gb") or 0.0)
-        cpu_m = str(diag.get("cpu_model") or "").lower()
-        ver_bonus = 25.0 if worker_versions.get(w_name, "") == WORKER_VERSION else 0.0
-        r9_bonus = 15.0 if any(k in cpu_m for k in ("9900x", "7950x", "9950x", "ryzen 9")) else 0.0
-        sp_pen = -50.0 if free_gb < 6.0 else 0.0
-        is_idle = w_name not in busy_workers
-        hw_score = round((cores * 2.0) + ver_bonus + r9_bonus + sp_pen, 1)
-        scored.append({
-            "worker_name": w_name,
-            "score": hw_score,
-            "tier": 1 if is_idle else 2,
-            "is_idle": is_idle,
-            "cores": telem.get("cores", 0),
-            "cpu_model": diag.get("cpu_model", "Linux CPU"),
-            "temp_free_gb": diag.get("temp_free_gb", 0.0),
-        })
-    scored.sort(key=lambda x: (1 if x["is_idle"] else 0, x["score"]), reverse=True)
-
-    pref = (AppState.preferred_builder_worker or "AUTO") if want_arch == "amd64" else "AUTO"
-    if pref != "AUTO":
-        if pref in online_lin:
-            return pref, False, scored
-        return scored[0]["worker_name"], True, scored
-    return scored[0]["worker_name"], False, scored
 
 
 def is_worker_premux_capable(w_name: str, use_local_temp: bool) -> bool:
@@ -3490,7 +2657,7 @@ def worker_verified_encoders(w_name: str) -> set:
 def job_video_encoder_id(job) -> str:
     """Krátký název kodéru úlohy. Bez předpočítaného sloupce (úloha bez metadat) ho vezme z JSON fronty."""
     enc = getattr(job, "video_encoder", None)
-    if not enc and not is_system_build_job(job):
+    if not enc:
         try:
             _, jn = unwrap_job_payload_nodes(job.hb_json_payload)
             vid_d = jn.get("Video") if isinstance(jn.get("Video"), dict) else {}
@@ -3504,8 +2671,6 @@ def worker_can_encode_job(w_name: str, job, gpu_slots=None) -> bool:
     """Smí worker úlohu převést kvůli kodéru? Úlohy pro CPU ano vždy, úlohy pro grafiku jen s ověřeným kodérem,
     který mu Manager zrovna nepozastavil po chybě, a jen když má worker na té grafice sloty (0 = grafiku nebere).
     gpu_slots: sloty po výrobcích {"nvidia": 1, …} (worker_gpu_slots_map) nebo jedno číslo pro všechny grafiky."""
-    if is_system_build_job(job):
-        return True
     enc = job_video_encoder_id(job)
     if not hbe.needs_hw_encoder(enc):
         return True
@@ -3533,8 +2698,6 @@ job_gpu_fail_workers = OrderedDict()   # job_id -> {worker: kodér} – kde úlo
 
 def job_gpu_device(job) -> str:
     """nvidia / intel / amd pro úlohu s kodérem grafiky (řada slotů grafiky), jinak "" (úloha pro procesor)."""
-    if is_system_build_job(job):
-        return ""
     enc = job_video_encoder_id(job)
     if not hbe.needs_hw_encoder(enc):
         return ""
@@ -3763,9 +2926,9 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
     """Online workery s příjmem úloh (kromě exclude), které by úlohu mohly převést (kodér grafiky, rozlišení, Pre-Mux,
     neprošlá kontrola výstupu u nich). Rozhoduje, jestli úlohu po chybě zkusit jinde.
     Stejné podmínky jako přidělování (2.15): worker s nedostupným úložištěm, v pauze po chybě přístupu ke zdroji
-    nebo ARM worker čekající na nástroje teď úlohy nedostane, takže se nepočítá."""
+    nebo worker čekající na nástroje ze sady teď úlohy nedostane, takže se nepočítá."""
     now = time.time() if now is None else now
-    if AppState.maintenance_mode or is_system_build_job(job):
+    if AppState.maintenance_mode:
         return []
     excl = set(exclude or ())
     pols = {p.worker_name: p for p in db_session.query(models.WorkerPolicy).all()}
@@ -3777,7 +2940,7 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
         if pol is None or not pol.is_enabled:
             continue
         if worker_storage_unavailable(w_name, now) or worker_cooldown_left(w_name) > 0 \
-                or worker_waits_for_arch_tools(w_name, mutate=False):
+                or worker_waits_for_tools(w_name):
             continue
         if not worker_can_encode_job(w_name, job, worker_gpu_slots_map(pol)):
             continue
@@ -4510,9 +3673,6 @@ def ffprobe_worker_loop():
 
 
 def get_job_media_info_ext(job):
-    if is_system_build_job(job):
-        return T("job_system"), "CLUSTER", T("job_compilation"), 0.0, "SYSTEM_BUILD"
-
     if job.id is not None:
         with media_cache_lock:
             ce = job_info_cache.get(job.id)
@@ -4651,8 +3811,6 @@ def get_job_media_info(job):
 
 
 def get_job_height(job):
-    if is_system_build_job(job):
-        return 720
     explicit_h = _to_int(getattr(job, "height", 0))
     if explicit_h > 0:
         return explicit_h
@@ -4679,8 +3837,6 @@ def get_job_height(job):
 
 def get_job_weight(job) -> int:
     """3-úrovňová váha úlohy ve slotech: 4K (height >= 1400 / 4K příznak) = 4, 1080p (900..1399) = 2, SD/720p (< 900) = 1."""
-    if is_system_build_job(job):
-        return 1
     res_attr = str(getattr(job, "res_out", "") or "").strip().lower()
     if res_attr == "4k":
         return 4
@@ -4726,8 +3882,6 @@ def default_slots_for_worker(pol_or_cap) -> int:
     return 4
 def sort_jobs_logic(jobs):
     def _key(j):
-        if is_system_build_job(j) and j.status in (["WAITING"] + ACTIVE_JOB_STATUSES):
-            return (-1, 0, j.id)
         cat = 0 if j.status in COMPUTE_ACTIVE_STATUSES else (1 if j.status == "WAITING_DISK" else (2 if j.status == "WAITING" else (3 if j.status == "PAUSED" else 4)))
         return (cat, j.priority, j.created_at, j.id)
     return sorted(jobs, key=_key)
@@ -4741,9 +3895,6 @@ def normalize_movie_name(name_str):
 
 
 def extract_structured_encoding_params(job):
-    if is_system_build_job(job):
-        return "system_build", job.encoder_summary or "Official sources + staticx", "staticx", "official", None, 0, 0
-
     pl, job_node = unwrap_job_payload_nodes(job.hb_json_payload)
     if not pl:
         return "unknown", "Unknown parameters", "default", "", None, 0, 0
@@ -4852,8 +4003,6 @@ DUP_KEY_CACHE_MAX = 10000
 def compute_job_duplicate_key_str(job) -> str:
     """Spočítá stabilní textový klíč duplicity (zdroj|titul|kapitoly|otisk) bez přístupu na disk."""
     try:
-        if is_system_build_job(job):
-            return ""
         pl, job_node = unwrap_job_payload_nodes(job.hb_json_payload)
         src = str(extract_orig_source_from_payload(pl) or job.source_path or "").replace("\\", "/").strip().rstrip("/").lower()
         if not src:
@@ -4869,8 +4018,6 @@ def compute_job_duplicate_key_str(job) -> str:
 
 def get_job_duplicate_key(job):
     """Textový klíč duplicity nebo None. Čte primárně perzistovaný sloupec `dup_key` (bez lazy loadu JSONu)."""
-    if is_system_build_job(job):
-        return None
     dk = getattr(job, "dup_key", None)
     if isinstance(dk, str):
         return dk if dk else None
@@ -5081,12 +4228,6 @@ def job_effective_duration_sec(job) -> float:
 
 
 def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True):
-    if is_system_build_job(job):
-        job.res_in, job.res_out, job.preset_name = "SYSTÉM", "CLUSTER", "SYSTEM_BUILD"
-        job.is_disc_source = False
-        job.burned_subs = 0
-        job.dup_key = ""
-        return
     try:
         in_l, out_l, _, dur_s, preset_n = get_job_media_info_ext(job)
         _, enc_sum, v_enc, v_preset, rf_val, a_cnt, s_cnt = extract_structured_encoding_params(job)
@@ -5095,7 +4236,7 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         job.video_duration_sec = dur_s if dur_s > 0 else 0.0
         job.range_duration_sec = job_range_duration_sec(job.hb_json_payload, job.video_duration_sec)
         job.eta_feat = compute_job_eta_features(job)
-        job.preset_name = "SYSTEM_BUILD (user)" if str(preset_n or "").strip() == "SYSTEM_BUILD" else preset_n
+        job.preset_name = preset_n
         job.encoder_summary = enc_sum
         job.video_encoder = v_enc
         job.video_preset = v_preset
@@ -5176,7 +4317,7 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
 def _fix_stats_for_partial_job(db_session, job: models.Job, range_dur: float):
     """Jednorázová oprava statistiky rychlosti (2.14): dokončená úloha jen na část filmu se dřív započítala
     celou délkou filmu (fps vyšlo mnohonásobně vyšší). Odečte rozdíl a přepočítá průměrné fps."""
-    if range_dur <= 0 or job.status != "COMPLETED" or is_system_build_job(job):
+    if range_dur <= 0 or job.status != "COMPLETED":
         return
     if (job.v_bitrate_in_kbps or 0) <= 0 or (job.src_size_bytes or 0) <= 0:
         return   # do statistiky se nikdy nezapočítala
@@ -5198,7 +4339,7 @@ def _fix_stats_for_partial_job(db_session, job: models.Job, range_dur: float):
 
 
 def record_job_to_encoding_stats(db_session, job: models.Job):
-    if is_system_build_job(job) or (job.v_bitrate_in_kbps or 0) <= 0 or job.v_bitrate_in_kbps == 2500 or (job.src_size_bytes or 0) <= 0:
+    if (job.v_bitrate_in_kbps or 0) <= 0 or job.v_bitrate_in_kbps == 2500 or (job.src_size_bytes or 0) <= 0:
         return
     try:
         w_clean = str(getattr(job, "worker_name", "") or "").strip()
@@ -5725,7 +4866,7 @@ def _eta_lane_util(w_name: str, lane: str):
 
 def eta_note_progress(job, w_name: str, paused: bool, fps_cur: float, fps_avg: float, now: float = None):
     """Průběžné měření převodu z hlášení workeru: čistý čas převodu (bez pauz), souběh a vytížení."""
-    if not w_name or job is None or is_system_build_job(job):
+    if not w_name or job is None:
         return
     now = now or time.time()
     jid = job.id
@@ -5786,8 +4927,6 @@ def eta_note_assigned(job, w_name: str, pol):
 
 def eta_record_completed_job(db, job, wall_sec: float = 0.0, power_mode: str = ""):
     """Dokončená úloha → nové měření pro odhady (volá se z complete_job)."""
-    if is_system_build_job(job):
-        return
     try:
         dur = job_effective_duration_sec(job)
         with eta_lock:
@@ -5844,7 +4983,7 @@ def eta_backfill_from_history(db, completed_jobs):
     added = 0
     for j in completed_jobs:
         try:
-            if is_system_build_job(j) or not j.worker_name:
+            if not j.worker_name:
                 continue
             dur = job_effective_duration_sec(j)
             if dur <= 0:
@@ -5999,7 +5138,7 @@ def initialize_structured_metadata():
                 populate_job_static_metadata(j, allow_disk_probe=(j.status != "COMPLETED"))
 
         for j in all_jobs:
-            if getattr(j, "eta_feat", None) is None and not is_system_build_job(j):
+            if getattr(j, "eta_feat", None) is None:
                 j.eta_feat = compute_job_eta_features(j)
         # 2.14: odhady času se učí z dokončených úloh – jednorázově doplnit měření z dosavadní historie
         if db.query(models.EncodeSample).count() == 0:
@@ -6009,7 +5148,7 @@ def initialize_structured_metadata():
                 append_manager_log(T("mgr_eta_backfill_done", n_bf))
 
         if db.query(models.EncodingStats).count() == 0 and not getattr(AppState, "analytics_seeded", False):
-            for cj in [j for j in all_jobs if j.status == "COMPLETED" and not is_system_build_job(j)]:
+            for cj in [j for j in all_jobs if j.status == "COMPLETED"]:
                 record_job_to_encoding_stats(db, cj)
             AppState.analytics_seeded = True
         elif db.query(models.EncodingStats).count() > 0:
@@ -6263,13 +5402,6 @@ def test_smb_unc_path(unc_path: str, username: str, password: str, need_write: b
     return res
 
 
-def get_cached_upstream_versions(max_age_s: int = UPSTREAM_CHECK_MIN_INTERVAL_S) -> dict:
-    up = binary_build_state.get("upstream_versions") or {}
-    if up.get("checked_at") and (time.time() - float(up.get("checked_at") or 0)) < max_age_s:
-        return dict(up)
-    return check_upstream_tool_versions()
-
-
 def _cluster_has_active_transfers() -> bool:
     db = SessionLocal()
     try:
@@ -6280,38 +5412,36 @@ def _cluster_has_active_transfers() -> bool:
         db.close()
 
 
-AUTO_BUILD_HOOK = None  # nastavuje main.py (auto_build_tick) – manager_core nesmí importovat main
+TOOLSET_TICK_S = 60
 
 
-def upstream_version_watcher_loop():
-    time.sleep(15)  # po startu nechat workery zaregistrovat (heartbeat)
+def background_watcher_loop():
+    """Hlídání na pozadí: sada nástrojů každou minutu (stažení pro nově připojené platformy, kontrola nové sady na
+    GitHubu podle kanálu – toolsets.tick je levný, když není co dělat) a nová verze Manageru na GHCR každých 5 minut."""
+    time.sleep(15)  # po startu nechat workery zaregistrovat (heartbeat) – podle nich se rozhoduje, které platformy stáhnout
+    last_ghcr = 0.0
     while True:
         try:
-            # Externí nástroje přes GitHub API cachovat na 60 min (UPSTREAM_CHECK_MIN_INTERVAL_S = 3600)
-            get_cached_upstream_versions(max_age_s=UPSTREAM_CHECK_MIN_INTERVAL_S)
-        except Exception:
-            pass
-        try:
-            if AUTO_BUILD_HOOK:
-                AUTO_BUILD_HOOK("watcher", True)
+            toolsets.tick()
         except Exception as e:
-            logger.warning(f"Auto SYSTEM_BUILD hook failed: {e}")
-        try:
-            # Lehká manifest kontrola GHCR každých 5 min (GHCR_CHECK_MIN_INTERVAL_S = 300)
-            st = check_ghcr_manager_update(force=True)
-            if (
-                getattr(AppState, "auto_update_cluster", False)
-                and st.get("update_available")
-                and st.get("docker_sock_available")
-                and not st.get("updating")
-                and not manager_update_blocked(st.get("remote_version") or "")
-                and binary_build_state.get("status") not in ("QUEUED", "BUILDING")
-                and not _cluster_has_active_transfers()
-            ):
-                perform_cluster_self_update(reason="auto")
-        except Exception:
-            pass
-        time.sleep(GHCR_CHECK_MIN_INTERVAL_S)
+            logger.warning(f"Tool set check failed: {e}")
+        if time.time() - last_ghcr >= GHCR_CHECK_MIN_INTERVAL_S:
+            last_ghcr = time.time()
+            try:
+                st = check_ghcr_manager_update(force=True)
+                if (
+                    getattr(AppState, "auto_update_cluster", False)
+                    and st.get("update_available")
+                    and st.get("docker_sock_available")
+                    and not st.get("updating")
+                    and not manager_update_blocked(st.get("remote_version") or "")
+                    and not toolsets.busy()
+                    and not _cluster_has_active_transfers()
+                ):
+                    perform_cluster_self_update(reason="auto")
+            except Exception:
+                pass
+        time.sleep(TOOLSET_TICK_S)
 
 
 def shutdown_database_cleanly():
@@ -6461,10 +5591,9 @@ def cleanup_deleted_worker_state(w_name: str):
         active_workers, worker_versions, worker_seen_ip, worker_seen_ip_recent, worker_update_now,
         worker_gpu_retest, worker_gpu_seen, encoding_now,
         worker_telemetry, worker_telemetry_history,
-        worker_file_errors, worker_cooldown, worker_intake_off_reason, worker_storage_state,
+        worker_file_errors, worker_cooldown, worker_intake_off_reason, worker_storage_state, worker_tools_wait_since,
     ):
         d.pop(w_name, None)
-    _arch_tools_gate_reset(w_name)
     clear_worker_gpu_blocks(w_name)
     with handshake_lock:
         worker_handshakes.pop(w_name, None)
@@ -6726,8 +5855,7 @@ def check_zombie_jobs():
                     job_heartbeats[j.id] = now_t
                     continue
 
-            limit_s = 900 if is_system_build_job(j) else 300
-            if now_t - job_heartbeats[j.id] > limit_s:
+            if now_t - job_heartbeats[j.id] > 300:
                 if j.status == "WAITING_DISK":
                     continue
                 j.attempt_count += 1
@@ -6736,16 +5864,9 @@ def check_zombie_jobs():
                 append_manager_log(
                     T("mgr_job_worker_stopped_responding", j.id, j.original_filename, j.worker_name)
                 )
-                if j.attempt_count >= 3 or is_system_build_job(j):
+                if j.attempt_count >= 3:
                     j.status = "ERROR"
                     setattr(j, "is_paused", False)
-                    if is_system_build_job(j):
-                        j.encoder_summary = f"Error: {j.error_detail}"
-                        with build_lock:
-                            binary_build_state["status"] = "ERROR"
-                            binary_build_state["updating_tools"] = []
-                            binary_build_state["step_message"] = j.error_detail
-                            binary_build_state["finished_at"] = int(time.time())
                     job_heartbeats.pop(j.id, None)
                     job_assigned_time.pop(j.id, None)
                     release_output_upload_slot(j.id)
@@ -6777,64 +5898,6 @@ def check_zombie_jobs():
         clean_old_jobs(30)
 
 
-# Které soubory smí builder nahrát pro jednotlivé cíle SYSTEM_BUILD (stejná logika jako
-# _should_build_tool v worker_linux.py). 7z.dll a HBWorker.exe v compute_updating_tools_list nejsou.
-BUILD_TARGET_UPLOADS = {
-    "7z": (("linux", "7z"), ("windows", "7z"), ("windows", "7z_dll")),
-    "mkvtoolnix": (("linux", "mkvmerge"), ("linux", "mkvpropedit"), ("windows", "mkvmerge"), ("windows", "mkvpropedit")),
-    "ffmpeg": (("linux", "ffmpeg"), ("linux", "ffprobe"), ("windows", "ffmpeg"), ("windows", "ffprobe")),
-    "hbcli": (("linux", "hbcli"), ("windows", "hbcli")),
-    "launcher": (("windows", "launcher"),),
-}
-
-
-def build_job_arch(payload) -> str:
-    """Architektura, pro kterou je SYSTEM_BUILD (payload["build_arch"]); starší úlohy bez ní = amd64."""
-    pl = payload if isinstance(payload, dict) else {}
-    return normalize_cpu_arch(pl.get("build_arch") or "amd64")
-
-
-def allowed_build_uploads(payload) -> set:
-    """Množina (os, nástroj), které smí builder nahrát během SYSTEM_BUILD s tímto zadáním.
-    Sestavení pro ARM (build_arch=arm64) smí nahrát jen nástroje pro Linux do sady linux_arm64."""
-    pl = payload if isinstance(payload, dict) else {}
-    tgts = set(pl.get("target_tools") or pl.get("targets") or ["all"])
-    force_all = bool(pl.get("force_all") or (pl.get("force_rebuild") and "all" in tgts))
-    uptodate = set(pl.get("uptodate_tools") or [])
-    out = set()
-    for t_key, pairs in BUILD_TARGET_UPLOADS.items():
-        if force_all or ((t_key not in uptodate) if ("all" in tgts) else (t_key in tgts)):
-            out.update(pairs)
-    if build_job_arch(pl) == "arm64":
-        out = {("linux_arm64", t) for (o, t) in out if o == "linux"}
-    elif build_job_arch(pl) != "amd64":
-        out = set()
-    return out
-
-
-def compute_updating_tools_list(targets: list, arch: str = "amd64") -> list:
-    t_set = set(targets or ["all"])
-    if normalize_cpu_arch(arch) == "arm64":
-        # Sestavení pro ARM mění jen sadu linux_arm64
-        tk_map = {"hbcli": ("hbcli",), "mkvtoolnix": ("mkvmerge", "mkvpropedit"), "ffmpeg": ("ffmpeg", "ffprobe"), "7z": ("7z",)}
-        keys = ALL_TOOLS if "all" in t_set else [k for t in tk_map if t in t_set for k in tk_map[t]]
-        return [f"linux_arm64_{k}" for k in keys]
-    if "all" in t_set:
-        return [f"{os_k}_{tk}" for os_k in ("linux", "windows") for tk in ALL_TOOLS]
-    out = []
-    if "hbcli" in t_set:
-        out.extend(["linux_hbcli", "windows_hbcli"])
-    if "mkvtoolnix" in t_set:
-        out.extend(["linux_mkvmerge", "linux_mkvpropedit", "windows_mkvmerge", "windows_mkvpropedit"])
-    if "ffmpeg" in t_set:
-        out.extend(["linux_ffmpeg", "linux_ffprobe", "windows_ffmpeg", "windows_ffprobe"])
-    if "7z" in t_set:
-        out.extend(["linux_7z", "windows_7z"])
-    if "launcher" in t_set:
-        out.append("windows_launcher")
-    return out
-
-
 def count_burned_subtitles(payload) -> int:
     """R1: kolik titulků má v HandBrake GUI zapnuté vypálení do obrazu (štítek Burn-in u úlohy)."""
     try:
@@ -6848,21 +5911,15 @@ def count_burned_subtitles(payload) -> int:
 
 
 def serialize_job(j: models.Job) -> dict:
-    sys_f = is_system_build_job(j)
     has_meta = bool(
-        sys_f
-        or (
-            j.res_in
-            and j.res_in not in ("Neznámé", "Unknown")
-            and j.res_out
-            and j.preset_name
-            and j.video_encoder
-            and ((j.video_duration_sec or 0) > 0 or j.status == "COMPLETED")
-        )
+        j.res_in
+        and j.res_in not in ("Neznámé", "Unknown")
+        and j.res_out
+        and j.preset_name
+        and j.video_encoder
+        and ((j.video_duration_sec or 0) > 0 or j.status == "COMPLETED")
     )
-    if sys_f:
-        in_l, out_l, dur_s, preset_n = T("job_system"), "CLUSTER", 0.0, "SYSTEM_BUILD"
-    elif has_meta:
+    if has_meta:
         in_l = j.res_in
         out_l = j.res_out
         dur_s = float(j.video_duration_sec or 0.0)
@@ -6870,17 +5927,17 @@ def serialize_job(j: models.Job) -> dict:
     else:
         in_l, out_l, _, dur_s, preset_n = get_job_media_info_ext(j)
 
-    full_s = j.source_path or ("" if sys_f else extract_orig_source_from_payload(j.hb_json_payload)) or j.original_filename
-    dest_fn = j.dest_path if sys_f else (j.dest_path.split('\\')[-1] if '\\' in (j.dest_path or "") else (j.dest_path or "").split('/')[-1])
+    full_s = j.source_path or extract_orig_source_from_payload(j.hb_json_payload) or j.original_filename
+    dest_fn = j.dest_path.split('\\')[-1] if '\\' in (j.dest_path or "") else (j.dest_path or "").split('/')[-1]
 
-    if not j.video_encoder and not sys_f:
+    if not j.video_encoder:
         populate_job_static_metadata(j, allow_disk_probe=False)
 
     eff_res_in = in_l if (in_l and in_l not in ("Neznámé", "Unknown")) else (j.res_in if (j.res_in and j.res_in not in ("Neznámé", "Unknown")) else T("job_unknown"))
     eff_res_out = out_l if out_l else (j.res_out or "1080p")
     eff_vid_dur = int(dur_s if dur_s > 0 else (j.video_duration_sec or 0))
     # Úloha jen na část filmu (2.14): délka = ta část, celý film zvlášť (odhad času, délka ve frontě, velikosti)
-    rng_dur = 0.0 if sys_f else float(getattr(j, "range_duration_sec", 0.0) or 0.0)
+    rng_dur = float(getattr(j, "range_duration_sec", 0.0) or 0.0)
     src_vid_dur = 0
     if rng_dur > 0:
         src_vid_dur, eff_vid_dur = eff_vid_dur, int(round(rng_dur))
@@ -6899,23 +5956,20 @@ def serialize_job(j: models.Job) -> dict:
     s_low = (full_s or "").lower()
     persisted_disc = getattr(j, "is_disc_source", None)
     is_disc = bool(
-        not sys_f
-        and (
-            persisted_disc is True
-            or s_low.endswith(".iso")
-            or "bdmv" in s_low
-            or "video_ts" in s_low
-        )
+        persisted_disc is True
+        or s_low.endswith(".iso")
+        or "bdmv" in s_low
+        or "video_ts" in s_low
     )
 
-    if not sys_f and src_b <= 0 and is_disc and full_s:
+    if src_b <= 0 and is_disc and full_s:
         with media_cache_lock:
             c_hit = media_cache.get(f"{full_s}::T1") or media_cache.get(full_s)
         if isinstance(c_hit, dict) and int(c_hit.get("src_bytes") or 0) > 0:
             src_b = int(c_hit["src_bytes"])
 
     full_vid_dur = src_vid_dur or eff_vid_dur   # velikost zdroje patří k celému filmu, ne k části
-    if not sys_f and src_b >= 100 * 1024 * 1024 and full_vid_dur > 60 and is_disc and (v_in <= 0 or a_in <= 0):
+    if src_b >= 100 * 1024 * 1024 and full_vid_dur > 60 and is_disc and (v_in <= 0 or a_in <= 0):
         est_v, est_a = estimate_disc_bitrates_from_size_and_duration(
             src_b, float(full_vid_dur), None, a_in
         )
@@ -6924,10 +5978,10 @@ def serialize_job(j: models.Job) -> dict:
         if est_a > 0 and a_in <= 0:
             a_in = est_a
 
-    is_ineff = bool(not sys_f and j.status == "COMPLETED" and v_in > 0 and v_out >= v_in)
+    is_ineff = bool(j.status == "COMPLETED" and v_in > 0 and v_out >= v_in)
 
     pm_stat = str(getattr(j, "premux_status", "") or "") if isinstance(getattr(j, "premux_status", ""), str) else ""
-    if not pm_stat and not sys_f:
+    if not pm_stat:
         if j.premux_applied:
             pm_stat = "OK"
         elif is_disc and j.status in ("IN_PROGRESS", "COPYING", "WAITING_DISK", "COMPLETED"):
@@ -6936,16 +5990,13 @@ def serialize_job(j: models.Job) -> dict:
     hold_reason = str(getattr(j, "disk_hold_reason", "") or "") if isinstance(getattr(j, "disk_hold_reason", ""), str) else ""
 
     b_subs_col = getattr(j, "burned_subs", None)
-    if sys_f:
-        burned_val = 0
-    elif b_subs_col is not None and int(b_subs_col) >= 0:
+    if b_subs_col is not None and int(b_subs_col) >= 0:
         burned_val = int(b_subs_col)
     else:
         burned_val = count_burned_subtitles(j.hb_json_payload)
 
     return {
         "id": j.id,
-        "is_system_job": sys_f,
         "is_disc_source": is_disc,
         "burned_subs": burned_val,
         "original_filename": j.original_filename,
@@ -6966,9 +6017,9 @@ def serialize_job(j: models.Job) -> dict:
         "preset_name": j.preset_name or preset_n,
         "encoder_summary": j.encoder_summary or "",
         "video_encoder": j.video_encoder or "",
-        "enc_id": "" if sys_f else hbe.canonical_encoder_id(j.video_encoder or "default"),
-        "enc_device": "" if sys_f else hbe.encoder_device(j.video_encoder or "default"),
-        "enc_label": "" if sys_f else hbe.encoder_label(j.video_encoder or "default"),
+        "enc_id": hbe.canonical_encoder_id(j.video_encoder or "default"),
+        "enc_device": hbe.encoder_device(j.video_encoder or "default"),
+        "enc_label": hbe.encoder_label(j.video_encoder or "default"),
         "enc_quality": hbe.quality_name(j.video_encoder or "default"),
         "video_preset": j.video_preset or "",
         "video_rf": rf_clean,
@@ -7004,5 +6055,5 @@ def serialize_job(j: models.Job) -> dict:
         "job_weight": get_job_weight(j),
         # Čekající úloha, která na těchto workerech neprošla kontrolou výstupu – dostane ji jen jiný worker (2.15: štítek)
         "check_failed_on": (sorted(w for w, r in job_failure_record(j).items() if r.get("audit"))
-                            if (j.status == "WAITING" and not sys_f) else []),
+                            if j.status == "WAITING" else []),
     }

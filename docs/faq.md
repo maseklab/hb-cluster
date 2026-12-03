@@ -27,7 +27,7 @@ The new Manager version is published but the worker image of the same version is
 Create an empty file `reset_admin_password` in the Manager's `/data` folder and wait 10 seconds – sign-in turns off.
 
 **Does it run on a Raspberry Pi?**
-Yes, in beta: the Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5 with a 64-bit system, ARM NAS). See [ARM (beta)](workers.md#arm-arm64--beta). A new ARM worker first builds its tools, which takes a while; until then it shows *Waiting for tools*.
+Yes, in beta: the Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5 with a 64-bit system, ARM NAS). See [ARM (beta)](workers.md#arm-arm64--beta). When the first ARM worker joins, the Manager downloads the ARM tools (a minute or two); until then the worker shows *Waiting for tools*.
 
 **Where are the logs?**
 In the **Live Logs** tab (Manager and all workers, in your browser's time zone). On disk: `cluster_manager.log` and `cluster_workers.log` in the Manager's `/data`, `worker.log` in a Linux worker's `/data`, `app\cluster_debug.log` in a Windows worker's folder. The Manager writes its log in UTC unless you set `TZ` for its container.

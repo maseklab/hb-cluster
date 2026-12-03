@@ -242,10 +242,8 @@ createApp({
       confirmingClearSmb: false,
       _clearSmbTimer: null,
       expandedWorkerHistory: {},
-      manualUploadOs: 'linux',
-      manualUploadTool: 'hbcli',
-      manualUploadVersion: '',
-      isUploadingCustomBinary: false,
+      isUploadingToolset: false,
+      toolsetUploadJson: null,
       isCheckingGitHub: false,
       isUpdatingFromGitHub: false,
       updateWaitActive: false,
@@ -311,8 +309,8 @@ createApp({
           auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, lpcm_passthru: true,
           gpu_hw_decode: true, qsv_low_power: true,
           smart_premux: false, ineffective_action: 'both', ineffective_prefix: '[HIGHER_BITRATE]_',
-          ineffective_subfolder: '_HIGHER_BITRATE_THAN_SOURCE', preferred_builder_worker: 'AUTO',
-          auto_build_on_first_run: true, auto_update_binaries: true, auto_update_cluster: true,
+          ineffective_subfolder: '_HIGHER_BITRATE_THAN_SOURCE',
+          auto_update_binaries: true, auto_update_cluster: true,
           default_staging_mode: 'Všechny formáty', default_power_mode: 'AUTO',
           default_use_local_temp: true, default_prioritize_4k: false,
           telemetry_source: 'both', worker_cpu_source: 'both', worker_ram_source: 'both', ram_format: 'gb_ratio',
@@ -322,7 +320,8 @@ createApp({
           linux_default_inputs_dir: '/mnt/nas/inputs', linux_default_outputs_dir: '/mnt/nas/outputs', linux_default_temp_dir: '/mnt/nvme/hb_temp'
         },
         binaries: {},
-        binary_builder: { status: 'IDLE', updating_tools: [], checklist: [], console_lines: [], upstream_versions: {}, missing_binaries: [], updates_available: [], binary_generation: 1 },
+        binary_generation: 1,
+        toolset: { channel: 'latest', busy: false, phase: '', platforms: {}, missing_binaries: [], active: null, newest: null, update_available: false },
         workers: [],
         queue: [],
         analytics: {}
@@ -482,10 +481,10 @@ createApp({
     logoStatus() {
       const remJobs = this.totalActiveCount + this.totalWaitingCount + this.totalWaitingDiskCount;
       if (this.otaActive) return 'updating';
-      // chybějící nástroje nejsou chyba, dokud se právě sestavují (první spuštění, aktualizace nástrojů)
-      const missingTools = (this.missingBinariesCount > 0) && !this.isBuildRunning;
+      // chybějící nástroje nejsou chyba, dokud je Manager právě stahuje (první spuštění, nová sada)
+      const missingTools = (this.missingBinariesCount > 0) && !this.toolsetDownloading;
       if ((this.errorCount > 0) || missingTools || (this.onlineWorkers.length === 0 && remJobs > 0)) return 'err';
-      if (this.isBuildRunning) return 'building';
+      if (this.toolsetDownloading) return 'building';
       if (this.logoWarnKey) return 'warn';
       if (this.logoUpdateKind) return 'upd';
       if (this.totalActiveCount > 0) return 'run';
@@ -514,45 +513,8 @@ createApp({
       if (!u) return this.t('set_smb_account_unset');
       return `${this.t('set_smb_account_set')} (${u})`;
     },
-    outdatedOrMissingToolTargets() {
-      const list = (this.toolUpdateCards || [])
-        .filter(c => c.isMissing || c.hasUpdate)
-        .map(c => c.target);
-      const miss = this.state.binary_builder?.missing_binaries || [];
-      if (miss.includes('windows_launcher') && !list.includes('launcher')) {
-        list.push('launcher');
-      }
-      return list;
-    },
-    hasOutdatedOrMissingTools() {
-      return this.outdatedOrMissingToolTargets.length > 0 || this.missingBinariesCount > 0 || this.anyToolNeedsUpdate;
-    },
     anyToolNeedsUpdate() {
-      return this.updatesAvailableCount > 0 || (this.toolUpdateCards || []).some(c => c.hasUpdate);
-    },
-    anyWorkerPendingToolSync() {
-      return this.onlineWorkers.some(w => this.workerPendingBinaries(w).length > 0);
-    },
-    mainBuildButtonState() {
-      if (this.hasOutdatedOrMissingTools) {
-        return {
-          cls: 'bg-sky-600 hover:bg-sky-500 text-white hb-sync-pulse',
-          icon: 'cog',
-          text: this.t('set_build_all')
-        };
-      }
-      if (this.anyWorkerPendingToolSync) {
-        return {
-          cls: 'bg-indigo-950/90 text-sky-200 border border-sky-500/80',
-          icon: 'download',
-          text: this.t('set_build_pending_sync')
-        };
-      }
-      return {
-        cls: 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-800/70 hover:border-emerald-600',
-        icon: 'cog',
-        text: this.t('set_build_uptodate')
-      };
+      return Boolean(this.state.toolset?.update_available);
     },
     navTabGroups() {
       const qLen = (this.state.queue || []).length;
@@ -561,9 +523,9 @@ createApp({
       const outLen = this.outdatedWorkersCount;
       const ghUpd = Boolean(this.state.github_updater?.update_available);
       const binUpd = this.anyToolNeedsUpdate;
-      const setBadge = this.isBuildRunning ? '' : ((this.missingBinariesCount > 0 || ghUpd) ? '!' : (binUpd ? '↑' : ''));
+      const setBadge = this.toolsetDownloading ? '' : ((this.missingBinariesCount > 0 || ghUpd) ? '!' : (binUpd ? '↑' : ''));
       const setCls = this.missingBinariesCount > 0 ? 'bg-rose-600 text-white hb-sync-pulse' : 'bg-violet-600 text-white hb-sync-pulse';
-      const setIconCls = this.isBuildRunning ? 'text-sky-400 hb-sync-pulse' : '';
+      const setIconCls = this.toolsetDownloading ? 'text-sky-400 hb-sync-pulse' : '';
       const monBadge = binUpd ? `${onLen} ↑` : (onLen > 0 ? String(onLen) : '');
       const monCls = binUpd ? 'bg-violet-600 text-white hb-sync-pulse' : 'bg-emerald-600 text-white';
 
@@ -642,63 +604,6 @@ createApp({
       return [{ id: 'search', label: this.t('mobile_search_lbl'), icon: 'search', badgeText: '', badgeCls: '' }]
         .concat(['logs', 'settings'].map(id => all.find(x => x.id === id)).filter(Boolean));
     },
-    updatesAvailableSummary() {
-      const cards = (this.toolUpdateCards || []).filter(c => c.hasUpdate);
-      if (cards.length > 0) {
-        return cards.map(c => `${c.shortTitle} v${c.onlineVer}`).join(', ');
-      }
-      return String(this.updatesAvailableCount);
-    },
-    toolUpdateCards() {
-      const bins = this.state.binaries || {};
-      const lin = bins.linux || {};
-      const win = bins.windows || {};
-      const arm = bins.linux_arm64 || {};
-      const hasArm = Boolean(this.state.binary_builder?.has_arm_workers);   // sada ARM jen s ARM workery v clusteru
-      const up = this.state.binary_builder?.upstream_versions || {};
-      const updTools = this.state.binary_builder?.updating_tools || [];
-      const ffRecent = Boolean(this.state.binary_builder?.ffmpeg_recent);
-
-      const hasLinWorker = this.builderWorkersList.length > 0;   // sada „linux“ = x86-64 (ARM ji nepoužívá)
-      const makeCard = (target, title, shortTitle, descKey, mainKey, extraLinKeys, extraWinKeys, upKey) => {
-        const lObj = lin[mainKey] || {};
-        const wObj = win[mainKey] || {};
-        const instVer = String((hasLinWorker ? lObj.version : '') || wObj.version || lObj.version || '').replace(/^v/, '');
-        let onlVer = String(up[upKey] || '').replace(/^v/, '');
-        const allLinOk = !hasLinWorker || [mainKey, ...extraLinKeys].every(k => lin[k]?.available);
-        const allWinOk = [mainKey, ...extraWinKeys].every(k => win[k]?.available);
-        const allArmOk = !hasArm || [mainKey, ...extraLinKeys].every(k => arm[k]?.available);
-        const isMissing = !allLinOk || !allWinOk || !allArmOk;
-        const armVer = String(arm[mainKey]?.version || '').replace(/^v/, '');
-        const isFfmpegNightly = (target === 'ffmpeg' && (/^N-/i.test(instVer) || (hasArm && /^N-/i.test(armVer))));
-        const suppressFfmpegAlert = (target === 'ffmpeg' && ffRecent && !isFfmpegNightly);
-        const hasUpdate = Boolean(!isMissing && !suppressFfmpegAlert && onlVer && onlVer !== 'latest' && (
-          (instVer && instVer !== onlVer) || (hasArm && armVer && armVer !== onlVer)));
-        const isUpdating = [mainKey, ...extraLinKeys, ...extraWinKeys].some(
-          k => updTools.includes(`linux_${k}`) || updTools.includes(`windows_${k}`) || updTools.includes(`linux_arm64_${k}`)
-        );
-        return {
-          target,
-          title,
-          shortTitle,
-          desc: this.t(descKey),
-          installedVer: instVer,
-          armVer,
-          hasArm,
-          onlineVer: onlVer,
-          isMissing,
-          hasUpdate,
-          isUpdating
-        };
-      };
-
-      return [
-        makeCard('hbcli', 'HandBrakeCLI', 'HBCLI', 'set_tool_hb_desc', 'hbcli', [], [], 'hb_latest'),
-        makeCard('mkvtoolnix', 'MKVToolNix', 'MKVToolNix', 'set_tool_mkv_desc', 'mkvmerge', ['mkvpropedit'], ['mkvpropedit'], 'mkvtoolnix_latest'),
-        makeCard('ffmpeg', 'FFmpeg & FFprobe', 'FFmpeg', 'set_tool_ff_desc', 'ffmpeg', ['ffprobe'], ['ffprobe'], 'ffmpeg_latest'),
-        makeCard('7z', '7-Zip (7zz / 7z.exe)', '7-Zip', 'set_tool_7z_desc', '7z', [], ['7z_dll'], 'sevenzip_latest')
-      ];
-    },
     isSearchPanelOpen() {
       return this.activeTab === 'search' || this.activeTab === 'history' || this.queueFiltersExpanded;
     },
@@ -706,7 +611,7 @@ createApp({
       const out = [];
       if (this.searchInQueue) {
         for (const j of (this.state.queue || [])) {
-          if (!j.is_system_job) out.push(j);
+          out.push(j);
         }
       }
       if (this.searchInCompleted) {
@@ -830,7 +735,7 @@ createApp({
     },
     // Shrnutí nástrojů a úložiště pro sbalený řádek v Monitoringu
     monToolsSummary() {
-      if (this.isBuildRunning) return { level: 'build', cls: 'bg-sky-950 border-sky-600 text-sky-200', text: this.t('mon_tools_building') };
+      if (this.toolsetDownloading) return { level: 'build', cls: 'bg-sky-950 border-sky-600 text-sky-200', text: this.t('mon_tools_downloading') };
       if (this.missingBinariesCount > 0) return { level: 'err', cls: 'bg-rose-950 border-rose-600 text-rose-200', text: this.t('mon_tools_missing', this.missingBinariesCount) };
       if (this.anyToolNeedsUpdate) return { level: 'upd', cls: 'bg-violet-950 border-violet-500 text-violet-200', text: this.t('mon_tools_update') };
       return { level: 'ok', cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('mon_tools_ok') };
@@ -904,11 +809,14 @@ createApp({
     },
     onlineWorkers() { return (this.state.workers || []).filter(w => w.is_online); },
     linuxWorkersList() { return (this.state.workers || []).filter(w => String(w?.telemetry?.diag?.os || '').toLowerCase().includes('linux')); },
-    // Stavitel nástrojů = jen x86-64 Linux worker (sada „linux“ je pro amd64; podpora ARM, 2.13.0)
-    builderWorkersList() { return this.linuxWorkersList.filter(w => this.workerArch(w) === 'amd64'); },
-    isBuildRunning() { const s = this.state.binary_builder?.status; return s === 'QUEUED' || s === 'BUILDING'; },
-    missingBinariesCount() { return (this.state.binary_builder?.missing_binaries || []).length; },
-    updatesAvailableCount() { return (this.state.binary_builder?.updates_available || []).length; },
+    // Sada nástrojů (2.15): Manager stahuje / ověřuje / instaluje archiv platformy (kontrola GitHubu se nepočítá)
+    toolsetDownloading() { const ts = this.state.toolset || {}; return Boolean(ts.busy && ['download', 'verify', 'install'].includes(ts.phase)); },
+    toolsetProgressPct() {
+      const ts = this.state.toolset || {};
+      if (ts.phase !== 'download') return ts.busy ? 100 : 0;
+      return ts.total > 0 ? Math.min(100, Math.round((Number(ts.done || 0) / Number(ts.total)) * 100)) : 0;
+    },
+    missingBinariesCount() { return (this.state.toolset?.missing_binaries || []).length; },
     enabledWorkersCount() { return (this.state.workers || []).filter(w => w.is_enabled).length; },
     localTempWorkersCount() { return (this.state.workers || []).filter(w => w.use_local_temp).length; },
     prio4kWorkersCount() { return (this.state.workers || []).filter(w => w.prioritize_4k).length; },
@@ -962,7 +870,7 @@ createApp({
         let topPx = 28 + Math.ceil(nameLen * 6.8);
         if (this.needsWorkerUpdate(w)) topPx += 14;
         if ((w?.held_disk_jobs_count || 0) > 0) topPx += 66;
-        if (this.workerMissingTools(w).length > 0 && !this.isBuildRunning) topPx += 64;
+        if (this.workerMissingTools(w).length > 0 && !this.workerToolsComing(w)) topPx += 64;
         else if (this.workerPendingBinaries(w).length > 0) topPx += 30;
         if (this.hasStorageIssue(w)) topPx += 36;
         if (!w?.is_enabled || this.state?.maintenance_mode) topPx += 44;
@@ -1152,7 +1060,7 @@ createApp({
     // Simulace fronty (2.14): odhad konce celé fronty i odhad převodu a workeru pro každou čekající úlohu.
     // Čas převodu na workeru počítá Manager z dokončených úloh (job.eta_w[worker] = [převod, mimo převod, podobných, základ]).
     queueEtaSim() {
-      const queue = (this.state.queue || []).filter(j => j && !j.is_system_job);
+      const queue = (this.state.queue || []).filter(j => j);
       const simJobs = {};
       if (!queue.length) return { total: 0, jobs: simJobs };
 
@@ -1638,14 +1546,14 @@ createApp({
           disabled: false
         });
       }
-      if (this.isBuildRunning) {
+      if (this.toolsetDownloading) {
         items.push({
           id: 'build',
           cls: 'bg-sky-600/90 hover:bg-sky-500 text-white font-mono font-bold',
-          icon: 'cog',
-          text: `${this.t('set_tool_preparing')} (${Number(this.state.binary_builder?.progress || 0).toFixed(0)}%)`,
+          icon: 'download',
+          text: `${this.t('ts_downloading_short')} (${this.toolsetProgressPct}%)`,
           title: '',
-          action: 'open_queue',
+          action: 'open_binaries',
           disabled: false
         });
       } else if (this.missingBinariesCount > 0) {
@@ -1663,8 +1571,8 @@ createApp({
           id: 'upd_tools',
           cls: 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-mono font-bold',
           icon: 'arrow-up-circle',
-          text: `${this.t('update_tools_hdr')}: ${this.updatesAvailableSummary}`,
-          title: this.updatesAvailableSummary,
+          text: `${this.t('update_tools_hdr')}: ${this.state.toolset?.newest?.set || ''}`,
+          title: this.toolsetVersionsText(this.state.toolset?.newest),
           action: 'open_binaries',
           disabled: false
         });
@@ -1787,34 +1695,32 @@ createApp({
       const areaStr = `0,${height} ${lineStr} ${width},${height}`;
       return { line: lineStr, area: areaStr };
     },
-    async uploadCustomBinary(ev) {
+    // Ruční nahrání sady (bez internetu, 2.15): archiv platformy z vydání tools-… (+ volitelně tools.json téže sady)
+    pickToolsetJson(ev) {
+      this.toolsetUploadJson = ev?.target?.files?.[0] || null;
+    },
+    async uploadToolsetArchive(ev) {
       const f = ev?.target?.files?.[0];
       if (!f) return;
-      this.isUploadingCustomBinary = true;
+      this.isUploadingToolset = true;
       try {
         const fd = new FormData();
         fd.append('file', f);
-        fd.append('is_custom', 'true');
-        if (this.manualUploadVersion.trim()) {
-          fd.append('version', this.manualUploadVersion.trim());
-        }
-        const r = await this.apiFetch(`/api/v2/binaries/upload/${encodeURIComponent(this.manualUploadOs)}/${encodeURIComponent(this.manualUploadTool)}`, {
-          method: 'POST',
-          body: fd
-        }, 0);
+        if (this.toolsetUploadJson) fd.append('tools_json', this.toolsetUploadJson);
+        const r = await this.apiFetch('/api/v2/toolset/upload', { method: 'POST', body: fd }, 0);
+        const d = await r.json().catch(() => ({}));
         if (r.ok) {
-          const d = await r.json();
-          this.toast(this.t('toast_bin_uploaded', d.os_type, d.tool, d.version));
-          this.manualUploadVersion = '';
+          const res = d.result || {};
+          this.toast(this.t(res.verified ? 'toast_ts_uploaded' : 'toast_ts_uploaded_unverified', res.set || '?', this.toolsetPlatformLabel(res.platform)), res.verified ? 'success' : 'warn');
+          this.applyToolsetPayload(d);
           this.fetchState(true);
         } else {
-          const err = await r.json().catch(() => ({}));
-          this.toast(err.detail || 'Upload failed!', 'error');
+          this.toast(d.detail || this.t('toast_ts_upload_failed'), 'error');
         }
       } catch (e) {
-        this.toast('Upload error!', 'error');
+        this.toast(this.t('toast_ts_upload_failed'), 'error');
       } finally {
-        this.isUploadingCustomBinary = false;
+        this.isUploadingToolset = false;
         if (ev?.target) ev.target.value = '';
       }
     },
@@ -1921,9 +1827,8 @@ createApp({
     updateDynamicFavicon() {
       try {
         const totalRemaining = this.totalActiveCount + this.totalWaitingCount + this.totalWaitingDiskCount;
-        const sysBuildFailed = String(this.state.binary_builder?.status || '').toUpperCase() === 'ERROR';
         const lowDiskCrit = Boolean(this.state.output_storage?.is_low_space);
-        const hasErr = (this.errorCount > 0) || sysBuildFailed || ((this.missingBinariesCount > 0) && !this.isBuildRunning) || lowDiskCrit || (this.onlineWorkers.length === 0 && totalRemaining > 0);
+        const hasErr = (this.errorCount > 0) || ((this.missingBinariesCount > 0) && !this.toolsetDownloading) || lowDiskCrit || (this.onlineWorkers.length === 0 && totalRemaining > 0);
         const hasGhUpd = Boolean(this.state.github_updater?.update_available);
         const hasWrkOrToolUpd = (this.outdatedWorkersCount > 0) || Boolean(this.anyToolNeedsUpdate);
         const hasUpd = hasGhUpd || hasWrkOrToolUpd;
@@ -2334,6 +2239,11 @@ createApp({
     workerPendingToolNames(w) {
       return ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z'].filter(k => this.isWorkerToolPendingSync(w, k)).map(k => this.toolTooltipLabel(k));
     },
+    // Worker nemá nástroje, ale brzy je mít bude: Manager sadu stahuje, nebo ji pro platformu workeru má a worker si ji
+    // stahuje (Manager to hlásí v tools_syncing, nejdéle 10 min). Není to chyba – červeně jen chyby (2.15).
+    workerToolsComing(w) {
+      return Boolean(this.toolsetDownloading || w?.tools_syncing);
+    },
     workerMissingTools(w) {
       const d = w?.telemetry?.diag;
       if (!d) return [];
@@ -2348,7 +2258,7 @@ createApp({
       const d = w?.telemetry?.diag || {};
       const osKey = this.getWorkerOsKey(w);
       const bins = (this.state.binaries && osKey) ? (this.state.binaries[osKey] || {}) : {};
-      const bld = this.isBuildRunning;
+      const bld = this.workerToolsComing(w);   // Manager sadu stahuje / worker si ji stahuje → chybějící nástroj brzy dorazí
       const items = [];
 
       const hbC = bins.hbcli || {};
@@ -2357,7 +2267,7 @@ createApp({
       const hbSync = Boolean(hbC.md5 && d.hb_md5 && hbC.md5 === d.hb_md5);
       items.push({
         key: 'hbcli',
-        label: hbMiss ? (bld ? '⚙️ HBCLI: Build...' : '! HBCLI: MISSING') : (hbPend ? 'HBCLI: Sync...' : `HBCLI: v${String(d.hb_version).replace(/^v/, '')}${hbSync ? ' ✓' : ''}`),
+        label: hbMiss ? (bld ? '⬇ HBCLI: Download...' : '! HBCLI: MISSING') : (hbPend ? 'HBCLI: Sync...' : `HBCLI: v${String(d.hb_version).replace(/^v/, '')}${hbSync ? ' ✓' : ''}`),
         cls: hbMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (hbPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `HandBrakeCLI ${hbMiss ? 'MISSING' : ('v' + String(d.hb_version).replace(/^v/, ''))} | x265 ${d.x265_version || '4.1'}\nMD5: ${d.hb_md5 || 'N/A'}`
       });
@@ -2369,7 +2279,7 @@ createApp({
       const ffVer = String(ffC.version || d.ffmpeg_version || 'OK').replace(/^v/, '');
       items.push({
         key: 'ffmpeg',
-        label: ffMiss ? (bld ? '⚙️ FFmpeg: Build...' : '! FFmpeg: MISSING') : (ffPend ? 'FFmpeg: Sync...' : `FFmpeg: v${ffVer}${ffSync ? ' ✓' : ''}`),
+        label: ffMiss ? (bld ? '⬇ FFmpeg: Download...' : '! FFmpeg: MISSING') : (ffPend ? 'FFmpeg: Sync...' : `FFmpeg: v${ffVer}${ffSync ? ' ✓' : ''}`),
         cls: ffMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (ffPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `FFmpeg + FFprobe (v${ffVer})\nMD5: ${d.ffmpeg_md5 || 'N/A'}`
       });
@@ -2381,7 +2291,7 @@ createApp({
       const mkvVer = String(d.mkv_version || mkvC.version || 'OK').replace(/^v/, '');
       items.push({
         key: 'mkv',
-        label: mkvMiss ? (bld ? '⚙️ MKVToolNix: Build...' : '! MKVToolNix: MISSING') : (mkvPend ? 'MKVToolNix: Sync...' : `MKVToolNix: v${mkvVer}${mkvSync ? ' ✓' : ''}`),
+        label: mkvMiss ? (bld ? '⬇ MKVToolNix: Download...' : '! MKVToolNix: MISSING') : (mkvPend ? 'MKVToolNix: Sync...' : `MKVToolNix: v${mkvVer}${mkvSync ? ' ✓' : ''}`),
         cls: mkvMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (mkvPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `MKVToolNix v${mkvVer}\nMD5: ${d.mkvmerge_md5 || 'N/A'}`
       });
@@ -2393,36 +2303,24 @@ createApp({
       const szVer = String((d.sevenzip_version && d.sevenzip_version !== 'OK') ? d.sevenzip_version : (szC.version || '26.06')).replace(/^v/, '');
       items.push({
         key: '7z',
-        label: szMiss ? (bld ? '⚙️ 7-Zip: Build...' : '! 7-Zip: MISSING') : (szPend ? '7-Zip: Sync...' : `7-Zip: v${szVer}${szSync ? ' ✓' : ''}`),
+        label: szMiss ? (bld ? '⬇ 7-Zip: Download...' : '! 7-Zip: MISSING') : (szPend ? '7-Zip: Sync...' : `7-Zip: v${szVer}${szSync ? ' ✓' : ''}`),
         cls: szMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (szPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `7-Zip v${szVer} (.ISO UDF support)\nMD5: ${d.sevenzip_md5 || 'N/A'}`
       });
 
       return items;
     },
-    getUpstreamVerForTool(toolKey) {
-      const up = this.state.binary_builder?.upstream_versions || {};
-      if (toolKey === 'hbcli') return String(up.hb_latest || '').replace(/^v/, '');
-      if (toolKey === 'mkvmerge' || toolKey === 'mkvpropedit') return String(up.mkvtoolnix_latest || '').replace(/^v/, '');
-      if (toolKey === 'ffmpeg' || toolKey === 'ffprobe') return String(up.ffmpeg_latest || '').replace(/^v/, '');
-      if (toolKey === '7z') return String(up.sevenzip_latest || '').replace(/^v/, '');
-      return '';
-    },
     getBinaryBarBadge(osKey, toolKey) {
       const c = this.state.binaries?.[osKey]?.[toolKey];
       const pend = this.onlineWorkers.filter(w => this.getWorkerOsKey(w) === osKey && this.isWorkerToolPendingSync(w, toolKey));
-      if ((c && c.updating) || (!c?.available && this.isBuildRunning)) {
-        return { cls: 'bg-sky-950 border-sky-400 text-sky-200 font-bold hb-sync-pulse', text: '⚙️ ' + this.t('set_tool_preparing'), tooltip: 'SYSTEM_BUILD in progress.' };
+      if (c && c.updating) {
+        return { cls: 'bg-sky-950 border-sky-400 text-sky-200 font-bold hb-sync-pulse', text: '⬇ ' + this.t('ts_pl_downloading'), tooltip: this.t('ts_bar_downloading_tip') };
       }
       if (c && c.available) {
         const mb = (c.size / 1048576).toFixed(1) + ' MB';
         const curVer = c.version ? String(c.version).replace(/^v/, '') : '';
-        let upVer = this.getUpstreamVerForTool(toolKey);
-        if ((toolKey === 'ffmpeg' || toolKey === 'ffprobe') && curVer.startsWith('N-') && /^\d{4}-\d{2}-\d{2}$/.test(upVer)) {
-          upVer = curVer;
-        }
-        const hasUpd = Boolean(upVer && upVer !== 'latest' && curVer && curVer !== upVer);
         const v = curVer ? `v${curVer} ` : '';
+        const tip = `${c.set ? this.t('ts_bar_set_tip', c.set) + '\n' : ''}File: ${c.filename}\nMD5: ${c.md5}`;
         if (pend.length > 0) {
           return {
             cls: 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse',
@@ -2430,33 +2328,75 @@ createApp({
             tooltip: `Waiting sync to: ${pend.map(x => x.worker_name).join(', ')}`
           };
         }
-        if (hasUpd) {
-          return {
-            cls: 'bg-amber-950/90 border-amber-400 text-amber-200 font-bold hb-sync-pulse hover:bg-amber-900',
-            text: `v${curVer} → v${upVer} ↑ (${mb})`,
-            tooltip: `${this.t('set_tool_click_hint')}\nFile: ${c.filename}\nMD5: ${c.md5}`
-          };
+        if (!c.set) {
+          return { cls: 'bg-amber-950/90 border-amber-500 text-amber-200', text: `${v || '? '}(${mb})`, tooltip: this.t('ts_pl_unknown_tip') + '\n' + tip };
         }
-        return {
-          cls: 'bg-emerald-950 border-emerald-700 text-emerald-300 hover:border-emerald-500',
-          text: `${v || 'OK '}(${mb})`,
-          tooltip: `File: ${c.filename}\nMD5: ${c.md5}`
-        };
+        return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300 hover:border-emerald-500', text: `${v || 'OK '}(${mb})`, tooltip: tip };
       }
       return { cls: 'bg-rose-950 border-rose-600 text-rose-200 font-bold hb-sync-pulse', text: '! MISSING', tooltip: `Missing in /data/binaries/${osKey}/` };
     },
-    async checkUpstreamVersions() {
-      const r = await this.apiFetch('/api/v2/binaries/check_upstream', { method: 'POST' });
-      if (r && r.ok) { this.toast(this.t('toast_upstream_checked')); this.fetchState(true); }
-      else { this.toast(this.t('toast_action_failed'), 'error'); }
+    // Sada nástrojů (2.15): Manager stahuje hotové nástroje z vydání tools-… na GitHubu
+    // „Čeká na nástroje“ u workeru (2.15): na kterou sadu čeká, nebo že pro jeho platformu sada není
+    workerWaitsToolsTip(w) {
+      if (!w?.tools_platform) return this.t('w_waits_tools_tip_none');
+      return this.t('w_waits_tools_tip', this.toolsetPlatformLabel(w.tools_platform));
     },
-    async handleMainBuildBtn() {
-      if (this.isBuildRunning) return;
-      if (this.hasOutdatedOrMissingTools) return this.startOutdatedBinaryBuild();
-      return this.checkUpstreamVersions();
+    // Monitoring: platformu ukázat, když ji cluster potřebuje nebo pro ni Manager nástroje má
+    toolsetPlatformShown(p) {
+      const pl = (this.state.toolset?.platforms || {})[p] || {};
+      return Boolean(pl.needed || (this.state.binaries?.[p]?.hbcli?.available));
     },
-    async triggerForceReinstallAll() {
-      if (this.isBuildRunning) return;
+    toolsetPlatformLabel(p) {
+      return ({ linux: 'Linux x86-64', linux_arm64: 'Linux ARM64', windows: 'Windows x64' })[p] || String(p || '?');
+    },
+    toolsetVersionsText(m) {
+      const v = (m && m.versions) || {};
+      if (!v.handbrake) return '';
+      return `HandBrake ${v.handbrake} · FFmpeg ${v.ffmpeg} · MKVToolNix ${v.mkvtoolnix} · 7-Zip ${v['7zip']}`;
+    },
+    toolsetSourceLabel() {
+      const ts = this.state.toolset || {};
+      if (!ts.active) return '';
+      if (ts.active.unverified) return this.t('ts_src_unverified');
+      return this.t({ github: 'ts_src_github', image: 'ts_src_image', upload: 'ts_src_upload' }[ts.source] || 'ts_src_github');
+    },
+    toolsetPlatformBadge(p) {
+      const pl = (this.state.toolset?.platforms || {})[p] || {};
+      switch (pl.state) {
+        case 'ok': return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('ts_pl_ok') };
+        case 'downloading': return { cls: 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse', text: `${this.t('ts_pl_downloading')} ${this.toolsetProgressPct} %` };
+        case 'installing': return { cls: 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse', text: this.t('ts_pl_installing') };
+        case 'other_set': return { cls: 'bg-amber-950 border-amber-500 text-amber-200', text: this.t('ts_pl_other_set', pl.set) };
+        case 'unknown_origin': return { cls: 'bg-amber-950 border-amber-500 text-amber-200', text: this.t('ts_pl_unknown') };
+        case 'damaged': return { cls: 'bg-rose-950 border-rose-600 text-rose-200 hb-sync-pulse', text: this.t('ts_pl_damaged') };
+        default:
+          return pl.needed
+            ? { cls: 'bg-rose-950 border-rose-600 text-rose-200 hb-sync-pulse', text: this.t('ts_pl_missing') }
+            : { cls: 'bg-slate-900 border-slate-700 text-slate-400', text: this.t('ts_pl_not_needed') };
+      }
+    },
+    applyToolsetPayload(d) {
+      if (!d || !d.toolset) return;
+      this.state.toolset = Object.assign({}, d.toolset, { missing_binaries: d.missing_binaries || [] });
+      if (d.binaries) this.state.binaries = d.binaries;
+    },
+    async toolsetAction(path, okKey) {
+      const r = await this.apiFetch(`/api/v2/toolset/${path}`, { method: 'POST' });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        this.applyToolsetPayload(d);
+        if (okKey) this.toast(this.t(okKey));
+      } else {
+        this.toast(d.detail || this.t('toast_action_failed'), 'error');
+      }
+      return r.ok;
+    },
+    toolsetCheck() { return this.toolsetAction('check', 'toast_ts_checking'); },
+    toolsetSwitch() { return this.toolsetAction('switch', 'toast_ts_switching'); },
+    toolsetUnpin() { return this.toolsetAction('unpin', 'toast_ts_unpinned'); },
+    toolsetRetry() { return this.toolsetAction('retry', 'toast_ts_retrying'); },
+    async toolsetReinstall() {
+      if (this.toolsetDownloading) return;
       if (this.requireTwoClickConfirm && !this.confirmingForceReinstall) {
         this.confirmingForceReinstall = true;
         if (this._forceReinstallTimer) clearTimeout(this._forceReinstallTimer);
@@ -2465,41 +2405,7 @@ createApp({
       }
       this.confirmingForceReinstall = false;
       if (this._forceReinstallTimer) { clearTimeout(this._forceReinstallTimer); this._forceReinstallTimer = null; }
-      return this.startBinaryBuild(['all'], true, true);
-    },
-    async startOutdatedBinaryBuild() {
-      const tgts = this.outdatedOrMissingToolTargets;
-      if (!tgts.length) {
-        this.toast(this.t('set_build_uptodate'));
-        return;
-      }
-      return this.startBinaryBuild(tgts, false, false);
-    },
-    async startBinaryBuild(targets, forceRebuild = false, forceAll = false) {
-      const targetList = Array.isArray(targets) && targets.length > 0 ? targets : ['all'];
-      const r = await this.apiFetch('/api/v2/binaries/start_build', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          targets: targetList,
-          target_tools: targetList,
-          force_rebuild: Boolean(forceRebuild || forceAll),
-          force_all: Boolean(forceAll),
-          preferred_worker: this.state.settings?.preferred_builder_worker || 'AUTO'
-        })
-      });
-      if (r.ok) {
-        const d = await r.json();
-        if (d.skipped) {
-          this.toast(d.detail || this.t('set_build_uptodate'));
-          this.fetchState(true);
-          return;
-        }
-        this.toast(this.t('toast_build_queued_fmt', d.assigned_worker));
-        this.switchTab('queue'); this.fetchState(true);
-      } else {
-        const err = await r.json().catch(() => ({}));
-        this.toast(err.detail || 'Cannot start build!', 'error');
-      }
+      return this.toolsetAction('reinstall', 'toast_ts_reinstalling');
     },
     workerStorageDirectOk(w) {
       const d = w?.telemetry?.diag;
@@ -2755,7 +2661,7 @@ createApp({
       return this.headerBubbleUniformWidthPx + ':' + this.onlineWorkers.map(w => [
         w.worker_name, this.needsWorkerUpdate(w) ? 1 : 0, w.held_disk_jobs_count || 0,
         this.hasStorageIssue(w) ? 1 : 0, (w.is_enabled && !this.state.maintenance_mode) ? 1 : 0,
-        w.active_jobs_count || 0, this.workerMissingTools(w).length, this.workerPendingBinaries(w).length
+        w.active_jobs_count || 0, this.workerMissingTools(w).length, this.workerPendingBinaries(w).length, w.tools_syncing ? 1 : 0
       ].join('|')).join(';');
     },
     // Jediné místo, které určuje stavovou barvu workeru (čipy v hlavičce, Monitoring, Workery).
@@ -2763,9 +2669,10 @@ createApp({
     workerStatusInfo(w) {
       const missing = this.workerMissingTools(w);
       const offline = !w?.is_online;
-      const err = offline || (missing.length > 0 && !this.isBuildRunning);
+      const coming = missing.length > 0 && this.workerToolsComing(w);
+      const err = offline || (missing.length > 0 && !coming);
       const heldDisk = (w?.held_disk_jobs_count || 0) > 0;
-      const premuxNotReady = Boolean(this.state?.settings?.smart_premux) && !this.isWorkerPremuxReady(w) && !this.isBuildRunning;
+      const premuxNotReady = Boolean(this.state?.settings?.smart_premux) && !this.isWorkerPremuxReady(w) && !this.workerToolsComing(w);
       const intakeOff = !w?.is_enabled || Boolean(this.state?.maintenance_mode);
       const warn = intakeOff || heldDisk || premuxNotReady;
       const enc = (w?.active_jobs_count || 0) > 0;
@@ -2786,6 +2693,10 @@ createApp({
         const reason = heldDisk ? this.t('st_reason_held_disk') : (intakeOff ? this.t('st_reason_intake_off') : this.t('st_reason_premux'));
         return { boxCls: 'bg-amber-900/90 border-amber-700', dotCls: 'bg-amber-400 hb-sync-pulse', lineCls: 'text-amber-200', updateGlowCls: needsUpd ? 'hb-bubble-upd-amber' : '',
                  cardCls: 'border-amber-700/80', stripeCls: 'border-l-4 border-l-amber-400', reason: reason + updSuffix };
+      }
+      if (coming) {   // stahuje nástroje ze sady – není to chyba
+        return { boxCls: 'bg-sky-950/90 border-sky-700/80', dotCls: 'bg-sky-400 hb-sync-pulse', lineCls: 'text-sky-200', updateGlowCls: '',
+                 cardCls: 'border-sky-800/80', stripeCls: 'border-l-4 border-l-sky-500', reason: this.t('st_reason_tools_sync') + updSuffix };
       }
       if (enc) {
         return { boxCls: 'bg-emerald-900/90 border-emerald-700', dotCls: 'bg-emerald-400', lineCls: 'text-emerald-200', updateGlowCls: needsUpd ? 'hb-bubble-upd-green' : '',
@@ -3160,9 +3071,9 @@ createApp({
     togglePremuxFilter(val) { this.filterPremux = (this.filterPremux === val) ? '' : val; this.resetFilterPages(); },
     toggleEncFilter(dev) { if (!dev) return; this.filterEncDev = (this.filterEncDev === dev) ? '' : dev; this.resetFilterPages(); },
     // Na čem úloha pojede (2.14): cpu / nvidia / intel / amd (mf, apple = hardware, který žádný worker HB Clusteru nemá).
-    // Starší Manager pole enc_device neposílá -> CPU; systémové sestavení nástrojů štítek nemá.
+    // Starší Manager pole enc_device neposílá -> CPU.
     jobEncDevice(j) {
-      if (!j || j.is_system_job) return '';
+      if (!j) return '';
       return j.enc_device || 'cpu';
     },
     jobMatchesEncDev(j, key) {
@@ -3984,7 +3895,7 @@ createApp({
     },
     workerActiveJobs(w) {
       const act = RUNNING_STATES.concat(['WAITING_DISK']);
-      return (this.state?.queue || []).filter(j => j.worker_name === w.worker_name && act.includes(j.status) && !j.is_system_job);
+      return (this.state?.queue || []).filter(j => j.worker_name === w.worker_name && act.includes(j.status));
     },
     // Ikona a popis systému workeru (stejné v Monitoringu i na záložce Workery)
     workerOsInfo(w) {
@@ -4131,8 +4042,7 @@ createApp({
     renumberLocalQueue(list) {
       let c = 1;
       for (const it of list) {
-        if (it.is_system_job) it.priority = 0;
-        else if (it.status === 'WAITING' || it.status === 'PAUSED') it.priority = c++;
+        if (it.status === 'WAITING' || it.status === 'PAUSED') it.priority = c++;
       }
     },
     async jobAction(jid, act) {
@@ -4156,7 +4066,7 @@ createApp({
           } else {
             const [it] = q.splice(idx, 1);
             it.status = 'WAITING'; it.is_paused = false; it.progress = 0; it.attempt_count = 0; it.error_code = '';
-            const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status) && !x.is_system_job);
+            const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status));
             q.splice(fIdx >= 0 ? fIdx : 0, 0, it);
           }
         } else if (act === 'release_disk') {
@@ -4165,7 +4075,7 @@ createApp({
         else if (act === 'down' && idx < q.length - 1) { [q[idx + 1], q[idx]] = [q[idx], q[idx + 1]]; }
         else if (act === 'to_top') {
           const [it] = q.splice(idx, 1);
-          const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status) && !x.is_system_job);
+          const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status));
           q.splice(fIdx >= 0 ? fIdx : 0, 0, it);
         } else if (act === 'to_bottom') { const [it] = q.splice(idx, 1); q.push(it); }
         this.renumberLocalQueue(q);
@@ -5136,15 +5046,21 @@ createApp({
         include_binaries: !!m.includeBinaries,
         dl: m.dlToken || ''
       };
+      // S nástroji: když je Manager ještě nemá (žádný Windows worker v clusteru), stáhne Windows sadu teď (2.15)
+      const needWinTools = payload.include_binaries && (this.state.toolset?.platforms?.windows?.state !== 'ok');
+      if (needWinTools) this.toast(this.t('toast_ts_pkg_fetching'));
       try {
         const r = await this.apiFetch('/api/v2/workers/package/windows', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        }, payload.include_binaries ? 240000 : 20000);
         if (!r.ok) {
           this.toast(this.t('toast_mgr_unreachable'), 'error');
           return;
+        }
+        if (payload.include_binaries && r.headers.get('x-hb-tools-included') === '0') {
+          this.toast(this.t('toast_ts_pkg_without_tools'), 'warn');
         }
         const blob = await r.blob();
         const cd = r.headers.get('content-disposition') || '';

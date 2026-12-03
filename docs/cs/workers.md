@@ -56,10 +56,10 @@ S namapovaným `docker.sock` se worker aktualizuje sám – stáhne nový obraz 
 
 Manager i Linux worker běží také na **64bitovém ARM** (arm64 / aarch64) – například na Raspberry Pi 4 / 5 s 64bitovým systémem nebo na ARM NAS. Obrazy jsou stejné (`ghcr.io/maseklab/hb-manager`, `ghcr.io/maseklab/hb-worker`, stejné značky); Docker si sám vybere ten správný, compose zůstává stejný. ARM a x86 workery jde v jednom clusteru kombinovat.
 
-- **ARM workery mají vlastní sadu nástrojů.** První připojený ARM worker sestaví HandBrakeCLI, FFmpeg, MKVToolNix a 7-Zip pro ARM (chvíli to trvá – na malém zařízení jako Raspberry Pi i hodinu a víc). Nástrojů pro x86 se to nedotkne. Monitoring → Nástroje ukazuje sadu ARM64 zvlášť.
-- **Dokud není jeho HandBrakeCLI hotový, ARM worker nedostává filmy** (na záložce Workery svítí *Čeká na nástroje*) – všechny workery tak převádějí stejnou verzí HandBrake. Čeká jen, dokud sestavení běží nebo se právě chystá, a nejvýš 1 hodinu; pokud sestavení selže nebo ho zrušíte, začne s vlastními nástroji.
+- **ARM workery mají v sadě nástrojů vlastní platformu** (Linux ARM64). Manager ji stáhne, jakmile se připojí první ARM worker (minuta či dvě); nástrojů pro x86 se to nedotkne. Monitoring → Nástroje ukazuje nástroje ARM64 zvlášť.
+- **Dokud nástroje nemá, ARM worker nedostává filmy** (na záložce Workery svítí *Čeká na nástroje*) – stejné pravidlo jako pro každý jiný worker, takže všechny workery převádějí stejnými verzemi.
 - **32bitový ARM** (například 32bitový Raspberry Pi OS) podporovaný není.
-- **Proč beta:** ARM se automaticky testuje u každého vývojového sestavení na skutečném ARM stroji (Manager, worker, sestavení nástrojů, zkušební převod), ale na skutečných domácích zařízeních zatím běžel málo. Cokoli, co nefunguje, prosím nahlaste v [Issues](https://github.com/maseklab/hb-cluster/issues).
+- **Proč beta:** ARM se automaticky testuje u každého vývojového sestavení na skutečném ARM stroji (Manager, worker, sada nástrojů, zkušební převod), ale na skutečných domácích zařízeních zatím běžel málo. Cokoli, co nefunguje, prosím nahlaste v [Issues](https://github.com/maseklab/hb-cluster/issues).
 
 Počítejte s mnohem nižší rychlostí než u stolního PC: x265 na Raspberry Pi 5 převádí 1080p rychlostí nanejvýš několika snímků za sekundu. ARM zařízení se nejlépe hodí jako další worker nebo jako stále zapnutý Manager.
 

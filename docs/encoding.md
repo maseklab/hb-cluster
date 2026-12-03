@@ -36,7 +36,7 @@ Jobs prepared in HandBrake with a graphics card encoder – **NVIDIA NVENC**, **
 - **Exactly like HandBrake.** The job is converted like the HandBrake GUI does it. Two HandBrake preferences are not stored in the exported queue – *decode the source on the graphics card* and *Intel QSV Low Power mode* – so set them in **Settings → Video Processing** the same way as in your HandBrake (both are on by default, as in HandBrake).
 - **Graphics card slots.** Graphics card jobs do not take CPU slots: every graphics card has its own slots, set separately for each card in the *Graphics* part of the worker card (default 1 job per card, 0 = that card takes no jobs). A worker with an NVIDIA and an Intel card can run a job on each card and CPU jobs at the same time. The worker's *Resolution* setting and the 4-slot rule for 4K apply to CPU jobs only – a graphics card job of any resolution can go to any worker that tested its encoder.
 - **Monitoring** shows the load of each graphics card next to CPU and RAM (whole card and HB Cluster jobs, 5-minute graph).
-- **Where it works now:** Windows workers – NVIDIA, Intel, AMD (AMD not tested on real hardware yet). Linux workers do not encode on graphics cards yet: their HandBrakeCLI is built without it. They show their graphics card, but get no graphics card jobs. Support for Linux is planned; until then there is no need to pass the graphics card into the worker container.
+- **Where it works now:** Windows workers – NVIDIA, Intel, AMD (AMD not tested on real hardware yet). Linux workers do not encode on graphics cards yet: the HandBrakeCLI of the tool set (x86-64) already contains Intel QSV, NVIDIA NVENC and AMD VCE and the worker tests them, but its container does not get the graphics card drivers yet, so the test fails and it gets no graphics card jobs. Support for Linux is planned; until then there is no need to pass the graphics card into the worker container.
 
 A fast graphics card encoder often waits for the source: HandBrake reads the film from the NAS only as fast as it encodes, so over a slow or distant connection (VPN, another building) the network sets the speed. Use **Copy source to local disk** for such a worker, or check the graphics card load in Monitoring – a nearly idle video encoder means the source is the limit.
 
@@ -54,12 +54,13 @@ Sources can be single video files, **Blu-ray folders (`BDMV`)** or **`.iso` imag
 
 ## Encoding tools
 
-The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip** to all workers:
+The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip** to all workers as one **tool set**:
 
-- With a **Linux worker** online, the strongest one builds static Linux tools from source.
-- **ARM workers** (beta) get their own set, built by an ARM worker; the x86 set stays untouched – see [ARM](workers.md#arm-arm64--beta).
-- When no x86 Linux worker is online (for example a Windows-only cluster), the Manager downloads the official Windows builds itself.
-- Optionally the Manager checks for new tool versions and updates them automatically (**Settings → Tools**).
+- Tool sets are built from the official sources and tested by GitHub Actions in this repository and published as `tools-…` releases: an archive for Linux x86-64, Linux ARM64 and Windows x64, `tools.json` with the SHA-256 of every file, and the complete source code.
+- The Manager downloads only the platforms the cluster uses (its own and the platform of every worker), checks the SHA-256 of the archive and of every file, and hands the tools out to the workers. When a worker of another platform joins, the Manager downloads that platform of the same set; until the worker has the tools, it shows *Waiting for tools*.
+- **All workers encode with the same versions:** a worker gets films only with the tools of the set. Neither the worker image nor a Windows worker uses other installed copies of HandBrake or FFmpeg.
+- **Which set:** a Manager release uses the set it was tested with. The development channel (`:dev`) follows the newest set on GitHub – automatically, or with a click when *Switch to new tool sets automatically* is off (**Settings → Tools**). Switching interrupts nothing: running encodes finish with the old tools, and a worker downloads the new ones as soon as none of its encodes is running (until then it takes no new films).
+- **Without internet**, upload the archive of each platform manually in **Settings → Tools → Advanced** (from the `tools-…` release on GitHub); with `tools.json` of the set the Manager verifies it.
 
 ## Queue, monitoring and statistics
 

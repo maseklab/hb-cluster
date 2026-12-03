@@ -6,16 +6,17 @@ HB Cluster is an independent project. It is **not affiliated with, endorsed by o
 
 ## Encoding tools
 
-The Manager downloads these tools from their official release pages (or the Linux images install them from Debian) and hands them to the workers **unmodified**. When you include them in the Windows worker package, the package redistributes them as well.
+The encoding tools are built by GitHub Actions in this repository from their unmodified official sources (the Windows HandBrakeCLI, MKVToolNix and 7-Zip are the official releases, repackaged) and published as **tool sets** – the `tools-…` releases of this repository. Every release contains an archive for Linux x86-64, Linux ARM64 and Windows x64 (each with `LICENSES.md` listing the licenses of all included parts), `tools.json` with the SHA-256 of every file, and the **complete corresponding source code** (`hb-tools-…-sources.tar`: the tools, the libraries built into them and the Debian source packages of the libraries packed into the Linux tools). The Manager downloads the tool set from there and hands the tools to the workers **unmodified**. When you include them in the Windows worker package, the package redistributes them as well.
 
 | Tool | Used for | License | Source code |
 |---|---|---|---|
-| [HandBrake / HandBrakeCLI](https://handbrake.fr/) | video encoding | GPL-2.0 | [github.com/HandBrake/HandBrake](https://github.com/HandBrake/HandBrake) – source archive of every release on the [releases page](https://github.com/HandBrake/HandBrake/releases) |
-| [FFmpeg / FFprobe](https://ffmpeg.org/) | analysis, subtitles, audio post-processing | LGPL-2.1+ or GPL-2.0+ / GPL-3.0+ depending on the build (both Linux and Windows builds used are GPL builds) | [ffmpeg.org/download.html](https://ffmpeg.org/download.html); Linux & Windows builds: [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) (build scripts and sources), [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) (source links per build) |
-| [MKVToolNix](https://mkvtoolnix.download/) (`mkvmerge`, `mkvpropedit`) | Pre-Mux, track fixes | GPL-2.0 | [mkvtoolnix.download/source.html](https://mkvtoolnix.download/source.html), [codeberg.org/mbunkus/mkvtoolnix](https://codeberg.org/mbunkus/mkvtoolnix) |
-| [7-Zip](https://www.7-zip.org/) (`7z`, `7zz`) / p7zip | unpacking `.iso` images | LGPL-2.1+ with the unRAR restriction; some parts BSD-3-Clause | [7-zip.org/download.html](https://www.7-zip.org/download.html), [github.com/ip7z/7zip](https://github.com/ip7z/7zip) |
+| [HandBrake / HandBrakeCLI](https://handbrake.fr/) | video encoding | GPL-2.0 | sources archive of the tool set release; [github.com/HandBrake/HandBrake](https://github.com/HandBrake/HandBrake) |
+| [FFmpeg / FFprobe](https://ffmpeg.org/) | analysis, subtitles, audio post-processing | LGPL-2.1+ (own build without GPL and non-free parts; the Windows build includes zlib, bzip2 and GNU libiconv) | sources archive of the tool set release; [ffmpeg.org/download.html](https://ffmpeg.org/download.html) |
+| [MKVToolNix](https://mkvtoolnix.download/) (`mkvmerge`, `mkvpropedit`) | Pre-Mux, track fixes | GPL-2.0 | sources archive of the tool set release; [mkvtoolnix.download/source.html](https://mkvtoolnix.download/source.html) |
+| [7-Zip](https://www.7-zip.org/) (`7zz`, `7z.exe`) | unpacking `.iso` images | LGPL-2.1+ with the unRAR restriction; some parts BSD-3-Clause | sources archive of the tool set release; [7-zip.org/download.html](https://www.7-zip.org/download.html) |
+| [staticx](https://github.com/JonathonReinhart/staticx) | packs the Linux HandBrakeCLI and MKVToolNix with their libraries into single files (its bootloader is part of these files) | GPL-2.0-only | sources archive of the tool set release; [github.com/JonathonReinhart/staticx](https://github.com/JonathonReinhart/staticx) |
 
-**Docker images** (`hb-manager`, `hb-worker`) are based on Debian (`python:3.11-slim-bookworm`) and contain Debian packages, among them `handbrake-cli`, `ffmpeg`, `mkvtoolnix` and `p7zip-full`. The source code of every Debian package is available from [sources.debian.org](https://sources.debian.org/) and [snapshot.debian.org](https://snapshot.debian.org/); the license of each package is listed in `/usr/share/doc/<package>/copyright` inside the image.
+**Docker images** (`hb-manager`, `hb-worker`) are based on Debian (`python:3.11-slim-bookworm`). The Manager image also contains the Debian packages `handbrake-cli`, `ffmpeg`, `mkvtoolnix` and `p7zip-full` – only for its own scanning of discs and `.iso` images until it has the tool set for its platform. The source code of every Debian package is available from [sources.debian.org](https://sources.debian.org/) and [snapshot.debian.org](https://snapshot.debian.org/); the license of each package is listed in `/usr/share/doc/<package>/copyright` inside the image.
 
 ## Manager and Linux worker (Python)
 
@@ -31,10 +32,7 @@ The Manager downloads these tools from their official release pages (or the Linu
 | [psutil](https://github.com/giampaolo/psutil) | BSD-3-Clause |
 | [smbprotocol](https://github.com/jborean93/smbprotocol) | MIT |
 | [py_webauthn](https://github.com/duo-labs/py_webauthn) (passkeys) | BSD-3-Clause |
-| [osslsigncode](https://github.com/mtrojnar/osslsigncode) (signs `HBWorker.exe` on Manager; also installed in Linux worker image) | GPL-3.0 |
-| [staticx](https://github.com/JonathonReinhart/staticx) (packages built Linux tools into self-contained binaries; bootloader embedded in packaged binaries) | GPL-2.0-only |
-| [patchelf](https://github.com/NixOS/patchelf) (ELF patching used by `staticx` in Linux worker image) | GPL-3.0+ |
-| [SCons](https://scons.org/) (build system used by `staticx` in Linux worker image) | MIT |
+| [osslsigncode](https://github.com/mtrojnar/osslsigncode) (signs `HBWorker.exe` on Manager) | GPL-3.0 |
 
 Their own dependencies are installed by `pip` from PyPI (or `apt` from Debian) under their respective licenses.
 
@@ -57,7 +55,7 @@ Their own dependencies are installed by `pip` from PyPI (or `apt` from Debian) u
 
 ## Build-time only
 
-These tools are used while building the Docker images or bundling web assets. They are not part of what HB Cluster runs or distributes: [Node.js](https://nodejs.org/) (MIT), GitHub Actions.
+These tools are used while building the Docker images, the tool sets or bundling web assets. They are not part of what HB Cluster runs or distributes: [Node.js](https://nodejs.org/) (MIT), GitHub Actions, the Debian compilers and build tools, [SCons](https://scons.org/) (MIT) and [patchelf](https://github.com/NixOS/patchelf) (GPL-3.0+) used by staticx.
 
 ## Logo font
 
