@@ -215,6 +215,7 @@ createApp({
       sidebarSide: localStorage.getItem('hb_sidebar_side') || 'right',
       headerOverflowing: false,
       bubblesMeasure: { sig: '', avail: 0, needW: 0 },
+      bubbleContent: { sig: '', px: 0 },   // změřená šířka obsahu bublin v hlavičce (pro stav štítků sig)
       cardShowDestPath: localStorage.getItem('hb_card_dest') !== 'false',
       cardShowPreset: localStorage.getItem('hb_card_preset') !== 'false',
       cardShowTechBadges: localStorage.getItem('hb_card_tech') !== 'false',
@@ -865,18 +866,24 @@ createApp({
       const ramChars = ramSrc === 'hb' ? 16 : (ramSrc === 'system' ? (5 + sysRamChars) : (5 + sysRamChars + 14));
       const telemWidthPx = Math.ceil(Math.max(cpuChars, ramChars) * 5.65 + 24);
       let maxTopRowPx = 148;
+      // Stejné podmínky jako štítky v bublině (index.html) – na každý štítek, který se ukáže, místo (2.15: dřív chyběly
+      // „⬇ Tools“ a „! Pre-Mux“ a obsah při více štítcích přetekl z bubliny na obě strany)
       for (const w of (this.onlineWorkers || [])) {
         const nameLen = String(w?.worker_name || '').length;
         let topPx = 28 + Math.ceil(nameLen * 6.8);
-        if (this.needsWorkerUpdate(w)) topPx += 14;
-        if ((w?.held_disk_jobs_count || 0) > 0) topPx += 66;
-        if (this.workerMissingTools(w).length > 0 && !this.workerToolsComing(w)) topPx += 64;
-        else if (this.workerPendingBinaries(w).length > 0) topPx += 30;
-        if (this.hasStorageIssue(w)) topPx += 36;
-        if (!w?.is_enabled || this.state?.maintenance_mode) topPx += 44;
+        if (this.needsWorkerUpdate(w) || this.workerPendingBinaries(w).length > 0) topPx += 18;   // šipka aktualizace / nástrojů
+        if (this.hasStorageIssue(w)) topPx += 36;                                                // Relay
+        if ((w?.held_disk_jobs_count || 0) > 0) topPx += 66;                                     // ! Disk (n×)
+        if (this.workerMissingTools(w).length > 0) topPx += 54;                                  // ! Tools / ⬇ Tools
+        if (this.workerShowsPremuxChip(w)) topPx += 64;                                          // ! Pre-Mux
+        if (!w?.is_enabled || this.state?.maintenance_mode) topPx += ((w?.active_jobs_count || 0) > 0 ? 52 : 44);   // hodiny (n×) / (Pauza)
         if (topPx > maxTopRowPx) maxTopRowPx = topPx;
       }
-      return Math.max(telemWidthPx, maxTopRowPx);
+      // Odhad podle počtu znaků nesedí na každé písmo (Windows × Linux) – po vykreslení se obsah změří
+      // (measureBubbleContent) a bublina se rozšíří, aby se jméno nemuselo zkracovat
+      const bc = this.bubbleContent;
+      const measuredPx = (bc.px && bc.sig === this.workersChipSignature()) ? bc.px : 0;
+      return Math.max(telemWidthPx, maxTopRowPx, measuredPx);
     },
     effectiveWorkersView() {
       if (this.workersPlacementMode === 'hidden') return 'hidden';
@@ -2244,6 +2251,12 @@ createApp({
     workerToolsComing(w) {
       return Boolean(this.toolsetDownloading || w?.tools_syncing);
     },
+    // Štítek „! Pre-Mux“ (bublina v hlavičce, postranní panel): Smart Pre-Mux zapnutý a worker ho neumí. Ne když nástroje
+    // chybějí nebo se stahují – Pre-Mux nejde právě kvůli nim, to říká štítek „! Tools“ / „⬇ Tools“.
+    workerShowsPremuxChip(w) {
+      return Boolean(this.state?.settings?.smart_premux) && !this.isWorkerPremuxReady(w) && !this.workerToolsComing(w)
+        && this.workerMissingTools(w).length === 0;
+    },
     workerMissingTools(w) {
       const d = w?.telemetry?.diag;
       if (!d) return [];
@@ -2658,11 +2671,42 @@ createApp({
       this.toast(this.t('toast_action_failed'), 'error');
     },
     workersBubbleSignature() {
-      return this.headerBubbleUniformWidthPx + ':' + this.onlineWorkers.map(w => [
+      return this.headerBubbleUniformWidthPx + ':' + this.workersChipSignature();
+    },
+    // Co je v bublinách workerů (jména a štítky) – bez šířky bubliny
+    workersChipSignature() {
+      return this.onlineWorkers.map(w => [
         w.worker_name, this.needsWorkerUpdate(w) ? 1 : 0, w.held_disk_jobs_count || 0,
         this.hasStorageIssue(w) ? 1 : 0, (w.is_enabled && !this.state.maintenance_mode) ? 1 : 0,
-        w.active_jobs_count || 0, this.workerMissingTools(w).length, this.workerPendingBinaries(w).length, w.tools_syncing ? 1 : 0
+        w.active_jobs_count || 0, this.workerMissingTools(w).length, this.workerPendingBinaries(w).length, w.tools_syncing ? 1 : 0,
+        this.workerShowsPremuxChip(w) ? 1 : 0, this.uiLang
       ].join('|')).join(';');
+    },
+    // Skutečná šířka obsahu bublin (tečka, celé jméno, štítky, mezery, okraje) – nejširší bublina určí šířku všech
+    measureBubbleContent() {
+      const bEl = this.$refs.headerBubbles;
+      if (!bEl || this.effectiveWorkersView !== 'bubbles') return;
+      let need = 0;
+      for (const btn of bEl.children) {
+        const row = btn.firstElementChild;
+        if (!row) continue;
+        const bs = getComputedStyle(btn);
+        const frame = ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((a, k) => a + (parseFloat(bs[k]) || 0), 0);
+        const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
+        let w = 0, n = 0;
+        for (const el of row.children) {
+          // jméno: celá šířka, i když je zkrácené; ostatní podle obdélníku (SVG šipka offsetWidth nemá)
+          w += el.classList.contains('truncate') ? el.scrollWidth : (el.getBoundingClientRect().width || 0);
+          n++;
+        }
+        need = Math.max(need, Math.ceil(w + gap * Math.max(0, n - 1) + frame + 2));
+      }
+      const sig = this.workersChipSignature();
+      const bc = this.bubbleContent;
+      if (need > 0 && (bc.sig !== sig || Math.abs(bc.px - need) > 1)) {
+        this.bubbleContent = { sig, px: need };
+        this.$nextTick(() => this.recalcHeaderWorkersFit());
+      }
     },
     // Jediné místo, které určuje stavovou barvu workeru (čipy v hlavičce, Monitoring, Workery).
     // Modrá = v klidu, zelená = pracuje, oranžová = chce pozornost, červená = chyba / offline, fialová pulzace = aktualizace.
@@ -2786,6 +2830,7 @@ createApp({
       // používáme klidovou šířku pravých tlačítek + pevnou rezervu (185 px) pro hover rozbalení,
       // aby najetí myší na Ko-fi / Pauzu / Příjem úloh nikdy neposunulo bubliny workerů mimo hlavičku.
       this.windowWidth = window.innerWidth;
+      this.measureBubbleContent();
       if (this.workersPlacementMode !== 'auto') return;
       const n = this.onlineWorkers.length;
       if (n === 0) { this.headerOverflowing = false; return; }

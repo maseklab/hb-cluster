@@ -243,6 +243,12 @@ _DATA_DIR_LOCK = None if SELFTEST else acquire_data_dir_lock(WORKER_DATA_DIR, WO
 log_buffer = None
 _config_file_lock = threading.Lock()
 _bin_sync_lock = threading.Lock()
+# Nástroje pro diagnostiku se zveřejní najednou a první heartbeat počká na první kontrolu nástrojů (2.15.0-dev.8):
+# heartbeat běží souběžně se synchronizací při startu a viděl HandBrakeCLI a FFmpeg bez MKVToolNix a 7-Zip – Manager
+# pak pár sekund po každém startu workeru ukazoval červenou „! Tools“ a „! Pre-Mux“.
+_tools_pub_lock = threading.Lock()
+_tools_first_sync = threading.Event()
+TOOLS_FIRST_SYNC_WAIT_S = 30
 _shutdown_event = threading.Event()
 _updating_or_restarting = False
 
@@ -895,32 +901,34 @@ def sync_and_resolve_hb_binary():
         except Exception:
             pass
 
-        cp = TOOLS.current_paths()
-        for p in cp.values():
-            try:
-                if not os.access(p, os.X_OK):
-                    os.chmod(p, 0o755)
-            except OSError:
-                pass
-        hb = cp.get("hbcli")
-        ok_hb = bool(hb) and test_hb_binary(hb)[0]
-        HANDBRAKE_CLI = hb or CUSTOM_HB_PATH
-        HB_BINARY_SOURCE = "Manager (bin/)" if ok_hb else "MISSING!"
-        ff = cp.get("ffmpeg")
-        ok_ff = bool(ff) and test_ff_binary(ff)[0]
-        FFMPEG_CLI = ff if ok_ff else None
-        FFMPEG_BINARY_SOURCE = "Manager (bin/)" if ok_ff else "MISSING!"
+        try:
+            cp = TOOLS.current_paths()
+            for p in cp.values():
+                try:
+                    if not os.access(p, os.X_OK):
+                        os.chmod(p, 0o755)
+                except OSError:
+                    pass
+            hb = cp.get("hbcli")
+            ok_hb = bool(hb) and test_hb_binary(hb)[0]
+            ff = cp.get("ffmpeg")
+            ok_ff = bool(ff) and test_ff_binary(ff)[0]
 
-        def _tool_ok(k):
-            p = cp.get(k)
-            return p if (p and test_ff_binary(p)[0]) else None
+            def _tool_ok(k):
+                p = cp.get(k)
+                return p if (p and test_ff_binary(p)[0]) else None
 
-        FFPROBE_CLI = _tool_ok("ffprobe")
-        MKVPROPEDIT_CLI = _tool_ok("mkvpropedit")
-        MKVMERGE_CLI = _tool_ok("mkvmerge")
-        SEVENZIP_CLI = _tool_ok("7z")
-        TOOLS.publish(_tool_globals())
-        return HANDBRAKE_CLI
+            fp, mp, mm, sz = _tool_ok("ffprobe"), _tool_ok("mkvpropedit"), _tool_ok("mkvmerge"), _tool_ok("7z")
+            with _tools_pub_lock:   # všechny nástroje najednou (diagnostika v heartbeatu běží souběžně)
+                HANDBRAKE_CLI = hb or CUSTOM_HB_PATH
+                HB_BINARY_SOURCE = "Manager (bin/)" if ok_hb else "MISSING!"
+                FFMPEG_CLI = ff if ok_ff else None
+                FFMPEG_BINARY_SOURCE = "Manager (bin/)" if ok_ff else "MISSING!"
+                FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI = fp, mp, mm, sz
+            TOOLS.publish(_tool_globals())
+            return HANDBRAKE_CLI
+        finally:
+            _tools_first_sync.set()
 
 
 def extract_x265_version(hb_path):
@@ -1126,13 +1134,14 @@ def get_linux_caps() -> dict:
 
 def collect_diagnostics():
     global cached_diagnostics
-    hb_p = HANDBRAKE_CLI
+    with _tools_pub_lock:   # snímek nástrojů z jedné synchronizace (ne napůl stará, napůl nová)
+        hb_p, ff_p, fp_p, mp_p, mm_p, sz_p = HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI
+        hb_src, ff_src = HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE
     ok, hb_v = test_hb_binary(hb_p) if os.path.isfile(hb_p) else (False, "")
     if not ok:
         hb_v = "MISSING"
     x265_v = extract_x265_version(hb_p) if ok else "N/A"
 
-    ff_p, fp_p, mp_p, mm_p, sz_p = FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI
     cp = TOOLS.current_paths()   # MD5 pro bránu Manageru = soubory aktuální složky sady (i když nejdou spustit)
 
     ok_ff, ff_v = test_ff_binary(ff_p)
@@ -1164,13 +1173,13 @@ def collect_diagnostics():
         "cpu_topology": topo,
         "custom_cores": list(current_custom_cores),
         "hb_version": hb_v,
-        "hb_source": HB_BINARY_SOURCE,
+        "hb_source": hb_src,
         "hb_path": hb_p,
         "hb_md5": wc.compute_file_md5(cp.get("hbcli") or hb_p),
         "x265_version": x265_v,
         "ffmpeg_ok": bool(ff_p and ok_ff),
         "ffmpeg_version": ff_v,
-        "ffmpeg_source": FFMPEG_BINARY_SOURCE,
+        "ffmpeg_source": ff_src,
         "ffmpeg_md5": wc.compute_file_md5(cp.get("ffmpeg") or ff_p),
         "ffprobe_ok": fp_p is not None,
         "ffprobe_md5": wc.compute_file_md5(cp.get("ffprobe") or fp_p),
@@ -1278,6 +1287,9 @@ def sample_telemetry():
             pass
 
         if not cached_diagnostics:
+            # první heartbeat: počkat na první kontrolu nástrojů (obvykle pár sekund; při stahování sady nejvýš 30 s,
+            # pak worker nahlásí, že nástroje nemá – Manager ukáže modře „stahuje nástroje“)
+            _tools_first_sync.wait(TOOLS_FIRST_SYNC_WAIT_S)
             collect_diagnostics()
         else:
             try:

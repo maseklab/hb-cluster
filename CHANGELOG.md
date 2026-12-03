@@ -5,6 +5,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 ### Added
 - **Tool sets from GitHub:** HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip are no longer built by Linux workers or downloaded from each project's website. GitHub Actions in this repository builds and tests them for Linux x86-64, Linux ARM64 and Windows x64 and publishes them as tool sets (`tools-…` releases, together with the complete source code). The Manager downloads only the platforms your cluster uses, checks the SHA-256 of the archive and of every file and hands the tools to the workers as before; a worker of a new platform gets them a minute or two after it joins. A Manager release uses the tool set it was tested with, the development channel (`:dev`) follows the newest tool set (*Switch to new tool sets automatically* in Settings → Tools). Without internet, upload the archives in Settings → Tools → Advanced.
 - **Manual job actions in the Manager log:** stopping, putting back in the queue (also from *Completed*), postponing, pausing and resuming a running job, *Upload now* and resolving duplicates are written to the Manager log like deleted jobs (number and name of each job), so the log shows why a job stopped or came back. Moving jobs within the queue is not logged.
+- **Tool updates between HB Cluster versions:** when a new tool set has been on GitHub for a few days, a small release that changes only the tool set follows (for example 2.15.1) once the maintainer approves it, so `:latest` gets new versions of HandBrake, FFmpeg, MKVToolNix and 7-Zip without waiting for the next HB Cluster version.
 - **Graphics card load in the Windows worker window:** under CPU and RAM, every graphics card has its own row with the share of HB Cluster jobs and the load of the whole card, as on the worker card in the Manager.
 
 ### Changed
@@ -25,6 +26,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Clearing the log of one worker** in Live Logs also clears it from the log file, so its lines no longer come back after a Manager restart.
 - **First start after an update:** the Manager log lines about the database backup, the job table conversion and the time estimates are in the Manager's language.
 - **`HBWorker.exe.old`**, left behind after an update of the Windows launcher, is deleted when the worker starts and by the uninstaller.
+- **Worker bubbles in the header:** with several badges at once (for example *! Pre-Mux* together with *(Paused)*) the content no longer spills out of the bubble on both sides, and *! Pre-Mux* is no longer shown next to *! Tools* – Smart Pre-Mux does not work only because the tools are missing.
 - **Time estimates:** a graphics card job slowed down by the processor (for example NVENC with 4K → 1080p scaling) no longer counts as slowed down by the network, the queue estimate waits for a paused graphics card encoder, one failed detection of graphics cards no longer runs the encoder test twice, and jobs for a range given in frames use the real frame rate when the queue contains it.
 
 ## [2.14.0] - 2026-12-02

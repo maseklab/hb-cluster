@@ -335,16 +335,16 @@ Core UI Architecture:
                     :style="{ width: headerBubbleUniformWidthPx + 'px', minWidth: headerBubbleUniformWidthPx + 'px' }"
                     :class="[workerStatusInfo(w).boxCls, workerStatusInfo(w).updateGlowCls, (activeTab === 'workers' && highlightedWorker === w.worker_name) ? 'ring-2 ring-sky-400 scale-[1.02]' : 'hover:brightness-110']"
                     class="border rounded-xl px-2.5 py-1 flex flex-col items-center justify-center shadow-sm transition-all cursor-pointer shrink-0 whitespace-nowrap">
-              <div class="text-xs font-bold text-white leading-tight flex items-center justify-center gap-1 whitespace-nowrap w-full">
+              <div class="text-xs font-bold text-white leading-tight flex items-center justify-center gap-1 whitespace-nowrap w-full min-w-0 overflow-hidden">
                 <span class="w-2 h-2 rounded-full shrink-0" :class="workerStatusInfo(w).dotCls"></span>
-                <span>{{ w.worker_name }}</span>
+                <span class="truncate min-w-0">{{ w.worker_name }}</span>
                 <svg v-if="needsWorkerUpdate(w)" class="w-3.5 h-3.5 text-violet-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
                 <svg v-else-if="workerPendingBinaries(w).length > 0" class="w-3.5 h-3.5 text-sky-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m0 0-6-6m6 6 6-6"/></svg>
                 <span v-if="hasStorageIssue(w)" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded shrink-0">Relay</span>
                 <span v-if="w.held_disk_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">! Disk ({{ w.held_disk_jobs_count }}×)</span>
                 <span v-if="workerMissingTools(w).length > 0 && !workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
                 <span v-else-if="workerMissingTools(w).length > 0 && workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">⬇ Tools</span>
-                <span v-if="state.settings?.smart_premux && !isWorkerPremuxReady(w) && !workerToolsComing(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
+                <span v-if="workerShowsPremuxChip(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
                 <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse flex items-center gap-1 shrink-0"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span>({{ w.active_jobs_count }}×)</span>
                 <span v-else-if="!w.is_enabled || state.maintenance_mode" class="text-[10px] text-amber-200 hb-sync-pulse shrink-0">({{ t('paused_short') }})</span>
               </div>
@@ -3062,7 +3062,7 @@ Core UI Architecture:
             <span v-if="w.held_disk_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">! Disk ({{ w.held_disk_jobs_count }}×)</span>
             <span v-if="workerMissingTools(w).length > 0 && !workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
             <span v-else-if="workerMissingTools(w).length > 0 && workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">⬇ Tools</span>
-            <span v-if="state.settings?.smart_premux && !isWorkerPremuxReady(w) && !workerToolsComing(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
+            <span v-if="workerShowsPremuxChip(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
             <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse flex items-center gap-1 shrink-0"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span>({{ w.active_jobs_count }}×)</span>
             <span v-else-if="!w.is_enabled || state.maintenance_mode" class="text-[10px] text-amber-200 hb-sync-pulse shrink-0">({{ t('paused_short') }})</span>
           </div>

@@ -41,6 +41,28 @@ HandBrake čte zdroj jen tak rychle, jak převádí. Na pomalém nebo vzdálené
 **Jde to i bez NASu?**
 Ano. Workery bez přístupu ke sdíleným složkám přenášejí zdroj i výsledek přes Manager (HTTP relay).
 
+**Jak zobrazit HB Cluster na dashboardu Homepage?**
+Přidejte službu s widgetem `customapi` z Homepage. Čte `GET /api/stats` z Manageru – jen počty online workerů a úloh, čitelné bez přihlášení (viz další otázka). Místo `<manager>` doplňte adresu svého Manageru:
+
+```yaml
+- HB Cluster:
+    icon: mdi-video-vintage
+    href: http://<manager>:8383
+    description: Distribuované kódování videa
+    widget:
+      type: customapi
+      url: http://<manager>:8383/api/stats
+      mappings:
+        - field: online_workers
+          label: Online workery
+        - field: running_jobs
+          label: Běží
+        - field: waiting_jobs
+          label: Ve frontě
+```
+
+Další pole: `total_active` (běžící a čekající úlohy dohromady), `jobs_4k` a `jobs_1080p` (kolik z nich je ve 4K / pod 4K).
+
 **Po zapnutí přihlášení přestal fungovat widget v Homepage / Homarr.**
 `GET /api/stats` je čitelný bez přihlášení, pokud jste v **Nastavení → Zabezpečení** nevypnuli *Souhrn stavu pro dashboardy bez přihlášení*.
 
