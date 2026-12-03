@@ -15,7 +15,8 @@ Kroky:
   2. stav GitHubu: git fetch origin --tags a posun lokální main na origin/main (jen dopředu – když má lokální main
      commity, které na GitHubu nejsou, vydání se zastaví). Na main mohou být automatická vydání jen s novou sadou
      nástrojů (workflow Tools release, X.Y.Z+1) – obsazenou verzi skript odmítne a navrhne další volnou.
-  3. scripts/bump_version.py <verze> + odznak docs/badges/release.svg (scripts/badges.py)
+  3. scripts/bump_version.py <verze>, sada nástrojů (bod 5), pak odznaky docs/badges (release.svg = verze,
+     tools.svg = verze HandBrake a FFmpeg ze sady; scripts/badges.py)
   4. CHANGELOG.md: "## [<verze>] - Unreleased" -> "## [<verze>] - <datum>" (sekce verze musí existovat);
      sekce automatických vydání z main, které v dev chybí, se převezmou (pod vydávanou verzi)
   5. toolset.json = nejnovější zveřejněná sada nástrojů (tools.json z GitHubu, kontroly jako Manager);
@@ -259,12 +260,9 @@ def main() -> int:
     cl_new, cl_crlf, cl_msgs = plan_changelog(ver, date_s, git("show", "main:CHANGELOG.md"))
     raw_ts, ts_tag, ts_desc = choose_toolset(mode, a.toolset_file)
 
-    # 3.–5. verze, odznak, CHANGELOG, sada nástrojů
+    # 3.–5. verze, sada nástrojů, odznaky (release + tools – verze ze sady), CHANGELOG
     step(apply, f"scripts/bump_version.py {ver}",
          lambda: subprocess.run([sys.executable, str(ROOT / "scripts" / "bump_version.py"), ver], cwd=ROOT, check=True))
-    step(apply, f"docs/badges/release.svg -> v{ver}", lambda: _release_badge(ver))
-    for i, m in enumerate(cl_msgs):
-        step(apply, m, (lambda: _write_text(ROOT / "CHANGELOG.md", cl_new, cl_crlf)) if (i == 0 and cl_new is not None) else None)
     cur_set = tools_release.branch_set(ROOT)[0]
     if raw_ts is None:
         print(f"[=] toolset.json: {cur_set or 'žádná sada'} {ts_desc}")
@@ -273,6 +271,9 @@ def main() -> int:
     else:
         step(apply, f"toolset.json: {cur_set or 'žádná sada'} -> {ts_tag} ({ts_desc})",
              lambda: (ROOT / "toolset.json").write_bytes(raw_ts))
+    step(apply, f"docs/badges: release.svg -> v{ver}, tools.svg podle toolset.json", lambda: _release_badge(ver))
+    for i, m in enumerate(cl_msgs):
+        step(apply, m, (lambda: _write_text(ROOT / "CHANGELOG.md", cl_new, cl_crlf)) if (i == 0 and cl_new is not None) else None)
 
     # 6. commit na dev; automatická vydání z main zaznamenat do dev (obsah už převzal)
     def _commit_dev():

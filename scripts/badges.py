@@ -16,6 +16,8 @@ Použití:
     python scripts/badges.py --check         # jen kontrola, nic nezapisuje
 
 Odznak release přepisuje při vydání scripts/release.py, kontrolu volá scripts/bump_version.py --check.
+Odznak tools (2.15.0-dev.9) ukazuje verze HandBrake a FFmpeg ze sady nástrojů v toolset.json (celé verze v popisku);
+přepíše ho každé zapsání odznaků – při běžném vydání (release.py) i při vydání jen s novou sadou (tools_release.py).
 Ikony Docker a Ko-fi: Simple Icons (CC0-1.0). Ikony release a License: vlastní.
 """
 import re
@@ -59,6 +61,8 @@ STATIC_BADGES = [
     ("kofi-cs.svg", "Ko-fi", "Podpora", "#f59e0b", "kofi"),
 ]
 RELEASE_COLOR = "#6366f1"
+TOOLS_COLOR = "#ea580c"
+TOOLSET_FILE = ROOT / "toolset.json"
 
 
 def text_width(s: str) -> float:
@@ -122,9 +126,28 @@ def current_release_version() -> str:
     return m.group(1) if m else ""
 
 
+def toolset_versions() -> dict:
+    """Verze nástrojů ze sady v toolset.json ({} když soubor chybí nebo je neplatný – odznak tools pak není)."""
+    try:
+        import json
+        vers = (json.loads(TOOLSET_FILE.read_bytes().decode("utf-8-sig")) or {}).get("versions") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return vers if isinstance(vers, dict) and vers.get("handbrake") and vers.get("ffmpeg") else {}
+
+
+def make_tools_badge(vers: dict) -> str:
+    title = ("tools: HandBrake {handbrake}, FFmpeg {ffmpeg}, MKVToolNix {mkv}, 7-Zip {sz}"
+             .format(handbrake=vers["handbrake"], ffmpeg=vers["ffmpeg"], mkv=vers.get("mkvtoolnix") or "?", sz=vers.get("7zip") or "?"))
+    return make_badge("tools", f"HandBrake {vers['handbrake']} | FFmpeg {vers['ffmpeg']}", TOOLS_COLOR, title=title)
+
+
 def expected_files(release_ver: str) -> dict:
     out = {name: make_badge(lab, msg, col, ic) for name, lab, msg, col, ic in STATIC_BADGES}
     out["release.svg"] = make_release_badge(release_ver)
+    vers = toolset_versions()
+    if vers:
+        out["tools.svg"] = make_tools_badge(vers)
     return out
 
 

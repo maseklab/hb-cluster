@@ -46,7 +46,7 @@ Přidejte službu s widgetem `customapi` z Homepage. Čte `GET /api/stats` z Man
 
 ```yaml
 - HB Cluster:
-    icon: mdi-video-vintage
+    icon: https://cdn.jsdelivr.net/gh/maseklab/hb-cluster@main/docs/brand/icons/hb-cluster.svg
     href: http://<manager>:8383
     description: Distribuované kódování videa
     widget:
@@ -62,6 +62,8 @@ Přidejte službu s widgetem `customapi` z Homepage. Čte `GET /api/stats` z Man
 ```
 
 Další pole: `total_active` (běžící a čekající úlohy dohromady), `jobs_4k` a `jobs_1080p` (kolik z nich je ve 4K / pod 4K).
+
+Ikona se načítá z tohoto repozitáře. V [docs/brand/icons](../brand/icons/) jsou čtyři varianty, každá jako SVG a jako PNG 512 × 512: `hb-cluster` (barevná, na tmavé pozadí), `hb-cluster-on-light` (barevná, na světlé pozadí), `hb-cluster-white` a `hb-cluster-black`. Aby dashboard nezávisel na internetu, zkopírujte soubor do složky s ikonami Homepage (připojené jako `/app/public/icons`) a použijte `icon: /icons/hb-cluster.svg`.
 
 **Po zapnutí přihlášení přestal fungovat widget v Homepage / Homarr.**
 `GET /api/stats` je čitelný bez přihlášení, pokud jste v **Nastavení → Zabezpečení** nevypnuli *Souhrn stavu pro dashboardy bez přihlášení*.

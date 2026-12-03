@@ -20,9 +20,10 @@ Vydání X.Y.(Z+1), které mění jen sadu nástrojů (workflow .github/workflow
       scripts/tools/test_toolset.py --fragment.
 
   python3 scripts/tools_release.py apply --set TAG [--date RRRR-MM-DD]
-      Po schválení (větev main): znovu ověří, že vydání pořád dává smysl, a připraví změny – toolset.json = tools.json
-      sady (bajtově), verze X.Y.(Z+1) (scripts/bump_version.py; první volná podle značek), odznak release a sekce
-      v CHANGELOG.md. Commit, značku a push dělá workflow. Výstupy: proceed (true/false), version.
+      Po schválení (větev main): znovu ověří, že vydání pořád dává smysl, a připraví změny – verze X.Y.(Z+1)
+      (scripts/bump_version.py; první volná podle značek), toolset.json = tools.json sady (bajtově), odznaky release
+      a tools (scripts/badges.py) a sekce v CHANGELOG.md. Commit, značku a push dělá workflow. Výstupy: proceed
+      (true/false), version.
 
 Stejné funkce používá scripts/release.py (při běžném vydání zapíše nejnovější sadu do toolset.json).
 Jen standardní knihovna Pythonu. GitHub API s tokenem z GH_TOKEN / GITHUB_TOKEN (bez něj anonymně – stačí
@@ -59,8 +60,14 @@ REJECTED_LOOKBACK_DAYS = 365
 ISSUE_LABEL = "tools-release"
 ISSUE_TITLE_RE = re.compile(r"^Tool set (tools-\S+) is waiting for approval$")
 RELEASE_JOB_RE = re.compile(r"^Release (tools-\S+)$")
+# Značka v logu jobu Plan, když běh žádá o vydání. GitHub jméno jobu „Release ${{ needs.plan.outputs.set }}“
+# v některých stavech ukazuje nevyhodnocené – pak se sada běhu čte odtud.
+PLAN_JOB_NAME = "Plan"
+REQUEST_MARK = "HBC-TOOLS-RELEASE-REQUEST"
+REQUEST_MARK_RE = re.compile(REQUEST_MARK + r" set=(tools-[0-9A-Za-z._-]+)")
 RELEASE_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 MAX_META_BYTES = 4 * 1024 * 1024
+MAX_LOG_BYTES = 8 * 1024 * 1024
 PRODUCT_NAMES = (("handbrake", "HandBrakeCLI"), ("ffmpeg", "FFmpeg"), ("mkvtoolnix", "MKVToolNix"), ("7zip", "7-Zip"))
 
 
@@ -197,6 +204,28 @@ class GitHub:
     def patch(self, path: str, body: dict):
         return self._call("PATCH", path, body)
 
+    def job_log(self, job_id, limit: int = MAX_LOG_BYTES) -> str:
+        """Log jobu jako text (nejvýš limit bajtů). API přesměruje na úložiště logů; token jde jen na API
+        (add_unredirected_header), ne na adresu, kam GitHub přesměruje."""
+        url = f"{GITHUB_API}/repos/{self.repo}/actions/jobs/{job_id}/logs"
+        last = None
+        for attempt in range(1, 4):
+            req = urllib.request.Request(url, headers={
+                "User-Agent": USER_AGENT, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+            if self.token:
+                req.add_unredirected_header("Authorization", "Bearer " + self.token)
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return r.read(limit).decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                if e.code < 500:
+                    raise
+                last = e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last = e
+            time.sleep(5 * attempt)
+        raise RuntimeError(f"log of job {job_id}: {last}")
+
     def download(self, url: str, dest=None, limit: int = MAX_META_BYTES):
         """Příloha vydání: bajty (dest=None), nebo zápis do souboru dest. Nejvýš limit bajtů, 3 pokusy."""
         last = None
@@ -309,13 +338,25 @@ def versions_line(meta: dict) -> str:
 # Žádosti o schválení (běhy tohoto workflow čekající na prostředí „release“)
 # ------------------------------------------------------------------------------
 def release_set_of_run(gh: GitHub, run_id) -> str:
-    """Sada, o kterou běh žádal – podle jména jobu „Release tools-…“ ("" = běh nežádal)."""
-    jobs = (gh.get(f"repos/{gh.repo}/actions/runs/{run_id}/jobs?per_page=50") or {}).get("jobs") or []
+    """Sada, o kterou běh žádal ("" = nezjištěno): podle jména jobu „Release tools-…“, a když ho GitHub neukazuje
+    vyhodnocené, podle značky REQUEST_MARK v logu jobu Plan. Volá se jen pro běhy, které na schválení čekají
+    nebo ho dostaly zamítnuté – ty o vydání žádaly."""
+    jobs = [j for j in (gh.get(f"repos/{gh.repo}/actions/runs/{run_id}/jobs?per_page=50") or {}).get("jobs") or []
+            if isinstance(j, dict)]
     for j in jobs:
-        m = RELEASE_JOB_RE.match(str((j or {}).get("name") or ""))
+        m = RELEASE_JOB_RE.match(str(j.get("name") or ""))
         if m:
             return m.group(1)
-    return ""
+    plan = next((j for j in jobs if str(j.get("name") or "") == PLAN_JOB_NAME and j.get("id")), None)
+    if plan is None:
+        return ""
+    try:
+        text = gh.job_log(plan["id"])
+    except (urllib.error.HTTPError, RuntimeError) as e:
+        warn(f"run {run_id}: the log of job {PLAN_JOB_NAME} could not be read ({getattr(e, 'code', e)})")
+        return ""
+    m = REQUEST_MARK_RE.search(text)
+    return m.group(1) if m else ""
 
 
 def workflow_runs(gh: GitHub, status: str) -> list:
@@ -544,6 +585,8 @@ def cmd_plan(a, gh: GitHub = None, now: datetime.datetime = None, root=ROOT) -> 
     write_summary("\n".join(md) + "\n")
     for tag, why in skipped:
         warn(f"tool set {tag} skipped: {why}")
+    if d["release"] and not a.dry_run:
+        print(f"{REQUEST_MARK} set={d['set']}", flush=True)     # pro release_set_of_run (log jobu Plan)
     write_outputs({"release": "true" if (d["release"] and not a.dry_run) else "false",
                    "test": "true" if test else "false", "set": test_set})
     if env_error and not a.dry_run:
@@ -646,10 +689,12 @@ def cmd_apply(a, gh: GitHub = None, root=ROOT, today: datetime.date = None) -> i
     date_s = a.date or (today or datetime.datetime.now(datetime.timezone.utc).date()).isoformat()
     log(f"release {new_ver}: {current or 'no tool set'} -> {a.set} ({versions_line(rel['meta'])})")
 
-    (root / "toolset.json").write_bytes(rel["raw"])
+    # Pořadí jako release.py: verze, sada, odznaky. bump_version po zápisu kontroluje odznaky – s novou sadou
+    # a starým odznakem tools by selhal.
     r = subprocess.run([sys.executable, str(root / "scripts" / "bump_version.py"), new_ver], cwd=str(root))
     if r.returncode != 0:
         raise SystemExit("[x] scripts/bump_version.py failed")
+    (root / "toolset.json").write_bytes(rel["raw"])
     spec = importlib.util.spec_from_file_location("hbc_branch_badges", str(root / "scripts" / "badges.py"))
     badges = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(badges)

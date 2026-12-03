@@ -6,6 +6,9 @@ const { createApp } = Vue;
 // Sekce Nastavení – JEDINÝ seznam (používá setSettingsSection i obnova sekce po načtení stavu v fetchState)
 const SETTINGS_SECTIONS = ['general', 'appearance', 'video', 'smb', 'binaries', 'security', 'about'];
 const RUNNING_STATES = ['IN_PROGRESS', 'STAGING', 'PREMUX', 'COPYING'];
+// Bubliny workerů v hlavičce (2.15.0-dev.9): za jménem pevná rezerva na ikony stavu (dvě ikony a počet „2×“).
+// Stav šířku bubliny nemění – bubliny nepřeskakují mezi hlavičkou a postranním panelem.
+const BUBBLE_ICON_RESERVE_PX = 58;
 
 // Vektorové glyfy pro faviconu (jednotky: box 100×140, inkoust vždy přesně y = 10…130 -> střed y = 70).
 // Díky tomu je číslo geometricky přesně vystředěné (stejná mezera nahoře i dole) bez ohledu na fonty prohlížeče.
@@ -99,12 +102,20 @@ const SVG_ICONS = {
   'cog': '<path stroke-linecap="round" stroke-linejoin="round" d="M10.343 3.94c.09-.542.56-.94 1.11-.94h1.093c.55 0 1.02.398 1.11.94l.149.894c.07.424.384.764.78.93.398.164.855.142 1.205-.108l.737-.527a1.125 1.125 0 011.45.12l.773.774c.39.389.44 1.002.12 1.45l-.527.737c-.25.35-.272.806-.107 1.204.165.397.505.71.93.78l.893.15c.543.09.94.56.94 1.109v1.094c0 .55-.397 1.02-.94 1.11l-.893.149c-.425.07-.765.383-.93.78-.165.398-.143.854.107 1.204l.527.738c.32.447.269 1.06-.12 1.45l-.774.773a1.125 1.125 0 01-1.449.12l-.738-.527c-.35-.25-.806-.272-1.203-.107-.397.165-.71.505-.781.929l-.149.894c-.09.542-.56.94-1.11.94h-1.094c-.55 0-1.019-.398-1.11-.94l-.148-.894c-.071-.424-.384-.764-.781-.93-.398-.164-.854-.142-1.204.108l-.738.527c-.447.32-1.06.269-1.45-.12l-.773-.774a1.125 1.125 0 01-.12-1.45l.527-.737c.25-.35.273-.806.108-1.204-.165-.397-.505-.71-.93-.78l-.894-.15c-.542-.09-.94-.56-.94-1.109v-1.094c0 .55.398-1.02.94-1.11l.894-.149c.424-.07.765-.383.93-.78.165-.398.143-.854-.107-1.204l-.527-.738a1.125 1.125 0 01.12-1.45l.773-.773a1.125 1.125 0 011.45-.12l.737.527c.35.25.807.272 1.204.107.397-.165.71-.505.78-.929l.15-.894z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>',
   'doc': '<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c0 .621 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/>',
   'search': '<path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"/>',
-  'pause': '<path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25v13.5m-7.5-13.5v13.5"/>',
-  'play': '<path stroke-linecap="round" stroke-linejoin="round" d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.985V5.653z"/>',
-  'pause-circle': '<path stroke-linecap="round" stroke-linejoin="round" d="M14.25 9v6m-4.5 0V9M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>',
+  // Tabler Icons (MIT, tabler.io/icons): pauza a pokračování převodů, příjem úloh a ikony stavu workeru v bublinách –
+  // jedna sada se stejnou čarou všude, kde jde o stav workeru (2.15.0-dev.9). Příjem úloh = dveře (door-enter / door)
+  // s pákovou klikou místo tečky – v malé velikosti je výraznější (volba autora).
+  'pause': '<path d="M6 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12"/><path d="M14 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12"/>',
+  'play': '<path d="M7 4v16l13 -8l-13 -8"/>',
+  'intake-on': '<path d="M11.5 12h3"/><path d="M3 21h18"/><path d="M5 21v-16a2 2 0 0 1 2 -2h6m4 10.5v7.5"/><path d="M21 7h-7m3 -3l-3 3l3 3"/>',
+  'intake-off': '<path d="M12.5 12h3"/><path d="M3 21h18"/><path d="M6 21v-16a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v16"/>',
+  'relay': '<path d="M21 17l-18 0"/><path d="M6 10l-3 -3l3 -3"/><path d="M3 7l18 0"/><path d="M18 20l3 -3l-3 -3"/>',
+  'disk-hold': '<path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0"/><path d="M4 6v6a8 3 0 0 0 16 0v-6"/><path d="M4 12v6a8 3 0 0 0 16 0v-6"/>',
+  'tool': '<path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/>',
+  'disc': '<path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0"/><path d="M7 12a5 5 0 0 1 5 -5"/><path d="M12 17a5 5 0 0 0 5 -5"/>',
+  'arrow-up-thin': '<path d="M12 5l0 14"/><path d="M18 11l-6 -6"/><path d="M6 11l6 -6"/>',
+  'arrow-down-thin': '<path d="M12 5l0 14"/><path d="M18 13l-6 6"/><path d="M6 13l6 6"/>',
   'play-circle': '<path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15.91 11.672a.375.375 0 010 .656l-5.603 3.113a.375.375 0 01-.557-.328V8.887c0-.286.307-.466.557-.327l5.603 3.112z"/>',
-  'gate-open': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 4.5v15m15-15v15M8.25 12h7.5m0 0l-3-3m3 3l-3 3"/>',
-  'gate-closed': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 4.5v15m15-15v15M4.5 9.75h15M4.5 14.25h15M9 9.75l6 4.5"/>',
   'intake': '<path stroke-linecap="round" stroke-linejoin="round" d="M9 3.75H6.912a2.25 2.25 0 00-2.15 1.588L2.35 13.177a2.25 2.25 0 00-.1.661V18a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 00-2.15-1.588H15M2.25 13.5h3.86a2.25 2.25 0 012.012 1.244l.256.512a2.25 2.25 0 002.013 1.244h3.218a2.25 2.25 0 002.013-1.244l.256-.512a2.25 2.25 0 012.013-1.244h3.859M12 3v8.25m0 0l-3-3m3 3l3-3"/>',
   'refresh': '<path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99"/>',
   'info': '<path stroke-linecap="round" stroke-linejoin="round" d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z"/>',
@@ -865,24 +876,18 @@ createApp({
       const sysRamChars = (ramFmt === 'gb_pct' || ramFmt === 'pct_gb') ? 21 : (ramFmt === 'pct_only' ? 4 : 14);
       const ramChars = ramSrc === 'hb' ? 16 : (ramSrc === 'system' ? (5 + sysRamChars) : (5 + sysRamChars + 14));
       const telemWidthPx = Math.ceil(Math.max(cpuChars, ramChars) * 5.65 + 24);
+      // Tečka + jméno + pevná rezerva na ikony stavu (BUBBLE_ICON_RESERVE_PX). Stav šířku nemění: ikony, které se do
+      // rezervy nevejdou, zkrátí jméno (celé je v tooltipu), bublina zůstane stejně široká.
       let maxTopRowPx = 148;
-      // Stejné podmínky jako štítky v bublině (index.html) – na každý štítek, který se ukáže, místo (2.15: dřív chyběly
-      // „⬇ Tools“ a „! Pre-Mux“ a obsah při více štítcích přetekl z bubliny na obě strany)
       for (const w of (this.onlineWorkers || [])) {
         const nameLen = String(w?.worker_name || '').length;
-        let topPx = 28 + Math.ceil(nameLen * 6.8);
-        if (this.needsWorkerUpdate(w) || this.workerPendingBinaries(w).length > 0) topPx += 18;   // šipka aktualizace / nástrojů
-        if (this.hasStorageIssue(w)) topPx += 36;                                                // Relay
-        if ((w?.held_disk_jobs_count || 0) > 0) topPx += 66;                                     // ! Disk (n×)
-        if (this.workerMissingTools(w).length > 0) topPx += 54;                                  // ! Tools / ⬇ Tools
-        if (this.workerShowsPremuxChip(w)) topPx += 64;                                          // ! Pre-Mux
-        if (!w?.is_enabled || this.state?.maintenance_mode) topPx += ((w?.active_jobs_count || 0) > 0 ? 52 : 44);   // hodiny (n×) / (Pauza)
+        const topPx = 28 + Math.ceil(nameLen * 6.8) + BUBBLE_ICON_RESERVE_PX;
         if (topPx > maxTopRowPx) maxTopRowPx = topPx;
       }
-      // Odhad podle počtu znaků nesedí na každé písmo (Windows × Linux) – po vykreslení se obsah změří
-      // (measureBubbleContent) a bublina se rozšíří, aby se jméno nemuselo zkracovat
+      // Odhad podle počtu znaků nesedí na každé písmo (Windows × Linux) – po vykreslení se jméno změří
+      // (measureBubbleContent) a bublina se rozšíří, aby se nemuselo zkracovat
       const bc = this.bubbleContent;
-      const measuredPx = (bc.px && bc.sig === this.workersChipSignature()) ? bc.px : 0;
+      const measuredPx = (bc.px && bc.sig === this.workersNameSignature()) ? bc.px : 0;
       return Math.max(telemWidthPx, maxTopRowPx, measuredPx);
     },
     effectiveWorkersView() {
@@ -898,6 +903,14 @@ createApp({
     totalActiveCount() { return (this.state.queue || []).filter(j => RUNNING_STATES.includes(j.status)).length; },
     totalFrozenActiveCount() { return (this.state.queue || []).filter(j => RUNNING_STATES.includes(j.status) && j.is_paused).length; },
     allActiveFrozen() { return this.totalActiveCount > 0 && this.totalFrozenActiveCount === this.totalActiveCount; },
+    // Pozastavené (zmrazené) běžící převody podle workeru – ikona pauzy v bublině, oranžová barva, když stojí všechny
+    frozenJobsByWorker() {
+      const m = {};
+      for (const j of (this.state.queue || [])) {
+        if (j.is_paused && j.worker_name && RUNNING_STATES.includes(j.status)) m[j.worker_name] = (m[j.worker_name] || 0) + 1;
+      }
+      return m;
+    },
     totalWaitingCount() { return (this.state.queue || []).filter(j => j.status === 'WAITING').length; },
     totalWaitingDiskCount() { return (this.state.queue || []).filter(j => j.status === 'WAITING_DISK').length; },
     totalPausedCount() { return (this.state.queue || []).filter(j => j.status === 'PAUSED').length; },
@@ -2056,9 +2069,9 @@ createApp({
     workerBoundElsewhere(w) {
       return this.wkBoundElsewhere.some(b => b.name === w?.worker_name);
     },
-    ico(name, sizeCls = 'w-4 h-4') {
+    ico(name, sizeCls = 'w-4 h-4', sw = 2) {
       const inner = SVG_ICONS[name] || SVG_ICONS['info'];
-      return `<svg class="${sizeCls}" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">${inner}</svg>`;
+      return `<svg class="${sizeCls}" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
     },
     hasValidInputBitrate(j) {
       const v = Number(j?.v_bitrate_in_kbps || 0);
@@ -2671,37 +2684,29 @@ createApp({
       this.toast(this.t('toast_action_failed'), 'error');
     },
     workersBubbleSignature() {
-      return this.headerBubbleUniformWidthPx + ':' + this.workersChipSignature();
+      return this.headerBubbleUniformWidthPx + ':' + this.workersNameSignature();
     },
-    // Co je v bublinách workerů (jména a štítky) – bez šířky bubliny
-    workersChipSignature() {
-      return this.onlineWorkers.map(w => [
-        w.worker_name, this.needsWorkerUpdate(w) ? 1 : 0, w.held_disk_jobs_count || 0,
-        this.hasStorageIssue(w) ? 1 : 0, (w.is_enabled && !this.state.maintenance_mode) ? 1 : 0,
-        w.active_jobs_count || 0, this.workerMissingTools(w).length, this.workerPendingBinaries(w).length, w.tools_syncing ? 1 : 0,
-        this.workerShowsPremuxChip(w) ? 1 : 0, this.uiLang
-      ].join('|')).join(';');
+    // Na čem závisí šířka bublin: jména online workerů (stav ne – ikony mají pevnou rezervu)
+    workersNameSignature() {
+      return this.onlineWorkers.map(w => w.worker_name).join('|') + '|' + this.uiLang;
     },
-    // Skutečná šířka obsahu bublin (tečka, celé jméno, štítky, mezery, okraje) – nejširší bublina určí šířku všech
+    // Skutečná šířka tečky a celého jména (i zkráceného) + rezerva na ikony a okraje – nejširší bublina určí šířku všech
     measureBubbleContent() {
       const bEl = this.$refs.headerBubbles;
       if (!bEl || this.effectiveWorkersView !== 'bubbles') return;
       let need = 0;
       for (const btn of bEl.children) {
         const row = btn.firstElementChild;
-        if (!row) continue;
+        const name = row && row.querySelector('.hb-bubble-name');
+        if (!name) continue;
+        const dot = row.querySelector('.hb-bubble-dot');
         const bs = getComputedStyle(btn);
         const frame = ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((a, k) => a + (parseFloat(bs[k]) || 0), 0);
         const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
-        let w = 0, n = 0;
-        for (const el of row.children) {
-          // jméno: celá šířka, i když je zkrácené; ostatní podle obdélníku (SVG šipka offsetWidth nemá)
-          w += el.classList.contains('truncate') ? el.scrollWidth : (el.getBoundingClientRect().width || 0);
-          n++;
-        }
-        need = Math.max(need, Math.ceil(w + gap * Math.max(0, n - 1) + frame + 2));
+        const w = (dot ? dot.getBoundingClientRect().width + gap : 0) + name.scrollWidth + gap + BUBBLE_ICON_RESERVE_PX;
+        need = Math.max(need, Math.ceil(w + frame + 2));
       }
-      const sig = this.workersChipSignature();
+      const sig = this.workersNameSignature();
       const bc = this.bubbleContent;
       if (need > 0 && (bc.sig !== sig || Math.abs(bc.px - need) > 1)) {
         this.bubbleContent = { sig, px: need };
@@ -2718,7 +2723,10 @@ createApp({
       const heldDisk = (w?.held_disk_jobs_count || 0) > 0;
       const premuxNotReady = Boolean(this.state?.settings?.smart_premux) && !this.isWorkerPremuxReady(w) && !this.workerToolsComing(w);
       const intakeOff = !w?.is_enabled || Boolean(this.state?.maintenance_mode);
-      const warn = intakeOff || heldDisk || premuxNotReady;
+      // pozastavené všechny jeho převody: nepracuje, čeká na pokyn – oranžově (2.15.0-dev.9)
+      const frozen = this.workerFrozenJobsCount(w);
+      const frozenAll = frozen > 0 && frozen >= Number(w?.active_jobs_count || 0);
+      const warn = intakeOff || heldDisk || premuxNotReady || frozenAll;
       const enc = (w?.active_jobs_count || 0) > 0;
       const needsUpd = this.needsWorkerUpdate(w);
       const updSuffix = needsUpd ? ' · ' + this.t('st_reason_update') : '';
@@ -2734,7 +2742,8 @@ createApp({
                  cardCls: 'border-rose-700/80', stripeCls: 'border-l-4 border-l-rose-500', reason: reason + updSuffix };
       }
       if (warn) {
-        const reason = heldDisk ? this.t('st_reason_held_disk') : (intakeOff ? this.t('st_reason_intake_off') : this.t('st_reason_premux'));
+        const reason = heldDisk ? this.t('st_reason_held_disk') : (frozenAll ? this.t('st_reason_frozen')
+          : (intakeOff ? this.t('st_reason_intake_off') : this.t('st_reason_premux')));
         return { boxCls: 'bg-amber-900/90 border-amber-700', dotCls: 'bg-amber-400 hb-sync-pulse', lineCls: 'text-amber-200', updateGlowCls: needsUpd ? 'hb-bubble-upd-amber' : '',
                  cardCls: 'border-amber-700/80', stripeCls: 'border-l-4 border-l-amber-400', reason: reason + updSuffix };
       }
@@ -2763,6 +2772,46 @@ createApp({
       const l = this.ramLevel(t);
       return l === 'crit' ? 'text-rose-400' : (l === 'warn' ? 'text-amber-400' : 'text-slate-300');
     },
+    workerFrozenJobsCount(w) {
+      return this.frozenJobsByWorker[w?.worker_name] || 0;
+    },
+    // Ikony stavu v bublině workeru (hlavička i postranní panel) místo textových štítků (2.15.0-dev.9). Stejné ikony
+    // vysvětluje tooltip bubliny (tip). monitoring = klik na ikonu otevře Monitoring (nástroje).
+    workerBubbleIcons(w) {
+      const out = [];
+      const missing = this.workerMissingTools(w);
+      const coming = missing.length > 0 && this.workerToolsComing(w);
+      const upd = this.needsWorkerUpdate(w);
+      if (upd) out.push({ k: 'upd', icon: 'arrow-up-thin', cls: 'text-violet-300 hb-sync-pulse' });
+      if ((!upd && this.workerPendingBinaries(w).length > 0) || coming) {
+        out.push({ k: 'sync', icon: 'arrow-down-thin', cls: 'text-sky-300 hb-sync-pulse', monitoring: coming,
+                   tip: coming ? this.t('st_reason_tools_sync') : '', tipCls: 'sky' });
+      }
+      if (missing.length > 0 && !coming) {
+        out.push({ k: 'tools', icon: 'tool', cls: 'text-rose-300 hb-sync-pulse', monitoring: true,
+                   tip: this.t('st_reason_missing_tools', missing.join(', ')), tipCls: 'rose' });
+      }
+      if (this.hasStorageIssue(w)) out.push({ k: 'relay', icon: 'relay', cls: 'text-sky-300', tip: this.t('wrk_bubble_relay'), tipCls: 'sky' });
+      const held = Number(w?.held_disk_jobs_count || 0);
+      if (held > 0) {
+        out.push({ k: 'disk', icon: 'disk-hold', cls: 'text-amber-200 hb-sync-pulse', n: held,
+                   tip: `${this.t('st_reason_held_disk')} – ${held}×`, tipCls: 'amber' });
+      }
+      if (this.workerShowsPremuxChip(w)) out.push({ k: 'premux', icon: 'disc', cls: 'text-amber-200', tip: this.t('st_reason_premux'), tipCls: 'amber' });
+      if (!w?.is_enabled || this.state?.maintenance_mode) {
+        const act = Number(w?.active_jobs_count || 0);
+        out.push({ k: 'intake', icon: 'intake-off', cls: 'text-amber-200 hb-sync-pulse', n: act,
+                   tip: act > 0 ? this.t('wrk_bubble_draining', act) : this.t('wrk_bubble_intake_off'), tipCls: 'amber' });
+      }
+      const frozen = this.workerFrozenJobsCount(w);
+      if (frozen > 0) out.push({ k: 'frozen', icon: 'pause', cls: 'text-amber-200', tip: this.t('wrk_bubble_frozen', frozen), tipCls: 'amber' });
+      return out;
+    },
+    onBubbleIconClick(ev, ic) {
+      if (!ic?.monitoring) return;
+      ev.stopPropagation();
+      this.switchTab('monitoring');
+    },
     showWorkerBubbleTip(ev, w) {
       const el = ev?.currentTarget;
       if (!el || !w) return;
@@ -2772,10 +2821,10 @@ createApp({
       const needsUpd = this.needsWorkerUpdate(w);
       const pendingTools = this.workerPendingToolNames(w);
       const syncingTools = pendingTools.length > 0;
-      // vypnutý příjem úloh: vysvětlení hodin „(1×)“ / „(Pauza)“ v bublině hlavičky (dotaz autora 2.14.0-dev.14)
-      const intakeOff = !w.is_enabled || !!this.state?.maintenance_mode;
+      // každá ikona stavu v bublině má v tooltipu řádek se stejnou ikonou a vysvětlením (šipky mají vlastní bloky výše)
+      const lines = this.workerBubbleIcons(w).filter(ic => ic.tip && !(ic.k === 'sync' && syncingTools));
       const tipW = 310;
-      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0) + (intakeOff ? 40 : 0);
+      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0) + lines.length * 40;
       let left = rect.left + (rect.width / 2) - (tipW / 2);
       left = Math.max(12, Math.min((window.innerWidth || 1280) - tipW - 12, left));
       let top = rect.bottom + 10;
@@ -2790,7 +2839,7 @@ createApp({
         version: String(w.version || '?'),
         targetVersion: String(this.state?.worker_target_version || '?'),
         needsUpdate: needsUpd,
-        intakeOff,
+        lines,
         syncingTools,
         pendingTools,
         pendingToolsCount: pendingTools.length,

@@ -46,7 +46,7 @@ Add a service with Homepage's `customapi` widget. It reads `GET /api/stats` of t
 
 ```yaml
 - HB Cluster:
-    icon: mdi-video-vintage
+    icon: https://cdn.jsdelivr.net/gh/maseklab/hb-cluster@main/docs/brand/icons/hb-cluster.svg
     href: http://<manager>:8383
     description: Distributed HandBrake encoding
     widget:
@@ -62,6 +62,8 @@ Add a service with Homepage's `customapi` widget. It reads `GET /api/stats` of t
 ```
 
 More fields: `total_active` (running and waiting jobs together), `jobs_4k` and `jobs_1080p` (how many of them are 4K / below 4K).
+
+The icon comes from this repository. [docs/brand/icons](brand/icons/) has four variants, each as SVG and as PNG 512 × 512: `hb-cluster` (color, for dark backgrounds), `hb-cluster-on-light` (color, for light backgrounds), `hb-cluster-white` and `hb-cluster-black`. To keep the dashboard independent of the internet, copy the file into Homepage's icons folder (mounted at `/app/public/icons`) and use `icon: /icons/hb-cluster.svg`.
 
 **My Homepage / Homarr widget stopped working after enabling sign-in.**
 `GET /api/stats` is readable without sign-in unless you turned off *Status summary for dashboards without sign-in* in **Settings → Security**.

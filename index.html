@@ -336,17 +336,9 @@ Core UI Architecture:
                     :class="[workerStatusInfo(w).boxCls, workerStatusInfo(w).updateGlowCls, (activeTab === 'workers' && highlightedWorker === w.worker_name) ? 'ring-2 ring-sky-400 scale-[1.02]' : 'hover:brightness-110']"
                     class="border rounded-xl px-2.5 py-1 flex flex-col items-center justify-center shadow-sm transition-all cursor-pointer shrink-0 whitespace-nowrap">
               <div class="text-xs font-bold text-white leading-tight flex items-center justify-center gap-1 whitespace-nowrap w-full min-w-0 overflow-hidden">
-                <span class="w-2 h-2 rounded-full shrink-0" :class="workerStatusInfo(w).dotCls"></span>
-                <span class="truncate min-w-0">{{ w.worker_name }}</span>
-                <svg v-if="needsWorkerUpdate(w)" class="w-3.5 h-3.5 text-violet-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
-                <svg v-else-if="workerPendingBinaries(w).length > 0" class="w-3.5 h-3.5 text-sky-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m0 0-6-6m6 6 6-6"/></svg>
-                <span v-if="hasStorageIssue(w)" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded shrink-0">Relay</span>
-                <span v-if="w.held_disk_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">! Disk ({{ w.held_disk_jobs_count }}×)</span>
-                <span v-if="workerMissingTools(w).length > 0 && !workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
-                <span v-else-if="workerMissingTools(w).length > 0 && workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">⬇ Tools</span>
-                <span v-if="workerShowsPremuxChip(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
-                <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse flex items-center gap-1 shrink-0"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span>({{ w.active_jobs_count }}×)</span>
-                <span v-else-if="!w.is_enabled || state.maintenance_mode" class="text-[10px] text-amber-200 hb-sync-pulse shrink-0">({{ t('paused_short') }})</span>
+                <span class="hb-bubble-dot w-2 h-2 rounded-full shrink-0" :class="workerStatusInfo(w).dotCls"></span>
+                <span class="hb-bubble-name truncate min-w-0">{{ w.worker_name }}</span>
+                <span v-if="workerBubbleIcons(w).length" class="flex items-center gap-1 shrink-0"><span v-for="ic in workerBubbleIcons(w)" :key="ic.k" :data-ic="ic.k" @click="onBubbleIconClick($event, ic)" :class="ic.cls" class="flex items-center gap-0.5 shrink-0"><span class="ico-box" v-html="ico(ic.icon, 'w-3.5 h-3.5', 2.2)"></span><span v-if="ic.n" class="text-[10px] font-mono font-black leading-none">{{ ic.n }}×</span></span></span>
               </div>
               <div v-if="w.telemetry && w.telemetry.cpu_total !== undefined" :class="workerStatusInfo(w).lineCls" class="text-[10px] font-mono tabular-nums leading-tight mt-0.5 whitespace-nowrap w-full text-center">
                 {{ formatWorkerBubbleCpu(w) }}
@@ -389,7 +381,7 @@ Core UI Architecture:
                   :aria-label="allActiveFrozen ? `${t('unfreeze_running')} (${totalFrozenActiveCount})` : `${t('freeze_running')} (${totalActiveCount})`"
                   :class="allActiveFrozen ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-black hb-sync-pulse ring-2 ring-amber-300' : (totalFrozenActiveCount > 0 ? 'bg-amber-600 hover:bg-amber-500 text-white font-black hb-sync-pulse' : 'bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-700/80 text-indigo-100 font-bold')"
                   class="group text-xs px-2 sm:px-3 py-1.5 rounded-lg transition-all flex items-center justify-center cursor-pointer shadow">
-            <span class="ico-box" v-html="ico(allActiveFrozen ? 'play-circle' : 'pause-circle', 'w-4 h-4')"></span>
+            <span class="ico-box" v-html="ico(allActiveFrozen ? 'play' : 'pause', 'w-4 h-4')"></span>
             <span class="hidden sm:inline font-mono font-black ml-1.5">({{ allActiveFrozen ? totalFrozenActiveCount : totalActiveCount }})</span>
             <span class="bulk-stop-expand font-sans">
               {{ allActiveFrozen ? t('unfreeze_running') : t('freeze_running') }}
@@ -400,7 +392,7 @@ Core UI Architecture:
                   :aria-label="!isClusterIntakeActive ? t('accept_workers') : t('drain_workers')"
                   :class="!isClusterIntakeActive ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-black hb-sync-pulse ring-2 ring-amber-300' : 'bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-700/80 text-emerald-200 font-bold'"
                   class="group text-xs px-2 sm:px-3 py-1.5 rounded-lg transition-all flex items-center justify-center cursor-pointer shadow">
-            <span class="ico-box" v-html="ico(isClusterIntakeActive ? 'gate-open' : 'gate-closed', 'w-4 h-4')"></span>
+            <span class="ico-box" v-html="ico(isClusterIntakeActive ? 'intake-on' : 'intake-off', 'w-4 h-4')"></span>
             <span v-if="state.workers && state.workers.length > 0" class="hidden sm:inline font-mono font-black ml-1.5">({{ enabledWorkersCount }}/{{ state.workers.length }})</span>
             <span class="bulk-stop-expand font-sans">
               {{ !isClusterIntakeActive ? t('accept_workers') : t('drain_workers') }}
@@ -784,7 +776,7 @@ Core UI Architecture:
                     <span>{{ job.disk_hold_reason || t('waiting_disk_default_msg') }}</span>
                   </div>
                   <div v-else-if="isJobFrozenOrDiskPaused(job)" class="text-xs font-mono text-amber-300 font-bold flex items-center gap-1.5 pt-0.5 hb-sync-pulse">
-                    <span class="ico-box" v-html="ico('pause-circle', 'w-4 h-4')"></span>
+                    <span class="ico-box" v-html="ico('pause', 'w-4 h-4')"></span>
                     <span>{{ job.disk_hold_reason || t('frozen_default_msg') }}</span>
                   </div>
 
@@ -851,7 +843,7 @@ Core UI Architecture:
                           :disabled="busyJobs[job.id]"
                           :class="job.is_paused ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-black px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs flex items-center gap-1 cursor-pointer' : 'hb-btn-sq text-amber-400 hover:text-amber-300'"
                           class="group" :aria-label="job.is_paused ? t('unfreeze_running') : t('freeze_running')">
-                    <span class="ico-box" v-html="ico(job.is_paused ? 'play-circle' : 'pause-circle', 'w-4 h-4')"></span>
+                    <span class="ico-box" v-html="ico(job.is_paused ? 'play' : 'pause', 'w-4 h-4')"></span>
                     <span v-if="job.is_paused">{{ t('resume_btn_short') }}</span>
                     <span class="hb-btn-expand">{{ job.is_paused ? t('unfreeze_running') : t('freeze_running') }}</span>
                   </button>
@@ -3055,16 +3047,8 @@ Core UI Architecture:
                 class="w-full min-w-0 whitespace-nowrap border rounded-2xl px-3.5 py-2 flex flex-col items-center justify-center shadow-sm transition-all cursor-pointer">
           <div class="text-xs font-bold text-white leading-tight flex items-center justify-center gap-1 whitespace-nowrap w-full min-w-0">
             <span class="w-2 h-2 rounded-full shrink-0" :class="workerStatusInfo(w).dotCls"></span>
-            <span class="truncate">{{ w.worker_name }}</span>
-            <svg v-if="needsWorkerUpdate(w)" class="w-3.5 h-3.5 text-violet-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
-            <svg v-else-if="workerPendingBinaries(w).length > 0" class="w-3.5 h-3.5 text-sky-300 shrink-0 hb-sync-pulse" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m0 0-6-6m6 6 6-6"/></svg>
-            <span v-if="hasStorageIssue(w)" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded shrink-0">Relay</span>
-            <span v-if="w.held_disk_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">! Disk ({{ w.held_disk_jobs_count }}×)</span>
-            <span v-if="workerMissingTools(w).length > 0 && !workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-rose-600 text-white font-black px-1.5 rounded hb-sync-pulse shrink-0">! Tools</span>
-            <span v-else-if="workerMissingTools(w).length > 0 && workerToolsComing(w)" @click.stop="switchTab('monitoring')" class="text-[10px] bg-sky-500 text-slate-950 font-black px-1.5 rounded hb-sync-pulse shrink-0">⬇ Tools</span>
-            <span v-if="workerShowsPremuxChip(w)" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded shrink-0">! Pre-Mux</span>
-            <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="text-[10px] bg-amber-400 text-slate-950 font-black px-1.5 rounded hb-sync-pulse flex items-center gap-1 shrink-0"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span>({{ w.active_jobs_count }}×)</span>
-            <span v-else-if="!w.is_enabled || state.maintenance_mode" class="text-[10px] text-amber-200 hb-sync-pulse shrink-0">({{ t('paused_short') }})</span>
+            <span class="truncate min-w-0">{{ w.worker_name }}</span>
+            <span v-if="workerBubbleIcons(w).length" class="flex items-center gap-1 shrink-0"><span v-for="ic in workerBubbleIcons(w)" :key="ic.k" :data-ic="ic.k" @click="onBubbleIconClick($event, ic)" :class="ic.cls" class="flex items-center gap-0.5 shrink-0"><span class="ico-box" v-html="ico(ic.icon, 'w-3.5 h-3.5', 2.2)"></span><span v-if="ic.n" class="text-[10px] font-mono font-black leading-none">{{ ic.n }}×</span></span></span>
           </div>
           <div v-if="w.telemetry && w.telemetry.cpu_total !== undefined" :class="workerStatusInfo(w).lineCls" class="text-[10px] font-mono tabular-nums leading-tight mt-1 whitespace-nowrap truncate w-full text-center">
             {{ formatWorkerBubbleCpu(w) }}
@@ -4200,8 +4184,10 @@ Core UI Architecture:
     <div v-if="workerBubbleTip.needsUpdate" class="bg-violet-950/80 border border-violet-500/70 text-violet-200 text-[11px] font-bold px-2 py-1 rounded-lg">
       ↑ {{ t('wrk_bubble_upd_tooltip', workerBubbleTip.version, workerBubbleTip.targetVersion) }}
     </div>
-    <div v-if="workerBubbleTip.intakeOff" class="bg-amber-950/80 border border-amber-500/70 text-amber-200 text-[11px] font-bold px-2 py-1 rounded-lg">
-      {{ workerBubbleTip.activeJobs > 0 ? t('wrk_bubble_draining', workerBubbleTip.activeJobs) : t('wrk_bubble_intake_off') }}
+    <div v-for="ln in workerBubbleTip.lines" :key="'tip-' + ln.k" :data-tip="ln.k"
+         :class="ln.tipCls === 'rose' ? 'bg-rose-950/80 border-rose-500/70 text-rose-200' : (ln.tipCls === 'sky' ? 'bg-sky-950/80 border-sky-500/70 text-sky-200' : 'bg-amber-950/80 border-amber-500/70 text-amber-200')"
+         class="border text-[11px] font-bold px-2 py-1 rounded-lg flex items-start gap-1.5">
+      <span class="ico-box shrink-0 mt-px" v-html="ico(ln.icon, 'w-3.5 h-3.5', 2.2)"></span><span>{{ ln.tip }}</span>
     </div>
     <div v-if="workerBubbleTip.syncingTools" class="bg-sky-950/80 border border-sky-500/70 text-sky-200 text-[11px] font-bold px-2 py-1 rounded-lg">
       ↓ {{ t('wrk_bubble_sync_tooltip', workerBubbleTip.pendingToolsCount, workerBubbleTip.pendingTools.join(', ')) }}

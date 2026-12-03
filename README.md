@@ -15,6 +15,7 @@
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-manager"><img src="docs/badges/docker-manager.svg" alt="Manager Docker image"></a>
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-worker"><img src="docs/badges/docker-worker.svg" alt="Worker Docker image"></a>
   <a href="docs/workers.md#arm-arm64--beta"><img src="docs/badges/platforms.svg" alt="Platforms: amd64, arm64 (beta)"></a>
+  <a href="docs/encoding.md#encoding-tools"><img src="docs/badges/tools.svg" alt="Tool versions"></a>
   <a href="LICENSE"><img src="docs/badges/license.svg" alt="MIT License"></a>
   <a href="https://ko-fi.com/maseklab"><img src="docs/badges/kofi.svg" alt="Ko-fi"></a>
 </p>
