@@ -52,7 +52,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3831,10 +3831,9 @@ def worker_gpu_summary(w_name: str):
         cid = hbe.canonical_encoder_id(eid)
         if not cid or not isinstance(r, dict):
             continue
-        fps = r.get("fps")
+        # Rychlost z dvousekundového testu se neukazuje (2.15, D-2) – „fps“ od starších workerů se ignoruje
         encs.append({"id": cid, "label": hbe.encoder_label(cid), "device": hbe.encoder_device(cid),
                      "ok": r.get("ok") is True, "blocked_s": worker_gpu_block_left(w_name, cid),
-                     "fps": round(float(fps), 1) if isinstance(fps, (int, float)) and fps > 0 else None,
                      "why": "" if r.get("ok") is True else str(r.get("why") or "")[:120]})
     order = {d: i for i, d in enumerate(hbe.ALL_DEVICES)}
     encs.sort(key=lambda e: (order.get(e["device"], 99), not e["ok"], e["label"]))

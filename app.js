@@ -722,7 +722,6 @@ createApp({
       const presetSet = new Set();
       const workerSet = new Set();
       const verSet = new Set();
-      let hasNoVer = false;
       let premuxOk = 0;
       let premuxFb = 0;
       let netFallback = 0;
@@ -747,14 +746,12 @@ createApp({
         for (const h of (this.historyList || [])) {
           const v = this.extractJobWorkerVersion(h);
           if (v) verSet.add(v);
-          else hasNoVer = true;
         }
       }
       const resList = Object.entries(resMap)
         .map(([label, count]) => ({ label, count }))
         .sort((a, b) => ((resRank[a.label] || 99) - (resRank[b.label] || 99)) || a.label.localeCompare(b.label));
       const versions = Array.from(verSet).sort().reverse();
-      if (hasNoVer) versions.push('NONE');   // úlohy bez zaznamenané verze workeru
       // Filtr „Na čem“: CPU, pak souhrn všech grafik (jen když jsou ve frontě aspoň dvě různé), pak jednotliví výrobci
       const gpuDevs = HB_GPU_DEVICES.filter(d => encMap[d] > 0);
       if (gpuDevs.length >= 2) encMap.gpu = gpuDevs.reduce((sum, d) => sum + encMap[d], 0);
@@ -1033,7 +1030,7 @@ createApp({
       if (q) out.push({ key: 'search', label: '„' + q + '“' });
       if (this.filterPreset) out.push({ key: 'preset', label: this.filterPreset });
       if (this.filterWorker) out.push({ key: 'worker', label: 'Worker: ' + this.filterWorker });
-      if (this.filterVersion) out.push({ key: 'version', label: this.filterVersion === 'NONE' ? this.t('filter_no_worker_ver') : 'v' + this.filterVersion });
+      if (this.filterVersion) out.push({ key: 'version', label: 'v' + this.filterVersion });
       if (this.filterRes) out.push({ key: 'res', label: this.filterRes });
       if (this.filterEncDev) out.push({ key: 'enc', label: this.encDevLabel(this.filterEncDev) });
       if (this.filterPremux) out.push({ key: 'premux', label: this.filterPremux === 'OK' ? this.t('premux_ok') : this.t('filter_premux_fb') });
@@ -2038,8 +2035,7 @@ createApp({
       if (this.filterIneffective && !j.is_ineffective) return false;
       if (this.filterVersion && this.searchInCompleted) {
         const v = this.extractJobWorkerVersion(j);
-        if (this.filterVersion === 'NONE' && v) return false;
-        if (this.filterVersion !== 'NONE' && v !== this.filterVersion) return false;
+        if (v !== this.filterVersion) return false;
       }
       const q = (this.searchQuery || '').toLowerCase().trim();
       if (q) {
@@ -2696,7 +2692,7 @@ createApp({
       if (!e) return '';
       if (!e.ok) return this.t('wrk_gpu_enc_fail_tip', e.label || e.id, e.id, e.why || '?');
       if (e.blocked_s > 0) return this.t('wrk_gpu_enc_blocked_tip', e.id, Math.ceil(e.blocked_s / 60));
-      return Number(e.fps) > 0 ? this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id, e.fps) : this.t('wrk_gpu_enc_ok_tip_nofps', e.label || e.id, e.id);
+      return this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id);
     },
     workerGpuGroups(w) {
       const g = w?.gpu;

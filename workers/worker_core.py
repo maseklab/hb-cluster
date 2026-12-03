@@ -7281,8 +7281,9 @@ def _expected_codec_of_encoder(enc: str) -> str:
 
 def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe_bin: str = "",
                       qsv_low_power: bool = True, timeout: float = GPU_PROBE_TIMEOUT_S) -> dict:
-    """Jeden kodér grafiky: krátký převod zkušebního videa. {"ok": True, "fps": …} nebo {"ok": False, "why": …}.
-    Projde jen nulový návratový kód + výstup + řádek „+ encoder:“ s grafikou daného výrobce + správný kodek (ffprobe)."""
+    """Jeden kodér grafiky: krátký převod zkušebního videa. {"ok": True} nebo {"ok": False, "why": …} (+ "s" = sekundy).
+    Projde jen nulový návratový kód + výstup + řádek „+ encoder:“ s grafikou daného výrobce + správný kodek (ffprobe).
+    Rychlost se nehlásí: dvousekundové video o skutečné rychlosti nic neřekne (start HandBrake, takty grafiky)."""
     vend = gpu_vendor_of_encoder(enc)
     out = os.path.join(work_dir, f"out_{re.sub(r'[^A-Za-z0-9_]', '_', enc)}.mkv")
     try:
@@ -7325,17 +7326,7 @@ def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe
                 return {"ok": False, "why": f"output codec {st.get('codec_name')} (expected {exp})", "s": secs}
             if "10bit" in enc.lower() and "10" not in str(st.get("pix_fmt") or ""):
                 return {"ok": False, "why": f"output is not 10-bit ({st.get('pix_fmt')})", "s": secs}
-    m_fps = re.search(r"average encoding speed for job is\s+([\d.]+)\s*fps", log_txt)
-    res = {"ok": True, "s": secs}
-    if m_fps:
-        # U krátkého zkušebního videa HandBrake rychlost často nestihne spočítat (0.0) – nulu nehlásit
-        try:
-            fps_v = round(float(m_fps.group(1)), 1)
-            if fps_v > 0:
-                res["fps"] = fps_v
-        except ValueError:
-            pass
-    return res
+    return {"ok": True, "s": secs}
 
 
 def _gpu_file_sig(path: str) -> str:
@@ -7549,10 +7540,7 @@ class GpuProbe:
                 r = self.probe_fn(hb, enc, sample, work, fp, qsv_low_power=qsv_lp)
                 res["encoders"][enc] = r
                 if r.get("ok"):
-                    if r.get("fps"):
-                        self.log_fn(T('w_gpu_probe_item_ok', enc, r.get("fps")))
-                    else:
-                        self.log_fn(T('w_gpu_probe_item_ok_nofps', enc))
+                    self.log_fn(T('w_gpu_probe_item_ok', enc))
                 else:
                     self.log_fn(T('w_gpu_probe_item_fail', enc, r.get("why", "?")))
         finally:
@@ -7588,7 +7576,7 @@ class GpuProbe:
                 if not isinstance(r, dict):
                     continue
                 if r.get("ok"):
-                    out["encoders"][e] = {"ok": True, "fps": r.get("fps")} if r.get("fps") is not None else {"ok": True}
+                    out["encoders"][e] = {"ok": True}
                 else:
                     out["encoders"][e] = {"ok": False, "why": str(r.get("why") or "")[:GPU_WHY_MAX]}
             if res.get("why"):
