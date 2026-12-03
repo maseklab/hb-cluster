@@ -163,6 +163,24 @@ def enable_deb_src() -> None:
         raise RuntimeError("cannot enable deb-src (no apt sources found)")
 
 
+def add_mkvtoolnix_deb_src() -> None:
+    """Zdrojové balíčky i z repozitáře mkvtoolnix.download (z něj se na Linuxu instaluje MKVToolNix) – kdyby některá
+    přibalená knihovna nepocházela z Debianu, ale z tohoto repozitáře. Když repozitář zdroje nenabízí, apt to jen ohlásí."""
+    suite = ""
+    with open("/etc/os-release", encoding="utf-8") as f:
+        for ln in f:
+            if ln.startswith("VERSION_CODENAME="):
+                suite = ln.split("=", 1)[1].strip().strip('"')
+    if not suite:
+        return
+    key = "/etc/apt/keyrings/gpg-pub-moritzbunkus.gpg"
+    os.makedirs(os.path.dirname(key), exist_ok=True)
+    fetch.download("https://mkvtoolnix.download/gpg-pub-moritzbunkus.gpg", key)
+    os.chmod(key, 0o644)
+    with open("/etc/apt/sources.list.d/mkvtoolnix.download-src.list", "w", encoding="utf-8") as f:
+        f.write(f"deb-src [signed-by={key}] https://mkvtoolnix.download/debian/ {suite} main\n")
+
+
 def cmd_collect(a) -> int:
     v = json.loads(a.versions)
     dest = os.path.abspath(a.dest)
@@ -214,15 +232,20 @@ def cmd_collect(a) -> int:
     deb_rows = []
     if pkgs:
         enable_deb_src()
+        add_mkvtoolnix_deb_src()
         subprocess.run(["apt-get", "update"], check=True)
         d = os.path.join(dest, "debian")
         os.makedirs(d, exist_ok=True)
+        failed = []
         for (name, ver) in sorted(pkgs):
             print(f"[apt-get source] {name}={ver}", flush=True)
             r = subprocess.run(["apt-get", "source", "--download-only", f"{name}={ver}"], cwd=d)
             if r.returncode != 0:
-                raise RuntimeError(f"apt-get source {name}={ver} failed")
+                failed.append(f"{name}={ver}")     # zkusit všechny – jeden běh ukáže všechny chybějící
+                continue
             deb_rows.append((name, ver))
+        if failed:
+            raise RuntimeError(f"apt-get source failed for {len(failed)} package(s): {', '.join(failed)}")
 
     with open(os.path.join(dest, "SOURCES.md"), "w", encoding="utf-8") as f:
         f.write("# Source code of the HB Cluster tool set\n\n")

@@ -69,7 +69,9 @@ rm -rf "$WORK/src" "$WORK/ffmpeg-deps.txt"; mkdir -p "$WORK/src"
 
 group "Base packages ($SUITE)"
 apt-get update
-apt_install ca-certificates python3 xz-utils bzip2 unzip file make nasm pkg-config \
+# gcc + libc6-dev: configure FFmpeg při křížovém překladu potřebuje i překladač pro stroj, na kterém běží
+# („Host compiler lacks C11 support“ – Tools #2, 3. 12.)
+apt_install ca-certificates python3 xz-utils bzip2 unzip file make nasm pkg-config gcc libc6-dev \
   gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 endgroup
 
