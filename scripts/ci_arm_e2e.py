@@ -33,6 +33,9 @@ ALL_TOOLS = ("hbcli", "ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge", "7z")
 LINUX_SETS = {"amd64": "linux", "arm64": "linux_arm64"}
 MACHINE = {"amd64": "x86_64", "arm64": "aarch64"}
 WORKER_NAME = "CI-Worker"
+# Složka s nástroji workeru v kontejneru. Od 2.15.0-dev.7 má každá sada vlastní podsložku a /data/binaries/current.json
+# ukazuje na tu, se kterou poběží nové převody – nastaví worker_tools_dir(), jakmile worker nástroje převezme.
+WORKER_BIN = "/data/binaries"
 
 COMPOSE = """name: hb-e2e
 services:
@@ -124,6 +127,19 @@ def wait_for(what, fn, timeout_s, interval_s=10):
         time.sleep(interval_s)
 
 
+def worker_tools_dir():
+    """Složka aktuální sady nástrojů ve workeru (/data/binaries/<sada>_<otisk>_g<generace> podle current.json)."""
+    r = run(["docker", "exec", "hb-e2e-worker", "cat", "/data/binaries/current.json"], check=False, timeout=60)
+    try:
+        name = str((json.loads(r.stdout or "{}") or {}).get("name") or "")
+    except (ValueError, AttributeError):
+        name = ""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        raise TestFailed(f"worker has no current tool set folder in /data/binaries/current.json: "
+                         f"{((r.stdout or '') + (r.stderr or '')).strip()[:300]}")
+    return "/data/binaries/" + name
+
+
 def make_sample(args, work):
     """Krátké zkušební video. V kontejneru workeru ffmpegem ze sady nástrojů (obraz vlastní ffmpeg nemá; sada je
     LGPL build bez libx264 – video MPEG-4 Part 2, zvuk AC-3), lokálně systémovým ffmpeg."""
@@ -138,7 +154,7 @@ def make_sample(args, work):
         run(["ffmpeg"] + ff_args + [dst])
     else:
         tmp_c = "/data/" + os.path.basename(dst)
-        run(["docker", "exec", "hb-e2e-worker", "/data/binaries/ffmpeg"] + ff_args + [tmp_c])
+        run(["docker", "exec", "hb-e2e-worker", WORKER_BIN + "/ffmpeg"] + ff_args + [tmp_c])
         shutil.copyfile(os.path.join(work, "worker-data", os.path.basename(dst)), dst)
     log(f"sample video ready: {SAMPLE_REL} ({os.path.getsize(dst)} B)")
 
@@ -149,7 +165,7 @@ def probe(args, path, work):
         r = run(["ffprobe"] + pr_args + [path])
     else:
         rel = os.path.relpath(path, os.path.join(work, "outputs")).replace(os.sep, "/")
-        r = run(["docker", "exec", "hb-e2e-worker", "/data/binaries/ffprobe"] + pr_args + ["/outputs/" + rel])
+        r = run(["docker", "exec", "hb-e2e-worker", WORKER_BIN + "/ffprobe"] + pr_args + ["/outputs/" + rel])
     return json.loads(r.stdout or "{}")
 
 
@@ -188,6 +204,7 @@ def find_worker(state):
 
 
 def main():
+    global WORKER_BIN
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", default="/tmp/hb-e2e")
     ap.add_argument("--tag", default="dev", help="tag obrazů ghcr.io/maseklab/hb-manager|hb-worker")
@@ -281,10 +298,13 @@ def main():
             wait_for("worker tools", worker_uses_central, 600, 10)
             if not args.local:
                 # Centrální nástroje, které si worker stáhl, musí jít na této architektuře opravdu spustit
-                for cmd in (["/data/binaries/HandBrakeCLI", "--version"], ["/data/binaries/ffmpeg", "-version"],
-                            ["/data/binaries/ffprobe", "-version"],
-                            ["/data/binaries/mkvmerge", "--version"], ["/data/binaries/mkvpropedit", "--version"],
-                            ["/data/binaries/7zz", "i"]):
+                # (ze složky aktuální sady – od 2.15.0-dev.7 má každá sada ve workeru vlastní složku)
+                WORKER_BIN = worker_tools_dir()
+                log(f"worker tool set folder: {WORKER_BIN}")
+                for cmd in ([WORKER_BIN + "/HandBrakeCLI", "--version"], [WORKER_BIN + "/ffmpeg", "-version"],
+                            [WORKER_BIN + "/ffprobe", "-version"],
+                            [WORKER_BIN + "/mkvmerge", "--version"], [WORKER_BIN + "/mkvpropedit", "--version"],
+                            [WORKER_BIN + "/7zz", "i"]):
                     r = run(["docker", "exec", "hb-e2e-worker"] + cmd, check=False, timeout=60)
                     first = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
                     # HandBrakeCLI: stačí výpis verze („HandBrake 1.x“) – ne samotné slovo z cesty v chybě zavaděče knihoven
