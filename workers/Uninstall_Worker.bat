@@ -79,47 +79,38 @@ exit /b 0
 :do_uninstall
 echo.
 if "!WRK_LANG!"=="en" goto :msg_proc_en
-echo [1/5] Ukončuji běžící procesy HB Workeru...
+echo [1/4] Ukončuji běžící procesy HB Workeru...
 goto :kill_proc
 :msg_proc_en
-echo [1/5] Terminating running HB Worker processes...
+echo [1/4] Terminating running HB Worker processes...
 :kill_proc
 rem Jen procesy z TÉTO složky – worker z jiné složky (novější kopie) běží dál.
 call :hbw_ps procs
 
 if "!WRK_LANG!"=="en" goto :msg_auto_en
-echo [2/5] Odebírám automatické spouštění z Windows...
+echo [2/4] Odebírám automatické spouštění z Windows...
 goto :rm_auto
 :msg_auto_en
-echo [2/5] Removing Windows autostart entries...
+echo [2/4] Removing Windows autostart entries...
 :rm_auto
 rem Automatické spouštění má pevný název: smaže se, jen když spouští TUTO instalaci (nebo už neexistující).
 call :hbw_ps autostart
 
 if "!WRK_LANG!"=="en" goto :msg_sc_en
-echo [3/5] Odebírám zástupce z Plochy a nabídky Start...
+echo [3/4] Odebírám zástupce z Plochy a nabídky Start...
 goto :rm_sc
 :msg_sc_en
-echo [3/5] Removing Desktop and Start Menu shortcuts...
+echo [3/4] Removing Desktop and Start Menu shortcuts...
 :rm_sc
 call :hbw_ps shortcuts
 
-if "!WRK_LANG!"=="en" goto :msg_cert_en
-echo [4/5] Odebírám certifikát MasekLab...
-goto :rm_cert
-:msg_cert_en
-echo [4/5] Removing MasekLab certificate...
-:rm_cert
-rem Certifikát zůstane, pokud je na PC ještě jiná instalace HB Workeru.
-call :hbw_ps certs
-call :hbw_ps registry
-
 if "!WRK_LANG!"=="en" goto :msg_del_en
-echo [5/5] Odstraňuji aplikační složku HB Workeru: !TARGET_DIR!
+echo [4/4] Odstraňuji aplikační složku HB Workeru: !TARGET_DIR!
 goto :do_del
 :msg_del_en
-echo [5/5] Removing HB Worker application folder: !TARGET_DIR!
+echo [4/4] Removing HB Worker application folder: !TARGET_DIR!
 :do_del
+call :hbw_ps registry
 
 if "!WRK_LANG!"=="en" goto :done_en
 echo.
@@ -137,8 +128,6 @@ echo Done! HB Worker was successfully uninstalled.
 :run_delete
 rem Mazání probíhá až po skončení tohoto skriptu (soubor nesmí mazat sám sebe za běhu).
 rem 1) smaže se jen to, co patří HB Workeru, 2) složka se odstraní bez /s, tj. jen když je prázdná.
-set "LEGACY_LAYOUT=0"
-if exist "!TARGET_DIR!\worker.pyw" set "LEGACY_LAYOUT=1"
 set "HBW_TARGET_DIR=!TARGET_DIR!"
 set "HBW_HAS_APP=0"
 if exist "!TARGET_DIR!\app\worker.pyw" set "HBW_HAS_APP=1"
@@ -149,12 +138,8 @@ set "CLEAN_BAT=!TEMP!\hbw_uninstall_!RANDOM!!RANDOM!.cmd"
     echo chcp 65001 ^>nul 2^>^&1
     echo ping 127.0.0.1 -n 3 ^>nul
     echo cd /d "%%TEMP%%"
-    for %%F in (HBWorker.exe HBWorker.exe.old Uninstall_Worker.bat Start_Worker.bat README.txt LICENSE THIRD-PARTY-NOTICES.md VERSION update_worker.bat) do echo del /f /q "%%HBW_TARGET_DIR%%\%%F" ^>nul 2^>^&1
+    for %%F in (HBWorker.exe HBWorker.exe.old Uninstall_Worker.bat README.txt LICENSE THIRD-PARTY-NOTICES.md VERSION) do echo del /f /q "%%HBW_TARGET_DIR%%\%%F" ^>nul 2^>^&1
     echo if "%%HBW_HAS_APP%%"=="1" rmdir /s /q "%%HBW_TARGET_DIR%%\app" ^>nul 2^>^&1
-    echo if "%%LEGACY_LAYOUT%%"=="1" ^(
-    for %%F in (worker.pyw worker_core.py locales.js hbw.ico hbw-gradient.svg maseklab_codesign.cer config.json worker_config.json cluster_debug.log .worker_instance.json .worker_ipc_cmd.json worker.pyw.tmp worker_core.py.tmp locales.js.tmp VERSION.tmp worker.pyw.prev worker_core.py.prev locales.js.prev VERSION.prev update_attempt.json ota_ok.txt ota_pid.txt worker_identity.json manager_binding.json) do echo     del /f /q "%%HBW_TARGET_DIR%%\%%F" ^>nul 2^>^&1
-    for %%D in (bin HB_Temp temp ota_cache ota_stage local_hold __pycache__) do echo     if exist "%%HBW_TARGET_DIR%%\%%D\" rmdir /s /q "%%HBW_TARGET_DIR%%\%%D" ^>nul 2^>^&1
-    echo ^)
     echo rmdir "%%HBW_TARGET_DIR%%" ^>nul 2^>^&1
     echo del /f /q "%%~f0" ^>nul 2^>^&1
 ) > "%CLEAN_BAT%"
@@ -219,7 +204,7 @@ function Test-OtherInstall {
         if (-not $c) { continue }
         $c = $c.TrimEnd('\')
         if ($c.ToLower() -eq $rootL) { continue }
-        foreach ($f in @('HBWorker.exe', 'app\worker.pyw', 'worker.pyw')) {
+        foreach ($f in @('HBWorker.exe', 'app\worker.pyw')) {
             if (Test-Path -LiteralPath ($c + '\' + $f)) { return $true }
         }
     }
@@ -230,9 +215,7 @@ switch ($env:HBW_STEP) {
     'procs' {
         # i worker spuštěný s relativní cestou (python worker.pyw): PID z .worker_instance.json této instalace
         $own = @()
-        foreach ($f in @(($root + '\app\.worker_instance.json'), ($root + '\.worker_instance.json'))) {
-            try { $own += [int]((Get-Content -LiteralPath $f -Raw | ConvertFrom-Json).pid) } catch {}
-        }
+        try { $own += [int]((Get-Content -LiteralPath ($root + '\app\.worker_instance.json') -Raw | ConvertFrom-Json).pid) } catch {}
         Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe' OR Name='HBWorker.exe'" |
             Where-Object { (Test-Inside (Split-Path -Parent ([string]$_.ExecutablePath))) -or
                            (([string]$_.CommandLine -like '*worker.pyw*') -and ([string]$_.CommandLine).ToLower().Contains($rootL + '\')) -or
@@ -261,13 +244,6 @@ switch ($env:HBW_STEP) {
             if (Test-Path -LiteralPath $l) {
                 $t = [string]$sh.CreateShortcut($l).TargetPath
                 if ((-not $t) -or (Test-Inside $t) -or (-not (Test-Path -LiteralPath $t))) { Remove-Item -LiteralPath $l -Force }
-            }
-        }
-    }
-    'certs' {
-        if (-not (Test-OtherInstall)) {
-            foreach ($st in @('Cert:\CurrentUser\Root', 'Cert:\CurrentUser\TrustedPublisher', 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
-                Get-ChildItem -Path $st | Where-Object { $_.Subject -like '*MasekLab*' } | Remove-Item -Force
             }
         }
     }

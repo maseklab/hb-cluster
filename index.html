@@ -685,9 +685,9 @@ Core UI Architecture:
                 <option v-for="wName in unifiedFilterStats.workers" :key="wName" :value="wName">Worker: {{ wName }}</option>
               </select>
               <select v-if="searchInCompleted" name="unified_version_filter" :aria-label="t('aria_filter_worker_ver')" :tabindex="isSearchPanelOpen ? 0 : -1"
-                      v-model="filterVersion" @change="resetFilterPages()" class="hb-field font-bold max-w-[140px]">
+                      v-model="filterVersion" @change="resetFilterPages()" class="hb-field font-bold max-w-[180px]">
                 <option value="">{{ t('all_versions_opt') }}</option>
-                <option v-for="ver in unifiedFilterStats.versions" :key="ver" :value="ver">{{ ver === 'LEGACY' ? 'Legacy (< v1.12)' : 'v' + ver }}</option>
+                <option v-for="ver in unifiedFilterStats.versions" :key="ver" :value="ver">{{ ver === 'NONE' ? t('filter_no_worker_ver') : 'v' + ver }}</option>
               </select>
               </template>
             </div>

@@ -32,7 +32,7 @@ from collections import deque
 
 def _load_app_version(fallback: str = "0.0.0") -> str:
     """Verze se čte jen ze souboru VERSION (Windows app/VERSION, Linux obraz). Bez něj 0.0.0 – Manager pak
-    nabídne aktualizaci, která VERSION obnoví. (Literály verze kvůli workerům <= 2.11.4ZH zrušeny, O3.)"""
+    nabídne aktualizaci, která VERSION obnoví."""
     this_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         os.path.join(this_dir, "VERSION"),
@@ -2631,7 +2631,7 @@ def relay_upload_output_to_manager(manager_url: str, job_id: int, worker_name: s
 def inputs_match_manager(in_dir: str, init_data: dict) -> bool:
     """Handshake: vidí worker ve své složce Inputs totéž co Manager? Manager do Inputs nic nezapisuje –
     pošle vzorek souborů (cesta + velikost) a worker spočítá shody (aspoň 3, nebo všechny při menším vzorku).
-    Prázdné Inputs Manageru = shoda jen s prázdnými Inputs workeru. Starší Manager: zkušební soubor / jména."""
+    Prázdné Inputs Manageru = shoda jen s prázdnými Inputs workeru. Bez vzorku = nic k porovnání (shoda)."""
     if not in_dir or not os.path.isdir(in_dir):
         return False
     d = init_data if isinstance(init_data, dict) else {}
@@ -2657,12 +2657,6 @@ def inputs_match_manager(in_dir: str, init_data: dict) -> bool:
             except Exception:
                 pass
         return tested > 0 and hits >= min(3, tested)
-    m_in = os.path.basename(str(d.get("mgr_in_probe_filename") or ""))
-    if m_in and os.path.isfile(os.path.join(in_dir, m_in)):
-        return True
-    s_items = d.get("sample_inputs_entries") or []
-    if s_items:
-        return any(os.path.exists(os.path.join(in_dir, os.path.basename(str(x)))) for x in s_items)
     return True
 
 
@@ -4767,9 +4761,6 @@ def build_windows_update_bat(app_dir: str, script_path: str, python_exe: str, re
           'if exist "%HBW_APP%\\..\\HBWorker.exe" (',
           '    cd /d "%HBW_APP%\\.."',
           f'    start "" "HBWorker.exe" --restore-state={rs}',
-          ') else if exist "%HBW_APP%\\HBWorker.exe" (',
-          '    cd /d "%HBW_APP%"',
-          f'    start "" "HBWorker.exe" --restore-state={rs}',
           ") else (",
           '    cd /d "%HBW_APP%"',
           f'    start "" "%HBW_PY%" "%HBW_SCRIPT%" --restore-state={rs}',
@@ -4901,10 +4892,13 @@ def sync_windows_package_files(manager_url: str, app_dir: str, api_request_fn, l
     Aktualizace ostatních souborů Windows balíčku (ikona, .bat skripty, README, certifikát…) podle
     manifestu Manageru. Porovná SHA-256 místních souborů, stáhne jen rozdílné, ověří otisk a vymění.
     Běží nezávisle na verzi programu; config.json a program samotný nikdy nemění.
-    Vrací počet změněných souborů.
+    Jen v instalaci z balíčku (program v app\\, kořen instalace o úroveň výš) – při spuštění přímo
+    z repozitáře (workers\\) se nic nestahuje ani nemaže. Vrací počet změněných souborů.
     """
     app_dir = os.path.abspath(app_dir)
-    install_root = os.path.dirname(app_dir) if os.path.basename(app_dir).lower() == "app" else app_dir
+    if os.path.basename(app_dir).lower() != "app":
+        return 0
+    install_root = os.path.dirname(app_dir)
     try:
         rm = api_request_fn("GET", f"{manager_url}/api/update/manifest?target=windows", timeout=10)
         if rm.status_code != 200:
@@ -4918,12 +4912,9 @@ def sync_windows_package_files(manager_url: str, app_dir: str, api_request_fn, l
         if not rel or rel.startswith("/") or "\\" in rel or ":" in rel or any(p in ("", ".", "..") for p in rel.split("/")):
             return None
         parts = rel.split("/")
-        base = app_dir if (parts[0] == "app" and install_root == app_dir) else install_root
-        if parts[0] == "app" and install_root == app_dir:
-            parts = parts[1:]
-        if not parts or parts[-1].lower() == "config.json":
+        if parts[-1].lower() == "config.json":
             return None
-        dst = os.path.abspath(os.path.join(base, *parts))
+        dst = os.path.abspath(os.path.join(install_root, *parts))
         if os.path.commonpath([install_root, dst]) != install_root:
             return None
         return dst

@@ -52,7 +52,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -221,7 +221,6 @@ ALL_TOOLS = ("hbcli", "ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge", "7z")
 
 APP_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKERS_DIR = os.path.join(APP_BASE_DIR, "workers")
-CONFIG_FILE = os.path.join(APP_BASE_DIR, "manager_config.json")
 LOCALES_JS_FILE = os.path.join(APP_BASE_DIR, "locales.js")
 # D3: vždy v datové složce Manageru (HB_DATA_DIR / /data) – dřív mimo Docker v /app (zmizelo při nové verzi)
 MEDIA_CACHE_FILE = os.path.join(DATA_DIR, "media_cache.json")
@@ -755,117 +754,32 @@ def udp_discovery_responder_loop():
 # ==============================================================================
 # 2. AUTOMATICKÁ MIGRACE DATABÁZE A ORM MODELŮ
 # ==============================================================================
+# Sloupce přidané do modelů PO veřejném vydání 2.12.0 (databáze z 2.12.0+ je ještě nemusí mít); ostatní sloupce má
+# každá databáze od založení. Nový sloupec = nový řádek (tabulka, sloupec, SQL typ a výchozí hodnota).
 DB_MIGRATION_COLS = [
-    ("worker_policies", "power_mode", "VARCHAR DEFAULT 'AUTO'"),
-    ("worker_policies", "custom_cores", "VARCHAR DEFAULT ''"),
-    ("worker_policies", "allow_4k", "BOOLEAN DEFAULT 1"),
     ("worker_policies", "gpu_slots", "INTEGER DEFAULT 1"),
     ("worker_policies", "gpu_slots_dev", "VARCHAR"),
-    ("jobs", "worker_version", "VARCHAR"),
-    ("jobs", "fps_current", "FLOAT DEFAULT 0.0"),
-    ("jobs", "fps_avg", "FLOAT DEFAULT 0.0"),
-    ("jobs", "speed_mbps", "FLOAT DEFAULT 0.0"),
-    ("jobs", "elapsed_sec", "INTEGER DEFAULT 0"),
-    ("jobs", "eta_sec", "INTEGER DEFAULT 0"),
-    ("jobs", "transferred_bytes", "BIGINT DEFAULT 0"),
-    ("jobs", "is_net_fallback", "BOOLEAN DEFAULT 0"),
-    ("jobs", "net_fallback_reason", "VARCHAR"),
-    ("jobs", "src_size_bytes", "BIGINT DEFAULT 0"),
-    ("jobs", "out_size_bytes", "BIGINT DEFAULT 0"),
-    ("jobs", "duration_sec", "INTEGER DEFAULT 0"),
-    ("jobs", "completed_at", "DATETIME"),
-    ("jobs", "subs_removed", "INTEGER DEFAULT 0"),
-    ("jobs", "subs_status", "VARCHAR"),
-    ("jobs", "error_code", "VARCHAR"),
-    ("jobs", "error_detail", "VARCHAR"),
-    ("jobs", "res_in", "VARCHAR"),
-    ("jobs", "res_out", "VARCHAR"),
-    ("jobs", "video_duration_sec", "FLOAT DEFAULT 0.0"),
-    ("jobs", "preset_name", "VARCHAR"),
-    ("jobs", "encoder_summary", "VARCHAR"),
-    ("jobs", "video_encoder", "VARCHAR"),
-    ("jobs", "video_preset", "VARCHAR"),
-    ("jobs", "video_rf", "FLOAT"),
-    ("jobs", "audio_count", "INTEGER DEFAULT 0"),
-    ("jobs", "subs_count", "INTEGER DEFAULT 0"),
-    ("jobs", "v_bitrate_in_kbps", "INTEGER DEFAULT 0"),
-    ("jobs", "a_bitrate_in_kbps", "INTEGER DEFAULT 0"),
-    ("jobs", "v_bitrate_out_kbps", "INTEGER DEFAULT 0"),
-    ("jobs", "a_bitrate_out_kbps", "INTEGER DEFAULT 0"),
-    ("jobs", "mkv_stats_written", "BOOLEAN DEFAULT 0"),
-    ("jobs", "lpcm_Tracks_muxed", "INTEGER DEFAULT 0"),
-    ("jobs", "premux_applied", "BOOLEAN DEFAULT 0"),
-    ("jobs", "premux_status", "VARCHAR DEFAULT ''"),
-    ("jobs", "disk_hold_reason", "VARCHAR DEFAULT ''"),
-    ("jobs", "is_paused", "BOOLEAN DEFAULT 0"),
-    ("jobs", "dup_key", "VARCHAR"),
-    ("jobs", "is_disc_source", "BOOLEAN DEFAULT 0"),
-    ("jobs", "burned_subs", "INTEGER DEFAULT -1"),
     ("jobs", "range_duration_sec", "FLOAT DEFAULT -1"),
     ("jobs", "eta_feat", "VARCHAR"),
-    ("encoding_stats", "avg_v_bitrate_in_kbps", "INTEGER DEFAULT 0"),
-    ("encoding_stats", "avg_v_bitrate_out_kbps", "INTEGER DEFAULT 0"),
 ]
 
-DB_MIGRATION_INDEXES = [
-    "CREATE INDEX IF NOT EXISTS ix_jobs_status ON jobs (status)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_priority ON jobs (priority)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_worker_name ON jobs (worker_name)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_completed_at ON jobs (completed_at)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_preset_name ON jobs (preset_name)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_dup_key ON jobs (dup_key)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_status_priority ON jobs (status, priority, created_at, id)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_status_completed ON jobs (status, completed_at)",
-    "CREATE INDEX IF NOT EXISTS ix_jobs_status_worker ON jobs (status, worker_name)",
-]
+# Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
+# seznam zůstává pro budoucí indexy (spouští ho i převod tabulky úloh v ensure_jobs_ids_never_reused).
+DB_MIGRATION_INDEXES = []
 
 
 def init_database_and_migrations():
     models.Base.metadata.create_all(bind=engine)
-    added_cols = set()
     with engine.connect() as conn:
         for tbl_name, col_n, col_spec in DB_MIGRATION_COLS:
             try:
                 conn.execute(text(f"ALTER TABLE {tbl_name} ADD COLUMN {col_n} {col_spec}"))
                 conn.commit()
-                added_cols.add((tbl_name, col_n))
             except Exception:
                 pass
         for idx_sql in DB_MIGRATION_INDEXES:
             try:
                 conn.execute(text(idx_sql))
-                conn.commit()
-            except Exception:
-                pass
-        if ("worker_policies", "allow_4k") in added_cols:
-            try:
-                conn.execute(text("UPDATE worker_policies SET allow_4k = CASE WHEN capability IN ('1080p', 'sd', '720p') THEN 0 ELSE 1 END"))
-                conn.commit()
-            except Exception:
-                pass
-        try:
-            conn.execute(text("CREATE TABLE IF NOT EXISTS schema_meta (key VARCHAR PRIMARY KEY, val VARCHAR)"))
-            row_m = conn.execute(text("SELECT val FROM schema_meta WHERE key = 'weighted_slots_3tier_v1'")).fetchone()
-            if not row_m:
-                conn.execute(text(
-                    "UPDATE worker_policies SET max_slots = 4 "
-                    "WHERE COALESCE(max_slots, 1) IN (1, 2) "
-                    "AND COALESCE(allow_4k, 1) = 1 "
-                    "AND LOWER(COALESCE(capability, 'all')) NOT IN ('1080p', 'sd', '720p')"
-                ))
-                conn.execute(text(
-                    "UPDATE worker_policies SET max_slots = 2 "
-                    "WHERE COALESCE(max_slots, 1) = 1 "
-                    "AND (LOWER(COALESCE(capability, 'all')) = '1080p' "
-                    "OR (COALESCE(allow_4k, 1) = 0 AND LOWER(COALESCE(capability, 'all')) NOT IN ('sd', '720p')))"
-                ))
-                conn.execute(text("INSERT OR REPLACE INTO schema_meta (key, val) VALUES ('weighted_slots_3tier_v1', '1')"))
-                conn.commit()
-        except Exception:
-            pass
-        for legacy_col in ("fps", "eta"):
-            try:
-                conn.execute(text(f"ALTER TABLE jobs DROP COLUMN {legacy_col}"))
                 conn.commit()
             except Exception:
                 pass
@@ -975,51 +889,13 @@ def ensure_jobs_ids_never_reused() -> bool:
 
 
 # ==============================================================================
-# 3. PODSLOŽKA /app/workers/ A KONFIGURACE MANAGERA
+# 3. SKRIPTY WORKERŮ (/app/workers/) A KONFIGURACE MANAGERA
 # ==============================================================================
 # v2.11.2: Zdrojové soubory v /app jsou neměnné (immutable image). Manager je
 # NIKDY nepřepisuje za běhu — aktualizace probíhá výhradně výměnou Docker obrazu
-# z GHCR (docker pull + recreate). Odstraněno: /data/ota_cache, raw.githubusercontent
-# OTA a přepisování verzí v index.html / app.js / *.py při startu.
-def ensure_workers_subdir_and_migrate():
-    try:
-        os.makedirs(WORKERS_DIR, exist_ok=True)
-    except Exception:
-        pass
-
-    for fn in ("worker_core.py", "worker_linux.py", "worker.pyw", "worker.py"):
-        root_p = os.path.join(APP_BASE_DIR, fn)
-        sub_p = os.path.join(WORKERS_DIR, fn)
-        if os.path.isfile(root_p):
-            try:
-                if not os.path.isfile(sub_p) or os.path.getmtime(root_p) >= os.path.getmtime(sub_p):
-                    shutil.copy2(root_p, sub_p)
-                os.remove(root_p)
-            except Exception:
-                pass
-
-    if os.path.isfile(LOCALES_JS_FILE):
-        try:
-            w_loc = os.path.join(WORKERS_DIR, "locales.js")
-            need_copy = True
-            if os.path.isfile(w_loc):
-                with open(LOCALES_JS_FILE, "rb") as a, open(w_loc, "rb") as b:
-                    need_copy = a.read() != b.read()
-            if need_copy:
-                shutil.copy2(LOCALES_JS_FILE, w_loc)
-        except Exception:
-            pass
-
-
-ensure_workers_subdir_and_migrate()
-
-
+# z GHCR (docker pull + recreate). Skripty workerů jsou jen v /app/workers.
 def resolve_worker_script_file(filename: str) -> str:
-    sub_p = os.path.join(WORKERS_DIR, filename)
-    root_p = os.path.join(APP_BASE_DIR, filename)
-    if os.path.isfile(sub_p) and os.path.isfile(root_p):
-        return sub_p if os.path.getmtime(sub_p) >= os.path.getmtime(root_p) else root_p
-    return sub_p if os.path.isfile(sub_p) else (root_p if os.path.isfile(root_p) else sub_p)
+    return os.path.join(WORKERS_DIR, filename)
 
 
 def get_manager_inputs_dir() -> str:
@@ -1120,92 +996,69 @@ config_file_lock = threading.Lock()
 def preload_ui_lang():
     """Jen jazyk z manager_config.json – ještě před převodem databáze (2.15). Řádky logu při prvním startu po
     aktualizaci (záloha databáze, převod tabulky úloh) se jinak psaly anglicky, protože jazyk se načítal až po nich."""
-    for cand in (PERSISTENT_CONFIG_FILE, "/data/manager_config.json", CONFIG_FILE):
-        if not os.path.isfile(cand):
-            continue
-        try:
-            with open(cand, 'r', encoding='utf-8-sig') as f:
-                cfg = safe_json_loads(f.read(), default=None)
-        except Exception:
-            continue
-        if isinstance(cfg, dict):
-            if cfg.get("ui_lang") in ("en", "cs"):
-                AppState.ui_lang = cfg["ui_lang"]
-            return
+    if not os.path.isfile(PERSISTENT_CONFIG_FILE):
+        return
+    try:
+        with open(PERSISTENT_CONFIG_FILE, 'r', encoding='utf-8-sig') as f:
+            cfg = safe_json_loads(f.read(), default=None)
+    except Exception:
+        return
+    if isinstance(cfg, dict) and cfg.get("ui_lang") in ("en", "cs"):
+        AppState.ui_lang = cfg["ui_lang"]
 
 
 def load_manager_config():
-    loaded_from = None
-    for cand in (PERSISTENT_CONFIG_FILE, "/data/manager_config.json", CONFIG_FILE):
-        if os.path.isfile(cand):
-            try:
-                with open(cand, 'r', encoding='utf-8-sig') as f:
-                    cfg = safe_json_loads(f.read(), default=None)
-                if not isinstance(cfg, dict):
-                    continue
-                for k in CONFIG_KEYS:
-                    if k in cfg and cfg[k] is not None:
-                        def_v = getattr(AppState, k)
-                        if isinstance(def_v, bool):
-                            setattr(AppState, k, bool(cfg[k]))
-                        elif isinstance(def_v, float):
-                            setattr(AppState, k, clamp_num(cfg[k], 0.0, 1e9, def_v))
-                        elif isinstance(def_v, int):
-                            setattr(AppState, k, clamp_num(cfg[k], 0, 10**9, def_v, as_int=True))
-                        elif k.endswith("_dir"):
-                            setattr(AppState, k, sanitize_path(cfg[k]))
-                        else:
-                            setattr(AppState, k, sanitize_display_name(cfg[k], str(def_v)))
-                if isinstance(cfg.get("worker_policies"), dict):
-                    wp_b = dict(cfg["worker_policies"])
-                    if not cfg.get("weighted_slots_3tier_v1"):
-                        for wn, b_ent in wp_b.items():
-                            if isinstance(b_ent, dict):
-                                cap_l = str(b_ent.get("capability") or "all").strip().lower()
-                                a4k_l = bool(b_ent.get("allow_4k", cap_l not in ("1080p", "sd", "720p"))) and cap_l not in ("1080p", "sd", "720p")
-                                ms_old = b_ent.get("max_slots")
-                                if a4k_l and ms_old in (None, 1, 2):
-                                    b_ent["max_slots"] = 4
-                                elif cap_l == "1080p" and ms_old in (None, 1):
-                                    b_ent["max_slots"] = 2
-                    AppState.worker_policies_backup = wp_b
-                if isinstance(cfg.get("ui_prefs"), dict):
-                    AppState.ui_prefs = sanitize_ui_prefs(cfg["ui_prefs"])
-                if isinstance(cfg.get("worker_windows_settings"), dict):
-                    AppState.worker_windows_settings = dict(cfg["worker_windows_settings"])
-                if isinstance(cfg.get("pending_worker_windows_settings"), dict):
-                    AppState.pending_worker_windows_settings = dict(cfg["pending_worker_windows_settings"])
-                if "onboarding_done" not in cfg and bool(cfg.get("worker_policies")):
-                    AppState.onboarding_done = True
-                AppState.analytics_seeded = bool(cfg.get("analytics_seeded", False))
-                if AppState.ui_lang not in ("en", "cs"):
-                    AppState.ui_lang = "en"
-                if AppState.ass_srt_mode not in VALID_ASS_SRT_MODES:
-                    AppState.ass_srt_mode = "keep_both"
-                if AppState.burn_in_subs not in VALID_BURN_IN_MODES:
-                    AppState.burn_in_subs = "respect"
-                if AppState.dts_hd_mode not in VALID_DTS_HD_MODES:
-                    AppState.dts_hd_mode = "keep_both"
-                if AppState.telemetry_source not in VALID_TELEMETRY_SOURCES:
-                    AppState.telemetry_source = "both"
-                if "worker_cpu_source" not in cfg:
-                    AppState.worker_cpu_source = AppState.telemetry_source
-                if "worker_ram_source" not in cfg:
-                    AppState.worker_ram_source = AppState.telemetry_source
-                if AppState.worker_cpu_source not in VALID_TELEMETRY_SOURCES:
-                    AppState.worker_cpu_source = "both"
-                if AppState.worker_ram_source not in VALID_TELEMETRY_SOURCES:
-                    AppState.worker_ram_source = "both"
-                if AppState.ram_format not in VALID_RAM_FORMATS:
-                    AppState.ram_format = "gb_ratio"
-                if AppState.default_power_mode not in VALID_POWER_MODES:
-                    AppState.default_power_mode = "AUTO"
-                loaded_from = cand
-                break
-            except Exception as e:
-                logger.error(f"Config load error ({cand}): {e}")
-    if loaded_from and os.path.abspath(loaded_from) != os.path.abspath(PERSISTENT_CONFIG_FILE):
-        save_manager_config()
+    # Nastavení je v datové složce (HB_DATA_DIR / /data).
+    cand = PERSISTENT_CONFIG_FILE
+    if not os.path.isfile(cand):
+        return
+    try:
+        with open(cand, 'r', encoding='utf-8-sig') as f:
+            cfg = safe_json_loads(f.read(), default=None)
+        if not isinstance(cfg, dict):
+            return
+        for k in CONFIG_KEYS:
+            if k in cfg and cfg[k] is not None:
+                def_v = getattr(AppState, k)
+                if isinstance(def_v, bool):
+                    setattr(AppState, k, bool(cfg[k]))
+                elif isinstance(def_v, float):
+                    setattr(AppState, k, clamp_num(cfg[k], 0.0, 1e9, def_v))
+                elif isinstance(def_v, int):
+                    setattr(AppState, k, clamp_num(cfg[k], 0, 10**9, def_v, as_int=True))
+                elif k.endswith("_dir"):
+                    setattr(AppState, k, sanitize_path(cfg[k]))
+                else:
+                    setattr(AppState, k, sanitize_display_name(cfg[k], str(def_v)))
+        if isinstance(cfg.get("worker_policies"), dict):
+            AppState.worker_policies_backup = dict(cfg["worker_policies"])
+        if isinstance(cfg.get("ui_prefs"), dict):
+            AppState.ui_prefs = sanitize_ui_prefs(cfg["ui_prefs"])
+        if isinstance(cfg.get("worker_windows_settings"), dict):
+            AppState.worker_windows_settings = dict(cfg["worker_windows_settings"])
+        if isinstance(cfg.get("pending_worker_windows_settings"), dict):
+            AppState.pending_worker_windows_settings = dict(cfg["pending_worker_windows_settings"])
+        AppState.analytics_seeded = bool(cfg.get("analytics_seeded", False))
+        if AppState.ui_lang not in ("en", "cs"):
+            AppState.ui_lang = "en"
+        if AppState.ass_srt_mode not in VALID_ASS_SRT_MODES:
+            AppState.ass_srt_mode = "keep_both"
+        if AppState.burn_in_subs not in VALID_BURN_IN_MODES:
+            AppState.burn_in_subs = "respect"
+        if AppState.dts_hd_mode not in VALID_DTS_HD_MODES:
+            AppState.dts_hd_mode = "keep_both"
+        if AppState.telemetry_source not in VALID_TELEMETRY_SOURCES:
+            AppState.telemetry_source = "both"
+        if AppState.worker_cpu_source not in VALID_TELEMETRY_SOURCES:
+            AppState.worker_cpu_source = "both"
+        if AppState.worker_ram_source not in VALID_TELEMETRY_SOURCES:
+            AppState.worker_ram_source = "both"
+        if AppState.ram_format not in VALID_RAM_FORMATS:
+            AppState.ram_format = "gb_ratio"
+        if AppState.default_power_mode not in VALID_POWER_MODES:
+            AppState.default_power_mode = "AUTO"
+    except Exception as e:
+        logger.error(f"Config load error ({cand}): {e}")
 
 
 def save_manager_config(db_session=None):
@@ -1238,7 +1091,6 @@ def save_manager_config(db_session=None):
     with config_file_lock:
         try:
             payload = {k: getattr(AppState, k) for k in CONFIG_KEYS}
-            payload["weighted_slots_3tier_v1"] = True
             payload["analytics_seeded"] = bool(getattr(AppState, "analytics_seeded", False))
             payload["worker_policies"] = dict(getattr(AppState, "worker_policies_backup", {}) or {})
             payload["ui_prefs"] = sanitize_ui_prefs(getattr(AppState, "ui_prefs", {}) or {})
@@ -1829,7 +1681,7 @@ def _clean_caps(raw: dict) -> dict:
             v = str(pv.get(k) or "").strip().lower()
             p_out[k] = v if v in ("ok", "fail", "unsupported") else "fail"
         t = str(pv.get("task") or "").strip().lower()
-        p_out["task"] = t if t in ("ok", "legacy", "none", "highest", "limited", "unknown") else "unknown"
+        p_out["task"] = t if t in ("ok", "legacy", "none", "unknown") else "unknown"
         try:
             p_out["ts"] = int(pv.get("ts") or 0)
         except (TypeError, ValueError):
@@ -2061,7 +1913,6 @@ except Exception:
 MANAGER_LINUX_SET = linux_set_for_arch(MANAGER_ARCH)
 
 BINARIES_ROOT_DIR = os.path.join(DATA_DIR, "binaries")
-LEGACY_APP_BINARIES_DIR = os.path.join(APP_BASE_DIR, "binaries")
 BINARIES_LINUX_DIR = os.path.join(BINARIES_ROOT_DIR, "linux")
 BINARIES_LINUX_ARM64_DIR = os.path.join(BINARIES_ROOT_DIR, "linux_arm64")
 BINARIES_WIN_DIR = os.path.join(BINARIES_ROOT_DIR, "windows")
@@ -2071,7 +1922,6 @@ CODESIGN_CER_FILE = os.path.join(CERTS_DIR, "maseklab_codesign.cer")   # veřejn
 # Soukromý klíč a heslo leží jen v /data/certs (mimo /data/binaries, které má práva 777) a Manager je nikdy neposílá ven.
 CODESIGN_PFX_FILE = os.path.join(ROOT_CERTS_DIR, "maseklab_codesign.pfx")
 CODESIGN_PASS_FILE = os.path.join(ROOT_CERTS_DIR, "maseklab_codesign.pass")
-LEGACY_CODESIGN_PFX_FILE = os.path.join(CERTS_DIR, "maseklab_codesign.pfx")
 ROOT_CODESIGN_CER_FILE = os.path.join(ROOT_CERTS_DIR, "maseklab_codesign.cer")
 PREBUILT_WIN_LAUNCHER = os.path.join(APP_BASE_DIR, "prebuilt", "HBWorker.exe")
 VERSIONS_JSON_FILE = os.path.join(BINARIES_ROOT_DIR, "versions.json")
@@ -2099,46 +1949,6 @@ binary_hash_cache = {}
 binary_versions_store = {}
 
 
-def migrate_legacy_binaries_dir():
-    """
-    v2.11.2: Centrální binárky žijí trvale v /data/binaries (přežijí recreate kontejneru,
-    takže se SYSTEM_BUILD nespouští znovu). Stávající soubory z /app/binaries se přesunou
-    a /app/binaries se nahradí symlinkem -> /data/binaries (zpětná kompatibilita).
-    Pokud je /app/binaries starý bind-mount, soubory se zkopírují a mount zůstane netknutý.
-    """
-    legacy = LEGACY_APP_BINARIES_DIR
-    try:
-        os.makedirs(BINARIES_ROOT_DIR, exist_ok=True)
-        if os.path.lexists(legacy) and os.path.realpath(legacy) == os.path.realpath(BINARIES_ROOT_DIR):
-            return
-        if os.path.islink(legacy):
-            os.remove(legacy)
-        elif os.path.isdir(legacy):
-            moved = 0
-            for root_d, _, files in os.walk(legacy):
-                rel_d = os.path.relpath(root_d, legacy)
-                dst_d = BINARIES_ROOT_DIR if rel_d == "." else os.path.join(BINARIES_ROOT_DIR, rel_d)
-                os.makedirs(dst_d, exist_ok=True)
-                for fn in files:
-                    src_f = os.path.join(root_d, fn)
-                    dst_f = os.path.join(dst_d, fn)
-                    try:
-                        if not os.path.exists(dst_f) or os.path.getmtime(src_f) > os.path.getmtime(dst_f):
-                            shutil.copy2(src_f, dst_f)
-                            moved += 1
-                    except Exception:
-                        pass
-            if moved:
-                logger.info(f"Migrated {moved} binaries from {legacy} to {BINARIES_ROOT_DIR}")
-            if os.path.ismount(legacy):
-                return
-            shutil.rmtree(legacy, ignore_errors=True)
-        if os.name != "nt" and not os.path.lexists(legacy):
-            os.symlink(BINARIES_ROOT_DIR, legacy)
-    except Exception as e:
-        logger.warning(f"Binaries dir migration warning: {e}")
-
-
 def ensure_binary_dirs():
     for folder in (BINARIES_ROOT_DIR, BINARIES_LINUX_DIR, BINARIES_LINUX_ARM64_DIR, BINARIES_WIN_DIR, CERTS_DIR):
         try:
@@ -2154,10 +1964,11 @@ def ensure_binary_dirs():
 
 
 def _archive_legacy_codesign_files():
-    """Staré certifikáty (CA:TRUE, pevné heslo) se nemažou: přesunou se do /data/certs jako *.legacy-<čas> s právy 0600."""
+    """Neúplná sada podpisových souborů (chybí .pfx, heslo nebo .cer) se nemaže: přesune se do /data/certs jako
+    *.legacy-<čas> s právy 0600 a vygeneruje se nová."""
     ts = int(time.time())
     os.makedirs(ROOT_CERTS_DIR, exist_ok=True)
-    for p in (LEGACY_CODESIGN_PFX_FILE, CODESIGN_CER_FILE, CODESIGN_PFX_FILE, ROOT_CODESIGN_CER_FILE):
+    for p in (CODESIGN_CER_FILE, CODESIGN_PFX_FILE, ROOT_CODESIGN_CER_FILE):
         try:
             if os.path.isfile(p):
                 src_tag = "binaries" if os.path.dirname(os.path.abspath(p)) != os.path.abspath(ROOT_CERTS_DIR) else "data"
@@ -3487,7 +3298,6 @@ def bootstrap_manager_runtime():
         preload_ui_lang()
         init_database_and_migrations()
         load_manager_config()
-        migrate_legacy_binaries_dir()
         load_binary_versions_store()
         ensure_binary_dirs()
         ensure_signed_windows_launcher_on_manager()
@@ -5371,7 +5181,7 @@ def _fix_stats_for_partial_job(db_session, job: models.Job, range_dur: float):
         return
     if (job.v_bitrate_in_kbps or 0) <= 0 or (job.src_size_bytes or 0) <= 0:
         return   # do statistiky se nikdy nezapočítala
-    w_clean = re.sub(r"\s*\(v[\d\.]+\)$", "", str(job.worker_name or "").strip()) or "Unknown"
+    w_clean = str(job.worker_name or "").strip() or "Unknown"
     row = db_session.query(models.EncodingStats).filter(
         models.EncodingStats.worker_name == w_clean,
         models.EncodingStats.res_in == (job.res_in or "1080p"),
@@ -5392,13 +5202,9 @@ def record_job_to_encoding_stats(db_session, job: models.Job):
     if is_system_build_job(job) or (job.v_bitrate_in_kbps or 0) <= 0 or job.v_bitrate_in_kbps == 2500 or (job.src_size_bytes or 0) <= 0:
         return
     try:
-        raw_w = str(getattr(job, "worker_name", "") or "").strip()
-        w_clean = re.sub(r"\s*\(v[\d\.]+\)$", "", raw_w).strip() if raw_w else ""
+        w_clean = str(getattr(job, "worker_name", "") or "").strip()
         if not w_clean or w_clean.lower() == "unknown":
             w_clean = "Unknown"
-        # Nepřepisovat již přiřazeného reálného workera na prázdno / Unknown
-        elif raw_w != w_clean:
-            job.worker_name = w_clean
         res_in, res_out = job.res_in or "1080p", job.res_out or "1080p"
         v_enc, v_preset, v_rf = job.video_encoder or "x265_10bit", job.video_preset or "slow", job.video_rf
 
@@ -6089,7 +5895,7 @@ def get_cached_analytics(db_session):
         t_src += sb
         t_out += ob
         t_dur += ds
-        wc_raw = re.sub(r"\s*\(v[\d\.]+\)$", "", str(sr.worker_name or "")).strip()
+        wc_raw = str(sr.worker_name or "").strip()
         wc = "Unknown" if (not wc_raw or wc_raw.lower() in ("unknown", "neznámý")) else wc_raw
         pw = pw_stats.setdefault(wc, {"count": 0, "src_bytes": 0, "out_bytes": 0})
         pw["count"] += c
@@ -6135,13 +5941,13 @@ def get_cached_analytics(db_session):
 
 def delete_worker_stats(db_session, worker_name: str) -> dict:
     """Smaže statistiky (EncodingStats) pro vybraný worker (vč. Unknown = NULL / '' / Unknown) bez dopadu na ostatní."""
-    raw = re.sub(r"\s*\(v[\d\.]+\)$", "", str(worker_name or "")).strip()
+    raw = str(worker_name or "").strip()
     is_unknown = (raw == "" or raw.lower() in ("unknown", "neznámý"))
     target_lbl = "Unknown" if is_unknown else raw
     deleted_rows = 0
     deleted_jobs = 0
     for sr in db_session.query(models.EncodingStats).all():
-        sw = re.sub(r"\s*\(v[\d\.]+\)$", "", str(sr.worker_name or "")).strip()
+        sw = str(sr.worker_name or "").strip()
         if is_unknown:
             matched = (sw == "" or sw.lower() in ("unknown", "neznámý"))
         else:
@@ -6192,11 +5998,6 @@ def initialize_structured_metadata():
                 or (j.v_bitrate_in_kbps or 0) == 0
             ):
                 populate_job_static_metadata(j, allow_disk_probe=(j.status != "COMPLETED"))
-            if j.worker_name and "(" in j.worker_name:
-                m_v = re.search(r"\(v([\d\.]+)\)", j.worker_name)
-                if m_v and not j.worker_version:
-                    j.worker_version = m_v.group(1)
-                j.worker_name = re.sub(r"\s*\(v[\d\.]+\)$", "", j.worker_name).strip()
 
         for j in all_jobs:
             if getattr(j, "eta_feat", None) is None and not is_system_build_job(j):

@@ -69,8 +69,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 GZIP_EXACT = {"/", "/app.js", "/locales.js", "/login", "/api/locales"}
 GZIP_PREFIX = ("/api/v2/", "/static/vendor/")
-GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/workers/download_windows_package", "/api/v2/binaries/upload/",
-                    "/api/v2/backups/")
+GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/binaries/upload/", "/api/v2/backups/")
 
 
 def gzip_allowed(path: str) -> bool:
@@ -646,15 +645,6 @@ class JoinTokenData(BaseModel):
     join: bool = True
 
 
-@fastapi_app.post("/api/v2/security/workers/approval")
-def api_security_worker_approval(data: WorkerApprovalData):
-    # Schvalování se samostatně nezapíná ani nevypíná – řídí se přihlášením do webu (sync_worker_approval_with_signin).
-    if bool(data.enabled) != bool(SEC.enabled):
-        raise HTTPException(status_code=409, detail="approval_follows_signin")
-    sync_worker_approval_with_signin("approval")
-    return {"ok": True, "workers": WREG.summary()}
-
-
 @fastapi_app.post("/api/v2/security/workers/auto")
 def api_security_worker_auto(data: WorkerApprovalData):
     if data.enabled:
@@ -808,10 +798,6 @@ class V2JobActionRequest(BaseModel):
     action: str
 
 
-class DeleteWorkerStatsRequest(BaseModel):
-    worker_name: str
-
-
 class V2ReorderRequest(BaseModel):
     ordered_ids: List[int]
 
@@ -919,7 +905,6 @@ def startup_event():
         )
     mc.MANAGER_ID = MANAGER_ID
     sync_worker_approval_with_signin("start")
-    mc.ensure_workers_subdir_and_migrate()
     try:
         with db_scope(commit=True) as db:
             db.query(models.Job).filter(models.Job.status == "DELETED").delete()
@@ -1126,7 +1111,7 @@ def worker_storage_handshake(req: HandshakeRequest):
                 mc.active_handshake_tokens[req.worker_name] = {"token": tok, "ts": now_t}
 
         wrote_out = False
-        samples, files = [], []
+        files = []
         try:
             if os.path.exists(out_root):
                 with open(p_mgr_out, "w", encoding="utf-8") as f:
@@ -1137,8 +1122,7 @@ def worker_storage_handshake(req: HandshakeRequest):
 
         try:
             if os.path.exists(in_root):
-                samples = [n for n in os.listdir(in_root)[:15] if not n.startswith(".")]   # pro workery ≤ dev.38
-                files = inputs_sample_files(in_root)
+                files = inputs_sample_files(in_root)   # do Inputs se nezapisuje – worker porovná vzorek souborů
         except Exception:
             pass
 
@@ -1147,8 +1131,6 @@ def worker_storage_handshake(req: HandshakeRequest):
             "token": tok,
             "mgr_out_probe_filename": os.path.basename(p_mgr_out) if wrote_out else "",
             "wrk_out_probe_filename": os.path.basename(p_wrk_out),
-            "mgr_in_probe_filename": "",                 # do Inputs se už nezapisuje (kontrola podle vzorků)
-            "sample_inputs_entries": samples,
             "sample_inputs_files": files
         }
 
@@ -1230,11 +1212,6 @@ def api_delete_worker_stats(worker_name: str):
     return _delete_worker_stats_response(worker_name)
 
 
-@fastapi_app.post("/api/stats/delete-worker")
-def api_post_delete_worker_stats(req: DeleteWorkerStatsRequest):
-    return _delete_worker_stats_response(req.worker_name)
-
-
 @fastapi_app.get("/api/update/version")
 def get_version():
     mf = mc.get_all_binaries_manifest()
@@ -1250,8 +1227,6 @@ def get_version():
 
 # ------------------------------------------------------------------------------
 # OTA MANIFEST (SHA-256): worker stáhne soubory podle manifestu a ověří jejich otisky.
-# Staré adresy pro workery <= 2.11.4ZH (/api/update/core|windows|linux|locales, /hbcli/linux|windows,
-# /binaries/info) jsou od v2.12.0 pryč (O3); /api/update/version zůstává.
 # ------------------------------------------------------------------------------
 _OTA_SCRIPT_FILES = {"worker_core.py", "worker.pyw", "worker_linux.py", "locales.js"}
 _OTA_MANIFEST_TARGETS = {
@@ -1793,7 +1768,6 @@ def _build_windows_package_response(
 
 
 @fastapi_app.post("/api/v2/workers/package/windows")
-@fastapi_app.post("/api/v2/workers/download_windows_package")
 def api_v2_post_windows_package(req: WindowsPackageRequest, request: Request):
     return _build_windows_package_response(
         request=request,
@@ -1819,7 +1793,6 @@ def api_v2_post_windows_package(req: WindowsPackageRequest, request: Request):
 
 
 @fastapi_app.get("/api/v2/workers/package/windows")
-@fastapi_app.get("/api/v2/workers/download_windows_package")
 @fastapi_app.get("/api/worker/download_windows_zip")
 def api_v2_download_windows_package(
     request: Request,
@@ -1868,24 +1841,6 @@ def api_v2_download_windows_package(
         dl=dl,
         allow_side_effects=False,
     )
-
-
-@fastapi_app.get("/api/update/codesign/{kind}")
-def get_codesign_file(kind: str):
-    # Ven jde jen veřejný certifikát (.cer). Soukromý klíč (.pfx) Manager nikdy neposílá – HBWorker.exe podepisuje sám.
-    if kind != "cer":
-        raise HTTPException(status_code=404, detail="Only the public certificate (.cer) is available.")
-    mc.ensure_codesign_cert_on_manager()
-    if not os.path.isfile(mc.CODESIGN_CER_FILE):
-        raise HTTPException(status_code=404, detail="Certificate not generated yet")
-    return FileResponse(mc.CODESIGN_CER_FILE, media_type="application/octet-stream", filename="maseklab_codesign.cer",
-                        headers={"Cache-Control": "no-store"})
-
-
-@fastapi_app.post("/api/v2/codesign/upload")
-def upload_codesign_material():
-    # Zrušeno: certifikát generuje a drží výhradně Manager. Starší Linux workery dostanou 410 a nahrají nepodepsaný build.
-    raise HTTPException(status_code=410, detail="Signing material is generated on the Manager only.")
 
 
 class V2SmbTestSaveRequest(BaseModel):
@@ -3048,7 +3003,7 @@ def _revoked_resp(job_id: int, worker: str, owner: str, reason: str = "", **extr
 @fastapi_app.post("/api/jobs/{job_id}/progress")
 def update_progress(job_id: int, data: ProgressData):
     now_t = time.time()
-    w_clean = re.sub(r"\s*\(v[\d\.]+\)$", "", str(data.worker_name or "")).strip()
+    w_clean = str(data.worker_name or "").strip()
     valid_w = bool(w_clean) and w_clean.lower() != "unknown"
     if valid_w:
         mc.active_workers[data.worker_name] = now_t
@@ -3367,7 +3322,7 @@ def job_copying(job_id: int, request: Request):
 
 @fastapi_app.post("/api/jobs/{job_id}/complete")
 def complete_job(request: Request, job_id: int, data: CompleteData = None):
-    c_name = _hdr_worker_name(request) or re.sub(r"\s*\(v[\d\.]+\)$", "", str(getattr(data, "worker_name", "") or "")).strip()
+    c_name = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
             job = db.query(models.Job).filter(models.Job.id == job_id).first()
@@ -3426,7 +3381,7 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
             job.error_detail = None
             setattr(job, "disk_hold_reason", "")
             if data:
-                cand_w = re.sub(r"\s*\(v[\d\.]+\)$", "", str(getattr(data, "worker_name", "") or "")).strip()
+                cand_w = str(getattr(data, "worker_name", "") or "").strip()
                 cur_w = str(job.worker_name or "").strip()
                 # Nikdy nepřepisovat existujícího workera prázdnou hodnotou nebo 'Unknown'
                 if cand_w and cand_w.lower() != "unknown" and (not cur_w or cur_w.lower() == "unknown"):
@@ -3513,7 +3468,7 @@ def worker_cancel_job(job_id: int, data: JobCancelRequest = None):
 
 @fastapi_app.post("/api/jobs/{job_id}/error")
 def worker_reported_error(request: Request, job_id: int, data: ErrorData = None):
-    caller_w = _hdr_worker_name(request) or re.sub(r"\s*\(v[\d\.]+\)$", "", str(getattr(data, "worker_name", "") or "")).strip()
+    caller_w = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
             job = db.query(models.Job).filter(models.Job.id == job_id).first()
@@ -3665,14 +3620,12 @@ def get_job_status(job_id: int, worker_name: str = "", held_check: bool = False)
 # V2 API ENDPOINTY PRO WEBOVÉ ROZHRANÍ (SPA) & GHCR KONTEJNEROVÝ UPDATER
 # ==============================================================================
 @fastapi_app.post("/api/v2/system/update_check")
-@fastapi_app.post("/api/v2/system/github_check")
 def api_v2_check_ghcr_update(req: V2UpdateCheckRequest = None):
     force = True if req is None else bool(req.force)
     return {"ok": True, "manager_version": mc.MANAGER_VERSION, "github_updater": mc.check_ghcr_manager_update(force=force)}
 
 
 @fastapi_app.post("/api/v2/system/update_apply")
-@fastapi_app.post("/api/v2/system/github_update")
 def api_v2_apply_ghcr_update():
     res = mc.perform_cluster_self_update(reason="manual")
     if not res.get("ok"):
@@ -3680,7 +3633,6 @@ def api_v2_apply_ghcr_update():
     return res
 
 
-@fastapi_app.get("/api/v2/system/update_status")
 @fastapi_app.get("/api/selfupdate/status")
 def api_v2_update_status():
     return {"ok": True, "manager_version": mc.MANAGER_VERSION, "github_updater": mc.get_github_update_state_snapshot()}
@@ -3845,7 +3797,6 @@ def api_binaries_status():
     }
 
 
-@fastapi_app.post("/api/binaries/check")
 @fastapi_app.post("/api/v2/binaries/check_upstream")
 def api_v2_check_upstream_versions():
     up_vers = mc.check_upstream_tool_versions()

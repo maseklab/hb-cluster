@@ -13,8 +13,8 @@ Skript je idempotentní: opakované spuštění se stejnou verzí nic nezmění.
 Synchronizuje pouze místa, kde verze zůstat musí:
   - VERSION, workers/VERSION
   - zálohu FALLBACK_VERSION v manager_core.py
-  - (workery verzi čtou jen ze souboru VERSION – literály pro workery <= 2.11.4ZH zrušeny v2.12.0, O3;
-    kontrola níže hlídá, aby se do workers/*.py nevrátily)
+  - (workery verzi čtou jen ze souboru VERSION; kontrola níže hlídá, aby se do workers/*.py nevrátil
+    literál verze)
   - OCI label org.opencontainers.image.version v obou Dockerfile (kontroluje CI)
   - (odznak „release“ v README = docs/badges/release.svg; verzi v něm přepisuje při vydání scripts/release.py,
      --check hlídá, že odznaky odpovídají scripts/badges.py a u vydané verze X.Y.Z sedí s VERSION)

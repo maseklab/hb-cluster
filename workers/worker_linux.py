@@ -19,7 +19,6 @@ import zipfile
 import tarfile
 import hashlib
 import datetime
-import platform
 
 # O1: zkušební načtení této verze před aktualizací (python worker_linux.py --selftest; nic nespouští ani nezapisuje)
 SELFTEST = "--selftest" in sys.argv[1:]
@@ -51,34 +50,26 @@ VERSION = CURRENT_VERSION
 UDP_DISCOVERY_PORT = 8383
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-LEGACY_BIN_DIR = os.path.join(APP_DIR, "bin")
-LEGACY_APP_TEMP_DIR = os.path.join(APP_DIR, "HB_Temp")
-LEGACY_CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 
 
 def _resolve_worker_data_dir() -> str:
-    for cand in ("/app/data", "/data"):
-        try:
-            if os.path.ismount(cand):
-                return cand
-        except Exception:
-            pass
+    """Připojená /data (Docker), jinak HB_WORKER_DATA_DIR / HB_DATA_DIR, jinak /data v kontejneru,
+    mimo Docker `data` vedle skriptu (místní spuštění, testy)."""
+    try:
+        if os.path.ismount("/data"):
+            return "/data"
+    except Exception:
+        pass
     env_d = (os.getenv("HB_WORKER_DATA_DIR") or os.getenv("HB_DATA_DIR") or "").strip()
     if env_d:
         return env_d
-    if os.path.isdir("/app/data") and not os.path.islink("/app/data"):
-        try:
-            if os.listdir("/app/data") or not os.path.isdir("/data"):
-                return "/app/data"
-        except Exception:
-            pass
     if os.path.isdir("/data") or os.path.exists("/.dockerenv"):
         return "/data"
     return os.path.join(APP_DIR, "data")
 
 
 def _is_custom_temp_mount() -> bool:
-    # Vlastní složka Temp připojená do /temp. 2.14.0-dev.14 (8.23 D1): výjimka pro starý svazek hb_temp_* (2.11.4) zrušena.
+    # Vlastní složka Temp připojená do /temp (compose z „Přidat worker“: -v <složka>:/temp).
     try:
         return os.path.ismount("/temp")
     except Exception:
@@ -156,17 +147,15 @@ def _clean_str(val: str) -> str:
 
 def load_initial_worker_settings():
     cfg_d = {}
-    for cfg_p in (LOCAL_CONFIG_FILE, LEGACY_CONFIG_FILE):
-        if os.path.exists(cfg_p):
-            try:
-                with open(cfg_p, "r", encoding="utf-8-sig") as f:
-                    raw_cfg = f.read().lstrip("\ufeff").strip()
-                    parsed_cfg = json.loads(raw_cfg) if raw_cfg else {}
-                    if isinstance(parsed_cfg, dict) and parsed_cfg:
-                        cfg_d = parsed_cfg
-                        break
-            except (OSError, PermissionError, ValueError):
-                pass
+    if os.path.exists(LOCAL_CONFIG_FILE):
+        try:
+            with open(LOCAL_CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+                raw_cfg = f.read().lstrip("\ufeff").strip()
+            parsed_cfg = json.loads(raw_cfg) if raw_cfg else {}
+            if isinstance(parsed_cfg, dict):
+                cfg_d = parsed_cfg
+        except (OSError, PermissionError, ValueError):
+            pass
     m_url = _clean_str(os.getenv("MANAGER_URL") or cfg_d.get("manager_url") or cfg_d.get("server_url") or "http://localhost:8383")
     if m_url.upper() == "AUTO":
         disc_u = _bootstrap_udp_discover()
@@ -175,11 +164,11 @@ def load_initial_worker_settings():
         m_url = "http://" + m_url.lstrip("/")
     w_name = _clean_str(os.getenv("WORKER_NAME") or cfg_d.get("worker_name") or socket.gethostname()) or "linux-worker"
 
-    env_tmp = _clean_str(os.getenv("LOCAL_TEMP_DIR") or os.getenv("TEMP_DIR") or ("/temp" if _is_custom_temp_mount() else ""))
+    env_tmp = _clean_str(os.getenv("LOCAL_TEMP_DIR") or ("/temp" if _is_custom_temp_mount() else ""))
     cfg_tmp = _clean_str(cfg_d.get("local_temp_dir") or cfg_d.get("temp_dir") or "")
     if env_tmp:
         t_dir = env_tmp
-    elif cfg_tmp and cfg_tmp not in ("/tmp/hb_temp", "/temp", LEGACY_APP_TEMP_DIR):
+    elif cfg_tmp and cfg_tmp != "/temp":       # /temp jen jako vlastní připojená složka (viz výše)
         t_dir = cfg_tmp
     else:
         t_dir = DEFAULT_HB_TEMP_DIR
@@ -363,7 +352,7 @@ def _bootstrap_fetch_core() -> str:
 
 def ensure_worker_core_module():
     """worker_core.py je součástí obrazu. Jen když chybí nebo je poškozený, stáhne se z Manageru podle OTA
-    manifestu (SHA-256). Dřívější porovnání literálu verze kvůli workerům <= 2.11.4ZH je zrušené (O3)."""
+    manifestu (SHA-256)."""
     global MANAGER_URL
     os.makedirs(BIN_DIR, exist_ok=True)
     loc_p = os.path.join(APP_DIR, "locales.js")
@@ -3707,78 +3696,6 @@ def process_job_thread(
 
 
 _held_restored_once = False
-_storage_migrated_once = False
-
-
-def migrate_legacy_worker_storage():
-    """Jednorázová migrace starých úložišť (/app/workers/bin, /temp, /app/workers/HB_Temp) do /data a jejich vyčištění."""
-    global _storage_migrated_once
-    if _storage_migrated_once:
-        return
-    _storage_migrated_once = True
-
-    # 1. Migrace binárek a markerů z /app/workers/bin -> /data/binaries
-    try:
-        if os.path.isdir(LEGACY_BIN_DIR) and os.path.abspath(LEGACY_BIN_DIR) != os.path.abspath(BIN_DIR):
-            os.makedirs(BIN_DIR, exist_ok=True)
-            for fn in os.listdir(LEGACY_BIN_DIR):
-                src_p = os.path.join(LEGACY_BIN_DIR, fn)
-                dst_p = os.path.join(BIN_DIR, fn)
-                try:
-                    if os.path.isfile(src_p):
-                        if not os.path.isfile(dst_p) or os.path.getsize(dst_p) == 0:
-                            shutil.move(src_p, dst_p)
-                        else:
-                            os.remove(src_p)
-                    elif os.path.isdir(src_p):
-                        shutil.rmtree(src_p, ignore_errors=True)
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-    # 2. Migrace platných držených úloh ze starého /temp a /app/workers/HB_Temp -> LOCAL_TEMP_DIR (/data/temp) a kompletní úklid
-    os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
-    act_tmp_abs = os.path.abspath(LOCAL_TEMP_DIR)
-    for leg_dir in ("/temp", LEGACY_APP_TEMP_DIR):
-        if not leg_dir or not os.path.isdir(leg_dir):
-            continue
-        if os.path.abspath(leg_dir) == act_tmp_abs or wc.path_is_within(leg_dir, LOCAL_TEMP_DIR):
-            continue
-        if leg_dir == "/temp" and _is_custom_temp_mount():
-            continue          # vlastní připojená složka /temp (může v ní mít uživatel cokoli) se nikdy nemaže
-        try:
-            for fn in os.listdir(leg_dir):
-                src_p = os.path.join(leg_dir, fn)
-                try:
-                    if os.path.isdir(src_p) and fn.startswith("job_"):
-                        meta_p = os.path.join(src_p, "held_job_meta.json")
-                        migrated = False
-                        if os.path.isfile(meta_p):
-                            with open(meta_p, "r", encoding="utf-8") as f:
-                                m = json.load(f)
-                            old_w_dest = m.get("w_dest", "")
-                            cand_w_dest = old_w_dest if (old_w_dest and os.path.isfile(old_w_dest)) else os.path.join(src_p, os.path.basename(old_w_dest or ""))
-                            if m.get("job_id") and cand_w_dest and os.path.isfile(cand_w_dest):
-                                dst_job_dir = os.path.join(LOCAL_TEMP_DIR, fn)
-                                if not os.path.exists(dst_job_dir):
-                                    shutil.move(src_p, dst_job_dir)
-                                    new_w_dest = os.path.join(dst_job_dir, os.path.basename(cand_w_dest))
-                                    m["job_temp_dir"] = dst_job_dir
-                                    m["w_dest"] = new_w_dest
-                                    wc.save_held_job_meta(dst_job_dir, m)
-                                    log(wc.T("w_storage_migration_moved", fn, leg_dir, LOCAL_TEMP_DIR))
-                                    migrated = True
-                        if not migrated and os.path.exists(src_p):
-                            shutil.rmtree(src_p, ignore_errors=True)
-                    elif os.path.isdir(src_p):
-                        shutil.rmtree(src_p, ignore_errors=True)
-                    else:
-                        os.remove(src_p)
-                except Exception:
-                    pass
-        except Exception:
-            pass
 
 
 def restore_held_jobs_on_startup():
@@ -3786,7 +3703,6 @@ def restore_held_jobs_on_startup():
     if _held_restored_once:
         return
     _held_restored_once = True
-    migrate_legacy_worker_storage()
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
     loaded = wc.load_persisted_held_jobs(LOCAL_TEMP_DIR)
     if loaded:
@@ -3936,7 +3852,6 @@ def worker_loop():
     global update_attempt_clear_at
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
     evaluate_update_attempt_on_start()
-    migrate_legacy_worker_storage()
     sync_and_resolve_hb_binary(allow_hb_update=True)
     collect_diagnostics()
     sample_telemetry()

@@ -74,13 +74,12 @@ if os.name == "nt":
 
 def _load_app_version(fallback: str = "0.0.0") -> str:
     """Verze se čte jen ze souboru VERSION (app/VERSION). Bez něj 0.0.0 – Manager nabídne aktualizaci,
-    která VERSION obnoví. (Literály verze kvůli workerům <= 2.11.4ZH zrušeny, O3.)"""
+    která VERSION obnoví."""
     this_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         os.path.join(this_dir, "VERSION"),
         os.path.join(os.path.dirname(this_dir), "VERSION"),
         os.path.join(os.getcwd(), "VERSION"),
-        os.path.join(this_dir, "app", "VERSION"),
     ]
     for c in candidates:
         if os.path.isfile(c):
@@ -189,20 +188,16 @@ def _extract_unc_host_from_paths(*paths) -> str:
 
 
 def _resolve_launcher_target_and_workdir(base_dir: str) -> tuple:
-    parent_dir = os.path.dirname(base_dir)
-    p_exe = os.path.join(parent_dir, "HBWorker.exe")
-    if os.path.isfile(p_exe):
-        return p_exe, parent_dir
-    c_exe = os.path.join(base_dir, "HBWorker.exe")
-    if os.path.isfile(c_exe):
-        return c_exe, base_dir
-    p_bat = os.path.join(parent_dir, "Start_Worker.bat")
-    if os.path.isfile(p_bat):
-        return p_bat, parent_dir
-    c_bat = os.path.join(base_dir, "Start_Worker.bat")
-    if os.path.isfile(c_bat):
-        return c_bat, base_dir
-    return (p_exe if os.path.basename(base_dir).lower() == "app" else c_exe), (parent_dir if os.path.basename(base_dir).lower() == "app" else base_dir)
+    """What starts the worker (shortcut, restart): HBWorker.exe in the installation folder one level above app\\,
+    without it app\\Start_Worker.bat (also the case of running straight from the repository: workers\\Start_Worker.bat)."""
+    root_dir = os.path.dirname(base_dir)
+    exe = os.path.join(root_dir, "HBWorker.exe")
+    if os.path.isfile(exe):
+        return exe, root_dir
+    bat = os.path.join(base_dir, "Start_Worker.bat")
+    if os.path.isfile(bat):
+        return bat, base_dir
+    return exe, root_dir
 
 
 def _create_or_remove_windows_shortcuts(base_dir: str, desktop_enabled: bool = True, start_menu_enabled: bool = True):
@@ -727,8 +722,7 @@ def _read_autostart_task_command() -> str:
 
 
 def _is_worker_install_dir(root: str) -> bool:
-    return bool(root) and any(os.path.isfile(os.path.join(root, *p)) for p in
-                              (("HBWorker.exe",), ("app", "worker.pyw"), ("worker.pyw",)))
+    return bool(root) and any(os.path.isfile(os.path.join(root, *p)) for p in (("HBWorker.exe",), ("app", "worker.pyw")))
 
 
 def _find_other_install_root(app_dir: str) -> str:
@@ -750,8 +744,7 @@ def _find_other_install_root(app_dir: str) -> str:
 
 def _launch_install(root: str) -> bool:
     """Starts the worker of another installation (HBWorker.exe, otherwise app\\Start_Worker.bat)."""
-    for p in (os.path.join(root, "HBWorker.exe"), os.path.join(root, "app", "Start_Worker.bat"),
-              os.path.join(root, "Start_Worker.bat")):
+    for p in (os.path.join(root, "HBWorker.exe"), os.path.join(root, "app", "Start_Worker.bat")):
         if os.path.isfile(p):
             try:
                 if p.lower().endswith(".exe"):
@@ -1084,6 +1077,8 @@ def _ensure_first_run_python_and_packages():
     if wc:
         wc.set_worker_lang(cur_lang[0])
 
+    # Install elsewhere only works for the package (worker.pyw in app\). Running straight from the repository
+    # (workers\worker.pyw) stays where it is – the repository is never copied anywhere.
     is_app_subfolder = os.path.basename(base_dir).lower() == "app"
     current_package_root = os.path.dirname(base_dir) if is_app_subfolder else base_dir
 
@@ -1253,7 +1248,7 @@ def _ensure_first_run_python_and_packages():
             sys_root = sys_drive
         default_inst_path = os.path.join(sys_root, "HBWorker") + "\\"
 
-        init_inst_dir = str(cfg_data.get("install_dir") or "").strip()
+        init_inst_dir = str(cfg_data.get("install_dir") or "").strip() if is_app_subfolder else current_package_root
         if not init_inst_dir:
             init_inst_dir = default_inst_path
         if other_root and wc and (wc.win_same_dir(init_inst_dir, other_root) or wc.win_path_inside(init_inst_dir, other_root)):
@@ -1601,7 +1596,7 @@ def _ensure_first_run_python_and_packages():
             if not pkgs_ready[0]:
                 return
             raw_inst = inst_dir_var.get().strip() or default_inst_path
-            chosen_dir = os.path.abspath(raw_inst)
+            chosen_dir = os.path.abspath(raw_inst) if is_app_subfolder else current_package_root
             if other_root and wc and (wc.win_same_dir(chosen_dir, other_root) or wc.win_path_inside(chosen_dir, other_root)):
                 # the existing installation lives there: installing over it would mix two copies (or fail on a locked exe)
                 try:
@@ -1616,53 +1611,35 @@ def _ensure_first_run_python_and_packages():
             if os.path.normcase(chosen_dir) != os.path.normcase(current_package_root):
                 try:
                     os.makedirs(chosen_dir, exist_ok=True)
-                    if is_app_subfolder:
-                        target_app = os.path.join(chosen_dir, "app")
-                        os.makedirs(target_app, exist_ok=True)
-                        for item in os.listdir(current_package_root):
-                            if item.lower() == "app":
-                                continue
-                            s = os.path.join(current_package_root, item)
-                            d = os.path.join(chosen_dir, item)
-                            if os.path.isfile(s):
-                                shutil.copy2(s, d)
-                            elif os.path.isdir(s):
-                                shutil.copytree(s, d, dirs_exist_ok=True)
-                        for item in os.listdir(base_dir):
-                            s = os.path.join(base_dir, item)
-                            d = os.path.join(target_app, item)
-                            if os.path.isdir(s):
-                                shutil.copytree(s, d, dirs_exist_ok=True)
-                            else:
-                                shutil.copy2(s, d)
-                        # Zkopírovat Uninstall_Worker.bat i přímo do kořene instalace (pro snadnou odinstalaci)
-                        for uninst_src in (os.path.join(current_package_root, "Uninstall_Worker.bat"), os.path.join(base_dir, "Uninstall_Worker.bat")):
-                            if os.path.isfile(uninst_src):
-                                try:
-                                    shutil.copy2(uninst_src, os.path.join(chosen_dir, "Uninstall_Worker.bat"))
-                                    shutil.copy2(uninst_src, os.path.join(target_app, "Uninstall_Worker.bat"))
-                                except Exception:
-                                    pass
-                                break
-                        active_base_dir = target_app
-                        active_cfg_path = os.path.join(active_base_dir, "config.json")
-                    else:
-                        for item in os.listdir(base_dir):
-                            s = os.path.join(base_dir, item)
-                            d = os.path.join(chosen_dir, item)
-                            if os.path.isdir(s):
-                                shutil.copytree(s, d, dirs_exist_ok=True)
-                            else:
-                                shutil.copy2(s, d)
-                        for uninst_src in (os.path.join(current_package_root, "Uninstall_Worker.bat"), os.path.join(base_dir, "Uninstall_Worker.bat")):
-                            if os.path.isfile(uninst_src):
-                                try:
-                                    shutil.copy2(uninst_src, os.path.join(chosen_dir, "Uninstall_Worker.bat"))
-                                except Exception:
-                                    pass
-                                break
-                        active_base_dir = chosen_dir
-                        active_cfg_path = os.path.join(active_base_dir, "config.json")
+                    target_app = os.path.join(chosen_dir, "app")
+                    os.makedirs(target_app, exist_ok=True)
+                    for item in os.listdir(current_package_root):
+                        if item.lower() == "app":
+                            continue
+                        s = os.path.join(current_package_root, item)
+                        d = os.path.join(chosen_dir, item)
+                        if os.path.isfile(s):
+                            shutil.copy2(s, d)
+                        elif os.path.isdir(s):
+                            shutil.copytree(s, d, dirs_exist_ok=True)
+                    for item in os.listdir(base_dir):
+                        s = os.path.join(base_dir, item)
+                        d = os.path.join(target_app, item)
+                        if os.path.isdir(s):
+                            shutil.copytree(s, d, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(s, d)
+                    # Zkopírovat Uninstall_Worker.bat i přímo do kořene instalace (pro snadnou odinstalaci)
+                    for uninst_src in (os.path.join(current_package_root, "Uninstall_Worker.bat"), os.path.join(base_dir, "Uninstall_Worker.bat")):
+                        if os.path.isfile(uninst_src):
+                            try:
+                                shutil.copy2(uninst_src, os.path.join(chosen_dir, "Uninstall_Worker.bat"))
+                                shutil.copy2(uninst_src, os.path.join(target_app, "Uninstall_Worker.bat"))
+                            except Exception:
+                                pass
+                            break
+                    active_base_dir = target_app
+                    active_cfg_path = os.path.join(active_base_dir, "config.json")
                     moved_folder = True
                 except Exception as err:
                     err_msg = _t("wiz_inst_err", chosen_dir, err)
@@ -1929,7 +1906,6 @@ GEN_MARKER_FILE = os.path.join(BIN_DIR, ".binary_generation")
 CORE_FILE_PATH = os.path.join(APP_ROOT_PATH, "worker_core.py")
 
 CONFIG_FILE = os.path.join(APP_ROOT_PATH, "config.json")
-FALLBACK_CONFIG_FILE = os.path.join(APP_ROOT_PATH, "worker_config.json")
 IPC_STATE_FILE = os.path.join(APP_ROOT_PATH, ".worker_instance.json")
 IPC_CMD_FILE = os.path.join(APP_ROOT_PATH, ".worker_ipc_cmd.json")
 
@@ -2011,20 +1987,18 @@ def unblock_smartscreen_files():
 if not SELFTEST:
     unblock_smartscreen_files()
 
-_LEGACY_HB_TEMP = os.path.join(APP_ROOT_PATH, "HB_Temp")
-LOCAL_TEMP_DIR = _LEGACY_HB_TEMP if os.path.isdir(_LEGACY_HB_TEMP) else os.path.join(APP_ROOT_PATH, "temp")
-for _cfg_candidate in (CONFIG_FILE, FALLBACK_CONFIG_FILE):
-    if os.path.isfile(_cfg_candidate):
-        try:
-            with open(_cfg_candidate, "r", encoding="utf-8-sig") as _cf:
-                _cd = json.load(_cf)
-                if isinstance(_cd, dict):
-                    _t_val = str(_cd.get("temp_dir") or _cd.get("local_temp_dir") or "").strip()
-                    if _t_val:
-                        LOCAL_TEMP_DIR = _t_val
-            break
-        except Exception:
-            pass
+DEFAULT_TEMP_DIR = os.path.join(APP_ROOT_PATH, "temp")
+LOCAL_TEMP_DIR = DEFAULT_TEMP_DIR
+if os.path.isfile(CONFIG_FILE):
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8-sig") as _cf:
+            _cd = json.load(_cf)
+        if isinstance(_cd, dict):
+            _t_val = str(_cd.get("temp_dir") or _cd.get("local_temp_dir") or "").strip()
+            if _t_val:
+                LOCAL_TEMP_DIR = _t_val
+    except Exception:
+        pass
 try:
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
 except Exception:
@@ -2040,7 +2014,7 @@ LOCAL_MKVPROPEDIT_EXE = os.path.join(BIN_DIR, "mkvpropedit.exe")
 LOCAL_MKVMERGE_EXE = os.path.join(BIN_DIR, "mkvmerge.exe")
 LOCAL_7Z_EXE = os.path.join(BIN_DIR, "7z.exe")
 LOCAL_7Z_DLL = os.path.join(BIN_DIR, "7z.dll")
-LEGACY_7ZA_EXE = os.path.join(BIN_DIR, "7za.exe")
+# HBWorker.exe leží v kořeni instalace (o úroveň nad app\); při spuštění přímo z repozitáře vedle worker.pyw ve workers\
 LOCAL_LAUNCHER_EXE = (
     os.path.join(os.path.dirname(APP_ROOT_PATH), "HBWorker.exe")
     if os.path.basename(APP_ROOT_PATH).lower() == "app"
@@ -2318,7 +2292,7 @@ def _ota_recover_interrupted_update() -> bool:
 
 def ensure_worker_core_module():
     """worker_core.py je součástí balíčku (app/). Jen když chybí nebo je poškozený, stáhne se z Manageru podle
-    OTA manifestu (SHA-256). Dřívější porovnání literálu verze kvůli workerům <= 2.11.4ZH je zrušené (O3)."""
+    OTA manifestu (SHA-256)."""
     os.makedirs(BIN_DIR, exist_ok=True)
     loc_p = os.path.join(APP_ROOT_PATH, "locales.js")
     while True:
@@ -2394,9 +2368,8 @@ elif OTA_START_STATE == "stale":
 
 # Složka Temp: důkladně se uklízí jen složka se značkou HB; vlastní Temp s cizími soubory → podsložka HB_Temp
 try:
-    _prep_tmp = None if SELFTEST else getattr(wc, "prepare_worker_temp_dir", None)
-    if _prep_tmp:
-        _tmp_ready = _prep_tmp(LOCAL_TEMP_DIR, (os.path.join(APP_ROOT_PATH, "temp"), _LEGACY_HB_TEMP), log_fn=write_file_log)
+    if not SELFTEST:
+        _tmp_ready = wc.prepare_worker_temp_dir(LOCAL_TEMP_DIR, (DEFAULT_TEMP_DIR,), log_fn=write_file_log)
         if _tmp_ready:
             LOCAL_TEMP_DIR = _tmp_ready
 except Exception:
@@ -3066,7 +3039,7 @@ def check_and_apply_binary_generation(remote_gen: int, allow_hb_update: bool, lo
         if l_gen != remote_gen and allow_hb_update:
             if log_fn:
                 log_fn(wc.T('w_clean_synchronization_bin_folder'))
-            for p in (LOCAL_HB_EXE, LOCAL_FFMPEG_EXE, LOCAL_FFPROBE_EXE, LOCAL_MKVPROPEDIT_EXE, LOCAL_MKVMERGE_EXE, LOCAL_7Z_EXE, LOCAL_7Z_DLL, LEGACY_7ZA_EXE):
+            for p in (LOCAL_HB_EXE, LOCAL_FFMPEG_EXE, LOCAL_FFPROBE_EXE, LOCAL_MKVPROPEDIT_EXE, LOCAL_MKVMERGE_EXE, LOCAL_7Z_EXE, LOCAL_7Z_DLL):
                 if os.path.isfile(p):
                     try:
                         os.remove(p)
@@ -3190,8 +3163,6 @@ def sync_and_resolve_binaries(server_url=None, allow_download=False, allow_hb_up
             SEVENZIP_CLI = d7z
         elif os.path.isfile(LOCAL_7Z_EXE):
             SEVENZIP_CLI = LOCAL_7Z_EXE
-        elif os.path.isfile(LEGACY_7ZA_EXE):
-            SEVENZIP_CLI = LEGACY_7ZA_EXE
         else:
             SEVENZIP_CLI = shutil.which("7z.exe") or shutil.which("7za.exe") or shutil.which("7z")
 
@@ -3795,9 +3766,8 @@ class HandBrakeWorkerApp:
             pass
 
     def _load_header_logo(self):
-        """Logo E1 (uzly s čipem, varianta Worker) 42×42 px; starší worker_core bez nové funkce = původní čip HBW."""
-        fn = getattr(wc, "render_e1_logo_png_b64", None)
-        b64 = fn("W", 42) if fn else None
+        """Logo E1 (uzly s čipem, varianta Worker) 42×42 px; když se nevykreslí (chybí PIL), původní čip HBW."""
+        b64 = wc.render_e1_logo_png_b64("W", 42)
         self._set_header_logo_b64(b64 or wc.render_procedural_chip_logo_png_b64("HBW", 42))
 
     def show_url_setup_banner(self, show: bool = True):
@@ -4620,7 +4590,6 @@ class HandBrakeWorkerApp:
         any_io = any((d.get("speed_mbps") or 0) > 0 and (d.get("fps_current") or 0) == 0 for d in act_list)
 
         init_checked = bool(getattr(self, "_initial_conn_checked", False))
-        hs = getattr(self, "handshake_state", {}) or {}
         # Upozornění [!] jen při skutečném problému s úložištěm:
         #  - „error“ = složky Inputs/Outputs nejsou dostupné nebo kontrola selhala (bez něj Manager jen přepnul na
         #    HTTP relay – úlohy fungují, není důvod k varování),
@@ -5557,8 +5526,6 @@ class HandBrakeWorkerApp:
         self.config["show_options_bar"] = False
         self.config["ui_lang"] = wc.get_worker_lang()
         self.config["accept_jobs"] = bool(getattr(self, "accept_jobs", self.config.get("accept_jobs", True)))
-        self.config.pop("nas_downloads", None)
-        self.config.pop("nas_staging", None)
         self._atomic_save_config()
 
     def _on_root_state_event(self, _event=None):
@@ -7090,7 +7057,6 @@ class HandBrakeWorkerApp:
         cands = [
             os.path.join(work_d, "Uninstall_Worker.bat"),
             os.path.join(base_d, "Uninstall_Worker.bat"),
-            os.path.join(base_d, "app", "Uninstall_Worker.bat"),
             os.path.join(os.path.dirname(base_d), "Uninstall_Worker.bat"),
         ]
         uninst_bat = None
@@ -7130,14 +7096,13 @@ class HandBrakeWorkerApp:
         sys.exit(0)
 
     def load_config(self):
-        target_cfg = CONFIG_FILE if os.path.exists(CONFIG_FILE) else (FALLBACK_CONFIG_FILE if os.path.exists(FALLBACK_CONFIG_FILE) else None)
-        if target_cfg:
+        if os.path.exists(CONFIG_FILE):
             try:
-                with open(target_cfg, 'r', encoding='utf-8-sig') as f:
+                with open(CONFIG_FILE, 'r', encoding='utf-8-sig') as f:
                     ld = wc.safe_json_loads(f.read(), default=None)
                 if not isinstance(ld, dict):
                     return
-                migrated = (target_cfg != CONFIG_FILE)
+                migrated = False
                 if not ld.get("server_url") and ld.get("manager_url"):
                     ld["server_url"] = wc.sanitize_manager_url(ld["manager_url"])
                     migrated = True
@@ -7146,16 +7111,6 @@ class HandBrakeWorkerApp:
                     migrated = True
                 if not ld.get("outputs_dir") and ld.get("outputs_path"):
                     ld["outputs_dir"] = wc.sanitize_path(ld["outputs_path"])
-                    migrated = True
-                if "nas_downloads" in ld:
-                    if not ld.get("inputs_dir") and ld["nas_downloads"]:
-                        ld["inputs_dir"] = ld["nas_downloads"]
-                    ld.pop("nas_downloads", None)
-                    migrated = True
-                if "nas_staging" in ld:
-                    if not ld.get("outputs_dir") and ld["nas_staging"]:
-                        ld["outputs_dir"] = ld["nas_staging"]
-                    ld.pop("nas_staging", None)
                     migrated = True
                 if "manager_url" in ld and not ld.get("server_url"):
                     ld["server_url"] = ld.get("manager_url")
@@ -7186,8 +7141,6 @@ class HandBrakeWorkerApp:
                 if _sp:
                     self.config["smb_pass"] = _sp
                     self.config["smb_password"] = _sp
-                self.config.pop("nas_downloads", None)
-                self.config.pop("nas_staging", None)
                 if migrated:
                     self._atomic_save_config()
             except (OSError, PermissionError, ValueError):
@@ -7234,8 +7187,6 @@ class HandBrakeWorkerApp:
         self.out_var.set(self.config["outputs_dir"])
         self.config["inputs_path"] = self.config["inputs_dir"]
         self.config["outputs_path"] = self.config["outputs_dir"]
-        self.config.pop("nas_downloads", None)
-        self.config.pop("nas_staging", None)
         w_lang = wc.get_worker_lang()
         self.config["lang"] = w_lang
         self.config["ui_lang"] = w_lang

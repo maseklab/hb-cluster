@@ -617,7 +617,7 @@ createApp({
     // workery navázané na jiný Manager (hlásí se, ale odpovědi tohoto Manageru nepřijmou)
     wkBoundElsewhere() { return Array.isArray(this.state.workers_bound_elsewhere) ? this.state.workers_bound_elsewhere : []; },
     wkNameClash() { return Array.isArray(this.state.workers_name_clash) ? this.state.workers_name_clash : []; },
-    secWkOthers() { return (this.secWk.entries || []).filter(r => r.status !== 'pending' && !r.test); },
+    secWkOthers() { return (this.secWk.entries || []).filter(r => r.status !== 'pending'); },
     secAutoLeft() {
       // počet zbývajících minut okna „Schvalovat automaticky“ (přepočet s každým stavem z Manageru)
       void this.state;
@@ -626,7 +626,7 @@ createApp({
     },
     // Zabezpečení krok 2 (fáze A): které workery už posílají svůj klíč
     secWorkerKeyRows() {
-      const keys = (this.secWk.entries || []).filter(x => !x.test);
+      const keys = this.secWk.entries || [];
       return (this.state.workers || []).map(w => {
         const k = keys.filter(x => x.name === w.worker_name).sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0))[0];
         return { name: w.worker_name, hasKey: !!k, lastSeen: k ? k.last_seen : 0, version: w.version || '' };
@@ -722,7 +722,7 @@ createApp({
       const presetSet = new Set();
       const workerSet = new Set();
       const verSet = new Set();
-      let hasLegacyVer = false;
+      let hasNoVer = false;
       let premuxOk = 0;
       let premuxFb = 0;
       let netFallback = 0;
@@ -747,14 +747,14 @@ createApp({
         for (const h of (this.historyList || [])) {
           const v = this.extractJobWorkerVersion(h);
           if (v) verSet.add(v);
-          else hasLegacyVer = true;
+          else hasNoVer = true;
         }
       }
       const resList = Object.entries(resMap)
         .map(([label, count]) => ({ label, count }))
         .sort((a, b) => ((resRank[a.label] || 99) - (resRank[b.label] || 99)) || a.label.localeCompare(b.label));
       const versions = Array.from(verSet).sort().reverse();
-      if (hasLegacyVer) versions.push('LEGACY');
+      if (hasNoVer) versions.push('NONE');   // úlohy bez zaznamenané verze workeru
       // Filtr „Na čem“: CPU, pak souhrn všech grafik (jen když jsou ve frontě aspoň dvě různé), pak jednotliví výrobci
       const gpuDevs = HB_GPU_DEVICES.filter(d => encMap[d] > 0);
       if (gpuDevs.length >= 2) encMap.gpu = gpuDevs.reduce((sum, d) => sum + encMap[d], 0);
@@ -1033,7 +1033,7 @@ createApp({
       if (q) out.push({ key: 'search', label: '„' + q + '“' });
       if (this.filterPreset) out.push({ key: 'preset', label: this.filterPreset });
       if (this.filterWorker) out.push({ key: 'worker', label: 'Worker: ' + this.filterWorker });
-      if (this.filterVersion) out.push({ key: 'version', label: this.filterVersion === 'LEGACY' ? 'Legacy' : 'v' + this.filterVersion });
+      if (this.filterVersion) out.push({ key: 'version', label: this.filterVersion === 'NONE' ? this.t('filter_no_worker_ver') : 'v' + this.filterVersion });
       if (this.filterRes) out.push({ key: 'res', label: this.filterRes });
       if (this.filterEncDev) out.push({ key: 'enc', label: this.encDevLabel(this.filterEncDev) });
       if (this.filterPremux) out.push({ key: 'premux', label: this.filterPremux === 'OK' ? this.t('premux_ok') : this.t('filter_premux_fb') });
@@ -2038,8 +2038,8 @@ createApp({
       if (this.filterIneffective && !j.is_ineffective) return false;
       if (this.filterVersion && this.searchInCompleted) {
         const v = this.extractJobWorkerVersion(j);
-        if (this.filterVersion === 'LEGACY' && v) return false;
-        if (this.filterVersion !== 'LEGACY' && v !== this.filterVersion) return false;
+        if (this.filterVersion === 'NONE' && v) return false;
+        if (this.filterVersion !== 'NONE' && v !== this.filterVersion) return false;
       }
       const q = (this.searchQuery || '').toLowerCase().trim();
       if (q) {
@@ -3026,8 +3026,7 @@ createApp({
     },
     handleHeaderNotificationClick(notif) {
       if (!notif) return;
-      if (notif.action === 'open_system') this.switchTab('settings', 'system');
-      else if (notif.action === 'open_security') this.switchTab('settings', 'security');
+      if (notif.action === 'open_security') this.switchTab('settings', 'security');
       else if (notif.action === 'open_workers_pending') { this.switchTab('workers'); this.secScrollTo('wkPendingCard'); }
       else if (notif.action === 'trigger_update') this.triggerClusterUpdate();
       else if (notif.action === 'open_onboarding') this.openOnboardingWizard(1);
@@ -3747,9 +3746,9 @@ createApp({
       this.pushNavHistory();
     },
     setSettingsSection(sec) {
-      // „Systém“ a „Historie změn“ jsou od dev.5 součástí sekce „O aplikaci“ (staré odkazy přesměrovat)
+      // „Historie změn“ je součástí sekce „O aplikaci“
       const toChangelog = (sec === 'changelog');
-      if (sec === 'system' || sec === 'changelog') sec = 'about';
+      if (toChangelog) sec = 'about';
       if (!this.state) this.state = {};
       this.state.settingsSection = SETTINGS_SECTIONS.includes(sec) ? sec : 'general';
       if (this.isMobileSettings && this.mobileSetList) {
@@ -3836,7 +3835,7 @@ createApp({
           }
           {
             // nový worker čeká na schválení → upozornit (jen při nárůstu, ne při načtení stránky)
-            const pend = (((d.security || {}).workers || {}).entries || []).filter(r => r.status === 'pending' && !r.test).length;
+            const pend = (((d.security || {}).workers || {}).entries || []).filter(r => r.status === 'pending').length;
             if (this._wkPendPrev !== undefined && pend > this._wkPendPrev) this.toast(this.t('toast_sec_wk_new'), 'warn');
             this._wkPendPrev = pend;
           }
@@ -4673,7 +4672,7 @@ createApp({
       const p = this.winCaps(w).priv;
       if (!p || typeof p !== 'object') return '';
       const v = (x) => (x === 'ok' ? 'OK' : (x === 'unsupported' ? this.t('w_priv_unsupported') : this.t('w_priv_fail')));
-      const tk = { ok: 'w_priv_task_ok', legacy: 'w_priv_task_legacy', none: 'w_priv_task_none', highest: 'w_priv_task_legacy', limited: 'w_priv_task_legacy' }[p.task] || 'w_priv_task_unknown';
+      const tk = { ok: 'w_priv_task_ok', legacy: 'w_priv_task_legacy', none: 'w_priv_task_none' }[p.task] || 'w_priv_task_unknown';
       return this.t('w_priv_selftest', this.t(p.admin ? 'w_priv_yes' : 'w_priv_no'), v(p.priority), v(p.affinity), v(p.wake_timer), v(p.keep_awake), this.t(tk));
     },
     // Stav naplánované úlohy před přihlášením (C+): UAC na PC, chybějící nebo stará úloha → hláška + tlačítko opravy
@@ -4705,10 +4704,10 @@ createApp({
       if (mode === 'before_login' && task === 'none') {
         return { level: 'warn', text: this.t('wrk_autostart_task_missing'), canRepair: canElev, repairLabel: this.t('w_autostart_repair_btn') };
       }
-      if (mode === 'before_login' && (task === 'legacy' || task === 'highest' || task === 'limited')) {
+      if (mode === 'before_login' && task === 'legacy') {
         return { level: 'warn', text: this.t('wrk_autostart_task_legacy'), canRepair: canElev, repairLabel: this.t('w_autostart_repair_btn') };
       }
-      if (mode !== 'before_login' && (task === 'ok' || task === 'legacy' || task === 'highest' || task === 'limited')) {
+      if (mode !== 'before_login' && (task === 'ok' || task === 'legacy')) {
         return { level: 'warn', text: this.t('wrk_autostart_task_leftover'), canRepair: canElev, repairLabel: this.t('w_autostart_remove_btn') };
       }
       return null;

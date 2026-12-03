@@ -3,7 +3,7 @@
 # ==============================================================================
 """
 Podle tohoto seznamu se skládá:
-  - ZIP balíček z Manageru (main.py, /api/v2/workers/download_windows_package),
+  - ZIP balíček z Manageru (main.py, /api/v2/workers/package/windows),
   - ZIP v GitHub Release (.github/workflows/docker-publish.yml),
   - OTA manifest Windows workeru (/api/update/manifest?target=windows).
 

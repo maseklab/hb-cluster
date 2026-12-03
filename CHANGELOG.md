@@ -10,6 +10,10 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **A job whose output check failed says which worker it waits for:** such a job never goes back to the worker where the check failed, and the queue now shows *Waiting for a worker other than …*. A worker that cannot take jobs right now (its shared folders are not reachable, it pauses after a source access error, or an ARM worker waits for its tools) no longer counts as that other worker.
 - **The graphics card test tries Intel Quick Sync with your *Low Power* setting** from Settings → Video Processing, the same way as the jobs run; changing the setting tests the encoders again.
 
+### Removed
+- **Upgrade code for installations older than the public 2.12.0:** database and settings conversions from the 2.11 series, old Docker paths (`/app/data`, `/app/binaries`, `/app/workers/bin`, the `TEMP_DIR` variable of the Linux worker – use `LOCAL_TEMP_DIR`), the old flat Windows worker folder without `app\` and the removal of the code-signing certificate that Windows workers before 2.12.0 installed. Upgrading from 2.12.0 or newer is not affected.
+- **Old API addresses that nothing has called since 2.12.0:** `/api/stats/delete-worker` (use `DELETE /api/stats/worker/{name}`), `/api/v2/workers/download_windows_package` (use `/api/v2/workers/package/windows`), `/api/binaries/check`, `/api/v2/system/github_check`, `/api/v2/system/github_update`, `/api/v2/system/update_status`, `/api/update/codesign/…`, `/api/v2/codesign/upload` and `/api/v2/security/workers/approval`.
+
 ### Fixed
 - **Worker log lines are no longer lost:** a Windows worker sends its last lines (new version found, download, test start) before it restarts for an update, and both workers keep the lines they could not send while the Manager was unreachable and send them later.
 - **Every cancelled job is in the worker log** (*Received cancellation command from Manager*), not only when the worker learned about it from a progress report.

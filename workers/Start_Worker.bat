@@ -3,23 +3,19 @@ setlocal EnableDelayedExpansion
 chcp 65001 >nul 2>&1
 set "HBW_VER="
 if exist "%~dp0VERSION" set /p HBW_VER=<"%~dp0VERSION"
-if not defined HBW_VER if exist "%~dp0app\VERSION" set /p HBW_VER=<"%~dp0app\VERSION"
 title HB Worker Launcher (v!HBW_VER!)
 
 REM 1. Odblokovat stazene soubory (odstrani Zone.Identifier / Mark-of-the-Web)
 set "HB_UNBLOCK_DIR=%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -LiteralPath $env:HB_UNBLOCK_DIR -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
 
-REM 2. Zjistit spravny adresar skriptu (app\ pokud existuje, jinak aktualni slozka)
+REM 2. Skripty workeru lezi ve slozce tohoto souboru (app\)
 set "APP_DIR=%~dp0"
-if exist "%~dp0app\worker.pyw" set "APP_DIR=%~dp0app\"
 cd /d "%APP_DIR%"
 
-REM 3. Vyhledat nadrazeny nebo lokalni HBWorker.exe
+REM 3. HBWorker.exe v koreni instalace (o uroven vys)
 set "HB_EXE="
 if exist "%APP_DIR%..\HBWorker.exe" set "HB_EXE=%APP_DIR%..\HBWorker.exe"
-if exist "%APP_DIR%HBWorker.exe" set "HB_EXE=%APP_DIR%HBWorker.exe"
-if exist "%~dp0HBWorker.exe" set "HB_EXE=%~dp0HBWorker.exe"
 
 set "BOOT_ARG=%~1"
 set "PY_EXE="
