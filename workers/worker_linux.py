@@ -76,12 +76,8 @@ def _is_custom_temp_mount() -> bool:
 
 WORKER_DATA_DIR = _resolve_worker_data_dir()
 os.makedirs(WORKER_DATA_DIR, exist_ok=True)
-BIN_DIR = os.path.join(WORKER_DATA_DIR, "binaries")
+BIN_DIR = os.path.join(WORKER_DATA_DIR, "binaries")   # nástroje se spouštějí vždy celou cestou ze složky sady (PATH ne)
 os.makedirs(BIN_DIR, exist_ok=True)
-if not SELFTEST and BIN_DIR:
-    _cur_path = os.environ.get("PATH", "")
-    if BIN_DIR not in [p.strip() for p in _cur_path.split(os.pathsep) if p.strip()]:
-        os.environ["PATH"] = BIN_DIR + (os.pathsep + _cur_path if _cur_path else "")
 DEFAULT_HB_TEMP_DIR = os.path.join(WORKER_DATA_DIR, "temp")
 os.makedirs(DEFAULT_HB_TEMP_DIR, exist_ok=True)
 WORKER_LOG_FILE = os.path.join(WORKER_DATA_DIR, "worker.log")
@@ -539,13 +535,9 @@ def get_linux_outputs_dir() -> str:
     return wc.sanitize_path(os.getenv("OUTPUTS_DIR")) or "/outputs"
 
 
-CUSTOM_HB_PATH = os.path.join(BIN_DIR, "HandBrakeCLI")
-CUSTOM_FFMPEG_PATH = os.path.join(BIN_DIR, "ffmpeg")
-CUSTOM_FFPROBE_PATH = os.path.join(BIN_DIR, "ffprobe")
-CUSTOM_MKVPROPEDIT_PATH = os.path.join(BIN_DIR, "mkvpropedit")
-CUSTOM_MKVMERGE_PATH = os.path.join(BIN_DIR, "mkvmerge")
-CUSTOM_7Z_PATH = os.path.join(BIN_DIR, "7zz")
+CUSTOM_HB_PATH = os.path.join(BIN_DIR, "HandBrakeCLI")   # jen výchozí hodnota, dokud worker nemá sadu (diagnostika „CHYBÍ“)
 
+# Značky a ploché nástroje starších verzí přímo v BIN_DIR – při startu je TOOLS.load() převezme do složky sady
 MARKER_HB_MANAGER = os.path.join(BIN_DIR, ".hbcli_from_manager")
 MARKER_FFMPEG_MANAGER = os.path.join(BIN_DIR, ".ffmpeg_from_manager")
 MARKER_FFPROBE_MANAGER = os.path.join(BIN_DIR, ".ffprobe_from_manager")
@@ -564,6 +556,22 @@ SEVENZIP_CLI = None
 
 HB_BINARY_SOURCE = "MISSING!"
 FFMPEG_BINARY_SOURCE = "MISSING!"
+
+# Každá sada nástrojů od Manageru ve vlastní složce BIN_DIR/<sada>_<otisk>_g<generace> (2.15.0-dev.7): novou si worker
+# stáhne hned, i během převodů; běžící převody dál používají nástroje, se kterými začaly (TOOLS.acquire / job_paths).
+TOOL_FILES = {"hbcli": "HandBrakeCLI", "ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "mkvpropedit": "mkvpropedit",
+              "mkvmerge": "mkvmerge", "7z": "7zz"}
+TOOLS = wc.ToolStore(
+    BIN_DIR, TOOL_FILES, lambda tk, dst: _download_tool(tk, dst), log_fn=lambda m: log(m), gen_marker=GEN_MARKER_FILE,
+    legacy_markers=(MARKER_HB_MANAGER, MARKER_FFMPEG_MANAGER, MARKER_FFPROBE_MANAGER, MARKER_MKVPROPEDIT_MANAGER,
+                    MARKER_MKVMERGE_MANAGER, MARKER_7Z_MANAGER))
+
+
+def _tool_globals() -> dict:
+    """Aktuální nástroje pro nové převody (záloha, dokud worker cesty nezveřejnil v TOOLS)."""
+    return {"hbcli": HANDBRAKE_CLI, "ffmpeg": FFMPEG_CLI, "ffprobe": FFPROBE_CLI, "mkvpropedit": MKVPROPEDIT_CLI,
+            "mkvmerge": MKVMERGE_CLI, "7z": SEVENZIP_CLI}
+
 
 _bin_probe_cache = {}
 active_jobs = {}
@@ -856,128 +864,62 @@ def test_ff_binary(bin_path):
     return False, ""
 
 
-def check_and_apply_binary_generation(remote_gen: int, allow_hb_update: bool):
-    if not remote_gen:
-        return
-    with _bin_sync_lock:
-        loc_gen = 0
-        if os.path.isfile(GEN_MARKER_FILE):
-            try:
-                with open(GEN_MARKER_FILE, "r", encoding="utf-8") as f:
-                    loc_gen = int(f.read().strip() or 0)
-            except Exception:
-                loc_gen = 0
-        if loc_gen != remote_gen and allow_hb_update:
-            log(wc.T('w_clean_synchronization_bin_folder_2'))
-            for p in (CUSTOM_HB_PATH, CUSTOM_FFMPEG_PATH, CUSTOM_FFPROBE_PATH, CUSTOM_MKVPROPEDIT_PATH, CUSTOM_MKVMERGE_PATH, CUSTOM_7Z_PATH):
-                if os.path.isfile(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
-            wc.local_md5_cache.clear()
-            _bin_probe_cache.clear()
-            try:
-                with open(GEN_MARKER_FILE, "w", encoding="utf-8") as f:
-                    f.write(str(remote_gen))
-            except Exception:
-                pass
+def _download_tool(tool_key: str, dst: str):
+    """Jeden nástroj sady od Manageru (pro TOOLS.sync)."""
+    r = api_request("GET", f"{MANAGER_URL}/api/update/binaries/{WORKER_LINUX_SET}/{tool_key}", timeout=120)
+    if r.status_code != 200 or len(r.content) <= 10000:
+        raise RuntimeError(f"HTTP {r.status_code}, {len(r.content)} B")
+    with open(dst, "wb") as f:
+        f.write(r.content)
 
 
-def sync_and_resolve_hb_binary(allow_hb_update=True):
+def sync_and_resolve_hb_binary():
+    """Nástroje jen ze sady od Manageru (2.15). Nová sada (nebo nová generace po „Stáhnout znovu“) se stáhne do nové
+    složky hned, i když worker převádí – běžící převody dál používají svou složku. Tady se ověří nástroje aktuální
+    složky (spuštěním) a zveřejní se pro nové převody, diagnostiku a bránu Manageru (MD5)."""
     global HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI, HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE, _arch_skip_logged
     with _bin_sync_lock:
-        os.makedirs(BIN_DIR, exist_ok=True)
+        TOOLS.load()
         try:
             r_info = api_request("GET", f"{MANAGER_URL}/api/update/hbcli/info", timeout=5)
             if r_info.status_code == 200:
                 inf = r_info.json()
                 if inf.get("ui_lang"):
                     sync_worker_lang(inf.get("ui_lang"))
-                r_gen = int(inf.get("binary_generation") or 1)
-                # Jsme uvnitř _bin_sync_lock -> přímo bez rekurzivního zámku
-                loc_gen = 0
-                if os.path.isfile(GEN_MARKER_FILE):
-                    try:
-                        with open(GEN_MARKER_FILE, "r", encoding="utf-8") as f:
-                            loc_gen = int(f.read().strip() or 0)
-                    except Exception:
-                        loc_gen = 0
-                if r_gen and loc_gen != r_gen and allow_hb_update:
-                    log(wc.T('w_clean_synchronization_bin_folder_2'))
-                    for p in (CUSTOM_HB_PATH, CUSTOM_FFMPEG_PATH, CUSTOM_FFPROBE_PATH, CUSTOM_MKVPROPEDIT_PATH, CUSTOM_MKVMERGE_PATH, CUSTOM_7Z_PATH):
-                        if os.path.isfile(p):
-                            try:
-                                os.remove(p)
-                            except Exception:
-                                pass
-                    wc.local_md5_cache.clear()
-                    _bin_probe_cache.clear()
-                    try:
-                        with open(GEN_MARKER_FILE, "w", encoding="utf-8") as f:
-                            f.write(str(r_gen))
-                    except Exception:
-                        pass
-
                 # Sada podle architektury: "linux" (x86-64) / "linux_arm64" (ARM)
-                lin_b = ((inf.get("binaries") or {}).get(WORKER_LINUX_SET) or {}) if WORKER_LINUX_SET else {}
-                if not WORKER_LINUX_SET and not _arch_skip_logged:
+                if WORKER_LINUX_SET:
+                    TOOLS.sync((inf.get("binaries") or {}).get(WORKER_LINUX_SET) or {}, inf.get("binary_generation"))
+                elif not _arch_skip_logged:
                     _arch_skip_logged = True
                     log(wc.T('w_arch_central_tools_skipped', WORKER_ARCH))
-                t_map = [
-                    ("hbcli", CUSTOM_HB_PATH, MARKER_HB_MANAGER, "HandBrakeCLI"),
-                    ("ffmpeg", CUSTOM_FFMPEG_PATH, MARKER_FFMPEG_MANAGER, "ffmpeg"),
-                    ("ffprobe", CUSTOM_FFPROBE_PATH, MARKER_FFPROBE_MANAGER, "ffprobe"),
-                    ("mkvpropedit", CUSTOM_MKVPROPEDIT_PATH, MARKER_MKVPROPEDIT_MANAGER, "mkvpropedit"),
-                    ("mkvmerge", CUSTOM_MKVMERGE_PATH, MARKER_MKVMERGE_MANAGER, "mkvmerge"),
-                    ("7z", CUSTOM_7Z_PATH, MARKER_7Z_MANAGER, "7zz"),
-                ]
-                for tk, c_path, m_path, lbl in t_map:
-                    if not allow_hb_update and os.path.isfile(c_path):
-                        continue
-                    ti = lin_b.get(tk) or {}
-                    r_md5 = ti.get("md5")
-                    if ti.get("available") and r_md5:
-                        if wc.compute_file_md5(c_path) != r_md5:
-                            log(wc.T('w_downloading_central_binary_bin', lbl, f"{ti.get('size', 0) / (1024 * 1024):.1f}"))
-                            dl = api_request("GET", f"{MANAGER_URL}/api/update/binaries/{WORKER_LINUX_SET}/{tk}", timeout=90)
-                            if dl.status_code == 200 and len(dl.content) > 10000:
-                                got_md5 = hashlib.md5(dl.content).hexdigest()
-                                if got_md5 != r_md5:
-                                    log(f"[BIN-SYNC] MD5 mismatch for {lbl}: got {got_md5[:8]}, expected {r_md5[:8]} - skipping.")
-                                    continue
-                                tmp_b = c_path + ".tmp"
-                                with open(tmp_b, "wb") as f:
-                                    f.write(dl.content)
-                                os.chmod(tmp_b, 0o755)
-                                os.replace(tmp_b, c_path)
-                                with open(m_path, "w") as mf:
-                                    mf.write(r_md5)
-                                log(wc.T('w_binary_manager_saved_activated', lbl, c_path))
         except Exception:
             pass
 
-        # Jen nástroje ze sady od Manageru (2.15) – systémové balíčky v obrazu nejsou
-        for p in (CUSTOM_HB_PATH, CUSTOM_FFMPEG_PATH, CUSTOM_FFPROBE_PATH, CUSTOM_MKVPROPEDIT_PATH, CUSTOM_MKVMERGE_PATH, CUSTOM_7Z_PATH):
+        cp = TOOLS.current_paths()
+        for p in cp.values():
             try:
-                if os.path.isfile(p) and not os.access(p, os.X_OK):
+                if not os.access(p, os.X_OK):
                     os.chmod(p, 0o755)
             except OSError:
                 pass
-        ok_hb = os.path.isfile(CUSTOM_HB_PATH) and test_hb_binary(CUSTOM_HB_PATH)[0]
-        HANDBRAKE_CLI = CUSTOM_HB_PATH
+        hb = cp.get("hbcli")
+        ok_hb = bool(hb) and test_hb_binary(hb)[0]
+        HANDBRAKE_CLI = hb or CUSTOM_HB_PATH
         HB_BINARY_SOURCE = "Manager (bin/)" if ok_hb else "MISSING!"
-        ok_ff = os.path.isfile(CUSTOM_FFMPEG_PATH) and test_ff_binary(CUSTOM_FFMPEG_PATH)[0]
-        FFMPEG_CLI = CUSTOM_FFMPEG_PATH if ok_ff else None
+        ff = cp.get("ffmpeg")
+        ok_ff = bool(ff) and test_ff_binary(ff)[0]
+        FFMPEG_CLI = ff if ok_ff else None
         FFMPEG_BINARY_SOURCE = "Manager (bin/)" if ok_ff else "MISSING!"
 
-        def _tool_ok(p):
-            return p if (os.path.isfile(p) and test_ff_binary(p)[0]) else None
+        def _tool_ok(k):
+            p = cp.get(k)
+            return p if (p and test_ff_binary(p)[0]) else None
 
-        FFPROBE_CLI = _tool_ok(CUSTOM_FFPROBE_PATH)
-        MKVPROPEDIT_CLI = _tool_ok(CUSTOM_MKVPROPEDIT_PATH)
-        MKVMERGE_CLI = _tool_ok(CUSTOM_MKVMERGE_PATH)
-        SEVENZIP_CLI = _tool_ok(CUSTOM_7Z_PATH)
+        FFPROBE_CLI = _tool_ok("ffprobe")
+        MKVPROPEDIT_CLI = _tool_ok("mkvpropedit")
+        MKVMERGE_CLI = _tool_ok("mkvmerge")
+        SEVENZIP_CLI = _tool_ok("7z")
+        TOOLS.publish(_tool_globals())
         return HANDBRAKE_CLI
 
 
@@ -1191,6 +1133,7 @@ def collect_diagnostics():
     x265_v = extract_x265_version(hb_p) if ok else "N/A"
 
     ff_p, fp_p, mp_p, mm_p, sz_p = FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI
+    cp = TOOLS.current_paths()   # MD5 pro bránu Manageru = soubory aktuální složky sady (i když nejdou spustit)
 
     ok_ff, ff_v = test_ff_binary(ff_p)
     ok_mm, mkv_v = test_ff_binary(mm_p)
@@ -1223,22 +1166,22 @@ def collect_diagnostics():
         "hb_version": hb_v,
         "hb_source": HB_BINARY_SOURCE,
         "hb_path": hb_p,
-        "hb_md5": wc.compute_file_md5(CUSTOM_HB_PATH) or wc.compute_file_md5(hb_p),
+        "hb_md5": wc.compute_file_md5(cp.get("hbcli") or hb_p),
         "x265_version": x265_v,
         "ffmpeg_ok": bool(ff_p and ok_ff),
         "ffmpeg_version": ff_v,
         "ffmpeg_source": FFMPEG_BINARY_SOURCE,
-        "ffmpeg_md5": wc.compute_file_md5(CUSTOM_FFMPEG_PATH) or wc.compute_file_md5(ff_p),
+        "ffmpeg_md5": wc.compute_file_md5(cp.get("ffmpeg") or ff_p),
         "ffprobe_ok": fp_p is not None,
-        "ffprobe_md5": wc.compute_file_md5(CUSTOM_FFPROBE_PATH) or wc.compute_file_md5(fp_p),
+        "ffprobe_md5": wc.compute_file_md5(cp.get("ffprobe") or fp_p),
         "mkvpropedit_ok": mp_p is not None,
-        "mkvpropedit_md5": wc.compute_file_md5(CUSTOM_MKVPROPEDIT_PATH) or wc.compute_file_md5(mp_p),
+        "mkvpropedit_md5": wc.compute_file_md5(cp.get("mkvpropedit") or mp_p),
         "mkvmerge_ok": mm_p is not None,
-        "mkvmerge_md5": wc.compute_file_md5(CUSTOM_MKVMERGE_PATH) or wc.compute_file_md5(mm_p),
+        "mkvmerge_md5": wc.compute_file_md5(cp.get("mkvmerge") or mm_p),
         "mkv_version": mkv_v if ok_mm else "",
         "sevenzip_ok": bool(sz_p and ok_sz),
         "sevenzip_version": sz_v if ok_sz else "",
-        "sevenzip_md5": wc.compute_file_md5(CUSTOM_7Z_PATH) or wc.compute_file_md5(sz_p),
+        "sevenzip_md5": wc.compute_file_md5(cp.get("7z") or sz_p),
         "inputs_ok": in_ok,
         "outputs_ok": out_ok,
         "nas_dl_ok": in_ok,
@@ -1474,7 +1417,7 @@ def check_job_status(job_id):
 
 
 def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, job_temp_dir: str, expected_bytes: int = 0):
-    sz_bin = SEVENZIP_CLI
+    sz_bin = TOOLS.job_paths(job_id, _tool_globals).get("7z")
     if not sz_bin or not mpls_name:
         return "", 0, []
 
@@ -1620,7 +1563,8 @@ def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, e
 
 
 def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
-    mm_b = MKVMERGE_CLI
+    jt = TOOLS.job_paths(job_id, _tool_globals)
+    mm_b = jt.get("mkvmerge")
     if not mm_b:
         return ""
 
@@ -1666,7 +1610,7 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     if extracted_clips:
         try:
             largest_clip = max(extracted_clips, key=lambda p: os.path.getsize(p) if os.path.isfile(p) else 0)
-            vp_m2ts, ap_m2ts = wc.probe_media_bitrates(largest_clip, ffprobe_bin=FFPROBE_CLI)
+            vp_m2ts, ap_m2ts = wc.probe_media_bitrates(largest_clip, ffprobe_bin=jt.get("ffprobe"))
             if len(extracted_clips) > 1 and job_dur_s > 60.0 and playlist_clips_bytes > 100 * 1024 * 1024:
                 vp_m2ts = wc.reconcile_disc_video_bitrate(playlist_clips_bytes, job_dur_s, vp_m2ts, ap_m2ts)
             with jobs_lock:
@@ -1779,8 +1723,8 @@ def heartbeat_loop():
                     if (pm and pm != current_power_mode) or (cc is not None and wc.normalize_custom_cores(cc, get_effective_cpu_cores()) != current_custom_cores):
                         apply_linux_power_mode(pm or current_power_mode, cc)
                     rg = int(rd.get("binary_generation") or 0)
-                    if rg:
-                        check_and_apply_binary_generation(rg, True)
+                    if rg and rg != TOOLS.current_gen():
+                        force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
             except Exception as e:
                 if not logs_sent and log_buffer and wc.request_not_delivered(e):
                     log_buffer.requeue(new_logs)
@@ -2079,6 +2023,16 @@ def held_jobs_upload_loop():
 # Linux builder nahrává nepodepsaný build a Manager ho při uložení podepíše.
 
 
+def run_job_thread(job_id, *args, **kwargs):
+    """Vlákno převodu: převod si na celou dobu zamkne nástroje, se kterými začal (2.15.0-dev.7) – když mezitím přijde
+    nová sada, doběhne s nimi ve všech krocích (HandBrakeCLI i úpravy výstupu); další převody už poběží s novou sadou."""
+    TOOLS.acquire(job_id, _tool_globals)
+    try:
+        return process_job_thread(job_id, *args, **kwargs)
+    finally:
+        TOOLS.release(job_id)
+
+
 def process_job_thread(
     job_id, payload, verified_rel_source, use_local_write, staging_mode, convert_ass,
     auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
@@ -2087,6 +2041,7 @@ def process_job_thread(
     burn_in_mode="separate", dts_hd_mode="keep_both"
 ):
     global is_running, force_update_check
+    jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
     hb_p = None
     t0 = time.time()
     keep_temp_for_disk_hold = False
@@ -2192,7 +2147,7 @@ def process_job_thread(
                 return
 
         src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
-            orig_s, job_node, HANDBRAKE_CLI, root_item=it, ffprobe_bin=FFPROBE_CLI, sevenzip_bin=SEVENZIP_CLI
+            orig_s, job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
         )
         phys_sz = wc.get_file_size(orig_s)
         job_dur_s = wc.extract_job_duration_seconds(job_node, it)
@@ -2343,7 +2298,7 @@ def process_job_thread(
                             orig_s = pm_p
                             src_sz = wc.get_file_size(orig_s)
                             phys_sz = src_sz
-                            vp, ap = wc.probe_media_bitrates(orig_s, ffprobe_bin=FFPROBE_CLI)
+                            vp, ap = wc.probe_media_bitrates(orig_s, ffprobe_bin=jt.get("ffprobe"))
                             if vp > 0:
                                 v_in = vp
                             if ap > 0:
@@ -2446,10 +2401,10 @@ def process_job_thread(
                 else:
                     orig_s = s_src
                 if s_src and orig_s.lower().endswith(".iso"):
-                    nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=SEVENZIP_CLI)
+                    nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=jt.get("7z"))
                     if nv_b >= 5 * 1024 * 1024:
                         src_sz = nv_b
-                    _, v_p2, a_p2, _ = wc.probe_source_size_and_bitrates(orig_s, job_node, HANDBRAKE_CLI, root_item=it, ffprobe_bin=FFPROBE_CLI, sevenzip_bin=SEVENZIP_CLI)
+                    _, v_p2, a_p2, _ = wc.probe_source_size_and_bitrates(orig_s, job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z"))
                     if v_p2 > 0:
                         v_in = v_p2
                     if a_p2 > 0:
@@ -2478,7 +2433,7 @@ def process_job_thread(
                 pass
 
             lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
-                orig_s, job_node, ffprobe_bin=FFPROBE_CLI, root_item=it,
+                orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
                 lpcm_passthru=(lpcm_passthru and w_dest.lower().endswith(".mkv")), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
             )
             skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
@@ -2498,7 +2453,7 @@ def process_job_thread(
                 is_eco_start = (eff_pm == "ECO")
                 eco_t_start = max(1, eff_cores - 2)
             cmd = wc.build_hb_cmd_from_windows_json(
-                HANDBRAKE_CLI, job_node, orig_s, w_dest,
+                jt.get("hbcli"), job_node, orig_s, w_dest,
                 auto_extract_forced_subs, skip_a, root_item=it,
                 eco_mode=is_eco_start, eco_threads=eco_t_start,
                 burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
@@ -2616,10 +2571,8 @@ def process_job_thread(
                     except Exception:
                         pass
 
-            sync_and_resolve_hb_binary(allow_hb_update=False)
-
             s_rem, s_stat, lpcm_c = 0, "OK", 0
-            ff_p, fp_p = FFMPEG_CLI, FFPROBE_CLI
+            ff_p, fp_p = jt.get("ffmpeg"), jt.get("ffprobe")
 
             if ff_p and fp_p and w_dest.lower().endswith(".mkv"):
                 try:
@@ -2670,10 +2623,10 @@ def process_job_thread(
                 except Exception:
                     pass
 
-            wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=MKVPROPEDIT_CLI)
+            wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
 
             audit_ok, audit_detail = wc.verify_output_stream_contract(
-                w_dest, job_node, root_item=it, ffprobe_bin=FFPROBE_CLI, auto_clean_empty_subs=auto_clean_empty_subs,
+                w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
                 burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done
             )
             if not audit_ok:
@@ -2697,11 +2650,11 @@ def process_job_thread(
 
             m_stats_ok = False
             if write_mkv_stats:
-                m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=MKVPROPEDIT_CLI)
+                m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                 if m_stats_ok:
                     log(wc.T('w_id_mkv_track_statistics', job_id))
 
-            v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=FFPROBE_CLI)
+            v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
             o_sz = wc.get_file_size(w_dest)
             dur = time.time() - t0
 
@@ -3111,7 +3064,7 @@ def worker_loop():
     global update_attempt_clear_at
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
     evaluate_update_attempt_on_start()
-    sync_and_resolve_hb_binary(allow_hb_update=True)
+    sync_and_resolve_hb_binary()
     collect_diagnostics()
     sample_telemetry()
     perform_storage_handshake(force_log=True)
@@ -3149,7 +3102,7 @@ def worker_loop():
 
         if force_update_check or (ct - l_upd > 30):
             force_update_check = False
-            sync_and_resolve_hb_binary(allow_hb_update=(act_c == 0))
+            sync_and_resolve_hb_binary()   # nová sada se stáhne i během převodů (běžící převody mají svou složku)
             collect_diagnostics()
             try:
                 rv = api_request("GET", f"{MANAGER_URL}/api/update/version", timeout=5)
@@ -3267,8 +3220,8 @@ def worker_loop():
                     upd_target = str(d.get("target_version") or upd_target)
                     continue
                 rg = int(d.get("binary_generation") or 0)
-                if rg and act_c == 0:
-                    check_and_apply_binary_generation(rg, True)
+                if rg and rg != TOOLS.current_gen():
+                    force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
                 if (d.get("power_mode") and d.get("power_mode") != current_power_mode) or (d.get("custom_cores") is not None and wc.normalize_custom_cores(d.get("custom_cores"), get_effective_cpu_cores()) != current_custom_cores):
                     apply_linux_power_mode(d.get("power_mode") or current_power_mode, d.get("custom_cores"))
                 if d.get("job_id"):
@@ -3292,7 +3245,7 @@ def worker_loop():
                         }
 
                     t = threading.Thread(
-                        target=process_job_thread,
+                        target=run_job_thread,
                         args=(
                             jid, j_pl, d.get("verified_rel_source", ""), d.get("use_local_temp", True),
                             d.get("staging_mode", "Nikdy"), wc.resolve_ass_srt_mode(d),

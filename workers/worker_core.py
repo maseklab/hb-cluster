@@ -5038,6 +5038,419 @@ def compute_file_md5(filepath: str):
         return dg
     except Exception:
         return None
+
+
+# ==============================================================================
+# 5b. SADY NÁSTROJŮ NA WORKERU – KAŽDÁ VE VLASTNÍ SLOŽCE (2.15.0-dev.7)
+# ==============================================================================
+TOOLSET_META_NAME = ".hbc-toolset.json"
+TOOLSET_CURRENT_NAME = "current.json"
+
+
+class ToolStore:
+    """Nástroje ze sady od Manageru na workeru – každá sada (a každá generace po „Stáhnout znovu“) ve vlastní složce.
+
+    Novou sadu si worker stáhne hned, i když převádí: stahuje se do nové složky a nic se nepřepisuje – proto to jde
+    i na Windows, kde spuštěný .exe přepsat nejde. Každý převod si při startu zamkne nástroje, se kterými začal
+    (acquire), a všechny jeho kroky (HandBrakeCLI, mkvmerge, mkvpropedit, ffprobe, 7-Zip) poběží z téže složky –
+    jeden film nikdy napůl starými a napůl novými nástroji. Nové převody berou nejnovější složku (worker hlásí
+    Manageru její otisky, brána „Čeká na nástroje“ ho tedy pustí hned po stažení). Starou složku worker smaže,
+    až ji žádný převod nepoužívá (release / cleanup).
+
+    Složka: <sada>_<otisk>_g<generace>[-N]; otisk = prvních 10 znaků SHA-1 z MD5 všech nástrojů. Uvnitř je popis
+    .hbc-toolset.json – jen takové složky worker kdy maže. Aktuální složka je zapsaná v current.json (worker ji
+    po restartu použije i bez spojení s Managerem)."""
+
+    def __init__(self, root, files, download_fn, log_fn=None, gen_marker=None, legacy_markers=()):
+        self.root = root
+        self.files = dict(files)              # klíč nástroje (jako v manifestu Manageru) -> jméno souboru ve složce
+        self.download_fn = download_fn        # (klíč, cílová cesta) -> stáhne soubor od Manageru; chyba = výjimka
+        self.log = log_fn or (lambda _m: None)
+        self.gen_marker = gen_marker          # generace ze starší verze (ploché nástroje v root) – jen pro převzetí
+        self.legacy_markers = tuple(legacy_markers)
+        self._lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self._loaded = False
+        self._current = None                  # jméno aktuální složky (nové převody)
+        self._published = None               # ověřené cesty k nástrojům aktuální složky (zveřejní worker)
+        self._users = {}                      # id převodu -> jméno složky, kterou používá
+        self._snapshots = {}                  # id převodu -> cesty k nástrojům, se kterými začal
+        self._failed = ""                     # naposledy nahlášená chyba stažení (stejnou nehlásit dokola)
+        self._want = None                     # (otisk, generace) sady, kterou naposledy chtěl Manager
+
+    # ---------------------------------------------------------------- pomocné
+    @staticmethod
+    def fingerprint(md5s) -> str:
+        raw = "|".join(f"{k}={str(md5s[k]).lower()}" for k in sorted(md5s))
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
+
+    def _dir(self, name):
+        return os.path.join(self.root, name)
+
+    def _read_meta(self, path):
+        try:
+            with open(os.path.join(path, TOOLSET_META_NAME), "r", encoding="utf-8") as f:
+                m = json.load(f)
+            return m if isinstance(m, dict) and isinstance(m.get("files"), dict) else None
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _write_json(path, data):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+
+    def _folder_ok(self, name, meta=None) -> bool:
+        """Všechny nástroje složky jsou na disku a mají MD5 z popisu (MD5 se počítá jen po změně souboru)."""
+        d = self._dir(name)
+        meta = meta or self._read_meta(d)
+        if not meta or not meta.get("files"):
+            return False
+        for fi in meta["files"].values():
+            if compute_file_md5(os.path.join(d, str(fi.get("name") or ""))) != str(fi.get("md5") or "").lower():
+                return False
+        return True
+
+    def _sets(self):
+        """Hotové složky sad (s popisem), nejnovější první."""
+        out = []
+        try:
+            names = os.listdir(self.root)
+        except OSError:
+            return out
+        for name in names:
+            d = self._dir(name)
+            if name.endswith(".part") or not os.path.isdir(d):
+                continue
+            m = self._read_meta(d)
+            if m:
+                out.append((name, m))
+        out.sort(key=lambda nm: float(nm[1].get("created") or 0), reverse=True)
+        return out
+
+    def _label(self, name, meta=None):
+        meta = meta or self._read_meta(self._dir(name)) or {}
+        return str(meta.get("set") or name)
+
+    def _save_current(self):
+        try:
+            self._write_json(os.path.join(self.root, TOOLSET_CURRENT_NAME), {"name": self._current or "", "updated": int(time.time())})
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------------- start workeru
+    def load(self):
+        """Start workeru: převzít ploché nástroje ze starší verze, načíst aktuální složku, uklidit staré.
+        Konstruktor na disk nesahá (python worker_linux.py --selftest nic nezapisuje)."""
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+        try:
+            os.makedirs(self.root, exist_ok=True)
+        except OSError:
+            return
+        self._migrate_flat()
+        cur = ""
+        try:
+            with open(os.path.join(self.root, TOOLSET_CURRENT_NAME), "r", encoding="utf-8") as f:
+                cur = str((json.load(f) or {}).get("name") or "")
+        except (OSError, ValueError, AttributeError):
+            cur = ""
+        sets = self._sets()
+        pick = None
+        for name, m in sets:
+            if name == cur and self._folder_ok(name, m):
+                pick = name
+                break
+        if pick is None:
+            pick = next((name for name, m in sets if self._folder_ok(name, m)), None)
+        with self._lock:
+            if self._current is None:
+                self._current = pick
+        self._save_current()
+        self.cleanup()
+
+    def _migrate_flat(self):
+        """Nástroje ze starší verze (přímo ve složce bin) nebo z balíčku Windows workeru (app/bin) se přesunou do
+        vlastní složky sady – worker je dál používá a nestahuje je znovu, když jsou stejné jako u Manageru."""
+        flat = {k: os.path.join(self.root, fn) for k, fn in self.files.items() if os.path.isfile(os.path.join(self.root, fn))}
+        if not flat:
+            return
+        md5s = {k: compute_file_md5(p) for k, p in flat.items()}
+        if not all(md5s.values()):
+            return
+        gen = None
+        if self.gen_marker and os.path.isfile(self.gen_marker):
+            try:
+                with open(self.gen_marker, "r", encoding="utf-8") as f:
+                    gen = int(f.read().strip() or 0) or None
+            except (OSError, ValueError):
+                gen = None
+        fp = self.fingerprint(md5s)
+        name = self._new_name("legacy", fp, gen or 0)
+        tmp = self._dir(name + ".part")
+        shutil.rmtree(tmp, ignore_errors=True)
+        moved = []
+        try:
+            os.makedirs(tmp)
+            for k, p in flat.items():
+                os.replace(p, os.path.join(tmp, self.files[k]))
+                moved.append(k)
+            self._write_json(os.path.join(tmp, TOOLSET_META_NAME), {
+                "set": "", "fp": fp, "gen": gen, "legacy": True, "created": time.time(),
+                "files": {k: {"name": self.files[k], "md5": md5s[k]} for k in flat}})
+            os.replace(tmp, self._dir(name))
+        except OSError:
+            # nástroj právě běží (Windows) – vrátit zpět; nástroje pak worker stáhne od Manageru do nové složky
+            for k in moved:
+                try:
+                    os.replace(os.path.join(tmp, self.files[k]), flat[k])
+                except OSError:
+                    pass
+            shutil.rmtree(tmp, ignore_errors=True)
+            return
+        for mk in self.legacy_markers + ((self.gen_marker,) if self.gen_marker else ()):
+            try:
+                os.remove(mk)
+            except OSError:
+                pass
+        self.log(T('w_tools_migrated', name))
+
+    def _new_name(self, set_tag, fp, gen):
+        base = f"{re.sub(r'[^A-Za-z0-9._-]', '', str(set_tag or ''))[:40] or 'manager'}_{fp}_g{int(gen or 0)}"
+        name, n = base, 1
+        while os.path.exists(self._dir(name)) or os.path.exists(self._dir(name + ".part")):
+            n += 1
+            name = f"{base}-{n}"
+        return name
+
+    # ---------------------------------------------------------------- synchronizace s Managerem
+    def sync(self, manifest, gen) -> bool:
+        """Manifest Manageru pro platformu workeru ({klíč: {available, md5, size, set}}) → zajistí hotovou složku
+        s těmito nástroji a udělá ji aktuální. Stahuje mimo zámek – převody běží dál se svými nástroji.
+        Vrací True, když se aktuální složka změnila."""
+        self.load()
+        want, sizes, set_tag = {}, {}, ""
+        for k, ti in (manifest or {}).items():
+            if k in self.files and isinstance(ti, dict) and ti.get("available") and ti.get("md5"):
+                want[k] = str(ti["md5"]).strip().lower()
+                sizes[k] = int(ti.get("size") or 0)
+                set_tag = set_tag or str(ti.get("set") or "")
+        if not want:
+            return False
+        gen = int(gen or 0)
+        fp = self.fingerprint(want)
+        self._want = (fp, gen)
+        with self._sync_lock:
+            # 1) Taková složka už je (aktuální, převzatá ze starší verze, nebo z dřívějška)
+            with self._lock:
+                cur = self._current
+            cands = sorted(self._sets(), key=lambda nm: nm[0] != cur)
+            for name, m in cands:
+                if m.get("fp") == fp and (m.get("gen") in (gen, None)) and self._folder_ok(name, m):
+                    if m.get("gen") is None:   # převzaté ploché nástroje: generaci od teď známe
+                        m["gen"] = gen
+                        if set_tag and not m.get("set"):
+                            m["set"] = set_tag
+                        try:
+                            self._write_json(os.path.join(self._dir(name), TOOLSET_META_NAME), m)
+                        except OSError:
+                            pass
+                    return self._switch(name)
+            # 2) Stáhnout do nové složky (rozpracovaná .part se stejným otiskem se dokončí)
+            tmp, name = None, None
+            try:
+                for nm in os.listdir(self.root):
+                    if nm.endswith(".part") and nm.startswith(f"{re.sub(r'[^A-Za-z0-9._-]', '', set_tag)[:40] or 'manager'}_{fp}_g{gen}"):
+                        pm = self._read_meta(self._dir(nm)) or {}
+                        if pm.get("fp") == fp and pm.get("gen") == gen:
+                            tmp, name = self._dir(nm), nm[:-5]
+                            break
+            except OSError:
+                pass
+            if tmp is None:
+                name = self._new_name(set_tag, fp, gen)
+                tmp = self._dir(name + ".part")
+                try:
+                    os.makedirs(tmp, exist_ok=True)
+                    self._write_json(os.path.join(tmp, TOOLSET_META_NAME), {
+                        "set": set_tag, "fp": fp, "gen": gen, "partial": True, "created": time.time(),
+                        "files": {k: {"name": self.files[k], "md5": md5} for k, md5 in want.items()}})
+                except OSError as e:
+                    self._note_failure(set_tag or name, e)
+                    return False
+            # nástroj, který se nezměnil, se zkopíruje z jiné složky (stahuje se jen to, co je v sadě nové)
+            plan = []
+            for k, md5 in want.items():
+                dst = os.path.join(tmp, self.files[k])
+                if compute_file_md5(dst) != md5:
+                    plan.append((k, md5, dst, self._local_source(k, md5)))
+            dl_size = sum(sizes.get(k, 0) for k, _m, _d, srcp in plan if not srcp)
+            if dl_size and not self._failed:
+                self.log(T('w_tools_set_downloading', set_tag or name, f"{dl_size / (1024 * 1024):.0f}"))
+            for k, md5, dst, srcp in plan:
+                part = dst + ".dl"
+                try:
+                    got = None
+                    if srcp:
+                        try:
+                            shutil.copyfile(srcp, part)
+                            got = compute_file_md5(part)
+                        except OSError:
+                            got = None
+                    if got != md5:
+                        self.download_fn(k, part)
+                        got = compute_file_md5(part)
+                    if got != md5:
+                        raise ValueError(f"MD5 {self.files[k]}: {str(got)[:8]} != {md5[:8]}")
+                    if os.name != "nt":
+                        os.chmod(part, 0o755)
+                    os.replace(part, dst)
+                except Exception as e:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                    self._note_failure(set_tag or name, e)
+                    return False
+            try:
+                meta = self._read_meta(tmp) or {}
+                meta.pop("partial", None)
+                meta["created"] = time.time()
+                self._write_json(os.path.join(tmp, TOOLSET_META_NAME), meta)
+                for attempt in range(5):   # Windows: antivir může soubor chvíli držet
+                    try:
+                        os.replace(tmp, self._dir(name))
+                        break
+                    except OSError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.5)
+            except OSError as e:
+                self._note_failure(set_tag or name, e)
+                return False
+            self._failed = ""
+            return self._switch(name)
+
+    def _local_source(self, key, md5):
+        """Stejný nástroj (MD5) v jiné hotové složce sady – zkopíruje se místo stažení."""
+        for name, m in self._sets():
+            fi = (m.get("files") or {}).get(key) or {}
+            if str(fi.get("md5") or "").lower() == md5:
+                p = os.path.join(self._dir(name), str(fi.get("name") or ""))
+                if compute_file_md5(p) == md5:
+                    return p
+        return None
+
+    def _note_failure(self, label, err):
+        msg = f"{label}: {err}"
+        if msg != self._failed:
+            self._failed = msg
+            self.log(T('w_tools_set_failed', label, err))
+
+    def _switch(self, name) -> bool:
+        with self._lock:
+            if self._current == name:
+                return False
+            self._current = name
+            self._published = None   # worker cesty nové složky znovu ověří a zveřejní (publish)
+        self._save_current()
+        self.log(T('w_tools_set_switched', self._label(name)))
+        self.cleanup()
+        return True
+
+    # ---------------------------------------------------------------- cesty pro nové převody a pro běžící převody
+    def current_name(self):
+        with self._lock:
+            return self._current
+
+    def current_gen(self):
+        """Generace nástrojů aktuální složky (None = neznámá / žádná složka)."""
+        with self._lock:
+            cur = self._current
+        if not cur:
+            return None
+        g = (self._read_meta(self._dir(cur)) or {}).get("gen")
+        return int(g) if isinstance(g, int) else None
+
+    def current_paths(self) -> dict:
+        """Nástroje aktuální složky, které jsou na disku (ještě neověřené spuštěním)."""
+        with self._lock:
+            cur = self._current
+        if not cur:
+            return {}
+        d = self._dir(cur)
+        return {k: os.path.join(d, fn) for k, fn in self.files.items() if os.path.isfile(os.path.join(d, fn))}
+
+    def publish(self, paths):
+        """Ověřené cesty k nástrojům aktuální složky – s nimi začnou nové převody."""
+        with self._lock:
+            self._published = dict(paths or {})
+
+    def acquire(self, job_id, fallback=None) -> dict:
+        """Převod začíná: zamkne si aktuální nástroje (a jejich složku) až do release."""
+        with self._lock:
+            snap = dict(self._published) if self._published is not None else dict((fallback() if fallback else None) or {})
+            self._snapshots[job_id] = snap
+            if self._current:
+                self._users[job_id] = self._current
+            return dict(snap)
+
+    def job_paths(self, job_id, fallback=None) -> dict:
+        """Nástroje, se kterými převod začal (všechny jeho kroky z jedné složky)."""
+        with self._lock:
+            snap = self._snapshots.get(job_id)
+            if snap is None:
+                snap = self._published if self._published is not None else ((fallback() if fallback else None) or {})
+            return dict(snap)
+
+    def release(self, job_id):
+        with self._lock:
+            self._snapshots.pop(job_id, None)
+            self._users.pop(job_id, None)
+        self.cleanup()
+
+    def in_use(self) -> dict:
+        with self._lock:
+            return dict(self._users)
+
+    # ---------------------------------------------------------------- úklid
+    def cleanup(self):
+        """Smaže složky sad, které nejsou aktuální a žádný převod je nepoužívá (jen složky s popisem
+        .hbc-toolset.json – nic jiného ve složce bin worker nemaže). Rozpracovanou .part sady, kterou Manager
+        pořád chce, nechá (další pokus naváže), jinou jen když se zrovna nestahuje."""
+        with self._lock:
+            if not self._loaded:
+                return
+            keep = set(self._users.values())
+            if self._current:
+                keep.add(self._current)
+        downloading = self._sync_lock.locked()
+        try:
+            names = os.listdir(self.root)
+        except OSError:
+            return
+        for name in names:
+            d = self._dir(name)
+            if not os.path.isdir(d) or name in keep:
+                continue
+            m = self._read_meta(d)
+            if not m:
+                continue
+            if name.endswith(".part"):
+                if downloading or (m.get("fp"), m.get("gen")) == self._want:
+                    continue
+            shutil.rmtree(d, ignore_errors=True)
+            if not os.path.exists(d):
+                for k in [k for k in list(local_md5_cache) if k[2:].startswith(d + os.sep)]:
+                    local_md5_cache.pop(k, None)
+                if not name.endswith(".part"):
+                    self.log(T('w_tools_set_removed', str(m.get("set") or name)))
+
+
 # ==============================================================================
 # 6. ANALÝZA ZDROJE, .ISO / .MPLS HLAVIČEK, BITRATU A TITULKŮ
 # ==============================================================================
