@@ -1,6 +1,23 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.15.0] - Unreleased
+### Added
+- **Manual job actions in the Manager log:** stopping, putting back in the queue (also from *Completed*), postponing, pausing and resuming a running job, *Upload now* and resolving duplicates are written to the Manager log like deleted jobs (number and name of each job), so the log shows why a job stopped or came back. Moving jobs within the queue is not logged.
+- **Graphics card load in the Windows worker window:** under CPU and RAM, every graphics card has its own row with the share of HB Cluster jobs and the load of the whole card, as on the worker card in the Manager.
+
+### Changed
+- **A job whose output check failed says which worker it waits for:** such a job never goes back to the worker where the check failed, and the queue now shows *Waiting for a worker other than …*. A worker that cannot take jobs right now (its shared folders are not reachable, it pauses after a source access error, or an ARM worker waits for its tools) no longer counts as that other worker.
+- **The graphics card test tries Intel Quick Sync with your *Low Power* setting** from Settings → Video Processing, the same way as the jobs run; changing the setting tests the encoders again.
+
+### Fixed
+- **Worker log lines are no longer lost:** a Windows worker sends its last lines (new version found, download, test start) before it restarts for an update, and both workers keep the lines they could not send while the Manager was unreachable and send them later.
+- **Every cancelled job is in the worker log** (*Received cancellation command from Manager*), not only when the worker learned about it from a progress report.
+- **Clearing the log of one worker** in Live Logs also clears it from the log file, so its lines no longer come back after a Manager restart.
+- **First start after an update:** the Manager log lines about the database backup, the job table conversion and the time estimates are in the Manager's language.
+- **`HBWorker.exe.old`**, left behind after an update of the Windows launcher, is deleted when the worker starts and by the uninstaller.
+- **Time estimates:** a graphics card job slowed down by the processor (for example NVENC with 4K → 1080p scaling) no longer counts as slowed down by the network, the queue estimate waits for a paused graphics card encoder, one failed detection of graphics cards no longer runs the encoder test twice, and jobs for a range given in frames use the real frame rate when the queue contains it.
+
 ## [2.14.0] - 2026-12-02
 ### Added
 - **Graphics card encoding (beta, Windows workers):** jobs you prepare in HandBrake with an NVIDIA NVENC, Intel Quick Sync or AMD encoder now run in the cluster. Such a job goes only to a worker that has tested exactly that encoder – it is never switched to another encoder or to the CPU, and CPU jobs below it in the queue are not held up. Jobs are converted the same way as in the HandBrake GUI, including two HandBrake preferences the exported queue does not contain (*decode the source on the graphics card* and *Intel QSV Low Power mode*) – set them in Settings → Video Processing as in your HandBrake. AMD encoders have not been tried on real hardware yet. Linux workers do not encode on graphics cards yet; this is planned for the next version.

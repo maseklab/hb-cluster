@@ -52,7 +52,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.14.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -540,6 +540,18 @@ def append_manager_log(msg: str):
     logger.info(msg)
 
 
+def log_user_job_action(key: str, rows):
+    """Ruční akce uživatele s úlohami do logu Manageru (2.14 mazání, 2.15 i ostatní akce): počet + nejvýš 5×
+    „#číslo název“ + „a N dalších“. rows = [(id, název souboru)]; systémové úlohy sem volající nedává."""
+    rows = [r for r in (rows or []) if r]
+    if not rows:
+        return
+    shown = ", ".join(f"#{jid} {name or ''}".strip() for jid, name in rows[:5])
+    if len(rows) > 5:
+        shown += " " + T("api_jobs_deleted_more", len(rows) - 5)
+    append_manager_log(T(key, len(rows), shown))
+
+
 def _format_worker_log_line_with_name(worker_name: str, raw_line: str) -> str:
     s = str(raw_line or "").strip()
     if not s:
@@ -672,6 +684,31 @@ def clear_logs_buffer(target: str = "all"):
             kept = [ln for ln in combined_worker_logs if tag not in ln]
             combined_worker_logs.clear()
             combined_worker_logs.extend(kept)
+            # I ze souboru (audit 2.14.0, nález 7) – jinak by se řádky workeru po restartu Manageru vrátily
+            _drop_worker_from_log_file(target)
+
+
+def _drop_worker_from_log_file(worker_name: str):
+    """Přepíše cluster_workers.log bez řádků jednoho workeru (řádek = jméno TAB text, jméno jako v _persist_worker_log_lines)."""
+    w_clean = re.sub(r"[\t\r\n]+", " ", str(worker_name or "")).strip()
+    if not w_clean:
+        return
+    try:
+        with _worker_log_file_lock:
+            if not os.path.isfile(WORKER_LOGS_FILE):
+                return
+            with open(WORKER_LOGS_FILE, "r", encoding="utf-8", errors="replace") as f:
+                rows = f.readlines()
+            kept = [ln for ln in rows if ln.partition("\t")[0].strip() != w_clean]
+            if len(kept) == len(rows):
+                return
+            tmp = WORKER_LOGS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(kept)
+            os.replace(tmp, WORKER_LOGS_FILE)
+            safe_chmod_777(WORKER_LOGS_FILE)
+    except Exception as e:
+        logger.warning(f"Worker log file cleanup failed ({worker_name}): {e}")
 
 
 def udp_discovery_responder_loop():
@@ -1078,6 +1115,23 @@ CONFIG_KEYS = (
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
 config_file_lock = threading.Lock()
+
+
+def preload_ui_lang():
+    """Jen jazyk z manager_config.json – ještě před převodem databáze (2.15). Řádky logu při prvním startu po
+    aktualizaci (záloha databáze, převod tabulky úloh) se jinak psaly anglicky, protože jazyk se načítal až po nich."""
+    for cand in (PERSISTENT_CONFIG_FILE, "/data/manager_config.json", CONFIG_FILE):
+        if not os.path.isfile(cand):
+            continue
+        try:
+            with open(cand, 'r', encoding='utf-8-sig') as f:
+                cfg = safe_json_loads(f.read(), default=None)
+        except Exception:
+            continue
+        if isinstance(cfg, dict):
+            if cfg.get("ui_lang") in ("en", "cs"):
+                AppState.ui_lang = cfg["ui_lang"]
+            return
 
 
 def load_manager_config():
@@ -3430,6 +3484,7 @@ def bootstrap_manager_runtime():
             return
         os.makedirs(DATA_DIR, exist_ok=True)
         configure_database_pool_and_wal()
+        preload_ui_lang()
         init_database_and_migrations()
         load_manager_config()
         migrate_legacy_binaries_dir()
@@ -3872,9 +3927,33 @@ def worker_takes_job_resolution(pol, job) -> bool:
     return True
 
 
+worker_storage_state = {}   # worker → (úložiště OK podle posledního hlášení workeru, čas) – ping a jobs/next (2.15)
+WORKER_STORAGE_STATE_TTL_S = 120
+
+
+def note_worker_storage_ok(w_name: str, value):
+    """Hlášení workeru „úložiště dostupné“ (storage_ok z ping / jobs/next). None = worker ho neposlal (starší verze)."""
+    if not w_name or value is None:
+        return
+    v = value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "0", "no")
+    worker_storage_state[w_name] = (bool(v), time.time())
+
+
+def worker_storage_unavailable(w_name: str, now: float = None) -> bool:
+    """Worker naposledy (před nejvýš 2 min) hlásil nedostupné úložiště (SMB odpojené, bez HTTP Relay) – nové úlohy
+    teď nedostane (_get_next_job_locked), proto se nepočítá ani jako „jiný worker“ pro opakování úlohy."""
+    st = worker_storage_state.get(w_name)
+    if not st:
+        return False
+    now = time.time() if now is None else now
+    return (not st[0]) and (now - st[1]) <= WORKER_STORAGE_STATE_TTL_S
+
+
 def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list:
     """Online workery s příjmem úloh (kromě exclude), které by úlohu mohly převést (kodér grafiky, rozlišení, Pre-Mux,
-    neprošlá kontrola výstupu u nich). Rozhoduje, jestli úlohu po chybě zkusit jinde."""
+    neprošlá kontrola výstupu u nich). Rozhoduje, jestli úlohu po chybě zkusit jinde.
+    Stejné podmínky jako přidělování (2.15): worker s nedostupným úložištěm, v pauze po chybě přístupu ke zdroji
+    nebo ARM worker čekající na nástroje teď úlohy nedostane, takže se nepočítá."""
     now = time.time() if now is None else now
     if AppState.maintenance_mode or is_system_build_job(job):
         return []
@@ -3886,6 +3965,9 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
             continue
         pol = pols.get(w_name)
         if pol is None or not pol.is_enabled:
+            continue
+        if worker_storage_unavailable(w_name, now) or worker_cooldown_left(w_name) > 0 \
+                or worker_waits_for_arch_tools(w_name, mutate=False):
             continue
         if not worker_can_encode_job(w_name, job, worker_gpu_slots_map(pol)):
             continue
@@ -5102,6 +5184,23 @@ def _hms_to_sec(v) -> float:
     return 0.0
 
 
+def payload_source_fps(payload) -> float:
+    """Snímková frekvence zdroje z fronty HandBrake GUI (SourceTitleInfo – jen u některých úloh exportu). 0.0 = neznámá
+    (pak se dál počítá s 24 snímky/s). Audit 2.14.0, nález 9."""
+    try:
+        it, jn = unwrap_job_payload_nodes(payload)
+        sti = it.get("SourceTitleInfo") if isinstance(it.get("SourceTitleInfo"), dict) else jn.get("SourceTitleInfo")
+        if not isinstance(sti, dict):
+            return 0.0
+        fps = float(sti.get("Fps") or 0.0)
+        if not (1.0 < fps < 400.0):
+            num, den = float(sti.get("FramerateNumerator") or 0), float(sti.get("FramerateDenominator") or 0)
+            fps = (num / den) if (num > 0 and den > 0) else 0.0
+        return round(fps, 6) if 1.0 < fps < 400.0 else 0.0
+    except Exception:
+        return 0.0
+
+
 def job_range_duration_sec(payload, full_dur: float = 0.0) -> float:
     """Délka části filmu, kterou úloha převádí (HandBrake: sekundy, snímky nebo kapitoly). 0.0 = celý film
     nebo délku nejde zjistit. Pro odhad času, délku ve frontě a statistiku rychlosti (fps) – jinak by se 5 minut
@@ -5132,7 +5231,7 @@ def job_range_duration_sec(payload, full_dur: float = 0.0) -> float:
             dur = (ei - si) if ei > 0 else ((full - si) if (full > 0 and si > 0) else 0.0)
         elif pt == 2:
             frames = (ei - si + (0 if gui else 1)) if ei > 0 else 0.0
-            dur = frames / 24.0 if frames > 0 else 0.0
+            dur = frames / (payload_source_fps(payload) or 24.0) if frames > 0 else 0.0
         elif pt == 0 and gui:
             names = jn.get("ChapterNames") if isinstance(jn.get("ChapterNames"), list) else []
             durs = [_hms_to_sec(c.get("Duration")) for c in names if isinstance(c, dict)]
@@ -5833,7 +5932,7 @@ def eta_note_progress(job, w_name: str, paused: bool, fps_cur: float, fps_avg: f
         acc = job_perf.get(jid)
         if acc is None or acc.get("w") != w_name:
             acc = {"w": w_name, "enc_s": 0.0, "last": None, "phase": "", "conc_sum": 0.0, "conc_n": 0,
-                   "util_sum": 0.0, "util_n": 0, "fps": 0.0, "lane": lane}
+                   "util_sum": 0.0, "util_n": 0, "cpu_sum": 0.0, "cpu_n": 0, "fps": 0.0, "lane": lane}
             _lru_set(job_perf, jid, acc, 600)
         last = acc.get("last")
         if last is not None and acc.get("phase") == "enc" and not acc.get("paused"):
@@ -5858,6 +5957,14 @@ def eta_note_progress(job, w_name: str, paused: bool, fps_cur: float, fps_avg: f
             with eta_lock:
                 acc["util_sum"] += u
                 acc["util_n"] += 1
+        if lane != "cpu":
+            # U grafiky i vytížení procesoru (audit 2.14.0, nález 9): převod brzděný procesorem (např. zmenšení
+            # 4K → 1080p u NVENC) má kodér málo vytížený, ale „brzděný sítí“ není.
+            uc = _eta_lane_util(w_name, "cpu")
+            if uc is not None and uc >= 0:
+                with eta_lock:
+                    acc["cpu_sum"] = acc.get("cpu_sum", 0.0) + uc
+                    acc["cpu_n"] = acc.get("cpu_n", 0) + 1
 
 
 def eta_note_assigned(job, w_name: str, pol):
@@ -5887,7 +5994,13 @@ def eta_record_completed_job(db, job, wall_sec: float = 0.0, power_mode: str = "
             return
         enc_s = float(acc.get("enc_s") or 0.0) if acc else 0.0
         fps = (float(acc.get("fps") or 0.0) if acc else 0.0) or _eta_num(job.fps_avg)
-        fps_based = (dur * 24.0 / fps) if fps > 0 else 0.0
+        src_fps = 24.0
+        if fps > 0:
+            try:
+                src_fps = payload_source_fps(job.hb_json_payload) or 24.0   # skutečná snímková frekvence, když ji fronta zná
+            except Exception:
+                src_fps = 24.0
+        fps_based = (dur * src_fps / fps) if fps > 0 else 0.0
         if enc_s < 20 or (fps_based > 0 and enc_s < 0.6 * fps_based):
             enc_s = fps_based
         if enc_s <= 0:
@@ -5896,6 +6009,8 @@ def eta_record_completed_job(db, job, wall_sec: float = 0.0, power_mode: str = "
         util = (acc["util_sum"] / acc["util_n"]) if (acc and acc.get("util_n")) else None
         io = bool(util is not None and acc.get("util_n", 0) >= 3
                   and util < (ETA_IO_UTIL_CPU if lane == "cpu" else ETA_IO_UTIL_GPU))
+        if io and lane != "cpu" and acc.get("cpu_n", 0) >= 3 and (acc["cpu_sum"] / acc["cpu_n"]) >= ETA_IO_UTIL_CPU:
+            io = False   # grafika čekala na procesor, ne na síť nebo disk
         conc = (acc["conc_sum"] / acc["conc_n"]) if (acc and acc.get("conc_n")) else None
         feat = job_eta_features(job)
         row = models.EncodeSample(
@@ -6091,7 +6206,7 @@ def initialize_structured_metadata():
             n_bf = eta_backfill_from_history(db, [j for j in all_jobs if j.status == "COMPLETED"])
             if n_bf:
                 db.flush()
-                logger.info(f"Time estimates: {n_bf} finished jobs from history used as a starting point.")
+                append_manager_log(T("mgr_eta_backfill_done", n_bf))
 
         if db.query(models.EncodingStats).count() == 0 and not getattr(AppState, "analytics_seeded", False):
             for cj in [j for j in all_jobs if j.status == "COMPLETED" and not is_system_build_job(j)]:
@@ -6546,7 +6661,7 @@ def cleanup_deleted_worker_state(w_name: str):
         active_workers, worker_versions, worker_seen_ip, worker_seen_ip_recent, worker_update_now,
         worker_gpu_retest, worker_gpu_seen, encoding_now,
         worker_telemetry, worker_telemetry_history,
-        worker_file_errors, worker_cooldown, worker_intake_off_reason,
+        worker_file_errors, worker_cooldown, worker_intake_off_reason, worker_storage_state,
     ):
         d.pop(w_name, None)
     _arch_tools_gate_reset(w_name)
@@ -7087,4 +7202,7 @@ def serialize_job(j: models.Job) -> dict:
         "premux_status": pm_stat,
         "is_ineffective": is_ineff,
         "job_weight": get_job_weight(j),
+        # Čekající úloha, která na těchto workerech neprošla kontrolou výstupu – dostane ji jen jiný worker (2.15: štítek)
+        "check_failed_on": (sorted(w for w, r in job_failure_record(j).items() if r.get("audit"))
+                            if (j.status == "WAITING" and not sys_f) else []),
     }

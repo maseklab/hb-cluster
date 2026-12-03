@@ -738,6 +738,7 @@ class PingData(BaseModel):
     log_lines: Optional[List[str]] = None
     held_job_ids: Optional[List[int]] = None
     windows_settings_state: Optional[dict] = None
+    storage_ok: Optional[bool] = None   # workery ho posílají odedávna, Manager si ho pamatuje od 2.15
 
 
 class HandshakeRequest(BaseModel):
@@ -1495,6 +1496,7 @@ def worker_ping(data: PingData, request: Request):
             auto_build_tick_async("ping")
     if data.log_lines:
         mc.append_worker_logs(data.worker_name, data.log_lines)
+    mc.note_worker_storage_ok(data.worker_name, data.storage_ok)
     if data.windows_settings_state and isinstance(data.windows_settings_state, dict):
         mc.record_worker_windows_settings_state(data.worker_name, data.windows_settings_state)
     if data.ui_lang_override and data.ui_lang_override in ("en", "cs") and data.ui_lang_override != mc.AppState.ui_lang:
@@ -1557,6 +1559,7 @@ def worker_ping(data: PingData, request: Request):
         "update_required": bool(data.version and data.version != mc.WORKER_VERSION),
         "update_now": mc.take_worker_update_now(data.worker_name, data.version),
         "gpu_retest": mc.take_worker_gpu_retest(data.worker_name),
+        "qsv_low_power": bool(mc.AppState.qsv_low_power),   # test grafiky zkouší Quick Sync stejně jako úlohy (2.15)
         "target_version": mc.WORKER_VERSION,
         "cleanup_held_job_ids": cleanup_held_ids,
         "win_default_inputs_dir": "" if is_lin_w else mc.AppState.win_default_inputs_dir,
@@ -2695,6 +2698,7 @@ def _get_next_job_locked(
                 "update_required": upd_req,
                 "update_now": upd_now,
                 "gpu_retest": gpu_rt,
+                "qsv_low_power": bool(mc.AppState.qsv_low_power),
                 "target_version": mc.WORKER_VERSION,
                 "cleanup_held_job_ids": cleanup_held_ids,
                 "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
@@ -2765,6 +2769,7 @@ def _get_next_job_locked(
                     }
 
             # Pokud worker hlásí nedostupné úložiště (SMB odpojeno, vypnutá VPN a není relay), nepřidělovat video úlohy
+            mc.note_worker_storage_ok(worker_name, storage_ok)
             if storage_ok is not None and str(storage_ok).strip().lower() in ("false", "0", "no"):
                 return idle_resp
 
@@ -2938,6 +2943,7 @@ def _get_next_job_locked(
                     "cleanup_held_job_ids": cleanup_held_ids,
                     "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
                     "gpu_retest": gpu_rt,
+                    "qsv_low_power": bool(mc.AppState.qsv_low_power),
                 }
 
             return idle_resp
@@ -4535,6 +4541,10 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                 with mc.upload_reservation_lock:
                     for jid in missing_ids:
                         mc.manual_upload_release_ids.add(int(jid))
+            names = {j.id: j.original_filename for j in target_jobs}
+        # Ruční akce do logu Manageru (2.15) – stejný tvar jako mazání
+        mc.log_user_job_action("api_jobs_upload_now_user", [(int(jid), names.get(int(jid))) for jid in req.job_ids
+                                                             if int(jid) in released_ids or int(jid) in missing_ids])
         return {
             "ok": True,
             "affected": len(released_ids) + len(missing_ids),
@@ -4543,6 +4553,14 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
         }
 
     aff = 0
+    # Ruční akce do logu Manageru (2.15): klíč textu → [(číslo, název)]; zapíše se až po uložení do databáze.
+    # Systémové úlohy (sestavení nástrojů) ani přesuny ve frontě se nezapisují.
+    acted = {}
+
+    def _note(key, j):
+        if j is not None and not mc.is_system_build_job(j):
+            acted.setdefault(key, []).append((j.id, j.original_filename))
+
     try:
         with db_scope(commit=True, immediate=True) as db:
             if act in ("freeze", "unfreeze"):
@@ -4557,10 +4575,12 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     if j and j.status in mc.COMPUTE_ACTIVE_STATUSES:
                         if is_w_auth and w_bound and (j.worker_name or "") != w_bound:
                             continue
+                        if bool(getattr(j, "is_paused", False)) != target_pause and not is_w_auth:
+                            # Pozastavení běžící úlohy z webu (pozastavení z okna workeru se nezapisuje)
+                            _note("api_jobs_paused_user" if target_pause else "api_jobs_unpaused_user", j)
                         setattr(j, "is_paused", target_pause)
                         mc.job_heartbeats[j.id] = time.time()
                         aff += 1
-                return {"ok": True, "affected": aff}
             elif act in ("up", "down") and len(req.job_ids) == 1:
                 tid = req.job_ids[0]
                 all_q = [
@@ -4621,6 +4641,8 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                                 mc.binary_build_state["updating_tools"] = []
                                 mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
                                 mc.binary_build_state["step_message"] = mc.T("api_cancelled_by_user")
+                        if j.status != "CANCELLED":
+                            _note("api_jobs_cancelled_user", j)
                         j.status = "CANCELLED"
                         setattr(j, "is_paused", False)
                         mc.job_heartbeats.pop(j.id, None)
@@ -4638,10 +4660,13 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     )
                     if j:
                         if j.status in mc.COMPUTE_ACTIVE_STATUSES:
+                            if bool(getattr(j, "is_paused", False)):
+                                _note("api_jobs_unpaused_user", j)
                             setattr(j, "is_paused", False)
                             mc.job_heartbeats[j.id] = time.time()
                             aff += 1
                             continue
+                        _note("api_jobs_requeued_user", j)
                         is_sys = mc.is_system_build_job(j)
                         mc.reset_job_for_requeue(
                             j,
@@ -4669,10 +4694,13 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     )
                     if j:
                         if j.status in mc.COMPUTE_ACTIVE_STATUSES:
+                            if not bool(getattr(j, "is_paused", False)):
+                                _note("api_jobs_paused_user", j)
                             setattr(j, "is_paused", True)
                             mc.job_heartbeats[j.id] = time.time()
                             aff += 1
                         elif j.status == "WAITING" and not mc.is_system_build_job(j):
+                            _note("api_jobs_postponed_user", j)
                             j.status = "PAUSED"
                             aff += 1
             elif act == "delete":
@@ -4703,17 +4731,15 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                 aff = db.query(models.Job).filter(models.Job.id.in_(req.job_ids)).delete(synchronize_session=False)
                 mc.invalidate_analytics_cache()
                 # Smazané úlohy do logu Manageru (2.14) – jinak z logu nejde poznat, proč úloha zmizela
-                user_rows = [r for r in del_rows if str(r.preset_name or "") != "SYSTEM_BUILD"]
-                if user_rows:
-                    shown = ", ".join(f"#{r.id} {r.original_filename or ''}".strip() for r in user_rows[:5])
-                    if len(user_rows) > 5:
-                        shown += " " + mc.T("api_jobs_deleted_more", len(user_rows) - 5)
-                    mc.append_manager_log(mc.T("api_jobs_deleted_user", len(user_rows), shown))
+                acted["api_jobs_deleted_user"] = [(r.id, r.original_filename) for r in del_rows
+                                                  if str(r.preset_name or "") != "SYSTEM_BUILD"]
     except HTTPException:
         raise
     except Exception as e:
         mc.logger.error(f"Error in api_v2_jobs_action ({act}): {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+    for key, rows in acted.items():
+        mc.log_user_job_action(key, rows)
     return {"ok": True, "affected": aff}
 
 
@@ -4800,6 +4826,7 @@ def api_v2_scan_duplicates():
 def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
     sc = api_v2_scan_duplicates()
     ex_g, df_g = sc["exact_groups"], sc["diff_groups"]
+    log_key, log_rows = "", []   # ruční akce do logu Manageru (2.15) – zapíše se až po uložení do databáze
 
     try:
         with db_scope(commit=True) as db:
@@ -4813,29 +4840,38 @@ def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
                             tag = f"RF{rf_v}_ID{dj.id}" if rf_v is not None else f"ID{dj.id}"
                             mc.rename_job_destination(db, dj, tag)
                             ren_c += 1
-                return {"ok": True, "renamed": ren_c}
+                            log_rows.append((dj.id, it.get("original_filename")))
+                log_key, result = "api_jobs_dup_renamed_user", {"ok": True, "renamed": ren_c}
+            else:
+                del_ids = []
+                t_grps = ex_g + (df_g if req.include_diff else [])
+                for g in t_grps:
+                    run_g = [x for x in g if x["status"] in mc.ACTIVE_JOB_STATUSES]
+                    keeper = run_g[0] if run_g else (max(g, key=lambda x: x["id"]) if req.keep_mode == "newer" else min(g, key=lambda x: x["id"]))
+                    for x in g:
+                        if x["id"] != keeper["id"] and x["status"] not in mc.ACTIVE_JOB_STATUSES:
+                            del_ids.append(x["id"])
 
-            del_ids = []
-            t_grps = ex_g + (df_g if req.include_diff else [])
-            for g in t_grps:
-                run_g = [x for x in g if x["status"] in mc.ACTIVE_JOB_STATUSES]
-                keeper = run_g[0] if run_g else (max(g, key=lambda x: x["id"]) if req.keep_mode == "newer" else min(g, key=lambda x: x["id"]))
-                for x in g:
-                    if x["id"] != keeper["id"] and x["status"] not in mc.ACTIVE_JOB_STATUSES:
-                        del_ids.append(x["id"])
-
-            del_c = 0
-            if del_ids:
-                with mc.media_cache_lock:
+                del_c = 0
+                if del_ids:
+                    names = {x["id"]: x.get("original_filename") for g in t_grps for x in g}
+                    with mc.media_cache_lock:
+                        for did in del_ids:
+                            mc.job_info_cache.pop(did, None)
                     for did in del_ids:
-                        mc.job_info_cache.pop(did, None)
-                del_c = db.query(models.Job).filter(models.Job.id.in_(del_ids)).delete(synchronize_session=False)
-            return {"ok": True, "deleted": del_c}
+                        mc.clear_job_failure_record(did)
+                    del_c = db.query(models.Job).filter(models.Job.id.in_(del_ids)).delete(synchronize_session=False)
+                    log_rows = [(did, names.get(did)) for did in del_ids]
+                log_key, result = "api_jobs_dup_deleted_user", {"ok": True, "deleted": del_c}
     except HTTPException:
         raise
     except Exception as e:
         mc.logger.error(f"Error resolving duplicates: {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+    if log_key == "api_jobs_dup_deleted_user" and log_rows:
+        mc.invalidate_analytics_cache()
+    mc.log_user_job_action(log_key, log_rows)
+    return result
 
 
 MAX_QUEUE_IMPORT_BYTES = 20 * 1024 * 1024

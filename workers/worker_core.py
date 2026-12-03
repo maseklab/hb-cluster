@@ -2780,6 +2780,29 @@ class WorkerLogBuffer:
                 out.append(self._pending.popleft())
         return out
 
+    def requeue(self, lines):
+        """Řádky, které se nepodařilo odeslat, vrátí na začátek fronty (audit 2.14.0, nález 8). Když je fronta plná,
+        zahodí se nejstarší řádky, ne ty nejnovější."""
+        lines = [str(x) for x in (lines or []) if x]
+        if not lines:
+            return
+        with self._lock:
+            mx = self._pending.maxlen
+            merged = lines + list(self._pending)
+            self._pending = deque(merged[-mx:] if mx else merged, maxlen=mx)
+
+
+def request_not_delivered(exc) -> bool:
+    """Požadavek se k Manageru vůbec nedostal (spojení se nenavázalo nebo spadlo) – řádky logu z něj se pošlou znovu.
+    Vypršení čekání na odpověď se nepočítá: Manager je mohl přijmout a v logu by byly dvakrát."""
+    try:
+        import requests as _rq
+        if isinstance(exc, _rq.exceptions.ReadTimeout):
+            return False
+        return isinstance(exc, _rq.exceptions.ConnectionError)
+    except Exception:
+        return False
+
 
 if os.name == "nt":
     class _PROCESSENTRY32W(ctypes.Structure):
@@ -7363,6 +7386,9 @@ class GpuProbe:
         self._prog = None
         self._waiting_logged = False
         self._result = self._load()
+        # Low Power pro Quick Sync: výchozí jako HandBrake; Manager posílá své nastavení v ping / jobs/next (2.15).
+        # Po restartu workeru platí hodnota z posledního testu, než přijde první odpověď Manageru.
+        self._qsv_low_power = bool(self._result.get("qsv_lp", True))
 
     def _load(self) -> dict:
         try:
@@ -7390,6 +7416,19 @@ class GpuProbe:
     def stop(self):
         self._stop = True
         self._wake.set()
+
+    def set_qsv_low_power(self, value) -> bool:
+        """Nastavení „Intel QSV Low Power“ z Manageru (audit 2.14.0, nález 6): test zkouší Quick Sync stejně, jako
+        poběží úlohy. Je v podpisu testu (jen u počítače s grafikou Intel), takže změna = nový test. True = změna."""
+        if value is None:
+            return False
+        v = bool(value)
+        with self._lock:
+            if v == self._qsv_low_power:
+                return False
+            self._qsv_low_power = v
+        self._wake.set()
+        return True
 
     def request_retest(self):
         """„Otestovat znovu“ z Manageru: test proběhne hned (po dokončení úloh na grafice), i když se nic nezměnilo."""
@@ -7435,11 +7474,17 @@ class GpuProbe:
         if force or self._devices is None or (now - self._devices_ts) >= GPU_DEVICES_RECHECK_S:
             devs = self.detect_fn()
             with self._lock:
-                self._devices = devs
+                # Jedno selhání zjišťování (None – např. PowerShell pod plnou zátěží nestihl odpovědět) nesmaže
+                # předchozí seznam: jinak se podpis změní na „?“ a zpět a test všech kodérů proběhne dvakrát
+                # (audit 2.14.0, nález 9). Bez předchozího seznamu zůstává None jako dřív.
+                if devs is not None or self._devices is None:
+                    self._devices = devs
                 self._devices_ts = now
         with self._lock:
             devs = self._devices
-        sig = f"{GPU_PROBE_VERSION}|{os.path.basename(hb)}:{_gpu_file_sig(hb)}|{gpu_devices_sig(devs) if devs is not None else '?'}"
+            qsv_lp = self._qsv_lp_sig_part(devs)
+            lp_now = self._qsv_low_power
+        sig = f"{GPU_PROBE_VERSION}|{os.path.basename(hb)}:{_gpu_file_sig(hb)}|{gpu_devices_sig(devs) if devs is not None else '?'}{qsv_lp}"
         failed_before = self._result.get("state") == "error" and (now - float(self._result.get("ts") or 0)) >= GPU_PROBE_ERROR_RETRY_S
         if not force and self._result.get("sig") == sig and not failed_before:
             self._set_state(self._result.get("state") or "ok")
@@ -7455,6 +7500,7 @@ class GpuProbe:
             self._force = False
         res = self.run_probe(hb, ff, fp, devs)
         res["sig"] = sig
+        res["qsv_lp"] = lp_now
         with self._lock:
             self._result = res
             self._prog = None
@@ -7465,6 +7511,13 @@ class GpuProbe:
     def _set_state(self, st: str):
         with self._lock:
             self._state = st
+
+    def _qsv_lp_sig_part(self, devs) -> str:
+        """Část podpisu testu s nastavením Low Power – jen když počítač má grafiku Intel (ostatním se podpis nemění,
+        takže kvůli aktualizaci nemusí nic znovu testovat). Volá se pod zámkem."""
+        if any(isinstance(d, dict) and d.get("vendor") == "intel" for d in (devs or [])):
+            return "|qsvlp=" + ("1" if self._qsv_low_power else "0")
+        return ""
 
     def run_probe(self, hb: str, ff: str, fp: str, devs) -> dict:
         res = {"v": GPU_PROBE_VERSION, "ts": int(time.time()), "devices": list(devs or []), "encoders": {},
@@ -7497,10 +7550,12 @@ class GpuProbe:
                 res.update(state="error", why="sample")
                 self.log_fn(T('w_gpu_probe_no_sample'))
                 return res
+            with self._lock:
+                qsv_lp = self._qsv_low_power
             for i, enc in enumerate(cands):
                 with self._lock:
                     self._prog = [i, len(cands)]
-                r = self.probe_fn(hb, enc, sample, work, fp)
+                r = self.probe_fn(hb, enc, sample, work, fp, qsv_low_power=qsv_lp)
                 res["encoders"][enc] = r
                 if r.get("ok"):
                     if r.get("fps"):

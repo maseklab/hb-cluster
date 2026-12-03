@@ -1587,6 +1587,19 @@ def is_job_user_paused(job_id) -> bool:
         return bool(jd and jd.get("user_paused"))
 
 
+def note_cancel_received(job_id, st, reason=None):
+    """Řádek „Přijat příkaz ke zrušení z Managera“ jednou na úlohu (2.15) – ať se zrušení dozví z hlášení průběhu,
+    nebo z dotazu na stav úlohy (dřív se psal jen v první cestě, v logu pak u většiny zrušení chyběl)."""
+    with jobs_lock:
+        jd = active_jobs.get(job_id)
+        if not jd or jd.get("cancel_logged"):
+            return
+        jd["cancel_logged"] = True
+    log(wc.T('w_id_received_cancellation_command', job_id, st))
+    if st == "REVOKED" and reason:
+        log(wc.T('w_id_job_taken_over', job_id, reason))
+
+
 def check_job_status(job_id):
     if is_job_cancelled(job_id):
         return "CANCELLED"
@@ -1600,7 +1613,10 @@ def check_job_status(job_id):
             with jobs_lock:
                 if job_id in active_jobs:
                     active_jobs[job_id]["user_paused"] = bool(sd.get("is_paused", False))
-                    if st in ["CANCELLED", "REVOKED"]:
+            if st in ["CANCELLED", "REVOKED"]:
+                note_cancel_received(job_id, st, sd.get("reason"))
+                with jobs_lock:
+                    if job_id in active_jobs:
                         active_jobs[job_id]["cancelled"] = True
             return st
     except Exception:
@@ -1879,6 +1895,7 @@ def heartbeat_loop():
             break
         st_data = sample_telemetry()
         new_logs = log_buffer.drain(50) if log_buffer else []
+        logs_sent = not new_logs   # audit 2.14.0, nález 8: neodeslané řádky logu se vrátí do fronty
         with jobs_lock:
             snap = list(active_jobs.items())
         if not snap:
@@ -1893,6 +1910,7 @@ def heartbeat_loop():
                     json={"worker_name": WORKER_NAME, "version": CURRENT_VERSION, "telemetry": st_data, "log_lines": new_logs, "held_job_ids": get_held_job_ids(), "storage_ok": st_ok},
                     timeout=5
                 )
+                logs_sent = True
                 if rp.status_code == 200:
                     rd = rp.json()
                     if rd.get("cleanup_held_job_ids"):
@@ -1903,6 +1921,8 @@ def heartbeat_loop():
                         request_update_now()
                     if rd.get("gpu_retest") and gpu_probe is not None:
                         gpu_probe.request_retest()
+                    if gpu_probe is not None:
+                        gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
                     pm = rd.get("power_mode")
@@ -1912,8 +1932,9 @@ def heartbeat_loop():
                     rg = int(rd.get("binary_generation") or 0)
                     if rg:
                         check_and_apply_binary_generation(rg, True)
-            except Exception:
-                pass
+            except Exception as e:
+                if not logs_sent and log_buffer and wc.request_not_delivered(e):
+                    log_buffer.requeue(new_logs)
             continue
 
         for idx_s, (jid, jd) in enumerate(snap):
@@ -1943,6 +1964,8 @@ def heartbeat_loop():
                         "log_lines": new_logs if idx_s == 0 else []
                     }, timeout=5
                 )
+                if idx_s == 0:
+                    logs_sent = True
                 if r.status_code == 200:
                     rd = r.json()
                     if rd.get("ui_lang"):
@@ -1951,6 +1974,8 @@ def heartbeat_loop():
                         request_update_now()
                     if rd.get("gpu_retest") and gpu_probe is not None:
                         gpu_probe.request_retest()
+                    if gpu_probe is not None:
+                        gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
                     if (rd.get("power_mode") and rd.get("power_mode") != current_power_mode) or (rd.get("custom_cores") is not None and wc.normalize_custom_cores(rd.get("custom_cores"), get_effective_cpu_cores()) != current_custom_cores):
@@ -1958,15 +1983,14 @@ def heartbeat_loop():
                     jd["user_paused"] = bool(rd.get("is_paused", False))
                     st = rd.get("status")
                     if st in ["CANCELLED", "REVOKED"]:
-                        log(wc.T('w_id_received_cancellation_command', jid, st))
-                        if st == "REVOKED" and rd.get("reason"):
-                            log(wc.T('w_id_job_taken_over', jid, rd.get("reason")))
+                        note_cancel_received(jid, st, rd.get("reason"))
                         jd["cancelled"] = True
                         force_update_check = True
                         if jd.get("process"):
                             wc.kill_process_tree(jd["process"])
-            except Exception:
-                pass
+            except Exception as e:
+                if idx_s == 0 and not logs_sent and log_buffer and wc.request_not_delivered(e):
+                    log_buffer.requeue(new_logs)
 
 
 def cleanup_temp_dir(on_startup: bool = False):
@@ -4063,6 +4087,8 @@ def worker_loop():
                     request_update_now()
                 if d.get("gpu_retest") and gpu_probe is not None:
                     gpu_probe.request_retest()
+                if gpu_probe is not None:
+                    gpu_probe.set_qsv_low_power(d.get("qsv_low_power"))   # test grafiky jako úlohy (2.15)
                 if d.get("update_required") and time.time() >= update_blocked_until:
                     upd_pend = True
                     upd_target = str(d.get("target_version") or upd_target)

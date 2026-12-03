@@ -149,7 +149,7 @@ set "CLEAN_BAT=!TEMP!\hbw_uninstall_!RANDOM!!RANDOM!.cmd"
     echo chcp 65001 ^>nul 2^>^&1
     echo ping 127.0.0.1 -n 3 ^>nul
     echo cd /d "%%TEMP%%"
-    for %%F in (HBWorker.exe Uninstall_Worker.bat Start_Worker.bat README.txt LICENSE THIRD-PARTY-NOTICES.md VERSION update_worker.bat) do echo del /f /q "%%HBW_TARGET_DIR%%\%%F" ^>nul 2^>^&1
+    for %%F in (HBWorker.exe HBWorker.exe.old Uninstall_Worker.bat Start_Worker.bat README.txt LICENSE THIRD-PARTY-NOTICES.md VERSION update_worker.bat) do echo del /f /q "%%HBW_TARGET_DIR%%\%%F" ^>nul 2^>^&1
     echo if "%%HBW_HAS_APP%%"=="1" rmdir /s /q "%%HBW_TARGET_DIR%%\app" ^>nul 2^>^&1
     echo if "%%LEGACY_LAYOUT%%"=="1" ^(
     for %%F in (worker.pyw worker_core.py locales.js hbw.ico hbw-gradient.svg maseklab_codesign.cer config.json worker_config.json cluster_debug.log .worker_instance.json .worker_ipc_cmd.json worker.pyw.tmp worker_core.py.tmp locales.js.tmp VERSION.tmp worker.pyw.prev worker_core.py.prev locales.js.prev VERSION.prev update_attempt.json ota_ok.txt ota_pid.txt worker_identity.json manager_binding.json) do echo     del /f /q "%%HBW_TARGET_DIR%%\%%F" ^>nul 2^>^&1

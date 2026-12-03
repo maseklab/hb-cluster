@@ -62,7 +62,7 @@ NOT_PACKAGED = {
     "workers/VERSION": "kopie kořenového VERSION",
     "workers/config.json": "lokální vývojová konfigurace (není v gitu)",
     "workers/hbw.ico": "kopie static/hbw.ico pro spuštění workeru přímo z repozitáře",
-    "workers/hb_encoders.py": "katalog kodérů – zatím jen Manager a Linux obraz (Windows worker ho dostane s testem grafiky, 2.14)",
+    "workers/hb_encoders.py": "katalog kodérů – potřebuje ho jen Manager (test grafiky ve workerech se bez něj obejde)",
 }
 
 _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cache", "ota_stage"}

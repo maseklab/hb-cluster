@@ -1368,9 +1368,12 @@ createApp({
               if (!lanes || !lanes.length || !(entry.worker.hw_encoders || []).includes(enc)) continue;
               // „Rozlišení“ workeru platí jen pro procesor (2.14) – úloha pro grafiku v jakémkoli rozlišení zabere jeden slot grafiky
               const picked = pickEarliestSlots(lanes, 1);
+              // Pozastavený kodér (po selhání HandBrake) úlohy nebere, dokud pauza neskončí (audit 2.14.0, nález 9)
+              const encSt = (entry.worker.gpu?.encoders || []).find(x => x.id === enc);
+              const start = Math.max(picked.availAt, Number(encSt?.blocked_s || 0));
               const durW = estimateFullEncodeSec(j, entry.worker.worker_name);
-              const finishAt = picked.availAt + durW;
-              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt, durW, start: picked.availAt, w: entry.worker.worker_name };
+              const finishAt = start + durW;
+              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt, durW, start, w: entry.worker.worker_name };
             }
             if (best) {
               best.lanes[best.idx] = best.finishAt;

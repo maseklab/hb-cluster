@@ -3751,6 +3751,7 @@ class HandBrakeWorkerApp:
 
     def apply_window_geometry(self):
         h = 286
+        h += 26 * ((len(getattr(self, "gpu_tele_panes", None) or []) + 1) // 2)   # řádky vytížení grafik (2.15)
         if getattr(self, "url_setup_banner_visible", False):
             h += 58
         if self.options_visible:
@@ -4200,6 +4201,13 @@ class HandBrakeWorkerApp:
         self.ram_sys_rect = self.ram_bar_canvas.create_rectangle(0, 10, 0, 16, fill="#cbd5e1", outline="")
         self.ram_txt_lbl = tk.Label(ram_pane, text="HB: 0.00 GB | 0.0 / 0.0 GB", width=29, anchor=tk.E, font=("Consolas", 8, "bold"), bg="#0f172a", fg="#34d399")
         self.ram_txt_lbl.grid(row=0, column=2, sticky=tk.E)
+
+        # Vytížení grafik (2.15): pod CPU a RAM řádek pro každou grafiku – stejné pruhy jako u CPU (modře převody HB,
+        # šedě celá grafika). Řádky vzniknou, až GpuLoadMonitor grafiku změří (počítač bez grafiky je nemá).
+        self.tele_frame = tele_frame
+        self.cpu_pane, self.ram_pane = cpu_pane, ram_pane
+        self.gpu_tele_panes = []
+        self._gpu_tele_sig = None
 
         job_outer = tk.Frame(self.root, bg="#1e293b", padx=1, pady=1)
         job_outer.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
@@ -6230,7 +6238,7 @@ class HandBrakeWorkerApp:
             }
             self.telem_state["last_sample_ts"] = now_t
             self.telem_state["last_sample"] = st_out
-            self.update_telemetry_canvas_ui(cpu_tot_pct, cpu_hb_pct, ram_usd_gb, ram_tot_gb, ram_hb_gb)
+            self.update_telemetry_canvas_ui(cpu_tot_pct, cpu_hb_pct, ram_usd_gb, ram_tot_gb, ram_hb_gb, st_out.get("gpu"))
             self.refresh_tray_and_window_icon()
             return st_out
 
@@ -6251,13 +6259,87 @@ class HandBrakeWorkerApp:
         if changed:
             self.save_tray_prefs()
 
-    def update_telemetry_canvas_ui(self, cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb):
+    def _ensure_gpu_tele_panes(self, gpus):
+        """Řádky vytížení grafik v okně (2.15) podle změřených grafik – po dvou vedle sebe jako CPU a RAM. Přestaví se
+        jen při změně počtu nebo výrobců. Volá se v hlavním vlákně (z _draw)."""
+        sig = tuple(str(g.get("vendor") or "").lower() for g in gpus)
+        if sig == self._gpu_tele_sig:
+            return
+        rows_before = (len(self.gpu_tele_panes) + 1) // 2
+        self._gpu_tele_sig = sig
+        for p in self.gpu_tele_panes:
+            try:
+                p["pane"].destroy()
+            except Exception:
+                pass
+        self.gpu_tele_panes = []
+        same_vendor = len(set(sig)) < len(sig)   # dvě grafiky téhož výrobce → očíslovat
+        for i, ven in enumerate(sig):
+            lbl = {"nvidia": "NVIDIA", "intel": "Intel", "amd": "AMD"}.get(ven, "GPU")
+            if same_vendor:
+                lbl += f" {i + 1}"
+            col = i % 2
+            pane = ttk.Frame(self.tele_frame, style="Card.TFrame")
+            pane.grid(row=1 + i // 2, column=col, sticky=tk.EW, padx=(0, 8) if col == 0 else (8, 0), pady=(4, 0))
+            pane.columnconfigure(1, weight=1)
+            ttk.Label(pane, text=f"{lbl}:", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W)
+            cv = tk.Canvas(pane, width=190, height=16, bg="#090d16", highlightthickness=1, highlightbackground="#334155")
+            cv.grid(row=0, column=1, sticky=tk.EW, padx=(6, 8), pady=2)
+            hb_r = cv.create_rectangle(0, 0, 0, 8, fill="#0ea5e9", outline="")
+            sys_r = cv.create_rectangle(0, 10, 0, 16, fill="#cbd5e1", outline="")
+            # text stejně široký jako u CPU (vlevo) / RAM (vpravo), ať pruhy pod sebou končí stejně
+            txt = tk.Label(pane, text="", width=24 if col == 0 else 29, anchor=tk.E, font=("Consolas", 8, "bold"), bg="#0f172a", fg="#38bdf8")
+            txt.grid(row=0, column=2, sticky=tk.E)
+            self.gpu_tele_panes.append({"pane": pane, "cv": cv, "hb": hb_r, "sys": sys_r, "txt": txt})
+        # Popisky (CPU:, RAM:, NVIDIA: …) stejně široké, ať pruhy pod sebou začínají stejně (měří se ve skutečném písmu)
+        try:
+            panes = [self.cpu_pane, self.ram_pane] + [p["pane"] for p in self.gpu_tele_panes]
+            lbls = [w for pn in panes for w in pn.grid_slaves(row=0, column=0)]
+            lw = max(int(w.winfo_reqwidth()) for w in lbls) if (self.gpu_tele_panes and lbls) else 0
+            for pn in panes:
+                pn.columnconfigure(0, minsize=lw)
+        except Exception:
+            pass
+        if (len(self.gpu_tele_panes) + 1) // 2 != rows_before:
+            self.apply_window_geometry()   # okno o řádek vyšší / nižší, ať se tabulka úloh nezmenší
+
+    def _draw_gpu_tele(self, gpus, t_src):
+        """Vytížení grafik v okně (2.15): HB = převody workeru, Sys = celá grafika (nejvytíženější část, jako Správce
+        úloh). Hodnotu, kterou nejde změřit, ukáže jako „–“."""
+        gpus = [g for g in (gpus or []) if isinstance(g, dict)][:4]
+        self._ensure_gpu_tele_panes(gpus)
+
+        def _pct(v):
+            try:
+                return max(0.0, min(100.0, float(v))) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+        for g, p in zip(gpus, self.gpu_tele_panes):
+            util, hb = _pct(g.get("util")), _pct(g.get("hb"))
+            w_cv = max(160, p["cv"].winfo_width())
+            p["cv"].coords(p["hb"], 0, 0, 0 if (t_src == "system" or hb is None) else int(hb / 100.0 * w_cv), 8)
+            p["cv"].coords(p["sys"], 0, 10, 0 if (t_src == "hb" or util is None) else int(util / 100.0 * w_cv), 16)
+            hb_s = "–" if hb is None else f"{hb:.1f}%"
+            sys_s = "–" if util is None else f"{util:.1f}%"
+            if t_src == "hb":
+                txt = f"HB: {hb_s}"
+            elif t_src == "system":
+                txt = f"Sys: {sys_s}"
+            else:
+                txt = f"HB: {hb_s} | Sys: {sys_s}"
+            p["txt"].config(text=txt)
+
+    def update_telemetry_canvas_ui(self, cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb, gpus=None):
         def _draw():
             if not self.root.winfo_exists():
                 return
             t_src = getattr(self, "telemetry_source", "both")
             r_fmt = getattr(self, "ram_format", "gb_ratio")
             cpu_txt, ram_txt = wc.format_telemetry_labels(cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb, t_src, r_fmt)
+            try:
+                self._draw_gpu_tele(gpus, t_src)
+            except Exception:
+                pass
 
             w_cpu = max(160, self.cpu_bar_canvas.winfo_width())
             hb_w_cpu = 0 if t_src == "system" else int((min(100.0, cpu_hb) / 100.0) * w_cpu)
@@ -6432,6 +6514,20 @@ class HandBrakeWorkerApp:
                 except Exception:
                     pass
         self.cleanup_temp_dir(on_startup=True)
+        self.cleanup_stale_old_tools()
+
+    def cleanup_stale_old_tools(self):
+        """Smaže zbytky „*.old“ po výměně nástroje, který byl zrovna spuštěný (2.15). Hlavně HBWorker.exe: spouštěč
+        běží s workerem celou dobu, nová verze z Manageru se proto vymění přejmenováním staré na .old. Po novém
+        startu už .old nikdo nepoužívá; když ještě běží (starý spouštěč), smaže se při dalším startu."""
+        for p in (LOCAL_LAUNCHER_EXE, LOCAL_HB_EXE, LOCAL_FFMPEG_EXE, LOCAL_FFPROBE_EXE, LOCAL_MKVPROPEDIT_EXE,
+                  LOCAL_MKVMERGE_EXE, LOCAL_7Z_EXE, LOCAL_7Z_DLL):
+            old_p = p + ".old"
+            try:
+                if os.path.isfile(old_p):
+                    os.remove(old_p)
+            except OSError:
+                pass
 
     def held_jobs_upload_loop(self):
         last_slot_try = {}
@@ -7224,6 +7320,7 @@ class HandBrakeWorkerApp:
             new_logs = global_log_buffer.drain(50) if global_log_buffer else []
             with self.jobs_lock:
                 snap = list(self.active_jobs.items())
+            logs_sent = not new_logs   # audit 2.14.0, nález 8: neodeslané řádky logu se vrátí do fronty
             if not snap:
                 try:
                     if not self.is_storage_ok() and not self.is_http_relay_active():
@@ -7249,6 +7346,7 @@ class HandBrakeWorkerApp:
                         },
                         timeout=5
                     )
+                    logs_sent = True
                     if rp.status_code == 200:
                         self.set_connection_status(True, mark_checked=True)
                         rd = rp.json()
@@ -7278,6 +7376,7 @@ class HandBrakeWorkerApp:
                             self.request_update_now()
                         if rd.get("gpu_retest"):
                             self.gpu_probe.request_retest()
+                        self.gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                         if rd.get("update_required") and time.time() >= self.update_blocked_until:
                             self.force_update_check = True
                         if rd.get("is_enabled") is not None:
@@ -7332,8 +7431,9 @@ class HandBrakeWorkerApp:
                         rg = rd.get("binary_generation")
                         if rg:
                             check_and_apply_binary_generation(int(rg), True, log_fn=self.log)
-                except Exception:
-                    pass
+                except Exception as e:
+                    if not logs_sent and global_log_buffer and wc.request_not_delivered(e):
+                        global_log_buffer.requeue(new_logs)
                 continue
 
             for idx_s, (jid, jd) in enumerate(snap):
@@ -7369,6 +7469,8 @@ class HandBrakeWorkerApp:
                         },
                         timeout=5
                     )
+                    if idx_s == 0:
+                        logs_sent = True
                     if r.status_code == 200:
                         rd = r.json()
                         if rd.get("pending_windows_settings"):
@@ -7379,6 +7481,7 @@ class HandBrakeWorkerApp:
                             self.request_update_now()
                         if rd.get("gpu_retest"):
                             self.gpu_probe.request_retest()
+                        self.gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                         if rd.get("update_required") and time.time() >= self.update_blocked_until:
                             self.force_update_check = True
                         if rd.get("is_enabled") is not None:
@@ -7422,9 +7525,7 @@ class HandBrakeWorkerApp:
                                 self.refresh_tray_and_window_icon()
                         st = rd.get("status")
                         if st in ["CANCELLED", "REVOKED"]:
-                            self.log(wc.T('w_id_received_cancellation_command', jid, st))
-                            if st == "REVOKED" and rd.get("reason"):
-                                self.log(wc.T('w_id_job_taken_over', jid, rd.get("reason")))
+                            self.note_cancel_received(jid, st, rd.get("reason"))
                             jd["cancelled"] = True
                             self.force_update_check = True
                             if jd.get("process"):
@@ -7432,8 +7533,33 @@ class HandBrakeWorkerApp:
                                     wc.kill_process_tree(jd["process"], wait_s=2.0)
                                 except Exception:
                                     pass
-                except Exception:
-                    pass
+                except Exception as e:
+                    if idx_s == 0 and not logs_sent and global_log_buffer and wc.request_not_delivered(e):
+                        global_log_buffer.requeue(new_logs)
+
+    def flush_logs_now(self, timeout_s: float = 3.0):
+        """Před ukončením kvůli aktualizaci odešle zbylé řádky logu hned (audit 2.14.0, nález 8) – jinak by se řádky
+        z posledních sekund (nová verze, stahování, zkušební spuštění) nikdy neodeslaly. Nejvýš ~3 s, chyba nevadí."""
+        try:
+            lines = global_log_buffer.drain(250) if global_log_buffer else []
+            if lines:
+                api_request("POST", f"{self.config['server_url']}/api/workers/ping",
+                            json={"worker_name": self.config["worker_name"], "version": CURRENT_VERSION, "log_lines": lines},
+                            timeout=timeout_s, retries=1)
+        except Exception:
+            pass
+
+    def note_cancel_received(self, job_id, st, reason=None):
+        """Řádek „Přijat příkaz ke zrušení z Managera“ jednou na úlohu (2.15) – ať se zrušení dozví z hlášení průběhu,
+        nebo z dotazu na stav úlohy (dřív se psal jen v první cestě, v logu pak u většiny zrušení chyběl)."""
+        with self.jobs_lock:
+            jd = self.active_jobs.get(job_id)
+            if not jd or jd.get("cancel_logged"):
+                return
+            jd["cancel_logged"] = True
+        self.log(wc.T('w_id_received_cancellation_command', job_id, st))
+        if st == "REVOKED" and reason:
+            self.log(wc.T('w_id_job_taken_over', job_id, reason))
 
     def is_job_cancelled(self, job_id):
         with self.jobs_lock:
@@ -7817,6 +7943,7 @@ class HandBrakeWorkerApp:
                                     subprocess.Popen(["cmd.exe", "/c", bp], cwd=sd, creationflags=CREATE_NO_WINDOW)
                                     self.log(wc.T('w_both_files_worker_core'))
                                     self.is_running = False
+                                    self.flush_logs_now()
                                     os._exit(0)
                                 except Exception as e:
                                     self.log(f"Error starting update_worker.bat: {e}")
@@ -7896,6 +8023,7 @@ class HandBrakeWorkerApp:
                         self.request_update_now()
                     if d.get("gpu_retest"):
                         self.gpu_probe.request_retest()
+                    self.gpu_probe.set_qsv_low_power(d.get("qsv_low_power"))   # test grafiky jako úlohy (2.15)
                     if d.get("update_required") and time.time() >= self.update_blocked_until:
                         upd_pend = True
                         upd_target = str(d.get("target_version") or upd_target)
@@ -8022,7 +8150,10 @@ class HandBrakeWorkerApp:
                             if self.active_jobs[job_id].get("user_paused") != srv_p:
                                 self.active_jobs[job_id]["user_paused"] = srv_p
                                 pause_changed = True
-                        if st in ["CANCELLED", "REVOKED"]:
+                if st in ["CANCELLED", "REVOKED"]:
+                    self.note_cancel_received(job_id, st, sd.get("reason"))
+                    with self.jobs_lock:
+                        if job_id in self.active_jobs:
                             self.active_jobs[job_id]["cancelled"] = True
                 if pause_changed:
                     self._sync_job_suspend_state(job_id)
