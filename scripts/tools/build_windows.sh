@@ -8,6 +8,7 @@
 # Co vznikne v $OUT/bin:
 #   HandBrakeCLI.exe            – oficiální vydání HandBrake (GitHub), beze změny
 #   ffmpeg.exe, ffprobe.exe     – vlastní malé sestavení FFmpeg (LGPL), přeložené MinGW-w64, bez dalších DLL
+#                                 (zlib, bzip2 a GNU libiconv se přeloží ze zdrojů a jsou uvnitř .exe)
 #   mkvmerge.exe, mkvpropedit.exe – z oficiální přenosné verze MKVToolNix (mkvtoolnix.download), beze změny
 #   7z.exe, 7z.dll              – z oficiálního instalátoru 7-Zip (GitHub ip7z/7zip), beze změny
 # a $OUT/build-info.json. Spustit ani vyzkoušet se tu nedají (Linux) – zkouší je job na stroji s Windows.
@@ -22,7 +23,7 @@ JOBS="${JOBS:-$(nproc)}"
 ONLY=",${HBT_ONLY:-hb,ffmpeg,mkvtoolnix,7z},"
 WORK="${WORK:-/tmp/hbt-work-win}"
 DL="$WORK/dl"
-DEPS="$WORK/deps"                 # statické knihovny pro FFmpeg (bzip2)
+DEPS="$WORK/deps"                 # statické knihovny pro FFmpeg (zlib, bzip2, libiconv)
 BIN="$OUT/bin"
 LOGS="$OUT/logs"
 HOST="x86_64-w64-mingw32"
@@ -64,12 +65,12 @@ check_imports() {
 }
 
 mkdir -p "$DL" "$DEPS/include" "$DEPS/lib" "$BIN" "$LOGS"
-rm -rf "$WORK/src"; mkdir -p "$WORK/src"
+rm -rf "$WORK/src" "$WORK/ffmpeg-deps.txt"; mkdir -p "$WORK/src"
 
 group "Base packages ($SUITE)"
 apt-get update
 apt_install ca-certificates python3 xz-utils bzip2 unzip file make nasm pkg-config \
-  gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 libz-mingw-w64-dev win-iconv-mingw-w64-dev
+  gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 endgroup
 
 # 7-Zip pro Linux (statický 7zzs z téhož vydání) rozbalí instalátor 7-Zip i archiv MKVToolNix
@@ -119,25 +120,51 @@ fi
 # ------------------------------------------------------------------------------
 if want ffmpeg; then
   group "FFmpeg $FFMPEG_VERSION for Windows (LGPL, MinGW-w64, static)"
-  # bzip2 pro MinGW není v Debianu jako balíček -> malá statická knihovna ze zdrojů (stejný archiv, jaký používá
-  # HandBrake; je i v archivu zdrojů sady)
-  BZ_TAR="bzip2-1.0.8.tar.gz"
-  fetch "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs/$BZ_TAR" "$DL/$BZ_TAR" \
-    --mirror "https://sourceware.org/pub/bzip2/$BZ_TAR" \
-    --sha256 ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
-  mkdir -p "$WORK/src/bzip2"
-  tar -xzf "$DL/$BZ_TAR" -C "$WORK/src/bzip2" --strip-components=1
-  run_logged bzip2-make make -C "$WORK/src/bzip2" CC="$HOST-gcc" AR="$HOST-ar" RANLIB="$HOST-ranlib" \
+  # Knihovny pro FFmpeg (zlib, bzip2, GNU libiconv) Debian pro MinGW nemá (bookworm nemá ani win-iconv) -> malé statické
+  # knihovny ze zdrojů. Stejné archivy (a SHA-256), jaké při sestavení stahuje HandBrake (contrib/*/module.defs);
+  # zapíšou se do build-info.json a sources.py je přidá do archivu zdrojů sady.
+  DEP_LIST="$WORK/ffmpeg-deps.txt"
+  : > "$DEP_LIST"
+  dep() {   # dep NÁZEV-ARCHIVU SHA256 URL [ZRCADLO]
+    local name="$1" sha="$2" url="$3" mirror="${4:-}"
+    if [ -n "$mirror" ]; then
+      fetch "$url" "$DL/$name" --mirror "$mirror" --sha256 "$sha"
+    else
+      fetch "$url" "$DL/$name" --sha256 "$sha"
+    fi
+    printf '%s\t%s\t%s\n' "$name" "$sha" "$url" >> "$DEP_LIST"
+    rm -rf "$WORK/src/${name%%.tar.*}"
+    mkdir -p "$WORK/src/${name%%.tar.*}"
+    tar -xf "$DL/$name" -C "$WORK/src/${name%%.tar.*}" --strip-components=1
+  }
+  HBC="https://github.com/HandBrake/HandBrake-contribs/releases/download"
+  dep zlib-1.3.2.tar.gz bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16 \
+    "$HBC/contribs/zlib-1.3.2.tar.gz" "https://www.zlib.net/fossils/zlib-1.3.2.tar.gz"
+  run_logged zlib-make make -C "$WORK/src/zlib-1.3.2" -f win32/Makefile.gcc PREFIX="$HOST-" libz.a
+  cp "$WORK/src/zlib-1.3.2/libz.a" "$DEPS/lib/"
+  cp "$WORK/src/zlib-1.3.2/zlib.h" "$WORK/src/zlib-1.3.2/zconf.h" "$DEPS/include/"
+
+  dep bzip2-1.0.8.tar.gz ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 \
+    "$HBC/contribs/bzip2-1.0.8.tar.gz" "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz"
+  run_logged bzip2-make make -C "$WORK/src/bzip2-1.0.8" CC="$HOST-gcc" AR="$HOST-ar" RANLIB="$HOST-ranlib" \
     CFLAGS="-O2 -D_FILE_OFFSET_BITS=64" libbz2.a
-  cp "$WORK/src/bzip2/libbz2.a" "$DEPS/lib/"
-  cp "$WORK/src/bzip2/bzlib.h" "$DEPS/include/"
+  cp "$WORK/src/bzip2-1.0.8/libbz2.a" "$DEPS/lib/"
+  cp "$WORK/src/bzip2-1.0.8/bzlib.h" "$DEPS/include/"
+
+  dep libiconv-1.18.tar.gz 3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8 \
+    "$HBC/contribs2/libiconv-1.18.tar.gz" "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.18.tar.gz"
+  cd "$WORK/src/libiconv-1.18"
+  run_logged libiconv-configure ./configure --host="$HOST" --prefix="$DEPS" --enable-static --disable-shared --disable-nls
+  run_logged libiconv-make make -j"$JOBS"
+  run_logged libiconv-install make install
+  cd /
 
   FF_TAR="ffmpeg-$FFMPEG_VERSION.tar.xz"
   fetch "https://ffmpeg.org/releases/$FF_TAR" "$DL/$FF_TAR"
   mkdir -p "$WORK/src/ffmpeg"
   tar -xJf "$DL/$FF_TAR" -C "$WORK/src/ffmpeg" --strip-components=1
   cd "$WORK/src/ffmpeg"
-  # Stejné volby jako pro Linux (build_linux.sh); zlib a iconv (win-iconv) z balíčků MinGW v Debianu, staticky.
+  # Stejné volby jako pro Linux (build_linux.sh), knihovny z $DEPS staticky.
   # --extra-libs=-liconv: s --disable-autodetect hledá configure FFmpeg iconv jen v knihovně C (MinGW ho nemá) a -liconv
   # pak sám nepřidá – bez toho skončí linkování chybou „undefined reference to iconv_open“ (mpegts, titulky).
   run_logged ffmpeg-configure ./configure --target-os=mingw32 --arch=x86_64 --cross-prefix="$HOST-" \
@@ -151,14 +178,23 @@ if want ffmpeg; then
     expect_pe64 "$BIN/$t.exe"
     check_imports "$BIN/$t.exe"
   done
-  grep -q '^#define CONFIG_GPL 0' config.h || fail "FFmpeg for Windows is not an LGPL build"
+  for c in GPL ZLIB BZLIB ICONV; do
+    want_v=1; [ "$c" = "GPL" ] && want_v=0
+    grep -q "^#define CONFIG_$c $want_v\$" config.h || fail "FFmpeg for Windows: CONFIG_$c is not $want_v"
+  done
   cd /
   endgroup
 fi
 
 group "build-info.json"
 python3 - "$OUT/build-info.json" <<PY
-import json, subprocess, sys
+import json, os, subprocess, sys
+# knihovny přeložené do ffmpeg.exe / ffprobe.exe (název, sha256, adresa) – sources.py je přidá do archivu zdrojů
+deps = []
+if os.path.isfile("$WORK/ffmpeg-deps.txt"):
+    for ln in open("$WORK/ffmpeg-deps.txt", encoding="utf-8"):
+        name, sha, url = ln.rstrip("\n").split("\t")
+        deps.append({"name": name, "sha256": sha, "url": url})
 def first_line(cmd):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.splitlines()[0].strip()
@@ -171,6 +207,7 @@ info = {
     "versions": {"handbrake": "$HB_VERSION", "ffmpeg": "$FFMPEG_VERSION", "mkvtoolnix": "$MKVTOOLNIX_VERSION", "7zip": "$SEVENZIP_VERSION"},
     "compiler": first_line(["$HOST-gcc", "--version"]),
     "repackaged": ["HandBrakeCLI.exe", "mkvmerge.exe", "mkvpropedit.exe", "7z.exe", "7z.dll"],
+    "ffmpeg_deps": deps,
 }
 json.dump(info, open(sys.argv[1], "w", encoding="utf-8"), indent=2, sort_keys=True)
 print(json.dumps(info, indent=2))

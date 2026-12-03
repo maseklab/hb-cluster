@@ -85,8 +85,8 @@ def licenses_md(platform: str, versions: dict, tag: str, build: dict) -> str:
         lines += [
             f"| HandBrakeCLI.exe | {v['handbrake']} | GPL-2.0-only | official HandBrake release, unmodified |",
             f"| ffmpeg.exe, ffprobe.exe | {v['ffmpeg']} | LGPL-2.1-or-later | built from the FFmpeg release source with "
-            "MinGW-w64, no external libraries except zlib (Zlib license), bzip2 (bzip2 license) and win-iconv (public domain), "
-            "all linked statically |",
+            "MinGW-w64, no external libraries except zlib (Zlib license), bzip2 (bzip2 license) and GNU libiconv "
+            "(LGPL-2.1-or-later), all built from source and linked statically |",
             f"| mkvmerge.exe, mkvpropedit.exe | {v['mkvtoolnix']} | GPL-2.0 | official MKVToolNix portable release, unmodified |",
             f"| 7z.exe, 7z.dll | {v['7zip']} | LGPL-2.1-or-later with the unRAR restriction; parts BSD-3-Clause | "
             "official 7-Zip release, unmodified |",
@@ -118,8 +118,9 @@ def licenses_md(platform: str, versions: dict, tag: str, build: dict) -> str:
     lines += [
         "", "## Source code", "",
         f"The complete corresponding source code is published next to this archive in the same GitHub release "
-        f"(`{src}`): HandBrake with all libraries it downloads while building, FFmpeg, MKVToolNix, 7-Zip, staticx and the "
-        "Debian source packages of the bundled libraries. The build scripts are in the HB Cluster repository, folder "
+        f"(`{src}`): HandBrake with all libraries it downloads while building, FFmpeg (with the libraries built into "
+        "the Windows build), MKVToolNix, 7-Zip, staticx and the Debian source packages of the bundled libraries. "
+        "The build scripts are in the HB Cluster repository, folder "
         "`scripts/tools/` (https://github.com/maseklab/hb-cluster).", "",
     ]
     return "\n".join(lines)

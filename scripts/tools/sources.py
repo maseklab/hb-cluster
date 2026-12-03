@@ -10,8 +10,9 @@ Zdrojové kódy všeho, co sada nástrojů obsahuje (licence GPL / LGPL – zdro
       balíčků Debianu pocházejí (balíček + přesná verze). Běží v kontejneru sestavení (build_linux.sh).
 
   python3 sources.py collect --dest DIR --versions '{"handbrake": …}' --build-info build-info.json…
-      Stáhne zdroje: HandBrake (+ všechny knihovny, které si HandBrake při sestavení stahuje – contrib), FFmpeg,
-      MKVToolNix, 7-Zip, staticx a zdrojové balíčky Debianu ze seznamů v build-info.json (apt-get source).
+      Stáhne zdroje: HandBrake (+ všechny knihovny, které si HandBrake při sestavení stahuje – contrib), FFmpeg
+      (+ knihovny přeložené do FFmpeg pro Windows), MKVToolNix, 7-Zip, staticx a zdrojové balíčky Debianu ze seznamů
+      v build-info.json (apt-get source).
       Běží jako root v kontejneru debian:<suite> (kvůli apt). Na konec zapíše DIR/SOURCES.md.
 """
 import argparse
@@ -190,12 +191,14 @@ def cmd_collect(a) -> int:
 
     # staticx (jeho zavaděč je součástí každé zabalené binárky) a zdrojové balíčky Debianu (knihovny, které staticx
     # přibalil) – sjednoceně ze všech architektur podle build-info.json
-    pkgs, sx_vers = {}, set()
+    pkgs, sx_vers, ff_deps = {}, set(), {}
     for bi in a.build_info:
         with open(bi, encoding="utf-8") as f:
             info = json.load(f)
         if info.get("staticx"):
             sx_vers.add(info["staticx"])
+        for d in info.get("ffmpeg_deps") or []:     # knihovny přeložené do FFmpeg pro Windows (build_windows.sh)
+            ff_deps[d["name"]] = d
         for sp in ((info.get("debian_libs") or {}).get("source_packages") or []):
             pkgs[(sp["name"], sp["version"])] = True
     for sxv in sorted(sx_vers):
@@ -205,6 +208,9 @@ def cmd_collect(a) -> int:
         if not sd:
             raise RuntimeError(f"staticx {sxv}: no sdist on PyPI")
         get("staticx", sd[0]["url"], name=sd[0]["filename"], sha256=sd[0]["digests"]["sha256"])
+    for name in sorted(ff_deps):
+        d = ff_deps[name]
+        get("ffmpeg/windows-libs", d["url"], name=name, sha256=d["sha256"])
     deb_rows = []
     if pkgs:
         enable_deb_src()
