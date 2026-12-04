@@ -52,6 +52,32 @@ Worker uklízí jen své vlastní dočasné soubory. Když složka, kterou mu d�
 
 S namapovaným `docker.sock` se worker aktualizuje sám – stáhne nový obraz a znovu vytvoří svůj kontejner. Bez něj aktualizujte ručně: `docker compose pull && docker compose up -d`.
 
+### Grafika (beta)
+
+Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC) nebo **Intel** (Quick Sync). Ve **Workery → +** → *Linux* zvolte *Grafika pro převody* a Manager doplní do compose správné řádky:
+
+- **Intel** – kontejner dostane zařízení grafiky. Obraz workeru obsahuje ovladač Intel media a runtime oneVPL, které HandBrake potřebuje. Nejnovější grafiky Intel (Arc, Core Ultra) mohou potřebovat novější ovladač, než má obraz.
+  ```yaml
+      devices:
+        - /dev/dri:/dev/dri
+      cap_add:                  # volitelné: celkové vytížení grafiky Intel na kartě workeru (jádro 5.8+)
+        - PERFMON
+  ```
+- **NVIDIA** – nejdřív na počítač nainstalujte ovladač NVIDIA a [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), pak:
+  ```yaml
+      deploy:
+        resources:
+          reservations:
+            devices:
+              - driver: nvidia
+                count: all
+                capabilities: [gpu]
+  ```
+  U `docker run` je to `--gpus all`. Obraz workeru si říká o video část ovladače (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) – v compose ji nepřepisujte.
+- **AMD** – na Linuxu HandBrake kóduje na AMD jen přes AMF z proprietárního ovladače AMD, který v obrazu workeru není. Zvolte *Žádná*: worker převádí na procesoru a jeho karta i tak ukazuje vytížení grafiky AMD.
+
+Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Když má počítač grafiku, kterou kontejner nemůže použít, karta napíše, co doplnit. ARM workery převádějí jen na procesoru.
+
 ## ARM (arm64) – beta
 
 Manager i Linux worker běží také na **64bitovém ARM** (arm64 / aarch64) – například na Raspberry Pi 4 / 5 s 64bitovým systémem nebo na ARM NAS. Obrazy jsou stejné (`ghcr.io/maseklab/hb-manager`, `ghcr.io/maseklab/hb-worker`, stejné značky); Docker si sám vybere ten správný, compose zůstává stejný. ARM a x86 workery jde v jednom clusteru kombinovat.

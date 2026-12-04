@@ -1700,6 +1700,7 @@ Core UI Architecture:
                   <span class="font-semibold text-slate-200 min-w-0" :title="g.tip || ''">{{ gpuModelShort(g) }}</span>
                   <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help shrink-0">{{ t('wrk_gpu_no_access') }}</span>
                 </div>
+                <div v-if="workerGpuNoAccessHint(w, g)" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" class="text-[11px] text-amber-200 leading-snug" data-gpu-hint>{{ workerGpuNoAccessHint(w, g) }}</div>
                 <!-- VYTÍŽENÍ GRAFIKY A JEJÍ PAMĚTI: stejně jako CPU a RAM v části Procesor (šedě celá grafika, modře převody HB) -->
                 <template v-for="gl in [w.is_online ? gpuGroupLoad(w, g.key) : null]" :key="'gl-' + g.key">
                   <div v-if="gl" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] font-mono tabular-nums">
@@ -3484,6 +3485,26 @@ Core UI Architecture:
           </div>
         </div>
 
+        <div class="space-y-1.5" data-lin-gpu>
+          <div class="font-bold text-slate-300">{{ t('add_wrk_lin_gpu_lbl') }}</div>
+          <div class="grid grid-cols-3 gap-2">
+            <button v-for="opt in ['none', 'intel', 'nvidia']" :key="'lgpu-' + opt" type="button" @click="addWorkerModal.linGpu = opt" :data-gpu-opt="opt"
+                    :class="addWorkerModal.linGpu === opt ? 'bg-emerald-950/70 border-emerald-500 text-white ring-1 ring-emerald-500/60' : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'"
+                    class="border rounded-xl p-2 text-left transition cursor-pointer">
+              <div class="font-black text-xs flex items-center gap-1.5" :class="addWorkerModal.linGpu === opt ? 'text-emerald-300' : 'text-slate-200'">
+                <span>{{ t('add_wrk_lin_gpu_' + opt) }}</span>
+              </div>
+              <div class="text-[10px] text-slate-400 mt-0.5 leading-snug">{{ t('add_wrk_lin_gpu_' + opt + '_sub') }}</div>
+            </button>
+          </div>
+          <label v-if="addWorkerModal.linGpu === 'intel'" class="flex items-start gap-2 cursor-pointer pt-1">
+            <input type="checkbox" v-model="addWorkerModal.linGpuPerfmon" class="w-4 h-4 mt-0.5 rounded bg-slate-950 border-slate-600 text-emerald-500 cursor-pointer">
+            <span><span class="font-bold text-slate-200">{{ t('add_wrk_lin_gpu_perfmon') }}</span>
+              <span class="block text-[11px] text-slate-400">{{ t('add_wrk_lin_gpu_perfmon_sub') }}</span></span>
+          </label>
+          <div v-if="addWorkerModal.linGpu === 'nvidia'" class="text-[11px] text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
+        </div>
+
         <button type="button" role="switch" :aria-checked="Boolean(addWorkerModal.linMountDockerSock)" @click="addWorkerModal.linMountDockerSock = !addWorkerModal.linMountDockerSock" class="w-full text-left hb-well p-3.5 flex items-start gap-3 cursor-pointer border-emerald-900/60">
           <div :class="addWorkerModal.linMountDockerSock ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="addWorkerModal.linMountDockerSock ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
           <div>
@@ -3850,6 +3871,16 @@ Core UI Architecture:
             <label class="block text-slate-300 mb-1 font-semibold">{{ t('add_wrk_data_dir_lbl') }}</label>
             <input type="text" v-model="addWorkerModal.linDataDir" :placeholder="addWorkerModal.linDeployMode === 'compose' ? './data' : linuxAutoDataDir(addWorkerModal.linWorkerName)" class="w-full hb-field font-mono">
             <div class="text-[10px] text-slate-400 mt-1">{{ addWorkerModal.linDeployMode === 'portainer' ? t('add_wrk_data_dir_portainer_hint') : (addWorkerModal.linDeployMode === 'compose' ? t('add_wrk_data_dir_compose_hint') : t('add_wrk_data_dir_hint')) }}</div>
+          </div>
+
+          <div class="space-y-1" data-onb-lin-gpu>
+            <label class="block text-slate-300 font-semibold">{{ t('add_wrk_lin_gpu_lbl') }}</label>
+            <div class="grid grid-cols-3 gap-2">
+              <button v-for="opt in ['none', 'intel', 'nvidia']" :key="'olgpu-' + opt" type="button" @click="addWorkerModal.linGpu = opt"
+                      :class="addWorkerModal.linGpu === opt ? 'bg-emerald-950/70 border-emerald-500 text-emerald-300 ring-1 ring-emerald-500/60' : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'"
+                      class="border rounded-xl px-2 py-1.5 text-xs font-black transition cursor-pointer">{{ t('add_wrk_lin_gpu_' + opt) }}</button>
+            </div>
+            <div class="text-[10px] text-slate-400">{{ t('add_wrk_lin_gpu_' + addWorkerModal.linGpu + '_sub') }}</div>
           </div>
 
           <template v-if="addWorkerModal.linDeployMode !== 'cli'">

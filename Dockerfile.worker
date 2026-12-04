@@ -3,7 +3,7 @@ FROM python:3.11-slim-bookworm
 LABEL org.opencontainers.image.title="HB Cluster Linux Worker"
 LABEL org.opencontainers.image.description="HB Cluster Dedicated Headless Linux Video Encoding Worker"
 LABEL org.opencontainers.image.source="https://github.com/maseklab/hb-cluster"
-LABEL org.opencontainers.image.version="2.15.0-dev.9"
+LABEL org.opencontainers.image.version="2.15.0-dev.10"
 LABEL com.centurylinklabs.watchtower.enable="false"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -15,10 +15,22 @@ WORKDIR /app
 
 # Nástroje (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip) obraz nemá: dává je Manager ze sady nástrojů (2.15),
 # stažené z vydání tools-… na GitHubu – všechny workery tak převádějí stejnými verzemi.
+# Grafika (2.15, jen amd64): Intel Quick Sync potřebuje ovladač Intel media (kódování umí jen balíček non-free)
+# a runtime oneVPL; HandBrakeCLI ze sady si je načte za běhu. Ovladač NVIDIA do kontejneru dodá NVIDIA Container
+# Toolkit z hostitele – NVIDIA_DRIVER_CAPABILITIES říká, že kromě výpočtů potřebujeme i video (NVENC / NVDEC).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends intel-media-va-driver-non-free libmfx-gen1.2 \
+        && test -f /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so \
+        && test -e /usr/lib/x86_64-linux-gnu/libmfx-gen.so.1.2; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
+
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 COPY requirements-worker.txt /app/requirements-worker.txt
 RUN pip install --no-cache-dir -r /app/requirements-worker.txt

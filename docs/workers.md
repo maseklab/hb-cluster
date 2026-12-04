@@ -52,6 +52,32 @@ The worker cleans up only its own temporary files. If a folder you give it as Te
 
 With `docker.sock` mounted, the worker updates itself by pulling its new image and recreating its own container. Without it, update manually: `docker compose pull && docker compose up -d`.
 
+### Graphics card (beta)
+
+A Linux worker on an x86-64 computer can encode on an **NVIDIA** (NVENC) or **Intel** (Quick Sync) graphics card. In **Workers → +** → *Linux* choose *Graphics card for encoding* and the Manager adds the right lines to the compose:
+
+- **Intel** – the container gets the graphics device. The worker image contains the Intel media driver and the oneVPL runtime that HandBrake needs. The newest Intel graphics (Arc, Core Ultra) may need a newer driver than the image has.
+  ```yaml
+      devices:
+        - /dev/dri:/dev/dri
+      cap_add:                  # optional: total load of the Intel graphics on the worker card (Linux 5.8+)
+        - PERFMON
+  ```
+- **NVIDIA** – first install the NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the computer, then:
+  ```yaml
+      deploy:
+        resources:
+          reservations:
+            devices:
+              - driver: nvidia
+                count: all
+                capabilities: [gpu]
+  ```
+  With `docker run` it is `--gpus all`. The worker image asks for the video part of the driver (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) – do not override it in the compose.
+- **AMD** – under Linux HandBrake encodes on AMD only with AMF from the proprietary AMD driver, which is not in the worker image. Choose *None*: the worker encodes on the CPU and its card still shows the load of the AMD graphics.
+
+After the start the worker tests its graphics card encoders – see the *Graphics* part of the worker card. When the computer has a graphics card that the container cannot use, the card says what to add. ARM workers encode on the CPU only.
+
 ## ARM (arm64) – beta
 
 The Manager and the Linux worker also run on **64-bit ARM** (arm64 / aarch64) – for example a Raspberry Pi 4 / 5 with a 64-bit system or an ARM NAS. The images are the same (`ghcr.io/maseklab/hb-manager`, `ghcr.io/maseklab/hb-worker`, same tags); Docker picks the right one by itself, so the compose stays the same. ARM and x86 workers can be mixed in one cluster.

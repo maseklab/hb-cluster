@@ -7814,14 +7814,16 @@ def _detect_gpu_devices_windows():
 
 
 def _detect_gpu_devices_linux(sys_drm: str = "/sys/class/drm", dev_dri: str = "/dev/dri"):
-    """Grafiky z /sys (vidí i ty, které kontejner nemá předané) + přístup: /dev/dri/renderD* nebo /dev/nvidia*."""
-    if not os.path.isdir(sys_drm):
-        return None
+    """Grafiky z /sys (vidí i ty, které kontejner nemá předané) + přístup: /dev/dri/renderD* nebo /dev/nvidia*.
+    NVIDIA navíc z nvidia-smi (WSL 2: grafika v /sys není, nvidia-smi do kontejneru dodá NVIDIA Container Toolkit)."""
     devs, seen = [], set()
-    try:
-        cards = sorted(n for n in os.listdir(sys_drm) if re.match(r"^card\d+$", n))
-    except Exception:
-        return None
+    have_sys = os.path.isdir(sys_drm)
+    cards = []
+    if have_sys:
+        try:
+            cards = sorted(n for n in os.listdir(sys_drm) if re.match(r"^card\d+$", n))
+        except Exception:
+            have_sys = False
     for card in cards:
         dpath = os.path.join(sys_drm, card, "device")
         ven = _read_small(os.path.join(dpath, "vendor")).lower().replace("0x", "")
@@ -7864,6 +7866,8 @@ def _detect_gpu_devices_linux(sys_drm: str = "/sys/class/drm", dev_dri: str = "/
                                  "access": True, "pci": bus})
         except Exception:
             pass
+    if not have_sys and not devs:
+        return None     # bez /sys a bez nvidia-smi nejde poznat, jestli grafika je
     return devs
 
 
@@ -8231,7 +8235,7 @@ class GpuProbe:
 # Windows: čítače výkonu „GPU Engine“ (stejné jako Správce úloh: vytížení = nejvytíženější část grafiky,
 # např. 3D nebo kodér videa), názvy grafik přes DXGI v samostatném procesu (chyba ho nesloží celý worker).
 # Linux: NVIDIA nvidia-smi, AMD /sys …/gpu_busy_percent; podíl převodů HB z /proc/<pid>/fdinfo (Intel, AMD).
-# Intel na Linuxu celkové vytížení bez zvláštních oprávnění kontejneru neukáže → jen podíl HB.
+# Intel na Linuxu: celkové vytížení z čítačů i915 (perf) jen s oprávněním PERFMON (cap_add, 2.15) – jinak jen podíl HB.
 GPU_LOAD_INTERVAL_S = 4.0
 GPU_LOAD_STALE_S = 30.0
 GPU_WIN_ADAPTERS_REFRESH_S = 1800
@@ -8438,6 +8442,128 @@ def gpu_load_from_pdh(engines, memory, adapters, hb_pids) -> list:
     return out
 
 
+# Intel na Linuxu – celkové vytížení grafiky z čítačů i915 (PMU v jádře, stejné jako intel_gpu_top): čas, kdy byla
+# zaneprázdněná každá část grafiky (3D, video, video enhance…). Systémové čítače smí kontejner číst jen s oprávněním
+# PERFMON (compose: cap_add: [PERFMON], jádro 5.8+); bez něj perf_event_open selže a karta ukáže jen podíl převodů HB.
+I915_PMU_RETRY_S = 600
+_PERF_EVENT_OPEN_NR = {"x86_64": 298, "aarch64": 241}
+
+
+class _PerfEventAttr(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("size", ctypes.c_uint32), ("config", ctypes.c_uint64),
+                ("sample_period", ctypes.c_uint64), ("sample_type", ctypes.c_uint64), ("read_format", ctypes.c_uint64),
+                ("flags", ctypes.c_uint64), ("wakeup_events", ctypes.c_uint32), ("bp_type", ctypes.c_uint32),
+                ("config1", ctypes.c_uint64), ("config2", ctypes.c_uint64)]
+
+
+def perf_open_counter(pmu_type: int, config: int, cpu: int) -> int:
+    """Otevře systémový čítač (pid -1, daný procesor) – vrátí fd, jinak OSError (bez oprávnění EACCES / EPERM)."""
+    nr = _PERF_EVENT_OPEN_NR.get(os.uname().machine)
+    if nr is None:
+        raise OSError(errno.ENOSYS, "perf_event_open: unsupported architecture")
+    libc = ctypes.CDLL(None, use_errno=True)
+    attr = _PerfEventAttr()
+    attr.type, attr.size, attr.config = int(pmu_type), ctypes.sizeof(_PerfEventAttr), int(config)
+    fd = libc.syscall(nr, ctypes.byref(attr), ctypes.c_int(-1), ctypes.c_int(int(cpu)), ctypes.c_int(-1), ctypes.c_ulong(0))
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return fd
+
+
+def perf_read_counter(fd: int) -> int:
+    data = os.read(fd, 8)
+    if len(data) != 8:
+        raise OSError(errno.EIO, "short read")
+    return struct.unpack("=Q", data)[0]
+
+
+class IntelPmuLoad:
+    """Celkové vytížení grafiky Intel (i915) z čítačů perf: util(pci) → % (nejvytíženější část grafiky), None = nejde
+    (bez oprávnění PERFMON, jiný ovladač než i915, první vzorek). Nepovedené otevření se zkusí znovu za 10 minut."""
+
+    def __init__(self, sys_root: str = "/sys", open_fn=None, read_fn=None, close_fn=None, clock=None):
+        self.sys_root = sys_root
+        self.open_fn = open_fn or perf_open_counter
+        self.read_fn = read_fn or perf_read_counter
+        self.close_fn = close_fn or os.close
+        self.clock = clock or time.monotonic_ns
+        self._fds = {}       # pci → [(část grafiky, fd)]
+        self._failed = {}    # pci → kdy selhalo otevření (ns)
+        self._prev = {}      # (pci, část) → (ns zaneprázdnění, čas)
+        self.last_error = {}
+
+    def _pmu_dir(self, pci: str) -> str:
+        # Integrovaná grafika (přesně 0000:00:02.0) má PMU „i915“, ostatní „i915_0000_03_00.0“ (jádro nahradí dvojtečky)
+        name = "i915" if pci == "0000:00:02.0" else "i915_" + pci.replace(":", "_")
+        return os.path.join(self.sys_root, "bus", "event_source", "devices", name)
+
+    def _open(self, pci: str) -> list:
+        d = self._pmu_dir(pci)
+        typ = int(_read_small(os.path.join(d, "type")))
+        cpu = int(re.split(r"[,-]", _read_small(os.path.join(d, "cpumask")) or "0")[0] or 0)
+        fds = []
+        try:
+            for f in sorted(os.listdir(os.path.join(d, "events"))):
+                if not f.endswith("-busy"):          # rcs0-busy, vcs0-busy, vecs0-busy… (ne .unit / .scale)
+                    continue
+                m = re.search(r"config=(0x[0-9a-fA-F]+|\d+)", _read_small(os.path.join(d, "events", f)))
+                if m:
+                    fds.append((f[:-5], self.open_fn(typ, int(m.group(1), 0), cpu)))
+        except Exception:
+            for _, fd in fds:
+                try:
+                    self.close_fn(fd)
+                except Exception:
+                    pass
+            raise
+        if not fds:
+            raise OSError(errno.ENOENT, "no i915 busy counters")
+        return fds
+
+    def util(self, pci: str):
+        pci = str(pci or "").lower()
+        if not pci:
+            return None
+        now = self.clock()
+        if pci not in self._fds:
+            t = self._failed.get(pci)
+            if t is not None and now - t < I915_PMU_RETRY_S * 1_000_000_000:
+                return None
+            try:
+                self._fds[pci] = self._open(pci)
+                self._failed.pop(pci, None)
+            except Exception as e:
+                self._failed[pci] = now
+                self.last_error[pci] = str(e)[:120]
+                return None
+        best = None
+        for eng, fd in list(self._fds[pci]):
+            try:
+                ns = self.read_fn(fd)
+            except Exception as e:
+                self.close(pci)
+                self._failed[pci] = now
+                self.last_error[pci] = str(e)[:120]
+                return None
+            prev = self._prev.get((pci, eng))
+            self._prev[(pci, eng)] = (ns, now)
+            if prev and now > prev[1] and ns >= prev[0]:
+                pct = (ns - prev[0]) / (now - prev[1]) * 100.0
+                best = pct if best is None else max(best, pct)
+        return None if best is None else round(min(100.0, max(0.0, best)), 1)
+
+    def close(self, pci: str = None):
+        for k in ([pci] if pci else list(self._fds)):
+            for _, fd in self._fds.pop(k, []) or []:
+                try:
+                    self.close_fn(fd)
+                except Exception:
+                    pass
+            for key in [x for x in self._prev if x[0] == k]:
+                self._prev.pop(key, None)
+
+
 def read_drm_fdinfo(pids, proc_root: str = "/proc") -> dict:
     """Čítače práce grafiky od procesů (Linux DRM fdinfo): {(pdev, client): {"ns": {část: ns}, "cap": {…}, "cyc": {…}, "tot": {…}}}.
     i915 / amdgpu hlásí ns na část grafiky (render, video, enc…), xe počítá cykly."""
@@ -8499,6 +8625,7 @@ class GpuLoadMonitor:
         self._win_adapters, self._win_adapters_ts = None, 0.0
         self._fd_prev = {}
         self._smi_fields = None
+        self._intel_pmu = IntelPmuLoad(sys_root=sys_root) if os.name != "nt" else None
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -8638,6 +8765,10 @@ class GpuLoadMonitor:
                     ent["mem_total_gb"] = round(int(vt) / 1024 ** 3, 1)
                     if vu.isdigit():
                         ent["mem_used_gb"] = round(int(vu) / 1024 ** 3, 2)
+            elif vend == "intel" and pci and d.get("access") and self._intel_pmu is not None:
+                u = self._intel_pmu.util(pci)   # jen s oprávněním PERFMON, jinak None
+                if u is not None:
+                    ent["util"] = u
             if vend in ("intel", "amd") and pci:
                 if pci in hb_fd:
                     ent["hb"] = hb_fd[pci]

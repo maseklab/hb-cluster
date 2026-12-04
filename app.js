@@ -381,7 +381,10 @@ createApp({
         linOutputsDir: '/mnt/nas/outputs',
         linUseCustomTemp: false,
         linTempDir: '/mnt/nvme/hb_temp',
-        linMountDockerSock: true
+        linMountDockerSock: true,
+        // Grafika pro převody (2.15, část B): none | intel (předá /dev/dri – Intel Quick Sync, u AMD jen vytížení) | nvidia
+        linGpu: 'none',
+        linGpuPerfmon: false        // celkové vytížení Intelu (cap_add PERFMON), jen u intel
       },
       smbModal: {
         open: false,
@@ -1391,6 +1394,7 @@ createApp({
       const sockLine = m.linMountDockerSock
         ? `\n      - /var/run/docker.sock:/var/run/docker.sock           # ${cs ? 'Automatické GHCR aktualizace z webu Managera' : 'Automatic GHCR self-updates triggered from Manager UI'}`
         : `\n      # - /var/run/docker.sock:/var/run/docker.sock         # ${cs ? 'VOLITELNÉ: Povolí automatické GHCR aktualizace kontejneru z Managera' : 'OPTIONAL: Enables automatic GHCR container self-updates from Manager'}`;
+      const gpuLines = this.linuxGpuComposeLines(m, cs);
       return [
         `services:`,
         `  hb-worker-${wName.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}:`,
@@ -1406,6 +1410,7 @@ createApp({
         volOutLine,
         volDataLine,
         `${volTmpLine}${sockLine}`,
+        ...gpuLines,
         `    labels:`,
         `      - "com.centurylinklabs.watchtower.enable=false"       # ${cs ? 'Aktualizace řídí HB Manager (zabraňuje kolizi s Watchtower)' : 'Managed by HB Manager (prevents Watchtower collisions)'}`
       ].join('\n');
@@ -1435,6 +1440,12 @@ createApp({
       parts.push(`-v "${inDir}:/inputs:ro"`, `-v "${outDir}:/outputs"`);
       if (m.linMountDockerSock) {
         parts.push(`-v /var/run/docker.sock:/var/run/docker.sock`);
+      }
+      if (m.linGpu === 'intel') {
+        parts.push(`--device /dev/dri:/dev/dri`);
+        if (m.linGpuPerfmon) parts.push(`--cap-add PERFMON`);
+      } else if (m.linGpu === 'nvidia') {
+        parts.push(`--gpus all`);
       }
       parts.push(`--label "com.centurylinklabs.watchtower.enable=false"`, workerImage);
       return parts.join(' ');
@@ -2651,6 +2662,40 @@ createApp({
       }
       return groups.map(x => ({ ...x, name: x.names.join(' + '), tip: x.tips.join('\n') }));
     },
+    // Řádky compose pro grafiku v Linux workeru (okno Přidat worker). Intel: zařízení /dev/dri (root v kontejneru
+    // k němu má přístup bez group_add); PERFMON = celkové vytížení Intelu z čítačů i915. NVIDIA: rezervace zařízení –
+    // ovladač dodá NVIDIA Container Toolkit, video část (NVENC) zapíná NVIDIA_DRIVER_CAPABILITIES v obrazu workeru.
+    linuxGpuComposeLines(m, cs) {
+      if (m?.linGpu === 'intel') {
+        const out = [
+          `    devices:`,
+          `      - /dev/dri:/dev/dri                                   # ${cs ? 'Grafika Intel (Quick Sync)' : 'Intel graphics (Quick Sync)'}`
+        ];
+        if (m.linGpuPerfmon) {
+          out.push(`    cap_add:`,
+                   `      - PERFMON                                             # ${cs ? 'Celkové vytížení grafiky Intel (bez toho jen převody HB)' : 'Total load of the Intel graphics (otherwise HB encodes only)'}`);
+        }
+        return out;
+      }
+      if (m?.linGpu === 'nvidia') {
+        return [
+          `    deploy:`,
+          `      resources:`,
+          `        reservations:`,
+          `          devices:`,
+          `            - driver: nvidia                                # ${cs ? 'Grafika NVIDIA (NVENC) – na počítači musí být NVIDIA Container Toolkit' : 'NVIDIA graphics (NVENC) – needs the NVIDIA Container Toolkit on the computer'}`,
+          `              count: all`,
+          `              capabilities: [gpu]`
+        ];
+      }
+      return [];
+    },
+    // Linux worker: grafika je v počítači, ale kontejner k ní nemá přístup – co doplnit do compose (podle výrobce)
+    workerGpuNoAccessHint(w, g) {
+      if (!g?.noAccess || w?.is_windows !== false) return '';
+      if (g.key === 'nvidia') return this.t('wrk_gpu_no_access_lin_nvidia');
+      return g.key === 'intel' ? this.t('wrk_gpu_no_access_lin_dri') : '';    // AMD na Linuxu převádět neumí – /dev/dri by nic nepřidal
+    },
     workerGpuStatus(w) {
       const g = w?.gpu;
       if (!g) return null;
@@ -2663,8 +2708,16 @@ createApp({
       }
       if (g.state === 'waiting') return { text: this.t('wrk_gpu_st_waiting'), cls: 'text-sky-300' };
       if (g.state === 'pending' && !(g.encoders || []).length) return { text: this.t('wrk_gpu_st_pending'), cls: 'text-slate-400' };
-      // Linux worker na grafice zatím nepřevádí – není to chyba, jen informace (Windows bez kodérů = skutečný problém)
-      if (g.state === 'no_encoders' && w.is_windows === false) return { text: this.t('wrk_gpu_linux_soon'), cls: 'text-slate-400' };
+      // Linux worker bez kodérů grafiky (2.15, část B): jen AMD (předaná i nepředaná) → HandBrake na Linuxu kóduje na AMD
+      // jen přes AMF z ovladače AMD (v kontejneru není) – informace, ne chyba; Intel / NVIDIA bez přístupu vysvětlí poznámka u nich
+      if (g.state === 'no_encoders' && w.is_windows === false) {
+        const devs = g.devices || [];
+        const usable = devs.filter(d => d.access !== false);
+        const amdOnly = list => list.length && list.every(d => d.vendor === 'amd');
+        if (amdOnly(devs) || amdOnly(usable)) return { text: this.t('wrk_gpu_st_lin_amd'), cls: 'text-slate-400' };
+        if (devs.length && !usable.length) return null;
+        return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip_lin'), cls: 'text-amber-300' };
+      }
       if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300' };
       if (g.state === 'no_hb') return { text: this.t('wrk_gpu_st_no_hb'), cls: 'text-amber-300' };
       if (g.state === 'error') return { text: this.t('wrk_gpu_st_error', g.why || '?'), cls: 'text-amber-300' };
@@ -5018,6 +5071,8 @@ createApp({
       this.addWorkerModal.linOutputsDir = s.linux_default_outputs_dir || '/mnt/nas/outputs';
       this.addWorkerModal.linUseCustomTemp = false;
       this.addWorkerModal.linTempDir = s.linux_default_temp_dir || '/mnt/nvme/hb_temp';
+      this.addWorkerModal.linGpu = 'none';          // grafika se volí pro každý počítač zvlášť
+      this.addWorkerModal.linGpuPerfmon = false;
       this.addWorkerModal.open = true;
       this.pushModalHistory();
     },
