@@ -3533,32 +3533,37 @@ Core UI Architecture:
           </div>
         </div>
 
+        <!-- GRAFIKA PRO PŘEVODY (2.15.0-dev.12: Intel a NVIDIA jdou zapnout zároveň – počítač s oběma grafikami; Žádná obě vypne) -->
         <div class="space-y-1.5" data-lin-gpu>
           <div class="font-bold text-slate-300">{{ t('add_wrk_lin_gpu_lbl') }}</div>
+          <div class="text-[11px] text-slate-400" data-gpu-multi>{{ t('add_wrk_lin_gpu_multi') }}</div>
           <div class="grid grid-cols-3 gap-2">
-            <button v-for="opt in ['none', 'intel', 'nvidia']" :key="'lgpu-' + opt" type="button" @click="addWorkerModal.linGpu = opt" :data-gpu-opt="opt"
-                    :class="addWorkerModal.linGpu === opt ? 'bg-emerald-950/70 border-emerald-500 text-white ring-1 ring-emerald-500/60' : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'"
+            <button v-for="opt in ['none', 'intel', 'nvidia']" :key="'lgpu-' + opt" type="button" @click="toggleLinGpu(addWorkerModal, opt)" :data-gpu-opt="opt"
+                    :aria-pressed="linGpuOn(addWorkerModal, opt) ? 'true' : 'false'"
+                    :class="linGpuOn(addWorkerModal, opt) ? 'bg-emerald-950/70 border-emerald-500 text-white ring-1 ring-emerald-500/60' : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'"
                     class="border rounded-xl p-2 text-left transition cursor-pointer">
-              <div class="font-black text-xs flex items-center gap-1.5" :class="addWorkerModal.linGpu === opt ? 'text-emerald-300' : 'text-slate-200'">
+              <div class="font-black text-xs flex items-center gap-1.5" :class="linGpuOn(addWorkerModal, opt) ? 'text-emerald-300' : 'text-slate-200'">
                 <span>{{ t('add_wrk_lin_gpu_' + opt) }}</span>
               </div>
               <div class="text-[10px] text-slate-400 mt-0.5 leading-snug">{{ t('add_wrk_lin_gpu_' + opt + '_sub') }}</div>
             </button>
           </div>
-          <label v-if="addWorkerModal.linGpu === 'intel'" class="flex items-start gap-2 cursor-pointer pt-1">
+          <label v-if="linGpuOn(addWorkerModal, 'intel')" class="flex items-start gap-2 cursor-pointer pt-1">
             <input type="checkbox" v-model="addWorkerModal.linGpuPerfmon" class="w-4 h-4 mt-0.5 rounded bg-slate-950 border-slate-600 text-emerald-500 cursor-pointer">
             <span><span class="font-bold text-slate-200">{{ t('add_wrk_lin_gpu_perfmon') }}</span>
               <span class="block text-[11px] text-slate-400">{{ t('add_wrk_lin_gpu_perfmon_sub') }}</span></span>
           </label>
-          <div v-if="addWorkerModal.linGpu === 'nvidia'" class="text-[11px] text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
-          <div v-if="addWorkerModal.linGpu !== 'none'" data-gpu-guide class="text-[11px] text-slate-300 space-y-1">
-            <div>{{ t(addWorkerModal.linGpu === 'nvidia' ? 'add_wrk_lin_gpu_check_nvidia' : 'add_wrk_lin_gpu_check_intel') }}</div>
-            <div class="flex items-center gap-2">
-              <code class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 font-mono text-emerald-300 overflow-x-auto whitespace-nowrap">{{ linuxGpuCheckCmd(addWorkerModal) }}</code>
-              <button type="button" @click="copyWithFeedback(linuxGpuCheckCmd(addWorkerModal), 'lin_gpu_check', t('add_wrk_lin_gpu_check_lbl'))" :title="t('add_wrk_lin_gpu_check_lbl')" :aria-label="t('add_wrk_lin_gpu_check_lbl')"
-                      :class="copiedKey === 'lin_gpu_check' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
-                      class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
-            </div>
+          <div v-if="linGpuOn(addWorkerModal, 'nvidia')" class="text-[11px] text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
+          <div v-if="!linGpuOn(addWorkerModal, 'none')" data-gpu-guide class="text-[11px] text-slate-300 space-y-1">
+            <template v-for="c in linuxGpuChecks(addWorkerModal)" :key="'lgchk-' + c.key">
+              <div>{{ t(c.lbl) }}</div>
+              <div class="flex items-center gap-2" :data-gpu-check="c.key">
+                <code class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 font-mono text-emerald-300 overflow-x-auto whitespace-nowrap">{{ c.cmd }}</code>
+                <button type="button" @click="copyWithFeedback(c.cmd, 'lin_gpu_check_' + c.key, t('add_wrk_lin_gpu_check_lbl'))" :title="t('add_wrk_lin_gpu_check_lbl')" :aria-label="t('add_wrk_lin_gpu_check_lbl')"
+                        :class="copiedKey === 'lin_gpu_check_' + c.key ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                        class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+              </div>
+            </template>
             <a :href="linuxGpuDocsUrl()" target="_blank" rel="noopener noreferrer" class="inline-block font-bold text-sky-300 hover:text-sky-200 underline underline-offset-2">{{ t('add_wrk_lin_gpu_docs') }} →</a>
           </div>
         </div>
@@ -3934,14 +3939,15 @@ Core UI Architecture:
           <div class="space-y-1" data-onb-lin-gpu>
             <label class="block text-slate-300 font-semibold">{{ t('add_wrk_lin_gpu_lbl') }}</label>
             <div class="grid grid-cols-3 gap-2">
-              <button v-for="opt in ['none', 'intel', 'nvidia']" :key="'olgpu-' + opt" type="button" @click="addWorkerModal.linGpu = opt"
-                      :class="addWorkerModal.linGpu === opt ? 'bg-emerald-950/70 border-emerald-500 text-emerald-300 ring-1 ring-emerald-500/60' : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'"
+              <button v-for="opt in ['none', 'intel', 'nvidia']" :key="'olgpu-' + opt" type="button" @click="toggleLinGpu(addWorkerModal, opt)" :data-gpu-opt="opt"
+                      :aria-pressed="linGpuOn(addWorkerModal, opt) ? 'true' : 'false'"
+                      :class="linGpuOn(addWorkerModal, opt) ? 'bg-emerald-950/70 border-emerald-500 text-emerald-300 ring-1 ring-emerald-500/60' : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'"
                       class="border rounded-xl px-2 py-1.5 text-xs font-black transition cursor-pointer">{{ t('add_wrk_lin_gpu_' + opt) }}</button>
             </div>
-            <div class="text-[10px] text-slate-400">{{ t('add_wrk_lin_gpu_' + addWorkerModal.linGpu + '_sub') }}</div>
-            <div v-if="addWorkerModal.linGpu !== 'none'" data-onb-gpu-guide class="text-[10px] text-slate-300 space-y-0.5">
-              <div v-if="addWorkerModal.linGpu === 'nvidia'" class="text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
-              <div>{{ t(addWorkerModal.linGpu === 'nvidia' ? 'add_wrk_lin_gpu_check_nvidia' : 'add_wrk_lin_gpu_check_intel') }} <code class="font-mono text-emerald-300 bg-slate-950 border border-slate-800 rounded px-1">{{ linuxGpuCheckCmd(addWorkerModal) }}</code></div>
+            <div class="text-[10px] text-slate-400" data-onb-gpu-sub>{{ linGpuOn(addWorkerModal, 'none') ? t('add_wrk_lin_gpu_none_sub') + ' ' + t('add_wrk_lin_gpu_multi') : linuxGpuChecks(addWorkerModal).map(c => t('add_wrk_lin_gpu_' + c.key + '_sub')).join(' ') }}</div>
+            <div v-if="!linGpuOn(addWorkerModal, 'none')" data-onb-gpu-guide class="text-[10px] text-slate-300 space-y-0.5">
+              <div v-if="linGpuOn(addWorkerModal, 'nvidia')" class="text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
+              <div v-for="c in linuxGpuChecks(addWorkerModal)" :key="'olgchk-' + c.key" :data-gpu-check="c.key">{{ t(c.lbl) }} <code class="font-mono text-emerald-300 bg-slate-950 border border-slate-800 rounded px-1">{{ c.cmd }}</code></div>
               <a :href="linuxGpuDocsUrl()" target="_blank" rel="noopener noreferrer" class="inline-block font-bold text-sky-300 hover:text-sky-200 underline underline-offset-2">{{ t('add_wrk_lin_gpu_docs') }} →</a>
             </div>
           </div>

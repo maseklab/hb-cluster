@@ -78,6 +78,8 @@ A Linux worker on an x86-64 computer can encode on an **NVIDIA** (NVENC) or **In
   With `docker run` it is `--gpus all`. The worker image asks for the video part of the driver (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) – do not override it in the compose.
 - **AMD** – under Linux HandBrake encodes on AMD only with AMF from the proprietary AMD driver, which is not in the worker image. Choose *None*: the worker encodes on the CPU and its card still shows the load of the AMD graphics.
 
+On a computer with both Intel and NVIDIA graphics (for example a laptop) choose both: the compose gets both parts and the worker encodes on both graphics cards, each with its own slots.
+
 After the start the worker tests its graphics card encoders – see the *Graphics* part of the worker card. It tests again by itself when HandBrakeCLI starts offering other encoders, for example after you pass the graphics card to the container. When the computer has a graphics card that the container cannot use, *How to enable* on the card shows the lines for the compose file, ready to copy; when HandBrakeCLI offers no graphics card encoders, the card shows its reason. ARM workers encode on the CPU only.
 
 ## ARM (arm64) – beta

@@ -383,9 +383,10 @@ createApp({
         linUseCustomTemp: false,
         linTempDir: '/mnt/nvme/hb_temp',
         linMountDockerSock: true,
-        // Grafika pro převody (2.15, část B): none | intel (předá /dev/dri – Intel Quick Sync, u AMD jen vytížení) | nvidia
-        linGpu: 'none',
-        linGpuPerfmon: false        // celkové vytížení Intelu (cap_add PERFMON), jen u intel
+        // Grafika pro převody (2.15, část B): [] = žádná, 'intel' (předá /dev/dri – Quick Sync), 'nvidia' (rezervace NVIDIA);
+        // od 2.15.0-dev.12 i obě zároveň (počítač s oběma grafikami, např. notebook) – vždy v pořadí intel, nvidia
+        linGpus: [],
+        linGpuPerfmon: false        // celkové vytížení Intelu (cap_add PERFMON), jen se zvoleným Intelem
       },
       smbModal: {
         open: false,
@@ -1442,12 +1443,11 @@ createApp({
       if (m.linMountDockerSock) {
         parts.push(`-v /var/run/docker.sock:/var/run/docker.sock`);
       }
-      if (m.linGpu === 'intel') {
+      if (this.linGpuOn(m, 'intel')) {
         parts.push(`--device /dev/dri:/dev/dri`);
         if (m.linGpuPerfmon) parts.push(`--cap-add PERFMON`);
-      } else if (m.linGpu === 'nvidia') {
-        parts.push(`--gpus all`);
       }
+      if (this.linGpuOn(m, 'nvidia')) parts.push(`--gpus all`);
       parts.push(`--label "com.centurylinklabs.watchtower.enable=false"`, workerImage);
       return parts.join(' ');
     },
@@ -2666,11 +2666,30 @@ createApp({
     // Řádky compose pro grafiku v Linux workeru (okno Přidat worker). Intel: zařízení /dev/dri (root v kontejneru
     // k němu má přístup bez group_add); PERFMON = celkové vytížení Intelu z čítačů i915. NVIDIA: rezervace zařízení –
     // ovladač dodá NVIDIA Container Toolkit, video část (NVENC) zapíná NVIDIA_DRIVER_CAPABILITIES v obrazu workeru.
-    // Ověřovací příkaz na počítači pro zvolenou grafiku a odkaz na návod v dokumentaci (2.15.0-dev.11). Verze :dev
-    // odkazuje do větve dev (sekce tam je dřív než ve vydání), ostatní do main.
-    linuxGpuCheckCmd(m) {
-      if (m?.linGpu === 'nvidia') return 'docker run --rm --gpus all ubuntu nvidia-smi';
-      return m?.linGpu === 'intel' ? 'ls /dev/dri' : '';
+    // Ověřovací příkaz na počítači pro grafiku (2.15.0-dev.11) a odkaz na návod v dokumentaci. Verze :dev odkazuje
+    // do větve dev (sekce tam je dřív než ve vydání), ostatní do main.
+    linuxGpuCheckCmd(key) {
+      if (key === 'nvidia') return 'docker run --rm --gpus all ubuntu nvidia-smi';
+      return key === 'intel' ? 'ls /dev/dri' : '';
+    },
+    // Volba grafiky v okně Přidat worker → Linux (2.15.0-dev.12): Intel a NVIDIA jdou zapnout zároveň, Žádná obě vypne.
+    linGpuOn(m, key) {
+      const on = Array.isArray(m?.linGpus) ? m.linGpus : [];
+      return key === 'none' ? !on.length : on.includes(key);
+    },
+    toggleLinGpu(m, key) {
+      if (!m) return;
+      const on = new Set(Array.isArray(m.linGpus) ? m.linGpus : []);
+      if (key === 'none') on.clear();
+      else if (on.has(key)) on.delete(key);
+      else on.add(key);
+      m.linGpus = ['intel', 'nvidia'].filter(k => on.has(k));
+      if (!on.has('intel')) m.linGpuPerfmon = false;
+    },
+    // Ověřovací příkazy pro zvolené grafiky (každá svůj řádek a kopírování)
+    linuxGpuChecks(m) {
+      return ['intel', 'nvidia'].filter(k => this.linGpuOn(m, k))
+        .map(k => ({ key: k, lbl: 'add_wrk_lin_gpu_check_' + k, cmd: this.linuxGpuCheckCmd(k) }));
     },
     linuxGpuDocsUrl() {
       const base = String(this.state?.ghcr_images?.project_url || 'https://github.com/maseklab/hb-cluster').replace(/\/+$/, '');
@@ -2678,19 +2697,17 @@ createApp({
       return this.uiLang === 'cs' ? `${base}/blob/${branch}/docs/cs/workers.md#grafika-beta` : `${base}/blob/${branch}/docs/workers.md#graphics-card-beta`;
     },
     linuxGpuComposeLines(m, cs) {
-      if (m?.linGpu === 'intel') {
-        const out = [
-          `    devices:`,
-          `      - /dev/dri:/dev/dri                                   # ${cs ? 'Grafika Intel (Quick Sync)' : 'Intel graphics (Quick Sync)'}`
-        ];
+      const out = [];
+      if (this.linGpuOn(m, 'intel')) {
+        out.push(`    devices:`,
+                 `      - /dev/dri:/dev/dri                                   # ${cs ? 'Grafika Intel (Quick Sync)' : 'Intel graphics (Quick Sync)'}`);
         if (m.linGpuPerfmon) {
           out.push(`    cap_add:`,
                    `      - PERFMON                                             # ${cs ? 'Celkové vytížení grafiky Intel (bez toho jen převody HB)' : 'Total load of the Intel graphics (otherwise HB encodes only)'}`);
         }
-        return out;
       }
-      if (m?.linGpu === 'nvidia') {
-        return [
+      if (this.linGpuOn(m, 'nvidia')) {
+        out.push(
           `    deploy:`,
           `      resources:`,
           `        reservations:`,
@@ -2698,18 +2715,18 @@ createApp({
           `            - driver: nvidia                                # ${cs ? 'Grafika NVIDIA (NVENC) – na počítači musí být NVIDIA Container Toolkit' : 'NVIDIA graphics (NVENC) – needs the NVIDIA Container Toolkit on the computer'}`,
           `              count: all`,
           `              capabilities: [gpu]`
-        ];
+        );
       }
-      return [];
+      return out;
     },
     // Linux worker: grafika je v počítači, ale kontejner k ní nemá přístup – návod „Jak zapnout“ na kartě (2.15.0-dev.11):
     // řádky do compose stejné jako v okně Přidat worker (bez komentářů, odsazení služby), přepínač pro docker run a u NVIDIA
     // ověření na počítači. AMD ne – na Linuxu převádět neumí, /dev/dri by nic nepřidal. Windows grafiku nepředává.
     workerGpuFix(w, g) {
       if (!g?.noAccess || w?.is_windows !== false || (g.key !== 'intel' && g.key !== 'nvidia')) return null;
-      const m = { linGpu: g.key, linGpuPerfmon: false };
+      const m = { linGpus: [g.key], linGpuPerfmon: false };
       const yaml = this.linuxGpuComposeLines(m, this.uiLang === 'cs').map(l => l.replace(/\s+#.*$/, '')).join('\n');
-      return { key: g.key, yaml, cli: g.key === 'nvidia' ? '--gpus all' : '--device /dev/dri:/dev/dri', check: this.linuxGpuCheckCmd(m) };
+      return { key: g.key, yaml, cli: g.key === 'nvidia' ? '--gpus all' : '--device /dev/dri:/dev/dri', check: this.linuxGpuCheckCmd(g.key) };
     },
     gpuFixKey(w, g) { return `${w?.worker_name || ''}|${g?.key || ''}`; },
     toggleGpuFix(w, g) {
@@ -5092,7 +5109,7 @@ createApp({
       this.addWorkerModal.linOutputsDir = s.linux_default_outputs_dir || '/mnt/nas/outputs';
       this.addWorkerModal.linUseCustomTemp = false;
       this.addWorkerModal.linTempDir = s.linux_default_temp_dir || '/mnt/nvme/hb_temp';
-      this.addWorkerModal.linGpu = 'none';          // grafika se volí pro každý počítač zvlášť
+      this.addWorkerModal.linGpus = [];             // grafika se volí pro každý počítač zvlášť
       this.addWorkerModal.linGpuPerfmon = false;
       this.addWorkerModal.open = true;
       this.pushModalHistory();

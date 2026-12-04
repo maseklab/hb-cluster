@@ -78,6 +78,8 @@ Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC
   U `docker run` je to `--gpus all`. Obraz workeru si říká o video část ovladače (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) – v compose ji nepřepisujte.
 - **AMD** – na Linuxu HandBrake kóduje na AMD jen přes AMF z proprietárního ovladače AMD, který v obrazu workeru není. Zvolte *Žádná*: worker převádí na procesoru a jeho karta i tak ukazuje vytížení grafiky AMD.
 
+Na počítači s grafikou Intel i NVIDIA (třeba notebook) zvolte obě: compose dostane obě části a worker převádí na obou grafikách, každá má vlastní sloty.
+
 Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Znovu je vyzkouší sám, když HandBrakeCLI začne nabízet jiné kodéry, třeba po předání grafiky kontejneru. Když má počítač grafiku, kterou kontejner nemůže použít, ukáže *Jak zapnout* na kartě řádky do compose ke zkopírování; když HandBrakeCLI kodéry grafiky nenabízí, karta ukáže jeho důvod. ARM workery převádějí jen na procesoru.
 
 ## ARM (arm64) – beta
