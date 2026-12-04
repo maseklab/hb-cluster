@@ -18,6 +18,7 @@ import shutil
 import signal
 import ctypes
 from ctypes import wintypes
+import glob
 import hashlib
 import threading
 import subprocess
@@ -5822,7 +5823,8 @@ def probe_source_size_and_bitrates(orig_source: str, job_node: dict, hb_bin: str
             if dur_s <= 0 or not mpls_n:
                 s_res = subprocess.run(
                     [hb_bin, "-i", orig_source, "-t", str(t_num), "--previews", "1:0", "--scan"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=SubprocFlags()
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=SubprocFlags(),
+                    env=hb_subprocess_env()
                 )
                 out = (s_res.stdout or "") + "\n" + (s_res.stderr or "")
 
@@ -7690,6 +7692,7 @@ GPU_PROBE_SAMPLE_S = 2
 GPU_PROBE_BITRATE_KBPS = 2500
 GPU_DEVICES_RECHECK_S = 1800
 GPU_PROBE_ERROR_RETRY_S = 600   # test, který neproběhl (chybí FFmpeg, HandBrakeCLI nejde spustit…), se zkusí znovu
+GPU_LIST_RECHECK_S = 600        # bez fungujícího kodéru: jak často se HandBrakeCLI znovu zeptat, jestli už kodéry nabízí
 GPU_WHY_MAX = 110
 _GPU_FAIL_RE = re.compile(r"(error|fail|unsupported|not supported|cannot|can't|could not|unable|invalid|no device|"
                           r"not available|not found|denied|incompatible)", re.I)
@@ -7748,16 +7751,121 @@ def job_hw_encoder_name(payload) -> str:
         return ""
 
 
+# Knihovny ovladače NVIDIA pro HandBrakeCLI na Linuxu (2.15.0-dev.11). NVIDIA Container Toolkit je dává do kontejneru
+# tam, kde je má počítač: na Debianu a Ubuntu do standardní složky, ve WSL 2 do /usr/lib/wsl/drivers/…, jinde třeba do
+# /usr/lib64. HandBrakeCLI ze sady nástrojů (staticx) je mimo standardní složky nenačte, i když je zná ldconfig
+# (zkouška ve WSL 4. 12. 2026: „Cannot load libnvidia-encode.so.1“, se složkou v LD_LIBRARY_PATH 5 z 5 kodérů NVENC).
+# Složky mimo standardní místa proto dostane jen HandBrakeCLI (ne celý worker, ne ostatní nástroje).
+NV_DRIVER_LIBS = ("libnvidia-encode.so.1", "libcuda.so.1", "libnvcuvid.so.1")
+_STD_LIB_DIRS = frozenset({"/lib", "/usr/lib", "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
+                           "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu"})
+HB_ENV_TTL_S = 300
+_HB_ENV_CACHE = {"t": None, "dirs": []}
+_HB_LIST_HINT = {}
+
+
+def _ldconfig_p() -> str:
+    lc = shutil.which("ldconfig") or next((c for c in ("/sbin/ldconfig", "/usr/sbin/ldconfig") if os.path.exists(c)), "")
+    if not lc:
+        return ""
+    try:
+        return subprocess.run([lc, "-p"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                              timeout=10).stdout or ""
+    except Exception:
+        return ""
+
+
+def nvidia_driver_lib_dirs(ldconfig_out: str = None, wsl_root: str = "/usr/lib/wsl") -> list:
+    """Složky s knihovnami ovladače NVIDIA mimo standardní místa systému: nejdřív podle ldconfig, pak WSL 2
+    (/usr/lib/wsl/lib a /usr/lib/wsl/drivers/*/ s libnvidia-encode.so.1). [] = není co přidat (i na Windows)."""
+    if os.name == "nt":
+        return []
+    if ldconfig_out is None:
+        ldconfig_out = _ldconfig_p()
+    dirs = []
+
+    def _add(d):
+        d = os.path.normpath(str(d or ""))
+        if d and d not in _STD_LIB_DIRS and d not in dirs and os.path.isdir(d):
+            dirs.append(d)
+    for ln in str(ldconfig_out or "").splitlines():
+        m = re.match(r"^\s*(\S+)\s+\(([^)]*)\)\s+=>\s+(\S+)\s*$", ln)
+        # jen 64bitové záznamy (x86-64 / AArch64) – 32bitové knihovny by 64bitový HandBrakeCLI stejně nenačetl
+        if m and m.group(1) in NV_DRIVER_LIBS and ("x86-64" in m.group(2) or "AArch64" in m.group(2)):
+            _add(os.path.dirname(m.group(3)))
+    if os.path.isdir(wsl_root):
+        _add(os.path.join(wsl_root, "lib"))
+        for f in sorted(glob.glob(os.path.join(wsl_root, "drivers", "*", "libnvidia-encode.so.1"))):
+            _add(os.path.dirname(f))
+    return dirs
+
+
+def hb_subprocess_env():
+    """Prostředí pro spuštění HandBrakeCLI: None = zdědit beze změny (Windows, nebo knihovny NVIDIA jsou na standardním
+    místě). Jinak kopie prostředí, kde LD_LIBRARY_PATH začíná složkami z nvidia_driver_lib_dirs() (vlastní hodnota
+    z compose zůstane za nimi). Výsledek hledání se drží HB_ENV_TTL_S."""
+    if os.name == "nt":
+        return None
+    now = time.monotonic()
+    if _HB_ENV_CACHE["t"] is None or now - _HB_ENV_CACHE["t"] >= HB_ENV_TTL_S:
+        try:
+            _HB_ENV_CACHE["dirs"] = nvidia_driver_lib_dirs()
+        except Exception:
+            _HB_ENV_CACHE["dirs"] = []
+        _HB_ENV_CACHE["t"] = now
+    dirs = list(_HB_ENV_CACHE["dirs"] or [])
+    if not dirs:
+        return None
+    env = dict(os.environ)
+    cur = [p for p in str(env.get("LD_LIBRARY_PATH") or "").split(":") if p]
+    env["LD_LIBRARY_PATH"] = ":".join(dirs + [p for p in cur if p not in dirs])
+    return env
+
+
+def hb_extra_lib_dirs() -> list:
+    """Složky, které hb_subprocess_env() přidává HandBrakeCLI (pro log testu grafiky)."""
+    env = hb_subprocess_env()
+    if not env:
+        return []
+    return [d for d in env["LD_LIBRARY_PATH"].split(":") if d in (_HB_ENV_CACHE["dirs"] or [])]
+
+
+_HB_GPU_TOPIC_RE = re.compile(r"(nvenc|nvdec|cuda|libnvidia|libnvcuvid|qsv|libmfx|onevpl|libvpl|libva|vaapi|\bvce\b|\bamf\b)", re.I)
+
+
+def hb_gpu_unavailable_hint(text: str) -> str:
+    """Řádky z výstupu HandBrakeCLI, proč nenabízí kodéry grafiky („Cannot load libnvidia-encode.so.1“,
+    „nvenc: not available“…). "" = žádný takový řádek. Nejvýš dva různé, zkrácené na GPU_WHY_MAX."""
+    out = []
+    for ln in str(text or "").splitlines():
+        t = _HB_LOG_TS_RE.sub("", ln.strip())
+        if not t or len(t) > 300 or not _HB_GPU_TOPIC_RE.search(t) or not _GPU_FAIL_RE.search(t):
+            continue
+        if t not in out:
+            out.append(t)
+        if len(out) >= 2:
+            break
+    return "; ".join(out)[:GPU_WHY_MAX]
+
+
+def hb_list_last_hint(hb_bin: str) -> str:
+    """Důvod z posledního hb_list_video_encoders() pro tento HandBrakeCLI (viz hb_gpu_unavailable_hint)."""
+    return _HB_LIST_HINT.get(str(hb_bin or ""), "")
+
+
 def hb_list_video_encoders(hb_bin: str, timeout: float = 45.0):
     """Video kodéry, které HandBrakeCLI na tomto počítači nabízí (`--help` vypíše jen dostupné).
-    None = HandBrakeCLI nejde spustit nebo výpis nemá očekávaný tvar."""
+    None = HandBrakeCLI nejde spustit nebo výpis nemá očekávaný tvar. Proč grafiku nenabízí (chybová hláška
+    HandBrake o knihovnách grafiky), uloží pro hb_list_last_hint()."""
     if not hb_bin:
         return None
     try:
         p = subprocess.run([hb_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
-                           creationflags=SubprocFlags(True))
+                           creationflags=SubprocFlags(True), env=hb_subprocess_env())
     except Exception:
         return None
+    _HB_LIST_HINT[str(hb_bin)] = hb_gpu_unavailable_hint(decode_console_output(p.stderr or b"") + "\n"
+                                                          + decode_console_output(p.stdout or b""))
     txt = decode_console_output(p.stdout or b"")
     out, grab = [], False
     for ln in txt.splitlines():
@@ -7940,7 +8048,8 @@ def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe
         cmd += ["-x", "lowpower=1" if qsv_low_power else "lowpower=0"]
     t0 = time.time()
     try:
-        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=SubprocFlags(True))
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=SubprocFlags(True),
+                           env=hb_subprocess_env())
     except subprocess.TimeoutExpired:
         return {"ok": False, "why": f"timeout {int(timeout)} s"}
     except Exception as e:
@@ -7990,7 +8099,7 @@ class GpuProbe:
     na grafice (test počká, nepřekáží jí). snapshot() jde do telemetrie jako diag["gpu"]."""
 
     def __init__(self, store_dir: str, tools_fn, busy_fn=None, log_fn=None, start_delay_s: float = 20.0,
-                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None):
+                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None, hint_fn=None, libdirs_fn=None):
         self.path = os.path.join(store_dir or ".", GPU_PROBE_FILE)
         self.tools_fn = tools_fn
         self.busy_fn = busy_fn or (lambda: False)
@@ -8000,6 +8109,8 @@ class GpuProbe:
         self.list_fn = list_fn or hb_list_video_encoders
         self.probe_fn = probe_fn or probe_gpu_encoder
         self.sample_fn = sample_fn or make_gpu_probe_sample
+        self.hint_fn = hint_fn or hb_list_last_hint
+        self.libdirs_fn = libdirs_fn or hb_extra_lib_dirs
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = False
@@ -8010,6 +8121,7 @@ class GpuProbe:
         self._state = "pending"
         self._prog = None
         self._waiting_logged = False
+        self._listed_ts = None          # poslední dotaz HandBrakeCLI na kodéry mimo test (None = od startu ještě ne)
         self._result = self._load()
         # Low Power pro Quick Sync: výchozí jako HandBrake; Manager posílá své nastavení v ping / jobs/next (2.15).
         # Po restartu workeru platí hodnota z posledního testu, než přijde první odpověď Manageru.
@@ -8111,9 +8223,12 @@ class GpuProbe:
             lp_now = self._qsv_low_power
         sig = f"{GPU_PROBE_VERSION}|{os.path.basename(hb)}:{_gpu_file_sig(hb)}|{gpu_devices_sig(devs) if devs is not None else '?'}{qsv_lp}"
         failed_before = self._result.get("state") == "error" and (now - float(self._result.get("ts") or 0)) >= GPU_PROBE_ERROR_RETRY_S
+        listing_changed = False
         if not force and self._result.get("sig") == sig and not failed_before:
-            self._set_state(self._result.get("state") or "ok")
-            return False
+            listing_changed = self._listing_changed(hb, now)
+            if not listing_changed:
+                self._set_state(self._result.get("state") or "ok")
+                return False
         if self.busy_fn():
             self._set_state("waiting")
             if not self._waiting_logged:
@@ -8126,6 +8241,7 @@ class GpuProbe:
         res = self.run_probe(hb, ff, fp, devs)
         res["sig"] = sig
         res["qsv_lp"] = lp_now
+        self._listed_ts = now           # test se HandBrakeCLI právě ptal – další dotaz až za GPU_LIST_RECHECK_S
         with self._lock:
             self._result = res
             self._prog = None
@@ -8136,6 +8252,25 @@ class GpuProbe:
     def _set_state(self, st: str):
         with self._lock:
             self._state = st
+
+    def _listing_changed(self, hb: str, now: float) -> bool:
+        """Nabízí HandBrakeCLI jiné kodéry grafiky než při posledním testu? (2.15.0-dev.11) Ptá se jednou po startu
+        workeru (nový kontejner, třeba s předanou grafikou) a pak každých GPU_LIST_RECHECK_S, dokud žádný kodér grafiky
+        nefunguje. Při úloze na grafice se neptá. True = výpis se změnil → test znovu, bez klikání v Manageru."""
+        res = self._result or {}
+        ok_any = any(isinstance(r, dict) and r.get("ok") for r in (res.get("encoders") or {}).values())
+        due = self._listed_ts is None or (not ok_any and (now - self._listed_ts) >= GPU_LIST_RECHECK_S)
+        if not due or self.busy_fn():
+            return False
+        self._listed_ts = now
+        listed = self.list_fn(hb)
+        if listed is None:
+            return False
+        cands = sorted(e for e in listed if gpu_vendor_of_encoder(e))
+        if cands == sorted(res.get("listed") or []):
+            return False
+        self.log_fn(T('w_gpu_probe_listing_changed', ", ".join(cands) or "—"))
+        return True
 
     def _qsv_lp_sig_part(self, devs) -> str:
         """Část podpisu testu s nastavením Low Power – jen když počítač má grafiku Intel (ostatním se podpis nemění,
@@ -8150,6 +8285,9 @@ class GpuProbe:
         if devs is not None and not devs:
             res["state"] = "no_gpu"
             return res
+        libdirs = self.libdirs_fn()
+        if libdirs:
+            self.log_fn(T('w_gpu_probe_libdirs', ", ".join(libdirs)))
         listed = self.list_fn(hb)
         if listed is None:
             res.update(state="error", why="HandBrakeCLI --help")
@@ -8159,8 +8297,11 @@ class GpuProbe:
         res["listed"] = cands
         if not cands:
             res["state"] = "no_encoders"
+            res["why"] = self.hint_fn(hb)
             if devs:
                 self.log_fn(T('w_gpu_probe_no_encoders', ", ".join(d.get("name", "?") for d in devs)))
+                if res["why"]:
+                    self.log_fn(T('w_gpu_probe_hb_says', res["why"]))
             return res
         if not ff:
             res.update(state="error", why="ffmpeg")

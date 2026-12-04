@@ -243,6 +243,7 @@ createApp({
       confirmingWorkerDelete: {},
       confirmingWorkerUpdate: {},
       gpuRetestPending: {},   // test grafiky (2.14): worker_name -> {at, ts} po kliknutí na „Otestovat znovu“
+      gpuFixOpen: {},         // karta workeru: otevřený návod „Jak zapnout“ u grafiky bez přístupu (klíč worker|výrobce, 2.15.0-dev.11)
       confirmingBulkAction: '',
       _bulkConfirmTimer: null,
       confirmingHistoryDelSel: false,
@@ -2665,6 +2666,17 @@ createApp({
     // Řádky compose pro grafiku v Linux workeru (okno Přidat worker). Intel: zařízení /dev/dri (root v kontejneru
     // k němu má přístup bez group_add); PERFMON = celkové vytížení Intelu z čítačů i915. NVIDIA: rezervace zařízení –
     // ovladač dodá NVIDIA Container Toolkit, video část (NVENC) zapíná NVIDIA_DRIVER_CAPABILITIES v obrazu workeru.
+    // Ověřovací příkaz na počítači pro zvolenou grafiku a odkaz na návod v dokumentaci (2.15.0-dev.11). Verze :dev
+    // odkazuje do větve dev (sekce tam je dřív než ve vydání), ostatní do main.
+    linuxGpuCheckCmd(m) {
+      if (m?.linGpu === 'nvidia') return 'docker run --rm --gpus all ubuntu nvidia-smi';
+      return m?.linGpu === 'intel' ? 'ls /dev/dri' : '';
+    },
+    linuxGpuDocsUrl() {
+      const base = String(this.state?.ghcr_images?.project_url || 'https://github.com/maseklab/hb-cluster').replace(/\/+$/, '');
+      const branch = /-dev\b/.test(String(this.state?.manager_version || '')) ? 'dev' : 'main';
+      return this.uiLang === 'cs' ? `${base}/blob/${branch}/docs/cs/workers.md#grafika-beta` : `${base}/blob/${branch}/docs/workers.md#graphics-card-beta`;
+    },
     linuxGpuComposeLines(m, cs) {
       if (m?.linGpu === 'intel') {
         const out = [
@@ -2690,11 +2702,19 @@ createApp({
       }
       return [];
     },
-    // Linux worker: grafika je v počítači, ale kontejner k ní nemá přístup – co doplnit do compose (podle výrobce)
-    workerGpuNoAccessHint(w, g) {
-      if (!g?.noAccess || w?.is_windows !== false) return '';
-      if (g.key === 'nvidia') return this.t('wrk_gpu_no_access_lin_nvidia');
-      return g.key === 'intel' ? this.t('wrk_gpu_no_access_lin_dri') : '';    // AMD na Linuxu převádět neumí – /dev/dri by nic nepřidal
+    // Linux worker: grafika je v počítači, ale kontejner k ní nemá přístup – návod „Jak zapnout“ na kartě (2.15.0-dev.11):
+    // řádky do compose stejné jako v okně Přidat worker (bez komentářů, odsazení služby), přepínač pro docker run a u NVIDIA
+    // ověření na počítači. AMD ne – na Linuxu převádět neumí, /dev/dri by nic nepřidal. Windows grafiku nepředává.
+    workerGpuFix(w, g) {
+      if (!g?.noAccess || w?.is_windows !== false || (g.key !== 'intel' && g.key !== 'nvidia')) return null;
+      const m = { linGpu: g.key, linGpuPerfmon: false };
+      const yaml = this.linuxGpuComposeLines(m, this.uiLang === 'cs').map(l => l.replace(/\s+#.*$/, '')).join('\n');
+      return { key: g.key, yaml, cli: g.key === 'nvidia' ? '--gpus all' : '--device /dev/dri:/dev/dri', check: this.linuxGpuCheckCmd(m) };
+    },
+    gpuFixKey(w, g) { return `${w?.worker_name || ''}|${g?.key || ''}`; },
+    toggleGpuFix(w, g) {
+      const k = this.gpuFixKey(w, g);
+      this.gpuFixOpen = { ...this.gpuFixOpen, [k]: !this.gpuFixOpen[k] };
     },
     workerGpuStatus(w) {
       const g = w?.gpu;
@@ -2716,9 +2736,10 @@ createApp({
         const amdOnly = list => list.length && list.every(d => d.vendor === 'amd');
         if (amdOnly(devs) || amdOnly(usable)) return { text: this.t('wrk_gpu_st_lin_amd'), cls: 'text-slate-400' };
         if (devs.length && !usable.length) return null;
-        return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip_lin'), cls: 'text-amber-300' };
+        return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip_lin'), cls: 'text-amber-300', detail: String(g.why || '') };
       }
-      if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300' };
+      // detail = proč HandBrakeCLI kodéry grafiky nenabízí, jeho vlastními slovy (2.15.0-dev.11), např. „Cannot load libnvidia-encode.so.1“
+      if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300', detail: String(g.why || '') };
       if (g.state === 'no_hb') return { text: this.t('wrk_gpu_st_no_hb'), cls: 'text-amber-300' };
       if (g.state === 'error') return { text: this.t('wrk_gpu_st_error', g.why || '?'), cls: 'text-amber-300' };
       return null;

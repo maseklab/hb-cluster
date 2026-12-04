@@ -86,6 +86,23 @@ Core UI Architecture:
       50% { background-color: rgba(14, 165, 233, 0.85); border-color: rgba(125, 211, 252, 1); box-shadow: 0 0 16px rgba(56, 189, 248, 0.55); color: rgb(2, 6, 23); }
     }
     .hb-add-pulse { animation: hbAddPulse 2000ms ease-in-out infinite; }
+    /* nový worker čeká na schválení (2.15.0-dev.11): panel jemně září, tlačítko Schválit pulzuje výplní i září;
+       při najetí myší pulz zmizí (platí barva tlačítka), při omezeném pohybu v systému jen stálé zvýraznění */
+    @keyframes hbPendingGlow {
+      0%, 100% { box-shadow: 0 0 0 rgba(251, 191, 36, 0); border-color: rgba(217, 119, 6, 0.8); }
+      50% { box-shadow: 0 0 22px rgba(251, 191, 36, 0.30); border-color: rgba(251, 191, 36, 1); }
+    }
+    .hb-pending-glow { animation: hbPendingGlow 2400ms ease-in-out infinite; }
+    @keyframes hbApprovePulse {
+      0%, 100% { background-color: rgb(5, 150, 105); box-shadow: 0 0 0 rgba(52, 211, 153, 0); }
+      50% { background-color: rgb(16, 185, 129); box-shadow: 0 0 16px rgba(52, 211, 153, 0.65); }
+    }
+    .hb-approve-pulse { animation: hbApprovePulse 2000ms ease-in-out infinite; }
+    .hb-approve-pulse:hover, .hb-approve-pulse:focus-visible { animation: none; }
+    @media (prefers-reduced-motion: reduce) {
+      .hb-pending-glow { animation: none; box-shadow: 0 0 18px rgba(251, 191, 36, 0.25); border-color: rgba(251, 191, 36, 1); }
+      .hb-approve-pulse { animation: none; box-shadow: 0 0 12px rgba(52, 211, 153, 0.5); }
+    }
     /* LOGO E1 v hlavičce: okénko čipu = stav clusteru (modrá klid, zelená převod, oranžová pozornost, červená chyba).
        Pohyb: při převodu střed jemně „dýchá“ (Pohyb loga = Zapnuto), krátké jednorázové animace při událostech (hb-logo-fx-*),
        oranžová / červená okénko pulzuje vždy. Při omezeném pohybu v systému se nic nehýbe, barva zůstává. */
@@ -125,8 +142,6 @@ Core UI Architecture:
     @keyframes hbLogoLed { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
     @keyframes hbLogoLedSoft { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
     @media (prefers-reduced-motion: reduce) { .hb-logo .hb-logo-hub, .hb-logo .hb-logo-ping, .hb-logo .hb-logo-node, .hb-logo .hb-logo-led, .hb-logo .hb-logo-pin, .hb-logo .hb-logo-flow { animation: none !important; } }
-    /* Karta workeru: vysouvací popisek OS jen s myší – na dotykovém displeji by po klepnutí „zůstal najetý“ a rozházel řádek. */
-    @media (hover: none), (max-width: 639px) { .hb-os-expand { display: none !important; } }
     /* Najetí myší na logo: rohy (workery) se postupně rozsvítí a zůstanou – logo HB Cluster; po odjetí plynule zhasnou. */
 
     .hb-logo .hb-logo-node { transition: opacity .45s ease-in; }
@@ -1226,9 +1241,8 @@ Core UI Architecture:
               <div data-hb-pop="start" class="flex items-center gap-2 flex-wrap min-w-0">
                 <span class="w-3 h-3 rounded-full cursor-help shrink-0" :class="workerStatusInfo(w).dotCls" :title="workerStatusInfo(w).reason"></span>
                 <span class="text-lg font-bold text-white truncate">{{ w.worker_name }}</span>
-                <span class="group inline-flex items-center text-slate-400 hover:text-slate-200 select-none cursor-default transition-colors">
+                <span :title="workerOsInfo(w).label" data-os-ico class="inline-flex items-center text-slate-400 select-none cursor-help">
                   <span class="ico-box" v-html="ico(workerOsInfo(w).icon, 'w-6 h-6')"></span>
-                  <span class="hb-btn-expand hb-os-expand font-mono text-xs font-semibold text-slate-300 group-hover:text-slate-100">{{ workerOsInfo(w).label }}</span>
                 </span>
                 <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
                 <span v-if="w.waits_for_tools" :title="workerWaitsToolsTip(w)" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_tools') }}</span>
@@ -1382,7 +1396,7 @@ Core UI Architecture:
       <!-- 5. ZÁLOŽKA: WORKERY -->
       <section v-if="activeTab === 'workers'" class="space-y-6">
         <!-- NOVÝ WORKER ČEKÁ NA SCHVÁLENÍ (Zabezpečení → schvalování workerů) -->
-        <div v-if="secWkPending.length > 0" ref="wkPendingCard" class="hb-card p-4 sm:p-5 space-y-3 border-amber-600/80 shadow-lg">
+        <div v-if="secWkPending.length > 0" ref="wkPendingCard" data-wk-pending class="hb-card p-4 sm:p-5 space-y-3 border-amber-600/80 shadow-lg hb-pending-glow">
           <div class="flex items-center justify-between gap-2 flex-wrap">
             <h2 class="text-sm sm:text-base font-black text-amber-300 flex items-center gap-2">
               <span class="w-2.5 h-2.5 rounded-full bg-amber-400 hb-sync-pulse shrink-0"></span>
@@ -1400,7 +1414,7 @@ Core UI Architecture:
               <div class="text-[11px] text-slate-400 font-mono">{{ r.ip }} · {{ t('sec_wk_since') }} {{ formatEpoch(r.first_seen) }}</div>
             </div>
             <div class="flex items-center gap-2 shrink-0 flex-wrap">
-              <button type="button" @click="secWorkerAct(r, 'approve')" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black px-3 min-h-[36px] rounded-lg cursor-pointer transition">{{ t('sec_wk_approve') }}</button>
+              <button type="button" @click="secWorkerAct(r, 'approve')" data-wk-approve class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black px-3 min-h-[36px] rounded-lg cursor-pointer transition hb-approve-pulse">{{ t('sec_wk_approve') }}</button>
               <button type="button" @click="secWorkerAct(r, 'reject')" :class="secConfirm === 'rej_' + r.id ? 'bg-rose-600 border-rose-400 text-white hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'" class="border text-xs font-bold px-3 min-h-[36px] rounded-lg cursor-pointer transition">{{ secConfirm === 'rej_' + r.id ? t('sec_wk_confirm_short') : t('sec_wk_reject') }}</button>
               <button type="button" @click="secWorkerAct(r, 'ignore')" :class="secConfirm === 'ign_' + r.id ? 'bg-rose-600 border-rose-400 text-white hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-300'" class="border text-xs font-bold px-3 min-h-[36px] rounded-lg cursor-pointer transition">{{ secConfirm === 'ign_' + r.id ? t('sec_wk_confirm_short') : t('sec_wk_ignore') }}</button>
             </div>
@@ -1525,16 +1539,11 @@ Core UI Architecture:
                 </div>
               </button>
 
-              <!-- 2. NÁZEV WORKERU + VYSOUVACÍ OS INDIKÁTOR (BEZ TLAČÍTKA, BEZ STICKERU, SLIDE-OUT NA HOVER) -->
+              <!-- 2. NÁZEV WORKERU + IKONA OS (2.15.0-dev.11: plovoucí bublina se systémem; vysouvání jen u tlačítek – na ikonu se neklikne) -->
               <div data-hb-pop="start" class="flex items-center gap-2">
                 <span class="text-lg font-bold text-cyan-400">{{ w.worker_name }}</span>
-                <span class="group inline-flex items-center text-slate-400 hover:text-slate-200 select-none cursor-default transition-colors py-0.5">
-                  <span class="ico-box group-hover:text-slate-200 transition-colors"
-                        v-html="ico(workerOsInfo(w).icon, 'w-6 h-6')">
-                  </span>
-                  <span class="hb-btn-expand hb-os-expand font-mono text-xs font-semibold text-slate-300 group-hover:text-slate-100">
-                    {{ workerOsInfo(w).label }}
-                  </span>
+                <span :title="workerOsInfo(w).label" data-os-ico class="inline-flex items-center text-slate-400 select-none cursor-help py-0.5">
+                  <span class="ico-box" v-html="ico(workerOsInfo(w).icon, 'w-6 h-6')"></span>
                 </span>
                 <span v-if="workerArchLabel(w)" :title="t(workerArch(w) === 'arm64' ? 'w_arch_tip' : 'w_arch_tip_nosupport', workerArchLabel(w))" class="bg-cyan-950 border border-cyan-700 text-cyan-200 text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help">{{ workerArchLabel(w) }}</span>
                 <span v-if="w.waits_for_tools" :title="workerWaitsToolsTip(w)" class="bg-amber-950 border border-amber-700 text-amber-200 text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ t('w_waits_tools') }}</span>
@@ -1695,12 +1704,50 @@ Core UI Architecture:
                 </div>
               </div>
               <div v-for="g in workerGpuGroups(w)" :key="'gpu-' + g.key" class="border-t border-slate-800/80 pt-2.5 space-y-1.5">
-                <div class="flex items-center gap-2 min-w-0">
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
                   <span :class="brandIco(g.key) ? 'w-24' : 'w-14'" class="shrink-0"><span :title="encDevLabel(g.key)" class="border border-slate-600 text-slate-200 text-[11px] font-bold px-1.5 h-[22px] rounded inline-flex items-center gap-1"><span v-if="brandIco(g.key)" class="ico-box" v-html="brandIco(g.key)"></span><span v-if="!brandIsWordmark(g.key)">{{ encDevLabel(g.key) }}</span></span></span>
                   <span class="font-semibold text-slate-200 min-w-0" :title="g.tip || ''">{{ gpuModelShort(g) }}</span>
                   <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help shrink-0">{{ t('wrk_gpu_no_access') }}</span>
+                  <!-- JAK ZAPNOUT (2.15.0-dev.11): Linux worker, grafika Intel / NVIDIA bez přístupu – návod se otevře až po kliknutí -->
+                  <button v-if="workerGpuFix(w, g)" type="button" @click="toggleGpuFix(w, g)" :aria-expanded="gpuFixOpen[gpuFixKey(w, g)] ? 'true' : 'false'" data-gpu-fix-btn
+                          :class="gpuFixOpen[gpuFixKey(w, g)] ? 'bg-sky-950 border-sky-500 text-sky-200' : 'bg-slate-900 border-slate-600 hover:border-sky-500 text-sky-300 hover:text-sky-200'"
+                          class="border text-[11px] font-bold px-1.5 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer transition shrink-0">
+                    <span class="ico-box" v-html="ico('tool', 'w-3.5 h-3.5')"></span><span>{{ t('wrk_gpu_fix_btn') }}</span><span class="ico-box transition-transform" :class="gpuFixOpen[gpuFixKey(w, g)] ? 'rotate-180' : ''" v-html="ico('chevron-down', 'w-3 h-3')"></span>
+                  </button>
                 </div>
-                <div v-if="workerGpuNoAccessHint(w, g)" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" class="text-[11px] text-amber-200 leading-snug" data-gpu-hint>{{ workerGpuNoAccessHint(w, g) }}</div>
+                <div v-if="workerGpuFix(w, g) && gpuFixOpen[gpuFixKey(w, g)]" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" data-gpu-fix>
+                  <div class="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5 space-y-1.5 text-[11px] text-slate-300 leading-snug">
+                    <template v-if="g.key === 'nvidia'">
+                      <div class="text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
+                      <div>{{ t('add_wrk_lin_gpu_check_nvidia') }}</div>
+                      <div class="flex items-center gap-2">
+                        <code class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 font-mono text-emerald-300 overflow-x-auto whitespace-nowrap">{{ workerGpuFix(w, g).check }}</code>
+                        <button type="button" @click="copyWithFeedback(workerGpuFix(w, g).check, 'gpu_fix_chk|' + gpuFixKey(w, g), t('add_wrk_lin_gpu_check_lbl'))" :title="t('add_wrk_lin_gpu_check_lbl')" :aria-label="t('add_wrk_lin_gpu_check_lbl')" data-gpu-fix-copy="check"
+                                :class="copiedKey === 'gpu_fix_chk|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                                class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+                      </div>
+                    </template>
+                    <div>{{ t('wrk_gpu_fix_where') }}</div>
+                    <div class="flex items-start gap-2">
+                      <pre class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-emerald-300 overflow-x-auto leading-relaxed">{{ workerGpuFix(w, g).yaml }}</pre>
+                      <button type="button" @click="copyWithFeedback(workerGpuFix(w, g).yaml, 'gpu_fix_yaml|' + gpuFixKey(w, g), t('wrk_gpu_fix_copy_lbl'))" :title="t('wrk_gpu_fix_copy_lbl')" :aria-label="t('wrk_gpu_fix_copy_lbl')" data-gpu-fix-copy="yaml"
+                              :class="copiedKey === 'gpu_fix_yaml|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                              class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+                    </div>
+                    <div v-if="g.key === 'intel'">{{ t('wrk_gpu_fix_have_devices') }}</div>
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span>{{ t('wrk_gpu_fix_cli') }}</span>
+                      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+                        <code class="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-emerald-300">{{ workerGpuFix(w, g).cli }}</code>
+                        <button type="button" @click="copyWithFeedback(workerGpuFix(w, g).cli, 'gpu_fix_cli|' + gpuFixKey(w, g), 'Docker CLI')" title="Docker CLI" aria-label="Docker CLI" data-gpu-fix-copy="cli"
+                                :class="copiedKey === 'gpu_fix_cli|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                                class="border rounded-lg p-1 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3 h-3')"></span></button>
+                      </span>
+                    </div>
+                    <div>{{ t('wrk_gpu_fix_restart') }}</div>
+                    <a :href="linuxGpuDocsUrl()" target="_blank" rel="noopener noreferrer" class="inline-block font-bold text-sky-300 hover:text-sky-200 underline underline-offset-2">{{ t('add_wrk_lin_gpu_docs') }} →</a>
+                  </div>
+                </div>
                 <!-- VYTÍŽENÍ GRAFIKY A JEJÍ PAMĚTI: stejně jako CPU a RAM v části Procesor (šedě celá grafika, modře převody HB) -->
                 <template v-for="gl in [w.is_online ? gpuGroupLoad(w, g.key) : null]" :key="'gl-' + g.key">
                   <div v-if="gl" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] font-mono tabular-nums">
@@ -1732,8 +1779,9 @@ Core UI Architecture:
                         class="border font-mono text-[11px] px-1.5 py-0.5 rounded cursor-help whitespace-nowrap">{{ gpuEncShort(e) }}<template v-if="e.ok && e.blocked_s > 0"> · {{ t('wrk_gpu_enc_blocked', Math.ceil(e.blocked_s / 60)) }}</template></span>
                 </div>
               </div>
-              <div v-if="workerGpuStatus(w)" :class="workerGpuStatus(w).cls" :title="workerGpuStatus(w).tip || ''" class="text-[11px] font-semibold flex items-center gap-1.5 border-t border-slate-800/80 pt-2">
+              <div v-if="workerGpuStatus(w)" :class="workerGpuStatus(w).cls" :title="workerGpuStatus(w).tip || ''" class="text-[11px] font-semibold flex flex-wrap items-center gap-x-1.5 gap-y-0.5 border-t border-slate-800/80 pt-2">
                 <span v-if="workerGpuStatus(w).busy" class="w-2 h-2 rounded-full bg-sky-400 hb-sync-pulse"></span>{{ workerGpuStatus(w).text }}
+                <span v-if="workerGpuStatus(w).detail" data-gpu-why class="basis-full font-mono font-normal text-slate-400 break-all">HandBrakeCLI: {{ workerGpuStatus(w).detail }}</span>
               </div>
             </div>
           </div>
@@ -2771,7 +2819,7 @@ Core UI Architecture:
                     <div class="text-[11px] text-slate-400 font-mono flex flex-wrap gap-2 mt-0.5"><span class="break-all">{{ r.ip }}</span><span class="whitespace-nowrap">{{ t('sec_wk_since') }} {{ formatEpoch(r.first_seen) }}</span></div>
                   </div>
                   <div class="flex flex-wrap items-center gap-2 shrink-0">
-                    <button type="button" @click="secWorkerAct(r, 'approve')" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black px-3 min-h-[36px] rounded-lg cursor-pointer transition">{{ t('sec_wk_approve') }}</button>
+                    <button type="button" @click="secWorkerAct(r, 'approve')" data-wk-approve class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black px-3 min-h-[36px] rounded-lg cursor-pointer transition hb-approve-pulse">{{ t('sec_wk_approve') }}</button>
                     <button type="button" @click="secWorkerAct(r, 'reject')" :class="secConfirm === 'rej_' + r.id ? 'bg-rose-600 border-rose-400 text-white hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'" class="border text-xs font-bold px-3 min-h-[36px] rounded-lg cursor-pointer transition">{{ secConfirm === 'rej_' + r.id ? t('sec_wk_confirm_short') : t('sec_wk_reject') }}</button>
                     <button type="button" @click="secWorkerAct(r, 'ignore')" :class="secConfirm === 'ign_' + r.id ? 'bg-rose-600 border-rose-400 text-white hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-300'" class="border text-xs font-bold px-3 min-h-[36px] rounded-lg cursor-pointer transition">{{ secConfirm === 'ign_' + r.id ? t('sec_wk_confirm_short') : t('sec_wk_ignore') }}</button>
                   </div>
@@ -3503,6 +3551,16 @@ Core UI Architecture:
               <span class="block text-[11px] text-slate-400">{{ t('add_wrk_lin_gpu_perfmon_sub') }}</span></span>
           </label>
           <div v-if="addWorkerModal.linGpu === 'nvidia'" class="text-[11px] text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
+          <div v-if="addWorkerModal.linGpu !== 'none'" data-gpu-guide class="text-[11px] text-slate-300 space-y-1">
+            <div>{{ t(addWorkerModal.linGpu === 'nvidia' ? 'add_wrk_lin_gpu_check_nvidia' : 'add_wrk_lin_gpu_check_intel') }}</div>
+            <div class="flex items-center gap-2">
+              <code class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 font-mono text-emerald-300 overflow-x-auto whitespace-nowrap">{{ linuxGpuCheckCmd(addWorkerModal) }}</code>
+              <button type="button" @click="copyWithFeedback(linuxGpuCheckCmd(addWorkerModal), 'lin_gpu_check', t('add_wrk_lin_gpu_check_lbl'))" :title="t('add_wrk_lin_gpu_check_lbl')" :aria-label="t('add_wrk_lin_gpu_check_lbl')"
+                      :class="copiedKey === 'lin_gpu_check' ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                      class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+            </div>
+            <a :href="linuxGpuDocsUrl()" target="_blank" rel="noopener noreferrer" class="inline-block font-bold text-sky-300 hover:text-sky-200 underline underline-offset-2">{{ t('add_wrk_lin_gpu_docs') }} →</a>
+          </div>
         </div>
 
         <button type="button" role="switch" :aria-checked="Boolean(addWorkerModal.linMountDockerSock)" @click="addWorkerModal.linMountDockerSock = !addWorkerModal.linMountDockerSock" class="w-full text-left hb-well p-3.5 flex items-start gap-3 cursor-pointer border-emerald-900/60">
@@ -3881,6 +3939,11 @@ Core UI Architecture:
                       class="border rounded-xl px-2 py-1.5 text-xs font-black transition cursor-pointer">{{ t('add_wrk_lin_gpu_' + opt) }}</button>
             </div>
             <div class="text-[10px] text-slate-400">{{ t('add_wrk_lin_gpu_' + addWorkerModal.linGpu + '_sub') }}</div>
+            <div v-if="addWorkerModal.linGpu !== 'none'" data-onb-gpu-guide class="text-[10px] text-slate-300 space-y-0.5">
+              <div v-if="addWorkerModal.linGpu === 'nvidia'" class="text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>
+              <div>{{ t(addWorkerModal.linGpu === 'nvidia' ? 'add_wrk_lin_gpu_check_nvidia' : 'add_wrk_lin_gpu_check_intel') }} <code class="font-mono text-emerald-300 bg-slate-950 border border-slate-800 rounded px-1">{{ linuxGpuCheckCmd(addWorkerModal) }}</code></div>
+              <a :href="linuxGpuDocsUrl()" target="_blank" rel="noopener noreferrer" class="inline-block font-bold text-sky-300 hover:text-sky-200 underline underline-offset-2">{{ t('add_wrk_lin_gpu_docs') }} →</a>
+            </div>
           </div>
 
           <template v-if="addWorkerModal.linDeployMode !== 'cli'">

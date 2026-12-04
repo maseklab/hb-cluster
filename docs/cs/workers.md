@@ -24,6 +24,8 @@
 
 ## Linux worker (Docker)
 
+Na počítači s Windows použijte Windows worker – Linux worker v Dockeru na Windows (WSL, Docker Desktop) nepodporujeme.
+
 V Manageru zvolte **Workery → +** → *Linux* a zkopírujte vygenerovaný compose (Portainer, Dockge nebo `docker compose`). Pro představu vypadá takto:
 
 ```yaml
@@ -56,14 +58,14 @@ S namapovaným `docker.sock` se worker aktualizuje sám – stáhne nový obraz 
 
 Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC) nebo **Intel** (Quick Sync). Ve **Workery → +** → *Linux* zvolte *Grafika pro převody* a Manager doplní do compose správné řádky:
 
-- **Intel** – kontejner dostane zařízení grafiky. Obraz workeru obsahuje ovladač Intel media a runtime oneVPL, které HandBrake potřebuje. Nejnovější grafiky Intel (Arc, Core Ultra) mohou potřebovat novější ovladač, než má obraz.
+- **Intel** – kontejner dostane zařízení grafiky. Obraz workeru obsahuje ovladač Intel media a runtime oneVPL, které HandBrake potřebuje. Nejnovější grafiky Intel (Arc, Core Ultra) mohou potřebovat novější ovladač, než má obraz. Ověření na počítači: `ls /dev/dri` musí vypsat `renderD128`.
   ```yaml
       devices:
         - /dev/dri:/dev/dri
       cap_add:                  # volitelné: celkové vytížení grafiky Intel na kartě workeru (jádro 5.8+)
         - PERFMON
   ```
-- **NVIDIA** – nejdřív na počítač nainstalujte ovladač NVIDIA a [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), pak:
+- **NVIDIA** – nejdřív na počítač nainstalujte ovladač NVIDIA a [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Ověření: `docker run --rm --gpus all ubuntu nvidia-smi` vypíše grafiku. Pak:
   ```yaml
       deploy:
         resources:
@@ -76,7 +78,7 @@ Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC
   U `docker run` je to `--gpus all`. Obraz workeru si říká o video část ovladače (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) – v compose ji nepřepisujte.
 - **AMD** – na Linuxu HandBrake kóduje na AMD jen přes AMF z proprietárního ovladače AMD, který v obrazu workeru není. Zvolte *Žádná*: worker převádí na procesoru a jeho karta i tak ukazuje vytížení grafiky AMD.
 
-Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Když má počítač grafiku, kterou kontejner nemůže použít, karta napíše, co doplnit. ARM workery převádějí jen na procesoru.
+Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Znovu je vyzkouší sám, když HandBrakeCLI začne nabízet jiné kodéry, třeba po předání grafiky kontejneru. Když má počítač grafiku, kterou kontejner nemůže použít, ukáže *Jak zapnout* na kartě řádky do compose ke zkopírování; když HandBrakeCLI kodéry grafiky nenabízí, karta ukáže jeho důvod. ARM workery převádějí jen na procesoru.
 
 ## ARM (arm64) – beta
 

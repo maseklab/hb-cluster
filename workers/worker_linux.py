@@ -2472,7 +2472,9 @@ def process_job_thread(
             )
             log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
 
-            hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace')
+            # env: složky s knihovnami ovladače NVIDIA mimo standardní místa (WSL 2 aj.) – jinak je HandBrakeCLI nenačte (2.15.0-dev.11)
+            hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace',
+                                    env=wc.hb_subprocess_env())
             with jobs_lock:
                 if job_id not in active_jobs or active_jobs[job_id].get("cancelled"):
                     wc.kill_process_tree(hb_p)
