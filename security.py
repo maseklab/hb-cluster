@@ -924,6 +924,22 @@ class WorkerRegistry:
             self._save(force=True)
             return {"ok": True, "action": action, "name": name}
 
+    def remove_by_name(self, name: str) -> int:
+        """Smazání workeru z karty s volbou „Zrušit i schválení“ (2.15.0-dev.15): odebere klíče vázané na toto jméno
+        (bound_name, u záznamů bez navázání jméno). Běží-li worker dál, se zapnutým schvalováním se ohlásí jako nový čekající."""
+        name = str(name or "").strip()
+        if not name:
+            return 0
+        with self.lock:
+            ks = [kh for kh, r in self.keys.items()
+                  if (r.get("bound_name") or "") == name or (not r.get("bound_name") and (r.get("name") or "") == name)]
+            for kh in ks:
+                self.keys.pop(kh, None)
+            if ks:
+                self.log(f"[SECURITY] Worker „{name}“: schválení zrušeno při smazání z karty Workery ({len(ks)}).")
+                self._save(force=True)
+            return len(ks)
+
     # ------------------------------------------- jednorázový kód (balíček z průvodce)
     def new_join_token(self, join: bool) -> dict:
         import secrets as _s

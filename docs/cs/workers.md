@@ -97,7 +97,9 @@ Bez něj karta workeru ukazuje jen vytížení převody HB Clusteru. Potřeba js
    ```
    První příkaz nastavení uloží i pro další starty počítače, druhý ho použije hned. S hodnotou `2` smějí uživatelé bez práv správce měřit jen své vlastní programy, jádro ani celý procesor ne.
 
-Ověření: `cat /proc/sys/kernel/perf_event_paranoid` vypíše `2` (nebo méně) a `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (s názvem vašeho kontejneru) vypíše `[CAP_PERFMON]`. Worker čítače zkouší znovu každých 10 minut, takže se celkové vytížení na kartě workeru pak ukáže samo – nastavení počítače restart nepotřebuje. Vrácení: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` a `sudo sysctl -w kernel.perf_event_paranoid=3`.
+Který krok chybí, nemusíte hádat: *Jak zapnout* u pruhu vytížení na kartě workeru ukáže jen to, co je potřeba – řádky do compose, příkazy pro počítač, nebo obojí – připravené ke zkopírování.
+
+Ověření: `cat /proc/sys/kernel/perf_event_paranoid` vypíše `2` (nebo méně) a `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (s názvem vašeho kontejneru) vypíše `[CAP_PERFMON]`. Po nastavení počítače worker čítače zkusí znovu do minuty (jinak každých 10 minut), takže se celkové vytížení na kartě workeru pak ukáže samo – nastavení počítače restart nepotřebuje. Vrácení: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` a `sudo sysctl -w kernel.perf_event_paranoid=3`.
 
 ## ARM (arm64) – beta
 

@@ -8883,6 +8883,30 @@ def gpu_load_from_pdh(engines, memory, adapters, hb_pids) -> list:
 # zaneprázdněná každá část grafiky (3D, video, video enhance…). Systémové čítače smí kontejner číst jen s oprávněním
 # PERFMON (compose: cap_add: [PERFMON], jádro 5.8+); bez něj perf_event_open selže a karta ukáže jen podíl převodů HB.
 I915_PMU_RETRY_S = 600
+I915_PMU_PARANOID_CHECK_S = 5     # 2.15.0-dev.15: blokuje-li čítače počítač (perf_event_paranoid ≥ 3), hodnotu hlídat často
+CAP_SYS_ADMIN_BIT = 21
+CAP_PERFMON_BIT = 38
+
+
+def proc_cap_eff(proc_root: str = "/proc"):
+    """Efektivní oprávnění (capabilities) tohoto procesu z /proc/self/status (CapEff, šestnáctkově) → int; None = nejde zjistit."""
+    try:
+        with open(os.path.join(proc_root, "self", "status"), "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if ln.startswith("CapEff:"):
+                    return int(ln.split(":", 1)[1].strip(), 16)
+    except Exception:
+        pass
+    return None
+
+
+def perf_event_paranoid(proc_root: str = "/proc"):
+    """kernel.perf_event_paranoid počítače (kontejner ho vidí v /proc/sys) → int; None = nejde zjistit.
+    Jádro Linux má výchozí 2; Debian 3 – pak čítače dostane jen proces s CAP_SYS_ADMIN, samotné PERFMON nestačí."""
+    try:
+        return int(_read_small(os.path.join(proc_root, "sys", "kernel", "perf_event_paranoid")).strip())
+    except Exception:
+        return None
 _PERF_EVENT_OPEN_NR = {"x86_64": 298, "aarch64": 241}
 
 
@@ -8919,17 +8943,48 @@ class IntelPmuLoad:
     """Celkové vytížení grafiky Intel (i915) z čítačů perf: util(pci) → % (nejvytíženější část grafiky), None = nejde
     (bez oprávnění PERFMON, jiný ovladač než i915, první vzorek). Nepovedené otevření se zkusí znovu za 10 minut."""
 
-    def __init__(self, sys_root: str = "/sys", open_fn=None, read_fn=None, close_fn=None, clock=None):
+    def __init__(self, sys_root: str = "/sys", open_fn=None, read_fn=None, close_fn=None, clock=None,
+                 caps_fn=None, paranoid_fn=None):
         self.sys_root = sys_root
         self.open_fn = open_fn or perf_open_counter
         self.read_fn = read_fn or perf_read_counter
         self.close_fn = close_fn or os.close
         self.clock = clock or time.monotonic_ns
+        self.caps_fn = caps_fn or proc_cap_eff
+        self.paranoid_fn = paranoid_fn or perf_event_paranoid
         self._fds = {}       # pci → [(část grafiky, fd)]
         self._failed = {}    # pci → kdy selhalo otevření (ns)
         self._prev = {}      # (pci, část) → (ns zaneprázdnění, čas)
+        self._par_checked = {}   # pci → kdy naposledy kontrolována hodnota perf_event_paranoid (ns)
         self.last_error = {}
-        self.reason = {}     # pci → "perfmon" (čítače jsou, chybí oprávnění) / "unsupported" (jiný ovladač, žádné čítače…)
+        # pci → proč nejde celkové vytížení (2.15.0-dev.15 – karta workeru ukáže jen chybějící krok):
+        #   "perfmon"  kontejneru chybí oprávnění PERFMON (compose cap_add; s paranoid ≥ 3 navíc krok na počítači)
+        #   "paranoid" PERFMON má, ale počítač čítače blokuje (perf_event_paranoid ≥ 3 – Debian)
+        #   "other"    PERFMON má, počítač je povoluje, přesto odmítnuto (AppArmor, SELinux, přemapování uživatelů…)
+        #   "unsupported" čítače nejsou (ovladač xe, starší jádro) – žádný návod
+        self.reason = {}
+        self.paranoid = {}   # pci → hodnota perf_event_paranoid při posledním odmítnutí (None = nejde zjistit)
+
+    def _why_refused(self, pci: str) -> str:
+        """Odmítnuté čítače (EACCES / EPERM): chybí PERFMON v kontejneru, nebo je blokuje počítač?"""
+        caps = None
+        par = None
+        try:
+            caps = self.caps_fn()
+        except Exception:
+            pass
+        try:
+            par = self.paranoid_fn()
+        except Exception:
+            pass
+        self.paranoid[pci] = par if isinstance(par, int) else None
+        if caps is None:
+            return "perfmon"                      # oprávnění nejde přečíst → jako dřív: nabídnout PERFMON
+        if not caps & ((1 << CAP_PERFMON_BIT) | (1 << CAP_SYS_ADMIN_BIT)):
+            return "perfmon"
+        if isinstance(par, int) and par >= 3 and not caps & (1 << CAP_SYS_ADMIN_BIT):
+            return "paranoid"
+        return "other"
 
     def _pmu_dir(self, pci: str) -> str:
         # Integrovaná grafika (přesně 0000:00:02.0) má PMU „i915“, ostatní „i915_0000_03_00.0“ (jádro nahradí dvojtečky)
@@ -8967,17 +9022,38 @@ class IntelPmuLoad:
         if pci not in self._fds:
             t = self._failed.get(pci)
             if t is not None and now - t < I915_PMU_RETRY_S * 1_000_000_000:
-                return None
+                # Blokuje-li čítače jen počítač (paranoid ≥ 3), stačí na něm hodnotu snížit – zkusit hned, jak klesne,
+                # ne až za 10 minut (karta pak do minuty ukáže celkové vytížení bez restartu workeru).
+                if self.reason.get(pci) != "paranoid":
+                    return None
+                last = self._par_checked.get(pci, t)
+                if now - last < I915_PMU_PARANOID_CHECK_S * 1_000_000_000:
+                    return None
+                self._par_checked[pci] = now
+                try:
+                    par = self.paranoid_fn()
+                except Exception:
+                    par = None
+                if not isinstance(par, int) or par >= 3:
+                    return None
             try:
                 self._fds[pci] = self._open(pci)
                 self._failed.pop(pci, None)
                 self.reason.pop(pci, None)
+                self.paranoid.pop(pci, None)
+                self._par_checked.pop(pci, None)
             except Exception as e:
                 self._failed[pci] = now
+                self._par_checked[pci] = now
                 self.last_error[pci] = str(e)[:120]
-                # Bez oprávnění vrátí perf_event_open EACCES / EPERM – to spraví cap_add: PERFMON (2.15.0-dev.13: karta
-                # workeru pak nabídne „Jak zapnout“). Chybějící PMU (ovladač xe, starší jádro) PERFMON nespraví.
-                self.reason[pci] = "perfmon" if getattr(e, "errno", None) in (errno.EACCES, errno.EPERM) else "unsupported"
+                # Bez oprávnění vrátí perf_event_open EACCES / EPERM (2.15.0-dev.13: karta nabídne „Jak zapnout“;
+                # 2.15.0-dev.15: rozliší, jestli chybí PERFMON v kontejneru, nebo čítače blokuje počítač).
+                # Chybějící PMU (ovladač xe, starší jádro) PERFMON nespraví → „unsupported“, žádný návod.
+                if getattr(e, "errno", None) in (errno.EACCES, errno.EPERM):
+                    self.reason[pci] = self._why_refused(pci)
+                else:
+                    self.reason[pci] = "unsupported"
+                    self.paranoid.pop(pci, None)
                 return None
         best = None
         for eng, fd in list(self._fds[pci]):
@@ -9067,7 +9143,8 @@ class GpuLoadMonitor:
         self._win_adapters, self._win_adapters_ts = None, 0.0
         self._fd_prev = {}
         self._smi_fields = None
-        self._intel_pmu = IntelPmuLoad(sys_root=sys_root) if os.name != "nt" else None
+        self._intel_pmu = IntelPmuLoad(sys_root=sys_root, caps_fn=lambda: proc_cap_eff(proc_root),
+                                       paranoid_fn=lambda: perf_event_paranoid(proc_root)) if os.name != "nt" else None
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -9211,8 +9288,13 @@ class GpuLoadMonitor:
                 u = self._intel_pmu.util(pci)   # jen s oprávněním PERFMON, jinak None
                 if u is not None:
                     ent["util"] = u
-                elif self._intel_pmu.reason.get(pci) == "perfmon":
-                    ent["util_na"] = "perfmon"   # karta workeru nabídne, jak oprávnění přidat (2.15.0-dev.13)
+                elif self._intel_pmu.reason.get(pci) in ("perfmon", "paranoid", "other"):
+                    # karta workeru nabídne „Jak zapnout“ (2.15.0-dev.13) jen s chybějícím krokem (2.15.0-dev.15):
+                    # compose (perfmon), příkazy pro počítač (paranoid ≥ 3) nebo odkaz na dokumentaci (other)
+                    ent["util_na"] = self._intel_pmu.reason[pci]
+                    par = (getattr(self._intel_pmu, "paranoid", None) or {}).get(pci)
+                    if isinstance(par, int):
+                        ent["paranoid"] = par
             if vend in ("intel", "amd") and pci:
                 if pci in hb_fd:
                     ent["hb"] = hb_fd[pci]

@@ -1780,25 +1780,39 @@ Core UI Architecture:
                   <div v-if="gl && workerGpuPmFix(w, g, gl) && gpuPmOpen[gpuFixKey(w, g)]" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" data-gpu-pm>
                     <div class="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5 space-y-1.5 text-[11px] text-slate-300 leading-snug">
                       <div>{{ t('wrk_gpu_pm_intro') }}</div>
-                      <div>{{ t('wrk_gpu_fix_where') }}</div>
-                      <div class="flex items-start gap-2">
-                        <pre class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-emerald-300 overflow-x-auto leading-relaxed">{{ workerGpuPmFix(w, g, gl).yaml }}</pre>
-                        <button type="button" @click="copyWithFeedback(workerGpuPmFix(w, g, gl).yaml, 'gpu_pm_yaml|' + gpuFixKey(w, g), t('wrk_gpu_fix_copy_lbl'))" :title="t('wrk_gpu_fix_copy_lbl')" :aria-label="t('wrk_gpu_fix_copy_lbl')" data-gpu-pm-copy="yaml"
-                                :class="copiedKey === 'gpu_pm_yaml|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
-                                class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
-                      </div>
-                      <div>{{ t('wrk_gpu_pm_have') }}</div>
-                      <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span>{{ t('wrk_gpu_fix_cli') }}</span>
-                        <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-                          <code class="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-emerald-300">{{ workerGpuPmFix(w, g, gl).cli }}</code>
-                          <button type="button" @click="copyWithFeedback(workerGpuPmFix(w, g, gl).cli, 'gpu_pm_cli|' + gpuFixKey(w, g), 'Docker CLI')" title="Docker CLI" aria-label="Docker CLI" data-gpu-pm-copy="cli"
-                                  :class="copiedKey === 'gpu_pm_cli|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
-                                  class="border rounded-lg p-1 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3 h-3')"></span></button>
-                        </span>
-                      </div>
-                      <div>{{ t('wrk_gpu_pm_restart') }}</div>
-                      <div class="text-amber-200" data-gpu-pm-host>{{ t('wrk_gpu_pm_host') }}</div>
+                      <template v-if="workerGpuPmFix(w, g, gl).cap">
+                        <div>{{ t('wrk_gpu_fix_where') }}</div>
+                        <div class="flex items-start gap-2">
+                          <pre class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-emerald-300 overflow-x-auto leading-relaxed">{{ workerGpuPmFix(w, g, gl).yaml }}</pre>
+                          <button type="button" @click="copyWithFeedback(workerGpuPmFix(w, g, gl).yaml, 'gpu_pm_yaml|' + gpuFixKey(w, g), t('wrk_gpu_fix_copy_lbl'))" :title="t('wrk_gpu_fix_copy_lbl')" :aria-label="t('wrk_gpu_fix_copy_lbl')" data-gpu-pm-copy="yaml"
+                                  :class="copiedKey === 'gpu_pm_yaml|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                                  class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+                        </div>
+                        <div>{{ t('wrk_gpu_pm_have') }}</div>
+                        <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span>{{ t('wrk_gpu_fix_cli') }}</span>
+                          <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+                            <code class="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-emerald-300">{{ workerGpuPmFix(w, g, gl).cli }}</code>
+                            <button type="button" @click="copyWithFeedback(workerGpuPmFix(w, g, gl).cli, 'gpu_pm_cli|' + gpuFixKey(w, g), 'Docker CLI')" title="Docker CLI" aria-label="Docker CLI" data-gpu-pm-copy="cli"
+                                    :class="copiedKey === 'gpu_pm_cli|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                                    class="border rounded-lg p-1 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3 h-3')"></span></button>
+                          </span>
+                        </div>
+                        <div>{{ t('wrk_gpu_pm_restart') }}</div>
+                      </template>
+                      <div v-if="workerGpuPmFix(w, g, gl).legacy" class="text-amber-200" data-gpu-pm-host>{{ t('wrk_gpu_pm_host') }}</div>
+                      <!-- 2.15.0-dev.15: čítače blokuje počítač (perf_event_paranoid ≥ 3, Debian) → příkazy pro terminál na počítači -->
+                      <template v-if="workerGpuPmFix(w, g, gl).host">
+                        <div :class="workerGpuPmFix(w, g, gl).cap ? 'text-amber-200' : ''" data-gpu-pm-host-step>{{ workerGpuPmFix(w, g, gl).cap ? t('wrk_gpu_pm_host_too', workerGpuPmFix(w, g, gl).parTxt) : t('wrk_gpu_pm_host_only', workerGpuPmFix(w, g, gl).parTxt) }}</div>
+                        <div class="flex items-start gap-2">
+                          <pre class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-emerald-300 overflow-x-auto leading-relaxed" data-gpu-pm-host-cmd>{{ workerGpuPmFix(w, g, gl).hostCmd }}</pre>
+                          <button type="button" @click="copyWithFeedback(workerGpuPmFix(w, g, gl).hostCmd, 'gpu_pm_host|' + gpuFixKey(w, g), t('wrk_gpu_pm_host_copy'))" :title="t('wrk_gpu_pm_host_copy')" :aria-label="t('wrk_gpu_pm_host_copy')" data-gpu-pm-copy="host"
+                                  :class="copiedKey === 'gpu_pm_host|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                                  class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+                        </div>
+                        <div>{{ t('wrk_gpu_pm_host_after') }}</div>
+                      </template>
+                      <div v-if="workerGpuPmFix(w, g, gl).why === 'other'" class="text-amber-200" data-gpu-pm-other>{{ t('wrk_gpu_pm_other', workerGpuPmFix(w, g, gl).parTxt) }}</div>
                       <a :href="linuxGpuDocsUrl()" target="_blank" rel="noopener noreferrer" class="inline-block font-bold text-sky-300 hover:text-sky-200 underline underline-offset-2">{{ t('add_wrk_lin_gpu_docs') }} →</a>
                     </div>
                   </div>
@@ -3244,6 +3258,30 @@ Core UI Architecture:
           <button type="button" @click="dupModal.open = false" class="px-3 py-2 rounded-lg bg-slate-800 text-slate-300 cursor-pointer">{{ t('dup_cancel_btn') }}</button>
           <button type="button" @click="resolveDuplicates('delete')" class="bg-rose-600 hover:bg-rose-500 text-white font-bold px-4 py-2 rounded-lg cursor-pointer">{{ t('dup_delete_btn') }}</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SMAZAT WORKER (2.15.0-dev.15) – volitelně i schválení a historie ve Statistikách; tlačítko říká, co smaže -->
+  <div v-if="delWorkerModal.open" v-cloak role="dialog" aria-modal="true" @click.self="delWorkerModal.open = false" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" data-del-worker-modal>
+    <div class="hb-card max-w-lg w-full p-5 space-y-4 text-xs">
+      <div class="hb-modal-head flex items-center justify-between border-b border-slate-800 pb-3">
+        <h3 class="text-base font-bold text-rose-400 break-all">{{ t('wrk_del_title', delWorkerModal.name) }}</h3>
+        <button type="button" @click="delWorkerModal.open = false" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1">✕</button>
+      </div>
+      <p class="text-slate-300 leading-snug">{{ t('wrk_del_intro') }}</p>
+      <label v-if="delWorkerModal.approval" class="flex items-start gap-2.5 cursor-pointer hb-well p-3" data-del-revoke>
+        <input type="checkbox" v-model="delWorkerModal.revoke" class="mt-0.5 shrink-0">
+        <span class="leading-snug"><span class="font-bold text-slate-100">{{ t('wrk_del_revoke') }}</span><br><span class="text-slate-400">{{ t('wrk_del_revoke_sub') }}</span></span>
+      </label>
+      <label class="flex items-start gap-2.5 cursor-pointer hb-well p-3" data-del-history>
+        <input type="checkbox" v-model="delWorkerModal.history" class="mt-0.5 shrink-0">
+        <span class="leading-snug"><span class="font-bold text-slate-100">{{ t('wrk_del_history') }}</span><br><span class="text-slate-400">{{ delWorkerModal.statsCount > 0 ? t('wrk_del_history_sub_n', delWorkerModal.statsCount) : t('wrk_del_history_sub') }}</span></span>
+      </label>
+      <div class="flex items-center justify-end gap-2 pt-1 flex-wrap">
+        <button type="button" @click="delWorkerModal.open = false" class="px-3 py-2 rounded-lg bg-slate-800 text-slate-300 cursor-pointer">{{ t('confirm_cancel_btn') }}</button>
+        <button type="button" @click="confirmRemoveWorker()" :disabled="delWorkerModal.busy" data-del-confirm
+                class="bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white font-bold px-4 py-2 rounded-lg cursor-pointer">{{ delWorkerConfirmLabel() }}</button>
       </div>
     </div>
   </div>

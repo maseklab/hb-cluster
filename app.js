@@ -241,6 +241,8 @@ createApp({
       confirmingStopAll: false,
       confirmingWorkerStop: {},
       confirmingWorkerDelete: {},
+      // 2.15.0-dev.15: potvrzení smazání workeru – volby Zrušit i schválení (jen se zapnutým schvalováním) a Smazat i historii
+      delWorkerModal: { open: false, name: '', approval: false, revoke: true, history: false, statsCount: 0, busy: false },
       confirmingWorkerUpdate: {},
       gpuRetestPending: {},   // test grafiky (2.14): worker_name -> {at, ts} po kliknutí na „Otestovat znovu“
       gpuFixOpen: {},         // karta workeru: otevřený návod „Jak zapnout“ u grafiky bez přístupu (klíč worker|výrobce, 2.15.0-dev.11)
@@ -2042,6 +2044,7 @@ createApp({
         if (this.smbModal?.open) { ev.preventDefault(); this.smbModal.open = false; this.confirmingClearSmb = false; return; }
         if (this.addWorkerModal?.open) { ev.preventDefault(); this.addWorkerModal.open = false; return; }
         if (this.dupModal?.open) { ev.preventDefault(); this.dupModal.open = false; return; }
+        if (this.delWorkerModal?.open) { ev.preventDefault(); this.delWorkerModal.open = false; return; }
         if (this.inspectModal?.open) { ev.preventDefault(); this.inspectModal.open = false; return; }
         if (this.moreActionsOpen) { ev.preventDefault(); this.closeMoreActions(); return; }
         if (this.mobileMoreOpen) { ev.preventDefault(); this.mobileMoreOpen = false; return; }
@@ -2217,23 +2220,48 @@ createApp({
         this.fetchState(true);
       }
     },
-    async triggerRemoveWorker(w) {
+    triggerRemoveWorker(w) {
       if (w.active_jobs_count > 0 || w.held_disk_jobs_count > 0) {
         this.toast(this.t('wrk_locked_trash_tip'), 'warn');
         return;
       }
+      // 2.15.0-dev.15: místo dvojkliku potvrzení s volbami – Zrušit i schválení (jen se zapnutým schvalováním, výchozí zapnuto)
+      // a Smazat i historii převodů ve Statistikách (výchozí vypnuto, nevratné). Tlačítko říká, co přesně smaže.
       const name = w.worker_name;
-      if (this.requireTwoClickConfirm && !this.confirmingWorkerDelete[name]) {
-        this.confirmingWorkerDelete[name] = true;
-        setTimeout(() => { delete this.confirmingWorkerDelete[name]; }, 4000);
-        return;
-      }
-      delete this.confirmingWorkerDelete[name];
-      const r = await this.apiFetch(`/api/v2/workers/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      if (r.ok) { this.toast(this.t('toast_worker_deleted_fmt', name)); this.fetchState(true); }
-      else {
-        const err = await r.json().catch(() => ({}));
-        this.toast(err.detail || 'Cannot delete worker!', 'error');
+      this.delWorkerModal = {
+        open: true, name, approval: Boolean(this.secWk.approval), revoke: true, history: false,
+        statsCount: Number(this.state.analytics?.per_worker?.[name]?.count || 0), busy: false,
+      };
+    },
+    delWorkerConfirmLabel() {
+      const m = this.delWorkerModal;
+      const rv = m.approval && m.revoke;
+      return this.t(rv && m.history ? 'wrk_del_btn_all' : rv ? 'wrk_del_btn_revoke' : m.history ? 'wrk_del_btn_history' : 'wrk_del_btn_plain');
+    },
+    async confirmRemoveWorker() {
+      const m = this.delWorkerModal;
+      if (!m.open || m.busy) return;
+      m.busy = true;
+      const q = new URLSearchParams();
+      if (m.approval && m.revoke) q.set('revoke', '1');
+      if (m.history) q.set('history', '1');
+      const qs = q.toString();
+      try {
+        const r = await this.apiFetch(`/api/v2/workers/${encodeURIComponent(m.name)}${qs ? '?' + qs : ''}`, { method: 'DELETE' });
+        if (r.ok) {
+          const d = await r.json().catch(() => ({}));
+          const msg = [this.t('toast_worker_deleted_fmt', m.name)];
+          if (d.revoked) msg.push(this.t('toast_worker_del_revoked'));
+          if (d.history) msg.push(this.t('toast_worker_del_history_fmt', d.history.deleted_jobs || 0));
+          this.toast(msg.join(' '));
+          m.open = false;
+          this.fetchState(true);
+        } else {
+          const err = await r.json().catch(() => ({}));
+          this.toast(err.detail || 'Cannot delete worker!', 'error');
+        }
+      } finally {
+        m.busy = false;
       }
     },
     isWorkerPremuxReady(w) {
@@ -2734,13 +2762,32 @@ createApp({
       const k = this.gpuFixKey(w, g);
       this.gpuFixOpen = { ...this.gpuFixOpen, [k]: !this.gpuFixOpen[k] };
     },
-    // Celkové vytížení grafiky Intel na Linuxu (2.15.0-dev.13): worker hlásí, že mu chybí oprávnění PERFMON (util_na) →
-    // u pruhu vytížení „Jak zapnout“ s řádky do compose – stejné jako v okně Přidat worker, bez komentáře.
+    // Celkové vytížení grafiky Intel na Linuxu (2.15.0-dev.13): worker hlásí, proč chybí (util_na) → u pruhu vytížení
+    // „Jak zapnout“. 2.15.0-dev.15 – jen chybějící krok: perfmon = řádky do compose (stejné jako v okně Přidat worker,
+    // bez komentáře; je-li na počítači perf_event_paranoid ≥ 3, navíc příkazy pro počítač), paranoid = jen příkazy pro
+    // počítač (PERFMON kontejner má, blokuje Debian), other = vysvětlení a odkaz na dokumentaci. Starší worker bez hodnoty
+    // paranoid (legacy): compose a obecná věta o Debianu jako v dev.14.
     workerGpuPmFix(w, g, gl) {
-      if (w?.is_windows !== false || g?.key !== 'intel' || !gl || gl.util != null || gl.util_na !== 'perfmon') return null;
-      const lines = this.linuxGpuComposeLines({ linGpus: ['intel'], linGpuPerfmon: true }, this.uiLang === 'cs').map(l => l.replace(/\s+#.*$/, ''));
-      const i = lines.indexOf('    cap_add:');
-      return { yaml: (i >= 0 ? lines.slice(i) : ['    cap_add:', '      - PERFMON']).join('\n'), cli: '--cap-add PERFMON' };
+      if (w?.is_windows !== false || g?.key !== 'intel' || !gl || gl.util != null) return null;
+      const why = gl.util_na;
+      if (!['perfmon', 'paranoid', 'other'].includes(why)) return null;
+      const par = Number.isInteger(gl.paranoid) ? gl.paranoid : null;
+      const out = {
+        why, par, parTxt: par == null ? '?' : String(par), cap: why === 'perfmon',
+        host: why === 'paranoid' || (why === 'perfmon' && par != null && par >= 3),
+        legacy: why === 'perfmon' && par == null, hostCmd: this.perfParanoidCmd(), yaml: '', cli: '',
+      };
+      if (out.cap) {
+        const lines = this.linuxGpuComposeLines({ linGpus: ['intel'], linGpuPerfmon: true }, this.uiLang === 'cs').map(l => l.replace(/\s+#.*$/, ''));
+        const i = lines.indexOf('    cap_add:');
+        out.yaml = (i >= 0 ? lines.slice(i) : ['    cap_add:', '      - PERFMON']).join('\n');
+        out.cli = '--cap-add PERFMON';
+      }
+      return out;
+    },
+    // Jednorázové nastavení počítače pro celkové vytížení grafiky Intel (stejné jako v dokumentaci, Grafika (beta)).
+    perfParanoidCmd() {
+      return "echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf-event-paranoid.conf\nsudo sysctl -p /etc/sysctl.d/60-perf-event-paranoid.conf";
     },
     toggleGpuPm(w, g) {
       const k = this.gpuFixKey(w, g);
@@ -3424,9 +3471,28 @@ createApp({
         tip.style.top = Math.round(Math.max(8, y)) + 'px';
       };
       const hide = () => { clearTimeout(timer); tip.classList.remove('show'); cur = null; };
+      // 2.15.0-dev.15: popisek, který jen opakuje text celý vidět v prvku, se neukáže – jen když je text opravdu zkrácený
+      // („…“, line-clamp, oříznutý rodičem). Popisky s něčím navíc (celá cesta, Zdroj / Cíl, ikony bez textu) beze změny.
+      const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+      const cut = (n) => {
+        if (!n || !n.clientWidth) return false;
+        if (n.scrollWidth > n.clientWidth + 1) return getComputedStyle(n).overflowX !== 'visible';
+        if (n.scrollHeight > n.clientHeight + 2) return getComputedStyle(n).overflowY !== 'visible';
+        return false;
+      };
+      const clipped = (el) => {
+        if (cut(el) || Array.from(el.querySelectorAll('*')).slice(0, 40).some(cut)) return true;
+        for (let p = el.parentElement, i = 0; p && i < 3; p = p.parentElement, i++) if (cut(p)) return true;
+        return false;
+      };
+      const repeatsVisible = (el, txt) => {
+        const t = norm(txt);
+        return !!t && norm(el.innerText || el.textContent).includes(t) && !clipped(el);
+      };
       const show = (el) => {
         const txt = el.getAttribute('data-hb-tip') || '';
         if (!txt || !el.isConnected) return;
+        if (repeatsVisible(el, txt)) { tip.classList.remove('show'); return; }
         tip.textContent = txt;
         tip.className = 'tone-' + (el.getAttribute('data-hb-tip-tone') || 'brand');
         place(el);

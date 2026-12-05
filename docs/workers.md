@@ -97,7 +97,9 @@ Without it the worker card shows only the load of HB Cluster encodes. Two steps,
    ```
    The first command keeps the setting after a restart of the computer, the second one applies it right away. With `2`, users without administrator rights can measure only their own programs, not the kernel or the whole processor.
 
-Check: `cat /proc/sys/kernel/perf_event_paranoid` prints `2` (or less) and `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (use your container name) prints `[CAP_PERFMON]`. The worker tries the counters again every 10 minutes, so the total load then shows on the worker card by itself – the setting of the computer needs no restart. To undo it: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` and `sudo sysctl -w kernel.perf_event_paranoid=3`.
+You do not have to guess which step is missing: *How to enable* next to the load bar on the worker card shows only what is needed – the compose lines, the commands for the computer, or both – ready to copy.
+
+Check: `cat /proc/sys/kernel/perf_event_paranoid` prints `2` (or less) and `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (use your container name) prints `[CAP_PERFMON]`. After the setting of the computer the worker tries the counters again within a minute (otherwise every 10 minutes), so the total load then shows on the worker card by itself – the setting of the computer needs no restart. To undo it: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` and `sudo sysctl -w kernel.perf_event_paranoid=3`.
 
 ## ARM (arm64) – beta
 

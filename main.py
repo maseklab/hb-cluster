@@ -4287,7 +4287,11 @@ def api_v2_stop_worker_and_jobs(worker_name: str, req: V2WorkerStopRequest = Non
 
 
 @fastapi_app.delete("/api/v2/workers/{worker_name}")
-def api_v2_delete_worker(worker_name: str):
+def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = False, history: bool = False):
+    # 2.15.0-dev.15: potvrzení na kartě – volitelně zrušit i schválení (klíč workeru) a smazat historii ve Statistikách.
+    # Worker (požadavek s jeho klíčem) mazat nesmí nic – ani sebe, ani jiné workery.
+    if getattr(request.state, "is_worker_auth", False):
+        raise HTTPException(status_code=403, detail="worker_action_not_allowed")
     with db_scope(commit=True, immediate=True) as db:
         r_cnt = db.query(models.Job.id).filter(
             models.Job.worker_name == worker_name,
@@ -4303,7 +4307,13 @@ def api_v2_delete_worker(worker_name: str):
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
         mc.save_manager_config(db)
-    return {"ok": True}
+    out = {"ok": True, "revoked": 0}
+    if revoke:
+        out["revoked"] = WREG.remove_by_name(worker_name)
+    if history:
+        res = _delete_worker_stats_response(worker_name)
+        out["history"] = {"deleted_rows": int(res.get("deleted_rows") or 0), "deleted_jobs": int(res.get("deleted_jobs") or 0)}
+    return out
 
 
 @fastapi_app.post("/api/v2/cluster/action")

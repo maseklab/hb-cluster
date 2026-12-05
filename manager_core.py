@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.14"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.15"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3189,8 +3189,13 @@ def _clean_gpu_load(raw) -> list:
             continue
         if pct(g.get("enc")) is not None:
             ent["enc"] = pct(g.get("enc"))
-        if ent["util"] is None and g.get("util_na") == "perfmon":
-            ent["util_na"] = "perfmon"   # Intel na Linuxu bez oprávnění PERFMON – karta nabídne „Jak zapnout“ (2.15.0-dev.13)
+        if ent["util"] is None and g.get("util_na") in ("perfmon", "paranoid", "other"):
+            # Intel na Linuxu bez celkového vytížení – karta nabídne „Jak zapnout“ (2.15.0-dev.13) jen s chybějícím krokem
+            # (2.15.0-dev.15): perfmon = compose, paranoid = příkazy pro počítač, other = odkaz na dokumentaci
+            ent["util_na"] = g.get("util_na")
+            par = g.get("paranoid")
+            if isinstance(par, int) and not isinstance(par, bool) and -5 <= par <= 10:
+                ent["paranoid"] = par
         mt, mu = gb(g.get("mem_total_gb")), gb(g.get("mem_used_gb"))
         if mt:
             ent["mem_total_gb"] = mt
