@@ -63,6 +63,7 @@ NOT_PACKAGED = {
     "workers/config.json": "lokální vývojová konfigurace (není v gitu)",
     "workers/hbw.ico": "kopie static/hbw.ico pro spuštění workeru přímo z repozitáře",
     "workers/hb_encoders.py": "katalog kodérů – potřebuje ho jen Manager (test grafiky ve workerech se bez něj obejde)",
+    "workers/gpu_names.json": "názvy grafik pro Linux worker (na Windows je dodá ovladač) – součást Docker obrazu",
 }
 
 _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cache", "ota_stage"}

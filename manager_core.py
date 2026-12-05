@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.12"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.13"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3004,8 +3004,15 @@ def worker_gpu_summary(w_name: str):
     if not devs and not encs and state in ("no_gpu", "pending", ""):
         return None
     prog = gpu.get("prog") if isinstance(gpu.get("prog"), list) and len(gpu.get("prog")) == 2 else None
+    # Dekóduje procesor místo grafiky (2.15.0-dev.13): „hb“ = HandBrake 1.11 na Linuxu neumí Quick Sync dekódování,
+    # „failed“ = dekódování na grafice na tomto workeru selhalo (do nového testu grafiky). Karta to ukáže u výrobce.
+    hwdec = {}
+    raw_hd = gpu.get("hwdec") if isinstance(gpu.get("hwdec"), dict) else {}
+    for v, r in raw_hd.items():
+        if v in hbe.GPU_DEVICES and isinstance(r, dict) and r.get("off") is True:
+            hwdec[v] = "hb" if r.get("why") == "hb" else "failed"
     return {"state": state, "ts": int(gpu.get("ts") or 0), "devices": devs, "encoders": encs,
-            "why": str(gpu.get("why") or "")[:120], "prog": prog}
+            "why": str(gpu.get("why") or "")[:120], "prog": prog, "hwdec": hwdec}
 
 
 def worker_waits_for_update(w: dict, now: float = None) -> bool:
@@ -3182,6 +3189,8 @@ def _clean_gpu_load(raw) -> list:
             continue
         if pct(g.get("enc")) is not None:
             ent["enc"] = pct(g.get("enc"))
+        if ent["util"] is None and g.get("util_na") == "perfmon":
+            ent["util_na"] = "perfmon"   # Intel na Linuxu bez oprávnění PERFMON – karta nabídne „Jak zapnout“ (2.15.0-dev.13)
         mt, mu = gb(g.get("mem_total_gb")), gb(g.get("mem_used_gb"))
         if mt:
             ent["mem_total_gb"] = mt

@@ -1708,6 +1708,9 @@ Core UI Architecture:
                   <span :class="brandIco(g.key) ? 'w-24' : 'w-14'" class="shrink-0"><span :title="encDevLabel(g.key)" class="border border-slate-600 text-slate-200 text-[11px] font-bold px-1.5 h-[22px] rounded inline-flex items-center gap-1"><span v-if="brandIco(g.key)" class="ico-box" v-html="brandIco(g.key)"></span><span v-if="!brandIsWordmark(g.key)">{{ encDevLabel(g.key) }}</span></span></span>
                   <span class="font-semibold text-slate-200 min-w-0" :title="g.tip || ''">{{ gpuModelShort(g) }}</span>
                   <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="bg-amber-950 border border-amber-700 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help shrink-0">{{ t('wrk_gpu_no_access') }}</span>
+                  <!-- DEKÓDUJE PROCESOR (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování / dekódování na grafice tu selhalo -->
+                  <span v-if="gpuHwdecWhy(w, g)" :title="t('wrk_gpu_hwdec_tip_' + gpuHwdecWhy(w, g))" data-gpu-hwdec
+                        class="border border-slate-600 text-slate-300 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help shrink-0 inline-flex items-center gap-1"><span class="ico-box" v-html="ico('cpu', 'w-3.5 h-3.5')"></span>{{ t('wrk_gpu_hwdec_cpu') }}</span>
                   <!-- JAK ZAPNOUT (2.15.0-dev.11): Linux worker, grafika Intel / NVIDIA bez přístupu – návod se otevře až po kliknutí -->
                   <button v-if="workerGpuFix(w, g)" type="button" @click="toggleGpuFix(w, g)" :aria-expanded="gpuFixOpen[gpuFixKey(w, g)] ? 'true' : 'false'" data-gpu-fix-btn
                           :class="gpuFixOpen[gpuFixKey(w, g)] ? 'bg-sky-950 border-sky-500 text-sky-200' : 'bg-slate-900 border-slate-600 hover:border-sky-500 text-sky-300 hover:text-sky-200'"
@@ -1766,6 +1769,36 @@ Core UI Architecture:
                         <div :class="ramLevelBarCls(gl.vram, 'bg-slate-300/80')" class="absolute inset-y-0 left-0 transition-all duration-300" :style="{ width: ramPct(gl.vram) + '%' }"></div>
                       </div>
                       <span :class="ramLevelTextCls(gl.vram)" class="font-bold">{{ gl.vram.txt }}</span>
+                    </div>
+                    <!-- JAK ZAPNOUT celkové vytížení (2.15.0-dev.13): Intel na Linuxu bez oprávnění PERFMON -->
+                    <button v-if="workerGpuPmFix(w, g, gl)" type="button" @click="toggleGpuPm(w, g)" :aria-expanded="gpuPmOpen[gpuFixKey(w, g)] ? 'true' : 'false'" :title="t('mon_gpu_no_util')" data-gpu-pm-btn
+                            :class="gpuPmOpen[gpuFixKey(w, g)] ? 'bg-sky-950 border-sky-500 text-sky-200' : 'bg-slate-900 border-slate-600 hover:border-sky-500 text-sky-300 hover:text-sky-200'"
+                            class="border font-sans text-[11px] font-bold px-1.5 py-0.5 rounded inline-flex items-center gap-1 cursor-pointer transition shrink-0">
+                      <span class="ico-box" v-html="ico('tool', 'w-3.5 h-3.5')"></span><span>{{ t('wrk_gpu_fix_btn') }}</span><span class="ico-box transition-transform" :class="gpuPmOpen[gpuFixKey(w, g)] ? 'rotate-180' : ''" v-html="ico('chevron-down', 'w-3 h-3')"></span>
+                    </button>
+                  </div>
+                  <div v-if="gl && workerGpuPmFix(w, g, gl) && gpuPmOpen[gpuFixKey(w, g)]" :class="brandIco(g.key) ? 'sm:pl-[6.5rem]' : 'sm:pl-16'" data-gpu-pm>
+                    <div class="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5 space-y-1.5 text-[11px] text-slate-300 leading-snug">
+                      <div>{{ t('wrk_gpu_pm_intro') }}</div>
+                      <div>{{ t('wrk_gpu_fix_where') }}</div>
+                      <div class="flex items-start gap-2">
+                        <pre class="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-emerald-300 overflow-x-auto leading-relaxed">{{ workerGpuPmFix(w, g, gl).yaml }}</pre>
+                        <button type="button" @click="copyWithFeedback(workerGpuPmFix(w, g, gl).yaml, 'gpu_pm_yaml|' + gpuFixKey(w, g), t('wrk_gpu_fix_copy_lbl'))" :title="t('wrk_gpu_fix_copy_lbl')" :aria-label="t('wrk_gpu_fix_copy_lbl')" data-gpu-pm-copy="yaml"
+                                :class="copiedKey === 'gpu_pm_yaml|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                                class="border rounded-lg p-1.5 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+                      </div>
+                      <div>{{ t('wrk_gpu_pm_have') }}</div>
+                      <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span>{{ t('wrk_gpu_fix_cli') }}</span>
+                        <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+                          <code class="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-emerald-300">{{ workerGpuPmFix(w, g, gl).cli }}</code>
+                          <button type="button" @click="copyWithFeedback(workerGpuPmFix(w, g, gl).cli, 'gpu_pm_cli|' + gpuFixKey(w, g), 'Docker CLI')" title="Docker CLI" aria-label="Docker CLI" data-gpu-pm-copy="cli"
+                                  :class="copiedKey === 'gpu_pm_cli|' + gpuFixKey(w, g) ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'"
+                                  class="border rounded-lg p-1 shrink-0 cursor-pointer transition"><span class="ico-box" v-html="ico('copy', 'w-3 h-3')"></span></button>
+                        </span>
+                      </div>
+                      <div>{{ t('wrk_gpu_pm_restart') }}</div>
+                      <a :href="linuxGpuDocsUrl()" target="_blank" rel="noopener noreferrer" class="inline-block font-bold text-sky-300 hover:text-sky-200 underline underline-offset-2">{{ t('add_wrk_lin_gpu_docs') }} →</a>
                     </div>
                   </div>
                 </template>
@@ -3944,6 +3977,11 @@ Core UI Architecture:
                       :class="linGpuOn(addWorkerModal, opt) ? 'bg-emerald-950/70 border-emerald-500 text-emerald-300 ring-1 ring-emerald-500/60' : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'"
                       class="border rounded-xl px-2 py-1.5 text-xs font-black transition cursor-pointer">{{ t('add_wrk_lin_gpu_' + opt) }}</button>
             </div>
+            <label v-if="linGpuOn(addWorkerModal, 'intel')" class="flex items-start gap-2 cursor-pointer pt-0.5" data-onb-gpu-perfmon>
+              <input type="checkbox" v-model="addWorkerModal.linGpuPerfmon" class="w-4 h-4 mt-0.5 rounded bg-slate-950 border-slate-600 text-emerald-500 cursor-pointer">
+              <span><span class="font-bold text-slate-200 text-xs">{{ t('add_wrk_lin_gpu_perfmon') }}</span>
+                <span class="block text-[10px] text-slate-400">{{ t('add_wrk_lin_gpu_perfmon_sub') }}</span></span>
+            </label>
             <div class="text-[10px] text-slate-400" data-onb-gpu-sub>{{ linGpuOn(addWorkerModal, 'none') ? t('add_wrk_lin_gpu_none_sub') + ' ' + t('add_wrk_lin_gpu_multi') : linuxGpuChecks(addWorkerModal).map(c => t('add_wrk_lin_gpu_' + c.key + '_sub')).join(' ') }}</div>
             <div v-if="!linGpuOn(addWorkerModal, 'none')" data-onb-gpu-guide class="text-[10px] text-slate-300 space-y-0.5">
               <div v-if="linGpuOn(addWorkerModal, 'nvidia')" class="text-amber-200">{{ t('add_wrk_lin_gpu_nvidia_hint') }}</div>

@@ -2470,94 +2470,129 @@ def process_job_thread(
                 eco_mode=is_eco_start, eco_threads=eco_t_start,
                 burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
             )
+            # Dekódování na grafice (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování (A) → obezlička B
+            # (HandBrake běží ze složky úlohy s odkazem „0“ na grafiku Intel; ODSTRANIT s opravou HandBrake), jinak / když na
+            # tomto workeru dekódování na grafice dřív selhalo (C) dekóduje procesor, kodér grafiky zůstává
+            hb_ver_job = test_hb_binary(jt.get("hbcli"))[1] if jt.get("hbcli") else ""
+            cmd, hwd = wc.plan_hw_decode(cmd, hb_ver_job, gpu_probe, qsv_dir_fn=lambda: wc.hb_qsv_device_dir(j_tmp))
+            if hwd["skipped"]:
+                log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
+            elif hwd["workaround"]:
+                log(wc.T('w_id_hwdec_workaround', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"]), hb_ver_job))
             log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
 
-            # env: složky s knihovnami ovladače NVIDIA mimo standardní místa (WSL 2 aj.) – jinak je HandBrakeCLI nenačte (2.15.0-dev.11)
-            hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace',
-                                    env=wc.hb_subprocess_env())
-            with jobs_lock:
-                if job_id not in active_jobs or active_jobs[job_id].get("cancelled"):
-                    wc.kill_process_tree(hb_p)
-                    raise InterruptedError("Cancelled")
-                active_jobs[job_id]["process"] = hb_p
-
-            apply_linux_power_mode(current_power_mode)
-
-            p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
-            l_chk, l_log, l_pwr = 0.0, 0.0, time.time()
-            l_pct = -1
-            hb_tail = []
-            e_t0 = time.time()
-            pause_guard_state = {"suspended": False, "reason": ""}
-            write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
-
-            def _set_step_msg(msg_txt: str):
+            for _hd_try in (0, 1):
+                # env: složky s knihovnami ovladače NVIDIA mimo standardní místa (WSL 2 aj.) – jinak je HandBrakeCLI nenačte (2.15.0-dev.11)
+                # cwd: obezlička B – složka s odkazem „0“ na grafiku Intel (jen HandBrake 1.11 + Quick Sync dekódování)
+                hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace',
+                                        env=wc.hb_subprocess_env(), cwd=hwd.get("cwd") or None)
                 with jobs_lock:
-                    if job_id in active_jobs:
-                        active_jobs[job_id]["step_message"] = msg_txt
+                    if job_id not in active_jobs or active_jobs[job_id].get("cancelled"):
+                        wc.kill_process_tree(hb_p)
+                        raise InterruptedError("Cancelled")
+                    active_jobs[job_id]["process"] = hb_p
 
-            for ln in hb_p.stdout:
-                if _check_cancel(False):
-                    wc.kill_process_tree(hb_p)
-                    break
-                cln = ln.strip()
-                if cln:
-                    hb_tail.append(cln)
-                    if len(hb_tail) > 15:
-                        hb_tail.pop(0)
+                apply_linux_power_mode(current_power_mode)
 
-                m = p_re.search(ln)
-                ct = time.time()
-                if ct - l_pwr >= 5.0:
-                    apply_linux_power_mode(current_power_mode)
-                    l_pwr = ct
+                p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
+                l_chk, l_log, l_pwr = 0.0, 0.0, time.time()
+                l_pct = -1
+                hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
+                e_t0 = time.time()
+                pause_guard_state = {"suspended": False, "reason": ""}
+                write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
 
-                if m:
-                    prog = float(m.group(1))
-                    st_s = m.group(2)
-                    fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
-                    em = re.search(r"ETA ([\w\d]+)", st_s)
-                    f_cur = float(fm.group(1)) if fm else 0.0
-                    f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
-                    eta_s = wc.parse_hb_eta_to_seconds(em.group(1) if em else "")
-                    elap = ct - e_t0
-
+                def _set_step_msg(msg_txt: str):
                     with jobs_lock:
                         if job_id in active_jobs:
-                            active_jobs[job_id]["progress"] = prog
-                            active_jobs[job_id]["fps_current"] = f_cur
-                            active_jobs[job_id]["fps_avg"] = f_avg
-                            active_jobs[job_id]["speed_mbps"] = 0.0
-                            active_jobs[job_id]["elapsed_sec"] = int(elap)
-                            active_jobs[job_id]["eta_sec"] = eta_s
-                            active_jobs[job_id]["transferred_bytes"] = 0
-                            active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
-                            active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                            active_jobs[job_id]["step_message"] = msg_txt
 
-                    cur_int_pct = int(prog)
-                    if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
-                        log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
-                        l_log = ct
-                        l_pct = cur_int_pct
-
-                if is_job_user_paused(job_id) or (ct - l_chk > 3.0):
-                    if _check_cancel(True):
+                for ln in hb_p.stdout:
+                    if _check_cancel(False):
                         wc.kill_process_tree(hb_p)
                         break
-                    wc.check_live_pause_and_disk_guard(
-                        hb_p, write_dir_to_watch, pause_guard_state,
-                        _check_cancel, lambda: is_job_user_paused(job_id),
-                        log_fn=log, status_cb=_set_step_msg
-                    )
-                    l_chk = time.time()
+                    hbo.feed(ln)
 
-            hb_p.wait()
+                    m = p_re.search(ln)
+                    ct = time.time()
+                    if ct - l_pwr >= 5.0:
+                        apply_linux_power_mode(current_power_mode)
+                        l_pwr = ct
 
-            if _check_cancel(True):
-                raise InterruptedError("Cancelled")
+                    if m:
+                        prog = float(m.group(1))
+                        st_s = m.group(2)
+                        fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
+                        em = re.search(r"ETA ([\w\d]+)", st_s)
+                        f_cur = float(fm.group(1)) if fm else 0.0
+                        f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
+                        eta_s = wc.parse_hb_eta_to_seconds(em.group(1) if em else "")
+                        elap = ct - e_t0
+
+                        with jobs_lock:
+                            if job_id in active_jobs:
+                                active_jobs[job_id]["progress"] = prog
+                                active_jobs[job_id]["fps_current"] = f_cur
+                                active_jobs[job_id]["fps_avg"] = f_avg
+                                active_jobs[job_id]["speed_mbps"] = 0.0
+                                active_jobs[job_id]["elapsed_sec"] = int(elap)
+                                active_jobs[job_id]["eta_sec"] = eta_s
+                                active_jobs[job_id]["transferred_bytes"] = 0
+                                active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
+                                active_jobs[job_id]["net_fallback_reason"] = fb_reason
+
+                        cur_int_pct = int(prog)
+                        if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
+                            log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
+                            l_log = ct
+                            l_pct = cur_int_pct
+
+                    if is_job_user_paused(job_id) or (ct - l_chk > 3.0):
+                        if _check_cancel(True):
+                            wc.kill_process_tree(hb_p)
+                            break
+                        wc.check_live_pause_and_disk_guard(
+                            hb_p, write_dir_to_watch, pause_guard_state,
+                            _check_cancel, lambda: is_job_user_paused(job_id),
+                            log_fn=log, status_cb=_set_step_msg
+                        )
+                        l_chk = time.time()
+
+                hb_p.wait()
+
+                if _check_cancel(True):
+                    raise InterruptedError("Cancelled")
+
+                # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned znovu
+                # s dekódováním na procesoru; worker si to pamatuje (do nového testu grafiky), kodér se neblokuje
+                if (_hd_try == 0 and hb_p.returncode != 0 and is_running and hwd["used"]
+                        and hbo.hw_decode_start_failure()):
+                    log(wc.T('w_id_hwdec_retry_cpu', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
+                    if hbo.errors:
+                        log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
+                    if gpu_probe is not None:
+                        gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                    cmd = wc.hb_cmd_without_hw_decode(cmd)
+                    hwd = dict(hwd, used=False, retried=True, cwd="")
+                    try:
+                        if os.path.isfile(w_dest):
+                            os.remove(w_dest)
+                    except Exception:
+                        pass
+                    with jobs_lock:
+                        if job_id in active_jobs:
+                            active_jobs[job_id]["progress"] = 0.0
+                    log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
+                    continue
+                if (_hd_try == 1 and hb_p.returncode != 0 and is_running and hbo.max_pct <= 0.0
+                        and gpu_probe is not None):
+                    # ani s procesorem se převod nerozběhl → příčina není v dekódování, paměť zrušit
+                    gpu_probe.clear_hwdec_failure(hwd["vendor"])
+                    log(wc.T('w_id_hwdec_retry_failed', job_id))
+                break
 
             if hb_p.returncode != 0 and is_running:
-                hb_err_msg = f"HandBrake failed (code {hb_p.returncode}). Log: {' | '.join(hb_tail[-6:])}"
+                hb_err_msg = hbo.failure_message(hb_p.returncode)
                 if pm_done and _pm_try == 0:
                     log(wc.T('w_id_premux_audit_fallback', job_id, hb_err_msg))
                     continue
@@ -2896,7 +2931,7 @@ def process_job_thread(
             else:
                 log(wc.T('w_critical_error_job', job_id, e))
                 try:
-                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                 except Exception:
                     pass
     finally:
@@ -3331,7 +3366,8 @@ if __name__ == "__main__":
     restore_held_jobs_on_startup()
     try:
         gpu_probe = wc.GpuProbe(WORKER_DATA_DIR, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
-                                busy_fn=_gpu_job_running, log_fn=log)
+                                busy_fn=_gpu_job_running, log_fn=log,
+                                hb_version_fn=lambda p: test_hb_binary(p)[1])   # verze HandBrake → karta (2.15.0-dev.13)
         gpu_probe.start()
         gpu_load = wc.GpuLoadMonitor(devices_fn=gpu_probe.devices)
         gpu_load.start()

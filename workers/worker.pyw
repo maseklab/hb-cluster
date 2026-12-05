@@ -8535,120 +8535,148 @@ class HandBrakeWorkerApp:
                     eco_mode=(eff_pm in ("ECO", "HYBRID_ECO", "CUSTOM")), eco_threads=eco_t_cmd,
                     burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
                 )
+                # Dekódování na grafice (2.15.0-dev.13): dřív na tomto počítači selhalo (C) → dekóduje procesor, kodér
+                # grafiky zůstává. Chyba HandBrake 1.11 s číslem grafiky (A) se týká jen Linuxu – na Windows je číslo správně.
+                cmd, hwd = wc.plan_hw_decode(cmd, "", self.gpu_probe)
+                if hwd["skipped"]:
+                    self.log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
                 self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
-                hb_p = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    universal_newlines=True, encoding='utf-8', errors='replace',
-                    creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
-                )
+                for _hd_try in (0, 1):
+                    hb_p = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        universal_newlines=True, encoding='utf-8', errors='replace',
+                        creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+                    )
 
-                with self.jobs_lock:
-                    if job_id not in self.active_jobs or self.active_jobs[job_id].get("cancelled"):
-                        wc.kill_process_tree(hb_p, wait_s=2.0)
-                        raise InterruptedError("Cancelled")
-                    self.active_jobs[job_id]["process"] = hb_p
-                    pause_guard_state = self.active_jobs[job_id].get("pause_guard_state") or {"suspended": False, "reason": "", "lock": threading.Lock()}
-                    pause_guard_state["suspended"] = False
-                    pause_guard_state["reason"] = ""
-                    self.active_jobs[job_id]["pause_guard_state"] = pause_guard_state
-
-                self.apply_current_power_state_now()
-
-                p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
-                l_chk, l_ui, l_log, l_pwr = 0.0, 0.0, 0.0, time.time()
-                l_pct = -1
-                hb_tail = []
-                e_t0 = time.time()
-                cur_prog = [0.0]
-                write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
-
-                def _on_pause_state_cb(status_txt: str):
                     with self.jobs_lock:
-                        if job_id in self.active_jobs:
-                            self.active_jobs[job_id]["step_message"] = status_txt
-                            self.active_jobs[job_id]["disk_paused"] = bool(status_txt)
-                    if status_txt:
-                        self.update_job_ui(job_id, f"[{wc.T('w_paused')}] {ui_m_lbl}", cur_prog[0], "PAUSED", status_txt)
-                    else:
-                        self.update_job_ui(job_id, enc_lbl, cur_prog[0], "", wc.T('w_resuming'))
-                    self.update_pause_encode_btn_ui()
-                    self.refresh_tray_and_window_icon()
-
-                for ln in hb_p.stdout:
-                    if _check_cancel(False):
-                        try:
+                        if job_id not in self.active_jobs or self.active_jobs[job_id].get("cancelled"):
                             wc.kill_process_tree(hb_p, wait_s=2.0)
-                        except Exception:
-                            pass
-                        break
+                            raise InterruptedError("Cancelled")
+                        self.active_jobs[job_id]["process"] = hb_p
+                        pause_guard_state = self.active_jobs[job_id].get("pause_guard_state") or {"suspended": False, "reason": "", "lock": threading.Lock()}
+                        pause_guard_state["suspended"] = False
+                        pause_guard_state["reason"] = ""
+                        self.active_jobs[job_id]["pause_guard_state"] = pause_guard_state
 
-                    cln = ln.strip()
-                    if cln:
-                        hb_tail.append(cln)
-                        if len(hb_tail) > 15:
-                            hb_tail.pop(0)
+                    self.apply_current_power_state_now()
 
-                    m = p_re.search(ln)
-                    ct = time.time()
-                    if ct - l_pwr >= 5.0:
-                        self.apply_current_power_state_now()
-                        l_pwr = ct
+                    p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
+                    l_chk, l_ui, l_log, l_pwr = 0.0, 0.0, 0.0, time.time()
+                    l_pct = -1
+                    hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
+                    e_t0 = time.time()
+                    cur_prog = [0.0]
+                    write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
 
-                    if m:
-                        prog = float(m.group(1))
-                        cur_prog[0] = prog
-                        st_s = m.group(2)
-                        fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
-                        em = re.search(r"ETA ([\w\d]+)", st_s)
-
-                        f_cur = float(fm.group(1)) if fm else 0.0
-                        f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
-                        eta_r = em.group(1) if em else ""
-                        eta_s = wc.parse_hb_eta_to_seconds(eta_r)
-                        elap = ct - e_t0
-
+                    def _on_pause_state_cb(status_txt: str):
                         with self.jobs_lock:
                             if job_id in self.active_jobs:
-                                self.active_jobs[job_id]["progress"] = prog
-                                self.active_jobs[job_id]["fps_current"] = f_cur
-                                self.active_jobs[job_id]["fps_avg"] = f_avg
-                                self.active_jobs[job_id]["speed_mbps"] = 0.0
-                                self.active_jobs[job_id]["elapsed_sec"] = int(elap)
-                                self.active_jobs[job_id]["eta_sec"] = eta_s
-                                self.active_jobs[job_id]["transferred_bytes"] = 0
-                                self.active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
-                                self.active_jobs[job_id]["net_fallback_reason"] = fb_reason
-                        if ct - l_ui > 1.0:
-                            self.update_job_ui(job_id, enc_lbl, prog, f"{f_cur:.1f} fps", eta_r, elapsed_sec=int(elap))
-                            l_ui = ct
+                                self.active_jobs[job_id]["step_message"] = status_txt
+                                self.active_jobs[job_id]["disk_paused"] = bool(status_txt)
+                        if status_txt:
+                            self.update_job_ui(job_id, f"[{wc.T('w_paused')}] {ui_m_lbl}", cur_prog[0], "PAUSED", status_txt)
+                        else:
+                            self.update_job_ui(job_id, enc_lbl, cur_prog[0], "", wc.T('w_resuming'))
+                        self.update_pause_encode_btn_ui()
+                        self.refresh_tray_and_window_icon()
 
-                        cur_int_pct = int(prog)
-                        if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
-                            self.log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
-                            l_log = ct
-                            l_pct = cur_int_pct
-
-                    if self.is_job_user_paused(job_id) or (ct - l_chk > 3.0):
-                        if _check_cancel(True):
+                    for ln in hb_p.stdout:
+                        if _check_cancel(False):
                             try:
                                 wc.kill_process_tree(hb_p, wait_s=2.0)
                             except Exception:
                                 pass
                             break
-                        wc.check_live_pause_and_disk_guard(
-                            hb_p, write_dir_to_watch, pause_guard_state,
-                            _check_cancel, lambda: self.is_job_user_paused(job_id),
-                            log_fn=self.log, status_cb=_on_pause_state_cb
-                        )
-                        l_chk = time.time()
 
-                hb_p.wait()
+                        hbo.feed(ln)
 
-                if _check_cancel(True):
-                    raise InterruptedError("Cancelled")
+                        m = p_re.search(ln)
+                        ct = time.time()
+                        if ct - l_pwr >= 5.0:
+                            self.apply_current_power_state_now()
+                            l_pwr = ct
+
+                        if m:
+                            prog = float(m.group(1))
+                            cur_prog[0] = prog
+                            st_s = m.group(2)
+                            fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
+                            em = re.search(r"ETA ([\w\d]+)", st_s)
+
+                            f_cur = float(fm.group(1)) if fm else 0.0
+                            f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
+                            eta_r = em.group(1) if em else ""
+                            eta_s = wc.parse_hb_eta_to_seconds(eta_r)
+                            elap = ct - e_t0
+
+                            with self.jobs_lock:
+                                if job_id in self.active_jobs:
+                                    self.active_jobs[job_id]["progress"] = prog
+                                    self.active_jobs[job_id]["fps_current"] = f_cur
+                                    self.active_jobs[job_id]["fps_avg"] = f_avg
+                                    self.active_jobs[job_id]["speed_mbps"] = 0.0
+                                    self.active_jobs[job_id]["elapsed_sec"] = int(elap)
+                                    self.active_jobs[job_id]["eta_sec"] = eta_s
+                                    self.active_jobs[job_id]["transferred_bytes"] = 0
+                                    self.active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
+                                    self.active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                            if ct - l_ui > 1.0:
+                                self.update_job_ui(job_id, enc_lbl, prog, f"{f_cur:.1f} fps", eta_r, elapsed_sec=int(elap))
+                                l_ui = ct
+
+                            cur_int_pct = int(prog)
+                            if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
+                                self.log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
+                                l_log = ct
+                                l_pct = cur_int_pct
+
+                        if self.is_job_user_paused(job_id) or (ct - l_chk > 3.0):
+                            if _check_cancel(True):
+                                try:
+                                    wc.kill_process_tree(hb_p, wait_s=2.0)
+                                except Exception:
+                                    pass
+                                break
+                            wc.check_live_pause_and_disk_guard(
+                                hb_p, write_dir_to_watch, pause_guard_state,
+                                _check_cancel, lambda: self.is_job_user_paused(job_id),
+                                log_fn=self.log, status_cb=_on_pause_state_cb
+                            )
+                            l_chk = time.time()
+
+                    hb_p.wait()
+
+                    if _check_cancel(True):
+                        raise InterruptedError("Cancelled")
+
+                    # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned
+                    # znovu s dekódováním na procesoru; počítač si to pamatuje (do nového testu grafiky), kodér se neblokuje
+                    if (_hd_try == 0 and hb_p.returncode != 0 and self.is_running and hwd["used"]
+                            and hbo.hw_decode_start_failure()):
+                        self.log(wc.T('w_id_hwdec_retry_cpu', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
+                        if hbo.errors:
+                            self.log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
+                        self.gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                        cmd = wc.hb_cmd_without_hw_decode(cmd)
+                        hwd = dict(hwd, used=False, retried=True)
+                        try:
+                            if os.path.isfile(w_dest):
+                                os.remove(w_dest)
+                        except Exception:
+                            pass
+                        with self.jobs_lock:
+                            if job_id in self.active_jobs:
+                                self.active_jobs[job_id]["progress"] = 0.0
+                        self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
+                        continue
+                    if _hd_try == 1 and hb_p.returncode != 0 and self.is_running and hbo.max_pct <= 0.0:
+                        # ani s procesorem se převod nerozběhl → příčina není v dekódování, paměť zrušit
+                        self.gpu_probe.clear_hwdec_failure(hwd["vendor"])
+                        self.log(wc.T('w_id_hwdec_retry_failed', job_id))
+                    break
 
                 if hb_p.returncode != 0 and self.is_running:
-                    hb_err_msg = f"HandBrake failed (code {hb_p.returncode}). Log: {' | '.join(hb_tail[-6:])}"
+                    hb_err_msg = hbo.failure_message(hb_p.returncode)
                     if pm_done and _pm_try == 0:
                         self.log(wc.T('w_id_premux_audit_fallback', job_id, hb_err_msg))
                         continue
@@ -9015,7 +9043,7 @@ class HandBrakeWorkerApp:
                 else:
                     self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
                     try:
-                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                     except Exception:
                         pass
         finally:

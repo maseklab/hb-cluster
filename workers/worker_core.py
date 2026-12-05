@@ -7724,6 +7724,221 @@ def job_error_phase(exc) -> str:
     return "other"
 
 
+# ==============================================================================
+# VÝSTUP HANDBRAKE A DEKÓDOVÁNÍ NA GRAFICE (2.15.0-dev.13)
+# ==============================================================================
+# Chybové řádky (D): HandBrake vypíše příčinu („ERROR: hwaccel: failed to create hwdevice“, „Failure to initialise
+# thread …“) dřív než posledních pár řádků, které se posílaly Manageru – v hlášení chyběla. Rutinní hlášky z pokusu
+# číst zdroj jako DVD / Blu-ray (udfread, libdvdnav, BDMV …) a z vykreslování titulků (libass) se nesbírají.
+HB_TAIL_LINES = 15
+HB_ERR_LINES_MAX = 6
+HB_ERROR_DETAIL_MAX = 250
+_HB_ERR_RE = re.compile(r"\bERROR\b|\bFailure\b|\bfailed\b|\berror\b(?!s)|No VA display", re.I)
+_HB_ERR_NOISE_RE = re.compile(r"udfread|disc\.c|bluray|BDMV|libdvd|dvdnav|dvdread|VIDEO_TS|\bdvd:|fontselect|\[ass\]|libass", re.I)
+_HB_TS_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*")
+_HB_ERR_PREFIX_RE = re.compile(r"^ERROR:\s*")
+_HB_PROGRESS_RE = re.compile(r"Encoding: task \d+ of \d+, (\d+(?:\.\d+)?) %")
+_HB_ZERO_FRAMES_RE = re.compile(r"decoder done: 0 frames|sync: got 0 frames")
+_HB_WORK_RESULT_RE = re.compile(r"work result = (\d+)")
+_HB_HWDEV_ERR_RE = re.compile(r"hwdevice|hwaccel|No VA display|MFX|qsv|nvdec|cuvid", re.I)
+
+
+class HbOutput:
+    """Výstup HandBrakeCLI během převodu: posledních HB_TAIL_LINES řádků, chybové řádky z celého běhu (D), nejvyšší
+    hlášený postup a znaky, že převod skončil dřív, než zpracoval první snímek (C)."""
+
+    def __init__(self):
+        self.tail = []
+        self.errors = []
+        self._err_keys = set()
+        self.max_pct = 0.0
+        self.zero_frames = False
+        self.work_result = None
+
+    def feed(self, line):
+        cln = str(line or "").strip()
+        if not cln:
+            return
+        self.tail.append(cln)
+        if len(self.tail) > HB_TAIL_LINES:
+            self.tail.pop(0)
+        m = _HB_PROGRESS_RE.search(cln)
+        if m:
+            try:
+                self.max_pct = max(self.max_pct, float(m.group(1)))
+            except ValueError:
+                pass
+        if _HB_ZERO_FRAMES_RE.search(cln):
+            self.zero_frames = True
+        m = _HB_WORK_RESULT_RE.search(cln)
+        if m:
+            self.work_result = int(m.group(1))
+        if len(self.errors) < HB_ERR_LINES_MAX and _HB_ERR_RE.search(cln) and not _HB_ERR_NOISE_RE.search(cln):
+            key = _HB_ERR_PREFIX_RE.sub("", _HB_TS_RE.sub("", cln))[:200]
+            if key and key not in self._err_keys:
+                self._err_keys.add(key)
+                self.errors.append(key)
+
+    def failure_message(self, returncode) -> str:
+        """Text chyby: „HandBrake failed (code N).“ (podle začátku Manager pozná selhání HandBrake), chybové řádky,
+        které nejsou mezi posledními šesti, a posledních šest řádků jako dřív."""
+        last = self.tail[-6:]
+        errs = [e for e in self.errors if not any(e in t for t in last)]
+        msg = f"HandBrake failed (code {returncode})."
+        if errs:
+            msg += " Errors: " + " | ".join(errs)
+        return msg + " Log: " + " | ".join(last)
+
+    def hw_decode_start_failure(self) -> bool:
+        """C: převod skončil dřív, než zpracoval první snímek, a HandBrake nehlásí nic, co by ukazovalo jinam než na
+        start dekodéru nebo kodéru (0 snímků, chyba 3 = nepodařilo se spustit, chyba připojení ke grafice)."""
+        if self.max_pct > 0.0:
+            return False
+        return bool(self.zero_frames or self.work_result == 3 or any(_HB_HWDEV_ERR_RE.search(e) for e in self.errors))
+
+
+def job_error_detail(exc, limit: int = HB_ERROR_DETAIL_MAX) -> str:
+    """Text chyby pro Manager (pole error_detail, nejvýš limit znaků). Dlouhé hlášení HandBrake s chybovými řádky se
+    zkrátí uprostřed – chybové řádky zůstanou, z konce výstupu jen poslední znaky. Jinak jako dřív (posledních limit)."""
+    s = str(exc or "")
+    if len(s) <= limit:
+        return s
+    if isinstance(exc, HandBrakeFailure) and " Errors: " in s and " Log: " in s:
+        head, tail = s.rsplit(" Log: ", 1)
+        sep = " Log: …"
+        head_max = max(60, (limit - len(sep)) * 2 // 3)
+        if len(head) > head_max:
+            head = head[:head_max - 1] + "…"
+        keep = limit - len(head) - len(sep)
+        return f"{head}{sep}{tail[-keep:]}" if keep > 0 else head[:limit]
+    return s[-limit:]
+
+
+# HandBrake 1.11.x na Linuxu (chyba A): s „--enable-hw-decoding qsv“ si libhb nastaví číslo grafiky (adaptér 0) a FFmpeg
+# ho předá jako zařízení VAAPI, které čeká cestu k uzlu (/dev/dri/renderD128) → „No VA display found for device 0“.
+# Dekodér se pak přepne na procesor, ale kodér Quick Sync (totéž číslo) se nespustí: chyba 3 hned na začátku. Bez
+# dekódování na grafice zůstane číslo -1 a FFmpeg si grafiku Intel najde sám. Opraveno v HandBrake master (commit
+# 2b3466cda9, 11/2026: „pass the DRM render node as the QSV child device on Linux“), větev 1.11.x opravu nemá.
+HB_LINUX_QSV_DECODE_MIN = (1, 12)
+HW_DECODE_VENDOR = {"qsv": "intel", "nvdec": "nvidia"}
+# ------------------------------------------------------------------------------------------------------------------------
+# OBEZLIČKA B (2.15.0-dev.13) – ODSTRANIT, AŽ VYJDE HANDBRAKE S OPRAVOU (commit 2b3466cda9 = první vydání z master, nejspíš
+# 1.12). Kontrola v testech (t30 E8) to při každé dev verzi hlídá; postup odstranění je v CLAUDE.md („Obezličky k odstranění“).
+# Číslo grafiky „0“, které HandBrake 1.11.x předá FFmpegu, FFmpeg otevře jako soubor v aktuální složce. Worker proto HandBrake
+# spouští ze složky úlohy, kde je odkaz „0“ (a „1“…) na uzel grafiky Intel (/dev/dri/renderD128 …) – dekódování na grafice
+# pak funguje. Ověřeno 5. 12. 2026 s HandBrake 1.11.2 na integrované grafice Intel (4K HEVC 10-bit → qsv_h265_10bit): stejná
+# rychlost, procesor ~0,8 jádra místo ~3,5. Když by obezlička selhala, převod se zopakuje s dekódováním na procesoru (C).
+# S HandBrake od HB_LINUX_QSV_DECODE_MIN se nepoužije vůbec (hw_decode_blocked_by_hb), takže je neškodná i zapomenutá.
+HB_QSV_DEV_DIRNAME = "hb_qsv_dev"
+
+
+def intel_render_nodes(sys_drm: str = "/sys/class/drm", dev_dri: str = "/dev/dri") -> list:
+    """Uzly grafik Intel, které kontejner má (/dev/dri/renderD128 …), podle čísla – v pořadí čísel grafik HandBrake."""
+    try:
+        names = sorted((n for n in os.listdir(sys_drm) if re.match(r"^renderD\d+$", n)), key=lambda n: int(n[7:]))
+    except Exception:
+        return []
+    out = []
+    for n in names:
+        ven = _read_small(os.path.join(sys_drm, n, "device", "vendor")).lower().replace("0x", "")
+        node = os.path.join(dev_dri, n)
+        if ven == "8086" and os.path.exists(node):
+            out.append(node)
+    return out
+
+
+def hb_qsv_device_dir(base_dir: str, nodes=None) -> str:
+    """Obezlička B: složka s odkazy „0“, „1“… na uzly grafik Intel; z ní se HandBrake spustí. "" = nejde (není grafika Intel,
+    nejde zapisovat)."""
+    nodes = intel_render_nodes() if nodes is None else list(nodes)
+    if not nodes or not base_dir:
+        return ""
+    d = os.path.join(base_dir, HB_QSV_DEV_DIRNAME)
+    try:
+        os.makedirs(d, exist_ok=True)
+        for i, node in enumerate(nodes):
+            lp = os.path.join(d, str(i))
+            if os.path.islink(lp) and os.readlink(lp) == node:
+                continue
+            if os.path.lexists(lp):
+                os.remove(lp)
+            os.symlink(node, lp)
+        return d
+    except Exception:
+        return ""
+
+
+def hb_version_tuple(ver):
+    """„1.11.2“ → (1, 11, 2); noční build, vlastní sestavení nebo „OK“ → None."""
+    m = re.match(r"\s*(\d+)\.(\d+)(?:\.(\d+))?", str(ver or ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def hb_cmd_hw_decode(cmd) -> str:
+    """qsv / nvdec podle --enable-hw-decoding v příkazu HandBrakeCLI, jinak ""."""
+    c = [str(a) for a in (cmd or [])]
+    for i, a in enumerate(c):
+        if a == "--enable-hw-decoding" and i + 1 < len(c):
+            return c[i + 1].strip().lower()
+        if a.startswith("--enable-hw-decoding="):
+            return a.split("=", 1)[1].strip().lower()
+    return ""
+
+
+def hb_cmd_without_hw_decode(cmd) -> list:
+    """Příkaz HandBrakeCLI bez dekódování na grafice (dekóduje procesor, kodér grafiky zůstává)."""
+    out, skip = [], False
+    for a in (cmd or []):
+        if skip:
+            skip = False
+            continue
+        s = str(a)
+        if s == "--enable-hw-decoding":
+            skip = True
+            continue
+        if s.startswith("--enable-hw-decoding="):
+            continue
+        out.append(a)
+    return out
+
+
+def hw_decode_blocked_by_hb(dec, hb_version, is_linux=None) -> bool:
+    """A: Quick Sync dekódování na Linuxu s HandBrake bez opravy (1.11.x a starší). Neznámá verze (noční build, vlastní
+    sestavení) se za chybnou nepovažuje – kdyby dekódování selhalo, převod se zopakuje s procesorem (C)."""
+    if is_linux is None:
+        is_linux = sys.platform.startswith("linux")
+    if str(dec or "").lower() != "qsv" or not is_linux:
+        return False
+    vt = hb_version_tuple(hb_version)
+    return vt is not None and vt[:2] < HB_LINUX_QSV_DECODE_MIN
+
+
+def plan_hw_decode(cmd, hb_version="", probe=None, is_linux=None, qsv_dir_fn=None):
+    """Před spuštěním převodu: (příkaz, info). Dekódování na grafice se vynechá, když na tomto workeru dřív selhalo
+    (C, skipped="failed"), nebo když ho tento HandBrake na Linuxu neumí a obejít to nejde (A, skipped="hb"). Jde-li to
+    obejít (B, qsv_dir_fn vrátí složku s odkazy na grafiku Intel), dekódování zůstane a HandBrake se spustí z té složky
+    (info["cwd"]). info: dec, vendor, used (převod dekóduje na grafice), skipped, cwd, workaround."""
+    dec = hb_cmd_hw_decode(cmd)
+    info = {"dec": dec, "vendor": HW_DECODE_VENDOR.get(dec, ""), "used": bool(dec), "skipped": "", "cwd": "", "workaround": False}
+    if not dec:
+        return list(cmd or []), info
+    why = ""
+    blocked = hw_decode_blocked_by_hb(dec, hb_version, is_linux)
+    qdir = (qsv_dir_fn() or "") if (blocked and qsv_dir_fn is not None) else ""
+    if blocked and not qdir:
+        why = "hb"
+    elif probe is not None and info["vendor"] and probe.hwdec_failed(info["vendor"]):
+        why = "failed"
+    if why:
+        info.update(used=False, skipped=why)
+        return hb_cmd_without_hw_decode(cmd), info
+    if qdir:
+        info.update(cwd=qdir, workaround=True)
+    return list(cmd or []), info
+
+
 def gpu_vendor_of_encoder(enc) -> str:
     """nvidia / intel / amd podle krátkého názvu kodéru HandBrake (nvenc_*, qsv_*, vce_*), jinak ""."""
     e = str(enc or "").strip().lower()
@@ -7921,6 +8136,28 @@ def _detect_gpu_devices_windows():
     return devs
 
 
+_GPU_NAMES = None
+
+
+def gpu_marketing_name(vendor, dev_id, names_path: str = None) -> str:
+    """Obchodní název grafiky podle čísla zařízení („3e92“ → „Intel UHD Graphics 630“), "" = neznámé. Linux v kontejneru
+    zná u Intelu a AMD jen číslo (Windows dostane název od ovladače, NVIDIA z nvidia-smi). Seznam workers/gpu_names.json
+    vzniká z databáze pci.ids skriptem scripts/gpu_names.py (2.15.0-dev.13)."""
+    global _GPU_NAMES
+    if names_path is not None or _GPU_NAMES is None:
+        data = {}
+        try:
+            with open(names_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpu_names.json"), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        table = {v: d for v, d in data.items() if isinstance(d, dict)} if isinstance(data, dict) else {}
+        if names_path is not None:
+            return str((table.get(str(vendor or "")) or {}).get(str(dev_id or "").lower().replace("0x", "")[-4:], "") or "")
+        _GPU_NAMES = table
+    return str((_GPU_NAMES.get(str(vendor or "")) or {}).get(str(dev_id or "").lower().replace("0x", "")[-4:], "") or "")
+
+
 def _detect_gpu_devices_linux(sys_drm: str = "/sys/class/drm", dev_dri: str = "/dev/dri"):
     """Grafiky z /sys (vidí i ty, které kontejner nemá předané) + přístup: /dev/dri/renderD* nebo /dev/nvidia*.
     NVIDIA navíc z nvidia-smi (WSL 2: grafika v /sys není, nvidia-smi do kontejneru dodá NVIDIA Container Toolkit)."""
@@ -7953,7 +8190,8 @@ def _detect_gpu_devices_linux(sys_drm: str = "/sys/class/drm", dev_dri: str = "/
             access = os.path.exists("/dev/nvidiactl") or os.path.exists("/dev/nvidia0")
         else:
             access = bool(render) and os.path.exists(os.path.join(dev_dri, render))
-        name = _read_small(os.path.join(dpath, "product_name")) or f"{GPU_VENDOR_NAMES[vend]} GPU [{did}]"
+        name = (_read_small(os.path.join(dpath, "product_name")) or gpu_marketing_name(vend, did)
+                or f"{GPU_VENDOR_NAMES[vend]} GPU [{did}]")
         devs.append({"vendor": vend, "name": sanitize_display_name(name, GPU_VENDOR_NAMES[vend])[:80], "driver": drv[:40],
                      "id": f"{ven}:{did}", "access": bool(access), "pci": pci})
     smi = shutil.which("nvidia-smi")
@@ -8099,8 +8337,13 @@ class GpuProbe:
     na grafice (test počká, nepřekáží jí). snapshot() jde do telemetrie jako diag["gpu"]."""
 
     def __init__(self, store_dir: str, tools_fn, busy_fn=None, log_fn=None, start_delay_s: float = 20.0,
-                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None, hint_fn=None, libdirs_fn=None):
+                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None, hint_fn=None, libdirs_fn=None,
+                 hb_version_fn=None, render_nodes_fn=None):
         self.path = os.path.join(store_dir or ".", GPU_PROBE_FILE)
+        self.hb_version_fn = hb_version_fn      # verze HandBrakeCLI (Linux worker) – kvůli chybě A u dekódování (2.15.0-dev.13)
+        self._hb_ver = ""
+        self.render_nodes_fn = render_nodes_fn or intel_render_nodes
+        self._qsv_wa = False                    # obezlička B jde použít (kontejner má grafiku Intel) – ODSTRANIT s opravou HandBrake
         self.tools_fn = tools_fn
         self.busy_fn = busy_fn or (lambda: False)
         self.log_fn = log_fn or (lambda m: None)
@@ -8203,6 +8446,20 @@ class GpuProbe:
         """Jedno kolo: zjistí změny a případně spustí test. True = test proběhl."""
         now = time.time() if now is None else now
         hb, ff, fp = self._tools()
+        if hb and self.hb_version_fn is not None:
+            try:
+                ver = str(self.hb_version_fn(hb) or "")
+            except Exception:
+                ver = ""
+            wa = False
+            if hw_decode_blocked_by_hb("qsv", ver):
+                try:
+                    wa = bool(self.render_nodes_fn())
+                except Exception:
+                    wa = False
+            with self._lock:
+                self._hb_ver = ver
+                self._qsv_wa = wa
         with self._lock:
             force = self._force
         if not hb:
@@ -8334,6 +8591,34 @@ class GpuProbe:
         res["ts"] = int(time.time())
         return res
 
+    # Dekódování na grafice (C, 2.15.0-dev.13): selhalo-li převodu hned na začátku a s procesorem prošel, worker si
+    # to pamatuje u výrobce grafiky ve výsledku testu – nový test (jiný HandBrake nebo ovladač, Otestovat znovu)
+    # paměť zahodí a dekódování na grafice se zkusí znovu. Uloženo i přes restart workeru.
+    def hwdec_failed(self, vendor) -> bool:
+        with self._lock:
+            return bool(vendor) and vendor in (self._result.get("hwdec_off") or {})
+
+    def note_hwdec_failure(self, vendor, why: str = ""):
+        if not vendor:
+            return
+        with self._lock:
+            res = dict(self._result or {})
+            off = dict(res.get("hwdec_off") or {})
+            off[vendor] = {"ts": int(time.time()), "why": str(why or "")[:GPU_WHY_MAX]}
+            res["hwdec_off"] = off
+            self._result = res
+        self._save(res)
+
+    def clear_hwdec_failure(self, vendor):
+        with self._lock:
+            res = dict(self._result or {})
+            off = dict(res.get("hwdec_off") or {})
+            if off.pop(vendor, None) is None:
+                return
+            res["hwdec_off"] = off
+            self._result = res
+        self._save(res)
+
     def devices(self):
         """Poslední zjištěné grafiky (kopie), None = ještě nezjištěno / nejde zjistit."""
         with self._lock:
@@ -8367,6 +8652,17 @@ class GpuProbe:
                 out["why"] = str(res.get("why"))[:GPU_WHY_MAX]
             if self._prog:
                 out["prog"] = list(self._prog)
+            # Dekóduje procesor místo grafiky (2.15.0-dev.13): „hb“ = tento HandBrake na Linuxu neumí Quick Sync a obejít
+            # to nejde (A bez B), „failed“ = dekódování na grafice tu selhalo (C). Karta to ukáže, když je dekódování zapnuté.
+            hwdec = {}
+            for v in (res.get("hwdec_off") or {}):
+                if v in GPU_VENDOR_NAMES:
+                    hwdec[v] = {"off": True, "why": "failed"}
+            if hw_decode_blocked_by_hb("qsv", self._hb_ver) and not self._qsv_wa and any(
+                    isinstance(d, dict) and d.get("vendor") == "intel" for d in (devs or [])):
+                hwdec["intel"] = {"off": True, "why": "hb"}
+            if hwdec:
+                out["hwdec"] = hwdec
         return out
 
 
@@ -8633,6 +8929,7 @@ class IntelPmuLoad:
         self._failed = {}    # pci → kdy selhalo otevření (ns)
         self._prev = {}      # (pci, část) → (ns zaneprázdnění, čas)
         self.last_error = {}
+        self.reason = {}     # pci → "perfmon" (čítače jsou, chybí oprávnění) / "unsupported" (jiný ovladač, žádné čítače…)
 
     def _pmu_dir(self, pci: str) -> str:
         # Integrovaná grafika (přesně 0000:00:02.0) má PMU „i915“, ostatní „i915_0000_03_00.0“ (jádro nahradí dvojtečky)
@@ -8674,9 +8971,13 @@ class IntelPmuLoad:
             try:
                 self._fds[pci] = self._open(pci)
                 self._failed.pop(pci, None)
+                self.reason.pop(pci, None)
             except Exception as e:
                 self._failed[pci] = now
                 self.last_error[pci] = str(e)[:120]
+                # Bez oprávnění vrátí perf_event_open EACCES / EPERM – to spraví cap_add: PERFMON (2.15.0-dev.13: karta
+                # workeru pak nabídne „Jak zapnout“). Chybějící PMU (ovladač xe, starší jádro) PERFMON nespraví.
+                self.reason[pci] = "perfmon" if getattr(e, "errno", None) in (errno.EACCES, errno.EPERM) else "unsupported"
                 return None
         best = None
         for eng, fd in list(self._fds[pci]):
@@ -8910,6 +9211,8 @@ class GpuLoadMonitor:
                 u = self._intel_pmu.util(pci)   # jen s oprávněním PERFMON, jinak None
                 if u is not None:
                     ent["util"] = u
+                elif self._intel_pmu.reason.get(pci) == "perfmon":
+                    ent["util_na"] = "perfmon"   # karta workeru nabídne, jak oprávnění přidat (2.15.0-dev.13)
             if vend in ("intel", "amd") and pci:
                 if pci in hb_fd:
                     ent["hb"] = hb_fd[pci]

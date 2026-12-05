@@ -244,6 +244,7 @@ createApp({
       confirmingWorkerUpdate: {},
       gpuRetestPending: {},   // test grafiky (2.14): worker_name -> {at, ts} po kliknutí na „Otestovat znovu“
       gpuFixOpen: {},         // karta workeru: otevřený návod „Jak zapnout“ u grafiky bez přístupu (klíč worker|výrobce, 2.15.0-dev.11)
+      gpuPmOpen: {},          // karta workeru: otevřený návod na celkové vytížení Intelu (PERFMON) u pruhu vytížení (2.15.0-dev.13)
       confirmingBulkAction: '',
       _bulkConfirmTimer: null,
       confirmingHistoryDelSel: false,
@@ -2732,6 +2733,26 @@ createApp({
     toggleGpuFix(w, g) {
       const k = this.gpuFixKey(w, g);
       this.gpuFixOpen = { ...this.gpuFixOpen, [k]: !this.gpuFixOpen[k] };
+    },
+    // Celkové vytížení grafiky Intel na Linuxu (2.15.0-dev.13): worker hlásí, že mu chybí oprávnění PERFMON (util_na) →
+    // u pruhu vytížení „Jak zapnout“ s řádky do compose – stejné jako v okně Přidat worker, bez komentáře.
+    workerGpuPmFix(w, g, gl) {
+      if (w?.is_windows !== false || g?.key !== 'intel' || !gl || gl.util != null || gl.util_na !== 'perfmon') return null;
+      const lines = this.linuxGpuComposeLines({ linGpus: ['intel'], linGpuPerfmon: true }, this.uiLang === 'cs').map(l => l.replace(/\s+#.*$/, ''));
+      const i = lines.indexOf('    cap_add:');
+      return { yaml: (i >= 0 ? lines.slice(i) : ['    cap_add:', '      - PERFMON']).join('\n'), cli: '--cap-add PERFMON' };
+    },
+    toggleGpuPm(w, g) {
+      const k = this.gpuFixKey(w, g);
+      this.gpuPmOpen = { ...this.gpuPmOpen, [k]: !this.gpuPmOpen[k] };
+    },
+    // Dekóduje procesor místo grafiky (2.15.0-dev.13): 'hb' = tento HandBrake na Linuxu neumí dekódovat přes Quick Sync,
+    // 'failed' = dekódování na grafice tu selhalo. Jen když je dekódování na grafice zapnuté a výrobce má funkční kodér.
+    gpuHwdecWhy(w, g) {
+      if (this.state?.settings?.gpu_hw_decode === false) return '';
+      const why = w?.gpu?.hwdec?.[g?.key];
+      if (!why || !(g?.encoders || []).some(e => e.ok)) return '';
+      return why === 'hb' ? 'hb' : 'failed';
     },
     workerGpuStatus(w) {
       const g = w?.gpu;
