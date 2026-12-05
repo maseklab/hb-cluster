@@ -52,6 +52,10 @@ Manager odmítne požadavky na své API, které ve vašem prohlížeči spustí 
 
 Připojení `/var/run/docker.sock` do Manageru nebo Linux workerů je **volitelné** a slouží výhradně pro aktualizace na jedno kliknutí / automatické aktualizace (stažení nového obrazu a přetvoření kontejneru bez přerušení běžících úloh). Protože přístup k Docker socketu představuje zvýšené oprávnění na hostiteli, můžete tento mount vynechat a kontejnery aktualizovat ručně (`docker compose pull && docker compose up -d`).
 
+## Čítače výkonu (`PERFMON`)
+
+Oprávnění `cap_add: - PERFMON` u Linux workeru je **volitelné** a slouží jen k tomu, aby karta workeru ukazovala celkové vytížení grafiky Intel – převody fungují i bez něj. Kontejner s ním může číst čítače výkonu celého počítače. Na Debianu to musí povolit i počítač hodnotou `kernel.perf_event_paranoid` `2` (Debian má `3`); uživatelé bez práv správce pak na tom počítači smějí měřit své vlastní programy, jádro ani programy ostatních ne. Když celkové vytížení nepotřebujete, obojí vynechte. Postup i vrácení: [Workery → Grafika (beta)](workers.md#grafika-beta), část *Celkové vytížení grafiky Intel*.
+
 ## Dashboardy
 
 `GET /api/stats` vrací jen počty (online workery, běžící / čekající úlohy) a zůstává čitelný bez hesla, takže widgety v **Homepage**, **Homarr** nebo **Dashy** fungují dál. Vypnete to volbou **Souhrn stavu pro dashboardy bez přihlášení**.

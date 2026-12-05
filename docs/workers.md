@@ -62,7 +62,7 @@ A Linux worker on an x86-64 computer can encode on an **NVIDIA** (NVENC) or **In
   ```yaml
       devices:
         - /dev/dri:/dev/dri
-      cap_add:                  # optional: total load of the Intel graphics on the worker card (Linux 5.8+)
+      cap_add:                  # optional: total load of the Intel graphics on the worker card – see below
         - PERFMON
   ```
   HandBrake 1.11 cannot decode through Quick Sync on Linux (a HandBrake bug, fixed in its development version: it gives the graphics card's number where a device path belongs). The worker works around it – HandBrake runs from a folder of the job with a link to the Intel graphics device – so decoding on the graphics card works. The workaround is used only with HandBrake 1.11 and older; if it cannot be used, the source is decoded on the processor and the worker card shows *decodes on CPU*.
@@ -81,9 +81,23 @@ A Linux worker on an x86-64 computer can encode on an **NVIDIA** (NVENC) or **In
 
 On a computer with both Intel and NVIDIA graphics (for example a laptop) choose both: the compose gets both parts and the worker encodes on both graphics cards, each with its own slots.
 
-After the start the worker tests its graphics card encoders – see the *Graphics* part of the worker card. It tests again by itself when HandBrakeCLI starts offering other encoders, for example after you pass the graphics card to the container. When the computer has a graphics card that the container cannot use, *How to enable* on the card shows the lines for the compose file, ready to copy; when HandBrakeCLI offers no graphics card encoders, the card shows its reason. Without the PERFMON permission, *How to enable* next to the load bar of Intel graphics shows the line to add. Compose changes take effect only when the container is created again (`docker compose up -d`, or redeploy the stack in Portainer or Dockge) – a restart keeps the old settings.
+After the start the worker tests its graphics card encoders – see the *Graphics* part of the worker card. It tests again by itself when HandBrakeCLI starts offering other encoders, for example after you pass the graphics card to the container. When the computer has a graphics card that the container cannot use, *How to enable* on the card shows the lines for the compose file, ready to copy; when HandBrakeCLI offers no graphics card encoders, the card shows its reason. Without the PERFMON permission, *How to enable* next to the load bar of Intel graphics shows the line to add; on Debian the computer needs one more setting (see *Total load of Intel graphics* below). Compose changes take effect only when the container is created again (`docker compose up -d`, or redeploy the stack in Portainer or Dockge) – a restart keeps the old settings.
 
 If decoding on the graphics card fails right at the start of an encode, the worker encodes the film again with decoding on the processor and keeps decoding on the processor (the card shows *decodes on CPU*) until HandBrake or the graphics driver changes or you click *Test again*. ARM workers encode on the CPU only.
+
+#### Total load of Intel graphics (optional)
+
+Without it the worker card shows only the load of HB Cluster encodes. Two steps, both are needed:
+
+1. **Compose:** the `cap_add: - PERFMON` lines from the Intel example above – the *Show the total load of the Intel graphics* option in *Workers → +* adds them (Linux 5.8 or newer). Then create the container again (`docker compose up -d`, or redeploy the stack in Portainer or Dockge) – a restart keeps the old settings.
+2. **The computer, once:** in a terminal on the computer itself (not in the container) run `cat /proc/sys/kernel/perf_event_paranoid`. If it prints `3` or more – Debian has `3` – the kernel gives the counters only to processes with full administrator rights (CAP_SYS_ADMIN) and PERFMON is not enough. Set `2`, the default of the Linux kernel itself:
+   ```bash
+   echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf-event-paranoid.conf
+   sudo sysctl -p /etc/sysctl.d/60-perf-event-paranoid.conf
+   ```
+   The first command keeps the setting after a restart of the computer, the second one applies it right away. With `2`, users without administrator rights can measure only their own programs, not the kernel or the whole processor.
+
+Check: `cat /proc/sys/kernel/perf_event_paranoid` prints `2` (or less) and `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (use your container name) prints `[CAP_PERFMON]`. The worker tries the counters again every 10 minutes, so the total load then shows on the worker card by itself – the setting of the computer needs no restart. To undo it: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` and `sudo sysctl -w kernel.perf_event_paranoid=3`.
 
 ## ARM (arm64) – beta
 

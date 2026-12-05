@@ -62,7 +62,7 @@ Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC
   ```yaml
       devices:
         - /dev/dri:/dev/dri
-      cap_add:                  # volitelné: celkové vytížení grafiky Intel na kartě workeru (jádro 5.8+)
+      cap_add:                  # volitelné: celkové vytížení grafiky Intel na kartě workeru – viz níže
         - PERFMON
   ```
   HandBrake 1.11 na Linuxu neumí dekódovat přes Quick Sync (chyba HandBrake, opravená v jeho vývojové verzi: místo cesty k zařízení předá číslo grafiky). Worker ji obchází – HandBrake spouští ze složky úlohy s odkazem na zařízení grafiky Intel – takže dekódování na grafice funguje. Obejití se použije jen s HandBrake 1.11 a starším; když ho použít nejde, dekóduje zdroj procesor a karta workeru ukazuje *dekóduje procesor*.
@@ -81,9 +81,23 @@ Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC
 
 Na počítači s grafikou Intel i NVIDIA (třeba notebook) zvolte obě: compose dostane obě části a worker převádí na obou grafikách, každá má vlastní sloty.
 
-Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Znovu je vyzkouší sám, když HandBrakeCLI začne nabízet jiné kodéry, třeba po předání grafiky kontejneru. Když má počítač grafiku, kterou kontejner nemůže použít, ukáže *Jak zapnout* na kartě řádky do compose ke zkopírování; když HandBrakeCLI kodéry grafiky nenabízí, karta ukáže jeho důvod. Bez oprávnění PERFMON ukáže *Jak zapnout* u pruhu vytížení grafiky Intel řádek, který chybí. Změny v compose platí až po novém vytvoření kontejneru (`docker compose up -d`, v Portaineru nebo Dockge stack znovu nasaďte) – restart nechá staré nastavení.
+Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Znovu je vyzkouší sám, když HandBrakeCLI začne nabízet jiné kodéry, třeba po předání grafiky kontejneru. Když má počítač grafiku, kterou kontejner nemůže použít, ukáže *Jak zapnout* na kartě řádky do compose ke zkopírování; když HandBrakeCLI kodéry grafiky nenabízí, karta ukáže jeho důvod. Bez oprávnění PERFMON ukáže *Jak zapnout* u pruhu vytížení grafiky Intel řádek, který chybí; na Debianu je navíc potřeba jedno nastavení počítače (viz *Celkové vytížení grafiky Intel* níže). Změny v compose platí až po novém vytvoření kontejneru (`docker compose up -d`, v Portaineru nebo Dockge stack znovu nasaďte) – restart nechá staré nastavení.
 
 Když dekódování na grafice selže hned na začátku převodu, worker film převede znovu s dekódováním na procesoru a dál dekóduje procesorem (karta ukazuje *dekóduje procesor*), dokud se nezmění HandBrake nebo ovladač grafiky nebo dokud nekliknete na *Otestovat znovu*. ARM workery převádějí jen na procesoru.
+
+#### Celkové vytížení grafiky Intel (volitelné)
+
+Bez něj karta workeru ukazuje jen vytížení převody HB Clusteru. Potřeba jsou dva kroky, oba:
+
+1. **Compose:** řádky `cap_add: - PERFMON` z příkladu pro Intel výše – doplní je volba *Ukazovat celkové vytížení grafiky Intel* ve *Workery → +* (jádro Linux 5.8 a novější). Potom kontejner vytvořte znovu (`docker compose up -d`, v Portaineru nebo Dockge stack znovu nasaďte) – restart nechá staré nastavení.
+2. **Počítač, jednou:** v terminálu přímo na počítači (ne v kontejneru) spusťte `cat /proc/sys/kernel/perf_event_paranoid`. Když vypíše `3` nebo víc – Debian má `3` –, jádro dá čítače jen procesům s plnými právy správce (CAP_SYS_ADMIN) a PERFMON nestačí. Nastavte `2`, výchozí hodnotu samotného jádra Linux:
+   ```bash
+   echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf-event-paranoid.conf
+   sudo sysctl -p /etc/sysctl.d/60-perf-event-paranoid.conf
+   ```
+   První příkaz nastavení uloží i pro další starty počítače, druhý ho použije hned. S hodnotou `2` smějí uživatelé bez práv správce měřit jen své vlastní programy, jádro ani celý procesor ne.
+
+Ověření: `cat /proc/sys/kernel/perf_event_paranoid` vypíše `2` (nebo méně) a `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (s názvem vašeho kontejneru) vypíše `[CAP_PERFMON]`. Worker čítače zkouší znovu každých 10 minut, takže se celkové vytížení na kartě workeru pak ukáže samo – nastavení počítače restart nepotřebuje. Vrácení: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` a `sudo sysctl -w kernel.perf_event_paranoid=3`.
 
 ## ARM (arm64) – beta
 
