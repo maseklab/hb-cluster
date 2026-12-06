@@ -1852,6 +1852,106 @@ def match_premux_sub_stream(
 STREAM_AUDIT_SKIPPED = "SKIPPED"     # kontrola stop neproběhla (chybí ffprobe / soubor) – v logu „přeskočeno“, ne „OK“
 
 
+# Kanály převáděné zvukové stopy přesně podle HandBrake 1.11 (2.15.0-dev.18). libhb/work.c: zadaný mixdown upraví na
+# hb_mixdown_get_best(enkodér, rozložení zdroje, mixdown) = nejvyšší, který enkodér umí a jde ze zdroje vyrobit (nejvýš
+# zadaný); automatický (žádný) nahradí hb_mixdown_get_default = totéž se stropem podle enkodéru. Tabulky z libhb/common.c.
+HB_MIXDOWN_IDS = {"mono": 1, "left_only": 2, "right_only": 3, "stereo": 4, "dpl1": 5, "dpl2": 6, "5point1": 7, "6ch": 7,
+                  "6point1": 8, "7point1": 9, "5_2_lfe": 10}
+HB_MIXDOWN_ID_CHANNELS = {1: 1, 2: 1, 3: 1, 4: 2, 5: 2, 6: 2, 7: 6, 8: 7, 9: 8, 10: 8}
+# hb_mixdown_has_codec_support: mixdowny nad Dolby Pro Logic II, které enkodér umí (do Dolby Pro Logic II umí všechny)
+HB_ENC_MIXDOWNS_ABOVE_DPL2 = {
+    "av_aac": (7,), "ac3": (7,), "eac3": (7,), "truehd": (7,), "mp3": (),
+    "ca_aac": (7, 8, 9, 10), "ca_haac": (7, 9, 10), "fdk_aac": (7, 9), "fdk_haac": (7, 9),
+    "alac16": (7, 8, 10), "alac24": (7, 8, 10), "flac16": (7, 8, 9, 10), "flac24": (7, 8, 9, 10),
+    "pcm16": (7, 8, 9, 10), "pcm24": (7, 8, 9, 10), "opus": (7, 8, 9), "vorbis": (7, 8, 9)}
+HB_ENC_ALIASES = {"ffaac": "av_aac", "ffac3": "ac3", "lame": "mp3", "libvorbis": "vorbis", "ffflac": "flac16", "ffflac24": "flac24"}
+# hb_mixdown_get_default: strop automatického mixdownu – (E-)AC-3 a TrueHD 5.1, MP3 a Vorbis Dolby Pro Logic II, ostatní 7.1
+HB_ENC_DEFAULT_MIXDOWN = {"ac3": 7, "eac3": 7, "truehd": 7, "mp3": 6, "vorbis": 6}
+# Rozložení zdroje jako maska kanálů FFmpeg (FL 1, FR 2, FC 4, LFE 8, BL 0x10, BR 0x20, FLC 0x40, FRC 0x80, BC 0x100,
+# SL 0x200, SR 0x400): název z prohlídky HandBrake („ChannelLayout“ ve frontě GUI i v libhb JSON), jinak „5.1 ch“ z popisu.
+HB_LAYOUT_MASKS = {
+    "mono": 0x4, "stereo": 0x3, "2.1": 0xB, "3.0": 0x7, "3.0(back)": 0x103, "4.0": 0x107, "quad": 0x33, "quad(side)": 0x603,
+    "3.1": 0xF, "5.0": 0x37, "5.0(side)": 0x607, "4.1": 0x10F, "5.1": 0x3F, "5.1(side)": 0x60F, "6.0": 0x707, "6.0(front)": 0x6C3,
+    "hexagonal": 0x137, "6.1": 0x70F, "6.1(back)": 0x13F, "6.1(front)": 0x6CB, "7.0": 0x637, "7.0(front)": 0x6C7, "7.1": 0x63F,
+    "7.1(wide)": 0xFF, "7.1(wide-side)": 0x6CF, "octagonal": 0x737, "downmix": 0x60000000}
+HB_DESC_LAYOUTS = {"1.0": "mono", "2.0": "stereo", "2.1": "2.1", "3.0": "3.0", "3.1": "3.1", "4.0": "4.0", "4.1": "4.1",
+                   "5.0": "5.0", "5.1": "5.1", "6.0": "6.0", "6.1": "6.1", "7.0": "7.0", "7.1": "7.1"}
+
+
+def hb_mixdown_id(mx) -> int:
+    """Číslo mixdownu HandBrake (1 mono … 4 stereo … 7 5.1, 8 6.1, 9 7.1, 10 7.1 5F/2R/LFE) z fronty GUI ({"ShortName"},
+    text) i z libhb JSON (číslo); 0 = automatický / žádný / neznámý."""
+    if isinstance(mx, dict):
+        mx = mx.get("ShortName") or mx.get("Id") or mx.get("Name")
+    if isinstance(mx, bool):
+        return 0
+    if isinstance(mx, int):
+        return mx if mx in HB_MIXDOWN_ID_CHANNELS else 0
+    s = str(mx or "").strip().lower()
+    if s.isdigit():
+        return int(s) if int(s) in HB_MIXDOWN_ID_CHANNELS else 0
+    return HB_MIXDOWN_IDS.get(s, 0)
+
+
+def hb_mixdown_channels(mx) -> int:
+    """Počet kanálů zadaného mixdownu HandBrake; 0 = automatický / žádný / neznámý."""
+    return HB_MIXDOWN_ID_CHANNELS.get(hb_mixdown_id(mx), 0)
+
+
+def hb_source_layout_mask(scanned: dict, desc: str = "") -> int:
+    """Rozložení kanálů zdrojové stopy (maska FFmpeg) z prohlídky HandBrake; 0 = neznámé."""
+    sc = scanned if isinstance(scanned, dict) else {}
+    for k in ("ChannelLayout", "ChannelLayoutName"):
+        v = sc.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+        if isinstance(v, str) and v.strip().lower() in HB_LAYOUT_MASKS:
+            return HB_LAYOUT_MASKS[v.strip().lower()]
+    m = re.search(r"\b(\d\.\d) ch\b", str(desc or ""))
+    return HB_LAYOUT_MASKS.get(HB_DESC_LAYOUTS.get(m.group(1), ""), 0) if m else 0
+
+
+def _hb_mixdown_from_layout_ok(mix: int, lay: int) -> bool:
+    """hb_mixdown_has_remix_support: jde mixdown ze zdroje s tímto rozložením vyrobit? (neznámé rozložení = ano)"""
+    if not lay:
+        return True
+    has = lambda m: (lay & m) == m
+    if mix == 10:
+        return has(0x40) and has(0x80) and has(0x3)
+    if mix == 9:
+        return has(0x637)
+    if mix == 8:
+        return has(0x637) or has(0x707) or has(0x137)
+    if mix == 7:
+        return has(0x103) or has(0x603) or has(0x33) or has(0x7)
+    if mix in (5, 6):
+        return has(0x103) or has(0x603) or has(0x33) or (mix == 5 and lay == 0x60000000)
+    if mix == 4:
+        return bin(lay).count("1") > 1
+    if mix in (2, 3):
+        return lay == 0x3
+    return mix == 1
+
+
+def hb_encoded_audio_channels(encoder, mixdown, scanned: dict = None, desc: str = "") -> int:
+    """Kanály převáděné stopy, jak je HandBrake 1.11 skutečně vyrobí; 0 = nelze určit (automatický mixdown u neznámého
+    enkodéru nebo zdroje)."""
+    enc = str((encoder.get("ShortName") if isinstance(encoder, dict) else encoder) or "").strip().lower()
+    enc = HB_ENC_ALIASES.get(enc, enc)
+    above = HB_ENC_MIXDOWNS_ABOVE_DPL2.get(enc)
+    lay = hb_source_layout_mask(scanned, desc)
+    req = hb_mixdown_id(mixdown)
+    if not req:
+        if above is None or not lay:
+            return 0
+        req = HB_ENC_DEFAULT_MIXDOWN.get(enc, 9)
+    best = 0
+    for mix in range(1, req + 1):            # hb_mixdown_get_best: vzestupně, poslední vyhovující
+        if (above is None or mix <= 6 or mix in above) and _hb_mixdown_from_layout_ok(mix, lay):
+            best = mix
+    return HB_MIXDOWN_ID_CHANNELS.get(best, 0)
+
+
 def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict = None, ffprobe_bin: str = None, auto_clean_empty_subs: bool = True,
                                   burn_in_respected: bool = False, dts_hd_mode: str = "keep_both", premux_used: bool = False):
     """burn_in_respected (R1): vypálené titulky ve výstupu jako stopa nejsou – nepočítají se do očekávaných.
@@ -1904,7 +2004,11 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
 
         mx = t.get("MixDown") or t.get("Mixdown")
         mx_s = mx.get("ShortName", "auto") if isinstance(mx, dict) else str(mx or "auto").lower()
-        ch_exp = 6 if ("5.1" in desc or "5point1" in mx_s or mx == 7) else (8 if ("7.1" in desc or "7point1" in mx_s or mx in (9, 10)) else (2 if ("2.0" in desc or "stereo" in mx_s or mx == 4) else 0))
+        # Převáděná stopa (2.15.0-dev.18): kanály jako v HandBrake – zvolený mixdown (u automatického výchozí podle enkodéru),
+        # jen co enkodér umí a co jde ze zdroje vyrobit; 7.1 převedené na AAC stereo má 2 kanály. Popis zdroje u passthru.
+        ch_exp = 0 if is_p else hb_encoded_audio_channels(es, mx, sc, desc)
+        if not ch_exp:
+            ch_exp = 6 if ("5.1" in desc or "5point1" in mx_s or mx == 7) else (8 if ("7.1" in desc or "7point1" in mx_s or mx in (9, 10)) else (2 if ("2.0" in desc or "stereo" in mx_s or mx == 4) else 0))
 
         exp_audio.append({
             "lang_grp": lg_grp,

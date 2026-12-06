@@ -2520,6 +2520,7 @@ def process_job_thread(
                     if hbt.feed(ln):
                         # jiný krok HandBrake (2.15.0-dev.17): Manager ukáže který, do logu jeden řádek
                         hb_task = hbt.info()
+                        l_pct = -1               # log postupu hned i v dalším kroku (procenta začínají od nuly)
                         with jobs_lock:
                             if job_id in active_jobs:
                                 active_jobs[job_id]["hb_task"] = hb_task

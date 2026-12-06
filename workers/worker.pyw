@@ -8598,6 +8598,7 @@ class HandBrakeWorkerApp:
                         if hbt.feed(ln):
                             # jiný krok HandBrake (2.15.0-dev.17): Manager a okno ukážou který, do logu jeden řádek
                             hb_task = hbt.info()
+                            l_pct = -1               # log postupu hned i v dalším kroku (procenta začínají od nuly)
                             with self.jobs_lock:
                                 if job_id in self.active_jobs:
                                     self.active_jobs[job_id]["hb_task"] = hb_task
