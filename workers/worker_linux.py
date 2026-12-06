@@ -1762,6 +1762,7 @@ def heartbeat_loop():
                         "premux_applied": jd.get("premux_applied", False),
                         "premux_status": jd.get("premux_status", ""),
                         "step_message": jd.get("step_message"),
+                        "hb_task": jd.get("hb_task") or {},
                         "worker_name": WORKER_NAME,
                         "version": CURRENT_VERSION,
                         "telemetry": st_data,
@@ -2498,6 +2499,10 @@ def process_job_thread(
                 l_chk, l_log, l_pwr = 0.0, 0.0, time.time()
                 l_pct = -1
                 hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
+                hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
+                with jobs_lock:
+                    if job_id in active_jobs:
+                        active_jobs[job_id]["hb_task"] = {}
                 e_t0 = time.time()
                 pause_guard_state = {"suspended": False, "reason": ""}
                 write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
@@ -2512,12 +2517,29 @@ def process_job_thread(
                         wc.kill_process_tree(hb_p)
                         break
                     hbo.feed(ln)
+                    if hbt.feed(ln):
+                        # jiný krok HandBrake (2.15.0-dev.17): Manager ukáže který, do logu jeden řádek
+                        hb_task = hbt.info()
+                        with jobs_lock:
+                            if job_id in active_jobs:
+                                active_jobs[job_id]["hb_task"] = hb_task
+                        if hb_task:
+                            log(wc.T('w_job_hb_step', job_id, wc.hb_task_label(hb_task)))
 
                     m = p_re.search(ln)
                     ct = time.time()
                     if ct - l_pwr >= 5.0:
                         apply_linux_power_mode(current_power_mode)
                         l_pwr = ct
+
+                    if not m and hbt.seek and "Searching for start time" in ln:
+                        # hledání začátku úseku (2.15.0-dev.17): jeho postup místo zamrzlých 0 %
+                        with jobs_lock:
+                            if job_id in active_jobs:
+                                active_jobs[job_id]["progress"] = hbt.pct
+                                active_jobs[job_id]["fps_current"] = 0.0
+                                active_jobs[job_id]["elapsed_sec"] = int(ct - e_t0)
+                                active_jobs[job_id]["eta_sec"] = wc.parse_hb_eta_to_seconds(hbt.eta)
 
                     if m:
                         prog = float(m.group(1))

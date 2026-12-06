@@ -7902,6 +7902,80 @@ def job_error_detail(exc, limit: int = HB_ERROR_DETAIL_MAX) -> str:
     return s[-limit:]
 
 
+# ==============================================================================
+# KROKY HANDBRAKE (2.15.0-dev.17)
+# ==============================================================================
+# Úloha s hledáním cizojazyčných titulků (Foreign Audio Search) nebo s dvouprůchodovým převodem běží v HandBrake ve víc
+# krocích („Encoding: task 1 of 2“, pak „task 2 of 2“) a procenta i ETA HandBrake platí jen pro právě běžící krok – bez
+# označení to vypadá, jako by převod začal znovu od nuly. Druh kroku HandBrake zapíše do logu („Starting Task: Subtitle
+# Scan“ / „Analysis Pass“ / „Encoding Pass“, libhb/work.c). U části filmu může navíc hledat začátek úseku („Encoding:
+# task 1 of 1, Searching for start time, 12.50 %“, test/test.c). Worker krok posílá Manageru (hb_task) a píše do logu;
+# web i okno Windows workeru ho ukážou u procent.
+_HB_TASK_RE = re.compile(r"Encoding: task (\d+) of (\d+), (Searching for start time, )?(\d+(?:\.\d+)?) %")
+_HB_TASK_START_RE = re.compile(r"Starting Task: (Subtitle Scan|Analysis Pass|Encoding Pass)", re.I)
+_HB_TASK_ETA_RE = re.compile(r"ETA (\d+h\d+m\d+s)")
+HB_TASK_KINDS = {"subtitle scan": "scan", "analysis pass": "analysis", "encoding pass": "encode"}
+HB_TASK_LABEL_KEYS = {"scan": "job_step_scan", "analysis": "job_step_analysis", "encode": "job_step_encode",
+                      "seek": "job_step_seek"}
+
+
+class HbTasks:
+    """Který krok HandBrake právě běží (2.15.0-dev.17). feed(řádek výstupu) → True, když začal jiný krok."""
+
+    def __init__(self):
+        self.kinds = []          # druhy kroků v pořadí řádků „Starting Task“ (krok N = kinds[N-1])
+        self.n = 0
+        self.total = 0
+        self.seek = False        # hledá začátek úseku (část filmu)
+        self.pct = 0.0
+        self.eta = ""
+
+    def feed(self, line) -> bool:
+        s = str(line or "")
+        m = _HB_TASK_START_RE.search(s)
+        if m:
+            self.kinds.append(HB_TASK_KINDS.get(m.group(1).lower(), ""))
+            # druh právě běžícího kroku přišel až po jeho prvním řádku postupu → ohlásit znovu, už s druhem
+            return self.n > 0 and len(self.kinds) == self.n and self.total > 1
+        m = _HB_TASK_RE.search(s)
+        if not m:
+            return False
+        before = (self.n, self.total, self.seek)
+        self.n, self.total, self.seek = int(m.group(1)), int(m.group(2)), bool(m.group(3))
+        try:
+            self.pct = max(0.0, min(100.0, float(m.group(4))))
+        except ValueError:
+            pass
+        me = _HB_TASK_ETA_RE.search(s)
+        self.eta = me.group(1) if me else ""
+        return (self.n, self.total, self.seek) != before
+
+    def kind(self) -> str:
+        if self.seek:
+            return "seek"
+        if 0 < self.n <= len(self.kinds) and self.kinds[self.n - 1]:
+            return self.kinds[self.n - 1]
+        return "encode" if self.n and self.n == self.total else ""
+
+    def info(self) -> dict:
+        """Pro Manager (pole hb_task): {"n", "of", "kind"}; {} = jediný krok bez hledání začátku (běžný převod)."""
+        if self.total > 1 or self.seek:
+            return {"n": self.n, "of": self.total, "kind": self.kind()}
+        return {}
+
+
+def hb_task_label(info) -> str:
+    """„Hledání titulků 1/2“, „Převod 2/2“, „Hledání začátku úseku“ v jazyce workeru; "" = jediný krok."""
+    if not isinstance(info, dict) or not info:
+        return ""
+    name = T(HB_TASK_LABEL_KEYS.get(str(info.get("kind") or ""), "job_step_other"))
+    try:
+        n, of = int(info.get("n") or 0), int(info.get("of") or 0)
+    except (TypeError, ValueError):
+        n = of = 0
+    return f"{name} {n}/{of}" if of > 1 else name
+
+
 # HandBrake 1.11.x na Linuxu (chyba A): s „--enable-hw-decoding qsv“ si libhb nastaví číslo grafiky (adaptér 0) a FFmpeg
 # ho předá jako zařízení VAAPI, které čeká cestu k uzlu (/dev/dri/renderD128) → „No VA display found for device 0“.
 # Dekodér se pak přepne na procesor, ale kodér Quick Sync (totéž číslo) se nespustí: chyba 3 hned na začátku. Bez

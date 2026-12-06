@@ -713,6 +713,7 @@ class ProgressData(BaseModel):
     is_enabled_override: Optional[bool] = None
     log_lines: Optional[List[str]] = None
     windows_settings_state: Optional[dict] = None
+    hb_task: Optional[dict] = None          # krok HandBrake {"n", "of", "kind"} (2.15.0-dev.17), starší worker nepošle
 
 
 class PingData(BaseModel):
@@ -2767,6 +2768,7 @@ def update_progress(job_id: int, data: ProgressData):
             job.speed_mbps = data.speed_mbps
             job.elapsed_sec = data.elapsed_sec
             job.eta_sec = data.eta_sec
+            mc.note_job_hb_task(job_id, data.hb_task)
             if data.transferred_bytes is not None:
                 job.transferred_bytes = data.transferred_bytes
             if data.src_size_bytes is not None and data.src_size_bytes > 0:

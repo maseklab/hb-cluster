@@ -1189,6 +1189,10 @@ createApp({
         const st = job?.status;
         if (st === 'IN_PROGRESS') {
           const directEta = Number(job?.eta_sec || 0);
+          // Krok před vlastním převodem (2.15.0-dev.17 – hledání titulků, analýza, hledání začátku úseku): ETA HandBrake
+          // platí jen pro něj, převod teprve přijde → zbytek kroku + odhad celého převodu
+          const step = this.jobStep(job);
+          if (step && !step.last) return directEta + estimateFullEncodeSec(job, job?.worker_name, false);
           if (directEta > 0) return directEta;
           const fullSec = estimateFullEncodeSec(job, job?.worker_name);
           const pct = Math.max(0, Math.min(99, Number(job?.progress || 0)));
@@ -1679,6 +1683,18 @@ createApp({
       }
       s.now = now;
       return s;
+    },
+    // Krok HandBrake (2.15.0-dev.17): úloha s hledáním titulků nebo dvěma průchody běží ve víc krocích, u části filmu může
+    // HandBrake hledat začátek úseku – procenta i ETA platí jen pro právě běžící krok. null = jediný krok / starší worker.
+    jobStep(job) {
+      const s = job?.status === 'IN_PROGRESS' ? job?.hb_task : null;
+      if (!s || typeof s !== 'object') return null;
+      const n = Number(s.n) || 0, of = Number(s.of) || 0;
+      const kind = ['scan', 'analysis', 'encode', 'seek'].includes(s.kind) ? s.kind : '';
+      if (of <= 1 && kind !== 'seek') return null;
+      const last = kind !== 'seek' && n > 0 && n === of;
+      const name = this.t('job_step_' + (kind || 'other'));
+      return { kind, n, of, last, text: of > 1 ? `${name} ${n}/${of}` : name, tip: this.t('job_step_tip_' + (kind || 'other')) };
     },
     jobProg(job) {
       const s = this._jobLive(job);

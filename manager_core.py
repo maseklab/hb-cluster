@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.16"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.17"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -4438,6 +4438,27 @@ _eta_speed_cache = OrderedDict()    # rychlost pro (worker, kodér, předvolba, 
 _eta_ratio_cache = {}
 job_perf = OrderedDict()            # job_id -> průběžné měření převodu (čas, souběh, vytížení)
 encoding_now = {}                   # worker -> {job_id: (čas posledního hlášení, řada)}
+job_hb_tasks = OrderedDict()        # job_id -> {"n", "of", "kind"} – krok HandBrake běžící úlohy (2.15.0-dev.17), jen v paměti
+HB_TASK_KINDS = ("scan", "analysis", "encode", "seek")
+
+
+def note_job_hb_task(job_id, info):
+    """Krok HandBrake z hlášení workeru (2.15.0-dev.17): úloha s hledáním titulků nebo dvěma průchody běží ve víc
+    krocích a procenta i ETA platí jen pro právě běžící krok; u části filmu může HandBrake hledat začátek úseku.
+    Web krok ukáže u procent. Prázdné / chybějící (starší worker, jediný krok) = nic se neukáže."""
+    d = None
+    if isinstance(info, dict) and info:
+        try:
+            n, of = int(info.get("n") or 0), int(info.get("of") or 0)
+        except (TypeError, ValueError):
+            n = of = -1
+        kind = str(info.get("kind") or "")
+        if 0 <= n <= of <= 99 and (of > 1 or kind == "seek"):
+            d = {"n": n, "of": of, "kind": kind if kind in HB_TASK_KINDS else ""}
+    if d:
+        _lru_set(job_hb_tasks, job_id, d, 2000)
+    else:
+        job_hb_tasks.pop(job_id, None)
 job_pred_at_assign = OrderedDict()  # job_id -> odhad při přidělení (pro přesnost odhadů)
 
 
@@ -5643,6 +5664,8 @@ def reset_job_for_requeue(job, priority=None, reset_attempts: bool = False, clea
     job.is_net_fallback = False
     setattr(job, "net_fallback_reason", None)
     setattr(job, "disk_hold_reason", "")
+    if getattr(job, "id", None) is not None:
+        job_hb_tasks.pop(job.id, None)
     if reset_attempts:
         job.attempt_count = 0
         if getattr(job, "id", None) is not None:
@@ -6044,6 +6067,7 @@ def serialize_job(j: models.Job) -> dict:
         "speed_mbps": round(float(j.speed_mbps or 0.0), 1),
         "elapsed_sec": int(j.elapsed_sec or 0),
         "eta_sec": int(j.eta_sec or 0),
+        "hb_task": job_hb_tasks.get(j.id) if j.status == "IN_PROGRESS" else None,
         "transferred_bytes": int(j.transferred_bytes or 0),
         "src_size_bytes": src_b,
         "out_size_bytes": out_b,

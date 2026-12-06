@@ -7362,6 +7362,7 @@ class HandBrakeWorkerApp:
                             "premux_applied": jd.get("premux_applied", False),
                             "premux_status": jd.get("premux_status", ""),
                             "step_message": jd.get("step_message"),
+                            "hb_task": jd.get("hb_task") or {},
                             "worker_name": self.config["worker_name"],
                             "version": CURRENT_VERSION,
                             "telemetry": st_data,
@@ -8564,6 +8565,11 @@ class HandBrakeWorkerApp:
                     l_chk, l_ui, l_log, l_pwr = 0.0, 0.0, 0.0, time.time()
                     l_pct = -1
                     hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
+                    hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
+                    enc_lbl = f"[{wc.T('w_encoding')}] {ui_m_lbl}"
+                    with self.jobs_lock:
+                        if job_id in self.active_jobs:
+                            self.active_jobs[job_id]["hb_task"] = {}
                     e_t0 = time.time()
                     cur_prog = [0.0]
                     write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
@@ -8589,12 +8595,36 @@ class HandBrakeWorkerApp:
                             break
 
                         hbo.feed(ln)
+                        if hbt.feed(ln):
+                            # jiný krok HandBrake (2.15.0-dev.17): Manager a okno ukážou který, do logu jeden řádek
+                            hb_task = hbt.info()
+                            with self.jobs_lock:
+                                if job_id in self.active_jobs:
+                                    self.active_jobs[job_id]["hb_task"] = hb_task
+                            step_lbl = wc.hb_task_label(hb_task)
+                            enc_lbl = f"[{step_lbl or wc.T('w_encoding')}] {ui_m_lbl}"
+                            if step_lbl:
+                                self.log(wc.T('w_job_hb_step', job_id, step_lbl))
 
                         m = p_re.search(ln)
                         ct = time.time()
                         if ct - l_pwr >= 5.0:
                             self.apply_current_power_state_now()
                             l_pwr = ct
+
+                        if not m and hbt.seek and "Searching for start time" in ln:
+                            # hledání začátku úseku (2.15.0-dev.17): jeho postup místo zamrzlých 0 %
+                            elap = ct - e_t0
+                            cur_prog[0] = hbt.pct
+                            with self.jobs_lock:
+                                if job_id in self.active_jobs:
+                                    self.active_jobs[job_id]["progress"] = hbt.pct
+                                    self.active_jobs[job_id]["fps_current"] = 0.0
+                                    self.active_jobs[job_id]["elapsed_sec"] = int(elap)
+                                    self.active_jobs[job_id]["eta_sec"] = wc.parse_hb_eta_to_seconds(hbt.eta)
+                            if ct - l_ui > 1.0:
+                                self.update_job_ui(job_id, enc_lbl, hbt.pct, "", hbt.eta, elapsed_sec=int(elap))
+                                l_ui = ct
 
                         if m:
                             prog = float(m.group(1))
