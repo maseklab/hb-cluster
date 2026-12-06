@@ -1659,12 +1659,12 @@ Core UI Architecture:
                 <div class="w-36"><label class="block text-slate-400 mb-1 font-semibold cursor-help" :title="t('wrk_res_cap_tip')">{{ t('wrk_res_cap_lbl') }}</label><select :name="'cap_' + w.worker_name" :aria-label="t('aria_res_cap_for', w.worker_name)" v-model="w.capability" @change="onWorkerCapabilityChange(w)" class="w-full hb-field"><option value="all">{{ t('wrk_res_all') }}</option><option value="1080p">{{ t('wrk_res_1080p') }}</option><option value="sd">{{ t('wrk_res_sd') }}</option><option value="4k">{{ t('wrk_res_4k') }}</option></select></div>
                 <div class="w-48"><label class="block text-slate-400 mb-1 font-semibold cursor-help" :title="t('wrk_power_mode_tip')">{{ t('wrk_power_mode_lbl') }}</label>
                   <select :name="'pwr_' + w.worker_name" :aria-label="t('aria_power_mode_for', w.worker_name)" v-model="w.power_mode" @change="onWorkerPowerModeChange(w)" class="w-full hb-field">
-                    <option value="AUTO">{{ w.is_windows === false ? 'AUTO (Full)' : 'AUTO (Eco/Full)' }}</option>
+                    <option value="AUTO">{{ w.is_windows === false ? 'AUTO (Full)' : (w.is_windows === true ? 'AUTO (Eco/Full)' : 'AUTO') }}</option>
                     <option value="FULL">FULL (100%)</option>
                     <option value="ECO">ECO</option>
                     <option value="NIGHT">NIGHT (22:00–06:00 Full)</option>
                     <option v-if="w.telemetry?.diag?.is_hybrid_cpu || w.power_mode === 'HYBRID_ECO'" value="HYBRID_ECO">HYBRID ECO (E-cores)</option>
-                    <option value="CUSTOM">CUSTOM ({{ getWorkerCustomCoresList(w).length }}/{{ getWorkerCpuTopology(w).total_threads }}t)</option>
+                    <option value="CUSTOM">CUSTOM ({{ workerCpuKnown(w) ? getWorkerCustomCoresList(w).length + '/' + getWorkerCpuTopology(w).total_threads + 't' : '?' }})</option>
                   </select>
                 </div>
                 <button type="button" role="switch" :aria-checked="Boolean(w.prioritize_4k)" @click="w.prioritize_4k = !w.prioritize_4k; saveWorkerPolicy(w)" :title="t('wrk_prio_4k_tip')" class="flex items-center gap-2 cursor-pointer h-[34px]">
@@ -1674,7 +1674,9 @@ Core UI Architecture:
               </div>
               <!-- CUSTOM: výběr jader rovnou tady (dřív v Nastavení workeru, vidět i bez CUSTOM) -->
               <div v-if="w.power_mode === 'CUSTOM'" class="border-t border-slate-800 pt-2.5 space-y-2">
-                <div class="flex flex-wrap items-center justify-between gap-2">
+                <!-- 2.15.0-dev.21: bez známého procesoru by výběr počítal s náhradními 8 vlákny – počkat na hlášení workeru -->
+                <div v-if="!workerCpuKnown(w)" data-cpu-wait class="text-slate-400 text-[11px]">{{ t('wrk_cpu_custom_wait') }}</div>
+                <div v-else class="flex flex-wrap items-center justify-between gap-2">
                   <span class="text-slate-400 font-mono text-[11px]">{{ formatWorkerCpuTopoBadge(w) }} · {{ t('wrk_cpu_selected_lbl') }}: <strong class="text-white">{{ getWorkerCustomCoresList(w).length }} / {{ getWorkerCpuTopology(w).total_threads }}</strong></span>
                   <div class="flex items-center gap-1.5 flex-wrap">
                     <button v-if="getWorkerCpuTopology(w).is_hybrid" type="button" @click="applyWorkerCpuPreset(w, 'p_only')" class="bg-sky-900/80 hover:bg-sky-700 border border-sky-500 text-sky-100 font-bold px-2 py-0.5 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_p') }}</button>
@@ -1683,7 +1685,7 @@ Core UI Architecture:
                     <button type="button" @click="applyWorkerCpuPreset(w, 'all')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold px-2 py-0.5 rounded-lg cursor-pointer transition text-[11px]">{{ t('w_cpu_preset_all') }}</button>
                   </div>
                 </div>
-                <div class="flex flex-wrap items-center gap-1.5">
+                <div v-if="workerCpuKnown(w)" class="flex flex-wrap items-center gap-1.5">
                   <button v-for="cIdx in getWorkerCpuTopology(w).total_threads" :key="'core-' + w.worker_name + '-' + (cIdx - 1)" type="button" @click="toggleWorkerCustomCore(w, cIdx - 1)"
                           :class="isWorkerCoreSelected(w, cIdx - 1) ? (isWorkerCoreECore(w, cIdx - 1) ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm' : 'bg-sky-600 text-white border-sky-400 shadow-sm') : 'bg-slate-900 text-slate-500 border-slate-800 hover:border-slate-600 hover:text-slate-300'"
                           class="border font-mono font-bold text-[11px] px-1.5 py-0.5 rounded-md cursor-pointer transition tabular-nums min-w-[2.25rem] text-center">#{{ cIdx - 1 }}<span v-if="getWorkerCpuTopology(w).is_hybrid" class="text-[9px] ml-0.5 opacity-90">{{ isWorkerCoreECore(w, cIdx - 1) ? 'E' : 'P' }}</span></button>
@@ -1846,7 +1848,7 @@ Core UI Architecture:
           </div>
 
           <!-- WINDOWS: upozornění na chybějící / starou úlohu před přihlášením nebo čekající UAC (i při sbaleném Nastavení workeru) -->
-          <div v-if="w.is_windows !== false && !expandedWorkerSettings[w.worker_name] && winAutostartAlert(w)"
+          <div v-if="w.is_windows === true && !expandedWorkerSettings[w.worker_name] && winAutostartAlert(w)"
                :class="winAutostartAlert(w).level === 'info' ? 'text-sky-200 bg-sky-950/50 border-sky-700/70' : (winAutostartAlert(w).level === 'err' ? 'text-rose-200 bg-rose-950/40 border-rose-800/70' : 'text-amber-200 bg-amber-950/40 border-amber-700/70')"
                class="text-[11px] border rounded-lg px-3 py-2 leading-snug flex flex-wrap items-center justify-between gap-2">
             <span>{{ winAutostartAlert(w).text }}</span>
@@ -1887,7 +1889,7 @@ Core UI Architecture:
           </div>
 
           <!-- VZDÁLENÁ SPRÁVA SPOUŠTĚNÍ A INTEGRACE VE WINDOWS -->
-          <div v-if="w.is_windows !== false && expandedWorkerSettings[w.worker_name]" class="hb-well p-4 space-y-3 border-sky-800/80 bg-slate-950/70 text-xs">
+          <div v-if="w.is_windows === true && expandedWorkerSettings[w.worker_name]" class="hb-well p-4 space-y-3 border-sky-800/80 bg-slate-950/70 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
               <div>
                 <div class="font-black text-sky-300 flex items-center gap-2 text-sm">

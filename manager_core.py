@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.20"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.21"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1633,6 +1633,9 @@ def record_worker_seen_ip(w_name: str, ip: str, now: float | None = None):
             pass
 worker_telemetry = {}
 worker_telemetry_history = {}
+# Poslední známé údaje workerů pro kartu offline workeru (2.15.0-dev.21, tabulka worker_info): jméno → {"telemetry", "version", "ts"}
+worker_last_info = {}
+worker_last_info_lock = threading.Lock()
 worker_handshakes = {}
 active_handshake_tokens = {}
 handshake_lock = threading.Lock()
@@ -2545,6 +2548,10 @@ def bootstrap_manager_runtime():
         configure_database_pool_and_wal()
         preload_ui_lang()
         init_database_and_migrations()
+        try:
+            load_worker_last_info()
+        except Exception as e:
+            logger.error(f"Loading the last known worker info failed: {e}")
         load_manager_config()
         ensure_binary_dirs()
         configure_toolsets()
@@ -2636,9 +2643,10 @@ def is_worker_premux_capable(w_name: str, use_local_temp: bool) -> bool:
 # Workery bez testu grafiky (2.13 a starší) nic nehlásí -> úlohy pro grafiku nikdy nedostanou.
 # Kodér se nikdy tiše nezamění (NVENC za QSV ani za CPU) – úloha počká na schopného workera.
 # ------------------------------------------------------------------------------
-def worker_verified_encoders(w_name: str) -> set:
-    """Kodéry, které worker ověřil testem grafiky (krátké názvy z katalogu hb_encoders)."""
-    diag = (worker_telemetry.get(w_name) or {}).get("diag")
+def worker_verified_encoders(w_name: str, telem: dict = None) -> set:
+    """Kodéry, které worker ověřil testem grafiky (krátké názvy z katalogu hb_encoders).
+    telem = jen pro zobrazení na kartě (2.15.0-dev.21); přidělování úloh volá bez něj = živé hlášení."""
+    diag = ((telem if telem is not None else worker_telemetry.get(w_name)) or {}).get("diag")
     gpu = diag.get("gpu") if isinstance(diag, dict) else None
     encs = gpu.get("encoders") if isinstance(gpu, dict) else None
     out = set()
@@ -2975,10 +2983,11 @@ def _note_worker_gpu_change(w_name: str):
         append_manager_log(T("api_worker_gpu_none", w_name))
 
 
-def worker_gpu_summary(w_name: str):
+def worker_gpu_summary(w_name: str, telem: dict = None):
     """Test grafiky pro kartu workeru: grafiky, kodéry (ověřené / neúspěšné) s popisky z katalogu, stav testu.
-    None = worker test grafiky neposílá (starší verze) nebo nemá grafiku ani kodéry grafiky."""
-    diag = (worker_telemetry.get(w_name) or {}).get("diag")
+    None = worker test grafiky neposílá (starší verze) nebo nemá grafiku ani kodéry grafiky.
+    telem = hlášení pro kartu (2.15.0-dev.21: u offline workeru poslední známé); bez něj živé."""
+    diag = ((telem if telem is not None else worker_telemetry.get(w_name)) or {}).get("diag")
     gpu = diag.get("gpu") if isinstance(diag, dict) else None
     if not isinstance(gpu, dict):
         return None
@@ -3205,6 +3214,113 @@ def _clean_gpu_load(raw) -> list:
     return out
 
 
+# ------------------------------------------------------------------------------
+# Poslední známé údaje workeru (2.15.0-dev.21). Hlášení workerů (systém, verze, procesor, grafika) drží Manager jen
+# v paměti – po restartu by u offline workeru nic nevěděl a karta by ukázala Windows, „v?“ a 8 vláken. Neměnné části
+# posledního hlášení se proto ukládají do tabulky worker_info (zapisuje se jen změna) a karta offline workeru je ukáže
+# s poznámkou, že jsou z posledního spojení. Jen pro zobrazení: přidělování úloh, nástroje i test grafiky se řídí
+# výhradně živým hlášením workeru.
+# ------------------------------------------------------------------------------
+WORKER_INFO_DIAG_KEYS = ("os", "host_os", "arch", "cpu_model", "cpu_topology", "physical_cores", "is_hybrid_cpu", "has_smt",
+                         "e_core_count", "gpu")
+
+
+def worker_info_snapshot(telem: dict, version: str = "") -> dict:
+    """Neměnná část hlášení workeru pro uložení (bez vytížení, průběhu a podobných okamžitých hodnot)."""
+    diag = telem.get("diag") if isinstance(telem, dict) and isinstance(telem.get("diag"), dict) else {}
+    d = {}
+    for k in WORKER_INFO_DIAG_KEYS:
+        v = diag.get(k)
+        if v is None or v == "" or v == {} or v == []:
+            continue
+        if k == "gpu" and isinstance(v, dict):
+            v = {kk: vv for kk, vv in v.items() if kk != "prog"}     # průběh testu grafiky je jen okamžitý stav
+        d[k] = v
+    snap = {"diag": d}
+    for k in ("cores", "cores_total"):
+        v = telem.get(k) if isinstance(telem, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            snap[k] = int(v)
+    return {"telemetry": snap, "version": str(version or "")}
+
+
+def remember_worker_info(w_name: str, telem: dict):
+    """Uloží poslední známé údaje workeru, když se změnily (systém, verze, procesor, grafika). Chyba zápisu nevadí –
+    zkusí se znovu při dalším hlášení."""
+    if not w_name or not isinstance(telem, dict):
+        return
+    new = worker_info_snapshot(telem, worker_versions.get(w_name, ""))
+    if not new["telemetry"]["diag"].get("os"):
+        return                                                    # neúplné hlášení (bez systému) se neukládá
+    with worker_last_info_lock:
+        old = worker_last_info.get(w_name) or {}
+        if old.get("telemetry") == new["telemetry"] and old.get("version") == new["version"]:
+            return
+    new["ts"] = int(time.time())
+    db = SessionLocal()
+    try:
+        db.merge(models.WorkerInfo(worker_name=w_name, info=json.dumps(new, ensure_ascii=False),
+                                   updated_at=datetime.datetime.utcnow()))
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Saving the last known info of worker {w_name} failed: {e}")
+        return
+    finally:
+        db.close()
+    with worker_last_info_lock:
+        worker_last_info[w_name] = new
+
+
+def load_worker_last_info() -> int:
+    """Při startu Manageru načte poslední známé údaje workerů z databáze."""
+    db = SessionLocal()
+    try:
+        rows = db.query(models.WorkerInfo).all()
+        loaded = {}
+        for r in rows:
+            try:
+                v = json.loads(r.info or "{}")
+            except Exception:
+                continue
+            if isinstance(v, dict) and isinstance(v.get("telemetry"), dict):
+                loaded[r.worker_name] = v
+    finally:
+        db.close()
+    with worker_last_info_lock:
+        worker_last_info.clear()
+        worker_last_info.update(loaded)
+    return len(loaded)
+
+
+def worker_os_kind(telem: dict) -> str:
+    """'linux' / 'windows' podle hlášeného systému, '' = neznámý."""
+    os_s = str((((telem or {}).get("diag")) or {}).get("os") or "").lower()
+    if "linux" in os_s:
+        return "linux"
+    if "win" in os_s:
+        return "windows"
+    return ""
+
+
+def worker_display_info(w_name: str) -> dict:
+    """Údaje pro kartu workeru: živé hlášení; bez něj poslední známé z databáze (cached_ts = kdy); jinak prázdné.
+    Živé hlášení bez systému (neúplné) se doplní neměnnými údaji z posledního známého."""
+    live = worker_telemetry.get(w_name)
+    with worker_last_info_lock:
+        last = worker_last_info.get(w_name)
+    if live:
+        tel = live
+        if last and not worker_os_kind(live):
+            tel = dict(live)
+            tel["diag"] = {**((last.get("telemetry") or {}).get("diag") or {}), **(live.get("diag") or {})}
+        return {"telemetry": tel, "version": worker_versions.get(w_name, "?"), "cached_ts": 0}
+    if last:
+        return {"telemetry": last.get("telemetry") or {}, "version": worker_versions.get(w_name) or last.get("version") or "?",
+                "cached_ts": int(last.get("ts") or 0)}
+    return {"telemetry": {}, "version": worker_versions.get(w_name, "?"), "cached_ts": 0}
+
+
 def record_telemetry_sample(w_name: str, telem: dict):
     if not w_name or not isinstance(telem, dict):
         return
@@ -3222,6 +3338,7 @@ def record_telemetry_sample(w_name: str, telem: dict):
             diag["nas_out_ok"] = bool(diag["outputs_ok"])
 
     worker_telemetry[w_name] = telem
+    remember_worker_info(w_name, telem)
     _note_worker_gpu_change(w_name)
     release_gpu_blocks_after_retest(w_name)
     hist = worker_telemetry_history.setdefault(w_name, deque(maxlen=60))
@@ -5629,6 +5746,8 @@ def cleanup_deleted_worker_state(w_name: str):
         worker_file_errors, worker_cooldown, worker_intake_off_reason, worker_storage_state, worker_tools_wait_since,
     ):
         d.pop(w_name, None)
+    with worker_last_info_lock:
+        worker_last_info.pop(w_name, None)
     clear_worker_gpu_blocks(w_name)
     with handshake_lock:
         worker_handshakes.pop(w_name, None)

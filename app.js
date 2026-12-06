@@ -717,7 +717,7 @@ createApp({
       const wkOff = new Map();
       for (const w of (this.state?.workers || [])) {
         const o = offOf(w?.telemetry?.diag?.tz_off);
-        wkOff.set(w.worker_name, o !== null ? o : (w.is_windows ? null : 0));
+        wkOff.set(w.worker_name, o !== null ? o : (w.is_windows === false ? 0 : null));
       }
       const pad2 = (n) => String(n).padStart(2, '0');
       const toEpoch = (date, time, src) => {
@@ -2907,7 +2907,7 @@ createApp({
       const updSuffix = needsUpd ? ' · ' + this.t('st_reason_update') : '';
       // Windows worker, který smí nechat PC usnout a je offline: spíš spí, než že by byla chyba
       const ws = w?.windows_settings || {};
-      if (offline && w?.is_windows !== false && ws.reported && ws.sleep_prevention_mode && ws.sleep_prevention_mode !== 'always') {
+      if (offline && w?.is_windows === true && ws.reported && ws.sleep_prevention_mode && ws.sleep_prevention_mode !== 'always') {
         return { boxCls: 'bg-slate-900/90 border-indigo-800', dotCls: 'bg-indigo-400', lineCls: 'text-indigo-200', updateGlowCls: '',
                  cardCls: 'border-indigo-800/80', stripeCls: 'border-l-4 border-l-indigo-500', reason: this.t('st_reason_sleeping') + updSuffix, sleeping: true };
       }
@@ -4190,11 +4190,17 @@ createApp({
       const d = w?.telemetry?.diag || {};
       const os = String(d.os || '').trim();
       const archSfx = this.workerArchLabel(w) ? ` · ${this.workerArchLabel(w)}` : '';
-      if (w?.is_windows !== false) {
-        return { icon: 'windows', label: (/^Windows\s+\d+/i.test(os) ? os : 'Windows') + archSfx };
+      // 2.15.0-dev.21: offline worker po restartu Manageru = údaje z posledního spojení (Manager je má v databázi)
+      const cachedSfx = Number(w?.info_cached_ts || 0) > 0 ? '\n' + this.t('w_info_cached', this.formatDateTime(Number(w.info_cached_ts) * 1000)) : '';
+      if (w?.is_windows === true) {
+        return { icon: 'windows', label: (/^Windows\s+\d+/i.test(os) ? os : 'Windows') + archSfx + cachedSfx };
       }
-      const host = String(d.host_os || '').trim();
-      return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') + archSfx };
+      if (w?.is_windows === false) {
+        const host = String(d.host_os || '').trim();
+        return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') + archSfx + cachedSfx };
+      }
+      // systém neznámý (Manager od workeru ještě nemá hlášení) – dřív ikona Windows
+      return { icon: 'server', label: this.t('w_os_unknown') };
     },
     // Architektura procesoru workeru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
     // Starší workery ji neposílají → amd64 (Manager posílá w.arch už normalizovanou).
@@ -4721,7 +4727,7 @@ createApp({
         if (now - seen[n] < 60000) return;
         const card = document.querySelector(`[data-worker-card="${CSS.escape(n)}"]`);
         if (card && (card.matches(':hover') || card.contains(document.activeElement))) { seen[n] = now; return; }
-        if (w.is_windows !== false && this.workerWinDraftDirty(w)) return;
+        if (w.is_windows === true && this.workerWinDraftDirty(w)) return;
         this.toggleWorkerSettingsPanel(w);
         delete seen[n];
       });
@@ -4730,7 +4736,7 @@ createApp({
       if (!w || !w.worker_name) return;
       const open = !this.expandedWorkerSettings[w.worker_name];
       if (open) (this._panelSeen = this._panelSeen || {})[w.worker_name] = Date.now();
-      if (w.is_windows !== false && Boolean(this.expandedWinSettings[w.worker_name]) !== open) this.toggleWorkerWinSettings(w);
+      if (w.is_windows === true && Boolean(this.expandedWinSettings[w.worker_name]) !== open) this.toggleWorkerWinSettings(w);
       this.expandedWorkerSettings[w.worker_name] = open;
     },
     onWorkerPowerModeChange(w) {
@@ -4744,7 +4750,13 @@ createApp({
       if (this.workerArch(w) === 'arm64' || /\b(cortex|neoverse|arm)\b/i.test(m)) return 'ARM';
       return '';
     },
+    // Manager zná procesor workeru (živé hlášení nebo poslední známé, 2.15.0-dev.21); bez něj by výběr jader počítal s 8 vlákny
+    workerCpuKnown(w) {
+      const t = w?.telemetry || {};
+      return Boolean(t.diag?.cpu_topology?.total_threads || t.cores_total || t.cores);
+    },
     workerCpuShort(w) {
+      if (!this.workerCpuKnown(w) && !w?.telemetry?.diag?.cpu_model) return this.t('wrk_cpu_unknown');
       const m = String(w?.telemetry?.diag?.cpu_model || '').replace(/\((R|TM)\)/gi, ' ').replace(/\b\d+(th|st|nd|rd) Gen\b/i, ' ')
         .replace(/\b(Intel|AMD)\b/gi, ' ').replace(/\b\d+-Core\b/i, ' ').replace(/\bProcessor\b/i, ' ').replace(/\bCPU\b/g, ' ')
         .replace(/\s+/g, ' ').trim();
@@ -4871,7 +4883,7 @@ createApp({
     },
     // Stav naplánované úlohy před přihlášením (C+): UAC na PC, chybějící nebo stará úloha → hláška + tlačítko opravy
     winAutostartAlert(w) {
-      if (!w || w.is_windows === false) return null;
+      if (!w || w.is_windows !== true) return null;
       const c = this.winCaps(w);
       const ws = w.windows_settings || {};
       const mode = ws.autostart_mode || 'after_login';

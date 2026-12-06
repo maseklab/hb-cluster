@@ -3405,7 +3405,13 @@ def api_v2_get_state(request: Request):
             l_seen = mc.active_workers.get(w_name, 0)
             on_flag = (now_t - l_seen) <= 45 if l_seen else False
             pol = pol_map.get(w_name)
-            t_data = mc.worker_telemetry.get(w_name, {})
+            # 2.15.0-dev.21: offline worker bez živého hlášení (po restartu Manageru) = poslední známé údaje z databáze;
+            # worker, o kterém Manager nic neví, má neznámý systém (is_windows None) – dřív se ukazoval jako Windows
+            disp = mc.worker_display_info(w_name)
+            t_data = disp["telemetry"]
+            os_k = mc.worker_os_kind(t_data)
+            is_win = True if os_k == "windows" else (False if os_k == "linux" else None)
+            arch_raw = (t_data.get("diag") or {}).get("arch") if isinstance(t_data.get("diag"), dict) else None
             hs_data = mc.worker_handshakes.get(w_name, {})
             u_loc = bool(pol.use_local_temp) if pol else mc.AppState.default_use_local_temp
             pm_ok = mc.is_worker_premux_capable(w_name, u_loc)
@@ -3414,8 +3420,8 @@ def api_v2_get_state(request: Request):
             def_ms = mc.default_slots_for_worker(pol) if pol else 4
             w_list.append({
                 "worker_name": w_name,
-                "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
-                "gpu": mc.worker_gpu_summary(w_name),
+                "hw_encoders": sorted(mc.worker_verified_encoders(w_name, t_data)),
+                "gpu": mc.worker_gpu_summary(w_name, t_data),
                 "is_online": on_flag,
                 "last_seen_ts": int(l_seen) if l_seen else 0,
                 "is_enabled": pol.is_enabled if pol else True,
@@ -3437,15 +3443,16 @@ def api_v2_get_state(request: Request):
                 "prioritize_4k": bool(pol.prioritize_4k) if pol else mc.AppState.default_prioritize_4k,
                 "use_local_temp": u_loc,
                 "premux_capable": pm_ok,
-                "version": mc.worker_versions.get(w_name, "?"),
+                "version": disp["version"],
                 "seen_ip": "" if sec.is_masked_peer(mc.worker_seen_ip.get(w_name, "")) else mc.worker_seen_ip.get(w_name, ""),
                 "target_version": mc.WORKER_VERSION,
-                "is_windows": not mc.is_linux_worker(w_name),
-                "arch": mc.worker_arch(w_name),
+                "is_windows": is_win,
+                "arch": mc.normalize_cpu_arch(arch_raw) if arch_raw else "amd64",
+                "info_cached_ts": disp["cached_ts"],
                 "waits_for_tools": bool(on_flag and mc.worker_waits_for_tools(w_name)),
                 "tools_platform": mc.worker_tools_platform(w_name),
                 "tools_syncing": bool(on_flag and mc.worker_tools_syncing(w_name)),
-                "windows_settings": mc.get_worker_windows_settings_view(w_name) if not mc.is_linux_worker(w_name) else None,
+                "windows_settings": mc.get_worker_windows_settings_view(w_name) if is_win is True else None,
                 "telemetry": t_data,
                 "handshake": hs_data,
                 "history": list(mc.worker_telemetry_history.get(w_name, [])),
@@ -4305,6 +4312,8 @@ def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = Fals
                 detail=mc.T("api_cannot_delete_worker_while", worker_name, r_cnt)
             )
         db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == worker_name).delete()
+        # poslední známé údaje workeru pro kartu offline (2.15.0-dev.21)
+        db.query(models.WorkerInfo).filter(models.WorkerInfo.worker_name == worker_name).delete()
         db.flush()
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
