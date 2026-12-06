@@ -1002,7 +1002,34 @@ def _norm_lang_group(lang_code: str, text_hint: str = "") -> str:
     return clean_c if (clean_c in ISO_LANG_GROUPS) else "und"
 
 
+# Číslo zvukového kodeku HandBrake (libhb/handbrake/common.h HB_ACODEC_*) → rodina kodeku (2.15.0-dev.19). Fronta Windows GUI
+# i libhb JSON ho mají u zdrojové stopy jako „Codec“; text popisu („E-AC3“, „MPEG“) je jen záloha. DTS-HD dřív než DTS.
+HB_ACODEC_FAMILIES = ((0x40000, "dtshd"), (0x2000000, "truehd"), (0x1000000, "eac3"), (0x800, "ac3"), (0x2000, "dts"),
+                      (0x1000 | 0x10000000 | 0x2 | 0x4, "pcm"), (0x100000 | 0x200000, "flac"),
+                      (0x4000 | 0x8000 | 0x10000 | 0x400000 | 0x800000, "aac"), (0x80000 | 0x200, "mp3"), (0x8000000, "mp2"),
+                      (0x4000000, "opus"), (0x400, "vorbis"), (0x80 | 0x100, "alac"))
+
+
+def _hb_acodec_family(v) -> str:
+    if isinstance(v, bool):
+        return ""
+    if isinstance(v, str) and v.strip().isdigit():
+        v = int(v.strip())
+    if not isinstance(v, int) or v <= 0:
+        return ""
+    v &= ~0x40000000                    # HB_ACODEC_PASS_FLAG
+    for bits, fam in HB_ACODEC_FAMILIES:
+        if v & bits:
+            return fam
+    return ""
+
+
 def _norm_codec_family(codec_s: str, profile_s: str = "") -> str:
+    fam = _hb_acodec_family(codec_s)
+    if fam:
+        return fam
+    if isinstance(codec_s, int) or (isinstance(codec_s, str) and codec_s.strip().isdigit()):
+        codec_s = ""                    # neznámé číslo kodeku (např. obecné FFmpeg) – rozhodne popis
     s = f"{codec_s or ''} {profile_s or ''}".lower()
     if "truehd" in s or "mlp" in s:
         return "truehd"
@@ -1010,7 +1037,7 @@ def _norm_codec_family(codec_s: str, profile_s: str = "") -> str:
         return "dtshd"
     if "dts" in s:
         return "dts"
-    if "eac3" in s or "e-ac-3" in s or "dd+" in s or "ec-3" in s:
+    if "eac3" in s or "e-ac-3" in s or "e-ac3" in s or "dd+" in s or "ec-3" in s:
         return "eac3"
     if "ac3" in s or "ac-3" in s or "dolby digital" in s:
         return "ac3"
@@ -1018,12 +1045,18 @@ def _norm_codec_family(codec_s: str, profile_s: str = "") -> str:
         return "pcm"
     if "flac" in s:
         return "flac"
+    if "alac" in s:
+        return "alac"
     if "aac" in s:
         return "aac"
     if "mp3" in s:
         return "mp3"
+    if "mp2" in s or re.search(r"\bmpeg\b", s):
+        return "mp2"
     if "opus" in s:
         return "opus"
+    if "vorbis" in s:
+        return "vorbis"
     if "pgs" in s or "hdmv_pgs" in s:
         return "pgs"
     if "vobsub" in s or "dvd_subtitle" in s:
@@ -1538,10 +1571,12 @@ def find_redundant_dts_core_indices(job_node: dict, root_item: dict = None) -> s
             sp["idx"] = idx
             specs.append(sp)
 
-    # Spárujeme každý požadovaný copy:dtshd nejvýše s jedním kompatibilním copy:dts jádrem stejného jazyka
+    # Spárujeme každý požadovaný copy:dtshd nejvýše s jedním kompatibilním copy:dts jádrem stejného jazyka. DTS-HD MA ale
+    # opravdu vznikne jen ze zdroje DTS-HD (2.15.0-dev.19) – u zdroje s DTS jádrem by copy:dtshd skončil záložním enkodérem
+    # a sloučení by smazalo jedinou stopu DTS.
     avail_hd = {}
     for sp in specs:
-        if sp["is_passthru"] and sp["out_fam"] == "dtshd":
+        if sp["is_passthru"] and sp["out_fam"] == "dtshd" and sp["src_fam"] == "dtshd":
             avail_hd.setdefault(sp["lang_grp"], []).append(sp["channels"])
 
     redundant = set()
@@ -1852,6 +1887,19 @@ def match_premux_sub_stream(
 STREAM_AUDIT_SKIPPED = "SKIPPED"     # kontrola stop neproběhla (chybí ffprobe / soubor) – v logu „přeskočeno“, ne „OK“
 
 
+def output_media_ext(path: str) -> str:
+    """Koncovka výstupu bez dočasného „.tmp“ (2.15.0-dev.19): při přímém zápisu do Outputs (málo místa v Temp, „Přímé
+    síťové I/O“) vzniká „film.mkv.tmp“ a dřív se kvůli tomu potichu přeskočil celý postprocesing MKV."""
+    p = str(path or "").lower()
+    if p.endswith(".tmp"):
+        p = p[:-4]
+    return os.path.splitext(p)[1]
+
+
+def output_is_mkv(path: str) -> bool:
+    return output_media_ext(path) == ".mkv"
+
+
 # Kanály převáděné zvukové stopy přesně podle HandBrake 1.11 (2.15.0-dev.18). libhb/work.c: zadaný mixdown upraví na
 # hb_mixdown_get_best(enkodér, rozložení zdroje, mixdown) = nejvyšší, který enkodér umí a jde ze zdroje vyrobit (nejvýš
 # zadaný); automatický (žádný) nahradí hb_mixdown_get_default = totéž se stropem podle enkodéru. Tabulky z libhb/common.c.
@@ -1952,11 +2000,53 @@ def hb_encoded_audio_channels(encoder, mixdown, scanned: dict = None, desc: str 
     return HB_MIXDOWN_ID_CHANNELS.get(best, 0)
 
 
+# Auto Passthru (2.15.0-dev.19) jako HandBrake 1.11 (libhb/common.c hb_autopassthru_get_encoder): stopa se zkopíruje jen tehdy,
+# když je její kodek v seznamu povolených (GUI „Passthru Behaviour“ = AudioPassthruOptions / libhb Audio.CopyMask) a kontejner
+# ho unese; jinak ji převede záložní enkodér. Bity HB_ACODEC_*; LPCM z Blu-ray (0x1000) HandBrake zkopírovat neumí.
+HB_COPY_MASK_BITS = {"aac": 0x10000, "ac3": 0x800, "eac3": 0x1000000, "truehd": 0x2000000, "dts": 0x2000, "dtshd": 0x40000,
+                     "mp2": 0x8000000, "mp3": 0x80000, "flac": 0x100000, "opus": 0x4000000, "vorbis": 0x400, "alac": 0x80,
+                     "pcm": 0x10000000}
+HB_PASSTHRU_NOT_IN_MP4 = ("mp2", "vorbis")
+
+
+def hb_autopassthru_family(scanned: dict, src_fam: str, copy_fams, mp4: bool = False) -> str:
+    """Rodina kodeku, kterou Auto Passthru zkopíruje; '' = kopie nejde a stopu převede záložní enkodér."""
+    fams = {str(x).strip().lower() for x in (copy_fams or ()) if str(x).strip()}
+    v = scanned.get("Codec") if isinstance(scanned, dict) else None
+    if isinstance(v, str) and v.strip().isdigit():
+        v = int(v.strip())
+    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+        mask = 0
+        for f in fams:
+            mask |= HB_COPY_MASK_BITS.get(f, 0)
+        hit = v & mask & ~0x40000000
+        fam = _hb_acodec_family(hit) if hit else ""
+    else:
+        fam = src_fam if src_fam in fams else ""
+    if fam and mp4 and fam in HB_PASSTHRU_NOT_IN_MP4:
+        return ""
+    return fam
+
+
+def _job_audio_fallback_raw(job_node: dict) -> str:
+    """Záložní enkodér úlohy tak, jak ho dostane HandBrake: GUI Task.AudioFallbackEncoder, libhb Audio.FallbackEncoder.
+    '' = úloha ho neuvádí (HandBrakeCLI použije svůj výchozí), 'none' = žádný (stopu, kterou nejde zkopírovat, HandBrake zahodí)."""
+    if not isinstance(job_node, dict):
+        return ""
+    fb = job_node.get("AudioFallbackEncoder")
+    if fb is None and isinstance(job_node.get("Audio"), dict):
+        fb = job_node["Audio"].get("FallbackEncoder")
+    s = str((fb.get("ShortName") if isinstance(fb, dict) else fb) or "").strip().lower()
+    return "none" if s in ("none", "null") else s
+
+
 def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict = None, ffprobe_bin: str = None, auto_clean_empty_subs: bool = True,
-                                  burn_in_respected: bool = False, dts_hd_mode: str = "keep_both", premux_used: bool = False):
+                                  burn_in_respected: bool = False, dts_hd_mode: str = "keep_both", premux_used: bool = False,
+                                  lpcm_tracks: list = None):
     """burn_in_respected (R1): vypálené titulky ve výstupu jako stopa nejsou – nepočítají se do očekávaných.
     dts_hd_mode: 'merge' vynechává nadbytečné DTS jádro, pokud úloha současně obsahuje DTS-HD MA téhož jazyka.
-    premux_used: výstup vznikl z Pre-Mux zdroje – nepodporovaný passthru tam řeší Pre-Mux (např. DTS jádro), ne záložní enkodér."""
+    premux_used: výstup vznikl z Pre-Mux zdroje – nepodporovaný passthru tam řeší Pre-Mux (např. DTS jádro), ne záložní enkodér.
+    lpcm_tracks: stopy, které přimuxoval postprocesing ze zdroje (detect_lpcm_audio_tracks_in_source) – čeká se jejich kodek, ne HandBrake."""
     fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
     if not fp_b or not mkv_path or not os.path.isfile(mkv_path):
         return True, STREAM_AUDIT_SKIPPED
@@ -1975,10 +2065,18 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
     merge_dts = str(dts_hd_mode or "keep_both").strip().lower() == "merge"
     redundant_dts_idxs = find_redundant_dts_core_indices(job_node, r_it) if merge_dts else set()
     gui_fb_enc = gui_audio_fallback_encoder(job_node)
+    fb_raw = _job_audio_fallback_raw(job_node)
+    out_mp4 = output_media_ext(mkv_path) in (".mp4", ".m4v")
+    copy_fams = [x for x in audio_copy_mask_from_job(job_node).split(",") if x]
+    lpcm_fam = {}
+    for lp in (lpcm_tracks or []):
+        if isinstance(lp, dict) and lp.get("hb_audio_idx") is not None:
+            lpcm_fam[int(lp["hb_audio_idx"])] = "dts" if str(lp.get("bsf") or "") == "dca_core" else "pcm"
 
     exp_audio = []
+    first_audio_lang = ""
     for idx, t in enumerate(raw_a or []):
-        if not isinstance(t, dict) or idx in redundant_dts_idxs:
+        if not isinstance(t, dict):
             continue
         sc = t.get("ScannedTrack") or t.get("SourceTrack") or {}
         tr = t.get("Track")
@@ -1989,14 +2087,36 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         desc = str(sc.get("Description") or sc.get("Name") or t.get("Name") or "")
         lg_code = str(sc.get("LanguageCode") or sc.get("Language") or "")
         lg_grp = _norm_lang_group(lg_code, desc)
+        if not first_audio_lang:
+            first_audio_lang = lg_grp        # Foreign Audio Scan hledá titulky v jazyce první zvukové stopy (libhb/hb.c)
+        if idx in redundant_dts_idxs:
+            continue
         src_fam = _norm_codec_family(sc.get("Codec") or sc.get("Format") or "", desc)
 
         eo = t.get("Encoder")
         es = str(eo.get("ShortName") if isinstance(eo, dict) else (eo or "copy")).lower().strip()
         is_p = ("copy" in es or "pass" in es)
-        if is_p and not is_libhb_a and not premux_used and gui_fb_enc and _gui_passthru_needs_fallback(t, sc):
+        if idx in lpcm_fam:
+            # stopu přimuxoval postprocesing ze zdroje (LPCM 1:1, u Pre-Mux jádro DTS), ne HandBrake (2.15.0-dev.19)
+            exp_audio.append({"lang_grp": lg_grp, "out_family": lpcm_fam[idx],
+                              "channels": 0 if lpcm_fam[idx] == "dts" else (6 if "5.1" in desc else (8 if "7.1" in desc else (2 if "2.0" in desc else 0))),
+                              "desc": desc, "is_passthru": True})
+            continue
+        if is_p and not is_libhb_a and not premux_used and _gui_passthru_needs_fallback(t, sc):
+            if not gui_fb_enc:
+                continue                     # Windows GUI dá stopě enkodér „None“ → HandBrake ji zahodí
             es = gui_fb_enc.lower()          # stejně jako překladač (build_hb_cmd_from_windows_json) a Windows GUI
             is_p = ("copy" in es or "pass" in es)
+        if is_p and not premux_used and _passthru_target_family(es, "") == "":
+            # Auto Passthru (2.15.0-dev.19): zkopíruje se jen povolený kodek, který kontejner unese – jinak záložní enkodér
+            if not hb_autopassthru_family(sc, src_fam, copy_fams, out_mp4):
+                if fb_raw == "none":
+                    continue                 # bez záložního enkodéru HandBrake stopu zahodí
+                if not fb_raw:
+                    exp_audio.append({"lang_grp": lg_grp, "out_family": "", "channels": 0, "desc": desc, "is_passthru": False})
+                    continue                 # záložní enkodér neznámý (výchozí HandBrakeCLI) – jen jazyk a počet stop
+                es = "av_aac" if (out_mp4 and _norm_codec_family(fb_raw, "") == "vorbis") else fb_raw
+                is_p = ("copy" in es or "pass" in es)
         if is_p:
             out_fam = _passthru_target_family(es, src_fam)
         else:
@@ -2015,7 +2135,10 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             "out_family": out_fam,
             "channels": ch_exp,
             "desc": desc,
-            "is_passthru": is_p
+            "is_passthru": is_p,
+            # DTS-HD MA ve streamu bez značení Blu-ray (např. .m2ts z FFmpeg) hlásí HandBrake jako DTS a „DTS Passthru“ pak
+            # zkopíruje celý DTS-HD MA. U Blu-ray je jádro samostatná stopa s popisem „DTS“ (2.15.0-dev.19).
+            "hd_ok": bool(is_p and out_fam == "dts" and src_fam == "dts" and "dts-hd" in desc.lower())
         })
 
     raw_s = job_node.get("SubtitleTracks")
@@ -2024,19 +2147,27 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         raw_s = (job_node.get("Subtitle") or {}).get("SubtitleList") if isinstance(job_node.get("Subtitle"), dict) else []
 
     exp_subs = []
+    srch = (job_node.get("Subtitle") or {}).get("Search") if isinstance(job_node.get("Subtitle"), dict) else None
+    fas_lang_ok = bool(isinstance(srch, dict) and srch.get("Enable") and not (burn_in_respected and srch.get("Burn")))
     for t in (raw_s or []):
         if not isinstance(t, dict) or (burn_in_respected and subtitle_is_burned(t)):
             continue
         sc = t.get("SourceTrack") or t.get("ScannedTrack") or {}
         tr = t.get("Track")
-        # Foreign Audio Scan nemusí najít žádnou cizojazyčnou stopu; chybějící externí SRT/SSA nelze přibalit
-        if sc.get("IsFakeForeignAudioScanTrack") or (not is_libhb_s and (tr == 0 or (tr is None and sc.get("TrackNumber") == 0))):
-            continue
+        # Externí SRT/SSA (2.15.0-dev.19: dřív než Foreign Audio Scan a s jazykem jako v překladači – SrtLangCode);
+        # chybějící soubor nelze přibalit
         imp = t.get("Import") if isinstance(t.get("Import"), dict) else None
         if t.get("SubtitleType") in (7, 8) or t.get("SrtPath") or imp:
             ext_p = str(t.get("SrtPath") or (imp.get("Filename") if imp else "") or "").strip()
             if not (ext_p and os.path.isfile(ext_p)):
                 continue
+            ext_lg = str(t.get("SrtLangCode") or t.get("LanguageCode") or (imp.get("Language") if imp else "") or "und")
+            exp_subs.append({"lang_grp": _norm_lang_group(ext_lg, ""), "forced": bool(t.get("Forced"))})
+            continue
+        # Foreign Audio Scan nemusí najít žádnou cizojazyčnou stopu; když najde, je v jazyce první zvukové stopy (2.15.0-dev.19)
+        if sc.get("IsFakeForeignAudioScanTrack") or (not is_libhb_s and (tr == 0 or (tr is None and sc.get("TrackNumber") == 0))):
+            fas_lang_ok = True
+            continue
         if tr is not None and is_libhb_s and "SourceTrack" not in t and "ScannedTrack" not in t:
             if 0 <= int(tr) < len(t_slist) and isinstance(t_slist[int(tr)], dict):
                 sc = t_slist[int(tr)]
@@ -2135,7 +2266,7 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         if len(act_audio) != len(exp_audio):
             errors.append(f"Audio track count {len(act_audio)} != expected {len(exp_audio)}")
         else:
-            dtshd_exp = sum(1 for x in exp_audio if x["out_family"] == "dtshd")
+            dtshd_exp = sum(1 for x in exp_audio if x["out_family"] == "dtshd" or x.get("hd_ok"))
             dtshd_act = sum(1 for x in act_audio if x["family"] == "dtshd")
             if dtshd_act > dtshd_exp:
                 errors.append(f"Duplicate DTS-HD MA tracks ({dtshd_act} != expected {dtshd_exp})")
@@ -2154,6 +2285,8 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             errors.append(f"All subtitles missing (0 != expected {len(exp_subs)})")
         elif act_subs and exp_subs:
             exp_s_langs = {s["lang_grp"] for s in exp_subs if s["lang_grp"] != "und"}
+            if fas_lang_ok and first_audio_lang and first_audio_lang != "und":
+                exp_s_langs.add(first_audio_lang)
             act_s_langs = {s["lang_grp"] for s in act_subs if s["lang_grp"] != "und"}
             if exp_s_langs and act_s_langs and not act_s_langs.issubset(exp_s_langs):
                 errors.append(f"Subtitle languages {act_s_langs} != expected {exp_s_langs}")
@@ -2166,7 +2299,7 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
 
 
 def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
-    if not mkv_path or not os.path.isfile(mkv_path) or not mkv_path.lower().endswith(".mkv"):
+    if not mkv_path or not os.path.isfile(mkv_path) or not output_is_mkv(mkv_path):
         return
     abs_p = os.path.abspath(mkv_path)
     with _pending_audio_titles_lock:
@@ -6037,7 +6170,7 @@ def probe_source_size_and_bitrates(orig_source: str, job_node: dict, hb_bin: str
 def write_mkv_statistics_tags(mkv_path: str, mkvpropedit_bin: str = None) -> bool:
     sync_mkv_audio_titles(mkv_path, mkvpropedit_bin=mkvpropedit_bin)
     mp_b = mkvpropedit_bin or shutil.which("mkvpropedit")
-    if not mp_b or not os.path.isfile(mkv_path) or not mkv_path.lower().endswith(".mkv"):
+    if not mp_b or not os.path.isfile(mkv_path) or not output_is_mkv(mkv_path):
         return False
     try:
         res = subprocess.run([mp_b, mkv_path, "--add-track-statistics-tags"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=SubprocFlags())
@@ -6277,12 +6410,16 @@ def build_postproc_ffmpeg_cmd(
         f_cmd.extend(["-map", "0:a?", "-c:a", "copy"])
     else:
         ex_a_c = 0
+        hb_first_default = True
         try:
             pa = subprocess.check_output(
-                [fp_p, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", w_dest],
+                [fp_p, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index:stream_disposition=default", "-of", "csv=p=0", w_dest],
                 text=True, encoding="utf-8", errors="replace", timeout=25, creationflags=SubprocFlags()
             ).strip()
-            ex_a_c = len([x for x in pa.splitlines() if x.strip()]) if pa else 0
+            a_lines = [x.strip() for x in pa.splitlines() if x.strip()] if pa else []
+            ex_a_c = len(a_lines)
+            if a_lines and "," in a_lines[0]:
+                hb_first_default = a_lines[0].split(",")[1].strip() == "1"
         except Exception:
             ex_a_c = 0
 
@@ -6298,6 +6435,11 @@ def build_postproc_ffmpeg_cmd(
         out_a_idx = 0
         emitted_slots = set()
 
+        def _audio_disp():
+            # Výchozí zvuk jako u HandBrake: jen první stopa výstupu (2.15.0-dev.19). Stopa ze zdroje si jinak nese vlastní
+            # příznak „výchozí“ a ve výstupu byly dvě výchozí zvukové stopy.
+            return "default" if (out_a_idx == 0 and hb_first_default) else "0"
+
         def _emit_lpcm_entry(lp):
             nonlocal out_a_idx
             f_cmd.extend([
@@ -6311,6 +6453,7 @@ def build_postproc_ffmpeg_cmd(
             ])
             if lp.get("lang") and str(lp["lang"]).lower() != "und":
                 f_cmd.extend([f"-metadata:s:a:{out_a_idx}", f"language={lp['lang']}"])
+            f_cmd.extend([f"-disposition:a:{out_a_idx}", _audio_disp()])
             out_a_idx += 1
 
         for slot_idx in range(total_out_a):
@@ -6318,12 +6461,12 @@ def build_postproc_ffmpeg_cmd(
                 _emit_lpcm_entry(lpcm_by_slot[slot_idx])
                 emitted_slots.add(slot_idx)
             elif hb_a_cursor < ex_a_c:
-                f_cmd.extend(["-map", f"0:a:{hb_a_cursor}", f"-c:a:{out_a_idx}", "copy"])
+                f_cmd.extend(["-map", f"0:a:{hb_a_cursor}", f"-c:a:{out_a_idx}", "copy", f"-disposition:a:{out_a_idx}", _audio_disp()])
                 hb_a_cursor += 1
                 out_a_idx += 1
 
         while hb_a_cursor < ex_a_c:
-            f_cmd.extend(["-map", f"0:a:{hb_a_cursor}", f"-c:a:{out_a_idx}", "copy"])
+            f_cmd.extend(["-map", f"0:a:{hb_a_cursor}", f"-c:a:{out_a_idx}", "copy", f"-disposition:a:{out_a_idx}", _audio_disp()])
             hb_a_cursor += 1
             out_a_idx += 1
 
@@ -6352,16 +6495,14 @@ def build_postproc_ffmpeg_cmd(
             os_i += 1
         f_cmd.extend(["-map", f"0:s:{idx}"])
         f_cmd.extend([f"-c:s:{os_i}", "srt" if (convert_ass and is_ass and not keep_both) else "copy"])
-        if keep_both and convert_ass:
-            # jakmile má jedna stopa příznaky zadané ručně, FFmpeg je u ostatních přestane přebírat ze zdroje
-            # -> u všech titulků je nastavíme výslovně podle originálu
-            f_cmd.extend([f"-disposition:s:{os_i}", sub_disp])
+        # Příznaky titulků vždy výslovně podle výstupu HandBrake (2.15.0-dev.19): bez nich FFmpeg u dvou a více titulků bez
+        # výchozího sám označí první jako výchozí a přehrávače (VLC, mpv, Kodi) je pak zapnou samy.
+        f_cmd.extend([f"-disposition:s:{os_i}", sub_disp])
         os_i += 1
 
-    if keep_both and convert_ass:
-        # Matroska muxer v režimu „infer“ (výchozí ve starších FFmpeg) nechá výchozí jen první stopu daného typu;
-        # „passthrough“ zapíše příznaky přesně tak, jak jsou nastavené výše (výchozí SRT i výchozí ASS)
-        f_cmd.extend(["-default_mode", "passthrough"])
+    # Matroska muxer v režimu „infer“ (výchozí ve starších FFmpeg) nechá výchozí jen první stopu daného typu;
+    # „passthrough“ zapíše příznaky přesně tak, jak jsou nastavené výše
+    f_cmd.extend(["-default_mode", "passthrough"])
 
     f_cmd.append(t_mkv)
     return f_cmd
@@ -7628,7 +7769,9 @@ def build_hb_cmd_from_windows_json(
             if 0 <= zi < len(t_slist) and isinstance(t_slist[zi], dict):
                 t["SourceTrack"] = copy.deepcopy(t_slist[zi])
                 sf = str(t["SourceTrack"].get("Format") or t["SourceTrack"].get("SourceName") or "").lower()
-                t["CanBeForced"] = ("bitmap" in sf or "pgs" in sf or "vobsub" in sf or bool(t["SourceTrack"].get("CanForce", True)))
+                # Vynucené titulky umí HandBrake jen u bitmapových (hb_subtitle_can_force: VOBSUB, PGS). U textových by kopie
+                # „jen vynucené“ znamenala druhé použití téže stopy – HandBrake 1.11 pak textové titulky náhodně ztrácí (2.15.0-dev.19).
+                t["CanBeForced"] = ("bitmap" in sf or "pgs" in sf or "vobsub" in sf or bool(t["SourceTrack"].get("CanForce", False)))
             elif "CanBeForced" not in t:
                 t["CanBeForced"] = True
 
@@ -7721,7 +7864,8 @@ def build_hb_cmd_from_windows_json(
                 s_fc.append(str(i + 1))
             if t.get("Default") and def_i is None:
                 def_i = i + 1
-            s_nm.append("")
+            # Foreign Audio Scan nemá v seznamu názvů HandBrakeCLI místo (test.c: --subname platí pro stopy bez „scan“),
+            # jinak by se názvy posunuly – „Forced“ by dostala celá stopa (2.15.0-dev.19)
             continue
         so = t.get("SourceTrack") or t.get("ScannedTrack") or {}
         st_n = t.get("Track") or so.get("TrackNumber") or 1

@@ -8515,7 +8515,7 @@ class HandBrakeWorkerApp:
 
                 lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
                     orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
-                    lpcm_passthru=(lpcm_passthru and w_dest.lower().endswith(".mkv")), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
+                    lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
                 )
                 skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
                 if lpcm_tr:
@@ -8737,7 +8737,7 @@ class HandBrakeWorkerApp:
 
                 s_rem, s_stat, lpcm_c = 0, "OK", 0
                 ff_p, fp_p = jt.get("ffmpeg"), jt.get("ffprobe")
-                is_mkv_output = w_dest.lower().endswith(".mkv")
+                is_mkv_output = wc.output_is_mkv(w_dest)
 
                 if is_mkv_output and ff_p and fp_p:
                     try:
@@ -8794,7 +8794,8 @@ class HandBrakeWorkerApp:
                 # Kontrola výstupních stop před nahráním na cílové úložiště
                 audit_ok, audit_detail = wc.verify_output_stream_contract(
                     w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
-                    burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done
+                    burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done,
+                    lpcm_tracks=lpcm_tr
                 )
                 if not audit_ok:
                     encode_completed_ok = False
@@ -8817,7 +8818,7 @@ class HandBrakeWorkerApp:
 
                 # Zápis MKV statistik a měření výsledného bitratu (pouze pro .mkv)
                 m_stats_ok = False
-                if write_mkv_stats and w_dest.lower().endswith(".mkv"):
+                if write_mkv_stats and wc.output_is_mkv(w_dest):
                     m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                     if m_stats_ok:
                         self.log(wc.T('w_id_mkv_track_statistics', job_id))

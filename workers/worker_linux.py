@@ -2447,7 +2447,7 @@ def process_job_thread(
 
             lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
                 orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
-                lpcm_passthru=(lpcm_passthru and w_dest.lower().endswith(".mkv")), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
+                lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
             )
             skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
             if lpcm_tr:
@@ -2646,7 +2646,7 @@ def process_job_thread(
             s_rem, s_stat, lpcm_c = 0, "OK", 0
             ff_p, fp_p = jt.get("ffmpeg"), jt.get("ffprobe")
 
-            if ff_p and fp_p and w_dest.lower().endswith(".mkv"):
+            if ff_p and fp_p and wc.output_is_mkv(w_dest):
                 try:
                     do_cln = auto_clean_empty_subs or auto_extract_forced_subs
                     m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
@@ -2699,7 +2699,8 @@ def process_job_thread(
 
             audit_ok, audit_detail = wc.verify_output_stream_contract(
                 w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
-                burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done
+                burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done,
+                lpcm_tracks=lpcm_tr
             )
             if not audit_ok:
                 encode_completed_ok = False
