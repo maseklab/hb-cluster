@@ -7039,6 +7039,10 @@ def build_hb_cmd_from_windows_json(
 
     vp_o = job_node.get("VideoPreset") or vid_d.get("Preset") or ui_cfg.get("VideoPreset")
     vp_s = vp_o.get("ShortName") if isinstance(vp_o, dict) else vp_o
+    if not vp_s and ve_s:
+        # Kodér AMD bez předvolby (2.15.0-dev.16): HandBrake 1.11.x by při startu kodéru spadl (0xC0000005) –
+        # doplní se předvolba, kterou použije HandBrake s opravou (VCE_DEFAULT_PRESET). Ostatní kodéry beze změny.
+        vp_s = vce_default_preset(ve_s)
     if vp_s:
         cli.extend(["--encoder-preset", str(vp_s)])
 
@@ -7697,6 +7701,30 @@ GPU_WHY_MAX = 110
 _GPU_FAIL_RE = re.compile(r"(error|fail|unsupported|not supported|cannot|can't|could not|unable|invalid|no device|"
                           r"not available|not found|denied|incompatible)", re.I)
 _HB_LOG_TS_RE = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*")
+# Řádky logu HandBrake o grafice jednotlivých výrobců (2.15.0-dev.16). HandBrake při startu zkouší všechny grafiky,
+# takže u kodéru AMD vypíše i „qsv: not available on this system“ – důvod selhání testu se bere jen z řádků k
+# testovanému výrobci (a z obecných řádků).
+_GPU_VENDOR_TOPIC_RE = {
+    "nvidia": re.compile(r"nvenc|nvdec|cuda|cuvid|nvencodeapi|libnvidia", re.I),
+    "intel": re.compile(r"\bqsv\b|quick ?sync|libmfx|\bmfx|onevpl|libvpl|vaapi|\blibva\b|\bva display", re.I),
+    "amd": re.compile(r"\bvce\b|\bvcn\b|\bamf\b|amfrt", re.I),
+}
+# Předvolba kodéru pro test grafiky (2.15.0-dev.16). AMD: HandBrake 1.11.x spadne (0xC0000005) při startu kodéru AMD,
+# když nedostane předvolbu kodéru – hb_map_vce_preset_name() (libhb/vce_common.c) porovná chybějící text (NULL)
+# funkcí strcmp. Opraveno v HandBrake master (commit 99aeb9139c, 5. 6. 2026: kontrola „if (preset)“), vydaná řada
+# 1.11.x opravu nemá. Ověřeno 6. 12. 2026 s HandBrake 1.11.2 na integrované grafice AMD: bez předvolby spadne každý
+# kodér AMD u každého zkušebního videa, se zadanou předvolbou projde. Test proto u AMD zadá „balanced“ – výchozí
+# v HandBrake GUI i ve vestavěných předvolbách HandBrake pro VCN. NVIDIA a Intel beze změny (chybějící předvolbu snesou).
+GPU_PROBE_ENCODER_PRESET = {"amd": "balanced"}
+# Revize testu podle výrobce: je v podpisu testu jen na počítači s grafikou daného výrobce, takže po aktualizaci se
+# znovu otestují jen ty (2.15.0-dev.16: AMD kvůli předvolbě kodéru). Zvýšit při změně testu jednoho výrobce.
+GPU_PROBE_VENDOR_REV = {"amd": 2}
+# Kodér AMD v úloze bez předvolby kodéru (2.15.0-dev.16): HandBrake 1.11.x by spadl (viz výše). Worker doplní tu
+# předvolbu, kterou HandBrake s opravou použije sám – hodnotu 0 ovladače AMD (AMF SDK: VideoEncoderVCE.h,
+# VideoEncoderHEVC.h, VideoEncoderAV1.h): H.264 = balanced, H.265 = quality, AV1 = high quality. Výsledek je stejný
+# jako s opraveným HandBrake a s ním se nic nemění – není co odstraňovat. Pořadí: delší předpona dřív.
+VCE_DEFAULT_PRESET = (("vce_av1", "high quality"), ("vce_h265", "quality"), ("vce_h264", "balanced"))
+_VCE_DISPLAY_CODEC_RE = re.compile(r"\b(av1|h\.?265|hevc|h\.?264)\b", re.I)
 
 
 def utc_offset_minutes() -> int:
@@ -7742,6 +7770,63 @@ _HB_ZERO_FRAMES_RE = re.compile(r"decoder done: 0 frames|sync: got 0 frames")
 _HB_WORK_RESULT_RE = re.compile(r"work result = (\d+)")
 _HB_HWDEV_ERR_RE = re.compile(r"hwdevice|hwaccel|No VA display|MFX|qsv|nvdec|cuvid", re.I)
 
+# Pád HandBrake (2.15.0-dev.16): na Windows vrátí proces kód výjimky (NTSTATUS; Python ho hlásí jako kladné číslo,
+# 3221225477 = 0xC0000005), na Linuxu zápornou hodnotu signálu (-11 = SIGSEGV). Text chyby úlohy i test grafiky
+# řeknou, že HandBrake spadl, místo samotného čísla nebo zavádějícího řádku z logu.
+HB_NTSTATUS_TEXT = {
+    0xC0000005: "access violation",
+    0xC000001D: "illegal instruction",
+    0xC0000017: "out of memory",
+    0xC000007B: "bad executable format",
+    0xC0000094: "integer divide by zero",
+    0xC00000FD: "stack overflow",
+    0xC0000135: "DLL not found",
+    0xC0000139: "DLL entry point not found",
+    0xC0000142: "DLL initialization failed",
+    0xC0000374: "heap corruption",
+    0xC0000409: "stack buffer overrun",
+    0xC0000420: "assertion failure",
+    0x80000003: "breakpoint",
+}
+HB_NT_TERMINATED = {0xC000013A: "Ctrl+C or console closed"}      # ukončení zvenku, ne pád
+HB_SIGNAL_TEXT = {"SIGSEGV": "segmentation fault", "SIGABRT": "abort", "SIGBUS": "bus error",
+                  "SIGILL": "illegal instruction", "SIGFPE": "arithmetic error", "SIGKILL": "e.g. out of memory"}
+HB_KILL_SIGNALS = ("SIGKILL", "SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT")
+
+
+def hb_exit_info(returncode) -> dict:
+    """Neobvyklé ukončení HandBrake (2.15.0-dev.16): {"kind": "crash" | "killed", "code": "0xC0000005" | "SIGSEGV",
+    "short": "0xC0000005 access violation", "text": "crash 0xC0000005 access violation"}. {} = běžný návratový kód
+    (0, 1, 2, 3 …). Kód z Windows může přijít kladný (Python) i záporný (PowerShell): -1073741819 = 0xC0000005."""
+    try:
+        rc = int(returncode)
+    except (TypeError, ValueError):
+        return {}
+    if rc >= 0x80000000 or rc < -64:
+        code = rc & 0xFFFFFFFF
+        hx = f"0x{code:08X}"
+        if code in HB_NT_TERMINATED:
+            short = f"{hx} {HB_NT_TERMINATED[code]}"
+            return {"kind": "killed", "code": hx, "short": short, "text": "terminated " + short}
+        short = f"{hx} {HB_NTSTATUS_TEXT.get(code, '')}".rstrip()
+        return {"kind": "crash", "code": hx, "short": short, "text": "crash " + short}
+    if rc < 0:
+        try:
+            sname = signal.Signals(-rc).name
+        except (ValueError, AttributeError):
+            sname = f"signal {-rc}"
+        desc = HB_SIGNAL_TEXT.get(sname, "")
+        short = f"{sname}, {desc}" if (desc and sname in HB_KILL_SIGNALS) else f"{sname} {desc}".rstrip()
+        if sname in HB_KILL_SIGNALS:
+            return {"kind": "killed", "code": sname, "short": short, "text": "killed by " + short}
+        return {"kind": "crash", "code": sname, "short": short, "text": "crash " + short}
+    return {}
+
+
+def hb_exit_text(returncode) -> str:
+    """„crash 0xC0000005 access violation“, „killed by SIGKILL, e.g. out of memory“…; "" = běžný návratový kód."""
+    return hb_exit_info(returncode).get("text", "")
+
 
 class HbOutput:
     """Výstup HandBrakeCLI během převodu: posledních HB_TAIL_LINES řádků, chybové řádky z celého běhu (D), nejvyšší
@@ -7781,10 +7866,12 @@ class HbOutput:
 
     def failure_message(self, returncode) -> str:
         """Text chyby: „HandBrake failed (code N).“ (podle začátku Manager pozná selhání HandBrake), chybové řádky,
-        které nejsou mezi posledními šesti, a posledních šest řádků jako dřív."""
+        které nejsou mezi posledními šesti, a posledních šest řádků jako dřív. Pád HandBrake (2.15.0-dev.16) je
+        pojmenovaný: „HandBrake failed (code 3221225477: crash 0xC0000005 access violation).“"""
         last = self.tail[-6:]
         errs = [e for e in self.errors if not any(e in t for t in last)]
-        msg = f"HandBrake failed (code {returncode})."
+        how = hb_exit_text(returncode)
+        msg = f"HandBrake failed (code {returncode}: {how})." if how else f"HandBrake failed (code {returncode})."
         if errs:
             msg += " Errors: " + " | ".join(errs)
         return msg + " Log: " + " | ".join(last)
@@ -7798,12 +7885,13 @@ class HbOutput:
 
 
 def job_error_detail(exc, limit: int = HB_ERROR_DETAIL_MAX) -> str:
-    """Text chyby pro Manager (pole error_detail, nejvýš limit znaků). Dlouhé hlášení HandBrake s chybovými řádky se
-    zkrátí uprostřed – chybové řádky zůstanou, z konce výstupu jen poslední znaky. Jinak jako dřív (posledních limit)."""
+    """Text chyby pro Manager (pole error_detail, nejvýš limit znaků). Dlouhé hlášení HandBrake se zkrátí uprostřed –
+    začátek (kód, od 2.15.0-dev.16 i pojmenovaný pád, chybové řádky) zůstane, z konce výstupu jen poslední znaky.
+    Jinak jako dřív (posledních limit)."""
     s = str(exc or "")
     if len(s) <= limit:
         return s
-    if isinstance(exc, HandBrakeFailure) and " Errors: " in s and " Log: " in s:
+    if isinstance(exc, HandBrakeFailure) and s.startswith("HandBrake failed (code") and " Log: " in s:
         head, tail = s.rsplit(" Log: ", 1)
         sep = " Log: …"
         head_max = max(60, (limit - len(sep)) * 2 // 3)
@@ -7945,6 +8033,24 @@ def gpu_vendor_of_encoder(enc) -> str:
     for pfx, v in GPU_ENCODER_PREFIX_VENDOR:
         if e.startswith(pfx):
             return v
+    return ""
+
+
+def vce_default_preset(enc) -> str:
+    """Předvolba kodéru AMD pro úlohu, která žádnou nemá (2.15.0-dev.16, VCE_DEFAULT_PRESET): ta, kterou HandBrake
+    s opravou použije sám. Přijme krátký název (vce_h265_10bit) i zobrazovaný („H.265 10-bit (AMD VCE)“) – HandBrakeCLI
+    bere oba. "" = není kodér AMD."""
+    e = str(enc or "").strip().lower()
+    if not e.startswith("vce_"):
+        if "amd vce" not in e:
+            return ""
+        m = _VCE_DISPLAY_CODEC_RE.search(e)
+        if not m:
+            return ""
+        e = {"av1": "vce_av1", "h265": "vce_h265", "hevc": "vce_h265", "h264": "vce_h264"}[m.group(1).replace(".", "")]
+    for pfx, preset in VCE_DEFAULT_PRESET:
+        if e.startswith(pfx):
+            return preset
     return ""
 
 
@@ -8242,13 +8348,24 @@ def make_gpu_probe_sample(ffmpeg_bin: str, out_path: str, seconds: int = GPU_PRO
         return False
 
 
-def _gpu_probe_fail_reason(log_txt: str, rc) -> str:
-    """Nejkonkrétnější chybový řádek z logu HandBrake (obecné „Encode failed (error N)“ jen když nic jiného není)."""
+def _gpu_probe_fail_reason(log_txt: str, rc, vendor: str = "") -> str:
+    """Nejkonkrétnější chybový řádek z logu HandBrake (obecné „Encode failed (error N)“ jen když nic jiného není).
+    S výrobcem (2.15.0-dev.16) se přeskočí řádky o grafice jiných výrobců („qsv: not available on this system“ u AMD).
+    Pád HandBrake: „HandBrake crashed (0xC0000005 access violation) – last line: …“ (poslední řádek logu ukazuje kde)."""
     lines = [_HB_LOG_TS_RE.sub("", ln.strip()) for ln in str(log_txt or "").splitlines() if ln.strip()]
+    ex = hb_exit_info(rc)
+    if ex:
+        what = "crashed" if ex["kind"] == "crash" else "was terminated"
+        why = f"HandBrake {what} ({ex['short']})"
+        return (f"{why} – last line: {lines[-1]}" if lines else why)[:GPU_WHY_MAX]
+    own = _GPU_VENDOR_TOPIC_RE.get(vendor)
+    others = [rx for v, rx in _GPU_VENDOR_TOPIC_RE.items() if own is not None and v != vendor]
     generic = ""
     for ln in reversed(lines):
         low = ln.lower()
         if not _GPU_FAIL_RE.search(ln) or "encode done" in low:
+            continue
+        if others and not own.search(ln) and any(rx.search(ln) for rx in others):
             continue
         if re.match(r"^encode failed\b|^work: ", low):
             generic = generic or ln
@@ -8272,7 +8389,8 @@ def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe
                       qsv_low_power: bool = True, timeout: float = GPU_PROBE_TIMEOUT_S) -> dict:
     """Jeden kodér grafiky: krátký převod zkušebního videa. {"ok": True} nebo {"ok": False, "why": …} (+ "s" = sekundy).
     Projde jen nulový návratový kód + výstup + řádek „+ encoder:“ s grafikou daného výrobce + správný kodek (ffprobe).
-    Rychlost se nehlásí: dvousekundové video o skutečné rychlosti nic neřekne (start HandBrake, takty grafiky)."""
+    Rychlost se nehlásí: dvousekundové video o skutečné rychlosti nic neřekne (start HandBrake, takty grafiky).
+    Pád HandBrake (2.15.0-dev.16): navíc "crash" = kód a popis („0xC0000005 access violation“) – GpuProbe zkusí znovu."""
     vend = gpu_vendor_of_encoder(enc)
     out = os.path.join(work_dir, f"out_{re.sub(r'[^A-Za-z0-9_]', '_', enc)}.mkv")
     try:
@@ -8281,6 +8399,9 @@ def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe
     except Exception:
         pass
     cmd = [hb_bin, "-i", sample, "-o", out, "-e", enc, "-b", str(GPU_PROBE_BITRATE_KBPS), "--no-markers"]
+    if GPU_PROBE_ENCODER_PRESET.get(vend):
+        # AMD (2.15.0-dev.16): HandBrake 1.11.x bez předvolby kodéru spadne – viz GPU_PROBE_ENCODER_PRESET
+        cmd += ["--encoder-preset", GPU_PROBE_ENCODER_PRESET[vend]]
     if vend == "intel":
         # stejně jako úlohy z fronty (výchozí předvolba HandBrake „QSV Low Power“, viz HBClusterHW)
         cmd += ["-x", "lowpower=1" if qsv_low_power else "lowpower=0"]
@@ -8298,7 +8419,13 @@ def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe
     used = (m_enc.group(1) if m_enc else "").strip()
     size = os.path.getsize(out) if os.path.isfile(out) else 0
     if p.returncode != 0 or size < 1024:
-        return {"ok": False, "why": _gpu_probe_fail_reason(log_txt, p.returncode), "s": secs}
+        r = {"ok": False, "why": _gpu_probe_fail_reason(log_txt, p.returncode, vend), "s": secs}
+        ex = hb_exit_info(p.returncode)
+        if ex.get("kind") == "crash":
+            r["crash"] = ex["short"]
+        elif p.returncode == 0 and r["why"] == "exit code 0":
+            r["why"] = "HandBrake finished without an output file"
+        return r
     tok = GPU_VENDOR_LOG_TOKEN.get(vend, "")
     if not used or (tok and tok not in used.lower()):
         return {"ok": False, "why": f"encoder used: {used or '?'}"[:GPU_WHY_MAX], "s": secs}
@@ -8330,6 +8457,13 @@ def _gpu_file_sig(path: str) -> str:
 def gpu_devices_sig(devs) -> str:
     return "|".join(sorted(f"{d.get('vendor')}:{d.get('id')}:{d.get('driver')}:{int(bool(d.get('access')))}"
                            for d in (devs or []) if isinstance(d, dict)))
+
+
+def gpu_vendor_rev_sig_part(devs) -> str:
+    """Část podpisu testu s revizí testu výrobce (GPU_PROBE_VENDOR_REV) – jen pro výrobce, jehož grafika v počítači je,
+    takže po aktualizaci se znovu testují jen počítače s touto grafikou („|amd=2“). Bez takové grafiky ""."""
+    have = {d.get("vendor") for d in (devs or []) if isinstance(d, dict)}
+    return "".join(f"|{v}={GPU_PROBE_VENDOR_REV[v]}" for v in sorted(GPU_PROBE_VENDOR_REV) if v in have)
 
 
 class GpuProbe:
@@ -8478,7 +8612,8 @@ class GpuProbe:
             devs = self._devices
             qsv_lp = self._qsv_lp_sig_part(devs)
             lp_now = self._qsv_low_power
-        sig = f"{GPU_PROBE_VERSION}|{os.path.basename(hb)}:{_gpu_file_sig(hb)}|{gpu_devices_sig(devs) if devs is not None else '?'}{qsv_lp}"
+        sig = (f"{GPU_PROBE_VERSION}|{os.path.basename(hb)}:{_gpu_file_sig(hb)}|"
+               f"{gpu_devices_sig(devs) if devs is not None else '?'}{qsv_lp}{gpu_vendor_rev_sig_part(devs)}")
         failed_before = self._result.get("state") == "error" and (now - float(self._result.get("ts") or 0)) >= GPU_PROBE_ERROR_RETRY_S
         listing_changed = False
         if not force and self._result.get("sig") == sig and not failed_before:
@@ -8579,9 +8714,22 @@ class GpuProbe:
                 with self._lock:
                     self._prog = [i, len(cands)]
                 r = self.probe_fn(hb, enc, sample, work, fp, qsv_low_power=qsv_lp)
+                first_crash = ""
+                if not r.get("ok") and r.get("crash"):
+                    # Pád HandBrake (2.15.0-dev.16): jednou znovu se stejným nastavením – ojedinělý pád ovladače nemá
+                    # kodér vyřadit až do dalšího testu. Spadne-li i podruhé, kodér neprošel.
+                    first_crash = str(r.get("crash"))
+                    self.log_fn(T('w_gpu_probe_item_crash_retry', enc, first_crash))
+                    r = self.probe_fn(hb, enc, sample, work, fp, qsv_low_power=qsv_lp)
+                    if r.get("ok"):
+                        r = dict(r, first_crash=first_crash)
                 res["encoders"][enc] = r
-                if r.get("ok"):
+                if r.get("ok") and first_crash:
+                    self.log_fn(T('w_gpu_probe_item_ok_after_crash', enc, first_crash))
+                elif r.get("ok"):
                     self.log_fn(T('w_gpu_probe_item_ok', enc))
+                elif r.get("crash") and first_crash:
+                    self.log_fn(T('w_gpu_probe_item_crash', enc, r.get("why", "?")))
                 else:
                     self.log_fn(T('w_gpu_probe_item_fail', enc, r.get("why", "?")))
         finally:
