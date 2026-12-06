@@ -696,13 +696,6 @@ def http_request(method: str, url: str, retries: int = 2, **kwargs):
         return resp
     raise last_exc
 
-HB_AUTO_AUDIO_NAMES = {
-    "stereo", "surround", "mono", "dolby surround", "dolby pro logic",
-    "dolby pro logic ii", "quadraphonic", "upmix", "downmix",
-    "2.0 channels", "3.0 channels", "4.0 channels", "5.1 channels",
-    "6.1 channels", "7.1 channels", "5.1", "7.1", "2.0"
-}
-
 ISO_LANG_GROUPS = {
     "ces": {"ces", "cze", "cs", "czech", "čeština", "cestina"},
     "slk": {"slk", "slo", "sk", "slovak", "slovenština"},
@@ -1068,16 +1061,36 @@ def _norm_codec_family(codec_s: str, profile_s: str = "") -> str:
     return s.strip()
 
 
-def clean_hb_auto_audio_name(raw_name: str) -> str:
-    if not raw_name:
+# Názvy, které HandBrake 1.11 dává zvukovým stopám sám (libhb hb_audio_name_get_default, volba Autonaming v GUI).
+# Do výsledku je HB Cluster nepíše (2.15.0-dev.20).
+HB_GENERATED_AUDIO_NAMES = ("Mono", "Stereo", "Surround")
+
+
+def job_audio_track_name(t: dict) -> str:
+    """Název zvukové stopy přesně podle fronty HandBrake, jako by úlohu převáděl HandBrake GUI (2.15.0-dev.20):
+    Windows GUI „TrackName“, JSON libhb „Name“. Prázdný = stopa bez názvu (název ze zdroje se nedoplňuje – ten do fronty
+    dává HandBrake sám, když je zapnuté „Passthru Track Names“). Vynechají se jen automatické názvy HandBrake."""
+    if not isinstance(t, dict):
         return ""
-    s = str(raw_name).strip()
-    low = s.lower()
-    if low in HB_AUTO_AUDIO_NAMES:
+    raw = t.get("TrackName") if t.get("TrackName") is not None else t.get("Name")
+    s = str(raw or "").strip()
+    return "" if s in HB_GENERATED_AUDIO_NAMES else s
+
+
+def job_subtitle_track_name(t: dict) -> str:
+    """Název titulků přesně podle fronty HandBrake (2.15.0-dev.20); prázdný = bez názvu, bez náhrady názvem ze zdroje."""
+    if not isinstance(t, dict):
         return ""
-    if re.match(r"^\d+\.\d+(\s*channels?|\s*ch)?$", low):
-        return ""
-    return s
+    raw = t.get("Name") if t.get("Name") is not None else t.get("TrackName")
+    return str(raw or "").strip()
+
+
+def hb_cli_list_item(name: str) -> str:
+    """Položka seznamu HandBrakeCLI (-A, --subname). HandBrake dělí seznam podle čárek a čárku uvnitř názvu chrání
+    uvozovky (libhb hb_str_vsplit); uvozovky samotné zapsat nejde a koncové zpětné lomítko by schovalo oddělovač.
+    U zvuku v MKV pak přesný název (i s uvozovkami) zapíše ještě mkvpropedit (sync_mkv_audio_titles)."""
+    s = str(name or "").replace('"', "").strip().rstrip("\\").strip()
+    return f'"{s}"' if "," in s else s
 
 
 # ==============================================================================
@@ -1350,37 +1363,6 @@ def _passthru_target_family(encoder_short: str, src_fam: str) -> str:
     if not s or s in ("copy", "auto", "none"):
         return src_fam
     return _norm_codec_family(s, "") or src_fam
-
-
-def probe_source_audio_titles(source_path: str, ffprobe_bin: str = None):
-    fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
-    if not fp_b or not source_path or not os.path.exists(source_path):
-        return {}, False
-    tgt = find_largest_media_file_in_dir(source_path) if os.path.isdir(source_path) else source_path
-    if not tgt or not os.path.isfile(tgt) or tgt.lower().endswith(".iso"):
-        return {}, False
-    try:
-        cmd = [
-            fp_b, "-v", "error", "-select_streams", "a",
-            "-show_entries", "stream=index:stream_tags=title",
-            "-of", "json", tgt
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=12, creationflags=SubprocFlags())
-        if res.returncode != 0:
-            return {}, False
-        sts = (json.loads(res.stdout or "{}")).get("streams") or []
-        out = {}
-        for a_idx, st in enumerate(sts):
-            tgs = st.get("tags") or {}
-            raw_t = ""
-            for k, v in tgs.items():
-                if str(k).lower() == "title" and v is not None:
-                    raw_t = str(v).strip()
-                    break
-            out[a_idx] = raw_t
-        return out, True
-    except Exception:
-        return {}, False
 
 
 def is_job_nonzero_start(job_node: dict, root_item: dict = None) -> bool:
@@ -2313,7 +2295,11 @@ def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
         cmd = [mp_b, mkv_path]
         for idx, title_val in enumerate(desired_list, start=1):
             clean_t = str(title_val or "").strip()
-            cmd.extend(["--edit", f"track:a{idx}", "--set", f"name={clean_t}"])
+            if clean_t:
+                cmd.extend(["--edit", f"track:a{idx}", "--set", f"name={clean_t}"])
+            else:
+                # stopa bez názvu: prvek Name smazat – „--set name=“ by zapsal prázdný název (2.15.0-dev.20)
+                cmd.extend(["--edit", f"track:a{idx}", "--delete", "name"])
         subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=SubprocFlags())
         with _pending_audio_titles_lock:
             _pending_audio_titles.pop(abs_p, None)
@@ -6295,16 +6281,12 @@ def detect_lpcm_audio_tracks_in_source(
                     z_idx = matched_dts["zero_idx"]
                     st_i = a_sts[z_idx] if 0 <= z_idx < len(a_sts) else {}
                     tgs = st_i.get("tags") or {}
-                    src_title = ""
+                    # název přesně podle fronty HandBrake jako u ostatních stop (2.15.0-dev.20), ne název ze zdroje
+                    src_title = job_audio_track_name(t)
                     src_lang = ""
                     for tk_n, tv_n in tgs.items():
-                        k_low = str(tk_n).lower()
-                        if k_low == "title" and tv_n is not None:
-                            src_title = str(tv_n).strip()
-                        elif k_low == "language" and tv_n is not None:
+                        if str(tk_n).lower() == "language" and tv_n is not None:
                             src_lang = str(tv_n).strip()
-                    if not src_title:
-                        src_title = clean_hb_auto_audio_name(sc.get("Name") or t.get("Name") or t.get("TrackName") or "")
                     if not src_lang or src_lang.lower() == "und":
                         src_lang = exp_lang if exp_lang != "und" else ""
                     lpcm_out.append({
@@ -6344,16 +6326,12 @@ def detect_lpcm_audio_tracks_in_source(
                     bits = int(st_i.get("bits_per_raw_sample") or st_i.get("bits_per_sample") or 16)
                     t_c = "pcm_s24le" if bits >= 24 else "pcm_s16le"
                     tgs = st_i.get("tags") or {}
-                    src_title = ""
+                    # název přesně podle fronty HandBrake jako u ostatních stop (2.15.0-dev.20), ne název ze zdroje
+                    src_title = job_audio_track_name(t)
                     src_lang = ""
                     for tk_n, tv_n in tgs.items():
-                        k_low = str(tk_n).lower()
-                        if k_low == "title" and tv_n is not None:
-                            src_title = str(tv_n).strip()
-                        elif k_low == "language" and tv_n is not None:
+                        if str(tk_n).lower() == "language" and tv_n is not None:
                             src_lang = str(tv_n).strip()
-                    if not src_title:
-                        src_title = clean_hb_auto_audio_name(sc.get("Name") or t.get("Name") or t.get("TrackName") or "")
                     if not src_lang or src_lang.lower() == "und":
                         raw_l = str(sc.get("LanguageCode") or sc.get("Language") or "")
                         norm_l = _norm_lang_group(raw_l, sc_desc)
@@ -7521,7 +7499,6 @@ def build_hb_cmd_from_windows_json(
     sibling_fp = _resolve_sibling_tool(hb_bin, ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe", "ffprobe.exe"))
     premux_audio, premux_subs = probe_premux_streams_info(orig_source, ffprobe_bin=sibling_fp or None) if is_premux_src else ([], [])
 
-    src_audio_titles, probed_src_ok = probe_source_audio_titles(orig_source, ffprobe_bin=sibling_fp or None)
     a_tr, a_en, a_mx, a_br, a_aq, a_nm, a_sr, a_gn, a_dr = [], [], [], [], [], [], [], [], []
     ordered_audio_titles = []
     seen_premux_passthru = set()
@@ -7595,18 +7572,12 @@ def build_hb_cmd_from_windows_json(
             es = gui_fb_enc
             is_p = ("pass" in es.lower() or "copy" in es.lower())
 
-        z_idx = max(0, int(s_tr) - 1)
-        if probed_src_ok:
-            tn = src_audio_titles.get(z_idx, "")
-        else:
-            src_sc_name = clean_hb_auto_audio_name(sc.get("Name") or "")
-            json_t_name = clean_hb_auto_audio_name(t.get("Name") or t.get("TrackName") or "")
-            tn = src_sc_name if src_sc_name else json_t_name
-
-        clean_tn = str(tn).replace(",", " ").replace('"', '').rstrip("\\").strip()
+        # Název stopy přesně podle fronty HandBrake, jako by převáděl HandBrake GUI (2.15.0-dev.20). Od 2.10.1 se bral vždy
+        # název stopy ze zdroje a název zadaný v GUI se ztratil. Seznam ordered_audio_titles drží přesné názvy pro mkvpropedit.
+        tn = job_audio_track_name(t)
 
         if idx in skip_a:
-            ordered_audio_titles.append(clean_tn)
+            ordered_audio_titles.append(tn)
             continue
 
         if is_premux_src and is_p:
@@ -7668,8 +7639,8 @@ def build_hb_cmd_from_windows_json(
         dv = float(t.get("DRC") or 0.0)
         a_dr.append("0" if (is_p or dv == 0.0) else str(dv))
 
-        a_nm.append(clean_tn)
-        ordered_audio_titles.append(clean_tn)
+        a_nm.append(hb_cli_list_item(tn))
+        ordered_audio_titles.append(tn)
 
     if working_dest:
         with _pending_audio_titles_lock:
@@ -7692,6 +7663,9 @@ def build_hb_cmd_from_windows_json(
         if any(d != "0" for d in a_dr):
             cli.extend(["--drc", ",".join(a_dr)])
         cli.extend(["-A", ",".join(a_nm)])
+        # HandBrakeCLI by stopám bez názvu doplnil název ze zdroje nebo „Stereo“ / „Surround“ (výchozí preset CLI) –
+        # názvy ale už rozhodla fronta HandBrake (2.15.0-dev.20)
+        cli.extend(["--no-keep-aname", "--automatic-naming-behaviour", "off"])
     else:
         cli.extend(["-a", "none"])
 
@@ -7740,6 +7714,7 @@ def build_hb_cmd_from_windows_json(
                     "offset": int(t.get("SrtOffset") or t.get("Offset") or 0),
                     "burn": bool(respect_burn and subtitle_is_burned(t)),
                     "default": bool(t.get("Default")),
+                    "name": job_subtitle_track_name(t),
                 }
                 (ext_ssa_tracks if ext_fmt == "ssa" else ext_srt_tracks).append(ext_rec)
             continue
@@ -7826,7 +7801,7 @@ def build_hb_cmd_from_windows_json(
             tf["Forced"] = True
             tf["Default"] = False
             tf["Burned"] = False        # přidaná kopie jen-forced se nikdy nevypaluje
-            on = t.get("Name") or t.get("TrackName") or so.get("Name") or ""
+            on = job_subtitle_track_name(t)
             tf["Name"] = f"{on} (Forced)".strip() if on else "Forced"
             exp_subs.append(tf)
             ex_f_nums.add(st_n)
@@ -7876,8 +7851,8 @@ def build_hb_cmd_from_windows_json(
             s_fc.append(str(i + 1))
         if t.get("Default") and def_i is None:
             def_i = i + 1
-        sn = t.get("Name") or t.get("TrackName") or so.get("Name") or ""
-        s_nm.append(str(sn).replace(",", " ").replace('"', '').rstrip("\\").strip())
+        # název přesně podle fronty HandBrake, prázdný = bez názvu (2.15.0-dev.20; dřív se doplnil název ze zdroje)
+        s_nm.append(hb_cli_list_item(job_subtitle_track_name(t)))
 
     if s_tr:
         cli.extend(["-s", ",".join(s_tr)])
@@ -7886,10 +7861,16 @@ def build_hb_cmd_from_windows_json(
         if s_fc:
             cli.append(f"--subtitle-forced={','.join(s_fc)}")
         cli.append(f"--subtitle-default={def_i}" if def_i is not None else "--subtitle-default=none")
-        if any(n != "" for n in s_nm):
-            cli.extend(["--subname", ",".join(s_nm)])
     elif not ext_srt_tracks and not ext_ssa_tracks:
         cli.extend(["-s", "none"])
+
+    if s_tr or ext_srt_tracks or ext_ssa_tracks:
+        # Názvy titulků přesně podle fronty HandBrake (2.15.0-dev.20). HandBrakeCLI je přiřazuje v pořadí vložené titulky
+        # (bez „scan“), pak SRT, pak SSA (test.c); bez --no-keep-subname by stopám bez názvu doplnil název ze zdroje.
+        all_s_nm = s_nm + [hb_cli_list_item(x["name"]) for x in ext_srt_tracks] + [hb_cli_list_item(x["name"]) for x in ext_ssa_tracks]
+        if any(n != "" for n in all_s_nm):
+            cli.extend(["--subname", ",".join(all_s_nm)])
+        cli.append("--no-keep-subname")
 
     if ext_srt_tracks:
         cli.extend(["--srt-file", ",".join(x["path"] for x in ext_srt_tracks)])
