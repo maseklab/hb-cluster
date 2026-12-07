@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="190" height="20" role="img" aria-label="GPU: NVIDIA | Intel | AMD (beta)">
+<title>GPU: NVIDIA | Intel | AMD (beta)</title>
+<defs>
+<linearGradient id="l" x1="50%" y1="0%" x2="50%" y2="100%"><stop stop-color="#444D56" offset="0%"/><stop stop-color="#24292E" offset="100%"/></linearGradient>
+<linearGradient id="r" x1="50%" y1="0%" x2="50%" y2="100%"><stop stop-color="#945DF0" offset="0%"/><stop stop-color="#7C3AED" offset="100%"/></linearGradient>
+</defs>
+<path fill="url(#l)" d="M3 0h31v20H3a3 3 0 0 1-3-3V3a3 3 0 0 1 3-3z"/>
+<path fill="url(#r)" d="M34 0h153a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3h-153z"/>
+<g font-family="'DejaVu Sans',Verdana,Geneva,sans-serif" font-size="11"><text fill="#010101" fill-opacity=".3" aria-hidden="true" x="6" textLength="23.2" lengthAdjust="spacingAndGlyphs" y="15">GPU</text><text fill="#FFFFFF" x="6" textLength="23.2" lengthAdjust="spacingAndGlyphs" y="14">GPU</text><text fill="#010101" fill-opacity=".3" aria-hidden="true" x="39" textLength="146.4" lengthAdjust="spacingAndGlyphs" y="15">NVIDIA | Intel | AMD (beta)</text><text fill="#FFFFFF" x="39" textLength="146.4" lengthAdjust="spacingAndGlyphs" y="14">NVIDIA | Intel | AMD (beta)</text></g>
+</svg>

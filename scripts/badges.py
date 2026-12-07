@@ -18,6 +18,7 @@ Použití:
 Odznak release přepisuje při vydání scripts/release.py, kontrolu volá scripts/bump_version.py --check.
 Odznak tools (2.15.0-dev.9) ukazuje verze HandBrake a FFmpeg ze sady nástrojů v toolset.json (celé verze v popisku);
 přepíše ho každé zapsání odznaků – při běžném vydání (release.py) i při vydání jen s novou sadou (tools_release.py).
+Odznak GPU (README 2.15.0): výrobci grafik, na kterých umí workery převádět (beta) – odkaz na docs/encoding.md.
 Ikony Docker a Ko-fi: Simple Icons (CC0-1.0). Ikony release a License: vlastní.
 """
 import re
@@ -56,6 +57,7 @@ STATIC_BADGES = [
     ("docker-manager.svg", "Docker", "hb-manager", "#0284c7", "docker"),
     ("docker-worker.svg", "Docker", "hb-worker", "#10b981", "docker"),
     ("platforms.svg", "platforms", "amd64 | arm64 (beta)", "#0891b2", ""),
+    ("gpu.svg", "GPU", "NVIDIA | Intel | AMD (beta)", "#7c3aed", ""),
     ("license.svg", "License", "MIT", "#38bdf8", "law"),
     ("kofi.svg", "Ko-fi", "Support", "#f59e0b", "kofi"),
     ("kofi-cs.svg", "Ko-fi", "Podpora", "#f59e0b", "kofi"),

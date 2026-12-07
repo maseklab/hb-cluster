@@ -15,6 +15,7 @@
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-manager"><img src="docs/badges/docker-manager.svg" alt="Manager Docker image"></a>
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-worker"><img src="docs/badges/docker-worker.svg" alt="Worker Docker image"></a>
   <a href="docs/workers.md#arm-arm64--beta"><img src="docs/badges/platforms.svg" alt="Platforms: amd64, arm64 (beta)"></a>
+  <a href="docs/encoding.md#graphics-card-encoding-beta"><img src="docs/badges/gpu.svg" alt="Graphics cards: NVIDIA, Intel, AMD (beta)"></a>
   <a href="docs/encoding.md#encoding-tools"><img src="docs/badges/tools.svg" alt="Tool versions"></a>
   <a href="LICENSE"><img src="docs/badges/license.svg" alt="MIT License"></a>
   <a href="https://ko-fi.com/maseklab"><img src="docs/badges/kofi.svg" alt="Ko-fi"></a>
@@ -39,10 +40,11 @@
 **HB Cluster** turns your Windows and Linux computers into one HandBrake encoding cluster. You prepare jobs in the familiar desktop **HandBrake** – preset, RF quality, crop, filters, audio and subtitle tracks for every movie – export the queue as `.json` and drop it into the **HB Manager** web interface. The Manager splits the work across all available machines, watches it, and the finished `.mkv` files end up where they belong.
 
 - 🎯 **Your settings, per title** – nothing is decided by a global rule; every job keeps exactly what you set in HandBrake. A whole folder with one preset works too.
-- 🖥️ **All your machines at once** – Windows PCs and laptops, Linux servers in Docker; your queue is distributed across workers by **weighted slots** (4K = 4, 1080p = 2, SD = 1), with AUTO / ECO / E-core / NIGHT power modes so your desktop stays usable. *(Splitting one movie across workers is planned as Turbo mode.)*
-- 🎮 **Graphics cards too (beta)** – jobs for NVIDIA NVENC, Intel Quick Sync or AMD encoders go only to workers that have tested exactly that encoder, with their own GPU slots next to the CPU. *(Windows: NVIDIA, Intel, AMD; Linux in Docker: NVIDIA, Intel.)*
+- 🖥️ **All your machines at once** – Windows PCs and laptops, Linux servers in Docker, also on ARM such as a Raspberry Pi (beta); your queue is distributed across workers by **weighted slots** (4K = 4, 1080p = 2, SD = 1), with AUTO / ECO / E-core / NIGHT power modes so your desktop stays usable. *(Splitting one movie across workers is planned as Turbo mode.)*
+- 🎮 **Graphics cards too (beta)** – NVIDIA NVENC and Intel Quick Sync on Windows and Linux workers, AMD on Windows. A job goes only to a worker that has tested exactly its encoder, and every card has its own slots – a worker can encode on its CPU and its graphics card at the same time.
+- 🧰 **The same tools on every worker** – HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip come as one tool set, built from the official sources and tested by GitHub Actions in this repository. The Manager verifies it and hands it out, so the whole cluster encodes with the same versions; new tool versions can come without waiting for the next HB Cluster version.
 - 💿 **Blu-ray folders and `.iso`** – playlist (`.MPLS`) selection and optional Smart Pre-Mux (beta), lossless LPCM, DTS core, clean subtitles.
-- 📱 **One place to control it** – queue, monitoring, live logs, statistics; works on a phone and installs as an app.
+- 📱 **One place to control it** – queue with time estimates that learn from finished jobs, monitoring of CPU, RAM and graphics cards, live logs, statistics; works on a phone and installs as an app.
 - 🔄 **Updates itself** – Manager and workers update with one click (or automatically); workers finish their current job first.
 - 🔒 **Web sign-in & worker approval** – password, passkeys, approval of new workers. Recommended in the first-run wizard (can be turned off for a trusted home LAN), see [Security](docs/security.md).
 
@@ -61,7 +63,7 @@ I encode my movies in HandBrake on the CPU, because that gives the best picture 
 
 1. **Start the Manager** in Docker (NAS, home server or any Linux machine) – compose below.
 2. Open **`http://<server>:8383`** – the 4-step first-run wizard sets the language, web sign-in (recommended, can be turned off for a trusted LAN) and shared folders, helps add your first worker, and lets you configure Video Processing (HandBrake vs. post-processing).
-3. **Add a worker** – in the Manager open **Workers → +** (or step 2 of the wizard): download the pre-configured Windows package, or copy the generated Docker compose for Linux.
+3. **Add a worker** – in the Manager open **Workers → +** (or step 2 of the wizard): download the pre-configured Windows package, or copy the generated Docker compose for Linux (it can include the lines for an NVIDIA or Intel graphics card).
 4. In desktop **HandBrake** prepare your movies, add them to the queue and export it as `.json` (Queue window → **Export Queue**).
 5. **Drop the `.json` anywhere on the Manager page** (or click **+** above the queue) – encoding starts.
 
@@ -112,15 +114,15 @@ Then add workers from the Manager – see **[Workers](docs/workers.md)** (Window
 
 | Part | Runs on | Notes |
 |---|---|---|
-| **HB Manager** | Docker on Linux (amd64; arm64 in **beta**) – NAS, home server, PC, Raspberry Pi | Tested on Debian and Synology DSM. Recommended `network_mode: host`. |
-| **Linux worker** | Docker on Linux (amd64; arm64 in **beta**) | Compose is generated by the Manager. The encoding tools come from the Manager (tool set built by GitHub Actions). Graphics card encoding (beta): NVIDIA, Intel (x86-64). See [ARM (beta)](docs/workers.md#arm-arm64--beta). |
-| **Windows worker** | Windows 10 / 11 (x64) | Portable package from the Manager. Python is installed automatically on first start, only if it is missing. Graphics card encoding (beta): NVIDIA, Intel, AMD. |
+| **HB Manager** | Docker on Linux (amd64; arm64 in **beta**) – NAS, home server, PC, Raspberry Pi | Tested on Debian and Synology DSM. Recommended `network_mode: host`. Downloads the tool set from GitHub (without internet, upload it in **Settings → Tools → Advanced**). |
+| **Linux worker** | Docker on Linux (amd64; arm64 in **beta**) | Compose is generated by the Manager. The encoding tools come from the Manager. Graphics card encoding (beta): NVIDIA, Intel (x86-64) – see [Graphics card](docs/workers.md#graphics-card-beta) and [ARM (beta)](docs/workers.md#arm-arm64--beta). |
+| **Windows worker** | Windows 10 / 11 (x64) | Portable package from the Manager; the encoding tools come from the Manager. Python is installed automatically on first start, only if it is missing. Graphics card encoding (beta): NVIDIA, Intel, AMD. |
 | **Browser** | Current Chrome, Edge, Firefox, Safari – desktop or phone | Can be installed as an app (PWA). |
 
 ## Documentation
 
-- **[Encoding & features](docs/encoding.md)** – weighted slots, CPU `.mkv` pipeline, graphics card encoding (beta), time estimates, Blu-ray / ISO, Pre-Mux, subtitles, HTTP relay, storage guard, tools.
-- **[Workers](docs/workers.md)** – Windows and Linux installation, startup modes, power modes, updates.
+- **[Encoding & features](docs/encoding.md)** – weighted slots, CPU `.mkv` pipeline, graphics card encoding (beta), Blu-ray / ISO, Pre-Mux, subtitles, HTTP relay, storage guard, tool sets, time estimates.
+- **[Workers](docs/workers.md)** – Windows and Linux installation, graphics cards, ARM, startup and power modes, updates.
 - **[Security & remote access](docs/security.md)** – web sign-in, passkeys, worker approval, HTTPS, reverse proxy, host mode.
 - **[FAQ & troubleshooting](docs/faq.md)**
 - **[Changelog](CHANGELOG.md)**
@@ -131,11 +133,13 @@ HB Cluster has **no telemetry**. The Manager connects only to GitHub (update che
 
 ## Roadmap
 
-- **Job builder in the browser** – choose videos, tracks and presets in the Manager without exporting `.json`.
+- **Job builder in the browser** – load a whole folder (video files, Blu-ray folders, `.iso`), check the recommended settings for each film, adjust tracks, crop and preset and queue it – no `.json` export.
+- **Smart queue** – optional: the Manager plans which job runs on which worker so the whole queue finishes sooner; you can still put chosen jobs first.
+- **Recommended worker settings** – CPU and graphics card slots suggested from the hardware and a short test; your own values stay.
+- **TrueNAS and Unraid** – tested installation and ready-made templates.
 - **Turbo mode** – split one long movie into segments, encode them on all workers at once and join them.
 - **Themes** – light, dark, OLED black and more.
 - **ARM** – leave beta after more testing on real devices (Raspberry Pi, ARM NAS).
-- **Unraid** – ready-made template.
 
 ## Support
 

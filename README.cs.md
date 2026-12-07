@@ -15,6 +15,7 @@
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-manager"><img src="docs/badges/docker-manager.svg" alt="Docker obraz Manageru"></a>
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-worker"><img src="docs/badges/docker-worker.svg" alt="Docker obraz workeru"></a>
   <a href="docs/cs/workers.md#arm-arm64--beta"><img src="docs/badges/platforms.svg" alt="Platformy: amd64, arm64 (beta)"></a>
+  <a href="docs/cs/encoding.md#převod-na-grafické-kartě-beta"><img src="docs/badges/gpu.svg" alt="Grafické karty: NVIDIA, Intel, AMD (beta)"></a>
   <a href="docs/cs/encoding.md#kódovací-nástroje"><img src="docs/badges/tools.svg" alt="Verze nástrojů"></a>
   <a href="LICENSE"><img src="docs/badges/license.svg" alt="Licence MIT"></a>
   <a href="https://ko-fi.com/maseklab"><img src="docs/badges/kofi-cs.svg" alt="Ko-fi"></a>
@@ -39,10 +40,11 @@
 **HB Cluster** spojí vaše počítače s Windows a Linuxem do jednoho kódovacího clusteru pro HandBrake. Úlohy si připravíte v klasickém desktopovém **HandBrake** – preset, kvalitu RF, ořez, filtry, zvukové stopy a titulky pro každý film – frontu vyexportujete jako `.json` a přetáhnete do webového rozhraní **HB Manageru**. Manager práci rozdělí mezi všechny dostupné stroje, pohlídá ji a hotové `.mkv` uloží tam, kam patří.
 
 - 🎯 **Vaše nastavení pro každý film** – nic nerozhoduje jedno společné pravidlo, každá úloha si nese přesně to, co jste nastavili v HandBrake. Jde i celá složka s jedním presetem.
-- 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru; fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
-- 🎮 **I na grafické kartě (beta)** – úlohy pro kodéry NVIDIA NVENC, Intel Quick Sync nebo AMD dostanou jen workery, které si přesně ten kodér vyzkoušely; grafika má vlastní sloty vedle procesoru. *(Windows: NVIDIA, Intel, AMD; Linux v Dockeru: NVIDIA, Intel.)*
+- 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru, i na ARM jako Raspberry Pi (beta); fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
+- 🎮 **I na grafické kartě (beta)** – NVIDIA NVENC a Intel Quick Sync ve Windows i Linux workerech, AMD ve Windows. Úlohu dostane jen worker, který si přesně její kodér vyzkoušel, a každá grafika má vlastní sloty – worker tak může převádět na procesoru i na grafice zároveň.
+- 🧰 **Stejné nástroje na všech workerech** – HandBrakeCLI, FFmpeg, MKVToolNix a 7-Zip přicházejí jako jedna sada nástrojů, kterou z oficiálních zdrojů sestavuje a testuje GitHub Actions v tomto repozitáři. Manager ji ověří a rozdá workerům, takže celý cluster převádí se stejnými verzemi; nové verze nástrojů můžou přijít i bez čekání na další verzi HB Cluster.
 - 💿 **Blu-ray složky a `.iso`** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, čisté titulky.
-- 📱 **Ovládání z jednoho místa** – fronta, monitoring, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace.
+- 📱 **Ovládání z jednoho místa** – fronta s odhady času, které se učí z dokončených úloh, monitoring procesoru, paměti i grafik, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace.
 - 🔄 **Aktualizuje se sám** – Manager i workery jedním klepnutím (nebo automaticky); workery napřed dokončí rozpracovanou úlohu.
 - 🔒 **Přihlášení do webu a schvalování workerů** – heslo, passkeys, schvalování nových workerů. Doporučené v úvodním průvodci (v důvěryhodné domácí síti jde vypnout), viz [Zabezpečení](docs/cs/security.md).
 
@@ -61,7 +63,7 @@ Filmy převádím v HandBrake přímo na procesoru, protože tak dostanu nejlep�
 
 1. **Spusťte Manager** v Dockeru (NAS, domácí server nebo jakýkoli Linux) – compose níže.
 2. Otevřete **`http://<server>:8383`** – 4krokový úvodní průvodce nastaví jazyk, přihlášení do webu (doporučené, v důvěryhodné LAN jde vypnout) a sdílené složky, pomůže přidat první worker a umožní nastavit zpracování videa (HandBrake vs. post-processing).
-3. **Přidejte worker** – v Manageru **Workery → +** (nebo 2. krok průvodce): stáhněte předvyplněný balíček pro Windows, nebo zkopírujte vygenerovaný Docker compose pro Linux.
+3. **Přidejte worker** – v Manageru **Workery → +** (nebo 2. krok průvodce): stáhněte předvyplněný balíček pro Windows, nebo zkopírujte vygenerovaný Docker compose pro Linux (může obsahovat i řádky pro grafiku NVIDIA nebo Intel).
 4. V desktopovém **HandBrake** připravte filmy, přidejte je do fronty a vyexportujte ji jako `.json` (okno Fronta → **Exportovat frontu**).
 5. **Přetáhněte `.json` kamkoli na stránku Manageru** (nebo klepněte na **+** nad frontou) – převod začne.
 
@@ -112,15 +114,15 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 | Část | Běží na | Poznámka |
 |---|---|---|
-| **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. |
-| **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Kódovací nástroje dostává od Manageru (sada nástrojů sestavená GitHub Actions). Převod na grafické kartě (beta): NVIDIA, Intel (x86-64). Viz [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
-| **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. Převod na grafické kartě (beta): NVIDIA, Intel, AMD. |
+| **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. Sadu nástrojů stahuje z GitHubu (bez internetu ji nahrajte v **Nastavení → Nástroje → Pokročilé**). |
+| **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Kódovací nástroje dostává od Manageru. Převod na grafické kartě (beta): NVIDIA, Intel (x86-64) – viz [Grafika](docs/cs/workers.md#grafika-beta) a [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
+| **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru; kódovací nástroje dostává od Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. Převod na grafické kartě (beta): NVIDIA, Intel, AMD. |
 | **Prohlížeč** | Aktuální Chrome, Edge, Firefox, Safari – počítač i mobil | Jde nainstalovat jako aplikace (PWA). |
 
 ## Dokumentace
 
-- **[Kódování a funkce](docs/cs/encoding.md)** – vážené sloty, CPU pipeline do `.mkv`, převod na grafické kartě (beta), odhady času, Blu-ray / ISO, Pre-Mux, titulky, HTTP relay, ochrana místa, nástroje.
-- **[Workery](docs/cs/workers.md)** – instalace pro Windows a Linux, režimy spouštění a výkonu, aktualizace.
+- **[Kódování a funkce](docs/cs/encoding.md)** – vážené sloty, CPU pipeline do `.mkv`, převod na grafické kartě (beta), Blu-ray / ISO, Pre-Mux, titulky, HTTP relay, ochrana místa, sady nástrojů, odhady času.
+- **[Workery](docs/cs/workers.md)** – instalace pro Windows a Linux, grafika, ARM, režimy spouštění a výkonu, aktualizace.
 - **[Zabezpečení a přístup zvenku](docs/cs/security.md)** – přihlášení do webu, passkeys, schvalování workerů, HTTPS, reverse proxy, režim host.
 - **[Časté otázky a řešení potíží](docs/cs/faq.md)**
 - **[Historie změn](CHANGELOG.md)**
@@ -131,11 +133,13 @@ HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHu
 
 ## Plánovaný vývoj
 
-- **Tvorba úloh v prohlížeči** – výběr videí, stop a presetů přímo v Manageru bez exportu `.json`.
+- **Tvorba úloh v prohlížeči** – načíst celou složku (videa, Blu-ray složky, `.iso`), zkontrolovat doporučené nastavení pro každý film, upravit stopy, ořez a preset a poslat do fronty – bez exportu `.json`.
+- **Chytrá fronta** – volitelně: Manager naplánuje, která úloha poběží na kterém workeru, aby celá fronta doběhla dřív; vybrané úlohy půjde dál upřednostnit.
+- **Doporučené nastavení workerů** – sloty procesoru i grafiky navržené podle hardwaru a krátkého testu; vlastní hodnoty zůstanou.
+- **TrueNAS a Unraid** – vyzkoušená instalace a hotové šablony.
 - **Režim Turbo** – rozdělit jeden dlouhý film na části, převést je na všech workerech najednou a spojit.
 - **Motivy vzhledu** – světlý, tmavý, OLED černý a další.
 - **ARM** – opustit betu po dalším testování na skutečných zařízeních (Raspberry Pi, ARM NAS).
-- **Unraid** – hotová šablona.
 
 ## Podpora
 
