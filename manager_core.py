@@ -25,7 +25,7 @@ from sqlalchemy import text, func, Column, Integer, BigInteger, Float, String, B
 from sqlalchemy.orm import defer
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm.attributes import InstrumentedAttribute
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 try:
     os.umask(0o027)
@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.22"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.23"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1636,6 +1636,7 @@ worker_telemetry_history = {}
 # Poslední známé údaje workerů pro kartu offline workeru (2.15.0-dev.21, tabulka worker_info): jméno → {"telemetry", "version", "ts"}
 worker_last_info = {}
 worker_last_info_lock = threading.Lock()
+_worker_info_saving = set()      # workery, jejichž údaje se právě ukládají na pozadí (2.15.0-dev.23)
 worker_handshakes = {}
 active_handshake_tokens = {}
 handshake_lock = threading.Lock()
@@ -3263,8 +3264,8 @@ def worker_info_snapshot(telem: dict, version: str = "") -> dict:
 
 
 def remember_worker_info(w_name: str, telem: dict):
-    """Uloží poslední známé údaje workeru, když se změnily (systém, verze, procesor, grafika). Chyba zápisu nevadí –
-    zkusí se znovu při dalším hlášení."""
+    """Uloží poslední známé údaje workeru, když se změnily (systém, verze, procesor, grafika). Zápis běží na pozadí,
+    takže hlášení workeru na databázi nečeká; nepovedený zápis se tiše zopakuje při dalším hlášení (2.15.0-dev.23)."""
     if not w_name or not isinstance(telem, dict):
         return
     new = worker_info_snapshot(telem, worker_versions.get(w_name, ""))
@@ -3274,20 +3275,60 @@ def remember_worker_info(w_name: str, telem: dict):
         old = worker_last_info.get(w_name) or {}
         if old.get("telemetry") == new["telemetry"] and old.get("version") == new["version"]:
             return
+        if w_name in _worker_info_saving:
+            return                                                # zápis už běží; případnou další změnu vezme příští hlášení
+        _worker_info_saving.add(w_name)
     new["ts"] = int(time.time())
-    db = SessionLocal()
     try:
-        db.merge(models.WorkerInfo(worker_name=w_name, info=json.dumps(new, ensure_ascii=False),
-                                   updated_at=datetime.datetime.utcnow()))
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        logger.warning(f"Saving the last known info of worker {w_name} failed: {e}")
-        return
+        threading.Thread(target=_save_worker_info, args=(w_name, new), daemon=True, name="worker-info-save").start()
+    except Exception:
+        with worker_last_info_lock:
+            _worker_info_saving.discard(w_name)
+
+
+def _save_worker_info(w_name: str, new: dict):
+    """Zápis údajů workeru do databáze rovnou jako zapisovatel (BEGIN IMMEDIATE): při souběhu se zápisy jiných hlášení
+    počká na zámek místo chyby „database is locked“ (WAL). Po neúspěchu do logu nic – zkusí se znovu při dalším hlášení."""
+    ok = False
+    prev_imm = set_tx_immediate(True)
+    try:
+        payload = json.dumps(new, ensure_ascii=False)
+        for attempt in range(3):
+            db = SessionLocal()
+            try:
+                db.merge(models.WorkerInfo(worker_name=w_name, info=payload, updated_at=datetime.datetime.utcnow()))
+                db.commit()
+                ok = True
+                break
+            except Exception as e:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                logger.debug(f"worker_info {w_name}: save attempt {attempt + 1} failed: {e.__class__.__name__}")
+                time.sleep(0.5 * (attempt + 1))
+            finally:
+                db.close()
+    except Exception:
+        pass
     finally:
-        db.close()
-    with worker_last_info_lock:
-        worker_last_info[w_name] = new
+        set_tx_immediate(prev_imm)
+        with worker_last_info_lock:
+            _worker_info_saving.discard(w_name)
+            if ok:
+                worker_last_info[w_name] = new
+
+
+def wait_worker_info_saved(timeout: float = 10.0) -> bool:
+    """Počká, až doběhnou zápisy údajů workerů na pozadí (pro vypínání Manageru a testy)."""
+    t_end = time.time() + max(0.0, float(timeout))
+    while True:
+        with worker_last_info_lock:
+            if not _worker_info_saving:
+                return True
+        if time.time() >= t_end:
+            return False
+        time.sleep(0.05)
 
 
 def load_worker_last_info() -> int:
@@ -5617,6 +5658,7 @@ def background_watcher_loop():
 def shutdown_database_cleanly():
     """SIGTERM/SIGINT (docker stop): WAL checkpoint + uzavření všech SQLite spojení,
     aby po zastavení kontejneru nezůstaly neuzavřené soubory cluster.db-wal / -shm."""
+    wait_worker_info_saved(3.0)          # rozběhnuté zápisy údajů workerů (2.15.0-dev.23)
     try:
         run_sqlite_pragma("PRAGMA wal_checkpoint(TRUNCATE)")
     except Exception as e:
@@ -5694,7 +5736,31 @@ def get_or_create_worker_policy(db_session, w_name: str):
             pol = db_session.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == w_name).first()
             if not pol:
                 raise
+        except OperationalError as e:
+            # První hlášení nového workeru během cizího zápisu: čtení se na zápis povýšit nedá a SQLite hned hlásí
+            # „database is locked“. Vytvoří se znovu jako zapisovatel, který na uvolnění databáze počká (2.15.0-dev.23).
+            if not _is_db_lock_error(e):
+                raise
+            db_session.rollback()
+            prev_imm = set_tx_immediate(True)
+            try:
+                found = db_session.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == w_name).first()
+                if found is None:
+                    db_session.add(pol)
+                db_session.commit()
+            finally:
+                set_tx_immediate(prev_imm)
+            if found is None:
+                db_session.refresh(pol)
+                save_manager_config(db_session)
+            else:
+                pol = found
     return pol
+
+
+def _is_db_lock_error(exc: Exception) -> bool:
+    s = str(exc or "").lower()
+    return "database is locked" in s or "database table is locked" in s or "sqlite_busy" in s
 
 
 # S1: chyba přístupu ke zdroji (FILE – worker zdroj nevidí a nestáhl ho ani přes relay, Manager ho přitom má):
