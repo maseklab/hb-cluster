@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
-## [2.15.0] - Unreleased
+## [2.15.0] - 2026-12-07
 ### Added
 - **Tool sets from GitHub:** HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip are built and tested by GitHub Actions in this repository for Linux x86-64, Linux ARM64 and Windows x64 and published as tool sets (`tools-…` releases with the complete source code). The Manager downloads only the platforms your cluster uses, checks their SHA-256 and hands them to the workers. A release uses the tool set it was tested with, `:dev` follows the newest one, and new tool versions can come as a small release (for example 2.15.1) without waiting for the next HB Cluster version. Without internet, upload the archives in Settings → Tools → Advanced.
 - **Graphics card encoding on Linux workers (beta):** NVIDIA (NVENC) and Intel (Quick Sync) on x86-64 Linux workers. *Workers → + → Linux* adds the right lines to the compose file, and *How to enable* on the worker card shows what is missing (compose lines, the PERFMON permission for the Intel load, the Debian setting described in the documentation). The worker works around a HandBrake 1.11 bug that prevents Quick Sync decoding on Linux.
