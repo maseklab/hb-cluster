@@ -27,7 +27,7 @@ The new Manager version is published but the worker image of the same version is
 Create an empty file `reset_admin_password` in the Manager's `/data` folder and wait 10 seconds – sign-in turns off.
 
 **Does it run on a Raspberry Pi?**
-Yes, in beta: the Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5 with a 64-bit system, ARM NAS). See [ARM (beta)](workers.md#arm-arm64--beta). A new ARM worker first builds its tools, which takes a while; until then it shows *Waiting for tools*.
+Yes, in beta: the Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5 with a 64-bit system, ARM NAS). See [ARM (beta)](workers.md#arm-arm64--beta). When the first ARM worker joins, the Manager downloads the ARM tools (a minute or two); until then the worker shows *Waiting for tools*.
 
 **Where are the logs?**
 In the **Live Logs** tab (Manager and all workers, in your browser's time zone). On disk: `cluster_manager.log` and `cluster_workers.log` in the Manager's `/data`, `worker.log` in a Linux worker's `/data`, `app\cluster_debug.log` in a Windows worker's folder. The Manager writes its log in UTC unless you set `TZ` for its container.
@@ -40,6 +40,30 @@ HandBrake reads the source only as fast as it encodes. Over a slow or distant co
 
 **Can I use it without a NAS?**
 Yes. Workers without access to shared folders transfer the source and the result through the Manager (HTTP relay).
+
+**How do I show HB Cluster on my Homepage dashboard?**
+Add a service with Homepage's `customapi` widget. It reads `GET /api/stats` of the Manager – only the numbers of online workers and jobs, readable without sign-in (see the next question). Replace `<manager>` with the address of your Manager:
+
+```yaml
+- HB Cluster:
+    icon: https://cdn.jsdelivr.net/gh/maseklab/hb-cluster@main/docs/brand/icons/hb-cluster.svg
+    href: http://<manager>:8383
+    description: Distributed HandBrake encoding
+    widget:
+      type: customapi
+      url: http://<manager>:8383/api/stats
+      mappings:
+        - field: online_workers
+          label: Workers online
+        - field: running_jobs
+          label: Running
+        - field: waiting_jobs
+          label: In queue
+```
+
+More fields: `total_active` (running and waiting jobs together), `jobs_4k` and `jobs_1080p` (how many of them are 4K / below 4K).
+
+The icon comes from this repository. [docs/brand/icons](brand/icons/) has four variants, each as SVG and as PNG 512 × 512: `hb-cluster` (color, for dark backgrounds), `hb-cluster-on-light` (color, for light backgrounds), `hb-cluster-white` and `hb-cluster-black`. To keep the dashboard independent of the internet, copy the file into Homepage's icons folder (mounted at `/app/public/icons`) and use `icon: /icons/hb-cluster.svg`.
 
 **My Homepage / Homarr widget stopped working after enabling sign-in.**
 `GET /api/stats` is readable without sign-in unless you turned off *Status summary for dashboards without sign-in* in **Settings → Security**.

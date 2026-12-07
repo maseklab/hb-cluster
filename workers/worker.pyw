@@ -74,13 +74,12 @@ if os.name == "nt":
 
 def _load_app_version(fallback: str = "0.0.0") -> str:
     """Verze se čte jen ze souboru VERSION (app/VERSION). Bez něj 0.0.0 – Manager nabídne aktualizaci,
-    která VERSION obnoví. (Literály verze kvůli workerům <= 2.11.4ZH zrušeny, O3.)"""
+    která VERSION obnoví."""
     this_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         os.path.join(this_dir, "VERSION"),
         os.path.join(os.path.dirname(this_dir), "VERSION"),
         os.path.join(os.getcwd(), "VERSION"),
-        os.path.join(this_dir, "app", "VERSION"),
     ]
     for c in candidates:
         if os.path.isfile(c):
@@ -189,20 +188,16 @@ def _extract_unc_host_from_paths(*paths) -> str:
 
 
 def _resolve_launcher_target_and_workdir(base_dir: str) -> tuple:
-    parent_dir = os.path.dirname(base_dir)
-    p_exe = os.path.join(parent_dir, "HBWorker.exe")
-    if os.path.isfile(p_exe):
-        return p_exe, parent_dir
-    c_exe = os.path.join(base_dir, "HBWorker.exe")
-    if os.path.isfile(c_exe):
-        return c_exe, base_dir
-    p_bat = os.path.join(parent_dir, "Start_Worker.bat")
-    if os.path.isfile(p_bat):
-        return p_bat, parent_dir
-    c_bat = os.path.join(base_dir, "Start_Worker.bat")
-    if os.path.isfile(c_bat):
-        return c_bat, base_dir
-    return (p_exe if os.path.basename(base_dir).lower() == "app" else c_exe), (parent_dir if os.path.basename(base_dir).lower() == "app" else base_dir)
+    """What starts the worker (shortcut, restart): HBWorker.exe in the installation folder one level above app\\,
+    without it app\\Start_Worker.bat (also the case of running straight from the repository: workers\\Start_Worker.bat)."""
+    root_dir = os.path.dirname(base_dir)
+    exe = os.path.join(root_dir, "HBWorker.exe")
+    if os.path.isfile(exe):
+        return exe, root_dir
+    bat = os.path.join(base_dir, "Start_Worker.bat")
+    if os.path.isfile(bat):
+        return bat, base_dir
+    return exe, root_dir
 
 
 def _create_or_remove_windows_shortcuts(base_dir: str, desktop_enabled: bool = True, start_menu_enabled: bool = True):
@@ -727,8 +722,7 @@ def _read_autostart_task_command() -> str:
 
 
 def _is_worker_install_dir(root: str) -> bool:
-    return bool(root) and any(os.path.isfile(os.path.join(root, *p)) for p in
-                              (("HBWorker.exe",), ("app", "worker.pyw"), ("worker.pyw",)))
+    return bool(root) and any(os.path.isfile(os.path.join(root, *p)) for p in (("HBWorker.exe",), ("app", "worker.pyw")))
 
 
 def _find_other_install_root(app_dir: str) -> str:
@@ -750,8 +744,7 @@ def _find_other_install_root(app_dir: str) -> str:
 
 def _launch_install(root: str) -> bool:
     """Starts the worker of another installation (HBWorker.exe, otherwise app\\Start_Worker.bat)."""
-    for p in (os.path.join(root, "HBWorker.exe"), os.path.join(root, "app", "Start_Worker.bat"),
-              os.path.join(root, "Start_Worker.bat")):
+    for p in (os.path.join(root, "HBWorker.exe"), os.path.join(root, "app", "Start_Worker.bat")):
         if os.path.isfile(p):
             try:
                 if p.lower().endswith(".exe"):
@@ -1084,6 +1077,8 @@ def _ensure_first_run_python_and_packages():
     if wc:
         wc.set_worker_lang(cur_lang[0])
 
+    # Install elsewhere only works for the package (worker.pyw in app\). Running straight from the repository
+    # (workers\worker.pyw) stays where it is – the repository is never copied anywhere.
     is_app_subfolder = os.path.basename(base_dir).lower() == "app"
     current_package_root = os.path.dirname(base_dir) if is_app_subfolder else base_dir
 
@@ -1253,7 +1248,7 @@ def _ensure_first_run_python_and_packages():
             sys_root = sys_drive
         default_inst_path = os.path.join(sys_root, "HBWorker") + "\\"
 
-        init_inst_dir = str(cfg_data.get("install_dir") or "").strip()
+        init_inst_dir = str(cfg_data.get("install_dir") or "").strip() if is_app_subfolder else current_package_root
         if not init_inst_dir:
             init_inst_dir = default_inst_path
         if other_root and wc and (wc.win_same_dir(init_inst_dir, other_root) or wc.win_path_inside(init_inst_dir, other_root)):
@@ -1601,7 +1596,7 @@ def _ensure_first_run_python_and_packages():
             if not pkgs_ready[0]:
                 return
             raw_inst = inst_dir_var.get().strip() or default_inst_path
-            chosen_dir = os.path.abspath(raw_inst)
+            chosen_dir = os.path.abspath(raw_inst) if is_app_subfolder else current_package_root
             if other_root and wc and (wc.win_same_dir(chosen_dir, other_root) or wc.win_path_inside(chosen_dir, other_root)):
                 # the existing installation lives there: installing over it would mix two copies (or fail on a locked exe)
                 try:
@@ -1616,53 +1611,35 @@ def _ensure_first_run_python_and_packages():
             if os.path.normcase(chosen_dir) != os.path.normcase(current_package_root):
                 try:
                     os.makedirs(chosen_dir, exist_ok=True)
-                    if is_app_subfolder:
-                        target_app = os.path.join(chosen_dir, "app")
-                        os.makedirs(target_app, exist_ok=True)
-                        for item in os.listdir(current_package_root):
-                            if item.lower() == "app":
-                                continue
-                            s = os.path.join(current_package_root, item)
-                            d = os.path.join(chosen_dir, item)
-                            if os.path.isfile(s):
-                                shutil.copy2(s, d)
-                            elif os.path.isdir(s):
-                                shutil.copytree(s, d, dirs_exist_ok=True)
-                        for item in os.listdir(base_dir):
-                            s = os.path.join(base_dir, item)
-                            d = os.path.join(target_app, item)
-                            if os.path.isdir(s):
-                                shutil.copytree(s, d, dirs_exist_ok=True)
-                            else:
-                                shutil.copy2(s, d)
-                        # Zkopírovat Uninstall_Worker.bat i přímo do kořene instalace (pro snadnou odinstalaci)
-                        for uninst_src in (os.path.join(current_package_root, "Uninstall_Worker.bat"), os.path.join(base_dir, "Uninstall_Worker.bat")):
-                            if os.path.isfile(uninst_src):
-                                try:
-                                    shutil.copy2(uninst_src, os.path.join(chosen_dir, "Uninstall_Worker.bat"))
-                                    shutil.copy2(uninst_src, os.path.join(target_app, "Uninstall_Worker.bat"))
-                                except Exception:
-                                    pass
-                                break
-                        active_base_dir = target_app
-                        active_cfg_path = os.path.join(active_base_dir, "config.json")
-                    else:
-                        for item in os.listdir(base_dir):
-                            s = os.path.join(base_dir, item)
-                            d = os.path.join(chosen_dir, item)
-                            if os.path.isdir(s):
-                                shutil.copytree(s, d, dirs_exist_ok=True)
-                            else:
-                                shutil.copy2(s, d)
-                        for uninst_src in (os.path.join(current_package_root, "Uninstall_Worker.bat"), os.path.join(base_dir, "Uninstall_Worker.bat")):
-                            if os.path.isfile(uninst_src):
-                                try:
-                                    shutil.copy2(uninst_src, os.path.join(chosen_dir, "Uninstall_Worker.bat"))
-                                except Exception:
-                                    pass
-                                break
-                        active_base_dir = chosen_dir
-                        active_cfg_path = os.path.join(active_base_dir, "config.json")
+                    target_app = os.path.join(chosen_dir, "app")
+                    os.makedirs(target_app, exist_ok=True)
+                    for item in os.listdir(current_package_root):
+                        if item.lower() == "app":
+                            continue
+                        s = os.path.join(current_package_root, item)
+                        d = os.path.join(chosen_dir, item)
+                        if os.path.isfile(s):
+                            shutil.copy2(s, d)
+                        elif os.path.isdir(s):
+                            shutil.copytree(s, d, dirs_exist_ok=True)
+                    for item in os.listdir(base_dir):
+                        s = os.path.join(base_dir, item)
+                        d = os.path.join(target_app, item)
+                        if os.path.isdir(s):
+                            shutil.copytree(s, d, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(s, d)
+                    # Zkopírovat Uninstall_Worker.bat i přímo do kořene instalace (pro snadnou odinstalaci)
+                    for uninst_src in (os.path.join(current_package_root, "Uninstall_Worker.bat"), os.path.join(base_dir, "Uninstall_Worker.bat")):
+                        if os.path.isfile(uninst_src):
+                            try:
+                                shutil.copy2(uninst_src, os.path.join(chosen_dir, "Uninstall_Worker.bat"))
+                                shutil.copy2(uninst_src, os.path.join(target_app, "Uninstall_Worker.bat"))
+                            except Exception:
+                                pass
+                            break
+                    active_base_dir = target_app
+                    active_cfg_path = os.path.join(active_base_dir, "config.json")
                     moved_folder = True
                 except Exception as err:
                     err_msg = _t("wiz_inst_err", chosen_dir, err)
@@ -1920,16 +1897,11 @@ if getattr(sys, 'frozen', False):
 else:
     APP_ROOT_PATH = os.path.dirname(os.path.abspath(__file__))
 
-BIN_DIR = os.path.join(APP_ROOT_PATH, "bin")
-if not SELFTEST and BIN_DIR:
-    _cur_path = os.environ.get("PATH", "")
-    if BIN_DIR.lower() not in [p.strip().lower() for p in _cur_path.split(os.pathsep) if p.strip()]:
-        os.environ["PATH"] = BIN_DIR + (os.pathsep + _cur_path if _cur_path else "")
+BIN_DIR = os.path.join(APP_ROOT_PATH, "bin")   # nástroje se spouštějí vždy celou cestou ze složky sady (PATH ne)
 GEN_MARKER_FILE = os.path.join(BIN_DIR, ".binary_generation")
 CORE_FILE_PATH = os.path.join(APP_ROOT_PATH, "worker_core.py")
 
 CONFIG_FILE = os.path.join(APP_ROOT_PATH, "config.json")
-FALLBACK_CONFIG_FILE = os.path.join(APP_ROOT_PATH, "worker_config.json")
 IPC_STATE_FILE = os.path.join(APP_ROOT_PATH, ".worker_instance.json")
 IPC_CMD_FILE = os.path.join(APP_ROOT_PATH, ".worker_ipc_cmd.json")
 
@@ -1995,7 +1967,10 @@ def unblock_smartscreen_files():
         del_fn = ctypes.windll.kernel32.DeleteFileW
         del_fn.argtypes = [wintypes.LPCWSTR]
         del_fn.restype = wintypes.BOOL
-        for scan_dir in (APP_ROOT_PATH, BIN_DIR):
+        scan_dirs = [APP_ROOT_PATH, BIN_DIR]
+        if os.path.isdir(BIN_DIR):   # i složky sad nástrojů (bin\<sada>_…)
+            scan_dirs += [os.path.join(BIN_DIR, d) for d in os.listdir(BIN_DIR) if os.path.isdir(os.path.join(BIN_DIR, d))]
+        for scan_dir in scan_dirs:
             if os.path.isdir(scan_dir):
                 for fn in os.listdir(scan_dir):
                     fp = os.path.join(scan_dir, fn)
@@ -2011,20 +1986,18 @@ def unblock_smartscreen_files():
 if not SELFTEST:
     unblock_smartscreen_files()
 
-_LEGACY_HB_TEMP = os.path.join(APP_ROOT_PATH, "HB_Temp")
-LOCAL_TEMP_DIR = _LEGACY_HB_TEMP if os.path.isdir(_LEGACY_HB_TEMP) else os.path.join(APP_ROOT_PATH, "temp")
-for _cfg_candidate in (CONFIG_FILE, FALLBACK_CONFIG_FILE):
-    if os.path.isfile(_cfg_candidate):
-        try:
-            with open(_cfg_candidate, "r", encoding="utf-8-sig") as _cf:
-                _cd = json.load(_cf)
-                if isinstance(_cd, dict):
-                    _t_val = str(_cd.get("temp_dir") or _cd.get("local_temp_dir") or "").strip()
-                    if _t_val:
-                        LOCAL_TEMP_DIR = _t_val
-            break
-        except Exception:
-            pass
+DEFAULT_TEMP_DIR = os.path.join(APP_ROOT_PATH, "temp")
+LOCAL_TEMP_DIR = DEFAULT_TEMP_DIR
+if os.path.isfile(CONFIG_FILE):
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8-sig") as _cf:
+            _cd = json.load(_cf)
+        if isinstance(_cd, dict):
+            _t_val = str(_cd.get("temp_dir") or _cd.get("local_temp_dir") or "").strip()
+            if _t_val:
+                LOCAL_TEMP_DIR = _t_val
+    except Exception:
+        pass
 try:
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
 except Exception:
@@ -2033,14 +2006,12 @@ LOG_FILE = os.path.join(APP_ROOT_PATH, "cluster_debug.log")
 MAX_LOG_BYTES = 2 * 1024 * 1024
 KEEP_LOG_LINES = 5000
 
-LOCAL_HB_EXE = os.path.join(BIN_DIR, "HandBrakeCLI.exe")
-LOCAL_FFMPEG_EXE = os.path.join(BIN_DIR, "ffmpeg.exe")
-LOCAL_FFPROBE_EXE = os.path.join(BIN_DIR, "ffprobe.exe")
-LOCAL_MKVPROPEDIT_EXE = os.path.join(BIN_DIR, "mkvpropedit.exe")
-LOCAL_MKVMERGE_EXE = os.path.join(BIN_DIR, "mkvmerge.exe")
-LOCAL_7Z_EXE = os.path.join(BIN_DIR, "7z.exe")
-LOCAL_7Z_DLL = os.path.join(BIN_DIR, "7z.dll")
-LEGACY_7ZA_EXE = os.path.join(BIN_DIR, "7za.exe")
+# Nástroje ze sady od Manageru: každá sada ve vlastní složce bin\<sada>_<otisk>_g<generace> (2.15.0-dev.7) – viz TOOLS.
+# Přímo v bin\ jsou jen ze starších verzí a z balíčku workeru; při startu je TOOLS.load() převezme do složky sady.
+TOOL_FILES = {"hbcli": "HandBrakeCLI.exe", "ffmpeg": "ffmpeg.exe", "ffprobe": "ffprobe.exe", "mkvpropedit": "mkvpropedit.exe",
+              "mkvmerge": "mkvmerge.exe", "7z": "7z.exe", "7z_dll": "7z.dll"}
+LOCAL_HB_EXE = os.path.join(BIN_DIR, "HandBrakeCLI.exe")   # jen výchozí hodnota, dokud worker nemá sadu (diagnostika „CHYBÍ“)
+# HBWorker.exe leží v kořeni instalace (o úroveň nad app\); při spuštění přímo z repozitáře vedle worker.pyw ve workers\
 LOCAL_LAUNCHER_EXE = (
     os.path.join(os.path.dirname(APP_ROOT_PATH), "HBWorker.exe")
     if os.path.basename(APP_ROOT_PATH).lower() == "app"
@@ -2056,15 +2027,30 @@ MARKER_7Z_MANAGER = os.path.join(BIN_DIR, ".7z_from_manager")
 MARKER_7Z_DLL_MANAGER = os.path.join(BIN_DIR, ".7z_dll_from_manager")
 MARKER_LAUNCHER_MANAGER = os.path.join(BIN_DIR, ".launcher_from_manager")
 
-HANDBRAKE_CLI = "HandBrakeCLI.exe"
-FFMPEG_CLI = "ffmpeg.exe"
-FFPROBE_CLI = "ffprobe.exe"
+HANDBRAKE_CLI = LOCAL_HB_EXE
+FFMPEG_CLI = None
+FFPROBE_CLI = None
 MKVPROPEDIT_CLI = None
 MKVMERGE_CLI = None
 SEVENZIP_CLI = None
 
-HB_BINARY_SOURCE = "Manager (bin/)"
-FFMPEG_BINARY_SOURCE = "Manager (bin/)"
+HB_BINARY_SOURCE = "MISSING!"
+FFMPEG_BINARY_SOURCE = "MISSING!"
+
+# Novou sadu si worker stáhne hned, i během převodů: do nové složky (spuštěný .exe se nepřepisuje); běžící převody dál
+# používají nástroje, se kterými začaly (TOOLS.acquire / job_paths), starou složku worker smaže, až ji nikdo nepoužívá.
+_TOOLS_SERVER_URL = ""
+TOOLS = wc.ToolStore(
+    BIN_DIR, TOOL_FILES, lambda tk, dst: _download_win_tool(tk, dst), gen_marker=GEN_MARKER_FILE,
+    legacy_markers=(MARKER_HB_MANAGER, MARKER_FFMPEG_MANAGER, MARKER_FFPROBE_MANAGER, MARKER_MKVPROPEDIT_MANAGER,
+                    MARKER_MKVMERGE_MANAGER, MARKER_7Z_MANAGER, MARKER_7Z_DLL_MANAGER))
+
+
+def _tool_globals() -> dict:
+    """Aktuální nástroje pro nové převody (záloha, dokud worker cesty nezveřejnil v TOOLS)."""
+    return {"hbcli": HANDBRAKE_CLI, "ffmpeg": FFMPEG_CLI, "ffprobe": FFPROBE_CLI, "mkvpropedit": MKVPROPEDIT_CLI,
+            "mkvmerge": MKVMERGE_CLI, "7z": SEVENZIP_CLI}
+
 
 _bin_probe_cache = {}
 log_file_lock = threading.Lock()
@@ -2318,7 +2304,7 @@ def _ota_recover_interrupted_update() -> bool:
 
 def ensure_worker_core_module():
     """worker_core.py je součástí balíčku (app/). Jen když chybí nebo je poškozený, stáhne se z Manageru podle
-    OTA manifestu (SHA-256). Dřívější porovnání literálu verze kvůli workerům <= 2.11.4ZH je zrušené (O3)."""
+    OTA manifestu (SHA-256)."""
     os.makedirs(BIN_DIR, exist_ok=True)
     loc_p = os.path.join(APP_ROOT_PATH, "locales.js")
     while True:
@@ -2394,9 +2380,8 @@ elif OTA_START_STATE == "stale":
 
 # Složka Temp: důkladně se uklízí jen složka se značkou HB; vlastní Temp s cizími soubory → podsložka HB_Temp
 try:
-    _prep_tmp = None if SELFTEST else getattr(wc, "prepare_worker_temp_dir", None)
-    if _prep_tmp:
-        _tmp_ready = _prep_tmp(LOCAL_TEMP_DIR, (os.path.join(APP_ROOT_PATH, "temp"), _LEGACY_HB_TEMP), log_fn=write_file_log)
+    if not SELFTEST:
+        _tmp_ready = wc.prepare_worker_temp_dir(LOCAL_TEMP_DIR, (DEFAULT_TEMP_DIR,), log_fn=write_file_log)
         if _tmp_ready:
             LOCAL_TEMP_DIR = _tmp_ready
 except Exception:
@@ -3051,150 +3036,91 @@ def probe_win_binary_version(bin_path: str, flag: str, regex_pat: str, default_v
 _bin_sync_lock = threading.Lock()
 
 
-def check_and_apply_binary_generation(remote_gen: int, allow_hb_update: bool, log_fn=None):
-    if not remote_gen:
+def _download_win_tool(tool_key: str, dst: str):
+    """Jeden nástroj sady od Manageru (pro TOOLS.sync)."""
+    r = api_request("GET", f"{_TOOLS_SERVER_URL}/api/update/binaries/windows/{tool_key}", timeout=120)
+    if r.status_code != 200 or len(r.content) <= 10000:
+        raise RuntimeError(f"HTTP {r.status_code}, {len(r.content)} B")
+    with open(dst, "wb") as f:
+        f.write(r.content)
+
+
+def _sync_launcher(server_url, ti, log_fn=None):
+    """HBWorker.exe (spouštěč workeru, ne součást sady nástrojů): běží celou dobu, nová verze se proto vymění
+    přejmenováním staré na .old (smaže se při dalším startu – cleanup_stale_old_tools)."""
+    r_md5 = str((ti or {}).get("md5") or "").strip().lower()
+    if not (ti or {}).get("available") or not r_md5 or wc.compute_file_md5(LOCAL_LAUNCHER_EXE) == r_md5:
         return
-    with _bin_sync_lock:
-        os.makedirs(BIN_DIR, exist_ok=True)
-        l_gen = 0
-        if os.path.isfile(GEN_MARKER_FILE):
-            try:
-                with open(GEN_MARKER_FILE, "r", encoding="utf-8") as f:
-                    l_gen = int(f.read().strip() or 0)
-            except Exception:
-                l_gen = 0
-        if l_gen != remote_gen and allow_hb_update:
+    if log_fn:
+        log_fn(wc.T('w_downloading_central_bin_folder', "HBWorker.exe", r_md5[:8]))
+    te = LOCAL_LAUNCHER_EXE + ".tmp"
+    try:
+        dl = api_request("GET", f"{server_url}/api/update/binaries/windows/launcher", timeout=90)
+        if dl.status_code != 200 or len(dl.content) <= 10000:
+            return
+        with open(te, "wb") as f:
+            f.write(dl.content)
+        got_md5 = wc.compute_file_md5(te)
+        if got_md5 != r_md5:
+            os.remove(te)
             if log_fn:
-                log_fn(wc.T('w_clean_synchronization_bin_folder'))
-            for p in (LOCAL_HB_EXE, LOCAL_FFMPEG_EXE, LOCAL_FFPROBE_EXE, LOCAL_MKVPROPEDIT_EXE, LOCAL_MKVMERGE_EXE, LOCAL_7Z_EXE, LOCAL_7Z_DLL, LEGACY_7ZA_EXE):
-                if os.path.isfile(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
-            wc.local_md5_cache.clear()
-            _bin_probe_cache.clear()
+                log_fn(wc.T('w_cannot_download_manager', "HBWorker.exe", f"MD5 mismatch ({got_md5[:8]} != {r_md5[:8]})"))
+            return
+        try:
+            os.replace(te, LOCAL_LAUNCHER_EXE)
+        except OSError:
+            old_p = LOCAL_LAUNCHER_EXE + ".old"
             try:
-                with open(GEN_MARKER_FILE, "w", encoding="utf-8") as f:
-                    f.write(str(remote_gen))
+                if os.path.isfile(old_p):
+                    os.remove(old_p)
             except Exception:
                 pass
+            os.replace(LOCAL_LAUNCHER_EXE, old_p)
+            os.replace(te, LOCAL_LAUNCHER_EXE)
+        wc.local_md5_cache.pop(LOCAL_LAUNCHER_EXE, None)
+        try:
+            with open(MARKER_LAUNCHER_MANAGER, "w", encoding="utf-8") as mf:
+                mf.write(r_md5)
+        except OSError:
+            pass
+        if log_fn:
+            log_fn(wc.T('w_central_saved_bin_activated', "HBWorker.exe"))
+    except Exception as e:
+        try:
+            if os.path.isfile(te):
+                os.remove(te)
+        except OSError:
+            pass
+        if log_fn:
+            log_fn(wc.T('w_cannot_download_manager', "HBWorker.exe", e))
 
 
-def sync_and_resolve_binaries(server_url=None, allow_download=False, allow_hb_update=True, win_manifest=None, remote_gen=None, log_fn=None):
-    global HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI, HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE
-    if remote_gen:
-        check_and_apply_binary_generation(int(remote_gen), allow_hb_update, log_fn=log_fn)
-
+def sync_and_resolve_binaries(server_url=None, allow_download=False, allow_launcher_update=True, win_manifest=None, remote_gen=None, log_fn=None):
+    """Nástroje jen ze sady od Manageru (2.15): HandBrake, FFmpeg, MKVToolNix ani 7-Zip nainstalované
+    jinde v systému se nepoužijí – celý cluster převádí stejnými verzemi; dokud je worker nemá, Manager mu nedá žádný
+    film (worker_waits_for_tools). Nová sada (nebo nová generace po „Stáhnout znovu“) se stáhne do nové složky hned,
+    i když worker převádí; běžící převody dál používají svou složku. Tady se nastaví nástroje pro nové převody."""
+    global HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI, HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE, _TOOLS_SERVER_URL
+    if log_fn:
+        TOOLS.log = log_fn
     with _bin_sync_lock:
-        os.makedirs(BIN_DIR, exist_ok=True)
-
+        TOOLS.load()
         if allow_download and server_url and isinstance(win_manifest, dict):
-            t_map = [
-                ("hbcli", LOCAL_HB_EXE, MARKER_HB_MANAGER, "HandBrakeCLI.exe"),
-                ("ffmpeg", LOCAL_FFMPEG_EXE, MARKER_FFMPEG_MANAGER, "ffmpeg.exe"),
-                ("ffprobe", LOCAL_FFPROBE_EXE, MARKER_FFPROBE_MANAGER, "ffprobe.exe"),
-                ("mkvpropedit", LOCAL_MKVPROPEDIT_EXE, MARKER_MKVPROPEDIT_MANAGER, "mkvpropedit.exe"),
-                ("mkvmerge", LOCAL_MKVMERGE_EXE, MARKER_MKVMERGE_MANAGER, "mkvmerge.exe"),
-                ("7z", LOCAL_7Z_EXE, MARKER_7Z_MANAGER, "7z.exe"),
-                ("7z_dll", LOCAL_7Z_DLL, MARKER_7Z_DLL_MANAGER, "7z.dll"),
-                ("launcher", LOCAL_LAUNCHER_EXE, MARKER_LAUNCHER_MANAGER, "HBWorker.exe"),
-            ]
-            for tk_k, lp, mp, lbl in t_map:
-                if not allow_hb_update and os.path.isfile(lp):
-                    continue
-                ti = win_manifest.get(tk_k) or {}
-                r_md5 = str(ti.get("md5") or "").strip().lower()
-                if ti.get("available") and r_md5:
-                    if wc.compute_file_md5(lp) != r_md5:
-                        if log_fn:
-                            log_fn(wc.T('w_downloading_central_bin_folder', lbl, r_md5[:8]))
-                        te = lp + ".tmp"
-                        try:
-                            dl = api_request("GET", f"{server_url}/api/update/binaries/windows/{tk_k}", timeout=90)
-                            if dl.status_code == 200 and len(dl.content) > 10000:
-                                with open(te, "wb") as f:
-                                    f.write(dl.content)
-                                got_md5 = wc.compute_file_md5(te)
-                                if got_md5 != r_md5:
-                                    try:
-                                        os.remove(te)
-                                    except OSError:
-                                        pass
-                                    if log_fn:
-                                        log_fn(wc.T('w_cannot_download_manager', lbl, f"MD5 mismatch ({got_md5[:8]} != {r_md5[:8]})"))
-                                    continue
-                                try:
-                                    os.replace(te, lp)
-                                except OSError:
-                                    old_p = lp + ".old"
-                                    try:
-                                        if os.path.isfile(old_p):
-                                            os.remove(old_p)
-                                    except Exception:
-                                        pass
-                                    os.replace(lp, old_p)
-                                    os.replace(te, lp)
-                                wc.local_md5_cache.pop(lp, None)
-                                for ck in [k for k in list(_bin_probe_cache.keys()) if k[0] == lp]:
-                                    _bin_probe_cache.pop(ck, None)
-                                with open(mp, "w", encoding="utf-8") as mf:
-                                    mf.write(r_md5)
-                                if log_fn:
-                                    log_fn(wc.T('w_central_saved_bin_activated', lbl))
-                        except Exception as e:
-                            try:
-                                if os.path.isfile(te):
-                                    os.remove(te)
-                            except OSError:
-                                pass
-                            if log_fn:
-                                log_fn(wc.T('w_cannot_download_manager', lbl, e))
+            _TOOLS_SERVER_URL = server_url
+            TOOLS.sync({k: v for k, v in win_manifest.items() if k != "launcher"}, remote_gen)
+            if allow_launcher_update:
+                _sync_launcher(server_url, win_manifest.get("launcher"), log_fn)
 
-        if os.path.isfile(LOCAL_HB_EXE):
-            HANDBRAKE_CLI = LOCAL_HB_EXE
-            HB_BINARY_SOURCE = "Manager (bin/)"
-        else:
-            shb = shutil.which("HandBrakeCLI.exe") or shutil.which("HandBrakeCLI")
-            HANDBRAKE_CLI = shb if shb else "HandBrakeCLI.exe"
-            HB_BINARY_SOURCE = "System (PATH)" if shb else "MISSING!"
-
-        if os.path.isfile(LOCAL_FFMPEG_EXE):
-            FFMPEG_CLI = LOCAL_FFMPEG_EXE
-            FFMPEG_BINARY_SOURCE = "Manager (bin/)"
-        else:
-            sff = shutil.which("ffmpeg.exe") or shutil.which("ffmpeg")
-            FFMPEG_CLI = sff if sff else None
-            FFMPEG_BINARY_SOURCE = "System (PATH)" if sff else "MISSING!"
-
-        FFPROBE_CLI = LOCAL_FFPROBE_EXE if os.path.isfile(LOCAL_FFPROBE_EXE) else (shutil.which("ffprobe.exe") or shutil.which("ffprobe"))
-
-        if os.path.isfile(LOCAL_MKVPROPEDIT_EXE):
-            MKVPROPEDIT_CLI = LOCAL_MKVPROPEDIT_EXE
-        else:
-            smp = shutil.which("mkvpropedit.exe") or shutil.which("mkvpropedit")
-            dmp = r"C:\Program Files\MKVToolNix\mkvpropedit.exe"
-            MKVPROPEDIT_CLI = smp if smp else (dmp if os.path.isfile(dmp) else None)
-
-        if os.path.isfile(LOCAL_MKVMERGE_EXE):
-            MKVMERGE_CLI = LOCAL_MKVMERGE_EXE
-        else:
-            smm = shutil.which("mkvmerge.exe") or shutil.which("mkvmerge")
-            dmm = r"C:\Program Files\MKVToolNix\mkvmerge.exe"
-            MKVMERGE_CLI = smm if smm else (dmm if os.path.isfile(dmm) else None)
-
-        d7z = r"C:\Program Files\7-Zip\7z.exe"
-        if os.path.isfile(LOCAL_7Z_EXE) and os.path.isfile(LOCAL_7Z_DLL):
-            SEVENZIP_CLI = LOCAL_7Z_EXE
-        elif os.path.isfile(d7z):
-            SEVENZIP_CLI = d7z
-        elif os.path.isfile(LOCAL_7Z_EXE):
-            SEVENZIP_CLI = LOCAL_7Z_EXE
-        elif os.path.isfile(LEGACY_7ZA_EXE):
-            SEVENZIP_CLI = LEGACY_7ZA_EXE
-        else:
-            SEVENZIP_CLI = shutil.which("7z.exe") or shutil.which("7za.exe") or shutil.which("7z")
-
+        cp = TOOLS.current_paths()
+        HANDBRAKE_CLI = cp.get("hbcli") or LOCAL_HB_EXE
+        HB_BINARY_SOURCE = "Manager (bin/)" if cp.get("hbcli") else "MISSING!"
+        FFMPEG_CLI = cp.get("ffmpeg")
+        FFMPEG_BINARY_SOURCE = "Manager (bin/)" if FFMPEG_CLI else "MISSING!"
+        FFPROBE_CLI = cp.get("ffprobe")
+        MKVPROPEDIT_CLI = cp.get("mkvpropedit")
+        MKVMERGE_CLI = cp.get("mkvmerge")
+        SEVENZIP_CLI = cp.get("7z") if cp.get("7z_dll") else None
+        TOOLS.publish(_tool_globals())
         return HANDBRAKE_CLI
 
 def _kofi_bezier_pts(p0, p1, p2, p3, steps: int = 20):
@@ -3638,7 +3564,7 @@ class HandBrakeWorkerApp:
             self.write_ipc_instance_state()
             threading.Thread(target=self.ipc_control_loop, daemon=True).start()
 
-        sync_and_resolve_binaries(self.config.get("server_url"), allow_download=False)
+        sync_and_resolve_binaries(self.config.get("server_url"), allow_download=False, log_fn=self.log)   # převezme nástroje do složky sady
         try:
             self._priv_test = run_windows_privilege_selftest(base_dir=APP_ROOT_PATH, py_exe=str(self.config.get("python_path") or ""))
             self._autostart_task_state = str(self._priv_test.get("task") or "unknown")
@@ -3751,6 +3677,7 @@ class HandBrakeWorkerApp:
 
     def apply_window_geometry(self):
         h = 286
+        h += 26 * ((len(getattr(self, "gpu_tele_panes", None) or []) + 1) // 2)   # řádky vytížení grafik (2.15)
         if getattr(self, "url_setup_banner_visible", False):
             h += 58
         if self.options_visible:
@@ -3794,9 +3721,8 @@ class HandBrakeWorkerApp:
             pass
 
     def _load_header_logo(self):
-        """Logo E1 (uzly s čipem, varianta Worker) 42×42 px; starší worker_core bez nové funkce = původní čip HBW."""
-        fn = getattr(wc, "render_e1_logo_png_b64", None)
-        b64 = fn("W", 42) if fn else None
+        """Logo E1 (uzly s čipem, varianta Worker) 42×42 px; když se nevykreslí (chybí PIL), původní čip HBW."""
+        b64 = wc.render_e1_logo_png_b64("W", 42)
         self._set_header_logo_b64(b64 or wc.render_procedural_chip_logo_png_b64("HBW", 42))
 
     def show_url_setup_banner(self, show: bool = True):
@@ -4200,6 +4126,13 @@ class HandBrakeWorkerApp:
         self.ram_sys_rect = self.ram_bar_canvas.create_rectangle(0, 10, 0, 16, fill="#cbd5e1", outline="")
         self.ram_txt_lbl = tk.Label(ram_pane, text="HB: 0.00 GB | 0.0 / 0.0 GB", width=29, anchor=tk.E, font=("Consolas", 8, "bold"), bg="#0f172a", fg="#34d399")
         self.ram_txt_lbl.grid(row=0, column=2, sticky=tk.E)
+
+        # Vytížení grafik (2.15): pod CPU a RAM řádek pro každou grafiku – stejné pruhy jako u CPU (modře převody HB,
+        # šedě celá grafika). Řádky vzniknou, až GpuLoadMonitor grafiku změří (počítač bez grafiky je nemá).
+        self.tele_frame = tele_frame
+        self.cpu_pane, self.ram_pane = cpu_pane, ram_pane
+        self.gpu_tele_panes = []
+        self._gpu_tele_sig = None
 
         job_outer = tk.Frame(self.root, bg="#1e293b", padx=1, pady=1)
         job_outer.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
@@ -4612,7 +4545,6 @@ class HandBrakeWorkerApp:
         any_io = any((d.get("speed_mbps") or 0) > 0 and (d.get("fps_current") or 0) == 0 for d in act_list)
 
         init_checked = bool(getattr(self, "_initial_conn_checked", False))
-        hs = getattr(self, "handshake_state", {}) or {}
         # Upozornění [!] jen při skutečném problému s úložištěm:
         #  - „error“ = složky Inputs/Outputs nejsou dostupné nebo kontrola selhala (bez něj Manager jen přepnul na
         #    HTTP relay – úlohy fungují, není důvod k varování),
@@ -5549,8 +5481,6 @@ class HandBrakeWorkerApp:
         self.config["show_options_bar"] = False
         self.config["ui_lang"] = wc.get_worker_lang()
         self.config["accept_jobs"] = bool(getattr(self, "accept_jobs", self.config.get("accept_jobs", True)))
-        self.config.pop("nas_downloads", None)
-        self.config.pop("nas_staging", None)
         self._atomic_save_config()
 
     def _on_root_state_event(self, _event=None):
@@ -6033,16 +5963,17 @@ class HandBrakeWorkerApp:
         hb_ver = "MISSING"
         x265_ver = "N/A"
         hb_bin = sync_and_resolve_binaries(self.config.get("server_url"), allow_download=False)
-        hb_res = hb_bin if (hb_bin and os.path.isfile(hb_bin)) else shutil.which(hb_bin or "HandBrakeCLI.exe")
+        hb_res = hb_bin if (hb_bin and os.path.isfile(hb_bin)) else None
         if hb_res:
             hb_ver = probe_win_binary_version(hb_res, "--version", r"HandBrake\s+([\d\.]+)", "OK")
             x265_ver = wc.extract_x265_version(hb_res) or ("4.1" if hb_ver.startswith(("1.9", "1.10", "1.11", "1.12")) else ("4.0" if hb_ver.startswith("1.8") else "3.5"))
 
-        ff_res = FFMPEG_CLI if (FFMPEG_CLI and os.path.isfile(FFMPEG_CLI)) else shutil.which(FFMPEG_CLI or "ffmpeg.exe")
-        fp_res = FFPROBE_CLI if (FFPROBE_CLI and os.path.isfile(FFPROBE_CLI)) else shutil.which(FFPROBE_CLI or "ffprobe.exe")
-        mp_res = MKVPROPEDIT_CLI if (MKVPROPEDIT_CLI and os.path.isfile(MKVPROPEDIT_CLI)) else shutil.which(MKVPROPEDIT_CLI or "mkvpropedit.exe")
-        mm_res = MKVMERGE_CLI if (MKVMERGE_CLI and os.path.isfile(MKVMERGE_CLI)) else shutil.which(MKVMERGE_CLI or "mkvmerge.exe")
-        sz_res = SEVENZIP_CLI if (SEVENZIP_CLI and os.path.isfile(SEVENZIP_CLI)) else shutil.which(SEVENZIP_CLI or "7z.exe")
+        ff_res = FFMPEG_CLI if (FFMPEG_CLI and os.path.isfile(FFMPEG_CLI)) else None
+        fp_res = FFPROBE_CLI if (FFPROBE_CLI and os.path.isfile(FFPROBE_CLI)) else None
+        mp_res = MKVPROPEDIT_CLI if (MKVPROPEDIT_CLI and os.path.isfile(MKVPROPEDIT_CLI)) else None
+        mm_res = MKVMERGE_CLI if (MKVMERGE_CLI and os.path.isfile(MKVMERGE_CLI)) else None
+        sz_res = SEVENZIP_CLI if (SEVENZIP_CLI and os.path.isfile(SEVENZIP_CLI)) else None
+        cp = TOOLS.current_paths()   # MD5 pro bránu Manageru = soubory aktuální složky sady
 
         ff_ok = bool(ff_res)
         fp_ok = bool(fp_res)
@@ -6082,22 +6013,22 @@ class HandBrakeWorkerApp:
             "hb_version": hb_ver,
             "hb_source": HB_BINARY_SOURCE,
             "hb_path": hb_res or "",
-            "hb_md5": wc.compute_file_md5(LOCAL_HB_EXE) or wc.compute_file_md5(hb_res),
+            "hb_md5": wc.compute_file_md5(cp.get("hbcli") or hb_res),
             "x265_version": x265_ver,
             "ffmpeg_ok": ff_ok,
             "ffmpeg_version": ff_ver,
             "ffmpeg_source": FFMPEG_BINARY_SOURCE,
-            "ffmpeg_md5": wc.compute_file_md5(LOCAL_FFMPEG_EXE) or wc.compute_file_md5(ff_res),
+            "ffmpeg_md5": wc.compute_file_md5(cp.get("ffmpeg") or ff_res),
             "ffprobe_ok": fp_ok,
-            "ffprobe_md5": wc.compute_file_md5(LOCAL_FFPROBE_EXE) or wc.compute_file_md5(fp_res),
+            "ffprobe_md5": wc.compute_file_md5(cp.get("ffprobe") or fp_res),
             "mkvpropedit_ok": mp_ok,
-            "mkvpropedit_md5": wc.compute_file_md5(LOCAL_MKVPROPEDIT_EXE) or wc.compute_file_md5(mp_res),
+            "mkvpropedit_md5": wc.compute_file_md5(cp.get("mkvpropedit") or mp_res),
             "mkvmerge_ok": mm_ok,
-            "mkvmerge_md5": wc.compute_file_md5(LOCAL_MKVMERGE_EXE) or wc.compute_file_md5(mm_res),
+            "mkvmerge_md5": wc.compute_file_md5(cp.get("mkvmerge") or mm_res),
             "mkv_version": mkv_ver,
             "sevenzip_ok": sz_ok,
             "sevenzip_version": sz_ver,
-            "sevenzip_md5": wc.compute_file_md5(LOCAL_7Z_EXE) or wc.compute_file_md5(sz_res),
+            "sevenzip_md5": wc.compute_file_md5(cp.get("7z") or sz_res),
             "inputs_ok": in_ok,
             "outputs_ok": out_ok,
             "nas_dl_ok": in_ok,
@@ -6230,7 +6161,7 @@ class HandBrakeWorkerApp:
             }
             self.telem_state["last_sample_ts"] = now_t
             self.telem_state["last_sample"] = st_out
-            self.update_telemetry_canvas_ui(cpu_tot_pct, cpu_hb_pct, ram_usd_gb, ram_tot_gb, ram_hb_gb)
+            self.update_telemetry_canvas_ui(cpu_tot_pct, cpu_hb_pct, ram_usd_gb, ram_tot_gb, ram_hb_gb, st_out.get("gpu"))
             self.refresh_tray_and_window_icon()
             return st_out
 
@@ -6251,13 +6182,87 @@ class HandBrakeWorkerApp:
         if changed:
             self.save_tray_prefs()
 
-    def update_telemetry_canvas_ui(self, cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb):
+    def _ensure_gpu_tele_panes(self, gpus):
+        """Řádky vytížení grafik v okně (2.15) podle změřených grafik – po dvou vedle sebe jako CPU a RAM. Přestaví se
+        jen při změně počtu nebo výrobců. Volá se v hlavním vlákně (z _draw)."""
+        sig = tuple(str(g.get("vendor") or "").lower() for g in gpus)
+        if sig == self._gpu_tele_sig:
+            return
+        rows_before = (len(self.gpu_tele_panes) + 1) // 2
+        self._gpu_tele_sig = sig
+        for p in self.gpu_tele_panes:
+            try:
+                p["pane"].destroy()
+            except Exception:
+                pass
+        self.gpu_tele_panes = []
+        same_vendor = len(set(sig)) < len(sig)   # dvě grafiky téhož výrobce → očíslovat
+        for i, ven in enumerate(sig):
+            lbl = {"nvidia": "NVIDIA", "intel": "Intel", "amd": "AMD"}.get(ven, "GPU")
+            if same_vendor:
+                lbl += f" {i + 1}"
+            col = i % 2
+            pane = ttk.Frame(self.tele_frame, style="Card.TFrame")
+            pane.grid(row=1 + i // 2, column=col, sticky=tk.EW, padx=(0, 8) if col == 0 else (8, 0), pady=(4, 0))
+            pane.columnconfigure(1, weight=1)
+            ttk.Label(pane, text=f"{lbl}:", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W)
+            cv = tk.Canvas(pane, width=190, height=16, bg="#090d16", highlightthickness=1, highlightbackground="#334155")
+            cv.grid(row=0, column=1, sticky=tk.EW, padx=(6, 8), pady=2)
+            hb_r = cv.create_rectangle(0, 0, 0, 8, fill="#0ea5e9", outline="")
+            sys_r = cv.create_rectangle(0, 10, 0, 16, fill="#cbd5e1", outline="")
+            # text stejně široký jako u CPU (vlevo) / RAM (vpravo), ať pruhy pod sebou končí stejně
+            txt = tk.Label(pane, text="", width=24 if col == 0 else 29, anchor=tk.E, font=("Consolas", 8, "bold"), bg="#0f172a", fg="#38bdf8")
+            txt.grid(row=0, column=2, sticky=tk.E)
+            self.gpu_tele_panes.append({"pane": pane, "cv": cv, "hb": hb_r, "sys": sys_r, "txt": txt})
+        # Popisky (CPU:, RAM:, NVIDIA: …) stejně široké, ať pruhy pod sebou začínají stejně (měří se ve skutečném písmu)
+        try:
+            panes = [self.cpu_pane, self.ram_pane] + [p["pane"] for p in self.gpu_tele_panes]
+            lbls = [w for pn in panes for w in pn.grid_slaves(row=0, column=0)]
+            lw = max(int(w.winfo_reqwidth()) for w in lbls) if (self.gpu_tele_panes and lbls) else 0
+            for pn in panes:
+                pn.columnconfigure(0, minsize=lw)
+        except Exception:
+            pass
+        if (len(self.gpu_tele_panes) + 1) // 2 != rows_before:
+            self.apply_window_geometry()   # okno o řádek vyšší / nižší, ať se tabulka úloh nezmenší
+
+    def _draw_gpu_tele(self, gpus, t_src):
+        """Vytížení grafik v okně (2.15): HB = převody workeru, Sys = celá grafika (nejvytíženější část, jako Správce
+        úloh). Hodnotu, kterou nejde změřit, ukáže jako „–“."""
+        gpus = [g for g in (gpus or []) if isinstance(g, dict)][:4]
+        self._ensure_gpu_tele_panes(gpus)
+
+        def _pct(v):
+            try:
+                return max(0.0, min(100.0, float(v))) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+        for g, p in zip(gpus, self.gpu_tele_panes):
+            util, hb = _pct(g.get("util")), _pct(g.get("hb"))
+            w_cv = max(160, p["cv"].winfo_width())
+            p["cv"].coords(p["hb"], 0, 0, 0 if (t_src == "system" or hb is None) else int(hb / 100.0 * w_cv), 8)
+            p["cv"].coords(p["sys"], 0, 10, 0 if (t_src == "hb" or util is None) else int(util / 100.0 * w_cv), 16)
+            hb_s = "–" if hb is None else f"{hb:.1f}%"
+            sys_s = "–" if util is None else f"{util:.1f}%"
+            if t_src == "hb":
+                txt = f"HB: {hb_s}"
+            elif t_src == "system":
+                txt = f"Sys: {sys_s}"
+            else:
+                txt = f"HB: {hb_s} | Sys: {sys_s}"
+            p["txt"].config(text=txt)
+
+    def update_telemetry_canvas_ui(self, cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb, gpus=None):
         def _draw():
             if not self.root.winfo_exists():
                 return
             t_src = getattr(self, "telemetry_source", "both")
             r_fmt = getattr(self, "ram_format", "gb_ratio")
             cpu_txt, ram_txt = wc.format_telemetry_labels(cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb, t_src, r_fmt)
+            try:
+                self._draw_gpu_tele(gpus, t_src)
+            except Exception:
+                pass
 
             w_cpu = max(160, self.cpu_bar_canvas.winfo_width())
             hb_w_cpu = 0 if t_src == "system" else int((min(100.0, cpu_hb) / 100.0) * w_cpu)
@@ -6432,6 +6437,19 @@ class HandBrakeWorkerApp:
                 except Exception:
                     pass
         self.cleanup_temp_dir(on_startup=True)
+        self.cleanup_stale_old_tools()
+
+    def cleanup_stale_old_tools(self):
+        """Smaže zbytky „*.old“ po výměně nástroje, který byl zrovna spuštěný (2.15). Hlavně HBWorker.exe: spouštěč
+        běží s workerem celou dobu, nová verze z Manageru se proto vymění přejmenováním staré na .old. Po novém
+        startu už .old nikdo nepoužívá; když ještě běží (starý spouštěč), smaže se při dalším startu."""
+        for p in [LOCAL_LAUNCHER_EXE] + [os.path.join(BIN_DIR, fn) for fn in TOOL_FILES.values()]:
+            old_p = p + ".old"
+            try:
+                if os.path.isfile(old_p):
+                    os.remove(old_p)
+            except OSError:
+                pass
 
     def held_jobs_upload_loop(self):
         last_slot_try = {}
@@ -6994,7 +7012,6 @@ class HandBrakeWorkerApp:
         cands = [
             os.path.join(work_d, "Uninstall_Worker.bat"),
             os.path.join(base_d, "Uninstall_Worker.bat"),
-            os.path.join(base_d, "app", "Uninstall_Worker.bat"),
             os.path.join(os.path.dirname(base_d), "Uninstall_Worker.bat"),
         ]
         uninst_bat = None
@@ -7034,14 +7051,13 @@ class HandBrakeWorkerApp:
         sys.exit(0)
 
     def load_config(self):
-        target_cfg = CONFIG_FILE if os.path.exists(CONFIG_FILE) else (FALLBACK_CONFIG_FILE if os.path.exists(FALLBACK_CONFIG_FILE) else None)
-        if target_cfg:
+        if os.path.exists(CONFIG_FILE):
             try:
-                with open(target_cfg, 'r', encoding='utf-8-sig') as f:
+                with open(CONFIG_FILE, 'r', encoding='utf-8-sig') as f:
                     ld = wc.safe_json_loads(f.read(), default=None)
                 if not isinstance(ld, dict):
                     return
-                migrated = (target_cfg != CONFIG_FILE)
+                migrated = False
                 if not ld.get("server_url") and ld.get("manager_url"):
                     ld["server_url"] = wc.sanitize_manager_url(ld["manager_url"])
                     migrated = True
@@ -7050,16 +7066,6 @@ class HandBrakeWorkerApp:
                     migrated = True
                 if not ld.get("outputs_dir") and ld.get("outputs_path"):
                     ld["outputs_dir"] = wc.sanitize_path(ld["outputs_path"])
-                    migrated = True
-                if "nas_downloads" in ld:
-                    if not ld.get("inputs_dir") and ld["nas_downloads"]:
-                        ld["inputs_dir"] = ld["nas_downloads"]
-                    ld.pop("nas_downloads", None)
-                    migrated = True
-                if "nas_staging" in ld:
-                    if not ld.get("outputs_dir") and ld["nas_staging"]:
-                        ld["outputs_dir"] = ld["nas_staging"]
-                    ld.pop("nas_staging", None)
                     migrated = True
                 if "manager_url" in ld and not ld.get("server_url"):
                     ld["server_url"] = ld.get("manager_url")
@@ -7090,8 +7096,6 @@ class HandBrakeWorkerApp:
                 if _sp:
                     self.config["smb_pass"] = _sp
                     self.config["smb_password"] = _sp
-                self.config.pop("nas_downloads", None)
-                self.config.pop("nas_staging", None)
                 if migrated:
                     self._atomic_save_config()
             except (OSError, PermissionError, ValueError):
@@ -7138,8 +7142,6 @@ class HandBrakeWorkerApp:
         self.out_var.set(self.config["outputs_dir"])
         self.config["inputs_path"] = self.config["inputs_dir"]
         self.config["outputs_path"] = self.config["outputs_dir"]
-        self.config.pop("nas_downloads", None)
-        self.config.pop("nas_staging", None)
         w_lang = wc.get_worker_lang()
         self.config["lang"] = w_lang
         self.config["ui_lang"] = w_lang
@@ -7224,6 +7226,7 @@ class HandBrakeWorkerApp:
             new_logs = global_log_buffer.drain(50) if global_log_buffer else []
             with self.jobs_lock:
                 snap = list(self.active_jobs.items())
+            logs_sent = not new_logs   # audit 2.14.0, nález 8: neodeslané řádky logu se vrátí do fronty
             if not snap:
                 try:
                     if not self.is_storage_ok() and not self.is_http_relay_active():
@@ -7249,6 +7252,7 @@ class HandBrakeWorkerApp:
                         },
                         timeout=5
                     )
+                    logs_sent = True
                     if rp.status_code == 200:
                         self.set_connection_status(True, mark_checked=True)
                         rd = rp.json()
@@ -7278,6 +7282,7 @@ class HandBrakeWorkerApp:
                             self.request_update_now()
                         if rd.get("gpu_retest"):
                             self.gpu_probe.request_retest()
+                        self.gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                         if rd.get("update_required") and time.time() >= self.update_blocked_until:
                             self.force_update_check = True
                         if rd.get("is_enabled") is not None:
@@ -7330,10 +7335,11 @@ class HandBrakeWorkerApp:
                             self.run_in_main_thread(lambda: self.out_var.set(self.config["outputs_dir"]))
                             self.save_tray_prefs()
                         rg = rd.get("binary_generation")
-                        if rg:
-                            check_and_apply_binary_generation(int(rg), True, log_fn=self.log)
-                except Exception:
-                    pass
+                        if rg and int(rg) != TOOLS.current_gen():
+                            self.force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
+                except Exception as e:
+                    if not logs_sent and global_log_buffer and wc.request_not_delivered(e):
+                        global_log_buffer.requeue(new_logs)
                 continue
 
             for idx_s, (jid, jd) in enumerate(snap):
@@ -7356,6 +7362,7 @@ class HandBrakeWorkerApp:
                             "premux_applied": jd.get("premux_applied", False),
                             "premux_status": jd.get("premux_status", ""),
                             "step_message": jd.get("step_message"),
+                            "hb_task": jd.get("hb_task") or {},
                             "worker_name": self.config["worker_name"],
                             "version": CURRENT_VERSION,
                             "telemetry": st_data,
@@ -7369,6 +7376,8 @@ class HandBrakeWorkerApp:
                         },
                         timeout=5
                     )
+                    if idx_s == 0:
+                        logs_sent = True
                     if r.status_code == 200:
                         rd = r.json()
                         if rd.get("pending_windows_settings"):
@@ -7379,6 +7388,7 @@ class HandBrakeWorkerApp:
                             self.request_update_now()
                         if rd.get("gpu_retest"):
                             self.gpu_probe.request_retest()
+                        self.gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                         if rd.get("update_required") and time.time() >= self.update_blocked_until:
                             self.force_update_check = True
                         if rd.get("is_enabled") is not None:
@@ -7422,9 +7432,7 @@ class HandBrakeWorkerApp:
                                 self.refresh_tray_and_window_icon()
                         st = rd.get("status")
                         if st in ["CANCELLED", "REVOKED"]:
-                            self.log(wc.T('w_id_received_cancellation_command', jid, st))
-                            if st == "REVOKED" and rd.get("reason"):
-                                self.log(wc.T('w_id_job_taken_over', jid, rd.get("reason")))
+                            self.note_cancel_received(jid, st, rd.get("reason"))
                             jd["cancelled"] = True
                             self.force_update_check = True
                             if jd.get("process"):
@@ -7432,8 +7440,33 @@ class HandBrakeWorkerApp:
                                     wc.kill_process_tree(jd["process"], wait_s=2.0)
                                 except Exception:
                                     pass
-                except Exception:
-                    pass
+                except Exception as e:
+                    if idx_s == 0 and not logs_sent and global_log_buffer and wc.request_not_delivered(e):
+                        global_log_buffer.requeue(new_logs)
+
+    def flush_logs_now(self, timeout_s: float = 3.0):
+        """Před ukončením kvůli aktualizaci odešle zbylé řádky logu hned (audit 2.14.0, nález 8) – jinak by se řádky
+        z posledních sekund (nová verze, stahování, zkušební spuštění) nikdy neodeslaly. Nejvýš ~3 s, chyba nevadí."""
+        try:
+            lines = global_log_buffer.drain(250) if global_log_buffer else []
+            if lines:
+                api_request("POST", f"{self.config['server_url']}/api/workers/ping",
+                            json={"worker_name": self.config["worker_name"], "version": CURRENT_VERSION, "log_lines": lines},
+                            timeout=timeout_s, retries=1)
+        except Exception:
+            pass
+
+    def note_cancel_received(self, job_id, st, reason=None):
+        """Řádek „Přijat příkaz ke zrušení z Managera“ jednou na úlohu (2.15) – ať se zrušení dozví z hlášení průběhu,
+        nebo z dotazu na stav úlohy (dřív se psal jen v první cestě, v logu pak u většiny zrušení chyběl)."""
+        with self.jobs_lock:
+            jd = self.active_jobs.get(job_id)
+            if not jd or jd.get("cancel_logged"):
+                return
+            jd["cancel_logged"] = True
+        self.log(wc.T('w_id_received_cancellation_command', job_id, st))
+        if st == "REVOKED" and reason:
+            self.log(wc.T('w_id_job_taken_over', job_id, reason))
 
     def is_job_cancelled(self, job_id):
         with self.jobs_lock:
@@ -7446,7 +7479,7 @@ class HandBrakeWorkerApp:
             return bool(jd and jd.get("user_paused"))
 
     def extract_iso_playlist_for_premux(self, job_id: int, iso_path: str, mpls_name: str, job_temp_dir: str, expected_bytes: int = 0, orig_display_name: str = ""):
-        sz_b = SEVENZIP_CLI or shutil.which("7z.exe") or shutil.which("7za.exe") or shutil.which("7z")
+        sz_b = TOOLS.job_paths(job_id, _tool_globals).get("7z")
         if not sz_b or not mpls_name:
             return "", 0, []
 
@@ -7606,7 +7639,8 @@ class HandBrakeWorkerApp:
         return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog)
 
     def run_local_mkvmerge_premux(self, job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, orig_display_name: str = "", job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
-        mm_b = MKVMERGE_CLI or shutil.which("mkvmerge.exe") or shutil.which("mkvmerge")
+        jt = TOOLS.job_paths(job_id, _tool_globals)
+        mm_b = jt.get("mkvmerge")
         if not mm_b:
             return ""
 
@@ -7654,7 +7688,7 @@ class HandBrakeWorkerApp:
         if extracted_clips:
             try:
                 largest_clip = max(extracted_clips, key=lambda p: os.path.getsize(p) if os.path.isfile(p) else 0)
-                vp_m2ts, ap_m2ts = wc.probe_media_bitrates(largest_clip, ffprobe_bin=FFPROBE_CLI)
+                vp_m2ts, ap_m2ts = wc.probe_media_bitrates(largest_clip, ffprobe_bin=jt.get("ffprobe"))
                 if len(extracted_clips) > 1 and job_dur_s > 60.0 and playlist_clips_bytes > 100 * 1024 * 1024:
                     vp_m2ts = wc.reconcile_disc_video_bitrate(playlist_clips_bytes, job_dur_s, vp_m2ts, ap_m2ts)
                 with self.jobs_lock:
@@ -7766,9 +7800,9 @@ class HandBrakeWorkerApp:
                     except Exception:
                         pass
                     if self.remote_win_binaries:
-                        sync_and_resolve_binaries(
+                        sync_and_resolve_binaries(   # nová sada se stáhne i během převodů (běžící převody mají svou složku)
                             self.config["server_url"], allow_download=True,
-                            allow_hb_update=(act_cnt == 0), win_manifest=self.remote_win_binaries,
+                            allow_launcher_update=(act_cnt == 0), win_manifest=self.remote_win_binaries,
                             remote_gen=self.remote_binary_gen, log_fn=self.log
                         )
                         self.collect_diagnostics()
@@ -7817,6 +7851,7 @@ class HandBrakeWorkerApp:
                                     subprocess.Popen(["cmd.exe", "/c", bp], cwd=sd, creationflags=CREATE_NO_WINDOW)
                                     self.log(wc.T('w_both_files_worker_core'))
                                     self.is_running = False
+                                    self.flush_logs_now()
                                     os._exit(0)
                                 except Exception as e:
                                     self.log(f"Error starting update_worker.bat: {e}")
@@ -7896,6 +7931,7 @@ class HandBrakeWorkerApp:
                         self.request_update_now()
                     if d.get("gpu_retest"):
                         self.gpu_probe.request_retest()
+                    self.gpu_probe.set_qsv_low_power(d.get("qsv_low_power"))   # test grafiky jako úlohy (2.15)
                     if d.get("update_required") and time.time() >= self.update_blocked_until:
                         upd_pend = True
                         upd_target = str(d.get("target_version") or upd_target)
@@ -7910,8 +7946,8 @@ class HandBrakeWorkerApp:
                             self.save_tray_prefs()
                             self.update_accept_btn_ui()
                     rg = d.get("binary_generation")
-                    if rg and act_cnt == 0:
-                        check_and_apply_binary_generation(int(rg), True, log_fn=self.log)
+                    if rg and int(rg) != TOOLS.current_gen():
+                        self.force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
                     pm = d.get("power_mode")
                     self.apply_telemetry_prefs_from_server(d)
                     if self.pending_power_override and pm == self.pending_power_override:
@@ -7958,7 +7994,7 @@ class HandBrakeWorkerApp:
                         self.update_pause_encode_btn_ui()
 
                         t = threading.Thread(
-                            target=self.process_job_thread,
+                            target=self.run_job_thread,
                             args=(
                                 jid, d["payload"], d.get("verified_rel_source", ""), d.get("use_local_temp", True),
                                 d.get("staging_mode", "Nikdy"), wc.resolve_ass_srt_mode(d),
@@ -8022,7 +8058,10 @@ class HandBrakeWorkerApp:
                             if self.active_jobs[job_id].get("user_paused") != srv_p:
                                 self.active_jobs[job_id]["user_paused"] = srv_p
                                 pause_changed = True
-                        if st in ["CANCELLED", "REVOKED"]:
+                if st in ["CANCELLED", "REVOKED"]:
+                    self.note_cancel_received(job_id, st, sd.get("reason"))
+                    with self.jobs_lock:
+                        if job_id in self.active_jobs:
                             self.active_jobs[job_id]["cancelled"] = True
                 if pause_changed:
                     self._sync_job_suspend_state(job_id)
@@ -8033,6 +8072,15 @@ class HandBrakeWorkerApp:
             pass
         return "IN_PROGRESS"
 
+    def run_job_thread(self, job_id, *args, **kwargs):
+        """Vlákno převodu: převod si na celou dobu zamkne nástroje, se kterými začal (2.15.0-dev.7) – když mezitím
+        přijde nová sada, doběhne s nimi ve všech krocích; další převody už poběží s novou sadou."""
+        TOOLS.acquire(job_id, _tool_globals)
+        try:
+            return self.process_job_thread(job_id, *args, **kwargs)
+        finally:
+            TOOLS.release(job_id)
+
     def process_job_thread(
         self, job_id, payload, verified_rel_source, use_local_write, staging_mode, convert_ass,
         auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
@@ -8040,6 +8088,7 @@ class HandBrakeWorkerApp:
         ineffective_prefix="[HIGHER_BITRATE]_", ineffective_subfolder="_HIGHER_BITRATE_THAN_SOURCE",
         burn_in_mode="separate", dts_hd_mode="keep_both"
     ):
+        jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
         hb_p = None
         t0 = time.time()
         j_tmp = os.path.join(LOCAL_TEMP_DIR, f"job_{job_id}")
@@ -8047,6 +8096,7 @@ class HandBrakeWorkerApp:
         pm_stat = ""
         keep_temp_for_disk_hold = False
         use_relay_mode = False
+        shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
         encode_completed_ok = False
         saved_meta_obj = None
         w_dest = ""
@@ -8160,9 +8210,9 @@ class HandBrakeWorkerApp:
                     return
 
             self.update_job_ui(job_id, orig_disp, 0.0, "", wc.T('w_probing_source'))
-            hb_bin = sync_and_resolve_binaries(self.config.get("server_url"), allow_download=False)
+            hb_bin = jt.get("hbcli")
             src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
-                orig_s, job_node, hb_bin, root_item=it, ffprobe_bin=FFPROBE_CLI, sevenzip_bin=SEVENZIP_CLI
+                orig_s, job_node, hb_bin, root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
             )
             phys_sz = wc.get_file_size(orig_s)
             job_dur_s = wc.extract_job_duration_seconds(job_node, it)
@@ -8264,9 +8314,12 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_premux_skip_partial_audio', job_id))
 
                 is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
+                # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
+                shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
                 sp_plan = wc.evaluate_disk_space_strategy(
                     LOCAL_TEMP_DIR, st_p, phys_sz, src_sz, is_4k_job,
-                    use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode
+                    use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
+                    staging_shared=shared_hint
                 )
 
                 if sp_plan["premux_skip_reason"]:
@@ -8312,7 +8365,7 @@ class HandBrakeWorkerApp:
                                 orig_s = pm_p
                                 src_sz = wc.get_file_size(orig_s)
                                 phys_sz = src_sz
-                                vp, ap = wc.probe_media_bitrates(orig_s, ffprobe_bin=FFPROBE_CLI)
+                                vp, ap = wc.probe_media_bitrates(orig_s, ffprobe_bin=jt.get("ffprobe"))
                                 if vp > 0:
                                     v_in = vp
                                 if ap > 0:
@@ -8346,14 +8399,9 @@ class HandBrakeWorkerApp:
                 os.makedirs(os.path.dirname(w_dest), exist_ok=True)
 
                 if do_stg:
-                    s_dir = os.path.join(j_tmp, "SOURCE")
-                    os.makedirs(s_dir, exist_ok=True)
-                    s_base = os.path.basename(orig_s.rstrip("\\/")) or "SOURCE"
-                    s_src = os.path.join(s_dir, s_base)
                     stg_lbl = f"[{wc.T('w_staging_2')}] {ui_m_lbl}"
 
                     self.update_job_ui(job_id, stg_lbl, 0.0, "", wc.T('w_staging'))
-                    self.log(wc.T('w_id_starting_local_source', job_id, f'{phys_sz / 1024 ** 3:.2f}'))
                     try:
                         api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/staging", timeout=5)
                     except Exception:
@@ -8371,6 +8419,7 @@ class HandBrakeWorkerApp:
                                 self.active_jobs[job_id]["transferred_bytes"] = copied_b
                                 self.active_jobs[job_id]["src_size_bytes"] = phys_sz
                                 self.active_jobs[job_id]["elapsed_sec"] = elap_s
+                                self.active_jobs[job_id]["step_message"] = ""
                         if now_t - last_stg_ui[0] > 0.6:
                             self.update_job_ui(job_id, stg_lbl, prog, f"{spd:.1f} MB/s", f"{copied_b/(1024**3):.1f} / {phys_sz/(1024**3):.1f} GB")
                             last_stg_ui[0] = now_t
@@ -8379,13 +8428,62 @@ class HandBrakeWorkerApp:
                             last_stg_ui[1] = int(prog)
                             last_stg_ui[2] = now_t
 
-                    wc.copy_path_with_progress(orig_s, s_src, phys_sz, _check_cancel, _on_stg_prog)
-                    orig_s = s_src
-                    if orig_s.lower().endswith(".iso"):
-                        nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=SEVENZIP_CLI)
+                    def _on_stg_wait(prog, spd, copied_b, now_t, owner_id):
+                        # Úloha čeká na kopii jiné úlohy (D-1): karta ukáže stejný průběh a štítek „Sdílená kopie (ID …)“
+                        with self.jobs_lock:
+                            if job_id in self.active_jobs:
+                                self.active_jobs[job_id]["progress"] = prog
+                                self.active_jobs[job_id]["fps_current"] = 0.0
+                                self.active_jobs[job_id]["fps_avg"] = 0.0
+                                self.active_jobs[job_id]["speed_mbps"] = round(spd, 2)
+                                self.active_jobs[job_id]["transferred_bytes"] = copied_b
+                                self.active_jobs[job_id]["src_size_bytes"] = phys_sz
+                                self.active_jobs[job_id]["step_message"] = wc.T('w_shared_source_step', owner_id)
+                        if now_t - last_stg_ui[0] > 0.6:
+                            self.update_job_ui(job_id, stg_lbl, prog, wc.T('w_shared_source_col', owner_id), f"{copied_b/(1024**3):.1f} / {phys_sz/(1024**3):.1f} GB")
+                            last_stg_ui[0] = now_t
+
+                    stg_plan_box = [None]
+
+                    def _stg_space_ok():
+                        stg_plan_box[0] = wc.evaluate_disk_space_strategy(
+                            LOCAL_TEMP_DIR, st_p, phys_sz, src_sz, is_4k_job,
+                            use_local_write, True, False, is_disc, s_low.endswith(".iso"), use_relay_mode
+                        )
+                        return bool(stg_plan_box[0]["allow_staging"])
+
+                    def _stg_log(ev, other_id):
+                        if ev == "copy":
+                            self.log(wc.T('w_id_starting_local_source', job_id, f'{phys_sz / 1024 ** 3:.2f}'))
+                        else:
+                            self.log(wc.T('w_id_shared_source_' + ev, job_id, other_id))
+
+                    s_src, sh_e = wc.stage_source_shared(
+                        orig_s, phys_sz, job_id, LOCAL_TEMP_DIR, _check_cancel, _on_stg_prog, _on_stg_wait,
+                        space_ok_fn=_stg_space_ok, log_fn=_stg_log, space_checked=not shared_hint
+                    )
+                    if sh_e is not None:
+                        shared_src_e = sh_e
+                    if not s_src:
+                        # kopírování převzala tato úloha, ale na disku není místo → zdroj čte ze sdílené složky
+                        pl = stg_plan_box[0] or {}
+                        self.log(wc.T('w_id_shared_source_no_space', job_id))
+                        if pl.get("staging_skip_reason"):
+                            self.log(f"ID {job_id}: {pl['staging_skip_reason']}")
+                        fb_net = True
+                        fb_reason = pl.get("net_fallback_reason", "")
+                        with self.jobs_lock:
+                            if job_id in self.active_jobs:
+                                self.active_jobs[job_id]["is_net_fallback"] = True
+                                self.active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                                self.active_jobs[job_id]["step_message"] = ""
+                    else:
+                        orig_s = s_src
+                    if s_src and orig_s.lower().endswith(".iso"):
+                        nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=jt.get("7z"))
                         if nv_b >= 5 * 1024 * 1024:
                             src_sz = nv_b
-                        _, v_p2, a_p2, _ = wc.probe_source_size_and_bitrates(orig_s, job_node, hb_bin, root_item=it, ffprobe_bin=FFPROBE_CLI, sevenzip_bin=SEVENZIP_CLI)
+                        _, v_p2, a_p2, _ = wc.probe_source_size_and_bitrates(orig_s, job_node, hb_bin, root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z"))
                         if v_p2 > 0:
                             v_in = v_p2
                         if a_p2 > 0:
@@ -8416,12 +8514,12 @@ class HandBrakeWorkerApp:
                     pass
 
                 lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
-                    orig_s, job_node, ffprobe_bin=FFPROBE_CLI, root_item=it,
-                    lpcm_passthru=(lpcm_passthru and w_dest.lower().endswith(".mkv")), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
+                    orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
+                    lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
                 )
                 skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
                 if lpcm_tr:
-                    self.log(wc.T('w_id_detected_lpcm_pcm', job_id, len(lpcm_tr)))
+                    self.log(wc.T('w_id_ffmpeg_audio_tracks', job_id, *wc.ffmpeg_audio_track_counts(lpcm_tr)))
 
                 cores_tot = os.cpu_count() or 4
                 hyb = self.hybrid_cpu or {}
@@ -8438,120 +8536,178 @@ class HandBrakeWorkerApp:
                     eco_mode=(eff_pm in ("ECO", "HYBRID_ECO", "CUSTOM")), eco_threads=eco_t_cmd,
                     burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
                 )
+                # Dekódování na grafice (2.15.0-dev.13): dřív na tomto počítači selhalo (C) → dekóduje procesor, kodér
+                # grafiky zůstává. Chyba HandBrake 1.11 s číslem grafiky (A) se týká jen Linuxu – na Windows je číslo správně.
+                cmd, hwd = wc.plan_hw_decode(cmd, "", self.gpu_probe)
+                if hwd["skipped"]:
+                    self.log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
                 self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
-                hb_p = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    universal_newlines=True, encoding='utf-8', errors='replace',
-                    creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
-                )
+                for _hd_try in (0, 1):
+                    hb_p = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        universal_newlines=True, encoding='utf-8', errors='replace',
+                        creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+                    )
 
-                with self.jobs_lock:
-                    if job_id not in self.active_jobs or self.active_jobs[job_id].get("cancelled"):
-                        wc.kill_process_tree(hb_p, wait_s=2.0)
-                        raise InterruptedError("Cancelled")
-                    self.active_jobs[job_id]["process"] = hb_p
-                    pause_guard_state = self.active_jobs[job_id].get("pause_guard_state") or {"suspended": False, "reason": "", "lock": threading.Lock()}
-                    pause_guard_state["suspended"] = False
-                    pause_guard_state["reason"] = ""
-                    self.active_jobs[job_id]["pause_guard_state"] = pause_guard_state
+                    with self.jobs_lock:
+                        if job_id not in self.active_jobs or self.active_jobs[job_id].get("cancelled"):
+                            wc.kill_process_tree(hb_p, wait_s=2.0)
+                            raise InterruptedError("Cancelled")
+                        self.active_jobs[job_id]["process"] = hb_p
+                        pause_guard_state = self.active_jobs[job_id].get("pause_guard_state") or {"suspended": False, "reason": "", "lock": threading.Lock()}
+                        pause_guard_state["suspended"] = False
+                        pause_guard_state["reason"] = ""
+                        self.active_jobs[job_id]["pause_guard_state"] = pause_guard_state
 
-                self.apply_current_power_state_now()
+                    self.apply_current_power_state_now()
 
-                p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
-                l_chk, l_ui, l_log, l_pwr = 0.0, 0.0, 0.0, time.time()
-                l_pct = -1
-                hb_tail = []
-                e_t0 = time.time()
-                cur_prog = [0.0]
-                write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
-
-                def _on_pause_state_cb(status_txt: str):
+                    p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
+                    l_chk, l_ui, l_log, l_pwr = 0.0, 0.0, 0.0, time.time()
+                    l_pct = -1
+                    hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
+                    hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
+                    enc_lbl = f"[{wc.T('w_encoding')}] {ui_m_lbl}"
                     with self.jobs_lock:
                         if job_id in self.active_jobs:
-                            self.active_jobs[job_id]["step_message"] = status_txt
-                            self.active_jobs[job_id]["disk_paused"] = bool(status_txt)
-                    if status_txt:
-                        self.update_job_ui(job_id, f"[{wc.T('w_paused')}] {ui_m_lbl}", cur_prog[0], "PAUSED", status_txt)
-                    else:
-                        self.update_job_ui(job_id, enc_lbl, cur_prog[0], "", wc.T('w_resuming'))
-                    self.update_pause_encode_btn_ui()
-                    self.refresh_tray_and_window_icon()
+                            self.active_jobs[job_id]["hb_task"] = {}
+                    e_t0 = time.time()
+                    cur_prog = [0.0]
+                    write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
 
-                for ln in hb_p.stdout:
-                    if _check_cancel(False):
-                        try:
-                            wc.kill_process_tree(hb_p, wait_s=2.0)
-                        except Exception:
-                            pass
-                        break
-
-                    cln = ln.strip()
-                    if cln:
-                        hb_tail.append(cln)
-                        if len(hb_tail) > 15:
-                            hb_tail.pop(0)
-
-                    m = p_re.search(ln)
-                    ct = time.time()
-                    if ct - l_pwr >= 5.0:
-                        self.apply_current_power_state_now()
-                        l_pwr = ct
-
-                    if m:
-                        prog = float(m.group(1))
-                        cur_prog[0] = prog
-                        st_s = m.group(2)
-                        fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
-                        em = re.search(r"ETA ([\w\d]+)", st_s)
-
-                        f_cur = float(fm.group(1)) if fm else 0.0
-                        f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
-                        eta_r = em.group(1) if em else ""
-                        eta_s = wc.parse_hb_eta_to_seconds(eta_r)
-                        elap = ct - e_t0
-
+                    def _on_pause_state_cb(status_txt: str):
                         with self.jobs_lock:
                             if job_id in self.active_jobs:
-                                self.active_jobs[job_id]["progress"] = prog
-                                self.active_jobs[job_id]["fps_current"] = f_cur
-                                self.active_jobs[job_id]["fps_avg"] = f_avg
-                                self.active_jobs[job_id]["speed_mbps"] = 0.0
-                                self.active_jobs[job_id]["elapsed_sec"] = int(elap)
-                                self.active_jobs[job_id]["eta_sec"] = eta_s
-                                self.active_jobs[job_id]["transferred_bytes"] = 0
-                                self.active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
-                                self.active_jobs[job_id]["net_fallback_reason"] = fb_reason
-                        if ct - l_ui > 1.0:
-                            self.update_job_ui(job_id, enc_lbl, prog, f"{f_cur:.1f} fps", eta_r, elapsed_sec=int(elap))
-                            l_ui = ct
+                                self.active_jobs[job_id]["step_message"] = status_txt
+                                self.active_jobs[job_id]["disk_paused"] = bool(status_txt)
+                        if status_txt:
+                            self.update_job_ui(job_id, f"[{wc.T('w_paused')}] {ui_m_lbl}", cur_prog[0], "PAUSED", status_txt)
+                        else:
+                            self.update_job_ui(job_id, enc_lbl, cur_prog[0], "", wc.T('w_resuming'))
+                        self.update_pause_encode_btn_ui()
+                        self.refresh_tray_and_window_icon()
 
-                        cur_int_pct = int(prog)
-                        if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
-                            self.log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
-                            l_log = ct
-                            l_pct = cur_int_pct
-
-                    if self.is_job_user_paused(job_id) or (ct - l_chk > 3.0):
-                        if _check_cancel(True):
+                    for ln in hb_p.stdout:
+                        if _check_cancel(False):
                             try:
                                 wc.kill_process_tree(hb_p, wait_s=2.0)
                             except Exception:
                                 pass
                             break
-                        wc.check_live_pause_and_disk_guard(
-                            hb_p, write_dir_to_watch, pause_guard_state,
-                            _check_cancel, lambda: self.is_job_user_paused(job_id),
-                            log_fn=self.log, status_cb=_on_pause_state_cb
-                        )
-                        l_chk = time.time()
 
-                hb_p.wait()
+                        hbo.feed(ln)
+                        if hbt.feed(ln):
+                            # jiný krok HandBrake (2.15.0-dev.17): Manager a okno ukážou který, do logu jeden řádek
+                            hb_task = hbt.info()
+                            l_pct = -1               # log postupu hned i v dalším kroku (procenta začínají od nuly)
+                            with self.jobs_lock:
+                                if job_id in self.active_jobs:
+                                    self.active_jobs[job_id]["hb_task"] = hb_task
+                            step_lbl = wc.hb_task_label(hb_task)
+                            enc_lbl = f"[{step_lbl or wc.T('w_encoding')}] {ui_m_lbl}"
+                            if step_lbl:
+                                self.log(wc.T('w_job_hb_step', job_id, step_lbl))
 
-                if _check_cancel(True):
-                    raise InterruptedError("Cancelled")
+                        m = p_re.search(ln)
+                        ct = time.time()
+                        if ct - l_pwr >= 5.0:
+                            self.apply_current_power_state_now()
+                            l_pwr = ct
+
+                        if not m and hbt.seek and "Searching for start time" in ln:
+                            # hledání začátku úseku (2.15.0-dev.17): jeho postup místo zamrzlých 0 %
+                            elap = ct - e_t0
+                            cur_prog[0] = hbt.pct
+                            with self.jobs_lock:
+                                if job_id in self.active_jobs:
+                                    self.active_jobs[job_id]["progress"] = hbt.pct
+                                    self.active_jobs[job_id]["fps_current"] = 0.0
+                                    self.active_jobs[job_id]["elapsed_sec"] = int(elap)
+                                    self.active_jobs[job_id]["eta_sec"] = wc.parse_hb_eta_to_seconds(hbt.eta)
+                            if ct - l_ui > 1.0:
+                                self.update_job_ui(job_id, enc_lbl, hbt.pct, "", hbt.eta, elapsed_sec=int(elap))
+                                l_ui = ct
+
+                        if m:
+                            prog = float(m.group(1))
+                            cur_prog[0] = prog
+                            st_s = m.group(2)
+                            fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
+                            em = re.search(r"ETA ([\w\d]+)", st_s)
+
+                            f_cur = float(fm.group(1)) if fm else 0.0
+                            f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
+                            eta_r = em.group(1) if em else ""
+                            eta_s = wc.parse_hb_eta_to_seconds(eta_r)
+                            elap = ct - e_t0
+
+                            with self.jobs_lock:
+                                if job_id in self.active_jobs:
+                                    self.active_jobs[job_id]["progress"] = prog
+                                    self.active_jobs[job_id]["fps_current"] = f_cur
+                                    self.active_jobs[job_id]["fps_avg"] = f_avg
+                                    self.active_jobs[job_id]["speed_mbps"] = 0.0
+                                    self.active_jobs[job_id]["elapsed_sec"] = int(elap)
+                                    self.active_jobs[job_id]["eta_sec"] = eta_s
+                                    self.active_jobs[job_id]["transferred_bytes"] = 0
+                                    self.active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
+                                    self.active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                            if ct - l_ui > 1.0:
+                                self.update_job_ui(job_id, enc_lbl, prog, f"{f_cur:.1f} fps", eta_r, elapsed_sec=int(elap))
+                                l_ui = ct
+
+                            cur_int_pct = int(prog)
+                            if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
+                                self.log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
+                                l_log = ct
+                                l_pct = cur_int_pct
+
+                        if self.is_job_user_paused(job_id) or (ct - l_chk > 3.0):
+                            if _check_cancel(True):
+                                try:
+                                    wc.kill_process_tree(hb_p, wait_s=2.0)
+                                except Exception:
+                                    pass
+                                break
+                            wc.check_live_pause_and_disk_guard(
+                                hb_p, write_dir_to_watch, pause_guard_state,
+                                _check_cancel, lambda: self.is_job_user_paused(job_id),
+                                log_fn=self.log, status_cb=_on_pause_state_cb
+                            )
+                            l_chk = time.time()
+
+                    hb_p.wait()
+
+                    if _check_cancel(True):
+                        raise InterruptedError("Cancelled")
+
+                    # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned
+                    # znovu s dekódováním na procesoru; počítač si to pamatuje (do nového testu grafiky), kodér se neblokuje
+                    if (_hd_try == 0 and hb_p.returncode != 0 and self.is_running and hwd["used"]
+                            and hbo.hw_decode_start_failure()):
+                        self.log(wc.T('w_id_hwdec_retry_cpu', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
+                        if hbo.errors:
+                            self.log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
+                        self.gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                        cmd = wc.hb_cmd_without_hw_decode(cmd)
+                        hwd = dict(hwd, used=False, retried=True)
+                        try:
+                            if os.path.isfile(w_dest):
+                                os.remove(w_dest)
+                        except Exception:
+                            pass
+                        with self.jobs_lock:
+                            if job_id in self.active_jobs:
+                                self.active_jobs[job_id]["progress"] = 0.0
+                        self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
+                        continue
+                    if _hd_try == 1 and hb_p.returncode != 0 and self.is_running and hbo.max_pct <= 0.0:
+                        # ani s procesorem se převod nerozběhl → příčina není v dekódování, paměť zrušit
+                        self.gpu_probe.clear_hwdec_failure(hwd["vendor"])
+                        self.log(wc.T('w_id_hwdec_retry_failed', job_id))
+                    break
 
                 if hb_p.returncode != 0 and self.is_running:
-                    hb_err_msg = f"HandBrake failed (code {hb_p.returncode}). Log: {' | '.join(hb_tail[-6:])}"
+                    hb_err_msg = hbo.failure_message(hb_p.returncode)
                     if pm_done and _pm_try == 0:
                         self.log(wc.T('w_id_premux_audit_fallback', job_id, hb_err_msg))
                         continue
@@ -8570,6 +8726,8 @@ class HandBrakeWorkerApp:
                 if not lpcm_tr:
                     if not use_relay_mode:
                         shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                    wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
+                    shared_src_e = None
                     pm_tmp_f = os.path.join(j_tmp, "premux_source.mkv")
                     if os.path.isfile(pm_tmp_f) and os.path.abspath(pm_tmp_f) != os.path.abspath(w_dest):
                         try:
@@ -8577,17 +8735,9 @@ class HandBrakeWorkerApp:
                         except Exception:
                             pass
 
-                if self.remote_win_binaries:
-                    sync_and_resolve_binaries(
-                        self.config["server_url"], allow_download=True,
-                        allow_hb_update=False, win_manifest=self.remote_win_binaries,
-                        remote_gen=self.remote_binary_gen, log_fn=self.log
-                    )
-
                 s_rem, s_stat, lpcm_c = 0, "OK", 0
-                ff_p = FFMPEG_CLI or shutil.which("ffmpeg")
-                fp_p = FFPROBE_CLI or shutil.which("ffprobe")
-                is_mkv_output = w_dest.lower().endswith(".mkv")
+                ff_p, fp_p = jt.get("ffmpeg"), jt.get("ffprobe")
+                is_mkv_output = wc.output_is_mkv(w_dest)
 
                 if is_mkv_output and ff_p and fp_p:
                     try:
@@ -8595,7 +8745,7 @@ class HandBrakeWorkerApp:
                         m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
 
                         if to_rem or n_ass or (lpcm_tr and os.path.exists(orig_s)):
-                            self.log(wc.T('w_id_post_processing_removing', job_id, len(to_rem), len(lpcm_tr)))
+                            self.log(wc.T('w_id_post_processing_ffmpeg', job_id, len(to_rem), *wc.ffmpeg_audio_track_counts(lpcm_tr)))
                             t_mkv = wc.choose_safe_postproc_temp_mkv(w_dest, orig_d if not use_relay_mode else "")
                             f_cmd = wc.build_postproc_ffmpeg_cmd(ff_p, fp_p, w_dest, orig_s, t_mkv, lpcm_tr, m_list, to_rem, convert_ass)
                             def _reg_pp(p, _jid=job_id):
@@ -8619,7 +8769,7 @@ class HandBrakeWorkerApp:
                                     wc.rekey_pending_audio_titles(old_w_dest, w_dest)
                                     use_local_write = False
                                 s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
-                                lpcm_c = len(lpcm_tr)
+                                lpcm_c = wc.ffmpeg_audio_track_counts(lpcm_tr)[0]   # štítek „LPCM 1:1“ jen pro LPCM/PCM, ne jádro DTS
                             else:
                                 try:
                                     if os.path.exists(t_mkv):
@@ -8640,11 +8790,12 @@ class HandBrakeWorkerApp:
                         pass
 
                 if is_mkv_output:
-                    wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=MKVPROPEDIT_CLI)
+                    wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                 # Kontrola výstupních stop před nahráním na cílové úložiště
                 audit_ok, audit_detail = wc.verify_output_stream_contract(
-                    w_dest, job_node, root_item=it, ffprobe_bin=FFPROBE_CLI, auto_clean_empty_subs=auto_clean_empty_subs,
-                    burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done
+                    w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
+                    burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done,
+                    lpcm_tracks=lpcm_tr
                 )
                 if not audit_ok:
                     encode_completed_ok = False
@@ -8662,15 +8813,17 @@ class HandBrakeWorkerApp:
 
             if encode_completed_ok and self.is_running:
                 shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                wc.SHARED_SOURCES.release(shared_src_e, job_id)
+                shared_src_e = None
 
                 # Zápis MKV statistik a měření výsledného bitratu (pouze pro .mkv)
                 m_stats_ok = False
-                if write_mkv_stats and w_dest.lower().endswith(".mkv"):
-                    m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=MKVPROPEDIT_CLI)
+                if write_mkv_stats and wc.output_is_mkv(w_dest):
+                    m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                     if m_stats_ok:
                         self.log(wc.T('w_id_mkv_track_statistics', job_id))
 
-                v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=FFPROBE_CLI)
+                v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
                 o_sz = wc.get_file_size(w_dest)
                 dur = time.time() - t0
 
@@ -8922,11 +9075,12 @@ class HandBrakeWorkerApp:
                 else:
                     self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
                     try:
-                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                     except Exception:
                         pass
         finally:
             try:
+                wc.SHARED_SOURCES.release(shared_src_e, job_id)      # sdílenou kopii zdroje pustit vždy (i při chybě a zrušení)
                 wc.clear_pending_audio_titles(w_dest)
                 if not keep_temp_for_disk_hold:
                     try:

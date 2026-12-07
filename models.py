@@ -115,6 +115,18 @@ class WorkerPolicy(Base):
     gpu_slots_dev = Column(String, nullable=True)   # 2.14: sloty po výrobcích grafiky, JSON {"nvidia": 1, "intel": 2}; chybí = gpu_slots
 
 
+class WorkerInfo(Base):
+    """Poslední známé údaje o workeru pro jeho kartu, když je offline (2.15.0-dev.21): systém, architektura, verze,
+    procesor a grafika z posledního hlášení. Hlášení workerů drží Manager jen v paměti, takže po restartu u offline
+    workeru nic nevěděl (karta ukazovala Windows, „v?“ a 8 vláken). Slouží jen k zobrazení – přidělování úloh se řídí
+    živým hlášením workeru."""
+    __tablename__ = "worker_info"
+
+    worker_name = Column(String, primary_key=True, index=True)
+    info = Column(String, default="")               # JSON: {"telemetry": {"diag": {…}, "cores": …}, "version": "…", "ts": …}
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class EncodeSample(Base):
     """Jedna dokončená úloha pro odhad času převodu (2.14): rychlost workeru s daným kodérem a nastavením."""
     __tablename__ = "encode_samples"

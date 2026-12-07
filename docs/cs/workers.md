@@ -24,6 +24,8 @@
 
 ## Linux worker (Docker)
 
+Na počítači s Windows použijte Windows worker – Linux worker v Dockeru na Windows (WSL, Docker Desktop) nepodporujeme.
+
 V Manageru zvolte **Workery → +** → *Linux* a zkopírujte vygenerovaný compose (Portainer, Dockge nebo `docker compose`). Pro představu vypadá takto:
 
 ```yaml
@@ -52,14 +54,61 @@ Worker uklízí jen své vlastní dočasné soubory. Když složka, kterou mu d�
 
 S namapovaným `docker.sock` se worker aktualizuje sám – stáhne nový obraz a znovu vytvoří svůj kontejner. Bez něj aktualizujte ručně: `docker compose pull && docker compose up -d`.
 
+### Grafika (beta)
+
+Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC) nebo **Intel** (Quick Sync). Ve **Workery → +** → *Linux* zvolte *Grafika pro převody* a Manager doplní do compose správné řádky:
+
+- **Intel** – kontejner dostane zařízení grafiky. Obraz workeru obsahuje ovladač Intel media a runtime oneVPL, které HandBrake potřebuje. Nejnovější grafiky Intel (Arc, Core Ultra) mohou potřebovat novější ovladač, než má obraz. Ověření na počítači: `ls /dev/dri` musí vypsat `renderD128`.
+  ```yaml
+      devices:
+        - /dev/dri:/dev/dri
+      cap_add:                  # volitelné: celkové vytížení grafiky Intel na kartě workeru – viz níže
+        - PERFMON
+  ```
+  HandBrake 1.11 na Linuxu neumí dekódovat přes Quick Sync (chyba HandBrake, opravená v jeho vývojové verzi: místo cesty k zařízení předá číslo grafiky). Worker ji obchází – HandBrake spouští ze složky úlohy s odkazem na zařízení grafiky Intel – takže dekódování na grafice funguje. Obejití se použije jen s HandBrake 1.11 a starším; když ho použít nejde, dekóduje zdroj procesor a karta workeru ukazuje *dekóduje procesor*.
+- **NVIDIA** – nejdřív na počítač nainstalujte ovladač NVIDIA a [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Ověření: `docker run --rm --gpus all ubuntu nvidia-smi` vypíše grafiku. Pak:
+  ```yaml
+      deploy:
+        resources:
+          reservations:
+            devices:
+              - driver: nvidia
+                count: all
+                capabilities: [gpu]
+  ```
+  U `docker run` je to `--gpus all`. Obraz workeru si říká o video část ovladače (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) – v compose ji nepřepisujte.
+- **AMD** – na Linuxu HandBrake kóduje na AMD jen přes AMF z proprietárního ovladače AMD, který v obrazu workeru není. Zvolte *Žádná*: worker převádí na procesoru a jeho karta i tak ukazuje vytížení grafiky AMD.
+
+Na počítači s grafikou Intel i NVIDIA (třeba notebook) zvolte obě: compose dostane obě části a worker převádí na obou grafikách, každá má vlastní sloty.
+
+Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Znovu je vyzkouší sám, když HandBrakeCLI začne nabízet jiné kodéry, třeba po předání grafiky kontejneru. Když má počítač grafiku, kterou kontejner nemůže použít, ukáže *Jak zapnout* na kartě řádky do compose ke zkopírování; když HandBrakeCLI kodéry grafiky nenabízí, karta ukáže jeho důvod. Bez oprávnění PERFMON ukáže *Jak zapnout* u pruhu vytížení grafiky Intel řádek, který chybí; na Debianu je navíc potřeba jedno nastavení počítače (viz *Celkové vytížení grafiky Intel* níže). Změny v compose platí až po novém vytvoření kontejneru (`docker compose up -d`, v Portaineru nebo Dockge stack znovu nasaďte) – restart nechá staré nastavení.
+
+Když dekódování na grafice selže hned na začátku převodu, worker film převede znovu s dekódováním na procesoru a dál dekóduje procesorem (karta ukazuje *dekóduje procesor*), dokud se nezmění HandBrake nebo ovladač grafiky nebo dokud nekliknete na *Otestovat znovu*. ARM workery převádějí jen na procesoru.
+
+#### Celkové vytížení grafiky Intel (volitelné)
+
+Bez něj karta workeru ukazuje jen vytížení převody HB Clusteru. Potřeba jsou dva kroky, oba:
+
+1. **Compose:** řádky `cap_add: - PERFMON` z příkladu pro Intel výše – doplní je volba *Ukazovat celkové vytížení grafiky Intel* ve *Workery → +* (jádro Linux 5.8 a novější). Potom kontejner vytvořte znovu (`docker compose up -d`, v Portaineru nebo Dockge stack znovu nasaďte) – restart nechá staré nastavení.
+2. **Počítač, jednou:** v terminálu přímo na počítači (ne v kontejneru) spusťte `cat /proc/sys/kernel/perf_event_paranoid`. Když vypíše `3` nebo víc – Debian má `3` –, jádro dá čítače jen procesům s plnými právy správce (CAP_SYS_ADMIN) a PERFMON nestačí. Nastavte `2`, výchozí hodnotu samotného jádra Linux:
+   ```bash
+   echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf-event-paranoid.conf
+   sudo sysctl -p /etc/sysctl.d/60-perf-event-paranoid.conf
+   ```
+   První příkaz nastavení uloží i pro další starty počítače, druhý ho použije hned. S hodnotou `2` smějí uživatelé bez práv správce měřit jen své vlastní programy, jádro ani celý procesor ne.
+
+Který krok chybí, nemusíte hádat: *Jak zapnout* u pruhu vytížení na kartě workeru ukáže jen to, co je potřeba – řádky do compose, příkazy pro počítač, nebo obojí – připravené ke zkopírování.
+
+Ověření: `cat /proc/sys/kernel/perf_event_paranoid` vypíše `2` (nebo méně) a `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (s názvem vašeho kontejneru) vypíše `[CAP_PERFMON]`. Po nastavení počítače worker čítače zkusí znovu do minuty (jinak každých 10 minut), takže se celkové vytížení na kartě workeru pak ukáže samo – nastavení počítače restart nepotřebuje. Vrácení: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` a `sudo sysctl -w kernel.perf_event_paranoid=3`.
+
 ## ARM (arm64) – beta
 
 Manager i Linux worker běží také na **64bitovém ARM** (arm64 / aarch64) – například na Raspberry Pi 4 / 5 s 64bitovým systémem nebo na ARM NAS. Obrazy jsou stejné (`ghcr.io/maseklab/hb-manager`, `ghcr.io/maseklab/hb-worker`, stejné značky); Docker si sám vybere ten správný, compose zůstává stejný. ARM a x86 workery jde v jednom clusteru kombinovat.
 
-- **ARM workery mají vlastní sadu nástrojů.** První připojený ARM worker sestaví HandBrakeCLI, FFmpeg, MKVToolNix a 7-Zip pro ARM (chvíli to trvá – na malém zařízení jako Raspberry Pi i hodinu a víc). Nástrojů pro x86 se to nedotkne. Monitoring → Nástroje ukazuje sadu ARM64 zvlášť.
-- **Dokud není jeho HandBrakeCLI hotový, ARM worker nedostává filmy** (na záložce Workery svítí *Čeká na nástroje*) – všechny workery tak převádějí stejnou verzí HandBrake. Čeká jen, dokud sestavení běží nebo se právě chystá, a nejvýš 1 hodinu; pokud sestavení selže nebo ho zrušíte, začne s vlastními nástroji.
+- **ARM workery mají v sadě nástrojů vlastní platformu** (Linux ARM64). Manager ji stáhne, jakmile se připojí první ARM worker (minuta či dvě); nástrojů pro x86 se to nedotkne. Monitoring → Nástroje ukazuje nástroje ARM64 zvlášť.
+- **Dokud nástroje nemá, ARM worker nedostává filmy** (na záložce Workery svítí *Čeká na nástroje*) – stejné pravidlo jako pro každý jiný worker, takže všechny workery převádějí stejnými verzemi.
 - **32bitový ARM** (například 32bitový Raspberry Pi OS) podporovaný není.
-- **Proč beta:** ARM se automaticky testuje u každého vývojového sestavení na skutečném ARM stroji (Manager, worker, sestavení nástrojů, zkušební převod), ale na skutečných domácích zařízeních zatím běžel málo. Cokoli, co nefunguje, prosím nahlaste v [Issues](https://github.com/maseklab/hb-cluster/issues).
+- **Proč beta:** ARM se automaticky testuje u každého vývojového sestavení na skutečném ARM stroji (Manager, worker, sada nástrojů, zkušební převod), ale na skutečných domácích zařízeních zatím běžel málo. Cokoli, co nefunguje, prosím nahlaste v [Issues](https://github.com/maseklab/hb-cluster/issues).
 
 Počítejte s mnohem nižší rychlostí než u stolního PC: x265 na Raspberry Pi 5 převádí 1080p rychlostí nanejvýš několika snímků za sekundu. ARM zařízení se nejlépe hodí jako další worker nebo jako stále zapnutý Manager.
 

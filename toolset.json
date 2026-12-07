@@ -1,0 +1,256 @@
+{
+  "commit": "6db74a6122e5146314e769b7056f65ff7cace8e5",
+  "created": "2026-12-03T12:56:43Z",
+  "debian": "bookworm",
+  "platforms": {
+    "linux": {
+      "archive": {
+        "name": "hb-tools-2026.12.03-linux-amd64.tar.xz",
+        "sha256": "5f2fb2c1e7b4004f955d60c0bc53d6c2ebfd41e1946a30f027fe8c9a0bfd73ba",
+        "size": 68526392
+      },
+      "build": {
+        "arch": "amd64",
+        "compiler": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0",
+        "debian": "bookworm",
+        "handbrake_features": {
+          "asm": false,
+          "fdk_aac": false,
+          "ffmpeg_aac": true,
+          "ffmpeg_prores": true,
+          "flatpak": false,
+          "gtk": false,
+          "libdovi": false,
+          "mf": false,
+          "numa": true,
+          "nvdec": true,
+          "nvenc": true,
+          "qsv": true,
+          "vce": true,
+          "x265": true
+        },
+        "platform": "linux",
+        "staticx": "0.14.2",
+        "versions": {
+          "7zip": "26.06",
+          "ffmpeg": "9.1",
+          "handbrake": "1.11.2",
+          "mkvtoolnix": "104.0"
+        }
+      },
+      "files": {
+        "7z": {
+          "name": "7zz",
+          "sha256": "0b58a64e71ebdf53751cd954cad1cc552c6a11ef51336bee6acafbdc54c28c1f",
+          "size": 3759224,
+          "version": "26.06"
+        },
+        "ffmpeg": {
+          "name": "ffmpeg",
+          "sha256": "86a0dcc04205c2025d46cd1a9540dfc304193e27773c3692766658a6cd5048d9",
+          "size": 24407200,
+          "version": "9.1"
+        },
+        "ffprobe": {
+          "name": "ffprobe",
+          "sha256": "717b35228f34be9b16ceebe65825bc138aa0b9befec7340bc76f28fcb31bbda2",
+          "size": 24189952,
+          "version": "9.1"
+        },
+        "hbcli": {
+          "name": "HandBrakeCLI",
+          "sha256": "07511ed8c0fa6ffbac8896ae12a93b278efeaccd0591538b988e6d77d343e1fe",
+          "size": 19986808,
+          "version": "1.11.2"
+        },
+        "mkvmerge": {
+          "name": "mkvmerge",
+          "sha256": "dc52cf47f9d537d5866e33e2249bbf04f669fc9216768da241fcf8d6ed5c638d",
+          "size": 16777008,
+          "version": "104.0"
+        },
+        "mkvpropedit": {
+          "name": "mkvpropedit",
+          "sha256": "b5ed2813c665574bca9a0332fbc8065afb8ac9d1db852161c58c1c2585c929b0",
+          "size": 15564296,
+          "version": "104.0"
+        }
+      }
+    },
+    "linux_arm64": {
+      "archive": {
+        "name": "hb-tools-2026.12.03-linux-arm64.tar.xz",
+        "sha256": "f4631806d4f23c5785368e003b8af895be0f68e8339090ea4425a0ae7ef6e28b",
+        "size": 62769532
+      },
+      "build": {
+        "arch": "arm64",
+        "compiler": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0",
+        "debian": "bookworm",
+        "handbrake_features": {
+          "asm": false,
+          "fdk_aac": false,
+          "ffmpeg_aac": true,
+          "ffmpeg_prores": true,
+          "flatpak": false,
+          "gtk": false,
+          "libdovi": false,
+          "mf": false,
+          "numa": true,
+          "nvdec": false,
+          "nvenc": true,
+          "qsv": false,
+          "vce": false,
+          "x265": true
+        },
+        "platform": "linux_arm64",
+        "staticx": "0.14.2",
+        "versions": {
+          "7zip": "26.06",
+          "ffmpeg": "9.1",
+          "handbrake": "1.11.2",
+          "mkvtoolnix": "104.0"
+        }
+      },
+      "files": {
+        "7z": {
+          "name": "7zz",
+          "sha256": "265e45b5847392c0cd97a84acb6b3f9933c3e43d698fb5a2979f5e9a80c05758",
+          "size": 3105552,
+          "version": "26.06"
+        },
+        "ffmpeg": {
+          "name": "ffmpeg",
+          "sha256": "4738d6741b23df827e82df03bbddc76cc24cde9c4418e9a80cca8df98ca2079c",
+          "size": 20983656,
+          "version": "9.1"
+        },
+        "ffprobe": {
+          "name": "ffprobe",
+          "sha256": "1025c3208818dae0774318ae1d753292ef71627b82126502799b990839f14b75",
+          "size": 20786952,
+          "version": "9.1"
+        },
+        "hbcli": {
+          "name": "HandBrakeCLI",
+          "sha256": "f5035f3032ab60e29f86e68ba9a32f000a45d24dc91db89db064c9129c466ba2",
+          "size": 17191008,
+          "version": "1.11.2"
+        },
+        "mkvmerge": {
+          "name": "mkvmerge",
+          "sha256": "7e7dc84b89818044dfb0c92490854c21cdb93a122f7cde9279961a681dfeb436",
+          "size": 16067168,
+          "version": "104.0"
+        },
+        "mkvpropedit": {
+          "name": "mkvpropedit",
+          "sha256": "676dc231b4a6b38f2973532984ed0225d260603f64907c720be74a961a5fc4bb",
+          "size": 14899712,
+          "version": "104.0"
+        }
+      }
+    },
+    "windows": {
+      "archive": {
+        "name": "hb-tools-2026.12.03-windows-x64.zip",
+        "sha256": "ec6ce0f1b08d58126d748cc28df6951921d1b942995d9f5f1b42eb1e2df5d9c9",
+        "size": 68028308
+      },
+      "build": {
+        "arch": "x64",
+        "compiler": "x86_64-w64-mingw32-gcc (GCC) 12-win32",
+        "debian": "bookworm",
+        "ffmpeg_deps": [
+          {
+            "name": "zlib-1.3.2.tar.gz",
+            "sha256": "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16",
+            "url": "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs/zlib-1.3.2.tar.gz"
+          },
+          {
+            "name": "bzip2-1.0.8.tar.gz",
+            "sha256": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269",
+            "url": "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs/bzip2-1.0.8.tar.gz"
+          },
+          {
+            "name": "libiconv-1.18.tar.gz",
+            "sha256": "3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8",
+            "url": "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs2/libiconv-1.18.tar.gz"
+          }
+        ],
+        "platform": "windows",
+        "repackaged": [
+          "HandBrakeCLI.exe",
+          "mkvmerge.exe",
+          "mkvpropedit.exe",
+          "7z.exe",
+          "7z.dll"
+        ],
+        "versions": {
+          "7zip": "26.06",
+          "ffmpeg": "9.1",
+          "handbrake": "1.11.2",
+          "mkvtoolnix": "104.0"
+        }
+      },
+      "files": {
+        "7z": {
+          "name": "7z.exe",
+          "sha256": "dc0493429fe28136fcb177a0e77c9875cbb3b0bff5f2f8eeba4df302e98cef76",
+          "size": 574464,
+          "version": "26.06"
+        },
+        "7z_dll": {
+          "name": "7z.dll",
+          "sha256": "500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e",
+          "size": 1897984,
+          "version": "26.06"
+        },
+        "ffmpeg": {
+          "name": "ffmpeg.exe",
+          "sha256": "7cbe145edc657ad293dc574217d359027fedfc8d0045843bb0f869578884b940",
+          "size": 24801280,
+          "version": "9.1"
+        },
+        "ffprobe": {
+          "name": "ffprobe.exe",
+          "sha256": "4b5fcc79abefbb05d69b83fbdd533c3cba5f6d2dbcedb12bf7e987aa9afac9b7",
+          "size": 24589312,
+          "version": "9.1"
+        },
+        "hbcli": {
+          "name": "HandBrakeCLI.exe",
+          "sha256": "9664c09dd5c5b5a52fd6e2849366b3c86c221b4f63bd8eacec73a3c95bb647ec",
+          "size": 74365952,
+          "version": "1.11.2"
+        },
+        "mkvmerge": {
+          "name": "mkvmerge.exe",
+          "sha256": "e95ad4c93fc8a070ba7e0f2da070c65b2dd98f9660569f3edea717416fb34c4e",
+          "size": 28339080,
+          "version": "104.0"
+        },
+        "mkvpropedit": {
+          "name": "mkvpropedit.exe",
+          "sha256": "85cf5ef92f81e456aa86687e035d8f469b200717aee0555e1c36a8a241fa7883",
+          "size": 22484872,
+          "version": "104.0"
+        }
+      }
+    }
+  },
+  "recipe": "5aa4dedaba94df9d",
+  "schema": 1,
+  "set": "tools-2026.12.03",
+  "sources": {
+    "name": "hb-tools-2026.12.03-sources.tar",
+    "sha256": "a1a696eadf9c2e3b1158a1f3b796efb7bbd745792f52c739fcfe018d8c6746c5",
+    "size": 544389120
+  },
+  "versions": {
+    "7zip": "26.06",
+    "ffmpeg": "9.1",
+    "handbrake": "1.11.2",
+    "mkvtoolnix": "104.0"
+  }
+}

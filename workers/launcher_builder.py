@@ -192,7 +192,6 @@ static int read_python_path_from_config(const wchar_t *dir, wchar_t *out_cand, s
     fclose(f);
     if (n == 0) return 0;
     const char *k = strstr(raw, "\"python_path\"");
-    if (!k) k = strstr(raw, "\"python_exe\"");
     if (!k) return 0;
     const char *colon = strchr(k + 12, ':');
     if (!colon) return 0;
@@ -218,9 +217,9 @@ static int read_python_path_from_config(const wchar_t *dir, wchar_t *out_cand, s
     return out_cand[0] ? 1 : 0;
 }
 
-static int find_python(const wchar_t *script_dir, const wchar_t *exe_dir, wchar_t *out_pyw, size_t out_cap) {
+static int find_python(const wchar_t *script_dir, wchar_t *out_pyw, size_t out_cap) {
     wchar_t cand[HB_PBUF] = {0};
-    if (read_python_path_from_config(script_dir, cand, HB_PBUF) || read_python_path_from_config(exe_dir, cand, HB_PBUF)) {
+    if (read_python_path_from_config(script_dir, cand, HB_PBUF)) {
         if (verify_python_candidate(cand, script_dir, out_pyw, out_cap)) {
             return 1;
         }
@@ -269,17 +268,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     wchar_t *last_slash = wcsrchr(exe_dir, L'\\');
     if (last_slash) *last_slash = 0;
 
-    /* 1. Zjistit složku skriptu: 'app\' pokud existuje app\worker.pyw, jinak '.' */
+    /* 1. Složka skriptu: app\ vedle HBWorker.exe (kořen instalace) */
     wchar_t script_dir[HB_PBUF] = {0};
-    wchar_t test_app_pyw[HB_PBUF] = {0};
-    _snwprintf(test_app_pyw, HB_PBUF - 1, L"%s\\app\\worker.pyw", exe_dir);
-    test_app_pyw[HB_PBUF - 1] = 0;
-    if (file_exists(test_app_pyw)) {
-        _snwprintf(script_dir, HB_PBUF - 1, L"%s\\app", exe_dir);
-        script_dir[HB_PBUF - 1] = 0;
-    } else {
-        safe_wcopy(script_dir, HB_PBUF, exe_dir);
-    }
+    _snwprintf(script_dir, HB_PBUF - 1, L"%s\\app", exe_dir);
+    script_dir[HB_PBUF - 1] = 0;
 
     SetCurrentDirectoryW(script_dir);
     SetCurrentProcessExplicitAppUserModelID(L"HandBrakeCluster.Worker");
@@ -302,22 +294,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
 
     /* 2. Najít pythonw.exe */
     wchar_t found_pyw[HB_PBUF] = {0};
-    if (!find_python(script_dir, exe_dir, found_pyw, HB_PBUF)) {
-        /* Pokud Python v systému vůbec není, spustit Start_Worker.bat --install-python */
+    if (!find_python(script_dir, found_pyw, HB_PBUF)) {
+        /* Pokud Python v systému vůbec není, spustit app\Start_Worker.bat --install-python */
         wchar_t bat_p[HB_PBUF] = {0};
         _snwprintf(bat_p, HB_PBUF - 1, L"%s\\Start_Worker.bat", script_dir);
         bat_p[HB_PBUF - 1] = 0;
-        if (!file_exists(bat_p)) {
-            _snwprintf(bat_p, HB_PBUF - 1, L"%s\\Start_Worker.bat", exe_dir);
-            bat_p[HB_PBUF - 1] = 0;
-        }
         if (file_exists(bat_p)) {
             wchar_t inst_cmd[HB_PBUF + 64];
             _snwprintf(inst_cmd, (sizeof(inst_cmd) / sizeof(inst_cmd[0])) - 1, L"cmd.exe /c \"\"%s\" --install-python\"", bat_p);
             inst_cmd[(sizeof(inst_cmd) / sizeof(inst_cmd[0])) - 1] = 0;
             run_wait(inst_cmd, script_dir, 0);
         }
-        if (!find_python(script_dir, exe_dir, found_pyw, HB_PBUF)) {
+        if (!find_python(script_dir, found_pyw, HB_PBUF)) {
             return 1;
         }
     }

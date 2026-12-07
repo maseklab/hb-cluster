@@ -27,7 +27,7 @@ Nová verze Manageru je vydaná, ale obraz workeru stejné verze zatím ne. Mana
 Ve složce `/data` Manageru vytvořte prázdný soubor `reset_admin_password` a počkejte 10 sekund – přihlášení se vypne.
 
 **Běží to na Raspberry Pi?**
-Ano, v betě: Manager i Linux worker běží na 64bitovém ARM (Raspberry Pi 4 / 5 s 64bitovým systémem, ARM NAS). Viz [ARM (beta)](workers.md#arm-arm64--beta). Nový ARM worker si nejdřív sestaví nástroje, což chvíli trvá; do té doby ukazuje *Čeká na nástroje*.
+Ano, v betě: Manager i Linux worker běží na 64bitovém ARM (Raspberry Pi 4 / 5 s 64bitovým systémem, ARM NAS). Viz [ARM (beta)](workers.md#arm-arm64--beta). Když se připojí první ARM worker, Manager stáhne nástroje pro ARM (minuta či dvě); do té doby worker ukazuje *Čeká na nástroje*.
 
 **Kde najdu logy?**
 Na záložce **Živé logy** (Manager i všechny workery, v čase vašeho prohlížeče). Na disku: `cluster_manager.log` a `cluster_workers.log` v `/data` Manageru, `worker.log` v `/data` Linux workeru, `app\cluster_debug.log` ve složce Windows workeru. Manager zapisuje svůj log v UTC, pokud jeho kontejneru nenastavíte `TZ`.
@@ -40,6 +40,30 @@ HandBrake čte zdroj jen tak rychle, jak převádí. Na pomalém nebo vzdálené
 
 **Jde to i bez NASu?**
 Ano. Workery bez přístupu ke sdíleným složkám přenášejí zdroj i výsledek přes Manager (HTTP relay).
+
+**Jak zobrazit HB Cluster na dashboardu Homepage?**
+Přidejte službu s widgetem `customapi` z Homepage. Čte `GET /api/stats` z Manageru – jen počty online workerů a úloh, čitelné bez přihlášení (viz další otázka). Místo `<manager>` doplňte adresu svého Manageru:
+
+```yaml
+- HB Cluster:
+    icon: https://cdn.jsdelivr.net/gh/maseklab/hb-cluster@main/docs/brand/icons/hb-cluster.svg
+    href: http://<manager>:8383
+    description: Distribuované kódování videa
+    widget:
+      type: customapi
+      url: http://<manager>:8383/api/stats
+      mappings:
+        - field: online_workers
+          label: Online workery
+        - field: running_jobs
+          label: Běží
+        - field: waiting_jobs
+          label: Ve frontě
+```
+
+Další pole: `total_active` (běžící a čekající úlohy dohromady), `jobs_4k` a `jobs_1080p` (kolik z nich je ve 4K / pod 4K).
+
+Ikona se načítá z tohoto repozitáře. V [docs/brand/icons](../brand/icons/) jsou čtyři varianty, každá jako SVG a jako PNG 512 × 512: `hb-cluster` (barevná, na tmavé pozadí), `hb-cluster-on-light` (barevná, na světlé pozadí), `hb-cluster-white` a `hb-cluster-black`. Aby dashboard nezávisel na internetu, zkopírujte soubor do složky s ikonami Homepage (připojené jako `/app/public/icons`) a použijte `icon: /icons/hb-cluster.svg`.
 
 **Po zapnutí přihlášení přestal fungovat widget v Homepage / Homarr.**
 `GET /api/stats` je čitelný bez přihlášení, pokud jste v **Nastavení → Zabezpečení** nevypnuli *Souhrn stavu pro dashboardy bez přihlášení*.

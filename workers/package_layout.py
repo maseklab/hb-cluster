@@ -3,7 +3,7 @@
 # ==============================================================================
 """
 Podle tohoto seznamu se skládá:
-  - ZIP balíček z Manageru (main.py, /api/v2/workers/download_windows_package),
+  - ZIP balíček z Manageru (main.py, /api/v2/workers/package/windows),
   - ZIP v GitHub Release (.github/workflows/docker-publish.yml),
   - OTA manifest Windows workeru (/api/update/manifest?target=windows).
 
@@ -62,7 +62,8 @@ NOT_PACKAGED = {
     "workers/VERSION": "kopie kořenového VERSION",
     "workers/config.json": "lokální vývojová konfigurace (není v gitu)",
     "workers/hbw.ico": "kopie static/hbw.ico pro spuštění workeru přímo z repozitáře",
-    "workers/hb_encoders.py": "katalog kodérů – zatím jen Manager a Linux obraz (Windows worker ho dostane s testem grafiky, 2.14)",
+    "workers/hb_encoders.py": "katalog kodérů – potřebuje ho jen Manager (test grafiky ve workerech se bez něj obejde)",
+    "workers/gpu_names.json": "názvy grafik pro Linux worker (na Windows je dodá ovladač) – součást Docker obrazu",
 }
 
 _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cache", "ota_stage"}

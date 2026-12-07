@@ -27,7 +27,7 @@ Every worker creates its own random key on first start (`worker_identity.json`) 
 - **Approve automatically for 15 min** – handy when adding several machines.
 - A Windows worker from **+ Add Worker** can be **pre-approved for 1 hour**; the download link and install command are valid for 1 hour as well.
 - Updates stay available to every worker, so even an older worker can update itself.
-- A worker can upload built tools only while it runs the system build assigned to it, and only the tools of that build. A manual upload in **Settings → Tools → Advanced** is then available only after signing in.
+- Workers cannot upload tools at all. The Manager takes the encoding tools only from tool sets on GitHub (SHA-256 of every file checked) or from a manual upload in **Settings → Tools → Advanced**, which is available only after signing in.
 
 ## Workers stay with their Manager
 
@@ -51,6 +51,10 @@ The Manager refuses requests to its API that another website starts in your brow
 ## Docker socket (`/var/run/docker.sock`)
 
 Mounting `/var/run/docker.sock` on the Manager or Linux workers is **optional** and used exclusively for one-click / automatic container updates (pulling the new image and recreating the container without interrupting running jobs). Because access to the Docker socket grants elevated control over containers on the host, omit this mount if you prefer stricter isolation and update manually with `docker compose pull && docker compose up -d`.
+
+## Performance counters (`PERFMON`)
+
+The `cap_add: - PERFMON` permission for a Linux worker is **optional** and only lets the worker card show the total load of Intel graphics – encoding works without it. With it, the container can read performance counters of the whole computer. On Debian the computer must allow it too, with `kernel.perf_event_paranoid` set to `2` (Debian has `3`); users without administrator rights on that computer can then measure their own programs, still not the kernel or programs of other users. If you do not need the total load, leave both out. Steps and how to undo them: [Workers → Graphics card (beta)](workers.md#graphics-card-beta), part *Total load of Intel graphics*.
 
 ## Dashboards
 

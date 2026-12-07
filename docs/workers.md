@@ -24,6 +24,8 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 
 ## Linux worker (Docker)
 
+On a Windows computer use the Windows worker – the Linux worker in Docker on Windows (WSL, Docker Desktop) is not supported.
+
 In the Manager choose **Workers → +** → *Linux* and copy the generated compose (Portainer, Dockge or `docker compose`). For reference, it looks like this:
 
 ```yaml
@@ -52,14 +54,61 @@ The worker cleans up only its own temporary files. If a folder you give it as Te
 
 With `docker.sock` mounted, the worker updates itself by pulling its new image and recreating its own container. Without it, update manually: `docker compose pull && docker compose up -d`.
 
+### Graphics card (beta)
+
+A Linux worker on an x86-64 computer can encode on an **NVIDIA** (NVENC) or **Intel** (Quick Sync) graphics card. In **Workers → +** → *Linux* choose *Graphics card for encoding* and the Manager adds the right lines to the compose:
+
+- **Intel** – the container gets the graphics device. The worker image contains the Intel media driver and the oneVPL runtime that HandBrake needs. The newest Intel graphics (Arc, Core Ultra) may need a newer driver than the image has. Check on the computer: `ls /dev/dri` must list `renderD128`.
+  ```yaml
+      devices:
+        - /dev/dri:/dev/dri
+      cap_add:                  # optional: total load of the Intel graphics on the worker card – see below
+        - PERFMON
+  ```
+  HandBrake 1.11 cannot decode through Quick Sync on Linux (a HandBrake bug, fixed in its development version: it gives the graphics card's number where a device path belongs). The worker works around it – HandBrake runs from a folder of the job with a link to the Intel graphics device – so decoding on the graphics card works. The workaround is used only with HandBrake 1.11 and older; if it cannot be used, the source is decoded on the processor and the worker card shows *decodes on CPU*.
+- **NVIDIA** – first install the NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the computer. Check: `docker run --rm --gpus all ubuntu nvidia-smi` lists the graphics card. Then:
+  ```yaml
+      deploy:
+        resources:
+          reservations:
+            devices:
+              - driver: nvidia
+                count: all
+                capabilities: [gpu]
+  ```
+  With `docker run` it is `--gpus all`. The worker image asks for the video part of the driver (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) – do not override it in the compose.
+- **AMD** – under Linux HandBrake encodes on AMD only with AMF from the proprietary AMD driver, which is not in the worker image. Choose *None*: the worker encodes on the CPU and its card still shows the load of the AMD graphics.
+
+On a computer with both Intel and NVIDIA graphics (for example a laptop) choose both: the compose gets both parts and the worker encodes on both graphics cards, each with its own slots.
+
+After the start the worker tests its graphics card encoders – see the *Graphics* part of the worker card. It tests again by itself when HandBrakeCLI starts offering other encoders, for example after you pass the graphics card to the container. When the computer has a graphics card that the container cannot use, *How to enable* on the card shows the lines for the compose file, ready to copy; when HandBrakeCLI offers no graphics card encoders, the card shows its reason. Without the PERFMON permission, *How to enable* next to the load bar of Intel graphics shows the line to add; on Debian the computer needs one more setting (see *Total load of Intel graphics* below). Compose changes take effect only when the container is created again (`docker compose up -d`, or redeploy the stack in Portainer or Dockge) – a restart keeps the old settings.
+
+If decoding on the graphics card fails right at the start of an encode, the worker encodes the film again with decoding on the processor and keeps decoding on the processor (the card shows *decodes on CPU*) until HandBrake or the graphics driver changes or you click *Test again*. ARM workers encode on the CPU only.
+
+#### Total load of Intel graphics (optional)
+
+Without it the worker card shows only the load of HB Cluster encodes. Two steps, both are needed:
+
+1. **Compose:** the `cap_add: - PERFMON` lines from the Intel example above – the *Show the total load of the Intel graphics* option in *Workers → +* adds them (Linux 5.8 or newer). Then create the container again (`docker compose up -d`, or redeploy the stack in Portainer or Dockge) – a restart keeps the old settings.
+2. **The computer, once:** in a terminal on the computer itself (not in the container) run `cat /proc/sys/kernel/perf_event_paranoid`. If it prints `3` or more – Debian has `3` – the kernel gives the counters only to processes with full administrator rights (CAP_SYS_ADMIN) and PERFMON is not enough. Set `2`, the default of the Linux kernel itself:
+   ```bash
+   echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf-event-paranoid.conf
+   sudo sysctl -p /etc/sysctl.d/60-perf-event-paranoid.conf
+   ```
+   The first command keeps the setting after a restart of the computer, the second one applies it right away. With `2`, users without administrator rights can measure only their own programs, not the kernel or the whole processor.
+
+You do not have to guess which step is missing: *How to enable* next to the load bar on the worker card shows only what is needed – the compose lines, the commands for the computer, or both – ready to copy.
+
+Check: `cat /proc/sys/kernel/perf_event_paranoid` prints `2` (or less) and `docker inspect -f '{{.HostConfig.CapAdd}}' hb-worker-1` (use your container name) prints `[CAP_PERFMON]`. After the setting of the computer the worker tries the counters again within a minute (otherwise every 10 minutes), so the total load then shows on the worker card by itself – the setting of the computer needs no restart. To undo it: `sudo rm /etc/sysctl.d/60-perf-event-paranoid.conf` and `sudo sysctl -w kernel.perf_event_paranoid=3`.
+
 ## ARM (arm64) – beta
 
 The Manager and the Linux worker also run on **64-bit ARM** (arm64 / aarch64) – for example a Raspberry Pi 4 / 5 with a 64-bit system or an ARM NAS. The images are the same (`ghcr.io/maseklab/hb-manager`, `ghcr.io/maseklab/hb-worker`, same tags); Docker picks the right one by itself, so the compose stays the same. ARM and x86 workers can be mixed in one cluster.
 
-- **ARM workers have their own set of tools.** The first ARM worker that joins builds HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip for ARM (this takes a while – on a small device such as a Raspberry Pi an hour or more). The x86 tools are not affected. Monitoring → Tools shows the ARM64 set separately.
-- **Until its HandBrakeCLI is ready, an ARM worker gets no films** (the Workers tab shows *Waiting for tools*), so all workers encode with the same HandBrake version. It waits only while the build is running or about to start, and at most 1 hour; if the build fails or is cancelled, it starts with its own tools.
+- **ARM workers have their own platform in the tool set** (Linux ARM64). The Manager downloads it when the first ARM worker joins (a minute or two); the x86 tools are not affected. Monitoring → Tools shows the ARM64 tools separately.
+- **Until it has the tools, an ARM worker gets no films** (the Workers tab shows *Waiting for tools*) – the same rule as for every other worker, so all workers encode with the same versions.
 - **32-bit ARM** (for example a 32-bit Raspberry Pi OS) is not supported.
-- **Why beta:** ARM is tested automatically on every development build on a real ARM machine (Manager, worker, tool build, test encode), but it has seen little use on real home devices so far. Please report anything that does not work in [Issues](https://github.com/maseklab/hb-cluster/issues).
+- **Why beta:** ARM is tested automatically on every development build on a real ARM machine (Manager, worker, tool set, test encode), but it has seen little use on real home devices so far. Please report anything that does not work in [Issues](https://github.com/maseklab/hb-cluster/issues).
 
 Expect much lower speed than a desktop PC: x265 on a Raspberry Pi 5 encodes 1080p at a few frames per second or less. An ARM device is best as an extra worker or as an always-on Manager.
 

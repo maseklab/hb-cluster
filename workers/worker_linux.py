@@ -15,11 +15,8 @@ import threading
 import shutil
 import signal
 import copy
-import zipfile
-import tarfile
 import hashlib
 import datetime
-import platform
 
 # O1: zkušební načtení této verze před aktualizací (python worker_linux.py --selftest; nic nespouští ani nezapisuje)
 SELFTEST = "--selftest" in sys.argv[1:]
@@ -51,34 +48,26 @@ VERSION = CURRENT_VERSION
 UDP_DISCOVERY_PORT = 8383
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-LEGACY_BIN_DIR = os.path.join(APP_DIR, "bin")
-LEGACY_APP_TEMP_DIR = os.path.join(APP_DIR, "HB_Temp")
-LEGACY_CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 
 
 def _resolve_worker_data_dir() -> str:
-    for cand in ("/app/data", "/data"):
-        try:
-            if os.path.ismount(cand):
-                return cand
-        except Exception:
-            pass
+    """Připojená /data (Docker), jinak HB_WORKER_DATA_DIR / HB_DATA_DIR, jinak /data v kontejneru,
+    mimo Docker `data` vedle skriptu (místní spuštění, testy)."""
+    try:
+        if os.path.ismount("/data"):
+            return "/data"
+    except Exception:
+        pass
     env_d = (os.getenv("HB_WORKER_DATA_DIR") or os.getenv("HB_DATA_DIR") or "").strip()
     if env_d:
         return env_d
-    if os.path.isdir("/app/data") and not os.path.islink("/app/data"):
-        try:
-            if os.listdir("/app/data") or not os.path.isdir("/data"):
-                return "/app/data"
-        except Exception:
-            pass
     if os.path.isdir("/data") or os.path.exists("/.dockerenv"):
         return "/data"
     return os.path.join(APP_DIR, "data")
 
 
 def _is_custom_temp_mount() -> bool:
-    # Vlastní složka Temp připojená do /temp. 2.14.0-dev.14 (8.23 D1): výjimka pro starý svazek hb_temp_* (2.11.4) zrušena.
+    # Vlastní složka Temp připojená do /temp (compose z „Přidat worker“: -v <složka>:/temp).
     try:
         return os.path.ismount("/temp")
     except Exception:
@@ -87,12 +76,8 @@ def _is_custom_temp_mount() -> bool:
 
 WORKER_DATA_DIR = _resolve_worker_data_dir()
 os.makedirs(WORKER_DATA_DIR, exist_ok=True)
-BIN_DIR = os.path.join(WORKER_DATA_DIR, "binaries")
+BIN_DIR = os.path.join(WORKER_DATA_DIR, "binaries")   # nástroje se spouštějí vždy celou cestou ze složky sady (PATH ne)
 os.makedirs(BIN_DIR, exist_ok=True)
-if not SELFTEST and BIN_DIR:
-    _cur_path = os.environ.get("PATH", "")
-    if BIN_DIR not in [p.strip() for p in _cur_path.split(os.pathsep) if p.strip()]:
-        os.environ["PATH"] = BIN_DIR + (os.pathsep + _cur_path if _cur_path else "")
 DEFAULT_HB_TEMP_DIR = os.path.join(WORKER_DATA_DIR, "temp")
 os.makedirs(DEFAULT_HB_TEMP_DIR, exist_ok=True)
 WORKER_LOG_FILE = os.path.join(WORKER_DATA_DIR, "worker.log")
@@ -156,17 +141,15 @@ def _clean_str(val: str) -> str:
 
 def load_initial_worker_settings():
     cfg_d = {}
-    for cfg_p in (LOCAL_CONFIG_FILE, LEGACY_CONFIG_FILE):
-        if os.path.exists(cfg_p):
-            try:
-                with open(cfg_p, "r", encoding="utf-8-sig") as f:
-                    raw_cfg = f.read().lstrip("\ufeff").strip()
-                    parsed_cfg = json.loads(raw_cfg) if raw_cfg else {}
-                    if isinstance(parsed_cfg, dict) and parsed_cfg:
-                        cfg_d = parsed_cfg
-                        break
-            except (OSError, PermissionError, ValueError):
-                pass
+    if os.path.exists(LOCAL_CONFIG_FILE):
+        try:
+            with open(LOCAL_CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+                raw_cfg = f.read().lstrip("\ufeff").strip()
+            parsed_cfg = json.loads(raw_cfg) if raw_cfg else {}
+            if isinstance(parsed_cfg, dict):
+                cfg_d = parsed_cfg
+        except (OSError, PermissionError, ValueError):
+            pass
     m_url = _clean_str(os.getenv("MANAGER_URL") or cfg_d.get("manager_url") or cfg_d.get("server_url") or "http://localhost:8383")
     if m_url.upper() == "AUTO":
         disc_u = _bootstrap_udp_discover()
@@ -175,11 +158,11 @@ def load_initial_worker_settings():
         m_url = "http://" + m_url.lstrip("/")
     w_name = _clean_str(os.getenv("WORKER_NAME") or cfg_d.get("worker_name") or socket.gethostname()) or "linux-worker"
 
-    env_tmp = _clean_str(os.getenv("LOCAL_TEMP_DIR") or os.getenv("TEMP_DIR") or ("/temp" if _is_custom_temp_mount() else ""))
+    env_tmp = _clean_str(os.getenv("LOCAL_TEMP_DIR") or ("/temp" if _is_custom_temp_mount() else ""))
     cfg_tmp = _clean_str(cfg_d.get("local_temp_dir") or cfg_d.get("temp_dir") or "")
     if env_tmp:
         t_dir = env_tmp
-    elif cfg_tmp and cfg_tmp not in ("/tmp/hb_temp", "/temp", LEGACY_APP_TEMP_DIR):
+    elif cfg_tmp and cfg_tmp != "/temp":       # /temp jen jako vlastní připojená složka (viz výše)
         t_dir = cfg_tmp
     else:
         t_dir = DEFAULT_HB_TEMP_DIR
@@ -260,6 +243,12 @@ _DATA_DIR_LOCK = None if SELFTEST else acquire_data_dir_lock(WORKER_DATA_DIR, WO
 log_buffer = None
 _config_file_lock = threading.Lock()
 _bin_sync_lock = threading.Lock()
+# Nástroje pro diagnostiku se zveřejní najednou a první heartbeat počká na první kontrolu nástrojů (2.15.0-dev.8):
+# heartbeat běží souběžně se synchronizací při startu a viděl HandBrakeCLI a FFmpeg bez MKVToolNix a 7-Zip – Manager
+# pak pár sekund po každém startu workeru ukazoval červenou „! Tools“ a „! Pre-Mux“.
+_tools_pub_lock = threading.Lock()
+_tools_first_sync = threading.Event()
+TOOLS_FIRST_SYNC_WAIT_S = 30
 _shutdown_event = threading.Event()
 _updating_or_restarting = False
 
@@ -363,7 +352,7 @@ def _bootstrap_fetch_core() -> str:
 
 def ensure_worker_core_module():
     """worker_core.py je součástí obrazu. Jen když chybí nebo je poškozený, stáhne se z Manageru podle OTA
-    manifestu (SHA-256). Dřívější porovnání literálu verze kvůli workerům <= 2.11.4ZH je zrušené (O3)."""
+    manifestu (SHA-256)."""
     global MANAGER_URL
     os.makedirs(BIN_DIR, exist_ok=True)
     loc_p = os.path.join(APP_DIR, "locales.js")
@@ -420,9 +409,8 @@ ensure_worker_core_module()
 import worker_core as wc
 
 # Architektura procesoru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
-# Centrální nástroje Manageru jsou ve dvou sadách: "linux" (x86-64) a "linux_arm64" (ARM).
-# Worker stahuje a staví jen sadu své architektury; jiná architektura (např. 32bitový ARM) sadu nemá
-# a používá systémové balíčky (apt).
+# Nástroje dává Manager ze sady nástrojů (2.15): platforma "linux" (x86-64) nebo "linux_arm64" (ARM).
+# Jiná architektura (např. 32bitový ARM) sadu nemá – takový worker nástroje nedostane a filmy nepřevádí.
 WORKER_ARCH = wc.normalize_cpu_arch()
 WORKER_LINUX_SET = {"amd64": "linux", "arm64": "linux_arm64"}.get(WORKER_ARCH, "")
 _arch_skip_logged = False
@@ -553,13 +541,9 @@ def get_linux_outputs_dir() -> str:
     return wc.sanitize_path(os.getenv("OUTPUTS_DIR")) or "/outputs"
 
 
-CUSTOM_HB_PATH = os.path.join(BIN_DIR, "HandBrakeCLI")
-CUSTOM_FFMPEG_PATH = os.path.join(BIN_DIR, "ffmpeg")
-CUSTOM_FFPROBE_PATH = os.path.join(BIN_DIR, "ffprobe")
-CUSTOM_MKVPROPEDIT_PATH = os.path.join(BIN_DIR, "mkvpropedit")
-CUSTOM_MKVMERGE_PATH = os.path.join(BIN_DIR, "mkvmerge")
-CUSTOM_7Z_PATH = os.path.join(BIN_DIR, "7zz")
+CUSTOM_HB_PATH = os.path.join(BIN_DIR, "HandBrakeCLI")   # jen výchozí hodnota, dokud worker nemá sadu (diagnostika „CHYBÍ“)
 
+# Značky a ploché nástroje starších verzí přímo v BIN_DIR – při startu je TOOLS.load() převezme do složky sady
 MARKER_HB_MANAGER = os.path.join(BIN_DIR, ".hbcli_from_manager")
 MARKER_FFMPEG_MANAGER = os.path.join(BIN_DIR, ".ffmpeg_from_manager")
 MARKER_FFPROBE_MANAGER = os.path.join(BIN_DIR, ".ffprobe_from_manager")
@@ -567,15 +551,33 @@ MARKER_MKVPROPEDIT_MANAGER = os.path.join(BIN_DIR, ".mkvpropedit_from_manager")
 MARKER_MKVMERGE_MANAGER = os.path.join(BIN_DIR, ".mkvmerge_from_manager")
 MARKER_7Z_MANAGER = os.path.join(BIN_DIR, ".7z_from_manager")
 
-HANDBRAKE_CLI = "HandBrakeCLI"
-FFMPEG_CLI = "ffmpeg"
-FFPROBE_CLI = "ffprobe"
+# Nástroje jsou jen ze sady od Manageru (2.15) – obraz workeru vlastní HandBrakeCLI, FFmpeg ani MKVToolNix nemá.
+# Dokud je worker nemá, Manager mu nedá žádný film (worker_waits_for_tools).
+HANDBRAKE_CLI = CUSTOM_HB_PATH
+FFMPEG_CLI = None
+FFPROBE_CLI = None
 MKVPROPEDIT_CLI = None
 MKVMERGE_CLI = None
 SEVENZIP_CLI = None
 
-HB_BINARY_SOURCE = "System package (apt)"
-FFMPEG_BINARY_SOURCE = "System package (apt)"
+HB_BINARY_SOURCE = "MISSING!"
+FFMPEG_BINARY_SOURCE = "MISSING!"
+
+# Každá sada nástrojů od Manageru ve vlastní složce BIN_DIR/<sada>_<otisk>_g<generace> (2.15.0-dev.7): novou si worker
+# stáhne hned, i během převodů; běžící převody dál používají nástroje, se kterými začaly (TOOLS.acquire / job_paths).
+TOOL_FILES = {"hbcli": "HandBrakeCLI", "ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "mkvpropedit": "mkvpropedit",
+              "mkvmerge": "mkvmerge", "7z": "7zz"}
+TOOLS = wc.ToolStore(
+    BIN_DIR, TOOL_FILES, lambda tk, dst: _download_tool(tk, dst), log_fn=lambda m: log(m), gen_marker=GEN_MARKER_FILE,
+    legacy_markers=(MARKER_HB_MANAGER, MARKER_FFMPEG_MANAGER, MARKER_FFPROBE_MANAGER, MARKER_MKVPROPEDIT_MANAGER,
+                    MARKER_MKVMERGE_MANAGER, MARKER_7Z_MANAGER))
+
+
+def _tool_globals() -> dict:
+    """Aktuální nástroje pro nové převody (záloha, dokud worker cesty nezveřejnil v TOOLS)."""
+    return {"hbcli": HANDBRAKE_CLI, "ffmpeg": FFMPEG_CLI, "ffprobe": FFPROBE_CLI, "mkvpropedit": MKVPROPEDIT_CLI,
+            "mkvmerge": MKVMERGE_CLI, "7z": SEVENZIP_CLI}
+
 
 _bin_probe_cache = {}
 active_jobs = {}
@@ -830,139 +832,6 @@ def _normalize_ffmpeg_version(raw_ver: str) -> str:
     return m_st.group(1) if m_st else s[:14]
 
 
-# Skutečné názvy assetů BtbN/FFmpeg-Builds (release tag "latest"):
-#   ffmpeg-n8.0-latest-linux64-gpl-8.0.tar.xz / ffmpeg-n8.0-latest-win64-gpl-8.0.zip
-#   (starší / alternativní varianty i bez přípony verze: ffmpeg-n7.1-latest-linux64-gpl.tar.xz)
-BTBN_ASSET_RE = re.compile(
-    r"^ffmpeg-n(?P<br>\d+\.\d+)(?:\.\d+)?-(?P<tag>latest|\d+-g[0-9a-f]+)-(?P<plat>linux64|win64)-gpl"
-    r"(?:-(?P<sfx>\d+\.\d+(?:\.\d+)?))?\.(?P<ext>tar\.xz|zip)$",
-    re.IGNORECASE,
-)
-# Repozitář BtbN/FFmpeg-Builds byl přesunut na FFmpeg-Builds/FFmpeg-Builds (staré URL GitHub přesměrovává).
-BTBN_DOWNLOAD_BASE = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/"
-# BtbN drží jen 2 nejnovější stabilní větve -> sondy sestupně od nejvyšší možné.
-BTBN_FALLBACK_BRANCHES = tuple(f"{mj}.{mn}" for mj in (10, 9, 8, 7) for mn in (2, 1, 0))
-
-
-def pick_best_btbn_stable_ffmpeg_assets(releases_list) -> dict:
-    """Vybere nejvyšší stabilní větev nX.Y (linux64 tar.xz + win64 zip, GPL, bez shared/lgpl/master)."""
-    branches = {}
-    for rel in (releases_list or []):
-        if not isinstance(rel, dict):
-            continue
-        for asset in (rel.get("assets") or []):
-            if not isinstance(asset, dict):
-                continue
-            name = str(asset.get("name") or "").strip()
-            url = str(asset.get("browser_download_url") or "").strip()
-            if not name or not url:
-                continue
-            m = BTBN_ASSET_RE.match(name)
-            if not m:
-                continue
-            plat = m.group("plat").lower()
-            ext = m.group("ext").lower()
-            if (plat == "linux64" and ext != "tar.xz") or (plat == "win64" and ext != "zip"):
-                continue
-            key = "lin_url" if plat == "linux64" else "win_url"
-            slot = branches.setdefault(m.group("br"), {})
-            if key not in slot or m.group("tag").lower() == "latest":
-                slot[key] = url
-    best_ver, best_t = "", ()
-    for br, slot in branches.items():
-        if not (slot.get("lin_url") and slot.get("win_url")):
-            continue
-        try:
-            vt = tuple(int(p) for p in br.split("."))
-        except Exception:
-            continue
-        if vt > best_t:
-            best_t, best_ver = vt, br
-    if not best_ver:
-        return {}
-    return {"version": best_ver, "linux_url": branches[best_ver]["lin_url"], "win_url": branches[best_ver]["win_url"]}
-
-
-def btbn_fallback_candidates():
-    """Deterministické URL na /releases/download/latest/ (nejvyšší stabilní větve, nakonec master)."""
-    out = []
-    for br in BTBN_FALLBACK_BRANCHES:
-        out.append((br, f"{BTBN_DOWNLOAD_BASE}ffmpeg-n{br}-latest-linux64-gpl-{br}.tar.xz",
-                    f"{BTBN_DOWNLOAD_BASE}ffmpeg-n{br}-latest-win64-gpl-{br}.zip"))
-    out.append(("", f"{BTBN_DOWNLOAD_BASE}ffmpeg-master-latest-linux64-gpl.tar.xz",
-                f"{BTBN_DOWNLOAD_BASE}ffmpeg-master-latest-win64-gpl.zip"))
-    return out
-
-
-def btbn_arm64_url(linux64_url: str) -> str:
-    """Archiv téže větve FFmpeg pro 64bitový ARM (podpora ARM, 2.13.0): BtbN pojmenovává cíl
-    "linuxarm64" místo "linux64", jinak je název stejný (ffmpeg-n8.0-latest-linuxarm64-gpl-8.0.tar.xz)."""
-    return str(linux64_url or "").replace("-linux64-", "-linuxarm64-")
-
-
-def _url_exists(url: str, hdrs: dict):
-    """True = existuje, False = neexistuje (404 apod.), None = síťová chyba (nemá smysl dál sondovat)."""
-    try:
-        r = requests.head(url, headers=hdrs, allow_redirects=True, timeout=8)
-        if r.status_code == 200:
-            return True
-        if r.status_code in (403, 405):
-            r2 = requests.get(url, headers=dict(hdrs, Range="bytes=0-0"), allow_redirects=True, stream=True, timeout=8)
-            ok = r2.status_code in (200, 206)
-            r2.close()
-            return ok
-        return False
-    except Exception:
-        return None
-
-
-def resolve_stable_ffmpeg_urls():
-    """
-    Vrací (verze, linux_url, win_url) pro nejvyšší stabilní FFmpeg větev z BtbN/FFmpeg-Builds.
-    Nikdy nevyhazuje výjimku: při rate-limitu (403/429) nebo neobvyklé struktuře GitHub API
-    použije deterministické URL na /releases/download/latest/ (n8.x / n7.1, nakonec master).
-    """
-    hdrs = {"User-Agent": f"HB-Cluster-Worker/{CURRENT_VERSION}", "Accept": "application/vnd.github+json"}
-    rel_items = []
-    for api_url in (
-        "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest",
-        "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest",
-        "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10",
-    ):
-        try:
-            r = requests.get(api_url, headers=hdrs, timeout=15)
-            if r.status_code == 200:
-                pj = r.json()
-                if isinstance(pj, dict):
-                    rel_items.append(pj)
-                elif isinstance(pj, list):
-                    rel_items.extend([x for x in pj if isinstance(x, dict)])
-                best = pick_best_btbn_stable_ffmpeg_assets(rel_items)
-                if best:
-                    return best["version"], best["linux_url"], best["win_url"]
-            else:
-                log(f"[SYSTEM-BUILD] GitHub API {api_url} -> HTTP {r.status_code} (fallback ready).")
-        except Exception as e:
-            log(f"[SYSTEM-BUILD] GitHub API {api_url} unavailable: {e}")
-    best = pick_best_btbn_stable_ffmpeg_assets(rel_items)
-    if best:
-        return best["version"], best["linux_url"], best["win_url"]
-
-    cands = btbn_fallback_candidates()
-    for ver, lin_u, win_u in cands:
-        ex_lin = _url_exists(lin_u, hdrs)
-        if ex_lin is None:
-            break  # výpadek sítě -> rovnou poslední pojistka
-        if ex_lin and _url_exists(win_u, hdrs):
-            log(f"[SYSTEM-BUILD] FFmpeg fallback via direct release URL: {ver or 'master'}")
-            return ver, lin_u, win_u
-    # Poslední pojistka: archivy "master" existují na /releases/download/latest/ vždy
-    # (stahování a ověření binárky provede download_file_resilient / test_ff_binary).
-    ver, lin_u, win_u = cands[-1]
-    log("[SYSTEM-BUILD] FFmpeg stable probes unavailable — using always-present master archives.")
-    return ver, lin_u, win_u
-
-
 def test_ff_binary(bin_path):
     if not bin_path:
         return False, ""
@@ -1001,131 +870,65 @@ def test_ff_binary(bin_path):
     return False, ""
 
 
-def check_and_apply_binary_generation(remote_gen: int, allow_hb_update: bool):
-    if not remote_gen:
-        return
-    with _bin_sync_lock:
-        loc_gen = 0
-        if os.path.isfile(GEN_MARKER_FILE):
-            try:
-                with open(GEN_MARKER_FILE, "r", encoding="utf-8") as f:
-                    loc_gen = int(f.read().strip() or 0)
-            except Exception:
-                loc_gen = 0
-        if loc_gen != remote_gen and allow_hb_update:
-            log(wc.T('w_clean_synchronization_bin_folder_2'))
-            for p in (CUSTOM_HB_PATH, CUSTOM_FFMPEG_PATH, CUSTOM_FFPROBE_PATH, CUSTOM_MKVPROPEDIT_PATH, CUSTOM_MKVMERGE_PATH, CUSTOM_7Z_PATH):
-                if os.path.isfile(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
-            wc.local_md5_cache.clear()
-            _bin_probe_cache.clear()
-            try:
-                with open(GEN_MARKER_FILE, "w", encoding="utf-8") as f:
-                    f.write(str(remote_gen))
-            except Exception:
-                pass
+def _download_tool(tool_key: str, dst: str):
+    """Jeden nástroj sady od Manageru (pro TOOLS.sync)."""
+    r = api_request("GET", f"{MANAGER_URL}/api/update/binaries/{WORKER_LINUX_SET}/{tool_key}", timeout=120)
+    if r.status_code != 200 or len(r.content) <= 10000:
+        raise RuntimeError(f"HTTP {r.status_code}, {len(r.content)} B")
+    with open(dst, "wb") as f:
+        f.write(r.content)
 
 
-def sync_and_resolve_hb_binary(allow_hb_update=True):
+def sync_and_resolve_hb_binary():
+    """Nástroje jen ze sady od Manageru (2.15). Nová sada (nebo nová generace po „Stáhnout znovu“) se stáhne do nové
+    složky hned, i když worker převádí – běžící převody dál používají svou složku. Tady se ověří nástroje aktuální
+    složky (spuštěním) a zveřejní se pro nové převody, diagnostiku a bránu Manageru (MD5)."""
     global HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI, HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE, _arch_skip_logged
     with _bin_sync_lock:
-        os.makedirs(BIN_DIR, exist_ok=True)
+        TOOLS.load()
         try:
             r_info = api_request("GET", f"{MANAGER_URL}/api/update/hbcli/info", timeout=5)
             if r_info.status_code == 200:
                 inf = r_info.json()
                 if inf.get("ui_lang"):
                     sync_worker_lang(inf.get("ui_lang"))
-                r_gen = int(inf.get("binary_generation") or 1)
-                # Jsme uvnitř _bin_sync_lock -> přímo bez rekurzivního zámku
-                loc_gen = 0
-                if os.path.isfile(GEN_MARKER_FILE):
-                    try:
-                        with open(GEN_MARKER_FILE, "r", encoding="utf-8") as f:
-                            loc_gen = int(f.read().strip() or 0)
-                    except Exception:
-                        loc_gen = 0
-                if r_gen and loc_gen != r_gen and allow_hb_update:
-                    log(wc.T('w_clean_synchronization_bin_folder_2'))
-                    for p in (CUSTOM_HB_PATH, CUSTOM_FFMPEG_PATH, CUSTOM_FFPROBE_PATH, CUSTOM_MKVPROPEDIT_PATH, CUSTOM_MKVMERGE_PATH, CUSTOM_7Z_PATH):
-                        if os.path.isfile(p):
-                            try:
-                                os.remove(p)
-                            except Exception:
-                                pass
-                    wc.local_md5_cache.clear()
-                    _bin_probe_cache.clear()
-                    try:
-                        with open(GEN_MARKER_FILE, "w", encoding="utf-8") as f:
-                            f.write(str(r_gen))
-                    except Exception:
-                        pass
-
-                # Sada podle architektury: "linux" (x86-64) / "linux_arm64" (ARM). Starší Manager sadu
-                # "linux_arm64" nezná -> ARM worker nic nestáhne a jede na systémových balíčcích (apt).
-                lin_b = ((inf.get("binaries") or {}).get(WORKER_LINUX_SET) or {}) if WORKER_LINUX_SET else {}
-                if not WORKER_LINUX_SET and not _arch_skip_logged:
+                # Sada podle architektury: "linux" (x86-64) / "linux_arm64" (ARM)
+                if WORKER_LINUX_SET:
+                    TOOLS.sync((inf.get("binaries") or {}).get(WORKER_LINUX_SET) or {}, inf.get("binary_generation"))
+                elif not _arch_skip_logged:
                     _arch_skip_logged = True
                     log(wc.T('w_arch_central_tools_skipped', WORKER_ARCH))
-                t_map = [
-                    ("hbcli", CUSTOM_HB_PATH, MARKER_HB_MANAGER, "HandBrakeCLI"),
-                    ("ffmpeg", CUSTOM_FFMPEG_PATH, MARKER_FFMPEG_MANAGER, "ffmpeg"),
-                    ("ffprobe", CUSTOM_FFPROBE_PATH, MARKER_FFPROBE_MANAGER, "ffprobe"),
-                    ("mkvpropedit", CUSTOM_MKVPROPEDIT_PATH, MARKER_MKVPROPEDIT_MANAGER, "mkvpropedit"),
-                    ("mkvmerge", CUSTOM_MKVMERGE_PATH, MARKER_MKVMERGE_MANAGER, "mkvmerge"),
-                    ("7z", CUSTOM_7Z_PATH, MARKER_7Z_MANAGER, "7zz"),
-                ]
-                for tk, c_path, m_path, lbl in t_map:
-                    if not allow_hb_update and os.path.isfile(c_path):
-                        continue
-                    ti = lin_b.get(tk) or {}
-                    r_md5 = ti.get("md5")
-                    if ti.get("available") and r_md5:
-                        if wc.compute_file_md5(c_path) != r_md5:
-                            log(wc.T('w_downloading_central_binary_bin', lbl, f"{ti.get('size', 0) / (1024 * 1024):.1f}"))
-                            dl = api_request("GET", f"{MANAGER_URL}/api/update/binaries/{WORKER_LINUX_SET}/{tk}", timeout=90)
-                            if dl.status_code == 200 and len(dl.content) > 10000:
-                                got_md5 = hashlib.md5(dl.content).hexdigest()
-                                if got_md5 != r_md5:
-                                    log(f"[BIN-SYNC] MD5 mismatch for {lbl}: got {got_md5[:8]}, expected {r_md5[:8]} - skipping.")
-                                    continue
-                                tmp_b = c_path + ".tmp"
-                                with open(tmp_b, "wb") as f:
-                                    f.write(dl.content)
-                                os.chmod(tmp_b, 0o755)
-                                os.replace(tmp_b, c_path)
-                                with open(m_path, "w") as mf:
-                                    mf.write(r_md5)
-                                log(wc.T('w_binary_manager_saved_activated', lbl, c_path))
         except Exception:
             pass
 
-        if os.path.isfile(CUSTOM_HB_PATH):
-            os.chmod(CUSTOM_HB_PATH, 0o755)
-            ok, _ = test_hb_binary(CUSTOM_HB_PATH)
-            HANDBRAKE_CLI = CUSTOM_HB_PATH if ok else (shutil.which("HandBrakeCLI") or "/usr/bin/HandBrakeCLI")
-            HB_BINARY_SOURCE = "Manager (bin/)" if ok else "System apt (bin/ failed)"
-        else:
-            HANDBRAKE_CLI = shutil.which("HandBrakeCLI") or "/usr/bin/HandBrakeCLI"
-            HB_BINARY_SOURCE = "System package (apt)"
+        try:
+            cp = TOOLS.current_paths()
+            for p in cp.values():
+                try:
+                    if not os.access(p, os.X_OK):
+                        os.chmod(p, 0o755)
+                except OSError:
+                    pass
+            hb = cp.get("hbcli")
+            ok_hb = bool(hb) and test_hb_binary(hb)[0]
+            ff = cp.get("ffmpeg")
+            ok_ff = bool(ff) and test_ff_binary(ff)[0]
 
-        if os.path.isfile(CUSTOM_FFMPEG_PATH):
-            os.chmod(CUSTOM_FFMPEG_PATH, 0o755)
-            ok_ff, _ = test_ff_binary(CUSTOM_FFMPEG_PATH)
-            FFMPEG_CLI = CUSTOM_FFMPEG_PATH if ok_ff else shutil.which("ffmpeg")
-            FFMPEG_BINARY_SOURCE = "Manager (bin/)" if ok_ff else "System apt"
-        else:
-            FFMPEG_CLI = shutil.which("ffmpeg")
-            FFMPEG_BINARY_SOURCE = "System package (apt)" if FFMPEG_CLI else "MISSING!"
+            def _tool_ok(k):
+                p = cp.get(k)
+                return p if (p and test_ff_binary(p)[0]) else None
 
-        FFPROBE_CLI = CUSTOM_FFPROBE_PATH if (os.path.isfile(CUSTOM_FFPROBE_PATH) and test_ff_binary(CUSTOM_FFPROBE_PATH)[0]) else shutil.which("ffprobe")
-        MKVPROPEDIT_CLI = CUSTOM_MKVPROPEDIT_PATH if (os.path.isfile(CUSTOM_MKVPROPEDIT_PATH) and test_ff_binary(CUSTOM_MKVPROPEDIT_PATH)[0]) else shutil.which("mkvpropedit")
-        MKVMERGE_CLI = CUSTOM_MKVMERGE_PATH if (os.path.isfile(CUSTOM_MKVMERGE_PATH) and test_ff_binary(CUSTOM_MKVMERGE_PATH)[0]) else shutil.which("mkvmerge")
-        SEVENZIP_CLI = CUSTOM_7Z_PATH if (os.path.isfile(CUSTOM_7Z_PATH) and test_ff_binary(CUSTOM_7Z_PATH)[0]) else (shutil.which("7zz") or shutil.which("7z") or shutil.which("7za"))
-        return HANDBRAKE_CLI
+            fp, mp, mm, sz = _tool_ok("ffprobe"), _tool_ok("mkvpropedit"), _tool_ok("mkvmerge"), _tool_ok("7z")
+            with _tools_pub_lock:   # všechny nástroje najednou (diagnostika v heartbeatu běží souběžně)
+                HANDBRAKE_CLI = hb or CUSTOM_HB_PATH
+                HB_BINARY_SOURCE = "Manager (bin/)" if ok_hb else "MISSING!"
+                FFMPEG_CLI = ff if ok_ff else None
+                FFMPEG_BINARY_SOURCE = "Manager (bin/)" if ok_ff else "MISSING!"
+                FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI = fp, mp, mm, sz
+            TOOLS.publish(_tool_globals())
+            return HANDBRAKE_CLI
+        finally:
+            _tools_first_sync.set()
 
 
 def extract_x265_version(hb_path):
@@ -1331,17 +1134,15 @@ def get_linux_caps() -> dict:
 
 def collect_diagnostics():
     global cached_diagnostics
-    hb_p = HANDBRAKE_CLI if os.path.isabs(HANDBRAKE_CLI) else (shutil.which(HANDBRAKE_CLI) or HANDBRAKE_CLI)
-    ok, hb_v = test_hb_binary(hb_p)
+    with _tools_pub_lock:   # snímek nástrojů z jedné synchronizace (ne napůl stará, napůl nová)
+        hb_p, ff_p, fp_p, mp_p, mm_p, sz_p = HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI, MKVPROPEDIT_CLI, MKVMERGE_CLI, SEVENZIP_CLI
+        hb_src, ff_src = HB_BINARY_SOURCE, FFMPEG_BINARY_SOURCE
+    ok, hb_v = test_hb_binary(hb_p) if os.path.isfile(hb_p) else (False, "")
     if not ok:
         hb_v = "MISSING"
     x265_v = extract_x265_version(hb_p) if ok else "N/A"
 
-    ff_p = FFMPEG_CLI or shutil.which("ffmpeg")
-    fp_p = FFPROBE_CLI or shutil.which("ffprobe")
-    mp_p = MKVPROPEDIT_CLI or shutil.which("mkvpropedit")
-    mm_p = MKVMERGE_CLI or shutil.which("mkvmerge")
-    sz_p = SEVENZIP_CLI or shutil.which("7zz") or shutil.which("7z")
+    cp = TOOLS.current_paths()   # MD5 pro bránu Manageru = soubory aktuální složky sady (i když nejdou spustit)
 
     ok_ff, ff_v = test_ff_binary(ff_p)
     ok_mm, mkv_v = test_ff_binary(mm_p)
@@ -1372,24 +1173,24 @@ def collect_diagnostics():
         "cpu_topology": topo,
         "custom_cores": list(current_custom_cores),
         "hb_version": hb_v,
-        "hb_source": HB_BINARY_SOURCE,
+        "hb_source": hb_src,
         "hb_path": hb_p,
-        "hb_md5": wc.compute_file_md5(CUSTOM_HB_PATH) or wc.compute_file_md5(hb_p),
+        "hb_md5": wc.compute_file_md5(cp.get("hbcli") or hb_p),
         "x265_version": x265_v,
         "ffmpeg_ok": bool(ff_p and ok_ff),
         "ffmpeg_version": ff_v,
-        "ffmpeg_source": FFMPEG_BINARY_SOURCE,
-        "ffmpeg_md5": wc.compute_file_md5(CUSTOM_FFMPEG_PATH) or wc.compute_file_md5(ff_p),
+        "ffmpeg_source": ff_src,
+        "ffmpeg_md5": wc.compute_file_md5(cp.get("ffmpeg") or ff_p),
         "ffprobe_ok": fp_p is not None,
-        "ffprobe_md5": wc.compute_file_md5(CUSTOM_FFPROBE_PATH) or wc.compute_file_md5(fp_p),
+        "ffprobe_md5": wc.compute_file_md5(cp.get("ffprobe") or fp_p),
         "mkvpropedit_ok": mp_p is not None,
-        "mkvpropedit_md5": wc.compute_file_md5(CUSTOM_MKVPROPEDIT_PATH) or wc.compute_file_md5(mp_p),
+        "mkvpropedit_md5": wc.compute_file_md5(cp.get("mkvpropedit") or mp_p),
         "mkvmerge_ok": mm_p is not None,
-        "mkvmerge_md5": wc.compute_file_md5(CUSTOM_MKVMERGE_PATH) or wc.compute_file_md5(mm_p),
+        "mkvmerge_md5": wc.compute_file_md5(cp.get("mkvmerge") or mm_p),
         "mkv_version": mkv_v if ok_mm else "",
         "sevenzip_ok": bool(sz_p and ok_sz),
         "sevenzip_version": sz_v if ok_sz else "",
-        "sevenzip_md5": wc.compute_file_md5(CUSTOM_7Z_PATH) or wc.compute_file_md5(sz_p),
+        "sevenzip_md5": wc.compute_file_md5(cp.get("7z") or sz_p),
         "inputs_ok": in_ok,
         "outputs_ok": out_ok,
         "nas_dl_ok": in_ok,
@@ -1486,6 +1287,9 @@ def sample_telemetry():
             pass
 
         if not cached_diagnostics:
+            # první heartbeat: počkat na první kontrolu nástrojů (obvykle pár sekund; při stahování sady nejvýš 30 s,
+            # pak worker nahlásí, že nástroje nemá – Manager ukáže modře „stahuje nástroje“)
+            _tools_first_sync.wait(TOOLS_FIRST_SYNC_WAIT_S)
             collect_diagnostics()
         else:
             try:
@@ -1587,6 +1391,19 @@ def is_job_user_paused(job_id) -> bool:
         return bool(jd and jd.get("user_paused"))
 
 
+def note_cancel_received(job_id, st, reason=None):
+    """Řádek „Přijat příkaz ke zrušení z Managera“ jednou na úlohu (2.15) – ať se zrušení dozví z hlášení průběhu,
+    nebo z dotazu na stav úlohy (dřív se psal jen v první cestě, v logu pak u většiny zrušení chyběl)."""
+    with jobs_lock:
+        jd = active_jobs.get(job_id)
+        if not jd or jd.get("cancel_logged"):
+            return
+        jd["cancel_logged"] = True
+    log(wc.T('w_id_received_cancellation_command', job_id, st))
+    if st == "REVOKED" and reason:
+        log(wc.T('w_id_job_taken_over', job_id, reason))
+
+
 def check_job_status(job_id):
     if is_job_cancelled(job_id):
         return "CANCELLED"
@@ -1600,7 +1417,10 @@ def check_job_status(job_id):
             with jobs_lock:
                 if job_id in active_jobs:
                     active_jobs[job_id]["user_paused"] = bool(sd.get("is_paused", False))
-                    if st in ["CANCELLED", "REVOKED"]:
+            if st in ["CANCELLED", "REVOKED"]:
+                note_cancel_received(job_id, st, sd.get("reason"))
+                with jobs_lock:
+                    if job_id in active_jobs:
                         active_jobs[job_id]["cancelled"] = True
             return st
     except Exception:
@@ -1609,7 +1429,7 @@ def check_job_status(job_id):
 
 
 def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, job_temp_dir: str, expected_bytes: int = 0):
-    sz_bin = SEVENZIP_CLI or shutil.which("7zz") or shutil.which("7z") or shutil.which("7za")
+    sz_bin = TOOLS.job_paths(job_id, _tool_globals).get("7z")
     if not sz_bin or not mpls_name:
         return "", 0, []
 
@@ -1755,7 +1575,8 @@ def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, e
 
 
 def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
-    mm_b = MKVMERGE_CLI or shutil.which("mkvmerge")
+    jt = TOOLS.job_paths(job_id, _tool_globals)
+    mm_b = jt.get("mkvmerge")
     if not mm_b:
         return ""
 
@@ -1801,7 +1622,7 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     if extracted_clips:
         try:
             largest_clip = max(extracted_clips, key=lambda p: os.path.getsize(p) if os.path.isfile(p) else 0)
-            vp_m2ts, ap_m2ts = wc.probe_media_bitrates(largest_clip, ffprobe_bin=FFPROBE_CLI)
+            vp_m2ts, ap_m2ts = wc.probe_media_bitrates(largest_clip, ffprobe_bin=jt.get("ffprobe"))
             if len(extracted_clips) > 1 and job_dur_s > 60.0 and playlist_clips_bytes > 100 * 1024 * 1024:
                 vp_m2ts = wc.reconcile_disc_video_bitrate(playlist_clips_bytes, job_dur_s, vp_m2ts, ap_m2ts)
             with jobs_lock:
@@ -1879,6 +1700,7 @@ def heartbeat_loop():
             break
         st_data = sample_telemetry()
         new_logs = log_buffer.drain(50) if log_buffer else []
+        logs_sent = not new_logs   # audit 2.14.0, nález 8: neodeslané řádky logu se vrátí do fronty
         with jobs_lock:
             snap = list(active_jobs.items())
         if not snap:
@@ -1893,6 +1715,7 @@ def heartbeat_loop():
                     json={"worker_name": WORKER_NAME, "version": CURRENT_VERSION, "telemetry": st_data, "log_lines": new_logs, "held_job_ids": get_held_job_ids(), "storage_ok": st_ok},
                     timeout=5
                 )
+                logs_sent = True
                 if rp.status_code == 200:
                     rd = rp.json()
                     if rd.get("cleanup_held_job_ids"):
@@ -1903,6 +1726,8 @@ def heartbeat_loop():
                         request_update_now()
                     if rd.get("gpu_retest") and gpu_probe is not None:
                         gpu_probe.request_retest()
+                    if gpu_probe is not None:
+                        gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
                     pm = rd.get("power_mode")
@@ -1910,10 +1735,11 @@ def heartbeat_loop():
                     if (pm and pm != current_power_mode) or (cc is not None and wc.normalize_custom_cores(cc, get_effective_cpu_cores()) != current_custom_cores):
                         apply_linux_power_mode(pm or current_power_mode, cc)
                     rg = int(rd.get("binary_generation") or 0)
-                    if rg:
-                        check_and_apply_binary_generation(rg, True)
-            except Exception:
-                pass
+                    if rg and rg != TOOLS.current_gen():
+                        force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
+            except Exception as e:
+                if not logs_sent and log_buffer and wc.request_not_delivered(e):
+                    log_buffer.requeue(new_logs)
             continue
 
         for idx_s, (jid, jd) in enumerate(snap):
@@ -1936,13 +1762,15 @@ def heartbeat_loop():
                         "premux_applied": jd.get("premux_applied", False),
                         "premux_status": jd.get("premux_status", ""),
                         "step_message": jd.get("step_message"),
-                        "updating_tools": jd.get("updating_tools"),
+                        "hb_task": jd.get("hb_task") or {},
                         "worker_name": WORKER_NAME,
                         "version": CURRENT_VERSION,
                         "telemetry": st_data,
                         "log_lines": new_logs if idx_s == 0 else []
                     }, timeout=5
                 )
+                if idx_s == 0:
+                    logs_sent = True
                 if r.status_code == 200:
                     rd = r.json()
                     if rd.get("ui_lang"):
@@ -1951,6 +1779,8 @@ def heartbeat_loop():
                         request_update_now()
                     if rd.get("gpu_retest") and gpu_probe is not None:
                         gpu_probe.request_retest()
+                    if gpu_probe is not None:
+                        gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
                     if (rd.get("power_mode") and rd.get("power_mode") != current_power_mode) or (rd.get("custom_cores") is not None and wc.normalize_custom_cores(rd.get("custom_cores"), get_effective_cpu_cores()) != current_custom_cores):
@@ -1958,15 +1788,14 @@ def heartbeat_loop():
                     jd["user_paused"] = bool(rd.get("is_paused", False))
                     st = rd.get("status")
                     if st in ["CANCELLED", "REVOKED"]:
-                        log(wc.T('w_id_received_cancellation_command', jid, st))
-                        if st == "REVOKED" and rd.get("reason"):
-                            log(wc.T('w_id_job_taken_over', jid, rd.get("reason")))
+                        note_cancel_received(jid, st, rd.get("reason"))
                         jd["cancelled"] = True
                         force_update_check = True
                         if jd.get("process"):
                             wc.kill_process_tree(jd["process"])
-            except Exception:
-                pass
+            except Exception as e:
+                if idx_s == 0 and not logs_sent and log_buffer and wc.request_not_delivered(e):
+                    log_buffer.requeue(new_logs)
 
 
 def cleanup_temp_dir(on_startup: bool = False):
@@ -2201,659 +2030,20 @@ def held_jobs_upload_loop():
                     idle_now = (len(active_jobs) == 0)
                 if idle_now and is_running:
                     cleanup_temp_dir()
-def _filter_missing_apt_packages(packages: list) -> list:
-    """Vrátí pouze balíčky z `packages`, které ještě nejsou nainstalované (`install ok installed`)."""
-    missing = []
-    seen = set()
-    for pkg in packages:
-        p = str(pkg or "").strip()
-        if not p or p in seen:
-            continue
-        seen.add(p)
-        try:
-            chk = subprocess.run(
-                ["dpkg-query", "-W", "-f=${Status}", p],
-                capture_output=True, text=True, timeout=5
-            )
-            if chk.returncode == 0 and "install ok installed" in (chk.stdout or ""):
-                continue
-        except Exception:
-            pass
-        missing.append(p)
-    return missing
-
-
-def run_apt_nonblocking(packages: list, timeout_sec: int = 300, force_upgrade: bool = False):
-    if force_upgrade:
-        to_install = list(packages or [])
-        log(f"[SYSTEM-BUILD] Upgrading/installing apt packages ({len(to_install)}): {' '.join(to_install)}")
-    else:
-        to_install = _filter_missing_apt_packages(packages)
-        if not to_install:
-            log(f"[SYSTEM-BUILD] All {len(packages)} required packages already installed - skipping apt.")
-            return
-        log(f"[SYSTEM-BUILD] Installing missing apt packages ({len(to_install)}): {' '.join(to_install)}")
-    env = os.environ.copy()
-    env["DEBIAN_FRONTEND"] = "noninteractive"
-    opts = [
-        "-y", "--no-install-recommends",
-        "-o", "Dpkg::Options::=--force-confdef",
-        "-o", "Dpkg::Options::=--force-confold",
-        "-o", "Acquire::ForceIPv4=true",
-        "-o", "Acquire::http::Timeout=15",
-        "-o", "Acquire::https::Timeout=15",
-        "-o", "Acquire::Retries=2"
-    ]
-    r_upd = subprocess.run(["apt-get", "update"] + opts, env=env, capture_output=True, text=True, timeout=120)
-    if r_upd.returncode != 0:
-        log(f"[SYSTEM-BUILD] apt-get update warning (rc={r_upd.returncode}): {(r_upd.stderr or '').strip()[:240]}")
-    r_ins = subprocess.run(["apt-get", "install"] + opts + to_install, env=env, capture_output=True, text=True, timeout=timeout_sec)
-    if r_ins.returncode != 0:
-        log(f"[SYSTEM-BUILD] apt-get install warning (rc={r_ins.returncode}): {(r_ins.stderr or '').strip()[:240]}")
-
-
-def download_file_resilient(url: str, dest_path: str, timeout_sec: int = 180):
-    c_bin = shutil.which("curl")
-    if c_bin:
-        cmd = [
-            c_bin, "-4", "-L", "--fail", "--silent", "--show-error",
-            "--connect-timeout", "15", "--max-time", str(timeout_sec),
-            "--retry", "3", "--retry-delay", "2",
-            "-A", f"HB-Cluster-Worker/{CURRENT_VERSION}", "-o", dest_path, url
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec + 15)
-        if res.returncode == 0 and os.path.isfile(dest_path) and os.path.getsize(dest_path) > 1000:
-            return
-    with requests.get(url, headers={"User-Agent": f"HB-Cluster-Worker/{CURRENT_VERSION}"}, stream=True, timeout=(15, timeout_sec)) as r:
-        r.raise_for_status()
-        with open(dest_path, "wb") as f:
-            for blk in r.iter_content(chunk_size=1024 * 1024):
-                if blk:
-                    f.write(blk)
-
-
-def upload_built_binary_to_manager(os_type: str, tool_key: str, file_path: str, version_str: str = "") -> bool:
-    if not file_path or not os.path.isfile(file_path) or os.path.getsize(file_path) < 10000:
-        log(wc.T('w_system_build_error_file', file_path, os_type, tool_key))
-        return False
-    mb = os.path.getsize(file_path) / (1024 * 1024)
-    log(wc.T('w_system_build_uploading_v', os_type, tool_key, version_str or '?', f'{mb:.1f}'))
-    try:
-        with open(file_path, "rb") as f:
-            r = wc.http_request(
-                "POST",
-                f"{MANAGER_URL}/api/v2/binaries/upload/{os_type}/{tool_key}",
-                retries=1,
-                data={"version": version_str or "", "is_custom": "false"},
-                files={"file": (os.path.basename(file_path), f, "application/octet-stream")},
-                headers={"Connection": "close"},
-                timeout=(10, 300)
-            )
-        return r.status_code == 200
-    except Exception as e:
-        log(f"[SYSTEM-BUILD] Upload error {os_type}/{tool_key}: {e}")
-        return False
-
-
-def setup_official_mkvtoolnix_apt_repo():
-    try:
-        d_id, cname = "debian", "bookworm"
-        if os.path.isfile("/etc/os-release"):
-            with open("/etc/os-release", "r", encoding="utf-8") as f:
-                for ln in f:
-                    if ln.startswith("ID="):
-                        d_id = ln.split("=", 1)[1].strip().strip('"').lower()
-                    elif ln.startswith("VERSION_CODENAME="):
-                        cname = ln.split("=", 1)[1].strip().strip('"').lower()
-        if d_id not in ("debian", "ubuntu"):
-            d_id, cname = "debian", "bookworm"
-
-        os.makedirs("/etc/apt/keyrings", exist_ok=True)
-        gpg_p = "/etc/apt/keyrings/gpg-pub-moritzbunkus.gpg"
-        download_file_resilient("https://mkvtoolnix.download/gpg-pub-moritzbunkus.gpg", gpg_p, timeout_sec=30)
-        os.chmod(gpg_p, 0o644)
-
-        deb_arch = "arm64" if WORKER_ARCH == "arm64" else "amd64"   # stejná detekce jako zbytek workeru (audit 2.13.0)
-        with open("/etc/apt/sources.list.d/mkvtoolnix.download.list", "w", encoding="utf-8") as rf:
-            rf.write(f"deb [arch={deb_arch} signed-by={gpg_p}] https://mkvtoolnix.download/{d_id}/ {cname} main\n")
-        run_apt_nonblocking(["mkvtoolnix"], timeout_sec=180, force_upgrade=True)
-    except Exception as e:
-        log(f"[SYSTEM-BUILD] MKVToolNix repo notice: {e}")
-        run_apt_nonblocking(["mkvtoolnix"], timeout_sec=180, force_upgrade=True)
-
-
-def update_system_job_step(job_id: int, start_time: float, progress: float, step_msg: str, updating_tools: list = None, console_line: str = None):
-    if is_job_cancelled(job_id):
-        raise InterruptedError("Cancelled")
-    log(f"[SYSTEM-BUILD] ({progress:.0f}%) {step_msg}")
-    elap = int(time.time() - start_time)
-    with jobs_lock:
-        if job_id in active_jobs:
-            active_jobs[job_id]["progress"] = progress
-            active_jobs[job_id]["elapsed_sec"] = elap
-            active_jobs[job_id]["step_message"] = step_msg
-            if updating_tools is not None:
-                active_jobs[job_id]["updating_tools"] = updating_tools
-    try:
-        api_request(
-            "POST", f"{MANAGER_URL}/api/v2/binaries/build_progress",
-            json={
-                "worker_name": WORKER_NAME,
-                "job_id": job_id,
-                "status": "BUILDING",
-                "progress": progress,
-                "step_message": step_msg,
-                "updating_tools": updating_tools,
-                "console_line": console_line
-            },
-            timeout=8
-        )
-    except Exception:
-        pass
 
 
 # Podepisování HBWorker.exe probíhá výhradně na Manageru (klíč nikdy neopouští Manager).
 # Linux builder nahrává nepodepsaný build a Manager ho při uložení podepíše.
 
 
-def fetch_hbw_icon(dst_path: str) -> bool:
-    """Ikona HBW z Manageru (/static/hbw.ico) – použije se jako ikona HBWorker.exe (resource ICON)."""
+def run_job_thread(job_id, *args, **kwargs):
+    """Vlákno převodu: převod si na celou dobu zamkne nástroje, se kterými začal (2.15.0-dev.7) – když mezitím přijde
+    nová sada, doběhne s nimi ve všech krocích (HandBrakeCLI i úpravy výstupu); další převody už poběží s novou sadou."""
+    TOOLS.acquire(job_id, _tool_globals)
     try:
-        r = api_request("GET", f"{MANAGER_URL}/static/hbw.ico", timeout=15)
-        if r.status_code == 200 and len(r.content) > 1000 and r.content[:4] == b"\x00\x00\x01\x00":
-            with open(dst_path, "wb") as f:
-                f.write(r.content)
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _run_staticx(sx_bin: str, src: str, dst: str, timeout_x86: int) -> bool:
-    """staticx s pojistkou (review 2.13.0): vypršení času nebo chyba nesmí shodit celé sestavení – neúplný výstup
-    se smaže a volající použije náhradní cestu (na ARM dynamicky linkovaný nástroj, na x86 hlášení chyby).
-    Na ARM je kompresní krok staticx pomalejší, proto delší limit."""
-    tmo = timeout_x86 if WORKER_ARCH == "amd64" else timeout_x86 * 4
-    try:
-        r = subprocess.run([sx_bin, "--strip", src, dst], capture_output=True, timeout=tmo)
-        if r.returncode == 0 and os.path.isfile(dst):
-            return True
-        log(f"[SYSTEM-BUILD] staticx failed for {os.path.basename(src)} (exit {r.returncode}).")
-    except Exception as e:
-        log(f"[SYSTEM-BUILD] staticx failed for {os.path.basename(src)}: {e}")
-    try:
-        if os.path.isfile(dst):
-            os.remove(dst)
-    except Exception:
-        pass
-    return False
-
-
-def process_system_build_job_thread(job_id: int, payload: dict):
-    global force_update_check
-    t0 = time.time()
-    b_dir = os.path.join(LOCAL_TEMP_DIR, f"job_{job_id}_sysbuild")
-    raw_tgts = payload.get("target_tools") or payload.get("targets") or ["all"]
-    tgts = set(raw_tgts)
-    force_all = bool(payload.get("force_all") or (payload.get("force_rebuild") and "all" in tgts))
-    uptodate_set = set(payload.get("uptodate_tools") or [])
-
-    def _should_build_tool(t_key: str, disp_name: str) -> bool:
-        if force_all:
-            return True
-        ok = (t_key not in uptodate_set) if ("all" in tgts) else (t_key in tgts)
-        if not ok:
-            log(wc.T("w_sysbuild_tool_skip", disp_name))
-        return ok
-
-    do_7z = _should_build_tool("7z", "7-Zip")
-    do_mkv = _should_build_tool("mkvtoolnix", "MKVToolNix")
-    do_ff = _should_build_tool("ffmpeg", "FFmpeg & FFprobe")
-    do_hb = _should_build_tool("hbcli", "HandBrakeCLI")
-    # HBWorker.exe staví jen x86 worker – u sestavení pro ARM ho vůbec neřešit (ani hláškou „přeskakuji“)
-    do_launcher = (wc.normalize_cpu_arch(payload.get("build_arch") or "amd64") == "amd64") and _should_build_tool("launcher", "HBWorker.exe")
-
-    _ver_re = re.compile(r"^\d+(?:\.\d+){1,3}$")
-    def _clean_build_ver(raw, fallback, allow_latest=False):
-        s = str(raw or "").strip().lstrip("v")
-        if allow_latest and s in ("", "latest"):
-            return "latest"
-        if not s:
-            return fallback
-        if not _ver_re.match(s):
-            raise ValueError(f"Unsafe tool version string rejected: {s[:40]!r}")
-        return s
-
-    try:
-        hb_v = _clean_build_ver(payload.get("hb_version"), "1.11.2")
-        mkv_v = _clean_build_ver(payload.get("mkvtoolnix_version"), "103.0")
-        ff_v = _clean_build_ver(payload.get("ffmpeg_version"), "latest", allow_latest=True)
-        sz_v = _clean_build_ver(payload.get("sevenzip_version"), "26.06")
-    except ValueError as ve:
-        log(f"[SECURITY] {ve}")
-        try:
-            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "BUILD_INVALID_VERSION", "error_detail": str(ve), "worker_name": WORKER_NAME, "version": CURRENT_VERSION}, timeout=10)
-        except Exception:
-            pass
-        with jobs_lock:   # jinak by úloha zůstala v active_jobs a worker by ji dál hlásil jako běžící (audit 2.13.0)
-            active_jobs.pop(job_id, None)
-        return
-
-    # Pojistka (podpora ARM, 2.13.0): sestavení je pro jednu architekturu (payload["build_arch"], starší
-    # Manager ho neposílá = amd64). Nástroje jdou do sady této architektury – worker jiné architektury by
-    # sadu naplnil nástroji, které ostatní workery nespustí → odmítnout (Manager takovou stavbu nepřidělí,
-    # tohle chrání i proti staršímu Manageru).
-    b_arch = wc.normalize_cpu_arch(payload.get("build_arch") or "amd64")
-    if b_arch != WORKER_ARCH or not WORKER_LINUX_SET:
-        log(wc.T('w_sysbuild_arch_refused', WORKER_ARCH, b_arch))
-        try:
-            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": f"SYSTEM_BUILD refused: build for {b_arch}, worker architecture is {WORKER_ARCH}", "version": CURRENT_VERSION}, timeout=10)
-        except Exception:
-            pass
-        with jobs_lock:
-            active_jobs.pop(job_id, None)
-        return
-    LIN_T = WORKER_LINUX_SET          # "linux" (x86) nebo "linux_arm64" (ARM)
-    win_ok = (b_arch == "amd64")      # Windows nástroje a HBWorker.exe staví jen x86 worker
-    if not win_ok:
-        do_launcher = False
-
-    with jobs_lock:
-        prev_sb = active_jobs.get(job_id) or {}
-        active_jobs[job_id] = {
-            "progress": 1.0, "fps_current": 0.0, "fps_avg": 0.0, "speed_mbps": 0.0,
-            "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
-            "is_net_fallback": False, "net_fallback_reason": "", "v_bitrate_in_kbps": 0, "a_bitrate_in_kbps": 0,
-            "premux_applied": False, "premux_status": "",
-            "is_system_build": True,
-            "step_message": wc.T('w_initializing_build_environment'),
-            "updating_tools": None, "process": None,
-            "cancelled": bool(prev_sb.get("cancelled", False)),
-            "user_paused": bool(prev_sb.get("user_paused", False)),
-        }
-    if is_job_cancelled(job_id):
-        with jobs_lock:
-            active_jobs.pop(job_id, None)
-        return
-
-    try:
-        shutil.rmtree(b_dir, ignore_errors=True)
-        os.makedirs(b_dir, exist_ok=True)
-        build_errors = []
-
-        def _upload_or_note(os_t: str, tk_k: str, fp: str, ver_s: str) -> bool:
-            if upload_built_binary_to_manager(os_t, tk_k, fp, ver_s):
-                return True
-            build_errors.append(f"{os_t}/{tk_k} upload failed")
-            return False
-
-        req_pkgs = []
-        if do_ff or do_mkv or do_hb:
-            req_pkgs.extend(["ca-certificates", "curl", "wget", "p7zip-full", "unzip", "xz-utils"])
-        if do_mkv or do_hb:
-            req_pkgs.extend([
-                "gnupg", "patchelf", "binutils", "build-essential",
-                "python3-pip", "python3-venv", "scons"
-            ])
-        if do_launcher:
-            launcher_bins = ("x86_64-w64-mingw32-gcc", "x86_64-w64-mingw32-windres", "osslsigncode", "openssl")
-            if not all(shutil.which(b) for b in launcher_bins):
-                req_pkgs.extend(["gcc-mingw-w64-x86-64", "osslsigncode", "openssl"])
-            else:
-                log("[SYSTEM-BUILD] Preinstalled MinGW/signing tools detected for HBWorker.exe - skipping apt.")
-
-        if req_pkgs:
-            update_system_job_step(
-                job_id, t0, 4.0,
-                wc.T('w_step_1_5_installing'),
-                None
-            )
-            run_apt_nonblocking(req_pkgs, timeout_sec=300)
-
-        v_dir = "/tmp/hb_staticx_venv"
-        sx_bin = os.path.join(v_dir, "bin", "staticx")
-        if (do_mkv or do_hb) and not os.path.isfile(sx_bin):
-            # Na ARM pip staticx kompiluje ze zdrojů (trvá déle). Neúspěch ani vypršení času nesmí shodit celé
-            # sestavení – níže je náhradní cesta bez staticx (audit 2.13.0).
-            try:
-                subprocess.run(["python3", "-m", "venv", v_dir], capture_output=True, timeout=60)
-                subprocess.run([os.path.join(v_dir, "bin", "pip"), "install", "--upgrade", "pip", "wheel", "scons", "staticx"],
-                               capture_output=True, timeout=(180 if WORKER_ARCH == "amd64" else 900))
-            except Exception as sx_e:
-                log(f"[SYSTEM-BUILD] staticx install failed on {WORKER_ARCH}: {sx_e}")
-
-        if do_7z:
-            update_system_job_step(
-                job_id, t0, 12.0,
-                wc.T('w_step_2_5_downloading' if win_ok else 'w_step_2_5_downloading_arm', sz_v),
-                None
-            )
-            sz_nd = sz_v.replace(".", "")
-            sz_arch = "arm64" if WORKER_ARCH == "arm64" else "x64"
-            l_tar = os.path.join(b_dir, "7z_lin.tar.xz")
-            try:
-                download_file_resilient(f"https://github.com/ip7z/7zip/releases/download/{sz_v}/7z{sz_nd}-linux-{sz_arch}.tar.xz", l_tar, timeout_sec=90)
-                found_7zz = False
-                with tarfile.open(l_tar, "r:xz") as tf:
-                    for m in tf.getmembers():
-                        if os.path.basename(m.name) == "7zz" and m.isfile():
-                            o_7zz = os.path.join(b_dir, "7zz")
-                            with tf.extractfile(m) as sf, open(o_7zz, "wb") as df:
-                                shutil.copyfileobj(sf, df)
-                            os.chmod(o_7zz, 0o755)
-                            _upload_or_note(LIN_T, "7z", o_7zz, sz_v)
-                            found_7zz = True
-                            break
-                if not found_7zz:
-                    build_errors.append("linux/7z missing in archive")
-            except Exception as e:
-                log(f"[SYSTEM-BUILD] Linux 7-Zip warning: {e}")
-                build_errors.append(f"linux/7z: {e}")
-
-            if win_ok:
-                w_sfx = os.path.join(b_dir, f"7z{sz_nd}-x64.exe")
-                e_dir = os.path.join(b_dir, "win_7z_ext")
-                os.makedirs(e_dir, exist_ok=True)
-                sz_t = os.path.join(b_dir, "7zz") if os.path.isfile(os.path.join(b_dir, "7zz")) else "7z"
-                try:
-                    download_file_resilient(f"https://github.com/ip7z/7zip/releases/download/{sz_v}/7z{sz_nd}-x64.exe", w_sfx, timeout_sec=90)
-                    subprocess.run([sz_t, "e", "-y", w_sfx, f"-o{e_dir}", "7z.exe", "7z.dll"], capture_output=True, timeout=60)
-                    c_exe = os.path.join(e_dir, "7z.exe")
-                    c_dll = os.path.join(e_dir, "7z.dll")
-                    if os.path.isfile(c_exe) and os.path.isfile(c_dll):
-                        _upload_or_note("windows", "7z", c_exe, sz_v)
-                        _upload_or_note("windows", "7z_dll", c_dll, sz_v)
-                    else:
-                        build_errors.append("windows/7z extract missing 7z.exe or 7z.dll")
-                except Exception as e:
-                    log(f"[SYSTEM-BUILD] Windows 7z.exe + 7z.dll warning: {e}")
-                    build_errors.append(f"windows/7z: {e}")
-
-        if do_mkv:
-            update_system_job_step(
-                job_id, t0, 24.0,
-                wc.T('w_step_3_5_installing'),
-                None
-            )
-            setup_official_mkvtoolnix_apt_repo()
-            act_mkv = mkv_v
-            for tk, sp in [("mkvmerge", "/usr/bin/mkvmerge"), ("mkvpropedit", "/usr/bin/mkvpropedit")]:
-                # ARM: staticx nemá pro ARM hotový balíček (pip ho kompiluje ze zdrojů) – když selže,
-                # nahraje se běžná (dynamicky linkovaná) binárka. Worker každou binárku před použitím
-                # vyzkouší; když mu chybí knihovny, použije systémový balíček (apt). Ověřit testem na ARM.
-                if os.path.isfile(sp) and (os.path.isfile(sx_bin) or not win_ok):
-                    _, dv = test_ff_binary(sp)
-                    if dv and dv != "OK":
-                        act_mkv = dv
-                    o_sx = os.path.join(b_dir, f"{tk}_static")
-                    if os.path.isfile(sx_bin):
-                        _run_staticx(sx_bin, sp, o_sx, 120)
-                    if os.path.isfile(o_sx):
-                        os.chmod(o_sx, 0o755)
-                        _upload_or_note(LIN_T, tk, o_sx, act_mkv)
-                    elif not win_ok:
-                        log(f"[SYSTEM-BUILD] staticx not available on {WORKER_ARCH} - uploading the dynamically linked {tk} (workers test it and fall back to apt if libraries are missing).")
-                        _upload_or_note(LIN_T, tk, sp, act_mkv)
-                    else:
-                        build_errors.append(f"linux/{tk} staticx failed")
-                else:
-                    build_errors.append(f"linux/{tk} binary or staticx missing")
-
-            if win_ok:
-                win_mkv = mkv_v or act_mkv
-                update_system_job_step(
-                    job_id, t0, 34.0,
-                    wc.T('w_step_3_5_downloading', win_mkv),
-                    None
-                )
-                w_m7z = os.path.join(b_dir, "mkv_win.7z")
-                try:
-                    download_file_resilient(f"https://mkvtoolnix.download/windows/releases/{win_mkv}/mkvtoolnix-64-bit-{win_mkv}.7z", w_m7z, timeout_sec=180)
-                    ed = os.path.join(b_dir, "mkv_win_ext")
-                    os.makedirs(ed, exist_ok=True)
-                    sz_t = os.path.join(b_dir, "7zz") if os.path.isfile(os.path.join(b_dir, "7zz")) else "7z"
-                    subprocess.run([sz_t, "e", "-y", w_m7z, f"-o{ed}", "*/mkvmerge.exe", "*/mkvpropedit.exe", "mkvmerge.exe", "mkvpropedit.exe"], capture_output=True, timeout=90)
-                    for en, tk in [("mkvmerge.exe", "mkvmerge"), ("mkvpropedit.exe", "mkvpropedit")]:
-                        cp = os.path.join(ed, en)
-                        if os.path.isfile(cp):
-                            _upload_or_note("windows", tk, cp, win_mkv)
-                        else:
-                            build_errors.append(f"windows/{tk} missing in archive")
-                except Exception as e:
-                    log(f"[SYSTEM-BUILD] Windows MKVToolNix v{win_mkv} warning: {e}")
-                    build_errors.append(f"windows/mkvtoolnix: {e}")
-
-        if do_ff:
-            update_system_job_step(
-                job_id, t0, 45.0,
-                wc.T('w_step_4_5_downloading'),
-                None
-            )
-            ff_rel_ver, ff_lin_url, ff_win_url = resolve_stable_ffmpeg_urls()
-            if not win_ok:
-                # ARM: stejná větev FFmpeg, archiv pro 64bitový ARM (BtbN cíl "linuxarm64")
-                ff_lin_url = btbn_arm64_url(ff_lin_url)
-            log(f"[SYSTEM-BUILD] FFmpeg source: v{ff_rel_ver or 'master'} -> {ff_lin_url}")
-            det_ff = ff_rel_ver or ff_v
-            l_ftar = os.path.join(b_dir, "ffmpeg_linux.tar.xz")
-            try:
-                download_file_resilient(ff_lin_url, l_ftar, timeout_sec=180)
-                lin_ff_seen = set()
-                with tarfile.open(l_ftar, "r:xz") as tf:
-                    for m in tf.getmembers():
-                        m_br = re.search(r"ffmpeg-n(\d+\.\d+)", m.name)
-                        if m_br and not ff_rel_ver:
-                            det_ff = m_br.group(1)
-                        bn = os.path.basename(m.name)
-                        if bn in ("ffmpeg", "ffprobe") and m.isfile():
-                            ep = os.path.join(b_dir, f"{bn}_lin")
-                            with tf.extractfile(m) as sf, open(ep, "wb") as df:
-                                shutil.copyfileobj(sf, df)
-                            os.chmod(ep, 0o755)
-                            _, dfv = test_ff_binary(ep)
-                            if dfv and dfv != "OK" and not ff_rel_ver:
-                                det_ff = _normalize_ffmpeg_version(dfv)
-                            _upload_or_note(LIN_T, bn, ep, det_ff)
-                            lin_ff_seen.add(bn)
-                for req_b in ("ffmpeg", "ffprobe"):
-                    if req_b not in lin_ff_seen:
-                        build_errors.append(f"linux/{req_b} missing in archive")
-            except Exception as e:
-                log(f"[SYSTEM-BUILD] Linux FFmpeg stable v{det_ff} warning: {e}")
-                build_errors.append(f"linux/ffmpeg: {e}")
-
-            if win_ok:
-                update_system_job_step(
-                    job_id, t0, 55.0,
-                    wc.T('w_step_4_5_downloading_2'),
-                    None
-                )
-                w_fzip = os.path.join(b_dir, "ff_win.zip")
-                try:
-                    download_file_resilient(ff_win_url, w_fzip, timeout_sec=180)
-                    win_ff_seen = set()
-                    with zipfile.ZipFile(w_fzip, "r") as zf:
-                        for nm in zf.namelist():
-                            m_br = re.search(r"ffmpeg-n(\d+\.\d+)", nm)
-                            if m_br and not ff_rel_ver and not det_ff:
-                                det_ff = m_br.group(1)
-                            bn = os.path.basename(nm).lower()
-                            if bn in ("ffmpeg.exe", "ffprobe.exe"):
-                                tk = "ffmpeg" if bn == "ffmpeg.exe" else "ffprobe"
-                                oe = os.path.join(b_dir, bn)
-                                with zf.open(nm) as zin, open(oe, "wb") as fout:
-                                    shutil.copyfileobj(zin, fout)
-                                _upload_or_note("windows", tk, oe, det_ff)
-                                win_ff_seen.add(tk)
-                    for req_b in ("ffmpeg", "ffprobe"):
-                        if req_b not in win_ff_seen:
-                            build_errors.append(f"windows/{req_b} missing in archive")
-                except Exception as e:
-                    log(f"[SYSTEM-BUILD] Windows FFmpeg stable v{det_ff} warning: {e}")
-                    build_errors.append(f"windows/ffmpeg: {e}")
-
-        if do_hb:
-            if win_ok:
-                update_system_job_step(
-                    job_id, t0, 62.0,
-                    wc.T('w_step_5_5_downloading', hb_v),
-                    None
-                )
-                w_hzip = os.path.join(b_dir, "hb_win.zip")
-                try:
-                    download_file_resilient(f"https://github.com/HandBrake/HandBrake/releases/download/{hb_v}/HandBrakeCLI-{hb_v}-win-x86_64.zip", w_hzip, timeout_sec=180)
-                    found_whb = False
-                    with zipfile.ZipFile(w_hzip, "r") as zf:
-                        for nm in zf.namelist():
-                            if nm.lower().endswith("handbrakecli.exe"):
-                                oe = os.path.join(b_dir, "HandBrakeCLI.exe")
-                                with zf.open(nm) as zin, open(oe, "wb") as fout:
-                                    shutil.copyfileobj(zin, fout)
-                                _upload_or_note("windows", "hbcli", oe, hb_v)
-                                found_whb = True
-                                break
-                    if not found_whb:
-                        build_errors.append("windows/hbcli missing in zip")
-                except Exception as e:
-                    log(f"[SYSTEM-BUILD] Windows HandBrakeCLI warning: {e}")
-                    build_errors.append(f"windows/hbcli: {e}")
-
-            update_system_job_step(
-                job_id, t0, 68.0,
-                wc.T('w_step_5_5_installing', hb_v),
-                None
-            )
-            run_apt_nonblocking([
-                "autoconf", "automake", "cmake", "git", "libass-dev", "libbz2-dev",
-                "libfontconfig-dev", "libfreetype-dev", "libfribidi-dev", "libharfbuzz-dev",
-                "libjansson-dev", "liblzma-dev", "libmp3lame-dev", "libnuma-dev",
-                "libogg-dev", "libopus-dev", "libsamplerate0-dev", "libspeex-dev",
-                "libtheora-dev", "libtool", "libtool-bin", "libturbojpeg0-dev",
-                "libvorbis-dev", "libx264-dev", "libxml2-dev", "libvpx-dev",
-                "m4", "make", "meson", "nasm", "ninja-build", "patch", "pkg-config", "zlib1g-dev"
-            ], timeout_sec=600)
-
-            hb_sdir = os.path.join(b_dir, "HandBrake")
-            update_system_job_step(
-                job_id, t0, 73.0,
-                wc.T('w_step_5_5_cloning', hb_v),
-                None
-            )
-            cl_res = subprocess.run(["git", "clone", "--depth", "1", "--branch", hb_v, "https://github.com/HandBrake/HandBrake.git", hb_sdir], capture_output=True, text=True, timeout=300)
-            if cl_res.returncode != 0 or not os.path.isdir(hb_sdir):
-                raise RuntimeError(f"git clone HandBrake {hb_v} failed (rc={cl_res.returncode}): {(cl_res.stderr or '')[-160:]}")
-
-            c_cnt = get_effective_cpu_cores()
-            update_system_job_step(
-                job_id, t0, 76.0,
-                wc.T('w_step_5_5_compiling', hb_v, c_cnt),
-                None
-            )
-            c_cmd = ["./configure", "--disable-gtk", "--enable-x265", "--enable-numa", f"--launch-jobs={c_cnt}", "--launch"]
-            p_hb = subprocess.Popen(c_cmd, cwd=hb_sdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-            with jobs_lock:
-                if job_id in active_jobs:
-                    active_jobs[job_id]["process"] = p_hb
-
-            ls_t = time.time()
-            c_prog = 76.0
-            last_ln = ""
-            for raw_ln in p_hb.stdout:
-                if not is_running or is_job_cancelled(job_id):
-                    wc.kill_process_tree(p_hb)
-                    raise InterruptedError("Cancelled")
-                cl = raw_ln.strip()
-                if cl:
-                    last_ln = cl[:140]
-                if time.time() - ls_t > 5.0:
-                    if check_job_status(job_id) in ["CANCELLED", "REVOKED"]:
-                        wc.kill_process_tree(p_hb)
-                        raise InterruptedError("Cancelled")
-                    c_prog = min(94.0, c_prog + 1.5)
-                    update_system_job_step(
-                        job_id, t0, c_prog,
-                        wc.T('w_step_5_5_compiling_2', hb_v, f'{c_prog:.0f}'),
-                        None,
-                        console_line=last_ln
-                    )
-                    ls_t = time.time()
-
-            p_hb.wait()
-            b_hb = os.path.join(hb_sdir, "build", "HandBrakeCLI")
-            if not os.path.isfile(b_hb):
-                raise RuntimeError(f"Compilation of HandBrakeCLI v{hb_v} failed.")
-
-            update_system_job_step(
-                job_id, t0, 96.0,
-                wc.T('w_step_5_5_packing', hb_v),
-                None
-            )
-            o_shb = os.path.join(b_dir, "HandBrakeCLI_static")
-            if os.path.isfile(sx_bin):   # na ARM se staticx nemusí podařit nainstalovat (viz MKVToolNix výše)
-                _run_staticx(sx_bin, b_hb, o_shb, 180)
-            elif not win_ok:
-                log(f"[SYSTEM-BUILD] staticx not available on {WORKER_ARCH} - uploading the dynamically linked HandBrakeCLI.")
-            f_hb = o_shb if os.path.isfile(o_shb) else b_hb
-            os.chmod(f_hb, 0o755)
-            _upload_or_note(LIN_T, "hbcli", f_hb, hb_v)
-
-        if do_launcher:
-            try:
-                import launcher_builder as lb
-                ico_src = os.path.join(b_dir, "hbw.ico")
-                has_ico = fetch_hbw_icon(ico_src)
-                final_exe = os.path.join(b_dir, "HBWorker_final.exe")
-                if lb.compile_hbworker_exe(
-                    final_exe,
-                    icon_src_path=ico_src if has_ico else "",
-                    build_dir=os.path.join(b_dir, "launcher_build"),
-                    product_version=CURRENT_VERSION,
-                    log_fn=log,
-                ):
-                    _upload_or_note("windows", "launcher", final_exe, CURRENT_VERSION)
-                else:
-                    build_errors.append("windows/launcher compile failed")
-            except Exception as e:
-                log(f"[SYSTEM-BUILD] Windows HBWorker.exe launcher warning: {e}")
-                build_errors.append(f"windows/launcher: {e}")
-
-        if build_errors:
-            raise RuntimeError("System build incomplete: " + "; ".join(build_errors[:6]))
-
-        update_system_job_step(
-            job_id, t0, 99.0,
-            wc.T('w_synchronizing_new_binaries_bin'),
-            []
-        )
-        with jobs_lock:
-            has_compute = any(not v.get("is_system_build") for v in active_jobs.values())
-        sync_and_resolve_hb_binary(allow_hb_update=not has_compute)
-        collect_diagnostics()
-
-        dur = int(round(time.time() - t0))
-        api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/complete", json={"version": CURRENT_VERSION, "duration_sec": dur}, timeout=10)
-        log(wc.T('w_system_build_system_job', job_id, dur))
-
-    except InterruptedError:
-        log(wc.T('w_system_build_system_job_2', job_id))
-    except Exception as e:
-        log(wc.T('w_system_build_critical_error', job_id, e))
-        try:
-            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "version": CURRENT_VERSION}, timeout=10)
-        except Exception:
-            pass
+        return process_job_thread(job_id, *args, **kwargs)
     finally:
-        shutil.rmtree(b_dir, ignore_errors=True)
-        shutil.rmtree("/tmp/hb_staticx_venv", ignore_errors=True)
-        try:
-            subprocess.run(["apt-get", "clean"], capture_output=True, timeout=30)
-            shutil.rmtree("/var/lib/apt/lists", ignore_errors=True)
-            os.makedirs("/var/lib/apt/lists/partial", exist_ok=True)
-        except Exception:
-            pass
-        with jobs_lock:
-            active_jobs.pop(job_id, None)
-        force_update_check = True
+        TOOLS.release(job_id)
 
 
 def process_job_thread(
@@ -2864,6 +2054,7 @@ def process_job_thread(
     burn_in_mode="separate", dts_hd_mode="keep_both"
 ):
     global is_running, force_update_check
+    jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
     hb_p = None
     t0 = time.time()
     keep_temp_for_disk_hold = False
@@ -2884,7 +2075,7 @@ def process_job_thread(
             "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
             "is_net_fallback": False, "net_fallback_reason": "", "v_bitrate_in_kbps": 0, "a_bitrate_in_kbps": 0,
             "premux_applied": False, "premux_status": "", "step_message": None,
-            "updating_tools": None, "process": None,
+            "process": None,
             "cancelled": bool(prev_jd.get("cancelled", False)),
             "user_paused": bool(prev_jd.get("user_paused", False)),
         }
@@ -2900,6 +2091,7 @@ def process_job_thread(
     pm_done = False
     pm_stat = ""
     use_relay_mode = False
+    shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
 
     def _check_cancel(remote_check: bool) -> bool:
         if not is_running or is_job_cancelled(job_id):
@@ -2968,7 +2160,7 @@ def process_job_thread(
                 return
 
         src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
-            orig_s, job_node, HANDBRAKE_CLI, root_item=it, ffprobe_bin=FFPROBE_CLI, sevenzip_bin=SEVENZIP_CLI
+            orig_s, job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
         )
         phys_sz = wc.get_file_size(orig_s)
         job_dur_s = wc.extract_job_duration_seconds(job_node, it)
@@ -3069,9 +2261,12 @@ def process_job_thread(
                 log(wc.T('w_id_premux_skip_partial_audio', job_id))
 
             is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
+            # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
+            shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
             sp_plan = wc.evaluate_disk_space_strategy(
                 LOCAL_TEMP_DIR, out_r, phys_sz, src_sz, is_4k_job,
-                use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode
+                use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
+                staging_shared=shared_hint
             )
 
             if sp_plan["premux_skip_reason"]:
@@ -3116,7 +2311,7 @@ def process_job_thread(
                             orig_s = pm_p
                             src_sz = wc.get_file_size(orig_s)
                             phys_sz = src_sz
-                            vp, ap = wc.probe_media_bitrates(orig_s, ffprobe_bin=FFPROBE_CLI)
+                            vp, ap = wc.probe_media_bitrates(orig_s, ffprobe_bin=jt.get("ffprobe"))
                             if vp > 0:
                                 v_in = vp
                             if ap > 0:
@@ -3149,10 +2344,6 @@ def process_job_thread(
             os.makedirs(os.path.dirname(w_dest), exist_ok=True)
 
             if do_stg:
-                s_dir = os.path.join(j_tmp, "SOURCE")
-                os.makedirs(s_dir, exist_ok=True)
-                s_base = os.path.basename(orig_s.rstrip("\\/")) or "SOURCE"
-                s_src = os.path.join(s_dir, s_base)
                 try:
                     api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/staging", timeout=5)
                 except Exception:
@@ -3170,18 +2361,63 @@ def process_job_thread(
                             active_jobs[job_id]["transferred_bytes"] = copied_b
                             active_jobs[job_id]["src_size_bytes"] = phys_sz
                             active_jobs[job_id]["elapsed_sec"] = elap_s
+                            active_jobs[job_id]["step_message"] = ""
                     if int(prog) >= last_stg_log[1] + 5 and now_t - last_stg_log[0] > 5.0:
                         log(wc.T('w_staging_job_mb_s_2', job_id, f'{prog:.1f}', f'{spd:.1f}'))
                         last_stg_log[0] = now_t
                         last_stg_log[1] = int(prog)
 
-                wc.copy_path_with_progress(orig_s, s_src, phys_sz, _check_cancel, _on_stg_prog)
-                orig_s = s_src
-                if orig_s.lower().endswith(".iso"):
-                    nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=SEVENZIP_CLI)
+                def _on_stg_wait(prog, spd, copied_b, now_t, owner_id):
+                    # Úloha čeká na kopii jiné úlohy (D-1): karta ukáže stejný průběh a štítek „Sdílená kopie (ID …)“
+                    with jobs_lock:
+                        if job_id in active_jobs:
+                            active_jobs[job_id]["progress"] = prog
+                            active_jobs[job_id]["fps_current"] = 0.0
+                            active_jobs[job_id]["fps_avg"] = 0.0
+                            active_jobs[job_id]["speed_mbps"] = round(spd, 2)
+                            active_jobs[job_id]["transferred_bytes"] = copied_b
+                            active_jobs[job_id]["src_size_bytes"] = phys_sz
+                            active_jobs[job_id]["step_message"] = wc.T('w_shared_source_step', owner_id)
+
+                stg_plan_box = [None]
+
+                def _stg_space_ok():
+                    stg_plan_box[0] = wc.evaluate_disk_space_strategy(
+                        LOCAL_TEMP_DIR, out_r, phys_sz, src_sz, is_4k_job,
+                        use_local_write, True, False, is_disc, s_low.endswith(".iso"), use_relay_mode
+                    )
+                    return bool(stg_plan_box[0]["allow_staging"])
+
+                def _stg_log(ev, other_id):
+                    if ev in ("wait", "ready", "takeover"):
+                        log(wc.T('w_id_shared_source_' + ev, job_id, other_id))
+
+                s_src, sh_e = wc.stage_source_shared(
+                    orig_s, phys_sz, job_id, LOCAL_TEMP_DIR, _check_cancel, _on_stg_prog, _on_stg_wait,
+                    space_ok_fn=_stg_space_ok, log_fn=_stg_log, space_checked=not shared_hint
+                )
+                if sh_e is not None:
+                    shared_src_e = sh_e
+                if not s_src:
+                    # kopírování převzala tato úloha, ale na disku není místo → zdroj čte ze sdílené složky
+                    pl = stg_plan_box[0] or {}
+                    log(wc.T('w_id_shared_source_no_space', job_id))
+                    if pl.get("staging_skip_reason"):
+                        log(f"ID {job_id}: {pl['staging_skip_reason']}")
+                    fb_net = True
+                    fb_reason = pl.get("net_fallback_reason", "")
+                    with jobs_lock:
+                        if job_id in active_jobs:
+                            active_jobs[job_id]["is_net_fallback"] = True
+                            active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                            active_jobs[job_id]["step_message"] = ""
+                else:
+                    orig_s = s_src
+                if s_src and orig_s.lower().endswith(".iso"):
+                    nv_b = wc.inspect_bluray_iso_playlist_bytes(orig_s, mpls_n, min_valid_bytes=5 * 1024 * 1024, sevenzip_bin=jt.get("7z"))
                     if nv_b >= 5 * 1024 * 1024:
                         src_sz = nv_b
-                    _, v_p2, a_p2, _ = wc.probe_source_size_and_bitrates(orig_s, job_node, HANDBRAKE_CLI, root_item=it, ffprobe_bin=FFPROBE_CLI, sevenzip_bin=SEVENZIP_CLI)
+                    _, v_p2, a_p2, _ = wc.probe_source_size_and_bitrates(orig_s, job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z"))
                     if v_p2 > 0:
                         v_in = v_p2
                     if a_p2 > 0:
@@ -3210,12 +2446,12 @@ def process_job_thread(
                 pass
 
             lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
-                orig_s, job_node, ffprobe_bin=FFPROBE_CLI, root_item=it,
-                lpcm_passthru=(lpcm_passthru and w_dest.lower().endswith(".mkv")), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
+                orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
+                lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
             )
             skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
             if lpcm_tr:
-                log(wc.T('w_id_detected_lpcm_pcm_2', job_id, len(lpcm_tr)))
+                log(wc.T('w_id_ffmpeg_audio_tracks', job_id, *wc.ffmpeg_audio_track_counts(lpcm_tr)))
 
             eff_cores = get_effective_cpu_cores()
             hyb = wc.detect_cpu_topology()
@@ -3230,97 +2466,156 @@ def process_job_thread(
                 is_eco_start = (eff_pm == "ECO")
                 eco_t_start = max(1, eff_cores - 2)
             cmd = wc.build_hb_cmd_from_windows_json(
-                HANDBRAKE_CLI, job_node, orig_s, w_dest,
+                jt.get("hbcli"), job_node, orig_s, w_dest,
                 auto_extract_forced_subs, skip_a, root_item=it,
                 eco_mode=is_eco_start, eco_threads=eco_t_start,
                 burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
             )
+            # Dekódování na grafice (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování (A) → obezlička B
+            # (HandBrake běží ze složky úlohy s odkazem „0“ na grafiku Intel; ODSTRANIT s opravou HandBrake), jinak / když na
+            # tomto workeru dekódování na grafice dřív selhalo (C) dekóduje procesor, kodér grafiky zůstává
+            hb_ver_job = test_hb_binary(jt.get("hbcli"))[1] if jt.get("hbcli") else ""
+            cmd, hwd = wc.plan_hw_decode(cmd, hb_ver_job, gpu_probe, qsv_dir_fn=lambda: wc.hb_qsv_device_dir(j_tmp))
+            if hwd["skipped"]:
+                log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
+            elif hwd["workaround"]:
+                log(wc.T('w_id_hwdec_workaround', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"]), hb_ver_job))
             log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
 
-            hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace')
-            with jobs_lock:
-                if job_id not in active_jobs or active_jobs[job_id].get("cancelled"):
-                    wc.kill_process_tree(hb_p)
-                    raise InterruptedError("Cancelled")
-                active_jobs[job_id]["process"] = hb_p
+            for _hd_try in (0, 1):
+                # env: složky s knihovnami ovladače NVIDIA mimo standardní místa (WSL 2 aj.) – jinak je HandBrakeCLI nenačte (2.15.0-dev.11)
+                # cwd: obezlička B – složka s odkazem „0“ na grafiku Intel (jen HandBrake 1.11 + Quick Sync dekódování)
+                hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace',
+                                        env=wc.hb_subprocess_env(), cwd=hwd.get("cwd") or None)
+                with jobs_lock:
+                    if job_id not in active_jobs or active_jobs[job_id].get("cancelled"):
+                        wc.kill_process_tree(hb_p)
+                        raise InterruptedError("Cancelled")
+                    active_jobs[job_id]["process"] = hb_p
 
-            apply_linux_power_mode(current_power_mode)
+                apply_linux_power_mode(current_power_mode)
 
-            p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
-            l_chk, l_log, l_pwr = 0.0, 0.0, time.time()
-            l_pct = -1
-            hb_tail = []
-            e_t0 = time.time()
-            pause_guard_state = {"suspended": False, "reason": ""}
-            write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
-
-            def _set_step_msg(msg_txt: str):
+                p_re = re.compile(r"Encoding: task \d+ of \d+, (\d+\.\d+) % \((.*?)\)")
+                l_chk, l_log, l_pwr = 0.0, 0.0, time.time()
+                l_pct = -1
+                hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
+                hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
                 with jobs_lock:
                     if job_id in active_jobs:
-                        active_jobs[job_id]["step_message"] = msg_txt
+                        active_jobs[job_id]["hb_task"] = {}
+                e_t0 = time.time()
+                pause_guard_state = {"suspended": False, "reason": ""}
+                write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
 
-            for ln in hb_p.stdout:
-                if _check_cancel(False):
-                    wc.kill_process_tree(hb_p)
-                    break
-                cln = ln.strip()
-                if cln:
-                    hb_tail.append(cln)
-                    if len(hb_tail) > 15:
-                        hb_tail.pop(0)
-
-                m = p_re.search(ln)
-                ct = time.time()
-                if ct - l_pwr >= 5.0:
-                    apply_linux_power_mode(current_power_mode)
-                    l_pwr = ct
-
-                if m:
-                    prog = float(m.group(1))
-                    st_s = m.group(2)
-                    fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
-                    em = re.search(r"ETA ([\w\d]+)", st_s)
-                    f_cur = float(fm.group(1)) if fm else 0.0
-                    f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
-                    eta_s = wc.parse_hb_eta_to_seconds(em.group(1) if em else "")
-                    elap = ct - e_t0
-
+                def _set_step_msg(msg_txt: str):
                     with jobs_lock:
                         if job_id in active_jobs:
-                            active_jobs[job_id]["progress"] = prog
-                            active_jobs[job_id]["fps_current"] = f_cur
-                            active_jobs[job_id]["fps_avg"] = f_avg
-                            active_jobs[job_id]["speed_mbps"] = 0.0
-                            active_jobs[job_id]["elapsed_sec"] = int(elap)
-                            active_jobs[job_id]["eta_sec"] = eta_s
-                            active_jobs[job_id]["transferred_bytes"] = 0
-                            active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
-                            active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                            active_jobs[job_id]["step_message"] = msg_txt
 
-                    cur_int_pct = int(prog)
-                    if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
-                        log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
-                        l_log = ct
-                        l_pct = cur_int_pct
-
-                if is_job_user_paused(job_id) or (ct - l_chk > 3.0):
-                    if _check_cancel(True):
+                for ln in hb_p.stdout:
+                    if _check_cancel(False):
                         wc.kill_process_tree(hb_p)
                         break
-                    wc.check_live_pause_and_disk_guard(
-                        hb_p, write_dir_to_watch, pause_guard_state,
-                        _check_cancel, lambda: is_job_user_paused(job_id),
-                        log_fn=log, status_cb=_set_step_msg
-                    )
-                    l_chk = time.time()
+                    hbo.feed(ln)
+                    if hbt.feed(ln):
+                        # jiný krok HandBrake (2.15.0-dev.17): Manager ukáže který, do logu jeden řádek
+                        hb_task = hbt.info()
+                        l_pct = -1               # log postupu hned i v dalším kroku (procenta začínají od nuly)
+                        with jobs_lock:
+                            if job_id in active_jobs:
+                                active_jobs[job_id]["hb_task"] = hb_task
+                        if hb_task:
+                            log(wc.T('w_job_hb_step', job_id, wc.hb_task_label(hb_task)))
 
-            hb_p.wait()
+                    m = p_re.search(ln)
+                    ct = time.time()
+                    if ct - l_pwr >= 5.0:
+                        apply_linux_power_mode(current_power_mode)
+                        l_pwr = ct
 
-            if _check_cancel(True):
-                raise InterruptedError("Cancelled")
+                    if not m and hbt.seek and "Searching for start time" in ln:
+                        # hledání začátku úseku (2.15.0-dev.17): jeho postup místo zamrzlých 0 %
+                        with jobs_lock:
+                            if job_id in active_jobs:
+                                active_jobs[job_id]["progress"] = hbt.pct
+                                active_jobs[job_id]["fps_current"] = 0.0
+                                active_jobs[job_id]["elapsed_sec"] = int(ct - e_t0)
+                                active_jobs[job_id]["eta_sec"] = wc.parse_hb_eta_to_seconds(hbt.eta)
+
+                    if m:
+                        prog = float(m.group(1))
+                        st_s = m.group(2)
+                        fm = re.search(r"([\d\.]+)\s*fps(?:,\s*avg\s*([\d\.]+)\s*fps)?", st_s)
+                        em = re.search(r"ETA ([\w\d]+)", st_s)
+                        f_cur = float(fm.group(1)) if fm else 0.0
+                        f_avg = float(fm.group(2)) if (fm and fm.group(2)) else f_cur
+                        eta_s = wc.parse_hb_eta_to_seconds(em.group(1) if em else "")
+                        elap = ct - e_t0
+
+                        with jobs_lock:
+                            if job_id in active_jobs:
+                                active_jobs[job_id]["progress"] = prog
+                                active_jobs[job_id]["fps_current"] = f_cur
+                                active_jobs[job_id]["fps_avg"] = f_avg
+                                active_jobs[job_id]["speed_mbps"] = 0.0
+                                active_jobs[job_id]["elapsed_sec"] = int(elap)
+                                active_jobs[job_id]["eta_sec"] = eta_s
+                                active_jobs[job_id]["transferred_bytes"] = 0
+                                active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
+                                active_jobs[job_id]["net_fallback_reason"] = fb_reason
+
+                        cur_int_pct = int(prog)
+                        if (cur_int_pct > l_pct and ct - l_log >= 20.0) or (ct - l_log >= 300.0):
+                            log(wc.T('w_job_progress_fps_avg', job_id, f'{prog:.1f}', f'{f_cur:.1f}', f'{f_avg:.1f}'))
+                            l_log = ct
+                            l_pct = cur_int_pct
+
+                    if is_job_user_paused(job_id) or (ct - l_chk > 3.0):
+                        if _check_cancel(True):
+                            wc.kill_process_tree(hb_p)
+                            break
+                        wc.check_live_pause_and_disk_guard(
+                            hb_p, write_dir_to_watch, pause_guard_state,
+                            _check_cancel, lambda: is_job_user_paused(job_id),
+                            log_fn=log, status_cb=_set_step_msg
+                        )
+                        l_chk = time.time()
+
+                hb_p.wait()
+
+                if _check_cancel(True):
+                    raise InterruptedError("Cancelled")
+
+                # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned znovu
+                # s dekódováním na procesoru; worker si to pamatuje (do nového testu grafiky), kodér se neblokuje
+                if (_hd_try == 0 and hb_p.returncode != 0 and is_running and hwd["used"]
+                        and hbo.hw_decode_start_failure()):
+                    log(wc.T('w_id_hwdec_retry_cpu', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
+                    if hbo.errors:
+                        log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
+                    if gpu_probe is not None:
+                        gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                    cmd = wc.hb_cmd_without_hw_decode(cmd)
+                    hwd = dict(hwd, used=False, retried=True, cwd="")
+                    try:
+                        if os.path.isfile(w_dest):
+                            os.remove(w_dest)
+                    except Exception:
+                        pass
+                    with jobs_lock:
+                        if job_id in active_jobs:
+                            active_jobs[job_id]["progress"] = 0.0
+                    log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
+                    continue
+                if (_hd_try == 1 and hb_p.returncode != 0 and is_running and hbo.max_pct <= 0.0
+                        and gpu_probe is not None):
+                    # ani s procesorem se převod nerozběhl → příčina není v dekódování, paměť zrušit
+                    gpu_probe.clear_hwdec_failure(hwd["vendor"])
+                    log(wc.T('w_id_hwdec_retry_failed', job_id))
+                break
 
             if hb_p.returncode != 0 and is_running:
-                hb_err_msg = f"HandBrake failed (code {hb_p.returncode}). Log: {' | '.join(hb_tail[-6:])}"
+                hb_err_msg = hbo.failure_message(hb_p.returncode)
                 if pm_done and _pm_try == 0:
                     log(wc.T('w_id_premux_audit_fallback', job_id, hb_err_msg))
                     continue
@@ -3339,6 +2634,8 @@ def process_job_thread(
             if not lpcm_tr:
                 if not use_relay_mode:
                     shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
+                shared_src_e = None
                 pm_tmp_f = os.path.join(j_tmp, "premux_source.mkv")
                 if os.path.isfile(pm_tmp_f) and os.path.abspath(pm_tmp_f) != os.path.abspath(w_dest):
                     try:
@@ -3346,19 +2643,16 @@ def process_job_thread(
                     except Exception:
                         pass
 
-            sync_and_resolve_hb_binary(allow_hb_update=False)
-
             s_rem, s_stat, lpcm_c = 0, "OK", 0
-            ff_p = FFMPEG_CLI or shutil.which("ffmpeg")
-            fp_p = FFPROBE_CLI or shutil.which("ffprobe")
+            ff_p, fp_p = jt.get("ffmpeg"), jt.get("ffprobe")
 
-            if ff_p and fp_p and w_dest.lower().endswith(".mkv"):
+            if ff_p and fp_p and wc.output_is_mkv(w_dest):
                 try:
                     do_cln = auto_clean_empty_subs or auto_extract_forced_subs
                     m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
 
                     if to_rem or n_ass or (lpcm_tr and os.path.exists(orig_s)):
-                        log(wc.T('w_id_post_processing_removing', job_id, len(to_rem), len(lpcm_tr)))
+                        log(wc.T('w_id_post_processing_ffmpeg', job_id, len(to_rem), *wc.ffmpeg_audio_track_counts(lpcm_tr)))
                         t_mkv = wc.choose_safe_postproc_temp_mkv(w_dest, orig_d if not use_relay_mode else "")
                         f_cmd = wc.build_postproc_ffmpeg_cmd(ff_p, fp_p, w_dest, orig_s, t_mkv, lpcm_tr, m_list, to_rem, convert_ass)
                         def _reg_pp(p, _jid=job_id):
@@ -3381,7 +2675,7 @@ def process_job_thread(
                                 w_dest = t_mkv
                                 use_local_write = False
                             s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
-                            lpcm_c = len(lpcm_tr)
+                            lpcm_c = wc.ffmpeg_audio_track_counts(lpcm_tr)[0]   # štítek „LPCM 1:1“ jen pro LPCM/PCM, ne jádro DTS
                         else:
                             try:
                                 if os.path.exists(t_mkv):
@@ -3401,11 +2695,12 @@ def process_job_thread(
                 except Exception:
                     pass
 
-            wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=MKVPROPEDIT_CLI)
+            wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
 
             audit_ok, audit_detail = wc.verify_output_stream_contract(
-                w_dest, job_node, root_item=it, ffprobe_bin=FFPROBE_CLI, auto_clean_empty_subs=auto_clean_empty_subs,
-                burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done
+                w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
+                burn_in_respected=(burn_in_mode == "respect"), dts_hd_mode=dts_hd_mode, premux_used=pm_done,
+                lpcm_tracks=lpcm_tr
             )
             if not audit_ok:
                 encode_completed_ok = False
@@ -3423,14 +2718,16 @@ def process_job_thread(
 
         if encode_completed_ok and is_running:
             shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+            wc.SHARED_SOURCES.release(shared_src_e, job_id)
+            shared_src_e = None
 
             m_stats_ok = False
             if write_mkv_stats:
-                m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=MKVPROPEDIT_CLI)
+                m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                 if m_stats_ok:
                     log(wc.T('w_id_mkv_track_statistics', job_id))
 
-            v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=FFPROBE_CLI)
+            v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
             o_sz = wc.get_file_size(w_dest)
             dur = time.time() - t0
 
@@ -3658,11 +2955,12 @@ def process_job_thread(
             else:
                 log(wc.T('w_critical_error_job', job_id, e))
                 try:
-                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": str(e)[-250:], "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                 except Exception:
                     pass
     finally:
         try:
+            wc.SHARED_SOURCES.release(shared_src_e, job_id)      # sdílenou kopii zdroje pustit vždy (i při chybě a zrušení)
             wc.clear_pending_audio_titles(w_dest)
             if not keep_temp_for_disk_hold:
                 try:
@@ -3683,78 +2981,6 @@ def process_job_thread(
 
 
 _held_restored_once = False
-_storage_migrated_once = False
-
-
-def migrate_legacy_worker_storage():
-    """Jednorázová migrace starých úložišť (/app/workers/bin, /temp, /app/workers/HB_Temp) do /data a jejich vyčištění."""
-    global _storage_migrated_once
-    if _storage_migrated_once:
-        return
-    _storage_migrated_once = True
-
-    # 1. Migrace binárek a markerů z /app/workers/bin -> /data/binaries
-    try:
-        if os.path.isdir(LEGACY_BIN_DIR) and os.path.abspath(LEGACY_BIN_DIR) != os.path.abspath(BIN_DIR):
-            os.makedirs(BIN_DIR, exist_ok=True)
-            for fn in os.listdir(LEGACY_BIN_DIR):
-                src_p = os.path.join(LEGACY_BIN_DIR, fn)
-                dst_p = os.path.join(BIN_DIR, fn)
-                try:
-                    if os.path.isfile(src_p):
-                        if not os.path.isfile(dst_p) or os.path.getsize(dst_p) == 0:
-                            shutil.move(src_p, dst_p)
-                        else:
-                            os.remove(src_p)
-                    elif os.path.isdir(src_p):
-                        shutil.rmtree(src_p, ignore_errors=True)
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-    # 2. Migrace platných držených úloh ze starého /temp a /app/workers/HB_Temp -> LOCAL_TEMP_DIR (/data/temp) a kompletní úklid
-    os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
-    act_tmp_abs = os.path.abspath(LOCAL_TEMP_DIR)
-    for leg_dir in ("/temp", LEGACY_APP_TEMP_DIR):
-        if not leg_dir or not os.path.isdir(leg_dir):
-            continue
-        if os.path.abspath(leg_dir) == act_tmp_abs or wc.path_is_within(leg_dir, LOCAL_TEMP_DIR):
-            continue
-        if leg_dir == "/temp" and _is_custom_temp_mount():
-            continue          # vlastní připojená složka /temp (může v ní mít uživatel cokoli) se nikdy nemaže
-        try:
-            for fn in os.listdir(leg_dir):
-                src_p = os.path.join(leg_dir, fn)
-                try:
-                    if os.path.isdir(src_p) and fn.startswith("job_"):
-                        meta_p = os.path.join(src_p, "held_job_meta.json")
-                        migrated = False
-                        if os.path.isfile(meta_p):
-                            with open(meta_p, "r", encoding="utf-8") as f:
-                                m = json.load(f)
-                            old_w_dest = m.get("w_dest", "")
-                            cand_w_dest = old_w_dest if (old_w_dest and os.path.isfile(old_w_dest)) else os.path.join(src_p, os.path.basename(old_w_dest or ""))
-                            if m.get("job_id") and cand_w_dest and os.path.isfile(cand_w_dest):
-                                dst_job_dir = os.path.join(LOCAL_TEMP_DIR, fn)
-                                if not os.path.exists(dst_job_dir):
-                                    shutil.move(src_p, dst_job_dir)
-                                    new_w_dest = os.path.join(dst_job_dir, os.path.basename(cand_w_dest))
-                                    m["job_temp_dir"] = dst_job_dir
-                                    m["w_dest"] = new_w_dest
-                                    wc.save_held_job_meta(dst_job_dir, m)
-                                    log(wc.T("w_storage_migration_moved", fn, leg_dir, LOCAL_TEMP_DIR))
-                                    migrated = True
-                        if not migrated and os.path.exists(src_p):
-                            shutil.rmtree(src_p, ignore_errors=True)
-                    elif os.path.isdir(src_p):
-                        shutil.rmtree(src_p, ignore_errors=True)
-                    else:
-                        os.remove(src_p)
-                except Exception:
-                    pass
-        except Exception:
-            pass
 
 
 def restore_held_jobs_on_startup():
@@ -3762,7 +2988,6 @@ def restore_held_jobs_on_startup():
     if _held_restored_once:
         return
     _held_restored_once = True
-    migrate_legacy_worker_storage()
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
     loaded = wc.load_persisted_held_jobs(LOCAL_TEMP_DIR)
     if loaded:
@@ -3912,8 +3137,7 @@ def worker_loop():
     global update_attempt_clear_at
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
     evaluate_update_attempt_on_start()
-    migrate_legacy_worker_storage()
-    sync_and_resolve_hb_binary(allow_hb_update=True)
+    sync_and_resolve_hb_binary()
     collect_diagnostics()
     sample_telemetry()
     perform_storage_handshake(force_log=True)
@@ -3937,7 +3161,6 @@ def worker_loop():
 
         with jobs_lock:
             act_c = len(active_jobs)
-            compute_act_c = sum(1 for v in active_jobs.values() if not v.get("is_system_build"))
         held_ids = get_held_job_ids()
 
         if ct - l_clean > 300:
@@ -3952,7 +3175,7 @@ def worker_loop():
 
         if force_update_check or (ct - l_upd > 30):
             force_update_check = False
-            sync_and_resolve_hb_binary(allow_hb_update=(compute_act_c == 0))
+            sync_and_resolve_hb_binary()   # nová sada se stáhne i během převodů (běžící převody mají svou složku)
             collect_diagnostics()
             try:
                 rv = api_request("GET", f"{MANAGER_URL}/api/update/version", timeout=5)
@@ -4063,20 +3286,21 @@ def worker_loop():
                     request_update_now()
                 if d.get("gpu_retest") and gpu_probe is not None:
                     gpu_probe.request_retest()
+                if gpu_probe is not None:
+                    gpu_probe.set_qsv_low_power(d.get("qsv_low_power"))   # test grafiky jako úlohy (2.15)
                 if d.get("update_required") and time.time() >= update_blocked_until:
                     upd_pend = True
                     upd_target = str(d.get("target_version") or upd_target)
                     continue
                 rg = int(d.get("binary_generation") or 0)
-                if rg and compute_act_c == 0:
-                    check_and_apply_binary_generation(rg, True)
+                if rg and rg != TOOLS.current_gen():
+                    force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
                 if (d.get("power_mode") and d.get("power_mode") != current_power_mode) or (d.get("custom_cores") is not None and wc.normalize_custom_cores(d.get("custom_cores"), get_effective_cpu_cores()) != current_custom_cores):
                     apply_linux_power_mode(d.get("power_mode") or current_power_mode, d.get("custom_cores"))
                 if d.get("job_id"):
                     jid = d["job_id"]
                     j_pl = d.get("payload") or {}
-                    is_sb = bool(d.get("is_system_build") or (isinstance(j_pl, dict) and j_pl.get("SystemTask") == "BUILD_BINARIES"))
-                    if not st_ok and not is_sb:
+                    if not st_ok:
                         try:
                             api_request("POST", f"{MANAGER_URL}/api/jobs/{jid}/cancel", json={"worker_name": WORKER_NAME, "reason": "Storage unreachable"}, timeout=5)
                         except Exception:
@@ -4085,31 +3309,28 @@ def worker_loop():
 
                     with jobs_lock:
                         active_jobs[jid] = {
-                            "hw_enc": "" if is_sb else wc.job_hw_encoder_name(j_pl),
+                            "hw_enc": wc.job_hw_encoder_name(j_pl),
                             "progress": 0.0, "fps_current": 0.0, "fps_avg": 0.0, "speed_mbps": 0.0,
                             "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
                             "is_net_fallback": False, "net_fallback_reason": "", "v_bitrate_in_kbps": 0, "a_bitrate_in_kbps": 0,
-                            "premux_applied": False, "premux_status": "", "is_system_build": is_sb, "step_message": None,
-                            "updating_tools": None, "process": None, "cancelled": False, "user_paused": False
+                            "premux_applied": False, "premux_status": "", "step_message": None,
+                            "process": None, "cancelled": False, "user_paused": False
                         }
 
-                    if is_sb:
-                        t = threading.Thread(target=process_system_build_job_thread, args=(jid, j_pl), daemon=True)
-                    else:
-                        t = threading.Thread(
-                            target=process_job_thread,
-                            args=(
-                                jid, j_pl, d.get("verified_rel_source", ""), d.get("use_local_temp", True),
-                                d.get("staging_mode", "Nikdy"), wc.resolve_ass_srt_mode(d),
-                                d.get("auto_clean_empty_subs", True), d.get("auto_extract_forced_subs", False),
-                                d.get("write_mkv_stats", True), d.get("lpcm_passthru", True),
-                                d.get("smart_premux", False), d.get("ineffective_action", "both"),
-                                d.get("ineffective_prefix", "[HIGHER_BITRATE]_"), d.get("ineffective_subfolder", "_HIGHER_BITRATE_THAN_SOURCE"),
-                                str(d.get("burn_in_mode") or "separate"),
-                                str(d.get("dts_hd_mode") or "keep_both")
-                            ),
-                            daemon=True
-                        )
+                    t = threading.Thread(
+                        target=run_job_thread,
+                        args=(
+                            jid, j_pl, d.get("verified_rel_source", ""), d.get("use_local_temp", True),
+                            d.get("staging_mode", "Nikdy"), wc.resolve_ass_srt_mode(d),
+                            d.get("auto_clean_empty_subs", True), d.get("auto_extract_forced_subs", False),
+                            d.get("write_mkv_stats", True), d.get("lpcm_passthru", True),
+                            d.get("smart_premux", False), d.get("ineffective_action", "both"),
+                            d.get("ineffective_prefix", "[HIGHER_BITRATE]_"), d.get("ineffective_subfolder", "_HIGHER_BITRATE_THAN_SOURCE"),
+                            str(d.get("burn_in_mode") or "separate"),
+                            str(d.get("dts_hd_mode") or "keep_both")
+                        ),
+                        daemon=True
+                    )
                     t.start()
                     time.sleep(1)
                     continue
@@ -4169,7 +3390,8 @@ if __name__ == "__main__":
     restore_held_jobs_on_startup()
     try:
         gpu_probe = wc.GpuProbe(WORKER_DATA_DIR, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
-                                busy_fn=_gpu_job_running, log_fn=log)
+                                busy_fn=_gpu_job_running, log_fn=log,
+                                hb_version_fn=lambda p: test_hb_binary(p)[1])   # verze HandBrake → karta (2.15.0-dev.13)
         gpu_probe.start()
         gpu_load = wc.GpuLoadMonitor(devices_fn=gpu_probe.devices)
         gpu_load.start()

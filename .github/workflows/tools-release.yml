@@ -1,0 +1,185 @@
+name: Tools release
+
+# Vydání X.Y.(Z+1), které mění jen sadu nástrojů (2.15.0-dev.8). Když workflow Tools zveřejní novou sadu „tools-…“,
+# sada je venku aspoň 3 dny (uživatelé kanálu :dev ji mezitím používají) a toolset.json na main má starší sadu,
+# tenhle workflow ji vyzkouší v obrazech :latest a požádá o vydání. Vydá se až po schválení vlastníkem
+# (prostředí „release“; schválit nebo zamítnout jde i v aplikaci GitHub Mobile).
+# Po schválení job „release“ na main: toolset.json = tools.json sady, verze +1 v posledním čísle, odznak release,
+# sekce v CHANGELOG.md, commit „HB Cluster vX.Y.Z“ + značka, push tokenem GITHUB_TOKEN a spuštění workflow Build
+# (obrazy :latest a :X.Y.Z, pak vydání s Windows workerem) – push tokenem jiné workflow sám nespustí.
+# Na větev dev workflow nikdy nesahá: další běžné vydání (scripts/release.py) změny z main převezme.
+# Logika je ve scripts/tools_release.py; tady je jen pořadí jobů.
+#
+# Spuštění:
+#   - každý den (schedule) – GitHub ho spouští jen ze souboru ve výchozí větvi main, tj. až od vydání 2.15.0,
+#   - ručně: Actions → Tools release → Run workflow, větev main (volba „force“ = nabídnout hned, bez čekání 3 dny,
+#     i sadu, kterou jste dřív zamítl),
+#   - push na dev se změnou tohoto souboru nebo scripts/tools_release.py: jen nanečisto – rozhodnutí a test
+#     nejnovější sady, nic se nevydá, nic se neruší, žádné issue.
+# Čekající žádost: po 7 dnech issue s připomínkou (e-mail), po 29 dnech se zruší a s dalším během přijde nová
+# (GitHub by úlohu po 30 dnech čekání nechal spadnout). Zamítnutá sada se znovu nenabízí, novější ano.
+on:
+  schedule:
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Offer the newest tool set now (skip the 3-day wait and an earlier rejection)"
+        type: boolean
+        default: false
+  push:
+    branches:
+      - dev
+    paths:
+      - "scripts/tools_release.py"
+      - ".github/workflows/tools-release.yml"
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  plan:
+    name: Plan
+    permissions:
+      contents: read
+      actions: write   # zrušit vlastní čekající žádost (starší sada, sada už ve vydání, 29 dní bez schválení)
+      issues: write    # připomínka po 7 dnech čekání
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      test: ${{ steps.plan.outputs.test }}
+      set: ${{ steps.plan.outputs.set }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Compare the newest tool set with toolset.json
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          REF: ${{ github.ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=(--repo "$REPO" --owner "$OWNER")
+          if [ "$REF" != "refs/heads/main" ]; then args+=(--dry-run); fi
+          if [ "$FORCE" = "true" ]; then args+=(--force); fi
+          python3 scripts/tools_release.py plan "${args[@]}"
+
+  # Sada v obrazech, které vydání dostane (:latest = poslední vydání), nativně na obou architekturách
+  test:
+    name: Test ${{ needs.plan.outputs.set }} in :latest (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.test == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux_arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download the tool set
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SET: ${{ needs.plan.outputs.set }}
+          PLATFORM: ${{ matrix.platform }}
+        run: python3 scripts/tools_release.py fetch --repo "$REPO" --set "$SET" --platform "$PLATFORM" --dest "$RUNNER_TEMP/set"
+
+      - name: Test in the hb-worker and hb-manager images (:latest)
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          OWNER="${OWNER_RAW,,}"
+          for img in hb-worker hb-manager; do
+            ref="ghcr.io/$OWNER/$img:latest"
+            for i in 1 2 3; do docker pull -q "$ref" && break; [ "$i" = 3 ] && exit 1; sleep 20; done
+            echo "== $ref"
+            docker run --rm --entrypoint python3 -v "$RUNNER_TEMP/set:/set:ro" -v "$GITHUB_WORKSPACE/scripts/tools:/t:ro" \
+              "$ref" /t/test_toolset.py --platform "$PLATFORM" --fragment "/set/$PLATFORM.json" --work /tmp/hbt-test
+          done
+
+  # Čeká na schválení vlastníkem (prostředí „release“: Required reviewers, Deployment branches = main).
+  # Jméno jobu nese název sady – podle něj plán pozná čekající a zamítnuté žádosti.
+  release:
+    name: Release ${{ needs.plan.outputs.set }}
+    needs: [plan, test]
+    if: needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main'
+    environment: release
+    concurrency:
+      group: tools-release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write   # commit a značka na main
+      actions: write    # spustit Build
+      issues: write     # zavřít připomínku
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Až po schválení: čerstvý stav main (mezitím mohlo přijít běžné vydání)
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Prepare the release (toolset.json, version, badge, CHANGELOG)
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SET: ${{ needs.plan.outputs.set }}
+        run: python3 scripts/tools_release.py apply --repo "$REPO" --set "$SET"
+
+      - name: Commit, tag and push to main
+        if: steps.rel.outputs.proceed == 'true'
+        env:
+          VER: ${{ steps.rel.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -a -m "HB Cluster v$VER"
+          git tag -a "v$VER" -m "HB Cluster v$VER"
+          git push --atomic origin "HEAD:refs/heads/main" "refs/tags/v$VER"
+          git show --stat --oneline HEAD
+
+      # Push tokenem GITHUB_TOKEN workflow Build nespustí – spustí se tady (main: obrazy :latest + :verze,
+      # značka: vydání s Windows workerem, počká na obrazy z main)
+      - name: Start Build for main and the tag
+        if: steps.rel.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VER: ${{ steps.rel.outputs.version }}
+        run: |
+          gh workflow run docker-publish.yml --repo "$REPO" --ref main
+          gh workflow run docker-publish.yml --repo "$REPO" --ref "v$VER"
+          echo "### Released [v$VER]($GITHUB_SERVER_URL/$REPO/releases/tag/v$VER) - Build started for main and v$VER" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Close the reminder issue
+        if: steps.rel.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SET: ${{ needs.plan.outputs.set }}
+          VER: ${{ steps.rel.outputs.version }}
+        run: |
+          for num in $(gh issue list --repo "$REPO" --label tools-release --state open --search "$SET in:title" --json number --jq '.[].number'); do
+            gh issue close "$num" --repo "$REPO" --comment "Released as v$VER - closing."
+          done

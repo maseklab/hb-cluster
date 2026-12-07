@@ -8,8 +8,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SELFTEST = "--selftest" in sys.argv[1:]
 
 
-# Datové složky Manageru v Dockeru: README / docker-compose.yml připojují ./data:/data, starší návody ./data:/app/data.
-DOCKER_DATA_DIRS = ("/data", "/app/data")
+# Datová složka Manageru v Dockeru: README / docker-compose.yml připojují ./data:/data (obraz má HB_DATA_DIR=/data).
+DOCKER_DATA_DIR = "/data"
 
 
 def _mount_points() -> set:
@@ -52,35 +52,13 @@ def _on_mounted_volume(path: str) -> bool:
 
 
 def _resolve_manager_data_dir() -> str:
+    """HB_DATA_DIR (v obrazu /data, nebo vlastní složka), bez ní /data, když existuje, jinak `data` vedle skriptu
+    (místní spuštění, testy). Nepřipojenou /data v Dockeru hlídá DATA_DIR_PERSISTENT níže (varování v logu)."""
     env_dir = os.getenv("HB_DATA_DIR", "").strip()
-    # 1) Vlastní HB_DATA_DIR (cokoli jiného než /data nebo /app/data) platí vždy – nepřebije ho /data/binaries z obrazu.
-    if env_dir and os.path.normpath(env_dir) not in DOCKER_DATA_DIRS:
-        return env_dir
-    # 2) Připojený svazek má přednost před výchozím HB_DATA_DIR=/data z obrazu: jinak by se databáze uložila
-    #    do vrstvy kontejneru a s další aktualizací (nový kontejner) by zmizela. Platí pro ./data:/data i ./data:/app/data.
-    mounted = [c for c in DOCKER_DATA_DIRS if _is_mount(c)]
-    if env_dir and os.path.normpath(env_dir) in mounted:
-        mounted.remove(os.path.normpath(env_dir))
-        mounted.insert(0, os.path.normpath(env_dir))
-    if len(mounted) > 1:
-        for cand in mounted:
-            if os.path.exists(os.path.join(cand, "cluster.db")):
-                return cand
-    if mounted:
-        return mounted[0]
-    # 3) Žádný svazek (místní spuštění, testy, zapomenutý svazek v Dockeru): výchozí HB_DATA_DIR, jinak dřívější odhad.
     if env_dir:
         return env_dir
-    for cand in ("/app/data", "/data"):
-        if os.path.isdir(cand):
-            try:
-                if any(os.path.exists(os.path.join(cand, fn)) for fn in ("cluster.db", "manager_config.json", "binaries")):
-                    return cand
-            except Exception:
-                pass
-    for cand in ("/app/data", "/data"):
-        if os.path.isdir(cand):
-            return cand
+    if os.path.isdir(DOCKER_DATA_DIR):
+        return DOCKER_DATA_DIR
     return os.path.join(BASE_DIR, "data")
 
 

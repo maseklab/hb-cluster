@@ -27,7 +27,7 @@ Každý worker si při prvním spuštění vytvoří vlastní náhodný klíč (
 - **Schvalovat automaticky 15 minut** – při přidávání více strojů najednou.
 - Windows worker z **+ Přidat worker** jde **předschválit na 1 hodinu**; odkaz ke stažení i instalační příkaz také platí hodinu.
 - Aktualizace zůstávají dostupné všem workerům, takže se aktualizuje i starší worker.
-- Sestavené nástroje smí worker nahrát jen během systémového sestavení, které mu Manager přidělil, a jen nástroje z tohoto sestavení. Ruční nahrání v **Nastavení → Nástroje → Pokročilé** je pak dostupné jen po přihlášení.
+- Workery nástroje nahrávat nemohou vůbec. Manager bere kódovací nástroje jen ze sad nástrojů na GitHubu (SHA-256 každého souboru ověřený) nebo z ručního nahrání v **Nastavení → Nástroje → Pokročilé**, které je dostupné jen po přihlášení.
 
 ## Workery zůstávají u svého Manageru
 
@@ -51,6 +51,10 @@ Manager odmítne požadavky na své API, které ve vašem prohlížeči spustí 
 ## Docker socket (`/var/run/docker.sock`)
 
 Připojení `/var/run/docker.sock` do Manageru nebo Linux workerů je **volitelné** a slouží výhradně pro aktualizace na jedno kliknutí / automatické aktualizace (stažení nového obrazu a přetvoření kontejneru bez přerušení běžících úloh). Protože přístup k Docker socketu představuje zvýšené oprávnění na hostiteli, můžete tento mount vynechat a kontejnery aktualizovat ručně (`docker compose pull && docker compose up -d`).
+
+## Čítače výkonu (`PERFMON`)
+
+Oprávnění `cap_add: - PERFMON` u Linux workeru je **volitelné** a slouží jen k tomu, aby karta workeru ukazovala celkové vytížení grafiky Intel – převody fungují i bez něj. Kontejner s ním může číst čítače výkonu celého počítače. Na Debianu to musí povolit i počítač hodnotou `kernel.perf_event_paranoid` `2` (Debian má `3`); uživatelé bez práv správce pak na tom počítači smějí měřit své vlastní programy, jádro ani programy ostatních ne. Když celkové vytížení nepotřebujete, obojí vynechte. Postup i vrácení: [Workery → Grafika (beta)](workers.md#grafika-beta), část *Celkové vytížení grafiky Intel*.
 
 ## Dashboardy
 

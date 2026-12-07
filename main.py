@@ -2,7 +2,7 @@
 # HB CLUSTER MANAGER - FASTAPI SERVER & ENDPOINTS (main.py)
 # ==============================================================================
 
-from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, Request, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -14,7 +14,6 @@ import sys
 import time
 import json
 import copy
-import hmac
 import hashlib
 import secrets
 import zipfile
@@ -69,8 +68,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 GZIP_EXACT = {"/", "/app.js", "/locales.js", "/login", "/api/locales"}
 GZIP_PREFIX = ("/api/v2/", "/static/vendor/")
-GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/workers/download_windows_package", "/api/v2/binaries/upload/",
-                    "/api/v2/backups/")
+GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/toolset/upload", "/api/v2/backups/")
 
 
 def gzip_allowed(path: str) -> bool:
@@ -646,15 +644,6 @@ class JoinTokenData(BaseModel):
     join: bool = True
 
 
-@fastapi_app.post("/api/v2/security/workers/approval")
-def api_security_worker_approval(data: WorkerApprovalData):
-    # Schvalování se samostatně nezapíná ani nevypíná – řídí se přihlášením do webu (sync_worker_approval_with_signin).
-    if bool(data.enabled) != bool(SEC.enabled):
-        raise HTTPException(status_code=409, detail="approval_follows_signin")
-    sync_worker_approval_with_signin("approval")
-    return {"ok": True, "workers": WREG.summary()}
-
-
 @fastapi_app.post("/api/v2/security/workers/auto")
 def api_security_worker_auto(data: WorkerApprovalData):
     if data.enabled:
@@ -717,7 +706,6 @@ class ProgressData(BaseModel):
     premux_applied: Optional[bool] = None
     premux_status: Optional[str] = None
     step_message: Optional[str] = None
-    updating_tools: Optional[List[str]] = None
     power_mode_override: Optional[str] = None
     custom_cores_override: Optional[List[int]] = None
     ui_lang_override: Optional[str] = None
@@ -725,6 +713,7 @@ class ProgressData(BaseModel):
     is_enabled_override: Optional[bool] = None
     log_lines: Optional[List[str]] = None
     windows_settings_state: Optional[dict] = None
+    hb_task: Optional[dict] = None          # krok HandBrake {"n", "of", "kind"} (2.15.0-dev.17), starší worker nepošle
 
 
 class PingData(BaseModel):
@@ -738,6 +727,7 @@ class PingData(BaseModel):
     log_lines: Optional[List[str]] = None
     held_job_ids: Optional[List[int]] = None
     windows_settings_state: Optional[dict] = None
+    storage_ok: Optional[bool] = None   # workery ho posílají odedávna, Manager si ho pamatuje od 2.15
 
 
 class HandshakeRequest(BaseModel):
@@ -807,10 +797,6 @@ class V2JobActionRequest(BaseModel):
     action: str
 
 
-class DeleteWorkerStatsRequest(BaseModel):
-    worker_name: str
-
-
 class V2ReorderRequest(BaseModel):
     ordered_ids: List[int]
 
@@ -859,25 +845,6 @@ class V2DuplicatesResolveRequest(BaseModel):
     include_diff: bool = False
 
 
-class V2StartBuildRequest(BaseModel):
-    targets: List[str] = ["all"]
-    target_tools: Optional[List[str]] = None
-    preferred_worker: Optional[str] = None
-    force_rebuild: bool = False
-    force_all: Optional[bool] = None
-    arch: Optional[str] = None   # "amd64" / "arm64"; bez udání = x86 a potom ARM (podpora ARM, 2.13.0)
-
-
-class V2BuildProgressReport(BaseModel):
-    worker_name: str
-    job_id: Optional[int] = None
-    status: str
-    progress: float = 0.0
-    step_message: str = ""
-    updating_tools: Optional[List[str]] = None
-    console_line: Optional[str] = None
-
-
 class V2ClearLogsRequest(BaseModel):
     target: str = "all"
 
@@ -889,26 +856,6 @@ class V2UpdateCheckRequest(BaseModel):
 # ==============================================================================
 # STARTUP & SHUTDOWN UDÁLOSTI (SIGTERM / SIGINT -> čisté uzavření SQLite WAL)
 # ==============================================================================
-def purge_stale_system_build_jobs(db_session, keep_job_id: Optional[int] = None) -> int:
-    """
-    Odstraní staré selhané / zrušené SYSTEM_BUILD úlohy (ERROR / CANCELLED), aby po úspěšném
-    buildu nebo restartu Managera zbytečně neblokovaly frontu a nebarvily faviconu do červena.
-    """
-    removed = 0
-    try:
-        for oj in db_session.query(models.Job).filter(models.Job.status.in_(["ERROR", "CANCELLED"])).all():
-            if keep_job_id is not None and oj.id == keep_job_id:
-                continue
-            if mc.is_system_build_job(oj):
-                mc.job_heartbeats.pop(oj.id, None)
-                mc.job_assigned_time.pop(oj.id, None)
-                db_session.delete(oj)
-                removed += 1
-    except Exception as e:
-        mc.logger.warning(f"purge_stale_system_build_jobs warning: {e}")
-    return removed
-
-
 def startup_event():
     global MANAGER_ID
     mc.bootstrap_manager_runtime()
@@ -918,22 +865,17 @@ def startup_event():
         )
     mc.MANAGER_ID = MANAGER_ID
     sync_worker_approval_with_signin("start")
-    mc.ensure_workers_subdir_and_migrate()
     try:
         with db_scope(commit=True) as db:
             db.query(models.Job).filter(models.Job.status == "DELETED").delete()
-            purged_sys = purge_stale_system_build_jobs(db)
-            if purged_sys:
-                mc.logger.info(f"Startup: removed {purged_sys} stale failed/cancelled SYSTEM_BUILD job(s).")
     except Exception:
         pass
 
     mc.initialize_structured_metadata()
-    mc.AUTO_BUILD_HOOK = auto_build_tick
     if VERSION != mc.MANAGER_VERSION:
         mc.logger.warning(f"VERSION in main.py ({VERSION}) != MANAGER_VERSION in manager_core.py ({mc.MANAGER_VERSION})")
     mc.ensure_shared_dir(mc.WATCH_DIR)
-    for target_fn in (mc.poll_directory, mc.ffprobe_worker_loop, mc.upstream_version_watcher_loop, mc.udp_discovery_responder_loop):
+    for target_fn in (mc.poll_directory, mc.ffprobe_worker_loop, mc.background_watcher_loop, mc.udp_discovery_responder_loop):
         threading.Thread(target=target_fn, daemon=True).start()
     threading.Thread(target=maintenance_loop, name="hb-maintenance", daemon=True).start()
     mc.append_manager_log(
@@ -946,8 +888,6 @@ def startup_event():
         mc.evaluate_manager_update_attempt()     # O1: jak dopadla poslední aktualizace Manageru
     except Exception as e:
         mc.logger.warning(f"update attempt check: {e}")
-    # Po startu chvíli počkat na registraci workerů a pak okamžitě zkontrolovat nástroje.
-    threading.Thread(target=lambda: (time.sleep(40), auto_build_tick("startup", True)), daemon=True).start()
 
 
 _shutdown_done = threading.Event()
@@ -1125,7 +1065,7 @@ def worker_storage_handshake(req: HandshakeRequest):
                 mc.active_handshake_tokens[req.worker_name] = {"token": tok, "ts": now_t}
 
         wrote_out = False
-        samples, files = [], []
+        files = []
         try:
             if os.path.exists(out_root):
                 with open(p_mgr_out, "w", encoding="utf-8") as f:
@@ -1136,8 +1076,7 @@ def worker_storage_handshake(req: HandshakeRequest):
 
         try:
             if os.path.exists(in_root):
-                samples = [n for n in os.listdir(in_root)[:15] if not n.startswith(".")]   # pro workery ≤ dev.38
-                files = inputs_sample_files(in_root)
+                files = inputs_sample_files(in_root)   # do Inputs se nezapisuje – worker porovná vzorek souborů
         except Exception:
             pass
 
@@ -1146,8 +1085,6 @@ def worker_storage_handshake(req: HandshakeRequest):
             "token": tok,
             "mgr_out_probe_filename": os.path.basename(p_mgr_out) if wrote_out else "",
             "wrk_out_probe_filename": os.path.basename(p_wrk_out),
-            "mgr_in_probe_filename": "",                 # do Inputs se už nezapisuje (kontrola podle vzorků)
-            "sample_inputs_entries": samples,
             "sample_inputs_files": files
         }
 
@@ -1229,11 +1166,6 @@ def api_delete_worker_stats(worker_name: str):
     return _delete_worker_stats_response(worker_name)
 
 
-@fastapi_app.post("/api/stats/delete-worker")
-def api_post_delete_worker_stats(req: DeleteWorkerStatsRequest):
-    return _delete_worker_stats_response(req.worker_name)
-
-
 @fastapi_app.get("/api/update/version")
 def get_version():
     mf = mc.get_all_binaries_manifest()
@@ -1249,8 +1181,6 @@ def get_version():
 
 # ------------------------------------------------------------------------------
 # OTA MANIFEST (SHA-256): worker stáhne soubory podle manifestu a ověří jejich otisky.
-# Staré adresy pro workery <= 2.11.4ZH (/api/update/core|windows|linux|locales, /hbcli/linux|windows,
-# /binaries/info) jsou od v2.12.0 pryč (O3); /api/update/version zůstává.
 # ------------------------------------------------------------------------------
 _OTA_SCRIPT_FILES = {"worker_core.py", "worker.pyw", "worker_linux.py", "locales.js"}
 _OTA_MANIFEST_TARGETS = {
@@ -1465,7 +1395,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             .filter(models.Job.status == "WAITING")
             .all()
         ):
-            if mc.is_system_build_job(j) or getattr(j, "is_paused", False):
+            if getattr(j, "is_paused", False):
                 continue
             if mc.AppState.smart_premux and not can_premux and mc.is_job_disc_or_iso(j):
                 continue
@@ -1491,10 +1421,11 @@ def worker_ping(data: PingData, request: Request):
     mc.worker_versions[data.worker_name] = data.version or mc.WORKER_VERSION
     if data.telemetry:
         mc.record_telemetry_sample(data.worker_name, data.telemetry)
-        if mc.is_linux_worker(data.worker_name):
-            auto_build_tick_async("ping")
+        mc.toolsets.tick()   # nová platforma v clusteru → Manager hned stáhne její nástroje (levné, když není co dělat)
+        mc.note_worker_tools_wait(data.worker_name)   # od kdy worker čeká na nástroje (web: „stahuje“ × chyba)
     if data.log_lines:
         mc.append_worker_logs(data.worker_name, data.log_lines)
+    mc.note_worker_storage_ok(data.worker_name, data.storage_ok)
     if data.windows_settings_state and isinstance(data.windows_settings_state, dict):
         mc.record_worker_windows_settings_state(data.worker_name, data.windows_settings_state)
     if data.ui_lang_override and data.ui_lang_override in ("en", "cs") and data.ui_lang_override != mc.AppState.ui_lang:
@@ -1557,6 +1488,7 @@ def worker_ping(data: PingData, request: Request):
         "update_required": bool(data.version and data.version != mc.WORKER_VERSION),
         "update_now": mc.take_worker_update_now(data.worker_name, data.version),
         "gpu_retest": mc.take_worker_gpu_retest(data.worker_name),
+        "qsv_low_power": bool(mc.AppState.qsv_low_power),   # test grafiky zkouší Quick Sync stejně jako úlohy (2.15)
         "target_version": mc.WORKER_VERSION,
         "cleanup_held_job_ids": cleanup_held_ids,
         "win_default_inputs_dir": "" if is_lin_w else mc.AppState.win_default_inputs_dir,
@@ -1613,6 +1545,9 @@ class WindowsPackageRequest(BaseModel):
     include_binaries: bool = False
     lang: str = ""
     dl: str = ""
+
+
+WINDOWS_PACKAGE_TOOLS_WAIT_S = 150   # balíček Windows workeru s nástroji: nejdéle tak dlouho čekat na stažení Windows sady
 
 
 def _build_windows_package_response(
@@ -1730,6 +1665,11 @@ def _build_windows_package_response(
         f" - Outputs Dir:  {out_d or '(ze serveru / from server)'}",
     ]
 
+    if eff_bins and allow_side_effects and not mc.toolsets.platform_ready("windows"):
+        # Balíček s nástroji: Windows sadu Manager bez Windows workeru nepotřebuje – stáhne ji teď (2.15)
+        mc.toolsets.wait_for_platform("windows", WINDOWS_PACKAGE_TOOLS_WAIT_S)
+    tools_in_zip = False
+
     buf = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)
     try:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1752,16 +1692,15 @@ def _build_windows_package_response(
                     if data is not None:
                         zf.writestr(ent["path"], data)
 
-            if eff_bins:
-                missing_win = False
+            if eff_bins and mc.toolsets.files_present("windows"):
+                # Jen celá sada (bez ní si worker nástroje stáhne od Manageru po prvním spuštění)
                 for tool_k in (*mc.ALL_TOOLS, "7z_dll"):
                     bp = mc.resolve_manager_binary_path("windows", tool_k)
-                    if bp and os.path.isfile(bp):
-                        zf.write(bp, arcname=f"app/bin/{os.path.basename(bp)}")
-                    else:
-                        missing_win = True
-                if allow_side_effects and missing_win and not mc.has_any_linux_worker():
-                    mc.start_manager_windows_binaries_download(["all"], force_rebuild=False)
+                    zf.write(bp, arcname=f"app/bin/{os.path.basename(bp)}")
+                lic_p = os.path.join(mc.toolsets.platform_dir("windows"), "LICENSES.md")
+                if os.path.isfile(lic_p):
+                    zf.write(lic_p, arcname="app/bin/LICENSES.md")
+                tools_in_zip = True
 
         buf.seek(0)
     except Exception:
@@ -1785,12 +1724,12 @@ def _build_windows_package_response(
     return StreamingResponse(
         _stream_spooled_zip(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{zip_fn}"', "Cache-Control": "no-store"},
+        headers={"Content-Disposition": f'attachment; filename="{zip_fn}"', "Cache-Control": "no-store",
+                 "X-HB-Tools-Included": "1" if tools_in_zip else "0"},
     )
 
 
 @fastapi_app.post("/api/v2/workers/package/windows")
-@fastapi_app.post("/api/v2/workers/download_windows_package")
 def api_v2_post_windows_package(req: WindowsPackageRequest, request: Request):
     return _build_windows_package_response(
         request=request,
@@ -1816,7 +1755,6 @@ def api_v2_post_windows_package(req: WindowsPackageRequest, request: Request):
 
 
 @fastapi_app.get("/api/v2/workers/package/windows")
-@fastapi_app.get("/api/v2/workers/download_windows_package")
 @fastapi_app.get("/api/worker/download_windows_zip")
 def api_v2_download_windows_package(
     request: Request,
@@ -1865,24 +1803,6 @@ def api_v2_download_windows_package(
         dl=dl,
         allow_side_effects=False,
     )
-
-
-@fastapi_app.get("/api/update/codesign/{kind}")
-def get_codesign_file(kind: str):
-    # Ven jde jen veřejný certifikát (.cer). Soukromý klíč (.pfx) Manager nikdy neposílá – HBWorker.exe podepisuje sám.
-    if kind != "cer":
-        raise HTTPException(status_code=404, detail="Only the public certificate (.cer) is available.")
-    mc.ensure_codesign_cert_on_manager()
-    if not os.path.isfile(mc.CODESIGN_CER_FILE):
-        raise HTTPException(status_code=404, detail="Certificate not generated yet")
-    return FileResponse(mc.CODESIGN_CER_FILE, media_type="application/octet-stream", filename="maseklab_codesign.cer",
-                        headers={"Cache-Control": "no-store"})
-
-
-@fastapi_app.post("/api/v2/codesign/upload")
-def upload_codesign_material():
-    # Zrušeno: certifikát generuje a drží výhradně Manager. Starší Linux workery dostanou 410 a nahrají nepodepsaný build.
-    raise HTTPException(status_code=410, detail="Signing material is generated on the Manager only.")
 
 
 class V2SmbTestSaveRequest(BaseModel):
@@ -2292,240 +2212,9 @@ async def relay_upload_output_file(
 # ==============================================================================
 # PŘIŘAZOVÁNÍ ÚLOH, PRŮBĚH, REZERVACE DISKU A DOKONČENÍ
 # ==============================================================================
-auto_first_build_triggered = False
-auto_first_arm_build_triggered = False   # „první spuštění“ pro sadu linux_arm64 jen jednou za běh Manageru (audit 2.13.0)
-CHAIN_ARM64_TTL_S = 7200                  # navazující ARM sestavení po ručním „sestavit vše“ čeká nejdéle 2 h na ARM stavitele
-STUCK_SYSTEM_BUILD_S = 600                # čekající SYSTEM_BUILD bez online stavitele své architektury se po 10 min zruší
-
-# ------------------------------------------------------------------------------
-# AUTOMATICKÝ SYSTEM_BUILD (přepínač auto_update_binaries)
-# ------------------------------------------------------------------------------
-# Spouští se z: startu, periodické smyčky, heartbeatu Linux workeru (/api/jobs/next, /api/workers/ping),
-# načtení stavu (/api/v2/state), kontroly verzí (/api/v2/binaries/check_upstream) a uložení nastavení.
-auto_build_lock = threading.Lock()
-auto_build_state = {"last_tick": 0.0, "last_sig": "", "last_enqueue": 0.0}
-AUTO_BUILD_THROTTLE_S = 20.0
-AUTO_BUILD_RETRY_SAME_S = 1800.0   # stejná sada nástrojů se po (neúspěšném) buildu zkusí znovu nejdřív za 30 min
-
-
-def auto_build_tick(source: str = "", force: bool = False):
-    global auto_first_build_triggered
-    now_t = time.time()
-    if not force and (now_t - auto_build_state["last_tick"]) < AUTO_BUILD_THROTTLE_S:
-        return None
-    if not auto_build_lock.acquire(blocking=False):
-        return None
-    try:
-        auto_build_state["last_tick"] = now_t
-        if not mc.has_any_connected_or_registered_worker():
-            return None
-        _drop_stuck_waiting_system_build(now_t)
-        # Ruční „sestavit vše“ s ARM workery v clusteru: po dokončení x86 sestavení (nebo stažení Windows nástrojů
-        # Managerem) navazuje sada ARM. Stav i řetěz se čtou najednou pod zámkem (audit 2.13.0): řetěz se spustí
-        # jen po skutečném dokončení (COMPLETED); po zrušení (IDLE), chybě (ERROR) nebo po 2 h se zahodí.
-        with mc.build_lock:
-            b_status = mc.binary_build_state.get("status")
-            chain = mc.binary_build_state.get("chain_arm64")
-            if chain and b_status not in ("QUEUED", "BUILDING") and (
-                    b_status != "COMPLETED" or (now_t - float(chain.get("ts") or 0)) > CHAIN_ARM64_TTL_S):
-                mc.binary_build_state["chain_arm64"] = None
-                chain = None
-        if b_status in ("QUEUED", "BUILDING"):
-            return None
-        if chain:
-            res_c = _auto_build_tick_arm64(source or "chain", now_t, chain=chain)
-            if res_c:
-                with mc.build_lock:
-                    if mc.binary_build_state.get("chain_arm64") is chain:
-                        mc.binary_build_state["chain_arm64"] = None
-                return res_c
-            # ARM stavitel zrovna offline → řetěz zůstává (platnost 2 h), pokračuje se běžnou automatikou
-        first_run = bool(mc.AppState.auto_build_on_first_run and not auto_first_build_triggered)
-        if mc.AppState.auto_update_binaries or first_run:
-            res_x = _auto_build_tick_x86(source, now_t, first_run)
-            if res_x:
-                return res_x
-        return _auto_build_tick_arm64(source, now_t)
-    except HTTPException:
-        return None
-    except Exception as e:
-        mc.logger.warning(f"auto_build_tick({source}) failed: {e}")
-        return None
-    finally:
-        auto_build_lock.release()
-
-
-def _drop_stuck_waiting_system_build(now_t: float):
-    """Čekající SYSTEM_BUILD, pro jehož architekturu není 10 min žádný online stavitel (např. Pi se vypnulo hned
-    po založení ARM sestavení), se zruší – jinak by navždy blokoval sestavování i automatickou aktualizaci Manageru
-    (stav QUEUED). Dřív si x86 stavbu po 12 s vzal kterýkoli Linux worker, u ARM stavby to nejde (audit 2.13.0)."""
-    try:
-        with db_scope(commit=True, immediate=True) as db:
-            waiting = db.query(models.Job).filter(
-                models.Job.preset_name == "SYSTEM_BUILD", models.Job.status == "WAITING").all()
-            for wj in waiting:
-                arch = mc.build_job_arch(wj.hb_json_payload)
-                with mc.build_lock:
-                    st_job = mc.binary_build_state.get("job_id")
-                    started = float(mc.binary_build_state.get("started_at") or 0) if st_job == wj.id else 0.0
-                if not started and wj.created_at:
-                    started = wj.created_at.replace(tzinfo=datetime.timezone.utc).timestamp()
-                if not started or (now_t - started) < STUCK_SYSTEM_BUILD_S:
-                    continue
-                if mc.select_best_linux_builder_worker(db, arch)[0]:
-                    continue
-                jid = wj.id
-                # Podmíněné smazání (review 2.13.0 N2): když si úlohu mezitím vzal worker (už není WAITING),
-                # nic se nesmaže a stav sestavení zůstane – jinak by Manager zůstal „BUILDING“ bez úlohy.
-                deleted = db.query(models.Job).filter(
-                    models.Job.id == jid, models.Job.status == "WAITING").delete(synchronize_session=False)
-                if deleted != 1:
-                    continue
-                db.flush()
-                with mc.build_lock:
-                    if mc.binary_build_state.get("job_id") in (jid, None) and mc.binary_build_state.get("status") == "QUEUED":
-                        mc.binary_build_state["status"] = "IDLE"
-                        mc.binary_build_state["job_id"] = None
-                        mc.binary_build_state["updating_tools"] = []
-                        mc.binary_build_state["chain_arm64"] = None
-                        mc.binary_build_state["step_message"] = mc.T("api_build_dropped_no_builder", arch)
-                mc.append_manager_log(mc.T("api_build_dropped_no_builder_log", jid, arch))
-    except Exception as e:
-        mc.logger.warning(f"_drop_stuck_waiting_system_build failed: {e}")
-
-
-def _auto_build_tick_arm64(source: str, now_t: float, chain: dict = None):
-    """Sada linux_arm64 (podpora ARM, 2.13.0): staví ji ARM worker, jen když je v clusteru online.
-    Automaticky při zapnuté automatické aktualizaci nástrojů, při prvním ARM workeru (sada úplně chybí
-    a je zapnuté sestavení při prvním spuštění – jen jednou za běh Manageru), nebo jako pokračování ručního
-    „sestavit vše“ (chain)."""
-    global auto_first_arm_build_triggered
-    def _drop_chain():
-        if chain:
-            with mc.build_lock:
-                if mc.binary_build_state.get("chain_arm64") is chain:
-                    mc.binary_build_state["chain_arm64"] = None
-    if not mc.has_any_linux_worker("arm64"):
-        _drop_chain()   # ARM worker mezitím smazán – navazující ARM část nemá smysl
-        return None
-    mf = mc.get_all_binaries_manifest()
-    arm = mf.get("linux_arm64") or {}
-    arm_first_run = False
-    if chain:
-        targets = list(chain.get("targets") or ["all"])
-    elif mc.AppState.auto_update_binaries:
-        targets = mc.get_arm64_build_targets(mf)
-    elif (mc.AppState.auto_build_on_first_run and not auto_first_arm_build_triggered
-          and not any((arm.get(t) or {}).get("available") for t in mc.ALL_TOOLS)):
-        targets = ["all"]
-        arm_first_run = True
-    else:
-        return None
-    if not targets:
-        return None
-    sig = "arm64:" + "|".join(sorted(targets))
-    if not chain and sig == auto_build_state.get("arm_last_sig") and (now_t - auto_build_state.get("arm_last_enqueue", 0.0)) < AUTO_BUILD_RETRY_SAME_S:
-        return None
-    with db_scope() as db:
-        if not mc.select_best_linux_builder_worker(db, "arm64")[0]:
-            return None
-        has_sys = db.query(models.Job).filter(
-            models.Job.preset_name == "SYSTEM_BUILD",
-            models.Job.status.in_(["WAITING"] + mc.ACTIVE_JOB_STATUSES)
-        ).count()
-        if has_sys:
-            return None
-        res = enqueue_system_build_job_internal(
-            db, targets, bool((chain or {}).get("force_rebuild")), force_all=bool((chain or {}).get("force_all")), arch="arm64")
-    if not (isinstance(res, dict) and res.get("ok")):
-        if isinstance(res, dict) and res.get("skipped") and res.get("detail") == mc.T("set_build_uptodate"):
-            _drop_chain()   # ARM sada je aktuální – řetěz splněn (ne při chybějícím staviteli – ten řetěz čeká)
-        return None
-    if arm_first_run:
-        auto_first_arm_build_triggered = True
-    auto_build_state["arm_last_sig"] = sig
-    auto_build_state["arm_last_enqueue"] = time.time()
-    mc.append_manager_log(mc.T("api_auto_build_enqueued", f"{source or 'auto'} · ARM64", ", ".join(targets)))
-    return targets
-
-
-def _auto_build_tick_x86(source: str, now_t: float, first_run: bool):
-    """Původní automatika pro sadu "linux" (x86) + Windows nástroje. Vrací seznam cílů, nebo None (nic se nespustilo)."""
-    global auto_first_build_triggered
-    # Síťový dotaz na upstream verze jen z pomalých zdrojů (ne z heartbeatu workeru).
-    if mc.AppState.auto_update_binaries and source in ("watcher", "startup", "check", "settings"):
-        try:
-            mc.get_cached_upstream_versions(mc.UPSTREAM_CHECK_MIN_INTERVAL_S)
-        except Exception:
-            pass
-
-    mf = mc.get_all_binaries_manifest()
-    # jen sady x86 + Windows (chybějící sada linux_arm64 řeší _auto_build_tick_arm64)
-    missing_any = any(not m.startswith("linux_arm64_") for m in mc.evaluate_binaries_health(mf)[0])
-    if mc.AppState.auto_update_binaries:
-        targets = mc.get_outdated_or_missing_build_targets(mf, auto=True)
-    else:  # jen první spuštění: chybí nástroje a je zapnuto auto_build_on_first_run
-        targets = ["all"] if missing_any else []
-    if not targets:
-        return None
-
-    mode_prefix = "lin" if mc.has_any_linux_worker() else "win"
-    sig = f"{mode_prefix}:{'|'.join(sorted(targets))}"
-    if sig == auto_build_state["last_sig"] and (now_t - auto_build_state["last_enqueue"]) < AUTO_BUILD_RETRY_SAME_S:
-        return None
-
-    with db_scope() as db:
-        sel_linux = mc.select_best_linux_builder_worker(db)[0]
-        has_sys = db.query(models.Job).filter(
-            models.Job.preset_name == "SYSTEM_BUILD",
-            models.Job.status.in_(["WAITING"] + mc.ACTIVE_JOB_STATUSES)
-        ).count()
-        if has_sys:
-            return None   # už běží / čeká jiné sestavení (i ARM) – nic dalšího nespouštět (audit 2.13.0)
-        if not sel_linux:
-            # Bez online x86 Linux stavitele si Manager Windows nástroje stáhne sám – předem, ať jsou připravené
-            # pro první Windows worker a nehlásí se jako chyba. Ale jen v clusteru bez x86 Linux workeru (čistě
-            # Windows / čistě ARM) nebo s Windows workerem (jako 2.12.3). Když je v clusteru x86 Linux worker
-            # a zrovna je offline, počká se na něj – postaví Linux i Windows sadu najednou (audit 2.13.0).
-            if mc.has_any_linux_worker() and not mc.has_any_windows_worker():
-                return None
-            win_targets = mc.get_outdated_or_missing_build_targets(mf, auto=True, windows_only=True) if mc.AppState.auto_update_binaries else (["all"] if missing_any else [])
-            if not win_targets:
-                return None
-            # Vlastní podpis jen pro Windows cíle – nesmí „spotřebovat“ podpis x86 sady (jinak by se Linux sada
-            # po návratu stavitele postavila až za 30 min)
-            wsig = "mgr_win:" + "|".join(sorted(win_targets))
-            if wsig == auto_build_state.get("win_last_sig") and (now_t - auto_build_state.get("win_last_enqueue", 0.0)) < AUTO_BUILD_RETRY_SAME_S:
-                return None
-            res_dl = mc.start_manager_windows_binaries_download(win_targets, force_rebuild=False)
-            if res_dl.get("ok") and not res_dl.get("already_up_to_date"):
-                auto_build_state["win_last_sig"] = wsig
-                auto_build_state["win_last_enqueue"] = time.time()
-                # „První spuštění“ se stažením Windows nástrojů NEspotřebuje (review 2.13.0 N5): když se jako první
-                # připojí Windows worker a x86 Linux worker až po něm, sada „linux“ se pak ještě postaví sama.
-                # Opakování stažení brání podpis win_last_sig a to, že po stažení už Windows nástroje nechybí.
-                return win_targets
-            return None  # stažení neproběhlo (běží jiné / nic k aktualizaci) -> zkusí se při příštím heartbeatu
-        enqueue_system_build_job_internal(db, targets, False)
-
-    auto_build_state["last_sig"] = sig
-    auto_build_state["last_enqueue"] = time.time()
-    if first_run:
-        auto_first_build_triggered = True
-    mc.append_manager_log(mc.T("api_auto_build_enqueued", source or "auto", ", ".join(targets)))
-    return targets
-
-
-def auto_build_tick_async(source: str = "", force: bool = False):
-    """Spustí kontrolu na pozadí (neblokuje heartbeat / odpověď API), s throttlingem."""
-    if not force and (time.time() - auto_build_state["last_tick"]) < AUTO_BUILD_THROTTLE_S:
-        return
-    if auto_build_lock.locked():
-        return
-    threading.Thread(target=auto_build_tick, args=(source, force), name="hb-auto-build", daemon=True).start()
 # Globální zámek přidělování úloh: výběr čekající úlohy + přepnutí na IN_PROGRESS
-# proběhne atomicky, takže dva workery nikdy nedostanou stejný film (ani duplicitní
-# SYSTEM_BUILD), i když se jejich /api/jobs/next potkají ve stejné milisekundě.
+# proběhne atomicky, takže dva workery nikdy nedostanou stejný film,
+# i když se jejich /api/jobs/next potkají ve stejné milisekundě.
 job_assignment_lock = threading.Lock()
 
 
@@ -2553,13 +2242,10 @@ def get_next_job(
     held: Optional[str] = None,
     storage_ok: Optional[str] = None
 ):
-    w_key = request.headers.get("x-hb-worker-key") or ""
-    key_sha = hashlib.sha256(w_key.encode("utf-8")).hexdigest() if w_key else ""
     with job_assignment_lock:
         return _get_next_job_locked(
             worker_name, version, running, telemetry,
-            power_mode_override, custom_cores_override, ui_lang_override, is_enabled_override, bool(update_blocked), held, storage_ok,
-            worker_key_sha=key_sha
+            power_mode_override, custom_cores_override, ui_lang_override, is_enabled_override, bool(update_blocked), held, storage_ok
         )
 
 
@@ -2574,8 +2260,7 @@ def _get_next_job_locked(
     is_enabled_override: Optional[bool],
     update_blocked: bool,
     held: Optional[str] = None,
-    storage_ok: Optional[str] = None,
-    worker_key_sha: str = ""
+    storage_ok: Optional[str] = None
 ):
     now_t = time.time()
     mc.active_workers[worker_name] = now_t
@@ -2695,6 +2380,7 @@ def _get_next_job_locked(
                 "update_required": upd_req,
                 "update_now": upd_now,
                 "gpu_retest": gpu_rt,
+                "qsv_low_power": bool(mc.AppState.qsv_low_power),
                 "target_version": mc.WORKER_VERSION,
                 "cleanup_held_job_ids": cleanup_held_ids,
                 "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
@@ -2706,8 +2392,6 @@ def _get_next_job_locked(
             if upd_req:
                 return idle_resp
 
-            auto_build_tick_async("heartbeat")
-
             wait_all = (
                 db.query(models.Job)
                 .options(defer(models.Job.hb_json_payload))
@@ -2718,53 +2402,8 @@ def _get_next_job_locked(
             if rep_run:
                 wait_all = [j for j in wait_all if j.id not in rep_run]
 
-            # SYSTEM_BUILD (FFmpeg / HBCLI / MKVToolNix / 7-Zip / LAUNCHER) má vždy Pri:MAX:
-            # přiděluje se PŘED kontrolou úložiště, video slotů i pozastaveného příjmu video úloh,
-            # Tier 1 = nejsilnější volný Linux worker, Tier 2 = nejsilnější vytížený (souběžně mimo sloty).
-            sys_j = next((j for j in wait_all if mc.is_system_build_job(j)), None)
-            # Jen Linux worker architektury, pro kterou se staví (podpora ARM, 2.13.0): x86 sadu nikdy nepostaví
-            # ARM worker a naopak – ani po 12 s čekání, kdy si stavbu jinak může vzít kterýkoli vhodný worker.
-            sys_arch = mc.build_job_arch(sys_j.hb_json_payload) if sys_j else ""
-            if sys_j and mc.is_linux_worker(worker_name) and mc.worker_arch(worker_name) == sys_arch:
-                t_builder, fb_b, _ = mc.select_best_linux_builder_worker(db, sys_arch)
-                wait_age = now_t - (mc.binary_build_state.get("started_at") or now_t)
-                if t_builder == worker_name or wait_age > 12.0:
-                    if not _claim_waiting_job(db, sys_j.id):
-                        db.rollback()
-                        return idle_resp
-                    sys_j.status = "IN_PROGRESS"
-                    setattr(sys_j, "is_paused", False)
-                    sys_j.progress = 1.0
-                    sys_j.worker_name = worker_name
-                    sys_j.worker_version = version
-                    db.commit()
-                    db.refresh(sys_j)
-                    jid = sys_j.id
-                    j_pl = copy.deepcopy(sys_j.hb_json_payload)
-                    mc.job_heartbeats[jid] = now_t
-                    mc.job_assigned_time[jid] = now_t
-                    with mc.build_lock:
-                        mc.binary_build_state["status"] = "BUILDING"
-                        mc.binary_build_state["job_id"] = jid
-                        mc.binary_build_state["assigned_worker"] = worker_name
-                        mc.binary_build_state["assigned_key_sha"] = worker_key_sha
-                        mc.binary_build_state["fallback_used"] = fb_b or (t_builder != worker_name)
-                    mc.append_build_console_line(
-                        mc.T("api_worker_v_picked_up", worker_name, version, jid)
-                    )
-                    return {
-                        "job_id": jid,
-                        "payload": j_pl,
-                        "is_system_build": True,
-                        "power_mode": p_mode,
-                        "is_enabled": is_en,
-                        "ui_lang": mc.AppState.ui_lang,
-                        "telemetry_source": mc.AppState.telemetry_source,
-                        "ram_format": mc.AppState.ram_format,
-                        "binary_generation": mc.AppState.binary_generation
-                    }
-
             # Pokud worker hlásí nedostupné úložiště (SMB odpojeno, vypnutá VPN a není relay), nepřidělovat video úlohy
+            mc.note_worker_storage_ok(worker_name, storage_ok)
             if storage_ok is not None and str(storage_ok).strip().lower() in ("false", "0", "no"):
                 return idle_resp
 
@@ -2772,7 +2411,7 @@ def _get_next_job_locked(
                 return idle_resp
             if mc.worker_cooldown_left(worker_name) > 0:     # pauza po chybě přístupu ke zdroji (S1)
                 return idle_resp
-            if mc.worker_waits_for_arch_tools(worker_name):   # ARM worker čeká na HandBrakeCLI pro svou architekturu (2.13.0)
+            if mc.note_worker_tools_wait(worker_name):   # nemá ještě nástroje ze sady pro svou platformu (2.15)
                 return idle_resp
 
             compute_jobs = (
@@ -2818,10 +2457,9 @@ def _get_next_job_locked(
             if not cpu_free and not gpu_free_devs:
                 return idle_resp
 
-            wait_list = [j for j in wait_all if not mc.is_system_build_job(j)]
             # Úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér ověřil testem (2.14).
             # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
-            wait_list = [j for j in wait_list if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
+            wait_list = [j for j in wait_all if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
             if mc.AppState.smart_premux and not can_premux:
                 wait_list = [j for j in wait_list if not mc.is_job_disc_or_iso(j)]
@@ -2938,6 +2576,7 @@ def _get_next_job_locked(
                     "cleanup_held_job_ids": cleanup_held_ids,
                     "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
                     "gpu_retest": gpu_rt,
+                    "qsv_low_power": bool(mc.AppState.qsv_low_power),
                 }
 
             return idle_resp
@@ -3042,7 +2681,7 @@ def _revoked_resp(job_id: int, worker: str, owner: str, reason: str = "", **extr
 @fastapi_app.post("/api/jobs/{job_id}/progress")
 def update_progress(job_id: int, data: ProgressData):
     now_t = time.time()
-    w_clean = re.sub(r"\s*\(v[\d\.]+\)$", "", str(data.worker_name or "")).strip()
+    w_clean = str(data.worker_name or "").strip()
     valid_w = bool(w_clean) and w_clean.lower() != "unknown"
     if valid_w:
         mc.active_workers[data.worker_name] = now_t
@@ -3129,6 +2768,7 @@ def update_progress(job_id: int, data: ProgressData):
             job.speed_mbps = data.speed_mbps
             job.elapsed_sec = data.elapsed_sec
             job.eta_sec = data.eta_sec
+            mc.note_job_hb_task(job_id, data.hb_task)
             if data.transferred_bytes is not None:
                 job.transferred_bytes = data.transferred_bytes
             if data.src_size_bytes is not None and data.src_size_bytes > 0:
@@ -3148,21 +2788,8 @@ def update_progress(job_id: int, data: ProgressData):
             if data.premux_status:
                 setattr(job, "premux_status", data.premux_status)
 
-            if mc.is_system_build_job(job):
-                if data.step_message:
-                    job.encoder_summary = data.step_message
-                    job.dest_path = data.step_message
-                with mc.build_lock:
-                    mc.binary_build_state["status"] = "BUILDING"
-                    mc.binary_build_state["progress"] = round(float(data.progress or 0.0), 1)
-                    if data.step_message:
-                        mc.binary_build_state["step_message"] = data.step_message
-                    if data.updating_tools is not None:
-                        mc.binary_build_state["updating_tools"] = list(data.updating_tools)
-                if data.step_message:
-                    mc.update_checklist_from_step_message(data.step_message)
-                    mc.append_build_console_line(data.step_message)
-            elif job.status in ("PREMUX", "IN_PROGRESS") and data.step_message is not None:
+            if job.status in ("PREMUX", "IN_PROGRESS", "STAGING") and data.step_message is not None:
+                # STAGING (2.15, D-1): „Sdílená kopie (ID …)“ – úloha čeká na kopii zdroje, kterou dělá jiná úloha
                 setattr(job, "disk_hold_reason", data.step_message)
 
             st = job.status
@@ -3361,56 +2988,27 @@ def job_copying(job_id: int, request: Request):
 
 @fastapi_app.post("/api/jobs/{job_id}/complete")
 def complete_job(request: Request, job_id: int, data: CompleteData = None):
-    c_name = _hdr_worker_name(request) or re.sub(r"\s*\(v[\d\.]+\)$", "", str(getattr(data, "worker_name", "") or "")).strip()
+    c_name = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
             job = db.query(models.Job).filter(models.Job.id == job_id).first()
             if not job:
                 mc.release_output_upload_slot(job_id)
                 return {"success": True}
-            if job.status == "CANCELLED" and not mc.is_system_build_job(job):
+            if job.status == "CANCELLED":
                 mc.release_output_upload_slot(job_id)
                 # zrušená úloha zůstane zrušená; 200, aby worker dokončení neopakoval donekonečna
                 out_p = (data.final_dest_path if data and data.final_dest_path else "") or (job.dest_path or "")
                 mc.append_manager_log(mc.T("api_complete_rejected_cancelled", job_id, c_name or "?", out_p))
                 return {"success": False, "rejected": "cancelled"}
-            if job.status == "COMPLETED" and not mc.is_system_build_job(job):
+            if job.status == "COMPLETED":
                 # Duplicitní / opožděné complete_job nesmí přepsat metadata ani cestu vítězného workeru!
                 mc.release_output_upload_slot(job_id)
                 return {"success": True, "already_completed": True}
-            if c_name and job.worker_name and job.worker_name != c_name and not mc.is_system_build_job(job):
+            if c_name and job.worker_name and job.worker_name != c_name:
                 _hand_over_job(job, c_name, mc.T("api_takeover_r_finished"))   # dokončený převod vyhrává
 
             mc.release_output_upload_slot(job_id)
-
-            if mc.is_system_build_job(job):
-                pl = job.hb_json_payload if isinstance(job.hb_json_payload, dict) else {}
-                # Vynucené přeinstalování zvýší generaci (= všechny workery si smažou a znovu stáhnou nástroje) jen
-                # u x86 sestavení. ARM sestavení x86 / Windows nástroje nemění a ARM workery si nové stáhnou podle
-                # md5 – jinak by si ve smíšeném clusteru všichni stahovali vše podruhé (audit 2.13.0).
-                if pl.get("force_rebuild") and mc.build_job_arch(pl) == "amd64":
-                    mc.AppState.binary_generation += 1
-                    mc.save_manager_config()
-                with mc.build_lock:
-                    mc.binary_build_state["status"] = "COMPLETED"
-                    mc.binary_build_state["progress"] = 100.0
-                    mc.binary_build_state["step_message"] = mc.T("api_all_binaries_successfully_compil")
-                    mc.binary_build_state["updating_tools"] = []
-                    mc.binary_build_state["finished_at"] = int(time.time())
-                    mc.binary_build_state["job_id"] = None
-                    for it in (mc.binary_build_state.get("checklist") or []):
-                        it["status"] = "done"
-                mc.append_build_console_line(
-                    mc.T("api_done_all_tools_compiled")
-                )
-                mc.append_manager_log(
-                    mc.T("api_system_binary_build_completed", job_id)
-                )
-                mc.job_heartbeats.pop(job_id, None)
-                mc.job_assigned_time.pop(job_id, None)
-                db.delete(job)
-                purge_stale_system_build_jobs(db, keep_job_id=job_id)
-                return {"success": True}
 
             job.status = "COMPLETED"
             setattr(job, "is_paused", False)
@@ -3420,7 +3018,7 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
             job.error_detail = None
             setattr(job, "disk_hold_reason", "")
             if data:
-                cand_w = re.sub(r"\s*\(v[\d\.]+\)$", "", str(getattr(data, "worker_name", "") or "")).strip()
+                cand_w = str(getattr(data, "worker_name", "") or "").strip()
                 cur_w = str(job.worker_name or "").strip()
                 # Nikdy nepřepisovat existujícího workera prázdnou hodnotou nebo 'Unknown'
                 if cand_w and cand_w.lower() != "unknown" and (not cur_w or cur_w.lower() == "unknown"):
@@ -3495,7 +3093,7 @@ def worker_cancel_job(job_id: int, data: JobCancelRequest = None):
         )
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
-        if mc.is_system_build_job(job) or job.status not in mc.ACTIVE_JOB_STATUSES:
+        if job.status not in mc.ACTIVE_JOB_STATUSES:
             return {"ok": False, "detail": f"Job is {job.status}, nothing to cancel."}
         if w_req and job.worker_name and job.worker_name != w_req:
             return {"ok": False, "detail": "Job is assigned to another worker."}
@@ -3507,7 +3105,7 @@ def worker_cancel_job(job_id: int, data: JobCancelRequest = None):
 
 @fastapi_app.post("/api/jobs/{job_id}/error")
 def worker_reported_error(request: Request, job_id: int, data: ErrorData = None):
-    caller_w = _hdr_worker_name(request) or re.sub(r"\s*\(v[\d\.]+\)$", "", str(getattr(data, "worker_name", "") or "")).strip()
+    caller_w = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
             job = db.query(models.Job).filter(models.Job.id == job_id).first()
@@ -3515,11 +3113,11 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 mc.release_output_upload_slot(job_id)
                 return {"success": True}
 
-            if job.status in ("COMPLETED", "CANCELLED") and not mc.is_system_build_job(job):
+            if job.status in ("COMPLETED", "CANCELLED"):
                 # Opožděná chyba nesmí nikdy vrátit už hotový nebo zrušený film zpět do fronty!
                 return {"success": False, "ignored": job.status.lower()}
 
-            if caller_w and job.worker_name and job.worker_name != caller_w and not mc.is_system_build_job(job):
+            if caller_w and job.worker_name and job.worker_name != caller_w:
                 # Opožděná chyba od starého workeru nesmí poškodit práci nového vlastníka ani mu přičíst FILE chybu!
                 mc.logger.info(
                     f"Ignoring stale error report for job #{job_id} from '{caller_w}' (owned by '{job.worker_name}', status={job.status})."
@@ -3528,22 +3126,6 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
 
             mc.release_output_upload_slot(job_id)
             setattr(job, "is_paused", False)
-            if mc.is_system_build_job(job):
-                err_d = (data.error_detail if data and data.error_detail else mc.T("api_error_compiling_downloading_bina"))
-                job.status = "ERROR"
-                job.error_code = "ERR_HB_FAILED"
-                job.error_detail = err_d
-                job.encoder_summary = f"Error: {err_d}"
-                with mc.build_lock:
-                    mc.binary_build_state["status"] = "ERROR"
-                    mc.binary_build_state["step_message"] = err_d
-                    mc.binary_build_state["updating_tools"] = []
-                    mc.binary_build_state["finished_at"] = int(time.time())
-                mc.append_build_console_line(f"ERROR: {err_d}")
-                mc.append_manager_log(mc.T("api_error_system_job", job_id, err_d))
-                mc.job_heartbeats.pop(job.id, None)
-                mc.job_assigned_time.pop(job.id, None)
-                return {"success": True}
 
             e_type = data.error_type if data else "GENERIC"
             if data and data.version:
@@ -3659,14 +3241,12 @@ def get_job_status(job_id: int, worker_name: str = "", held_check: bool = False)
 # V2 API ENDPOINTY PRO WEBOVÉ ROZHRANÍ (SPA) & GHCR KONTEJNEROVÝ UPDATER
 # ==============================================================================
 @fastapi_app.post("/api/v2/system/update_check")
-@fastapi_app.post("/api/v2/system/github_check")
 def api_v2_check_ghcr_update(req: V2UpdateCheckRequest = None):
     force = True if req is None else bool(req.force)
     return {"ok": True, "manager_version": mc.MANAGER_VERSION, "github_updater": mc.check_ghcr_manager_update(force=force)}
 
 
 @fastapi_app.post("/api/v2/system/update_apply")
-@fastapi_app.post("/api/v2/system/github_update")
 def api_v2_apply_ghcr_update():
     res = mc.perform_cluster_self_update(reason="manual")
     if not res.get("ok"):
@@ -3674,413 +3254,95 @@ def api_v2_apply_ghcr_update():
     return res
 
 
-@fastapi_app.get("/api/v2/system/update_status")
 @fastapi_app.get("/api/selfupdate/status")
 def api_v2_update_status():
     return {"ok": True, "manager_version": mc.MANAGER_VERSION, "github_updater": mc.get_github_update_state_snapshot()}
 
 
-system_build_enqueue_lock = threading.RLock()
-
-
-def enqueue_system_build_job_internal(db_session, targets_clean: List[str], force_rebuild: bool, force_all: bool = False, arch: str = "amd64"):
-    # Zámek + kontrola existující úlohy: souběžné požadavky (start_build, auto-update
-    # z /api/jobs/next, update_settings, check_upstream) nikdy nevytvoří duplicitní SYSTEM_BUILD.
-    with system_build_enqueue_lock:
-        return _enqueue_system_build_job_locked(db_session, targets_clean, force_rebuild, force_all=force_all, arch=arch)
-
-
-def _enqueue_system_build_job_locked(db_session, targets_clean: List[str], force_rebuild: bool, force_all: bool = False, arch: str = "amd64"):
-    # arch = pro jakou architekturu se staví (podpora ARM, 2.13.0): "amd64" = sada linux + Windows nástroje
-    # (jako dřív), "arm64" = jen sada linux_arm64 na ARM workeru. Najednou běží vždy jen jedno sestavení.
-    b_arch = mc.normalize_cpu_arch(arch or "amd64")
-    is_arm = (b_arch == "arm64")
-    running_sys = db_session.query(models.Job).filter(
-        models.Job.preset_name == "SYSTEM_BUILD",
-        models.Job.status.in_(mc.ACTIVE_JOB_STATUSES)
-    ).first()
-    if running_sys:
-        raise HTTPException(status_code=409, detail=mc.T("api_system_build_already_running", running_sys.id))
-    with mc.build_lock:
-        mgr_dl_busy = mc.binary_build_state.get("status") in ("QUEUED", "BUILDING") and not mc.binary_build_state.get("job_id")
-    if mgr_dl_busy:   # Manager právě sám stahuje Windows nástroje (sdílí stav sestavení) – blokuje x86 i ARM (audit 2.13.0)
-        raise HTTPException(status_code=409, detail=mc.T("api_system_build_already_running", "HB Manager"))
-
-    sel_w, fb_used, scored = mc.select_best_linux_builder_worker(db_session, b_arch)
-    if not sel_w and is_arm:
-        return {"ok": False, "skipped": True, "detail": mc.T("api_no_arm_builder")}
-    if not sel_w:
-        res_mgr = mc.start_manager_windows_binaries_download(
-            targets_clean, force_rebuild=bool(force_rebuild or force_all)
-        )
-        if res_mgr.get("already_running"):
-            raise HTTPException(status_code=409, detail=mc.T("api_system_build_already_running", "HB Manager"))
-        if res_mgr.get("already_up_to_date"):
-            return {"ok": False, "skipped": True, "detail": mc.T("set_build_uptodate")}
-        return res_mgr
-
-    up_vers = mc.get_cached_upstream_versions()
-    all_tool_keys = ("7z", "mkvtoolnix", "ffmpeg", "hbcli") if is_arm else ("7z", "mkvtoolnix", "ffmpeg", "hbcli", "launcher")
-
-    is_force_all = bool(force_all)
-    if not is_force_all:
-        if is_arm:
-            needed = mc.get_arm64_build_targets(mc.get_all_binaries_manifest())
-        else:
-            needed = mc.get_outdated_or_missing_build_targets(mc.get_all_binaries_manifest(), auto=False)
-        if "all" in targets_clean:
-            targets_clean = list(needed)
-        else:
-            targets_clean = [t for t in targets_clean if t in all_tool_keys]
-        if not targets_clean:
-            return {"ok": False, "skipped": True, "detail": mc.T("set_build_uptodate")}
-    elif not targets_clean or "all" in targets_clean:
-        targets_clean = ["all"]
-
-    uptodate_tools = [] if (is_force_all or "all" in targets_clean) else [t for t in all_tool_keys if t not in set(targets_clean)]
-
-    upd_tools = mc.compute_updating_tools_list(targets_clean, b_arch)
-    checklist_init = mc.create_initial_build_checklist(targets_clean, arch=b_arch)
-
-    for oj in db_session.query(models.Job).filter(models.Job.preset_name == "SYSTEM_BUILD").all():
-        if oj.status not in mc.ACTIVE_JOB_STATUSES:
-            db_session.delete(oj)
-    db_session.commit()
-
-    def _safe_ver(v, fallback):
-        s = str(v or "").strip().lstrip("v")
-        return s if mc.is_safe_version_string(s) else fallback
-
-    task_pl = {
-        "SystemTask": "BUILD_BINARIES",
-        "task_id": int(time.time()),
-        "build_arch": b_arch,   # starší workery klíč neznají; ARM worker staví jen při "arm64", x86 jen při "amd64"
-        "targets": targets_clean,
-        "target_tools": targets_clean,
-        "uptodate_tools": uptodate_tools,
-        "force_rebuild": bool(force_rebuild or is_force_all),
-        "force_all": is_force_all,
-        "binary_generation": mc.AppState.binary_generation + (1 if ((force_rebuild or is_force_all) and not is_arm) else 0),
-        "hb_version": _safe_ver(up_vers.get("hb_latest"), "1.11.2"),
-        "mkvtoolnix_version": _safe_ver(up_vers.get("mkvtoolnix_latest"), "103.0"),
-        "ffmpeg_version": _safe_ver(up_vers.get("ffmpeg_latest"), ""),
-        "sevenzip_version": _safe_ver(up_vers.get("sevenzip_latest"), "26.06"),
-    }
-
-    t_lbl = mc.T("api_all_tools_complete_reinstall") if (is_force_all or (force_rebuild and "all" in targets_clean)) else (
-        mc.T("api_all_tools_hbcli_mkvtoolnix") if "all" in targets_clean else ", ".join(targets_clean).upper()
-    )
-    if is_arm:
-        t_lbl = f"ARM64 – {t_lbl}"
-    init_msg = mc.T("api_waiting_worker", sel_w, t_lbl)
-
-    sys_j = models.Job(
-        job_hash=f"sys_build_{int(time.time())}",
-        original_filename=mc.T("api_system_task_build_update", t_lbl),
-        source_path="Official GitHub & MKVToolNix repositories (Full compile + staticx)",
-        dest_path=init_msg,
-        hb_json_payload=task_pl,
-        status="WAITING",
-        priority=0,
-        res_in="SYSTÉM",
-        res_out="CLUSTER",
-        preset_name="SYSTEM_BUILD",
-        encoder_summary=init_msg,
-        video_encoder="staticx",
-        is_disc_source=False,
-        burned_subs=0,
-        dup_key="",
-    )
-    db_session.add(sys_j)
-    db_session.commit()
-    db_session.refresh(sys_j)
-
-    with mc.build_lock:
-        mc.binary_build_state["status"] = "QUEUED"
-        mc.binary_build_state["job_id"] = sys_j.id
-        mc.binary_build_state["assigned_worker"] = sel_w
-        mc.binary_build_state["assigned_key_sha"] = ""
-        mc.binary_build_state["preferred_worker"] = mc.AppState.preferred_builder_worker
-        mc.binary_build_state["fallback_used"] = fb_used
-        mc.binary_build_state["progress"] = 1.0
-        mc.binary_build_state["step_message"] = init_msg
-        mc.binary_build_state["updating_tools"] = upd_tools
-        mc.binary_build_state["checklist"] = checklist_init
-        mc.binary_build_state["console_lines"].clear()
-        mc.binary_build_state["started_at"] = int(time.time())
-        mc.binary_build_state["finished_at"] = 0
-        mc.binary_build_state["build_arch"] = b_arch
-
-    mc.append_build_console_line(mc.T("api_queued_system_build_builder", sys_j.id, t_lbl, sel_w))
-    mc.append_manager_log(mc.T("api_queued_system_build_worker", sys_j.id, t_lbl, sel_w))
-    return {
-        "ok": True,
-        "job_id": sys_j.id,
-        "assigned_worker": sel_w,
-        "fallback_used": fb_used,
-        "candidates": scored,
-        "task": task_pl
-    }
+# ==============================================================================
+# SADA NÁSTROJŮ (2.15): Manager si stahuje hotové nástroje z vydání tools-… na GitHubu (toolsets.py)
+# ==============================================================================
+def _toolset_payload(**extra) -> dict:
+    out = {"ok": True, "toolset": mc.toolsets.status(), "binaries": mc.get_all_binaries_manifest(),
+           "missing_binaries": mc.missing_needed_tools(), "binary_generation": mc.AppState.binary_generation}
+    out.update(extra)
+    return out
 
 
 @fastapi_app.get("/api/binaries/status")
-def api_binaries_status():
-    mf = mc.get_all_binaries_manifest()
-    started = auto_build_tick("binaries_status", False)
-    with mc.build_lock:
-        bstate = copy.deepcopy(mc.binary_build_state)
-    bstate["ffmpeg_recent"] = mc.is_ffmpeg_recent_enough_to_skip_auto(mf)
-    return {
-        "ok": True,
-        "binary_generation": mc.AppState.binary_generation,
-        "binaries": mf,
-        "binary_builder": bstate,
-        "auto_build_enqueued": started or [],
-    }
+@fastapi_app.get("/api/v2/toolset")
+def api_v2_toolset_status():
+    return _toolset_payload()
 
 
-@fastapi_app.post("/api/binaries/check")
-@fastapi_app.post("/api/v2/binaries/check_upstream")
-def api_v2_check_upstream_versions():
-    up_vers = mc.check_upstream_tool_versions()
-    started = auto_build_tick("check", True)
-    return {"ok": True, "upstream_versions": up_vers, "auto_build_enqueued": started or []}
+@fastapi_app.post("/api/v2/toolset/check")
+def api_v2_toolset_check():
+    """Zkontrolovat novou sadu na GitHubu (kanál dev)."""
+    return _toolset_payload(started=bool(mc.toolsets.request_check()))
 
 
-@fastapi_app.post("/api/v2/binaries/start_build")
-def api_v2_start_binary_build(req: V2StartBuildRequest):
-    with db_scope() as db:
-        if req.preferred_worker is not None:
-            mc.AppState.preferred_builder_worker = req.preferred_worker
-            mc.save_manager_config()
-        raw_tools = req.target_tools if req.target_tools is not None else req.targets
-        req_tools = [t for t in (raw_tools or []) if t] or ["all"]
-        is_force_all = bool(req.force_all) if req.force_all is not None else bool(req.force_rebuild and "all" in req_tools)
-        req_arch = mc.normalize_cpu_arch(req.arch) if req.arch else ""
-        if req_arch == "arm64":
-            return enqueue_system_build_job_internal(
-                db, req_tools, bool(req.force_rebuild or is_force_all), force_all=is_force_all, arch="arm64")
-        forced = bool(req.force_rebuild or is_force_all)
-        has_arm = (not req_arch) and mc.has_any_linux_worker("arm64")
-        x86_tools = req_tools
-        if has_arm and not forced and "all" not in req_tools:
-            # S ARM workery v clusteru: x86 / Windows jen nástroje, které tam opravdu chybí nebo jsou zastaralé –
-            # klik kvůli ARM sadě nesmí znovu kompilovat aktuální x86 HandBrakeCLI (audit 2.13.0). Čistě x86 cluster beze změny.
-            x86_need = set(mc.get_outdated_or_missing_build_targets(auto=False))
-            x86_tools = [t for t in req_tools if t in x86_need]
-        if x86_tools:
-            res_x = enqueue_system_build_job_internal(db, x86_tools, forced, force_all=is_force_all)
-        else:
-            res_x = {"ok": False, "skipped": True, "detail": mc.T("set_build_uptodate")}
-        if not has_arm:
-            return res_x
-        non_launcher = [t for t in req_tools if t != "launcher"]   # HBWorker.exe se pro ARM nestaví
-        if is_force_all or req.force_rebuild:
-            arm_tools = non_launcher
-        else:
-            # bez vynucení jen to, co v sadě ARM chybí nebo je zastaralé (ne vše, co se staví pro x86)
-            arm_need = mc.get_arm64_build_targets()
-            arm_tools = (["all"] if arm_need else []) if "all" in non_launcher else [t for t in non_launcher if t in arm_need]
-        if not arm_tools:
-            return res_x
-        if isinstance(res_x, dict) and res_x.get("skipped"):
-            # x86 sada je aktuální -> rovnou sada pro ARM
-            return enqueue_system_build_job_internal(
-                db, arm_tools, bool(req.force_rebuild or is_force_all), force_all=is_force_all, arch="arm64")
-        if isinstance(res_x, dict) and res_x.get("ok"):
-            # po x86 sestavení (nebo stažení Windows nástrojů Managerem) naváže sada pro ARM – viz auto_build_tick
-            with mc.build_lock:
-                mc.binary_build_state["chain_arm64"] = {
-                    "targets": arm_tools, "force_rebuild": forced, "force_all": is_force_all, "ts": time.time()}
-        return res_x
+@fastapi_app.post("/api/v2/toolset/switch")
+def api_v2_toolset_switch():
+    """Přejít na nejnovější sadu z GitHubu (vypnutá automatika nebo ručně nahraná sada)."""
+    if not mc.toolsets.switch_to_newest():
+        raise HTTPException(status_code=409, detail=mc.T("api_toolset_no_newer"))
+    return _toolset_payload()
 
 
-def _verify_active_builder_caller(request: Request, req_job_id: Optional[int] = None) -> int:
-    """Ověří, že POST /api/v2/binaries/build_progress posílá skutečný aktivní builder (SYSTEM_BUILD)."""
-    w_key = request.headers.get("x-hb-worker-key") or ""
-    w_name = getattr(request.state, "worker_bound_name", "") or urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80]
-    with db_scope() as db:
-        sys_j = db.query(models.Job).filter(
-            models.Job.preset_name == "SYSTEM_BUILD",
-            models.Job.status.in_(mc.ACTIVE_JOB_STATUSES)
-        ).first()
-        if not sys_j:
-            raise HTTPException(status_code=403, detail="no_active_build")
-        if w_name and (sys_j.worker_name or "") != w_name:
-            raise HTTPException(status_code=403, detail="builder_mismatch")
-        if req_job_id and int(req_job_id) != int(sys_j.id):
-            raise HTTPException(status_code=403, detail="build_job_mismatch")
-        with mc.build_lock:
-            exp_sha = (mc.binary_build_state.get("assigned_key_sha") or "") if mc.binary_build_state.get("job_id") == sys_j.id else ""
-        if exp_sha and w_key and not hmac.compare_digest(exp_sha, hashlib.sha256(w_key.encode("utf-8")).hexdigest()):
-            raise HTTPException(status_code=403, detail="builder_key_mismatch")
-        return int(sys_j.id)
+@fastapi_app.post("/api/v2/toolset/unpin")
+def api_v2_toolset_unpin():
+    """Po ručním nahrání: vrátit automatický výběr sady."""
+    mc.toolsets.unpin()
+    return _toolset_payload()
 
 
-@fastapi_app.post("/api/v2/binaries/build_progress")
-def api_v2_report_build_progress(req: V2BuildProgressReport, request: Request):
-    act_jid = _verify_active_builder_caller(request, req.job_id)
-    with mc.build_lock:
-        mc.binary_build_state["status"] = req.status
-        mc.binary_build_state["progress"] = round(float(req.progress or 0.0), 1)
-        if req.step_message:
-            mc.binary_build_state["step_message"] = req.step_message
-        if req.updating_tools is not None:
-            mc.binary_build_state["updating_tools"] = list(req.updating_tools)
-        if req.status in ("COMPLETED", "ERROR"):
-            mc.binary_build_state["finished_at"] = int(time.time())
-            mc.binary_build_state["updating_tools"] = []
-
-    if req.step_message:
-        mc.update_checklist_from_step_message(req.step_message)
-        mc.append_build_console_line(req.step_message)
-    if req.console_line:
-        mc.append_build_console_line(req.console_line)
-
-    if act_jid:
-        try:
-            with db_scope(commit=True) as db:
-                j = db.query(models.Job).filter(models.Job.id == act_jid).first()
-                if j and mc.is_system_build_job(j):
-                    j.progress = round(float(req.progress or 0.0), 1)
-                    if req.step_message:
-                        j.encoder_summary = req.step_message
-                        j.dest_path = req.step_message
-                    mc.job_heartbeats[j.id] = time.time()
-        except Exception:
-            pass
-    return {"ok": True}
+@fastapi_app.post("/api/v2/toolset/reinstall")
+def api_v2_toolset_reinstall():
+    """Stáhnout znovu všechny potřebné platformy aktivní sady (workery si pak nástroje stáhnou znovu)."""
+    if not mc.toolsets.reinstall():
+        raise HTTPException(status_code=409, detail=mc.T("api_toolset_none"))
+    return _toolset_payload()
 
 
-def _builder_upload_refusal(w_key: str, w_name: str, os_k: str, tool_k: str) -> str:
-    """Nahrání nástroje od WORKERU smí jen builder, který právě sestavuje (SYSTEM_BUILD),
-    a jen nástroje z jeho zadání. Vrací důvod odmítnutí, nebo "" = v pořádku.
-    Ruční nahrání z webu (bez klíče workeru) sem nepatří – to hlídá přihlášení do webu."""
-    with db_scope() as db:
-        sys_j = db.query(models.Job).filter(
-            models.Job.preset_name == "SYSTEM_BUILD",
-            models.Job.status.in_(mc.ACTIVE_JOB_STATUSES)
-        ).first()
-        if not sys_j:
-            return "žádné sestavení neběží"
-        if (sys_j.worker_name or "") != (w_name or ""):
-            return f"sestavení běží na workeru {sys_j.worker_name or '?'}"
-        with mc.build_lock:
-            exp_sha = (mc.binary_build_state.get("assigned_key_sha") or "") if mc.binary_build_state.get("job_id") == sys_j.id else ""
-        # Po restartu Manageru uprostřed sestavení se otisk ztratí → stačí jméno (klíč k jménu ověřuje schvalování workerů).
-        if exp_sha and not hmac.compare_digest(exp_sha, hashlib.sha256(w_key.encode("utf-8")).hexdigest()):
-            return "klíč workeru neodpovídá builderu"
-        if (os_k, tool_k) not in mc.allowed_build_uploads(sys_j.hb_json_payload):
-            return "nástroj není v zadání sestavení"
-    # Sada pro Linux musí odpovídat architektuře workeru: "linux" = amd64, "linux_arm64" = arm64 (podpora ARM, 2.13.0)
-    # (Jen když Manager telemetrii workeru zná – po restartu Manageru uprostřed sestavení stačí kontrola úlohy výše
-    # podle build_arch; skutečnou architekturu souboru navíc hlídá kontrola hlavičky při nahrání.)
-    if os_k.startswith("linux") and w_name in mc.worker_telemetry and mc.worker_arch(w_name) != mc.LINUX_SET_ARCH.get(os_k, ""):
-        return f"worker má architekturu {mc.worker_arch(w_name)}, sada {os_k} je pro {mc.LINUX_SET_ARCH.get(os_k, '?')}"
-    return ""
+@fastapi_app.post("/api/v2/toolset/retry")
+def api_v2_toolset_retry():
+    """Po chybě (GitHub nedostupný, stažení selhalo) zkusit hned, ne až za 15 minut."""
+    mc.toolsets.retry()
+    return _toolset_payload()
 
 
-MAX_BINARY_UPLOAD_BYTES = 256 * 1024 * 1024
-
-
-@fastapi_app.post("/api/v2/binaries/upload/{os_type}/{tool}")
-def api_v2_upload_binary(
-    request: Request,
-    os_type: str,
-    tool: str,
-    version: Optional[str] = Form(None),
-    is_custom: Optional[str] = Form("false"),
-    file: UploadFile = File(...)
-):
-    os_k = os_type.lower().strip()
-    tool_k = tool.lower().strip()
-    dst_p = mc.get_canonical_binary_path(os_k, tool_k)
-    if not dst_p:
-        raise HTTPException(status_code=400, detail=f"Invalid combination {os_k}/{tool_k}")
-
-    w_key = request.headers.get("x-hb-worker-key") or ""
-    if w_key:
-        w_name = getattr(request.state, "worker_bound_name", "") or urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80]
-        why = _builder_upload_refusal(w_key, w_name, os_k, tool_k)
-        if why:
-            mc.append_manager_log(f"[SECURITY] Odmítnuto nahrání nástroje {os_k}/{tool_k} od workeru {w_name or '?'} ({SEC.client_ip(request)}): {why}.")
-            raise HTTPException(status_code=403, detail="upload_not_allowed")
-
-    mc.ensure_binary_dirs()
-    tmp_p = f"{dst_p}.{os.getpid()}.tmp"
-    total_written = 0
+@fastapi_app.post("/api/v2/toolset/upload")
+def api_v2_toolset_upload(file: UploadFile = File(...), tools_json: Optional[UploadFile] = File(None)):
+    """Ruční nahrání archivu platformy (bez internetu): hb-tools-…-linux-amd64.tar.xz / -linux-arm64.tar.xz /
+    -windows-x64.zip z vydání tools-… na GitHubu, volitelně s tools.json téže sady (ověření archivu)."""
+    tmp_p = mc.toolsets.new_upload_path()
+    total = 0
     try:
-        os.makedirs(os.path.dirname(dst_p), exist_ok=True)
         with open(tmp_p, "wb") as f:
             while True:
                 blk = file.file.read(1024 * 1024)
                 if not blk:
                     break
-                total_written += len(blk)
-                if total_written > MAX_BINARY_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="Binary file too large (> 256 MB).")
+                total += len(blk)
+                if total > mc.toolsets.MAX_ARCHIVE_BYTES:
+                    raise HTTPException(status_code=413, detail=mc.T("ts_err_too_large", f"{mc.toolsets.MAX_ARCHIVE_BYTES // 1048576} MB"))
                 f.write(blk)
-        if total_written < 10000:
-            raise HTTPException(status_code=400, detail="File too small (< 10 KB).")
-        os.chmod(tmp_p, 0o755)
-        bad_hdr = mc.binary_header_mismatch(os_k, tmp_p)   # soubor musí být opravdu pro tuto sadu (audit 2.13.0)
-        if bad_hdr:
-            mc.append_manager_log(f"[SECURITY] Odmítnuto nahrání nástroje {os_k}/{tool_k}: {bad_hdr}.")
-            raise HTTPException(status_code=400, detail=f"Binary does not match {os_k}: {bad_hdr}")
-        if os_k == "windows" and tool_k == "launcher":
-            # HBWorker.exe z Linux builderu se podepisuje až tady – klíč nikdy neopouští Manager.
-            if not mc.sign_windows_exe_on_manager(tmp_p, tmp_p):
-                mc.append_build_console_line("[SIGN] HBWorker.exe could not be signed on Manager - storing unsigned build.")
-        os.replace(tmp_p, dst_p)
-        os.chmod(dst_p, 0o755)
-        mc.binary_hash_cache.pop("key_" + dst_p, None)
-        mc.binary_hash_cache.pop("md5_" + dst_p, None)
-    except HTTPException:
+        tj = None
+        if tools_json is not None:
+            tj = tools_json.file.read(mc.toolsets.MAX_META_BYTES + 1)
+            if len(tj) > mc.toolsets.MAX_META_BYTES:
+                raise HTTPException(status_code=413, detail=mc.T("ts_err_too_large", "tools.json"))
         try:
-            if os.path.exists(tmp_p):
-                os.remove(tmp_p)
-        except Exception:
-            pass
-        raise
-    except Exception as e:
+            res = mc.toolsets.install_uploaded(tmp_p, file.filename or "", tj or None)
+        except mc.toolsets.ToolsetError as e:
+            mc.append_manager_log(mc.T("mgr_toolset_upload_refused", file.filename or "?", str(e)))
+            raise HTTPException(status_code=400, detail=str(e))
+        return _toolset_payload(result=res)
+    finally:
         try:
-            if os.path.exists(tmp_p):
-                os.remove(tmp_p)
-        except Exception:
+            os.remove(tmp_p)
+        except OSError:
             pass
-        mc.logger.error(f"Error saving binary {dst_p}: {e}")
-        raise HTTPException(status_code=500, detail="Cannot save binary to disk.")
-
-    md5_v, sz_v = mc.get_file_md5_cached(dst_p)
-    s_key = f"{os_k}_{tool_k}"
-    c_flag = str(is_custom or "").lower() in ("true", "1", "yes")
-
-    clean_v = (version or "").lstrip("v").strip()
-    if tool_k in ("ffmpeg", "ffprobe") and clean_v:
-        clean_v = mc.normalize_ffmpeg_stable_branch(clean_v)
-    if clean_v:
-        mc.binary_versions_store[s_key] = {"version": clean_v, "md5": md5_v, "is_custom": c_flag}
-    elif w_key:
-        # Nikdy nespouštět neověřenou binárku nahranou workerem jako root na Manageru
-        clean_v = "custom"
-        mc.binary_versions_store[s_key] = {"version": clean_v, "md5": md5_v, "is_custom": c_flag}
-    else:
-        det_v, _ = mc.probe_binary_version_string(os_k, tool_k, dst_p, md5_v)
-        clean_v = det_v or "custom"
-        mc.binary_versions_store[s_key] = {"version": clean_v, "md5": md5_v, "is_custom": c_flag}
-    mc.save_binary_versions_store()
-
-    with mc.build_lock:
-        if s_key in mc.binary_build_state["updating_tools"]:
-            mc.binary_build_state["updating_tools"].remove(s_key)
-        if tool_k in ("ffmpeg", "ffprobe") and clean_v and not mc.is_ffmpeg_nightly_version(clean_v):
-            mc.binary_build_state["upstream_versions"]["ffmpeg_latest"] = clean_v
-
-    mc.mark_checklist_binary_uploaded(os_k, tool_k, clean_v, sz_v)
-    mc.append_build_console_line(
-        mc.T("api_stored_binary_v_mb", os_k, tool_k, clean_v, f'{sz_v / (1024 * 1024):.1f}', md5_v[:8])
-    )
-    return {"ok": True, "os_type": os_k, "tool": tool_k, "path": dst_p, "md5": md5_v, "size": sz_v, "version": clean_v, "is_custom": c_flag}
 
 
 @fastapi_app.post("/api/v2/ui_prefs")
@@ -4097,7 +3359,6 @@ def api_v2_save_ui_prefs(req: UiPrefsRequest):
 
 @fastapi_app.get("/api/v2/state")
 def api_v2_get_state(request: Request):
-    auto_build_tick_async("state")
     now_t = time.time()
     with db_scope() as db:
         raw_q = (
@@ -4111,7 +3372,7 @@ def api_v2_get_state(request: Request):
         # Vizuální pořadí #1, #2, #3... se počítá v RAM bez přepisování celé fronty v SQLite
         disp_pos = 1
         for j_obj, d_obj in zip(sorted_q, q_ser):
-            if not d_obj.get("is_system_job") and j_obj.status in ("WAITING", "PAUSED"):
+            if j_obj.status in ("WAITING", "PAUSED"):
                 d_obj["priority"] = disp_pos
                 disp_pos += 1
         mc.annotate_queue_duplicates(db, sorted_q, q_ser)
@@ -4144,7 +3405,13 @@ def api_v2_get_state(request: Request):
             l_seen = mc.active_workers.get(w_name, 0)
             on_flag = (now_t - l_seen) <= 45 if l_seen else False
             pol = pol_map.get(w_name)
-            t_data = mc.worker_telemetry.get(w_name, {})
+            # 2.15.0-dev.21: offline worker bez živého hlášení (po restartu Manageru) = poslední známé údaje z databáze;
+            # worker, o kterém Manager nic neví, má neznámý systém (is_windows None) – dřív se ukazoval jako Windows
+            disp = mc.worker_display_info(w_name)
+            t_data = disp["telemetry"]
+            os_k = mc.worker_os_kind(t_data)
+            is_win = True if os_k == "windows" else (False if os_k == "linux" else None)
+            arch_raw = (t_data.get("diag") or {}).get("arch") if isinstance(t_data.get("diag"), dict) else None
             hs_data = mc.worker_handshakes.get(w_name, {})
             u_loc = bool(pol.use_local_temp) if pol else mc.AppState.default_use_local_temp
             pm_ok = mc.is_worker_premux_capable(w_name, u_loc)
@@ -4153,8 +3420,8 @@ def api_v2_get_state(request: Request):
             def_ms = mc.default_slots_for_worker(pol) if pol else 4
             w_list.append({
                 "worker_name": w_name,
-                "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
-                "gpu": mc.worker_gpu_summary(w_name),
+                "hw_encoders": sorted(mc.worker_verified_encoders(w_name, t_data)),
+                "gpu": mc.worker_gpu_summary(w_name, t_data),
                 "is_online": on_flag,
                 "last_seen_ts": int(l_seen) if l_seen else 0,
                 "is_enabled": pol.is_enabled if pol else True,
@@ -4176,13 +3443,16 @@ def api_v2_get_state(request: Request):
                 "prioritize_4k": bool(pol.prioritize_4k) if pol else mc.AppState.default_prioritize_4k,
                 "use_local_temp": u_loc,
                 "premux_capable": pm_ok,
-                "version": mc.worker_versions.get(w_name, "?"),
+                "version": disp["version"],
                 "seen_ip": "" if sec.is_masked_peer(mc.worker_seen_ip.get(w_name, "")) else mc.worker_seen_ip.get(w_name, ""),
                 "target_version": mc.WORKER_VERSION,
-                "is_windows": not mc.is_linux_worker(w_name),
-                "arch": mc.worker_arch(w_name),
-                "waits_for_tools": bool(on_flag and mc.worker_waits_for_arch_tools(w_name, mutate=False)),
-                "windows_settings": mc.get_worker_windows_settings_view(w_name) if not mc.is_linux_worker(w_name) else None,
+                "is_windows": is_win,
+                "arch": mc.normalize_cpu_arch(arch_raw) if arch_raw else "amd64",
+                "info_cached_ts": disp["cached_ts"],
+                "waits_for_tools": bool(on_flag and mc.worker_waits_for_tools(w_name)),
+                "tools_platform": mc.worker_tools_platform(w_name),
+                "tools_syncing": bool(on_flag and mc.worker_tools_syncing(w_name)),
+                "windows_settings": mc.get_worker_windows_settings_view(w_name) if is_win is True else None,
                 "telemetry": t_data,
                 "handshake": hs_data,
                 "history": list(mc.worker_telemetry_history.get(w_name, [])),
@@ -4191,42 +3461,10 @@ def api_v2_get_state(request: Request):
         mc.enforce_premux_local_disk_guard(db)
 
         mf = mc.get_all_binaries_manifest()
-        miss_b, upd_av = mc.evaluate_binaries_health(mf)
-        ff_recent = mc.is_ffmpeg_recent_enough_to_skip_auto(mf)
         mgr_eng = mc.get_manager_engine_status(mf)
         out_telem = mc.get_output_storage_telemetry()
-
-        act_b, b_fb, b_cands = mc.select_best_linux_builder_worker(db)
-        # Sada pro ARM (2.13.0) – spočítat PŘED build_lock (get_arm64_build_targets ho bere sám; Lock není reentrantní)
-        has_arm = mc.has_any_linux_worker("arm64")
-        act_arm = mc.select_best_linux_builder_worker(db, "arm64")[0] if has_arm else None
-        arm_tgts = mc.get_arm64_build_targets(mf) if has_arm else []
-        with mc.build_lock:
-            b_snap = {
-                "build_arch": mc.binary_build_state.get("build_arch") or "amd64",
-                "active_arm_worker": act_arm or "",
-                "has_arm_workers": has_arm,
-                "arm_targets": arm_tgts,
-                "status": mc.binary_build_state["status"],
-                "job_id": mc.binary_build_state["job_id"],
-                "assigned_worker": mc.binary_build_state["assigned_worker"] or (act_b or ""),
-                "preferred_worker": mc.AppState.preferred_builder_worker,
-                "active_auto_worker": act_b or "",
-                "fallback_used": b_fb,
-                "candidates": b_cands,
-                "progress": mc.binary_build_state["progress"],
-                "step_message": mc.binary_build_state["step_message"],
-                "updating_tools": list(mc.binary_build_state["updating_tools"]),
-                "checklist": copy.deepcopy(mc.binary_build_state["checklist"]),
-                "console_lines": list(mc.binary_build_state["console_lines"]),
-                "started_at": mc.binary_build_state["started_at"],
-                "finished_at": mc.binary_build_state["finished_at"],
-                "upstream_versions": dict(mc.binary_build_state["upstream_versions"]),
-                "missing_binaries": miss_b,
-                "updates_available": upd_av,
-                "ffmpeg_recent": ff_recent,
-                "binary_generation": mc.AppState.binary_generation,
-            }
+        ts_snap = mc.toolsets.status()
+        ts_snap["missing_binaries"] = mc.missing_needed_tools()
 
         return {
             "server_time": int(now_t),
@@ -4266,8 +3504,6 @@ def api_v2_get_state(request: Request):
                 "ineffective_action": mc.AppState.ineffective_action,
                 "ineffective_prefix": mc.AppState.ineffective_prefix,
                 "ineffective_subfolder": mc.AppState.ineffective_subfolder,
-                "preferred_builder_worker": mc.AppState.preferred_builder_worker,
-                "auto_build_on_first_run": mc.AppState.auto_build_on_first_run,
                 "auto_update_binaries": getattr(mc.AppState, "auto_update_binaries", True),
                 "auto_update_cluster": getattr(mc.AppState, "auto_update_cluster", False),
                 "default_staging_mode": mc.AppState.default_staging_mode,
@@ -4291,7 +3527,8 @@ def api_v2_get_state(request: Request):
                 "linux_default_temp_dir": mc.AppState.linux_default_temp_dir,
             },
             "binaries": mf,
-            "binary_builder": b_snap,
+            "binary_generation": mc.AppState.binary_generation,
+            "toolset": ts_snap,
             "security": {**SEC.summary(request), "workers": WREG.summary()},
             "workers_bound_elsewhere": bound_elsewhere_list(),
             "workers_name_clash": worker_name_clashes(),
@@ -4352,10 +3589,7 @@ def api_v2_get_history(
         q_base = (
             db.query(models.Job)
             .options(defer(models.Job.hb_json_payload))
-            .filter(
-                models.Job.status == "COMPLETED",
-                or_(models.Job.preset_name.is_(None), models.Job.preset_name != "SYSTEM_BUILD"),
-            )
+            .filter(models.Job.status == "COMPLETED")
         )
         q_txt = (q or "").strip()
         if q_txt:
@@ -4409,19 +3643,6 @@ def api_v2_inspect_job(job_id: int):
         j = db.query(models.Job).filter(models.Job.id == job_id).first()
         if not j:
             raise HTTPException(status_code=404, detail="Job not found")
-        if mc.is_system_build_job(j):
-            with mc.build_lock:
-                cl = copy.deepcopy(mc.binary_build_state["checklist"])
-                c_lines = list(mc.binary_build_state["console_lines"])
-            return {
-                "job": mc.serialize_job(j),
-                "is_system_build": True,
-                "checklist": cl,
-                "console_lines": c_lines,
-                "video": {},
-                "audio_tracks": [],
-                "subtitle_tracks": [],
-            }
         it, jn = mc.unwrap_job_payload_nodes(j.hb_json_payload)
         vid_d = jn.get("Video") if isinstance(jn.get("Video"), dict) else {}
         t_node = it.get("Title") if isinstance(it.get("Title"), dict) else {}
@@ -4494,7 +3715,6 @@ def api_v2_inspect_job(job_id: int):
 
         return {
             "job": mc.serialize_job(j),
-            "is_system_build": False,
             "video": {
                 "encoder": v_enc_s,
                 "preset": v_pre_s,
@@ -4535,6 +3755,10 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                 with mc.upload_reservation_lock:
                     for jid in missing_ids:
                         mc.manual_upload_release_ids.add(int(jid))
+            names = {j.id: j.original_filename for j in target_jobs}
+        # Ruční akce do logu Manageru (2.15) – stejný tvar jako mazání
+        mc.log_user_job_action("api_jobs_upload_now_user", [(int(jid), names.get(int(jid))) for jid in req.job_ids
+                                                             if int(jid) in released_ids or int(jid) in missing_ids])
         return {
             "ok": True,
             "affected": len(released_ids) + len(missing_ids),
@@ -4543,6 +3767,14 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
         }
 
     aff = 0
+    # Ruční akce do logu Manageru (2.15): klíč textu → [(číslo, název)]; zapíše se až po uložení do databáze.
+    # Přesuny ve frontě se nezapisují.
+    acted = {}
+
+    def _note(key, j):
+        if j is not None:
+            acted.setdefault(key, []).append((j.id, j.original_filename))
+
     try:
         with db_scope(commit=True, immediate=True) as db:
             if act in ("freeze", "unfreeze"):
@@ -4557,22 +3789,21 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     if j and j.status in mc.COMPUTE_ACTIVE_STATUSES:
                         if is_w_auth and w_bound and (j.worker_name or "") != w_bound:
                             continue
+                        if bool(getattr(j, "is_paused", False)) != target_pause and not is_w_auth:
+                            # Pozastavení běžící úlohy z webu (pozastavení z okna workeru se nezapisuje)
+                            _note("api_jobs_paused_user" if target_pause else "api_jobs_unpaused_user", j)
                         setattr(j, "is_paused", target_pause)
                         mc.job_heartbeats[j.id] = time.time()
                         aff += 1
-                return {"ok": True, "affected": aff}
             elif act in ("up", "down") and len(req.job_ids) == 1:
                 tid = req.job_ids[0]
-                all_q = [
-                    j for j in (
-                        db.query(models.Job)
-                        .options(defer(models.Job.hb_json_payload))
-                        .filter(models.Job.status.in_(["WAITING", "PAUSED"]))
-                        .order_by(models.Job.priority.asc(), models.Job.created_at.asc(), models.Job.id.asc())
-                        .all()
-                    )
-                    if not mc.is_system_build_job(j)
-                ]
+                all_q = (
+                    db.query(models.Job)
+                    .options(defer(models.Job.hb_json_payload))
+                    .filter(models.Job.status.in_(["WAITING", "PAUSED"]))
+                    .order_by(models.Job.priority.asc(), models.Job.created_at.asc(), models.Job.id.asc())
+                    .all()
+                )
                 idx = next((i for i, j in enumerate(all_q) if j.id == tid), -1)
                 swap_idx = (idx - 1) if (act == "up" and idx > 0) else ((idx + 1) if (act == "down" and 0 <= idx < len(all_q) - 1) else -1)
                 if swap_idx != -1:
@@ -4591,7 +3822,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                         .filter(models.Job.id == jid)
                         .first()
                     )
-                    if j and not mc.is_system_build_job(j):
+                    if j:
                         j.priority = bp + idx
                         aff += 1
             elif act == "to_bottom":
@@ -4603,7 +3834,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                         .filter(models.Job.id == jid)
                         .first()
                     )
-                    if j and not mc.is_system_build_job(j):
+                    if j:
                         j.priority = bp + idx
                         aff += 1
             elif act == "cancel":
@@ -4615,12 +3846,8 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                         .first()
                     )
                     if j:
-                        if mc.is_system_build_job(j):
-                            with mc.build_lock:
-                                mc.binary_build_state["status"] = "IDLE"
-                                mc.binary_build_state["updating_tools"] = []
-                                mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
-                                mc.binary_build_state["step_message"] = mc.T("api_cancelled_by_user")
+                        if j.status != "CANCELLED":
+                            _note("api_jobs_cancelled_user", j)
                         j.status = "CANCELLED"
                         setattr(j, "is_paused", False)
                         mc.job_heartbeats.pop(j.id, None)
@@ -4638,26 +3865,19 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     )
                     if j:
                         if j.status in mc.COMPUTE_ACTIVE_STATUSES:
+                            if bool(getattr(j, "is_paused", False)):
+                                _note("api_jobs_unpaused_user", j)
                             setattr(j, "is_paused", False)
                             mc.job_heartbeats[j.id] = time.time()
                             aff += 1
                             continue
-                        is_sys = mc.is_system_build_job(j)
+                        _note("api_jobs_requeued_user", j)
                         mc.reset_job_for_requeue(
                             j,
-                            priority=(0 if is_sys else bp + idx),
+                            priority=bp + idx,
                             reset_attempts=True,
                             clear_errors=True,
                         )
-                        if is_sys:
-                            # Opakování selhané systémové úlohy jedním klikem: okamžitě Pri:MAX pro nejsilnější Linux worker.
-                            j.encoder_summary = mc.T("api_waiting_worker", "AUTO", "SYSTEM_BUILD")
-                            with mc.build_lock:
-                                mc.binary_build_state["status"] = "QUEUED"
-                                mc.binary_build_state["job_id"] = j.id
-                                mc.binary_build_state["progress"] = 1.0
-                                mc.binary_build_state["started_at"] = int(time.time())
-                                mc.binary_build_state["finished_at"] = 0
                         aff += 1
             elif act == "pause":
                 for jid in req.job_ids:
@@ -4669,29 +3889,21 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                     )
                     if j:
                         if j.status in mc.COMPUTE_ACTIVE_STATUSES:
+                            if not bool(getattr(j, "is_paused", False)):
+                                _note("api_jobs_paused_user", j)
                             setattr(j, "is_paused", True)
                             mc.job_heartbeats[j.id] = time.time()
                             aff += 1
-                        elif j.status == "WAITING" and not mc.is_system_build_job(j):
+                        elif j.status == "WAITING":
+                            _note("api_jobs_postponed_user", j)
                             j.status = "PAUSED"
                             aff += 1
             elif act == "delete":
                 del_rows = (
-                    db.query(models.Job.id, models.Job.original_filename, models.Job.preset_name)
+                    db.query(models.Job.id, models.Job.original_filename)
                     .filter(models.Job.id.in_(req.job_ids))
                     .all()
                 )
-                sys_rows = (
-                    db.query(models.Job)
-                    .options(defer(models.Job.hb_json_payload))
-                    .filter(models.Job.id.in_(req.job_ids), models.Job.preset_name == "SYSTEM_BUILD")
-                    .all()
-                )
-                if sys_rows:
-                    with mc.build_lock:
-                        mc.binary_build_state["status"] = "IDLE"
-                        mc.binary_build_state["updating_tools"] = []
-                        mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
                 with mc.media_cache_lock:
                     for jid in req.job_ids:
                         mc.job_info_cache.pop(jid, None)
@@ -4703,17 +3915,14 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                 aff = db.query(models.Job).filter(models.Job.id.in_(req.job_ids)).delete(synchronize_session=False)
                 mc.invalidate_analytics_cache()
                 # Smazané úlohy do logu Manageru (2.14) – jinak z logu nejde poznat, proč úloha zmizela
-                user_rows = [r for r in del_rows if str(r.preset_name or "") != "SYSTEM_BUILD"]
-                if user_rows:
-                    shown = ", ".join(f"#{r.id} {r.original_filename or ''}".strip() for r in user_rows[:5])
-                    if len(user_rows) > 5:
-                        shown += " " + mc.T("api_jobs_deleted_more", len(user_rows) - 5)
-                    mc.append_manager_log(mc.T("api_jobs_deleted_user", len(user_rows), shown))
+                acted["api_jobs_deleted_user"] = [(r.id, r.original_filename) for r in del_rows]
     except HTTPException:
         raise
     except Exception as e:
         mc.logger.error(f"Error in api_v2_jobs_action ({act}): {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+    for key, rows in acted.items():
+        mc.log_user_job_action(key, rows)
     return {"ok": True, "affected": aff}
 
 
@@ -4735,7 +3944,7 @@ def api_v2_reorder_jobs(req: V2ReorderRequest):
             ordered_jobs = [
                 j_map[jid]
                 for jid in req.ordered_ids
-                if jid in j_map and not mc.is_system_build_job(j_map[jid]) and j_map[jid].status not in (mc.ACTIVE_JOB_STATUSES + ["COMPLETED"])
+                if jid in j_map and j_map[jid].status not in (mc.ACTIVE_JOB_STATUSES + ["COMPLETED"])
             ]
             if ordered_jobs:
                 prios = sorted(int(j.priority) for j in ordered_jobs)
@@ -4761,10 +3970,10 @@ def api_v2_reorder_jobs(req: V2ReorderRequest):
 @fastapi_app.get("/api/v2/jobs/duplicates")
 def api_v2_scan_duplicates():
     with db_scope() as db:
-        q_jobs = [
-            j for j in db.query(models.Job).filter(models.Job.status.in_(mc.ACTIVE_JOB_STATUSES + ["WAITING", "PAUSED"])).order_by(models.Job.id.asc()).all()
-            if not mc.is_system_build_job(j)
-        ]
+        q_jobs = (
+            db.query(models.Job).filter(models.Job.status.in_(mc.ACTIVE_JOB_STATUSES + ["WAITING", "PAUSED"]))
+            .order_by(models.Job.id.asc()).all()
+        )
 
         meta, by_dest = {}, {}
         for j in q_jobs:
@@ -4800,6 +4009,7 @@ def api_v2_scan_duplicates():
 def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
     sc = api_v2_scan_duplicates()
     ex_g, df_g = sc["exact_groups"], sc["diff_groups"]
+    log_key, log_rows = "", []   # ruční akce do logu Manageru (2.15) – zapíše se až po uložení do databáze
 
     try:
         with db_scope(commit=True) as db:
@@ -4813,29 +4023,38 @@ def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
                             tag = f"RF{rf_v}_ID{dj.id}" if rf_v is not None else f"ID{dj.id}"
                             mc.rename_job_destination(db, dj, tag)
                             ren_c += 1
-                return {"ok": True, "renamed": ren_c}
+                            log_rows.append((dj.id, it.get("original_filename")))
+                log_key, result = "api_jobs_dup_renamed_user", {"ok": True, "renamed": ren_c}
+            else:
+                del_ids = []
+                t_grps = ex_g + (df_g if req.include_diff else [])
+                for g in t_grps:
+                    run_g = [x for x in g if x["status"] in mc.ACTIVE_JOB_STATUSES]
+                    keeper = run_g[0] if run_g else (max(g, key=lambda x: x["id"]) if req.keep_mode == "newer" else min(g, key=lambda x: x["id"]))
+                    for x in g:
+                        if x["id"] != keeper["id"] and x["status"] not in mc.ACTIVE_JOB_STATUSES:
+                            del_ids.append(x["id"])
 
-            del_ids = []
-            t_grps = ex_g + (df_g if req.include_diff else [])
-            for g in t_grps:
-                run_g = [x for x in g if x["status"] in mc.ACTIVE_JOB_STATUSES]
-                keeper = run_g[0] if run_g else (max(g, key=lambda x: x["id"]) if req.keep_mode == "newer" else min(g, key=lambda x: x["id"]))
-                for x in g:
-                    if x["id"] != keeper["id"] and x["status"] not in mc.ACTIVE_JOB_STATUSES:
-                        del_ids.append(x["id"])
-
-            del_c = 0
-            if del_ids:
-                with mc.media_cache_lock:
+                del_c = 0
+                if del_ids:
+                    names = {x["id"]: x.get("original_filename") for g in t_grps for x in g}
+                    with mc.media_cache_lock:
+                        for did in del_ids:
+                            mc.job_info_cache.pop(did, None)
                     for did in del_ids:
-                        mc.job_info_cache.pop(did, None)
-                del_c = db.query(models.Job).filter(models.Job.id.in_(del_ids)).delete(synchronize_session=False)
-            return {"ok": True, "deleted": del_c}
+                        mc.clear_job_failure_record(did)
+                    del_c = db.query(models.Job).filter(models.Job.id.in_(del_ids)).delete(synchronize_session=False)
+                    log_rows = [(did, names.get(did)) for did in del_ids]
+                log_key, result = "api_jobs_dup_deleted_user", {"ok": True, "deleted": del_c}
     except HTTPException:
         raise
     except Exception as e:
         mc.logger.error(f"Error resolving duplicates: {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+    if log_key == "api_jobs_dup_deleted_user" and log_rows:
+        mc.invalidate_analytics_cache()
+    mc.log_user_job_action(log_key, log_rows)
+    return result
 
 
 MAX_QUEUE_IMPORT_BYTES = 20 * 1024 * 1024
@@ -5059,12 +4278,6 @@ def api_v2_stop_worker_and_jobs(worker_name: str, req: V2WorkerStopRequest = Non
                 .all()
             )
             for j in r_jobs:
-                if mc.is_system_build_job(j):
-                    with mc.build_lock:
-                        mc.binary_build_state["status"] = "IDLE"
-                        mc.binary_build_state["updating_tools"] = []
-                        mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
-                        mc.binary_build_state["step_message"] = mc.T("api_stopped_by_user")
                 j.status = "CANCELLED"
                 setattr(j, "is_paused", False)
                 mc.job_heartbeats.pop(j.id, None)
@@ -5083,7 +4296,11 @@ def api_v2_stop_worker_and_jobs(worker_name: str, req: V2WorkerStopRequest = Non
 
 
 @fastapi_app.delete("/api/v2/workers/{worker_name}")
-def api_v2_delete_worker(worker_name: str):
+def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = False, history: bool = False):
+    # 2.15.0-dev.15: potvrzení na kartě – volitelně zrušit i schválení (klíč workeru) a smazat historii ve Statistikách.
+    # Worker (požadavek s jeho klíčem) mazat nesmí nic – ani sebe, ani jiné workery.
+    if getattr(request.state, "is_worker_auth", False):
+        raise HTTPException(status_code=403, detail="worker_action_not_allowed")
     with db_scope(commit=True, immediate=True) as db:
         r_cnt = db.query(models.Job.id).filter(
             models.Job.worker_name == worker_name,
@@ -5095,11 +4312,19 @@ def api_v2_delete_worker(worker_name: str):
                 detail=mc.T("api_cannot_delete_worker_while", worker_name, r_cnt)
             )
         db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == worker_name).delete()
+        # poslední známé údaje workeru pro kartu offline (2.15.0-dev.21)
+        db.query(models.WorkerInfo).filter(models.WorkerInfo.worker_name == worker_name).delete()
         db.flush()
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
         mc.save_manager_config(db)
-    return {"ok": True}
+    out = {"ok": True, "revoked": 0}
+    if revoke:
+        out["revoked"] = WREG.remove_by_name(worker_name)
+    if history:
+        res = _delete_worker_stats_response(worker_name)
+        out["history"] = {"deleted_rows": int(res.get("deleted_rows") or 0), "deleted_jobs": int(res.get("deleted_jobs") or 0)}
+    return out
 
 
 @fastapi_app.post("/api/v2/cluster/action")
@@ -5173,12 +4398,6 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     .filter(models.Job.status.in_(mc.ACTIVE_JOB_STATUSES))
                     .all()
                 ):
-                    if mc.is_system_build_job(j):
-                        with mc.build_lock:
-                            mc.binary_build_state["status"] = "IDLE"
-                            mc.binary_build_state["updating_tools"] = []
-                            mc.binary_build_state["chain_arm64"] = None   # zrušené sestavení = bez navazující ARM části
-                            mc.binary_build_state["step_message"] = mc.T("api_stopped_by_user")
                     j.status = "CANCELLED"
                     setattr(j, "is_paused", False)
                     mc.job_heartbeats.pop(j.id, None)
@@ -5191,10 +4410,9 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 )
             elif act in ("pause_all", "resume_all"):
                 if act == "pause_all":
-                    db.query(models.Job).filter(
-                        models.Job.status == "WAITING",
-                        or_(models.Job.preset_name.is_(None), models.Job.preset_name != "SYSTEM_BUILD"),
-                    ).update({models.Job.status: "PAUSED"}, synchronize_session=False)
+                    db.query(models.Job).filter(models.Job.status == "WAITING").update(
+                        {models.Job.status: "PAUSED"}, synchronize_session=False
+                    )
                 else:
                     db.query(models.Job).filter(models.Job.status == "PAUSED").update(
                         {models.Job.status: "WAITING"}, synchronize_session=False
@@ -5211,7 +4429,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 for idx, j in enumerate(e_jobs):
                     mc.reset_job_for_requeue(
                         j,
-                        priority=(0 if mc.is_system_build_job(j) else bp + idx),
+                        priority=bp + idx,
                         reset_attempts=True,
                         clear_errors=True,
                     )
@@ -5236,7 +4454,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     "onboarding_done",
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
                     "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
-                    "smart_premux", "auto_build_on_first_run", "auto_update_binaries", "auto_update_cluster",
+                    "smart_premux", "auto_update_binaries", "auto_update_cluster",
                     "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full"
                 ):
                     if bk in req.settings:
@@ -5267,13 +4485,13 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     mc.AppState.ram_format = str(req.settings["ram_format"])
                 for sk in (
                     "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
-                    "preferred_builder_worker", "default_staging_mode", "default_power_mode"
+                    "default_staging_mode", "default_power_mode"
                 ):
                     if sk in req.settings and req.settings[sk] is not None:
                         vs = mc.sanitize_display_name(req.settings[sk])
                         if sk == "default_power_mode" and vs not in mc.VALID_POWER_MODES:
                             continue
-                        if sk not in ("preferred_builder_worker", "default_staging_mode", "default_power_mode"):
+                        if sk not in ("default_staging_mode", "default_power_mode"):
                             vs = re.sub(r'[<>:"/\\|?*]', '_', vs)
                         if vs:
                             setattr(mc.AppState, sk, vs)
@@ -5291,8 +4509,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                             val_p = mc.sanitize_path(req.settings[pk]) if pk.endswith("_dir") else str(req.settings[pk]).strip()
                         setattr(mc.AppState, pk, val_p)
                 mc.save_manager_config()
-
-                auto_build_tick_async("settings", True)
+                if "auto_update_binaries" in req.settings:
+                    mc.toolsets.tick(force=True)   # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
     except HTTPException:
         raise
     except Exception as e:

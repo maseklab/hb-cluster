@@ -15,6 +15,7 @@
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-manager"><img src="docs/badges/docker-manager.svg" alt="Docker obraz Manageru"></a>
   <a href="https://github.com/maseklab/hb-cluster/pkgs/container/hb-worker"><img src="docs/badges/docker-worker.svg" alt="Docker obraz workeru"></a>
   <a href="docs/cs/workers.md#arm-arm64--beta"><img src="docs/badges/platforms.svg" alt="Platformy: amd64, arm64 (beta)"></a>
+  <a href="docs/cs/encoding.md#kódovací-nástroje"><img src="docs/badges/tools.svg" alt="Verze nástrojů"></a>
   <a href="LICENSE"><img src="docs/badges/license.svg" alt="Licence MIT"></a>
   <a href="https://ko-fi.com/maseklab"><img src="docs/badges/kofi-cs.svg" alt="Ko-fi"></a>
 </p>
@@ -39,7 +40,7 @@
 
 - 🎯 **Vaše nastavení pro každý film** – nic nerozhoduje jedno společné pravidlo, každá úloha si nese přesně to, co jste nastavili v HandBrake. Jde i celá složka s jedním presetem.
 - 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru; fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
-- 🎮 **I na grafické kartě (beta)** – úlohy pro kodéry NVIDIA NVENC, Intel Quick Sync nebo AMD dostanou jen workery, které si přesně ten kodér vyzkoušely; grafika má vlastní sloty vedle procesoru. *(Zatím Windows workery.)*
+- 🎮 **I na grafické kartě (beta)** – úlohy pro kodéry NVIDIA NVENC, Intel Quick Sync nebo AMD dostanou jen workery, které si přesně ten kodér vyzkoušely; grafika má vlastní sloty vedle procesoru. *(Windows: NVIDIA, Intel, AMD; Linux v Dockeru: NVIDIA, Intel.)*
 - 💿 **Blu-ray složky a `.iso`** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, čisté titulky.
 - 📱 **Ovládání z jednoho místa** – fronta, monitoring, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace.
 - 🔄 **Aktualizuje se sám** – Manager i workery jedním klepnutím (nebo automaticky); workery napřed dokončí rozpracovanou úlohu.
@@ -112,7 +113,7 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 | Část | Běží na | Poznámka |
 |---|---|---|
 | **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. |
-| **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Sestavuje statické HandBrakeCLI / FFmpeg pro celý cluster; ARM worker sestavuje nástroje pro ARM workery. Viz [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
+| **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Kódovací nástroje dostává od Manageru (sada nástrojů sestavená GitHub Actions). Převod na grafické kartě (beta): NVIDIA, Intel (x86-64). Viz [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
 | **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. Převod na grafické kartě (beta): NVIDIA, Intel, AMD. |
 | **Prohlížeč** | Aktuální Chrome, Edge, Firefox, Safari – počítač i mobil | Jde nainstalovat jako aplikace (PWA). |
 
@@ -126,11 +127,10 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 ## Soukromí
 
-HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHubu (kontrola aktualizací, Docker obrazy) a k oficiálním zdrojům kódovacích nástrojů (HandBrake, FFmpeg, MKVToolNix, 7-Zip), když je sestavuje nebo aktualizuje. Workery komunikují jen s vaším Managerem; Windows worker navíc doinstaluje Python z wingetu nebo python.org, pokud chybí.
+HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHubu (kontrola aktualizací, Docker obrazy, sady s kódovacími nástroji). Workery komunikují jen s vaším Managerem; Windows worker navíc doinstaluje Python z wingetu nebo python.org, pokud chybí.
 
 ## Plánovaný vývoj
 
-- **Převod na grafické kartě i na Linux workerech** – Windows workery už převádějí na grafikách NVIDIA, Intel a AMD (beta); Linux workery budou následovat (Intel Quick Sync, NVIDIA).
 - **Tvorba úloh v prohlížeči** – výběr videí, stop a presetů přímo v Manageru bez exportu `.json`.
 - **Režim Turbo** – rozdělit jeden dlouhý film na části, převést je na všech workerech najednou a spojit.
 - **Motivy vzhledu** – světlý, tmavý, OLED černý a další.
@@ -151,10 +151,10 @@ Našli jste chybu nebo máte nápad? Založte [issue](https://github.com/masekla
 
 Software je poskytován **„tak, jak je“**, bez jakékoli záruky. Používáte ho na vlastní riziko; před smazáním originálů vždy zkontrolujte převedené soubory. Autor neodpovídá za ztrátu dat, poškozené soubory ani opotřebení hardwaru při dlouhé a vysoké zátěži.
 
-HB Cluster je samostatný nástroj pro řízení převodů. Stahuje nebo sestavuje neupravené nástroje třetích stran z jejich oficiálních zdrojů; zůstávají majetkem svých autorů a řídí se vlastními licencemi:
+HB Cluster je samostatný nástroj pro řízení převodů. Kódovací nástroje třetích stran sestavuje z jejich neupravených oficiálních zdrojů GitHub Actions v tomto repozitáři a vydává je jako sady nástrojů (vydání `tools-…` i s kompletními zdrojovými kódy); Manager si je stahuje odtud. Zůstávají majetkem svých autorů a řídí se vlastními licencemi:
 
 - [HandBrake / HandBrakeCLI](https://handbrake.fr/) – GPL-2.0
-- [FFmpeg / FFprobe](https://ffmpeg.org/) – LGPL-2.1+ / GPL-2.0+ (statická sestavení)
+- [FFmpeg / FFprobe](https://ffmpeg.org/) – LGPL-2.1+ (vlastní sestavení bez částí pod GPL)
 - [MKVToolNix](https://mkvtoolnix.download/) (`mkvmerge`, `mkvpropedit`) – GPL-2.0
 - [7-Zip](https://www.7-zip.org/) (`7z`, `7zz`) – LGPL-2.1+ / BSD-3-Clause
 - Webové rozhraní: [Vue.js](https://vuejs.org/), [SortableJS](https://sortablejs.github.io/Sortable/), [Tailwind CSS](https://tailwindcss.com/) – MIT

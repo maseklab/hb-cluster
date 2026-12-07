@@ -3,10 +3,10 @@
 
 Spustí Manager a Linux worker z publikovaných obrazů vedle sebe (Docker Compose, bez emulace) a ověří celý tok:
   1. obě služby běží na očekávané architektuře,
-  2. worker si sám sestaví centrální nástroje pro svou architekturu (u ARM sada "linux_arm64", vč. kompilace HandBrakeCLI)
-     a začne je používat (HandBrakeCLI z Manageru, ne systémový balíček),
+  2. Manager si stáhne sadu nástrojů z GitHubu pro architekturu workeru (u ARM platforma "linux_arm64") a worker
+     ji od něj převezme (obraz workeru vlastní nástroje nemá, 2.15),
   3. import fronty ve formátu Windows HandBrake GUI (scripts/ci/hb-ci-queue.json) projde a převod krátkého
-     vygenerovaného videa skončí s výsledkem H.265 + zvuk.
+     vygenerovaného videa (vyrobí ho ffmpeg ze sady ve workeru) skončí s výsledkem H.265 + zvuk.
 Při chybě uloží logy obou kontejnerů a stav Manageru do <work>/logs (workflow je nahraje jako artefakt).
 
 Použití:  python3 scripts/ci_arm_e2e.py --work /tmp/hb-e2e [--tag dev] [--expect-arch arm64]
@@ -33,6 +33,9 @@ ALL_TOOLS = ("hbcli", "ffmpeg", "ffprobe", "mkvpropedit", "mkvmerge", "7z")
 LINUX_SETS = {"amd64": "linux", "arm64": "linux_arm64"}
 MACHINE = {"amd64": "x86_64", "arm64": "aarch64"}
 WORKER_NAME = "CI-Worker"
+# Složka s nástroji workeru v kontejneru. Od 2.15.0-dev.7 má každá sada vlastní podsložku a /data/binaries/current.json
+# ukazuje na tu, se kterou poběží nové převody – nastaví worker_tools_dir(), jakmile worker nástroje převezme.
+WORKER_BIN = "/data/binaries"
 
 COMPOSE = """name: hb-e2e
 services:
@@ -43,6 +46,7 @@ services:
       - "127.0.0.1:{port}:8383"
     environment:
       - TZ=UTC
+      - HB_UPDATE_CHANNEL={channel}
     volumes:
       - ./manager-data:/data
       - ./inputs:/inputs:ro
@@ -123,29 +127,45 @@ def wait_for(what, fn, timeout_s, interval_s=10):
         time.sleep(interval_s)
 
 
+def worker_tools_dir():
+    """Složka aktuální sady nástrojů ve workeru (/data/binaries/<sada>_<otisk>_g<generace> podle current.json)."""
+    r = run(["docker", "exec", "hb-e2e-worker", "cat", "/data/binaries/current.json"], check=False, timeout=60)
+    try:
+        name = str((json.loads(r.stdout or "{}") or {}).get("name") or "")
+    except (ValueError, AttributeError):
+        name = ""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        raise TestFailed(f"worker has no current tool set folder in /data/binaries/current.json: "
+                         f"{((r.stdout or '') + (r.stderr or '')).strip()[:300]}")
+    return "/data/binaries/" + name
+
+
 def make_sample(args, work):
+    """Krátké zkušební video. V kontejneru workeru ffmpegem ze sady nástrojů (obraz vlastní ffmpeg nemá; sada je
+    LGPL build bez libx264 – video MPEG-4 Part 2, zvuk AC-3), lokálně systémovým ffmpeg."""
     dst = os.path.join(work, "inputs", SAMPLE_REL)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     ff_args = ["-hide_banner", "-loglevel", "error", "-y",
                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
                "-t", "8", "-map", "0:v", "-map", "1:a",
-               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-b:a", "128k", "-ac", "2"]
+               "-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-b:a", "128k", "-ac", "2"]
     if args.local:
         run(["ffmpeg"] + ff_args + [dst])
     else:
-        run(["docker", "run", "--rm", "--entrypoint", "ffmpeg", "-v", f"{os.path.dirname(dst)}:/s",
-             args.worker_image] + ff_args + ["/s/" + os.path.basename(dst)])
+        tmp_c = "/data/" + os.path.basename(dst)
+        run(["docker", "exec", "hb-e2e-worker", WORKER_BIN + "/ffmpeg"] + ff_args + [tmp_c])
+        shutil.copyfile(os.path.join(work, "worker-data", os.path.basename(dst)), dst)
     log(f"sample video ready: {SAMPLE_REL} ({os.path.getsize(dst)} B)")
 
 
-def probe(args, path):
+def probe(args, path, work):
     pr_args = ["-v", "error", "-show_entries", "stream=codec_type,codec_name:format=duration", "-of", "json"]
     if args.local:
         r = run(["ffprobe"] + pr_args + [path])
     else:
-        r = run(["docker", "run", "--rm", "--entrypoint", "ffprobe", "-v", f"{os.path.dirname(path)}:/o:ro",
-                 args.worker_image] + pr_args + ["/o/" + os.path.basename(path)])
+        rel = os.path.relpath(path, os.path.join(work, "outputs")).replace(os.sep, "/")
+        r = run(["docker", "exec", "hb-e2e-worker", WORKER_BIN + "/ffprobe"] + pr_args + ["/outputs/" + rel])
     return json.loads(r.stdout or "{}")
 
 
@@ -165,7 +185,7 @@ def collect_logs(args, work, mgr):
                     f.write((r.stdout or "") + (r.stderr or ""))
             except Exception as e:
                 log(f"docker logs {c} failed: {e}")
-    for name, path in (("state.json", "/api/v2/state"), ("binaries.json", "/api/binaries/status")):
+    for name, path in (("state.json", "/api/v2/state"), ("toolset.json", "/api/v2/toolset")):
         try:
             d = mgr.try_get(path, 30) if mgr else None
             if d is not None:
@@ -184,17 +204,19 @@ def find_worker(state):
 
 
 def main():
+    global WORKER_BIN
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", default="/tmp/hb-e2e")
     ap.add_argument("--tag", default="dev", help="tag obrazů ghcr.io/maseklab/hb-manager|hb-worker")
     ap.add_argument("--registry", default="ghcr.io/maseklab")
     ap.add_argument("--expect-arch", default="", help="amd64 / arm64 (výchozí = architektura tohoto stroje)")
     ap.add_argument("--port", type=int, default=8383)
-    ap.add_argument("--tools-timeout", type=int, default=75, help="minuty na sestavení nástrojů")
+    ap.add_argument("--tools-timeout", type=int, default=20, help="minuty na stažení sady nástrojů")
+    ap.add_argument("--channel", default="dev", help="kanál Manageru pro sadu nástrojů (dev = nejnovější sada z GitHubu)")
     ap.add_argument("--encode-timeout", type=int, default=20, help="minuty na zkušební převod")
     ap.add_argument("--local", action="store_true", help="bez Dockeru – Manager a worker už běží (ladění)")
     ap.add_argument("--manager-url", default="")
-    ap.add_argument("--skip-tools", action="store_true", help="jen s --local: nečekat na sestavení nástrojů (ladění)")
+    ap.add_argument("--skip-tools", action="store_true", help="jen s --local: nečekat na nástroje (ladění)")
     args = ap.parse_args()
 
     arch = args.expect_arch or host_arch()
@@ -208,7 +230,7 @@ def main():
     log(f"HB Cluster e2e test – architecture {arch} (tool set '{lin_set}'), images :{args.tag}, work dir {work}")
 
     try:
-        # 0) příprava: čistá pracovní složka, zkušební video
+        # 0) příprava: čistá pracovní složka
         if not args.local:
             if os.path.isdir(work):
                 shutil.rmtree(work, ignore_errors=True)
@@ -216,12 +238,12 @@ def main():
                 os.makedirs(os.path.join(work, d), exist_ok=True)
             run(["docker", "pull", "-q", args.manager_image], timeout=900)
             run(["docker", "pull", "-q", args.worker_image], timeout=900)
-        make_sample(args, work)
 
         # 1) start a architektura
         if not args.local:
             with open(os.path.join(work, "docker-compose.yml"), "w", encoding="utf-8") as f:
-                f.write(COMPOSE.format(mgr=args.manager_image, wrk=args.worker_image, port=args.port, name=WORKER_NAME))
+                f.write(COMPOSE.format(mgr=args.manager_image, wrk=args.worker_image, port=args.port, name=WORKER_NAME,
+                                       channel=args.channel))
             run(["docker", "compose", "-f", os.path.join(work, "docker-compose.yml"), "up", "-d"], timeout=300)
             for c in ("hb-e2e-manager", "hb-e2e-worker"):
                 m = run(["docker", "exec", c, "uname", "-m"]).stdout.strip()
@@ -241,26 +263,28 @@ def main():
             return bool(w.get("is_online")) and w.get("arch") == arch, f"online={w.get('is_online')} arch={w.get('arch')} v{w.get('version')}"
         wait_for("worker", worker_online, 300, 5)
 
-        # 2) centrální nástroje pro architekturu workeru (Manager je sestaví sám – automatika prvního spuštění)
+        # 2) sada nástrojů pro architekturu workeru: Manager ji stáhne z GitHubu sám (platforma workeru v clusteru)
         def tools_ready():
-            b = mgr.try_get("/api/binaries/status", 30)
+            b = mgr.try_get("/api/v2/toolset", 30)
             if not b:
                 return False, "Manager not answering"
-            st = (b.get("binary_builder") or {})
+            ts = b.get("toolset") or {}
+            pl = (ts.get("platforms") or {}).get(lin_set) or {}
             sset = (b.get("binaries") or {}).get(lin_set) or {}
             have = [t for t in ALL_TOOLS if (sset.get(t) or {}).get("available")]
-            status = st.get("status") or "?"
-            if status == "ERROR" and len(have) < len(ALL_TOOLS):
-                raise TestFailed(f"tool build failed: {st.get('step_message')}")
-            state = f"{len(have)}/{len(ALL_TOOLS)} {lin_set} tools, builder {status} ({st.get('build_arch', '?')}) {str(st.get('step_message') or '')[:90]}"
-            return len(have) == len(ALL_TOOLS) and status not in ("QUEUED", "BUILDING"), state
+            if ts.get("error") and not ts.get("busy") and pl.get("state") != "ok":
+                raise TestFailed(f"tool set download failed: {ts.get('error')}")
+            state = (f"{len(have)}/{len(ALL_TOOLS)} {lin_set} tools, platform {pl.get('state')} {pl.get('set') or ''}, "
+                     f"Manager {ts.get('phase') or 'idle'} {ts.get('busy_set') or ''} {ts.get('done', 0)}/{ts.get('total', 0)} B, "
+                     f"active {(ts.get('active') or {}).get('set') or '-'}")
+            return len(have) == len(ALL_TOOLS) and pl.get("state") == "ok", state
         if args.local and args.skip_tools:
             log("tools: skipped (--local --skip-tools)")
         else:
-            wait_for("tools", tools_ready, args.tools_timeout * 60, 20)
-            b = mgr.get("/api/binaries/status")
+            wait_for("tools", tools_ready, args.tools_timeout * 60, 10)
+            b = mgr.get("/api/v2/toolset")
             hb_ver = ((b.get("binaries") or {}).get(lin_set) or {}).get("hbcli", {}).get("version") or ""
-            log(f"{lin_set} HandBrakeCLI version on Manager: {hb_ver or '?'}")
+            log(f"{lin_set} tool set {((b.get('toolset') or {}).get('active') or {}).get('set')}: HandBrakeCLI {hb_ver or '?'}")
 
         def worker_uses_central():
             w = find_worker(mgr.try_get("/api/v2/state", 30)) or {}
@@ -274,10 +298,13 @@ def main():
             wait_for("worker tools", worker_uses_central, 600, 10)
             if not args.local:
                 # Centrální nástroje, které si worker stáhl, musí jít na této architektuře opravdu spustit
-                for cmd in (["/data/binaries/HandBrakeCLI", "--version"], ["/data/binaries/ffmpeg", "-version"],
-                            ["/data/binaries/ffprobe", "-version"],
-                            ["/data/binaries/mkvmerge", "--version"], ["/data/binaries/mkvpropedit", "--version"],
-                            ["/data/binaries/7zz", "i"]):
+                # (ze složky aktuální sady – od 2.15.0-dev.7 má každá sada ve workeru vlastní složku)
+                WORKER_BIN = worker_tools_dir()
+                log(f"worker tool set folder: {WORKER_BIN}")
+                for cmd in ([WORKER_BIN + "/HandBrakeCLI", "--version"], [WORKER_BIN + "/ffmpeg", "-version"],
+                            [WORKER_BIN + "/ffprobe", "-version"],
+                            [WORKER_BIN + "/mkvmerge", "--version"], [WORKER_BIN + "/mkvpropedit", "--version"],
+                            [WORKER_BIN + "/7zz", "i"]):
                     r = run(["docker", "exec", "hb-e2e-worker"] + cmd, check=False, timeout=60)
                     first = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
                     # HandBrakeCLI: stačí výpis verze („HandBrake 1.x“) – ne samotné slovo z cesty v chybě zavaděče knihoven
@@ -285,7 +312,8 @@ def main():
                         raise TestFailed(f"central tool does not run in the worker: {' '.join(cmd)} (exit {r.returncode}): {' | '.join(first[-5:])}")
                     log(f"{os.path.basename(cmd[0])}: {first[0][:100] if first else 'OK'}")
 
-        # 3) zkušební převod z exportu fronty Windows HandBrake GUI
+        # 3) zkušební video (ffmpeg ze sady) a převod z exportu fronty Windows HandBrake GUI
+        make_sample(args, work)
         with open(QUEUE_FIXTURE, "rb") as f:
             res = mgr.upload_json("/api/v2/jobs/import", "hb-ci-queue.json", f.read())
         if not res.get("ok") or int(res.get("added") or 0) != 1:
@@ -319,7 +347,7 @@ def main():
         if not outs:
             raise TestFailed("no output file hb-ci-sample*.mkv in outputs")
         out = max(outs, key=os.path.getmtime)
-        info = probe(args, out)
+        info = probe(args, out, work)
         streams = info.get("streams") or []
         vcod = [s.get("codec_name") for s in streams if s.get("codec_type") == "video"]
         acod = [s.get("codec_name") for s in streams if s.get("codec_type") == "audio"]

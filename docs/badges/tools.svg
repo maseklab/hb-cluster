@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="223" height="20" role="img" aria-label="tools: HandBrake 1.11.2, FFmpeg 9.1, MKVToolNix 104.0, 7-Zip 26.06">
+<title>tools: HandBrake 1.11.2, FFmpeg 9.1, MKVToolNix 104.0, 7-Zip 26.06</title>
+<defs>
+<linearGradient id="l" x1="50%" y1="0%" x2="50%" y2="100%"><stop stop-color="#444D56" offset="0%"/><stop stop-color="#24292E" offset="100%"/></linearGradient>
+<linearGradient id="r" x1="50%" y1="0%" x2="50%" y2="100%"><stop stop-color="#EE7638" offset="0%"/><stop stop-color="#EA580C" offset="100%"/></linearGradient>
+</defs>
+<path fill="url(#l)" d="M3 0h35v20H3a3 3 0 0 1-3-3V3a3 3 0 0 1 3-3z"/>
+<path fill="url(#r)" d="M38 0h182a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3h-182z"/>
+<g font-family="'DejaVu Sans',Verdana,Geneva,sans-serif" font-size="11"><text fill="#010101" fill-opacity=".3" aria-hidden="true" x="6" textLength="26.6" lengthAdjust="spacingAndGlyphs" y="15">tools</text><text fill="#FFFFFF" x="6" textLength="26.6" lengthAdjust="spacingAndGlyphs" y="14">tools</text><text fill="#010101" fill-opacity=".3" aria-hidden="true" x="43" textLength="175.2" lengthAdjust="spacingAndGlyphs" y="15">HandBrake 1.11.2 | FFmpeg 9.1</text><text fill="#FFFFFF" x="43" textLength="175.2" lengthAdjust="spacingAndGlyphs" y="14">HandBrake 1.11.2 | FFmpeg 9.1</text></g>
+</svg>

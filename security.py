@@ -48,13 +48,11 @@ PUBLIC_PREFIX = ("/static/",)
 WORKER_PUBLIC_EXACT = {
     "/api/workers/handshake", "/api/workers/ping", "/api/locales",
     "/api/v2/cluster/action", "/api/v2/jobs/action",
-    "/api/v2/binaries/build_progress",
     "/api/v2/workers/package/windows", "/api/v2/workers/download_windows_package", "/api/worker/download_windows_zip",
 }
 WORKER_PUBLIC_PREFIX = (
     "/api/jobs/",            # next, progress, complete, relay_* … (web používá /api/v2/jobs/…)
     "/api/update/",          # OTA balíčky, binárky, certifikát
-    "/api/v2/binaries/upload/",
 )
 
 
@@ -84,12 +82,10 @@ def worker_guard_kind(path: str):
     parts = p.strip("/").split("/")
     if len(parts) == 5 and parts[:3] == ["api", "v2", "workers"] and parts[4] == "policy":
         return "shared"
-    if p in ("/api/workers/handshake", "/api/workers/ping", "/api/v2/binaries/build_progress"):
+    if p in ("/api/workers/handshake", "/api/workers/ping"):
         return "worker"
     if len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "config":
         return "worker"
-    if p.startswith("/api/v2/binaries/upload/"):
-        return "shared"                       # builder (worker) i ruční nahrání z webu; builder hlídá main._builder_upload_refusal
     if p.startswith("/api/jobs/"):
         return "worker"
     return None
@@ -677,9 +673,7 @@ class SecurityStore:
 # ==============================================================================
 class WorkerRegistry:
     """Klíče workerů + schvalování (Zabezpečení, krok 2).
-    status: known (zapsán při vypnutém schvalování) | approved | pending | rejected (do `until`) | ignored
-    test=True = zbytek dřívější simulované žádosti (funkce odstraněna) – nikdy nedostane přístup a při
-    prvním přehledu se smaže."""
+    status: known (zapsán při vypnutém schvalování) | approved | pending | rejected (do `until`) | ignored"""
     SAVE_EVERY_S = 60
     REJECT_SEC = 24 * 3600
     AUTO_WINDOW_SEC = 15 * 60
@@ -691,7 +685,7 @@ class WorkerRegistry:
         self.path = path
         self.log = log or (lambda m: None)
         self.lock = threading.RLock()
-        self.keys = {}          # sha(key) -> {id, name, bound_name, first_seen, last_seen, ip, version, status, until, test}
+        self.keys = {}          # sha(key) -> {id, name, bound_name, first_seen, last_seen, ip, version, status, until}
         self.approval = False
         self.auto_until = 0.0
         self.join_tokens = {}   # sha(token) -> {expires, join, join_used}
@@ -776,7 +770,7 @@ class WorkerRegistry:
                         self.keys.pop(oldest_k, None)
                     else:
                         return
-                if name and any(r.get("name") == name and not r.get("test") for r in self.keys.values()):
+                if name and any(r.get("name") == name for r in self.keys.values()):
                     self.log(f"[SECURITY] Worker „{name}“ se ohlásil s NOVÝM klíčem (přeinstalace?) z {ip}.")
                 self.keys[kh] = {"id": kh[:12], "name": name, "first_seen": now, "last_seen": now, "ip": ip,
                                  "version": version, "status": "known"}
@@ -881,7 +875,7 @@ class WorkerRegistry:
             if self.approval:
                 n = 0
                 for r in self.keys.values():
-                    if r.get("status") == "known" and not r.get("test"):
+                    if r.get("status") == "known":
                         r["status"] = "approved"
                         if r.get("name"):
                             r["bound_name"] = r["name"]
@@ -910,10 +904,6 @@ class WorkerRegistry:
             if not r:
                 return {"ok": False}
             name = r.get("name") or "?"
-            if r.get("test"):
-                self.keys.pop(kh, None)
-                self._save(force=True)
-                return {"ok": True, "action": "remove", "name": name}
             if action == "approve":
                 r["status"] = "approved"
                 if r.get("name"):
@@ -933,6 +923,22 @@ class WorkerRegistry:
             self.log(f"[SECURITY] Worker „{name}“: {action}.")
             self._save(force=True)
             return {"ok": True, "action": action, "name": name}
+
+    def remove_by_name(self, name: str) -> int:
+        """Smazání workeru z karty s volbou „Zrušit i schválení“ (2.15.0-dev.15): odebere klíče vázané na toto jméno
+        (bound_name, u záznamů bez navázání jméno). Běží-li worker dál, se zapnutým schvalováním se ohlásí jako nový čekající."""
+        name = str(name or "").strip()
+        if not name:
+            return 0
+        with self.lock:
+            ks = [kh for kh, r in self.keys.items()
+                  if (r.get("bound_name") or "") == name or (not r.get("bound_name") and (r.get("name") or "") == name)]
+            for kh in ks:
+                self.keys.pop(kh, None)
+            if ks:
+                self.log(f"[SECURITY] Worker „{name}“: schválení zrušeno při smazání z karty Workery ({len(ks)}).")
+                self._save(force=True)
+            return len(ks)
 
     # ------------------------------------------- jednorázový kód (balíček z průvodce)
     def new_join_token(self, join: bool) -> dict:
@@ -959,15 +965,9 @@ class WorkerRegistry:
     def summary(self) -> dict:
         now = time.time()
         with self.lock:
-            # zbytky dřívějších simulovaných žádostí (funkce odstraněna) hned smazat
-            stale = [k for k, r in self.keys.items() if r.get("test")]
-            for k in stale:
-                self.keys.pop(k, None)
-            if stale:
-                self._save(force=True)
             out = [{"id": r.get("id"), "name": r.get("name") or "?", "first_seen": r.get("first_seen"),
                     "last_seen": r.get("last_seen"), "ip": r.get("ip") or "", "version": r.get("version") or "",
-                    "status": r.get("status") or "known", "until": r.get("until") or 0, "test": bool(r.get("test")),
+                    "status": r.get("status") or "known", "until": r.get("until") or 0,
                     "prev_name": r.get("prev_name") or ""}
                    for r in self.keys.values()]
         out.sort(key=lambda r: (r["name"].lower(), -(r["last_seen"] or 0)))

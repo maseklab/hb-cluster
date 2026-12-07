@@ -4,27 +4,32 @@
 # ==============================================================================
 """
 Připraví vydání LOKÁLNĚ. Nikdy nic nepushuje a nic nemaže na GitHubu – na konci vypíše
-příkazy `git push`, které spustí autor. Bez --apply jen vypíše, co by udělal (nic nemění).
+příkazy `git push`, které spustí autor. Bez --apply jen vypíše, co by udělal (nic nemění,
+z GitHubu jen čte).
 
-Běžné vydání (větev dev -> main, na main jeden squash commit na verzi):
+Vydání (větev dev -> main, na main jeden squash commit na verzi):
     python scripts/release.py 2.12.1 --date 2026-12-20 --apply
 
-Jednorázový čistý start historie (před zveřejněním repozitáře):
-    python scripts/release.py 2.12.0 --date 2026-12-01 --fresh-start --apply
-
 Kroky:
-  1. kontrola: aktuální větev dev, žádné necommitnuté změny
-  2. scripts/bump_version.py <verze> + odznak docs/badges/release.svg (scripts/badges.py)
-  3. CHANGELOG.md: "## [<verze>] - Unreleased" -> "## [<verze>] - <datum>" (sekce verze musí existovat)
-  4. commit na dev "Release v<verze>"
-  5a. běžné vydání: main <- squash dev ("HB Cluster v<verze>"), tag v<verze>,
-      dev <- "merge -s ours main" (zaznamená vydání, obsah dev se nemění; další squash vezme jen nové změny)
-  5b. čistý start: záloha CELÉ historie do .bundle vedle složky repozitáře, nový kořenový commit
-      "HB Cluster v<verze>" se stromem dev, main i dev na něj, lokální tagy smazány, tag v<verze>
-  6. výpis příkazů git push pro autora
+  1. kontrola: aktuální větev dev, žádné necommitnuté změny, lokální main existuje
+  2. stav GitHubu: git fetch origin --tags a posun lokální main na origin/main (jen dopředu – když má lokální main
+     commity, které na GitHubu nejsou, vydání se zastaví). Na main mohou být automatická vydání jen s novou sadou
+     nástrojů (workflow Tools release, X.Y.Z+1) – obsazenou verzi skript odmítne a navrhne další volnou.
+  3. scripts/bump_version.py <verze>, sada nástrojů (bod 5), pak odznaky docs/badges (release.svg = verze,
+     tools.svg = verze HandBrake a FFmpeg ze sady; scripts/badges.py)
+  4. CHANGELOG.md: "## [<verze>] - Unreleased" -> "## [<verze>] - <datum>" (sekce verze musí existovat);
+     sekce automatických vydání z main, které v dev chybí, se převezmou (pod vydávanou verzi)
+  5. toolset.json = nejnovější zveřejněná sada nástrojů (tools.json z GitHubu, kontroly jako Manager);
+     --toolset keep = ponechat, --toolset tools-RRRR.MM.DD = konkrétní sada, --toolset-file = tools.json ze souboru
+  6. commit na dev "Release v<verze>"; má-li main commity, které dev ještě nezná (automatická vydání),
+     dev <- "merge -s ours main" (obsah dev se nemění – vše potřebné už převzal v krocích 3–5)
+  7. main <- squash dev ("HB Cluster v<verze>"), tag v<verze>,
+     dev <- "merge -s ours main" (zaznamená vydání, obsah dev se nemění; další squash vezme jen nové změny)
+  8. výpis příkazů git push pro autora
 """
 import argparse
 import datetime
+import json
 import re
 import subprocess
 import sys
@@ -32,6 +37,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+SECTION_RE = re.compile(r"^## \[(\d+)\.(\d+)\.(\d+)\][^\n]*$", re.M)
+MIN_TOOLSET_AGE_DAYS = 3
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import tools_release  # noqa: E402
 
 
 def git(*args, capture=True, check=True) -> str:
@@ -43,6 +53,10 @@ def git(*args, capture=True, check=True) -> str:
     return (res.stdout or "").strip() if capture else ""
 
 
+def git_ok(*args) -> bool:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True).returncode == 0
+
+
 def step(apply: bool, text: str, fn=None):
     print(("[>] " if apply else "[plan] ") + text)
     if apply and fn:
@@ -50,26 +64,151 @@ def step(apply: bool, text: str, fn=None):
     return None
 
 
-def update_changelog(ver: str, date_s: str, apply: bool) -> None:
-    p = ROOT / "CHANGELOG.md"
+def _read_text(p: Path) -> tuple:
     raw = p.read_bytes().decode("utf-8")
-    crlf = "\r\n" in raw
-    txt = raw.replace("\r\n", "\n")
+    return raw.replace("\r\n", "\n"), "\r\n" in raw
+
+
+def _write_text(p: Path, text_lf: str, crlf: bool) -> None:
+    p.write_bytes((text_lf.replace("\n", "\r\n") if crlf else text_lf).encode("utf-8"))
+
+
+# ------------------------------------------------------------------------------
+# 2. stav GitHubu, obsazené verze
+# ------------------------------------------------------------------------------
+def remote_tags() -> set:
+    out = git("ls-remote", "--tags", "origin")
+    return {ln.split("refs/tags/", 1)[1].replace("^{}", "") for ln in out.splitlines() if "refs/tags/" in ln}
+
+
+def suggest_free(ver: str, tags: set) -> str:
+    """Další volná verze se stejným X.Y (obsazené číslo = existující značka)."""
+    x, y, _ = (int(p) for p in ver.split("."))
+    zs = [int(m.group(1)) for t in tags for m in [re.match(rf"^v{x}\.{y}\.(\d+)$", t)] if m]
+    return f"{x}.{y}.{max(zs) + 1 if zs else 0}"
+
+
+def sync_main(apply: bool) -> None:
+    """Lokální main = origin/main (jen posun dopředu). Bez --apply jen porovná (git ls-remote, nic nestahuje)."""
+    if not apply:
+        remote = git("ls-remote", "origin", "refs/heads/main").split()
+        r_sha = remote[0] if remote else ""
+        l_sha = git("rev-parse", "main")
+        if not r_sha:
+            print("[!] Na GitHubu není větev main.")
+        elif r_sha == l_sha:
+            print("[=] Lokální main odpovídá GitHubu.")
+        elif git_ok("cat-file", "-e", r_sha + "^{commit}") and git_ok("merge-base", "--is-ancestor", "main", r_sha):
+            print(f"[plan] main se posune na stav GitHubu ({r_sha[:9]}).")
+        else:
+            print(f"[plan] git fetch origin --tags; main na GitHubu je {r_sha[:9]} (lokálně {l_sha[:9]}) – "
+                  "s --apply se stáhne a lokální main se posune, pokud nemá vlastní commity.")
+        return
+    git("fetch", "origin", "--tags")
+    l_sha, r_sha = git("rev-parse", "main"), git("rev-parse", "origin/main")
+    if l_sha == r_sha:
+        print("[=] Lokální main odpovídá GitHubu.")
+    elif git_ok("merge-base", "--is-ancestor", "main", "origin/main"):
+        git("branch", "-f", "main", "origin/main")
+        print(f"[>] main posunuta na stav GitHubu ({r_sha[:9]}, např. automatické vydání sady nástrojů).")
+    else:
+        raise SystemExit("[x] Lokální main má commity, které na GitHubu nejsou (nebo se s GitHubem rozešla). "
+                         "Nejdřív to vyřešte, pak spusťte vydání znovu.")
+
+
+# ------------------------------------------------------------------------------
+# 4. CHANGELOG
+# ------------------------------------------------------------------------------
+def changelog_sections(text: str) -> list:
+    """[(verze jako n-tice, začátek, konec)] sekcí „## [X.Y.Z] …“ v pořadí v souboru."""
+    ms = list(SECTION_RE.finditer(text))
+    out = []
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(text)
+        out.append(((int(m.group(1)), int(m.group(2)), int(m.group(3))), m.start(), end))
+    return out
+
+
+def take_over_sections(dev_text: str, main_text: str) -> tuple:
+    """Sekce z CHANGELOG na main, které dev nemá (automatická vydání sady nástrojů), se vloží do dev
+    podle verze (sestupně). Vrací (nový text, převzaté verze)."""
+    have = {v for v, _, _ in changelog_sections(dev_text)}
+    missing = [(v, main_text[s:e]) for v, s, e in changelog_sections(main_text) if v not in have]
+    text = dev_text
+    for v, block in sorted(missing, reverse=True):
+        block = block.rstrip("\n") + "\n\n"
+        pos = next((s for w, s, _ in changelog_sections(text) if w < v), None)
+        if pos is None:
+            text = text.rstrip("\n") + "\n\n" + block
+        else:
+            text = text[:pos] + block + text[pos:]
+    text = re.sub(r"\n{3,}(## \[)", r"\n\n\1", text)
+    return text, [".".join(map(str, v)) for v, _ in sorted(missing, reverse=True)]
+
+
+def plan_changelog(ver: str, date_s: str, main_text: str) -> tuple:
+    """(nový text, CRLF?, popisy změn) – nic nezapisuje; chybějící sekce verze zastaví vydání ještě před změnami."""
+    txt, crlf = _read_text(ROOT / "CHANGELOG.md")
     pat_unrel = re.compile(r"^## \[" + re.escape(ver) + r"\] - Unreleased[ \t]*$", re.M)
     pat_any = re.compile(r"^## \[" + re.escape(ver) + r"\] - .+$", re.M)
+    msgs = []
     if pat_unrel.search(txt):
         new = pat_unrel.sub(f"## [{ver}] - {date_s}", txt, count=1)
-        step(apply, f"CHANGELOG.md: [{ver}] - Unreleased -> [{ver}] - {date_s}",
-             lambda: p.write_bytes((new.replace("\n", "\r\n") if crlf else new).encode("utf-8")))
+        msgs.append(f"CHANGELOG.md: [{ver}] - Unreleased -> [{ver}] - {date_s}")
     elif pat_any.search(txt):
+        new = txt
         print(f"[=] CHANGELOG.md už má sekci [{ver}] s datem – beze změny.")
     else:
         raise SystemExit(f"[x] CHANGELOG.md nemá sekci '## [{ver}] - Unreleased'. Nejdřív ji doplň (anglicky, jen pro uživatele).")
+    new, taken = take_over_sections(new, main_text.replace("\r\n", "\n"))
+    msgs += [f"CHANGELOG.md: převzata sekce [{v}] z main (automatické vydání)" for v in taken]
+    return (new if new != txt else None), crlf, msgs
+
+
+# ------------------------------------------------------------------------------
+# 5. sada nástrojů
+# ------------------------------------------------------------------------------
+def choose_toolset(mode: str, file_path: str) -> tuple:
+    """(bajty tools.json, název sady, popis) podle --toolset / --toolset-file; (None, "", popis) = ponechat."""
+    ts = tools_release.load_toolsets(ROOT)
+    if file_path:
+        raw = Path(file_path).read_bytes()
+        try:
+            meta = json.loads(raw.decode("utf-8-sig"))
+        except ValueError as e:
+            raise SystemExit(f"[x] {file_path}: neplatný JSON ({e})")
+        errs = ts.validate_set_meta(meta)
+        if errs:
+            raise SystemExit(f"[x] {file_path}: Manager by sadu nepřijal – " + "; ".join(errs[:3]))
+        return raw, str(meta.get("set")), f"ze souboru {file_path}"
+    if mode == "keep":
+        return None, "", "ponechána (--toolset keep)"
+    gh = tools_release.GitHub(tools_release.DEFAULT_REPO)
+    try:
+        if mode == "newest":
+            rel, skipped = tools_release.newest_set(gh, ts)
+            for tag, why in skipped:
+                print(f"[!] Sada {tag} přeskočena: {why}")
+            if not rel:
+                raise SystemExit("[x] Na GitHubu není sada nástrojů, kterou by Manager přijal (--toolset keep = ponechat).")
+        else:
+            rel, err = tools_release.find_set(gh, ts, mode)
+            if not rel:
+                raise SystemExit(f"[x] {err}")
+    except (OSError, RuntimeError) as e:
+        raise SystemExit(f"[x] GitHub nejde načíst ({e}). Bez internetu: --toolset keep nebo --toolset-file tools.json")
+    desc = rel["tag"]
+    if rel.get("published_at"):
+        age = tools_release.utc_now() - rel["published_at"]
+        desc += f", zveřejněná před {tools_release.age_text(age)}"
+        if age < datetime.timedelta(days=MIN_TOOLSET_AGE_DAYS):
+            print(f"[!] Sada {rel['tag']} je zveřejněná teprve {tools_release.age_text(age)} – automatická vydání čekají "
+                  f"{MIN_TOOLSET_AGE_DAYS} dny. Starší sadu ponecháte volbou --toolset keep.")
+    return rel["raw"], rel["tag"], desc
 
 
 def _release_badge(ver: str) -> None:
     # odznak „release“ v README je lokální SVG (README nezávisí na shields.io)
-    sys.path.insert(0, str(ROOT / "scripts"))
     import badges
     for c in badges.write_all(ver):
         print(f"  [✓] {c}")
@@ -79,7 +218,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Připraví vydání HB Cluster lokálně (bez pushe).")
     ap.add_argument("version", help="verze vydání, např. 2.12.0 (bez -dev)")
     ap.add_argument("--date", default=datetime.date.today().isoformat(), help="datum vydání YYYY-MM-DD (výchozí dnes)")
-    ap.add_argument("--fresh-start", action="store_true", help="jednorázově nahradit celou historii jedním commitem")
+    ap.add_argument("--toolset", default="newest",
+                    help="sada nástrojů do toolset.json: newest (výchozí, nejnovější na GitHubu), keep (ponechat) nebo název tools-RRRR.MM.DD[-N]")
+    ap.add_argument("--toolset-file", default="", help="tools.json sady ze souboru (bez internetu)")
     ap.add_argument("--apply", action="store_true", help="opravdu provést (bez něj jen výpis kroků)")
     a = ap.parse_args()
 
@@ -90,6 +231,9 @@ def main() -> int:
         datetime.date.fromisoformat(date_s)
     except ValueError:
         raise SystemExit(f"[x] '{date_s}' není datum ve tvaru YYYY-MM-DD")
+    mode = a.toolset.strip()
+    if mode not in ("newest", "keep") and not re.match(r"^tools-\d{4}\.\d{2}\.\d{2}(-\d{1,3})?$", mode):
+        raise SystemExit(f"[x] --toolset {mode}: čekám newest, keep nebo název sady tools-RRRR.MM.DD")
     tag = f"v{ver}"
     msg_release = f"HB Cluster {tag}"
 
@@ -99,74 +243,49 @@ def main() -> int:
         raise SystemExit(f"[x] Vydání se dělá z větve dev (teď: {branch}).")
     if git("status", "--porcelain", "--untracked-files=no"):
         raise SystemExit("[x] Ve větvi dev jsou necommitnuté změny – nejdřív je commitni.")
-    if git("tag", "-l", tag):
-        raise SystemExit(f"[x] Tag {tag} už existuje.")
-    has_main = bool(git("branch", "--list", "main"))
-    if not has_main and not a.fresh_start:
+    if not git("branch", "--list", "main"):
         raise SystemExit("[x] Chybí lokální větev main (git branch main origin/main).")
-    print(f"HB Cluster – vydání {tag} ({date_s}){' – ČISTÝ START HISTORIE' if a.fresh_start else ''}"
-          f"{'' if apply else ' – jen výpis, nic se nemění (přidej --apply)'}")
+    print(f"HB Cluster – vydání {tag} ({date_s}){'' if apply else ' – jen výpis, nic se nemění (přidej --apply)'}")
 
-    # 2.–4. verze, CHANGELOG, commit na dev
+    # 2. stav GitHubu (automatická vydání sady nástrojů na main), obsazená verze
+    sync_main(apply)
+    tags = set(git("tag", "-l", "v*").split()) | (set() if apply else remote_tags())
+    if tag in tags:
+        free = suggest_free(ver, tags)
+        raise SystemExit(f"[x] Verze {tag} už je vydaná (značka existuje – např. automatické vydání sady nástrojů). "
+                         f"Použijte {free}: v CHANGELOG.md přejmenujte sekci na '## [{free}] - Unreleased' "
+                         f"a spusťte python scripts/release.py {free}.")
+    # CHANGELOG a sada nástrojů se připraví před první změnou souborů (chybějící sekce nebo GitHub bez
+    # internetu zastaví vydání dřív, než se cokoli změní)
+    cl_new, cl_crlf, cl_msgs = plan_changelog(ver, date_s, git("show", "main:CHANGELOG.md"))
+    raw_ts, ts_tag, ts_desc = choose_toolset(mode, a.toolset_file)
+
+    # 3.–5. verze, sada nástrojů, odznaky (release + tools – verze ze sady), CHANGELOG
     step(apply, f"scripts/bump_version.py {ver}",
          lambda: subprocess.run([sys.executable, str(ROOT / "scripts" / "bump_version.py"), ver], cwd=ROOT, check=True))
-    step(apply, f"docs/badges/release.svg -> v{ver}", lambda: _release_badge(ver))
-    update_changelog(ver, date_s, apply)
+    cur_set = tools_release.branch_set(ROOT)[0]
+    if raw_ts is None:
+        print(f"[=] toolset.json: {cur_set or 'žádná sada'} {ts_desc}")
+    elif ts_tag == cur_set and (ROOT / "toolset.json").read_bytes() == raw_ts:
+        print(f"[=] toolset.json: už je {ts_tag} ({ts_desc})")
+    else:
+        step(apply, f"toolset.json: {cur_set or 'žádná sada'} -> {ts_tag} ({ts_desc})",
+             lambda: (ROOT / "toolset.json").write_bytes(raw_ts))
+    step(apply, f"docs/badges: release.svg -> v{ver}, tools.svg podle toolset.json", lambda: _release_badge(ver))
+    for i, m in enumerate(cl_msgs):
+        step(apply, m, (lambda: _write_text(ROOT / "CHANGELOG.md", cl_new, cl_crlf)) if (i == 0 and cl_new is not None) else None)
 
+    # 6. commit na dev; automatická vydání z main zaznamenat do dev (obsah už převzal)
     def _commit_dev():
         if git("status", "--porcelain", "--untracked-files=no"):
             git("commit", "-a", "-m", f"Release {tag}")
+        if not git_ok("merge-base", "--is-ancestor", "main", "dev"):
+            git("merge", "-s", "ours", "--no-edit", "-m", f"Sync dev with main before release {tag}", "main")
+            print("  [✓] dev <- merge -s ours main (automatická vydání z main zaznamenána)")
 
-    step(apply, f"commit na dev: \"Release {tag}\"", _commit_dev)
+    step(apply, f"commit na dev: \"Release {tag}\" (+ záznam automatických vydání z main, pokud nějaká jsou)", _commit_dev)
 
-    if a.fresh_start:
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        bundle = ROOT.parent / f"{ROOT.name}-history-{stamp}.bundle"
-        old_tags = git("tag", "-l").split()
-        step(apply, f"záloha celé historie: {bundle}", lambda: git("bundle", "create", str(bundle), "--all"))
-
-        def _fresh():
-            tree = git("rev-parse", "dev^{tree}")
-            root_c = git("commit-tree", tree, "-m", msg_release)
-            git("branch", "-f", "main", root_c)
-            git("reset", "--hard", root_c)
-            for t in old_tags:
-                git("tag", "-d", t)
-            git("tag", "-a", tag, "-m", msg_release, root_c)
-            return root_c
-
-        step(apply, f"nový kořenový commit \"{msg_release}\" se stromem dev; main i dev na něj; "
-                    f"smazat {len(old_tags)} lokálních tagů; tag {tag}", _fresh)
-        # tagy a větve, které jsou jen na GitHubu (lokálně je nevidíme) – smazat je musí autor
-        r_tags, r_heads = set(), set()
-        for ln in git("ls-remote", "--tags", "--heads", "origin", check=False).splitlines():
-            ref = ln.split("\t")[-1].strip()
-            if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
-                r_tags.add(ref[len("refs/tags/"):])
-            elif ref.startswith("refs/heads/") and ref[len("refs/heads/"):] not in ("main", "dev"):
-                r_heads.add(ref[len("refs/heads/"):])
-        del_tags = sorted((set(old_tags) | r_tags) - {tag})
-        print("\n" + ("Hotovo lokálně." if apply else "Nic nezměněno (bez --apply).") + " Na GitHubu pak spouští autor (repo zůstává, jen se přepíše historie):")
-        print("  1) na GitHubu: zavři otevřené pull requesty (i od Dependabota), smaž stará vydání (Releases -> Delete;")
-        print("     smazání vydání tag nemaže) a ideálně i staré běhy Actions – po zveřejnění jsou vidět všem;")
-        print("     hromadně v PowerShellu: gh run list -R maseklab/hb-cluster -L 500 --json databaseId --jq \".[].databaseId\" |")
-        print("       ForEach-Object { gh api -X DELETE \"repos/maseklab/hb-cluster/actions/runs/$_\" }")
-        print("  2) git push --force origin main dev")
-        if del_tags:
-            print(f"  3) git push origin --delete {' '.join(del_tags)}")
-        if r_heads:
-            print(f"     git push origin --delete {' '.join(sorted(r_heads))}   (další větve na GitHubu)")
-        if not del_tags and not r_heads:
-            print("  3) (na GitHubu nejsou žádné staré tagy ani další větve – nic k mazání)")
-        print(f"  4) git push origin {tag}")
-        print("  5) Settings -> General -> Default branch -> main")
-        print("  6) po doběhnutí buildu (Actions zelené, vydání s HB-Worker-Windows.zip): Settings -> General -> Change visibility -> Public")
-        print("  Pozor: záložka Activity (force push -> Compare changes) ukáže i starou historii. Kdo ji nechce zveřejnit vůbec,")
-        print("  dá novou historii do nového prázdného repozitáře (staré přejmenovat a nechat soukromé).")
-        print(f"  Záloha staré historie: {bundle.name} (obnova: git clone <bundle> <složka>)")
-        return 0
-
-    # 5a. běžné vydání
+    # 7. squash na main, tag, záznam vydání na dev
     def _squash():
         git("checkout", "main")
         git("merge", "--squash", "dev")

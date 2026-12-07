@@ -1,6 +1,37 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.15.0] - 2026-12-07
+### Added
+- **Tool sets from GitHub:** HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip are built and tested by GitHub Actions in this repository for Linux x86-64, Linux ARM64 and Windows x64 and published as tool sets (`tools-…` releases with the complete source code). The Manager downloads only the platforms your cluster uses, checks their SHA-256 and hands them to the workers. A release uses the tool set it was tested with, `:dev` follows the newest one, and new tool versions can come as a small release (for example 2.15.1) without waiting for the next HB Cluster version. Without internet, upload the archives in Settings → Tools → Advanced.
+- **Graphics card encoding on Linux workers (beta):** NVIDIA (NVENC) and Intel (Quick Sync) on x86-64 Linux workers. *Workers → + → Linux* adds the right lines to the compose file, and *How to enable* on the worker card shows what is missing (compose lines, the PERFMON permission for the Intel load, the Debian setting described in the documentation). The worker works around a HandBrake 1.11 bug that prevents Quick Sync decoding on Linux.
+- **Manual job actions in the Manager log:** stopping, re-queueing, postponing, pausing and resuming jobs, *Upload now* and resolving duplicates are logged with the job number and name.
+- **Graphics card load in the Windows worker window** and **icons for dashboards** such as Homepage and Homarr (`docs/brand/icons`).
+
+### Changed
+- **All workers use the same tools:** a worker takes films only when it has the tool set for its platform, and other installed copies of HandBrake, FFmpeg, MKVToolNix or 7-Zip are no longer used. Switching to a new tool set interrupts no running encode.
+- **Track names come from the HandBrake queue:** audio and subtitle tracks get exactly the names they have in the queue, the same as when HandBrake encodes the job itself (*Mono*, *Stereo* and *Surround* are still left out). Before, audio tracks always got the name of the source track.
+- **One shared source copy:** jobs on one worker with the same source share one local copy instead of each copying its own.
+- **Jobs that HandBrake runs in several steps show the step** (subtitle scan, two-pass encode, finding the start of a part) next to the percentage, with the ETA of the step.
+- **Deleting a worker** asks whether to also revoke its approval and delete its encoding history.
+- **Clearer errors:** job errors include HandBrake's own error lines and name a crash (for example *access violation* or *SIGSEGV*), and a job whose output check failed shows which worker it waits for.
+- **Web interface:** worker bubbles use icons, a worker waiting for approval stands out, and tooltips appear only for cut-off text.
+
+### Removed
+- **Building tools on Linux workers** (system build jobs and their settings, replaced by tool sets). The Linux worker image is much smaller.
+- **Upgrade code for installations older than the public 2.12.0** (conversions from the 2.11 series, old Docker paths – use `LOCAL_TEMP_DIR` instead of `TEMP_DIR`). Upgrading from 2.12.0 or newer is not affected.
+- **API addresses unused since 2.12.0:** `/api/stats/delete-worker`, `/api/v2/workers/download_windows_package`, `/api/binaries/check`, `/api/v2/system/github_check`, `/api/v2/system/github_update`, `/api/v2/system/update_status`, `/api/update/codesign/…`, `/api/v2/codesign/upload` and `/api/v2/security/workers/approval`.
+
+### Fixed
+- **Output check:** jobs no longer fail after the whole encode when HandBrake did what was asked – 5.1 or 7.1 audio mixed down to stereo, *Auto Passthru* with a fallback encoder, ALAC, LPCM, imported SRT, *Foreign Audio Scan*, DTS-HD MA listed as plain DTS. Checked against HandBrake 1.11.2.
+- **MKV post-processing** no longer makes the first subtitle track the default one or adds a second default audio track, subtitle names with *Foreign Audio Scan* no longer shift by one track, it also runs when a job writes directly to Outputs, and DTS-HD MA merge (beta) no longer removes a lone DTS core.
+- **Worker card after a Manager restart:** an offline worker shows its system, version, processor and graphics from its last connection instead of Windows, *v?* and 8 threads.
+- **Blu-ray and DVD folders** are recognized as discs right after import, whatever the folder is called.
+- **Graphics card decoding that fails at the start of an encode** no longer sends the same job to the same worker again and again – the worker encodes with decoding on the processor instead.
+- **AMD graphics on Windows:** AMD encoders always get an encoder preset, so HandBrake 1.11 no longer crashes in the graphics card test or in jobs.
+- **Logs:** worker log lines are no longer lost around an update or while the Manager is unreachable, every cancelled job is logged, and clearing the log of one worker also clears it from the log file.
+- **Time estimates** are more accurate for graphics card jobs, paused encoders and ranges given in frames.
+
 ## [2.14.0] - 2026-12-02
 ### Added
 - **Graphics card encoding (beta, Windows workers):** jobs you prepare in HandBrake with an NVIDIA NVENC, Intel Quick Sync or AMD encoder now run in the cluster. Such a job goes only to a worker that has tested exactly that encoder – it is never switched to another encoder or to the CPU, and CPU jobs below it in the queue are not held up. Jobs are converted the same way as in the HandBrake GUI, including two HandBrake preferences the exported queue does not contain (*decode the source on the graphics card* and *Intel QSV Low Power mode*) – set them in Settings → Video Processing as in your HandBrake. AMD encoders have not been tried on real hardware yet. Linux workers do not encode on graphics cards yet; this is planned for the next version.

@@ -6,6 +6,9 @@ const { createApp } = Vue;
 // Sekce Nastavení – JEDINÝ seznam (používá setSettingsSection i obnova sekce po načtení stavu v fetchState)
 const SETTINGS_SECTIONS = ['general', 'appearance', 'video', 'smb', 'binaries', 'security', 'about'];
 const RUNNING_STATES = ['IN_PROGRESS', 'STAGING', 'PREMUX', 'COPYING'];
+// Bubliny workerů v hlavičce (2.15.0-dev.9): za jménem pevná rezerva na ikony stavu (dvě ikony a počet „2×“).
+// Stav šířku bubliny nemění – bubliny nepřeskakují mezi hlavičkou a postranním panelem.
+const BUBBLE_ICON_RESERVE_PX = 58;
 
 // Vektorové glyfy pro faviconu (jednotky: box 100×140, inkoust vždy přesně y = 10…130 -> střed y = 70).
 // Díky tomu je číslo geometricky přesně vystředěné (stejná mezera nahoře i dole) bez ohledu na fonty prohlížeče.
@@ -99,12 +102,20 @@ const SVG_ICONS = {
   'cog': '<path stroke-linecap="round" stroke-linejoin="round" d="M10.343 3.94c.09-.542.56-.94 1.11-.94h1.093c.55 0 1.02.398 1.11.94l.149.894c.07.424.384.764.78.93.398.164.855.142 1.205-.108l.737-.527a1.125 1.125 0 011.45.12l.773.774c.39.389.44 1.002.12 1.45l-.527.737c-.25.35-.272.806-.107 1.204.165.397.505.71.93.78l.893.15c.543.09.94.56.94 1.109v1.094c0 .55-.397 1.02-.94 1.11l-.893.149c-.425.07-.765.383-.93.78-.165.398-.143.854.107 1.204l.527.738c.32.447.269 1.06-.12 1.45l-.774.773a1.125 1.125 0 01-1.449.12l-.738-.527c-.35-.25-.806-.272-1.203-.107-.397.165-.71.505-.781.929l-.149.894c-.09.542-.56.94-1.11.94h-1.094c-.55 0-1.019-.398-1.11-.94l-.148-.894c-.071-.424-.384-.764-.781-.93-.398-.164-.854-.142-1.204.108l-.738.527c-.447.32-1.06.269-1.45-.12l-.773-.774a1.125 1.125 0 01-.12-1.45l.527-.737c.25-.35.273-.806.108-1.204-.165-.397-.505-.71-.93-.78l-.894-.15c-.542-.09-.94-.56-.94-1.109v-1.094c0 .55.398-1.02.94-1.11l.894-.149c.424-.07.765-.383.93-.78.165-.398.143-.854-.107-1.204l-.527-.738a1.125 1.125 0 01.12-1.45l.773-.773a1.125 1.125 0 011.45-.12l.737.527c.35.25.807.272 1.204.107.397-.165.71-.505.78-.929l.15-.894z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>',
   'doc': '<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c0 .621 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/>',
   'search': '<path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"/>',
-  'pause': '<path stroke-linecap="round" stroke-linejoin="round" d="M15.75 5.25v13.5m-7.5-13.5v13.5"/>',
-  'play': '<path stroke-linecap="round" stroke-linejoin="round" d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.985V5.653z"/>',
-  'pause-circle': '<path stroke-linecap="round" stroke-linejoin="round" d="M14.25 9v6m-4.5 0V9M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>',
+  // Tabler Icons (MIT, tabler.io/icons): pauza a pokračování převodů, příjem úloh a ikony stavu workeru v bublinách –
+  // jedna sada se stejnou čarou všude, kde jde o stav workeru (2.15.0-dev.9). Příjem úloh = dveře (door-enter / door)
+  // s pákovou klikou místo tečky – v malé velikosti je výraznější (volba autora).
+  'pause': '<path d="M6 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12"/><path d="M14 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12"/>',
+  'play': '<path d="M7 4v16l13 -8l-13 -8"/>',
+  'intake-on': '<path d="M11.5 12h3"/><path d="M3 21h18"/><path d="M5 21v-16a2 2 0 0 1 2 -2h6m4 10.5v7.5"/><path d="M21 7h-7m3 -3l-3 3l3 3"/>',
+  'intake-off': '<path d="M12.5 12h3"/><path d="M3 21h18"/><path d="M6 21v-16a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v16"/>',
+  'relay': '<path d="M21 17l-18 0"/><path d="M6 10l-3 -3l3 -3"/><path d="M3 7l18 0"/><path d="M18 20l3 -3l-3 -3"/>',
+  'disk-hold': '<path d="M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0"/><path d="M4 6v6a8 3 0 0 0 16 0v-6"/><path d="M4 12v6a8 3 0 0 0 16 0v-6"/>',
+  'tool': '<path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/>',
+  'disc': '<path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0"/><path d="M7 12a5 5 0 0 1 5 -5"/><path d="M12 17a5 5 0 0 0 5 -5"/>',
+  'arrow-up-thin': '<path d="M12 5l0 14"/><path d="M18 11l-6 -6"/><path d="M6 11l6 -6"/>',
+  'arrow-down-thin': '<path d="M12 5l0 14"/><path d="M18 13l-6 6"/><path d="M6 13l6 6"/>',
   'play-circle': '<path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15.91 11.672a.375.375 0 010 .656l-5.603 3.113a.375.375 0 01-.557-.328V8.887c0-.286.307-.466.557-.327l5.603 3.112z"/>',
-  'gate-open': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 4.5v15m15-15v15M8.25 12h7.5m0 0l-3-3m3 3l-3 3"/>',
-  'gate-closed': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 4.5v15m15-15v15M4.5 9.75h15M4.5 14.25h15M9 9.75l6 4.5"/>',
   'intake': '<path stroke-linecap="round" stroke-linejoin="round" d="M9 3.75H6.912a2.25 2.25 0 00-2.15 1.588L2.35 13.177a2.25 2.25 0 00-.1.661V18a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 00-2.15-1.588H15M2.25 13.5h3.86a2.25 2.25 0 012.012 1.244l.256.512a2.25 2.25 0 002.013 1.244h3.218a2.25 2.25 0 002.013-1.244l.256-.512a2.25 2.25 0 012.013-1.244h3.859M12 3v8.25m0 0l-3-3m3 3l3-3"/>',
   'refresh': '<path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99"/>',
   'info': '<path stroke-linecap="round" stroke-linejoin="round" d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z"/>',
@@ -215,6 +226,7 @@ createApp({
       sidebarSide: localStorage.getItem('hb_sidebar_side') || 'right',
       headerOverflowing: false,
       bubblesMeasure: { sig: '', avail: 0, needW: 0 },
+      bubbleContent: { sig: '', px: 0 },   // změřená šířka obsahu bublin v hlavičce (pro stav štítků sig)
       cardShowDestPath: localStorage.getItem('hb_card_dest') !== 'false',
       cardShowPreset: localStorage.getItem('hb_card_preset') !== 'false',
       cardShowTechBadges: localStorage.getItem('hb_card_tech') !== 'false',
@@ -229,8 +241,12 @@ createApp({
       confirmingStopAll: false,
       confirmingWorkerStop: {},
       confirmingWorkerDelete: {},
+      // 2.15.0-dev.15: potvrzení smazání workeru – volby Zrušit i schválení (jen se zapnutým schvalováním) a Smazat i historii
+      delWorkerModal: { open: false, name: '', approval: false, revoke: true, history: false, statsCount: 0, busy: false },
       confirmingWorkerUpdate: {},
       gpuRetestPending: {},   // test grafiky (2.14): worker_name -> {at, ts} po kliknutí na „Otestovat znovu“
+      gpuFixOpen: {},         // karta workeru: otevřený návod „Jak zapnout“ u grafiky bez přístupu (klíč worker|výrobce, 2.15.0-dev.11)
+      gpuPmOpen: {},          // karta workeru: otevřený návod na celkové vytížení Intelu (PERFMON) u pruhu vytížení (2.15.0-dev.13)
       confirmingBulkAction: '',
       _bulkConfirmTimer: null,
       confirmingHistoryDelSel: false,
@@ -242,10 +258,8 @@ createApp({
       confirmingClearSmb: false,
       _clearSmbTimer: null,
       expandedWorkerHistory: {},
-      manualUploadOs: 'linux',
-      manualUploadTool: 'hbcli',
-      manualUploadVersion: '',
-      isUploadingCustomBinary: false,
+      isUploadingToolset: false,
+      toolsetUploadJson: null,
       isCheckingGitHub: false,
       isUpdatingFromGitHub: false,
       updateWaitActive: false,
@@ -311,8 +325,8 @@ createApp({
           auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, lpcm_passthru: true,
           gpu_hw_decode: true, qsv_low_power: true,
           smart_premux: false, ineffective_action: 'both', ineffective_prefix: '[HIGHER_BITRATE]_',
-          ineffective_subfolder: '_HIGHER_BITRATE_THAN_SOURCE', preferred_builder_worker: 'AUTO',
-          auto_build_on_first_run: true, auto_update_binaries: true, auto_update_cluster: true,
+          ineffective_subfolder: '_HIGHER_BITRATE_THAN_SOURCE',
+          auto_update_binaries: true, auto_update_cluster: true,
           default_staging_mode: 'Všechny formáty', default_power_mode: 'AUTO',
           default_use_local_temp: true, default_prioritize_4k: false,
           telemetry_source: 'both', worker_cpu_source: 'both', worker_ram_source: 'both', ram_format: 'gb_ratio',
@@ -322,7 +336,8 @@ createApp({
           linux_default_inputs_dir: '/mnt/nas/inputs', linux_default_outputs_dir: '/mnt/nas/outputs', linux_default_temp_dir: '/mnt/nvme/hb_temp'
         },
         binaries: {},
-        binary_builder: { status: 'IDLE', updating_tools: [], checklist: [], console_lines: [], upstream_versions: {}, missing_binaries: [], updates_available: [], binary_generation: 1 },
+        binary_generation: 1,
+        toolset: { channel: 'latest', busy: false, phase: '', platforms: {}, missing_binaries: [], active: null, newest: null, update_available: false },
         workers: [],
         queue: [],
         analytics: {}
@@ -370,7 +385,11 @@ createApp({
         linOutputsDir: '/mnt/nas/outputs',
         linUseCustomTemp: false,
         linTempDir: '/mnt/nvme/hb_temp',
-        linMountDockerSock: true
+        linMountDockerSock: true,
+        // Grafika pro převody (2.15, část B): [] = žádná, 'intel' (předá /dev/dri – Quick Sync), 'nvidia' (rezervace NVIDIA);
+        // od 2.15.0-dev.12 i obě zároveň (počítač s oběma grafikami, např. notebook) – vždy v pořadí intel, nvidia
+        linGpus: [],
+        linGpuPerfmon: false        // celkové vytížení Intelu (cap_add PERFMON), jen se zvoleným Intelem
       },
       smbModal: {
         open: false,
@@ -482,10 +501,10 @@ createApp({
     logoStatus() {
       const remJobs = this.totalActiveCount + this.totalWaitingCount + this.totalWaitingDiskCount;
       if (this.otaActive) return 'updating';
-      // chybějící nástroje nejsou chyba, dokud se právě sestavují (první spuštění, aktualizace nástrojů)
-      const missingTools = (this.missingBinariesCount > 0) && !this.isBuildRunning;
+      // chybějící nástroje nejsou chyba, dokud je Manager právě stahuje (první spuštění, nová sada)
+      const missingTools = (this.missingBinariesCount > 0) && !this.toolsetDownloading;
       if ((this.errorCount > 0) || missingTools || (this.onlineWorkers.length === 0 && remJobs > 0)) return 'err';
-      if (this.isBuildRunning) return 'building';
+      if (this.toolsetDownloading) return 'building';
       if (this.logoWarnKey) return 'warn';
       if (this.logoUpdateKind) return 'upd';
       if (this.totalActiveCount > 0) return 'run';
@@ -514,45 +533,8 @@ createApp({
       if (!u) return this.t('set_smb_account_unset');
       return `${this.t('set_smb_account_set')} (${u})`;
     },
-    outdatedOrMissingToolTargets() {
-      const list = (this.toolUpdateCards || [])
-        .filter(c => c.isMissing || c.hasUpdate)
-        .map(c => c.target);
-      const miss = this.state.binary_builder?.missing_binaries || [];
-      if (miss.includes('windows_launcher') && !list.includes('launcher')) {
-        list.push('launcher');
-      }
-      return list;
-    },
-    hasOutdatedOrMissingTools() {
-      return this.outdatedOrMissingToolTargets.length > 0 || this.missingBinariesCount > 0 || this.anyToolNeedsUpdate;
-    },
     anyToolNeedsUpdate() {
-      return this.updatesAvailableCount > 0 || (this.toolUpdateCards || []).some(c => c.hasUpdate);
-    },
-    anyWorkerPendingToolSync() {
-      return this.onlineWorkers.some(w => this.workerPendingBinaries(w).length > 0);
-    },
-    mainBuildButtonState() {
-      if (this.hasOutdatedOrMissingTools) {
-        return {
-          cls: 'bg-sky-600 hover:bg-sky-500 text-white hb-sync-pulse',
-          icon: 'cog',
-          text: this.t('set_build_all')
-        };
-      }
-      if (this.anyWorkerPendingToolSync) {
-        return {
-          cls: 'bg-indigo-950/90 text-sky-200 border border-sky-500/80',
-          icon: 'download',
-          text: this.t('set_build_pending_sync')
-        };
-      }
-      return {
-        cls: 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-800/70 hover:border-emerald-600',
-        icon: 'cog',
-        text: this.t('set_build_uptodate')
-      };
+      return Boolean(this.state.toolset?.update_available);
     },
     navTabGroups() {
       const qLen = (this.state.queue || []).length;
@@ -561,9 +543,9 @@ createApp({
       const outLen = this.outdatedWorkersCount;
       const ghUpd = Boolean(this.state.github_updater?.update_available);
       const binUpd = this.anyToolNeedsUpdate;
-      const setBadge = this.isBuildRunning ? '' : ((this.missingBinariesCount > 0 || ghUpd) ? '!' : (binUpd ? '↑' : ''));
+      const setBadge = this.toolsetDownloading ? '' : ((this.missingBinariesCount > 0 || ghUpd) ? '!' : (binUpd ? '↑' : ''));
       const setCls = this.missingBinariesCount > 0 ? 'bg-rose-600 text-white hb-sync-pulse' : 'bg-violet-600 text-white hb-sync-pulse';
-      const setIconCls = this.isBuildRunning ? 'text-sky-400 hb-sync-pulse' : '';
+      const setIconCls = this.toolsetDownloading ? 'text-sky-400 hb-sync-pulse' : '';
       const monBadge = binUpd ? `${onLen} ↑` : (onLen > 0 ? String(onLen) : '');
       const monCls = binUpd ? 'bg-violet-600 text-white hb-sync-pulse' : 'bg-emerald-600 text-white';
 
@@ -617,7 +599,7 @@ createApp({
     // workery navázané na jiný Manager (hlásí se, ale odpovědi tohoto Manageru nepřijmou)
     wkBoundElsewhere() { return Array.isArray(this.state.workers_bound_elsewhere) ? this.state.workers_bound_elsewhere : []; },
     wkNameClash() { return Array.isArray(this.state.workers_name_clash) ? this.state.workers_name_clash : []; },
-    secWkOthers() { return (this.secWk.entries || []).filter(r => r.status !== 'pending' && !r.test); },
+    secWkOthers() { return (this.secWk.entries || []).filter(r => r.status !== 'pending'); },
     secAutoLeft() {
       // počet zbývajících minut okna „Schvalovat automaticky“ (přepočet s každým stavem z Manageru)
       void this.state;
@@ -626,7 +608,7 @@ createApp({
     },
     // Zabezpečení krok 2 (fáze A): které workery už posílají svůj klíč
     secWorkerKeyRows() {
-      const keys = (this.secWk.entries || []).filter(x => !x.test);
+      const keys = this.secWk.entries || [];
       return (this.state.workers || []).map(w => {
         const k = keys.filter(x => x.name === w.worker_name).sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0))[0];
         return { name: w.worker_name, hasKey: !!k, lastSeen: k ? k.last_seen : 0, version: w.version || '' };
@@ -642,63 +624,6 @@ createApp({
       return [{ id: 'search', label: this.t('mobile_search_lbl'), icon: 'search', badgeText: '', badgeCls: '' }]
         .concat(['logs', 'settings'].map(id => all.find(x => x.id === id)).filter(Boolean));
     },
-    updatesAvailableSummary() {
-      const cards = (this.toolUpdateCards || []).filter(c => c.hasUpdate);
-      if (cards.length > 0) {
-        return cards.map(c => `${c.shortTitle} v${c.onlineVer}`).join(', ');
-      }
-      return String(this.updatesAvailableCount);
-    },
-    toolUpdateCards() {
-      const bins = this.state.binaries || {};
-      const lin = bins.linux || {};
-      const win = bins.windows || {};
-      const arm = bins.linux_arm64 || {};
-      const hasArm = Boolean(this.state.binary_builder?.has_arm_workers);   // sada ARM jen s ARM workery v clusteru
-      const up = this.state.binary_builder?.upstream_versions || {};
-      const updTools = this.state.binary_builder?.updating_tools || [];
-      const ffRecent = Boolean(this.state.binary_builder?.ffmpeg_recent);
-
-      const hasLinWorker = this.builderWorkersList.length > 0;   // sada „linux“ = x86-64 (ARM ji nepoužívá)
-      const makeCard = (target, title, shortTitle, descKey, mainKey, extraLinKeys, extraWinKeys, upKey) => {
-        const lObj = lin[mainKey] || {};
-        const wObj = win[mainKey] || {};
-        const instVer = String((hasLinWorker ? lObj.version : '') || wObj.version || lObj.version || '').replace(/^v/, '');
-        let onlVer = String(up[upKey] || '').replace(/^v/, '');
-        const allLinOk = !hasLinWorker || [mainKey, ...extraLinKeys].every(k => lin[k]?.available);
-        const allWinOk = [mainKey, ...extraWinKeys].every(k => win[k]?.available);
-        const allArmOk = !hasArm || [mainKey, ...extraLinKeys].every(k => arm[k]?.available);
-        const isMissing = !allLinOk || !allWinOk || !allArmOk;
-        const armVer = String(arm[mainKey]?.version || '').replace(/^v/, '');
-        const isFfmpegNightly = (target === 'ffmpeg' && (/^N-/i.test(instVer) || (hasArm && /^N-/i.test(armVer))));
-        const suppressFfmpegAlert = (target === 'ffmpeg' && ffRecent && !isFfmpegNightly);
-        const hasUpdate = Boolean(!isMissing && !suppressFfmpegAlert && onlVer && onlVer !== 'latest' && (
-          (instVer && instVer !== onlVer) || (hasArm && armVer && armVer !== onlVer)));
-        const isUpdating = [mainKey, ...extraLinKeys, ...extraWinKeys].some(
-          k => updTools.includes(`linux_${k}`) || updTools.includes(`windows_${k}`) || updTools.includes(`linux_arm64_${k}`)
-        );
-        return {
-          target,
-          title,
-          shortTitle,
-          desc: this.t(descKey),
-          installedVer: instVer,
-          armVer,
-          hasArm,
-          onlineVer: onlVer,
-          isMissing,
-          hasUpdate,
-          isUpdating
-        };
-      };
-
-      return [
-        makeCard('hbcli', 'HandBrakeCLI', 'HBCLI', 'set_tool_hb_desc', 'hbcli', [], [], 'hb_latest'),
-        makeCard('mkvtoolnix', 'MKVToolNix', 'MKVToolNix', 'set_tool_mkv_desc', 'mkvmerge', ['mkvpropedit'], ['mkvpropedit'], 'mkvtoolnix_latest'),
-        makeCard('ffmpeg', 'FFmpeg & FFprobe', 'FFmpeg', 'set_tool_ff_desc', 'ffmpeg', ['ffprobe'], ['ffprobe'], 'ffmpeg_latest'),
-        makeCard('7z', '7-Zip (7zz / 7z.exe)', '7-Zip', 'set_tool_7z_desc', '7z', [], ['7z_dll'], 'sevenzip_latest')
-      ];
-    },
     isSearchPanelOpen() {
       return this.activeTab === 'search' || this.activeTab === 'history' || this.queueFiltersExpanded;
     },
@@ -706,7 +631,7 @@ createApp({
       const out = [];
       if (this.searchInQueue) {
         for (const j of (this.state.queue || [])) {
-          if (!j.is_system_job) out.push(j);
+          out.push(j);
         }
       }
       if (this.searchInCompleted) {
@@ -722,7 +647,6 @@ createApp({
       const presetSet = new Set();
       const workerSet = new Set();
       const verSet = new Set();
-      let hasLegacyVer = false;
       let premuxOk = 0;
       let premuxFb = 0;
       let netFallback = 0;
@@ -747,14 +671,12 @@ createApp({
         for (const h of (this.historyList || [])) {
           const v = this.extractJobWorkerVersion(h);
           if (v) verSet.add(v);
-          else hasLegacyVer = true;
         }
       }
       const resList = Object.entries(resMap)
         .map(([label, count]) => ({ label, count }))
         .sort((a, b) => ((resRank[a.label] || 99) - (resRank[b.label] || 99)) || a.label.localeCompare(b.label));
       const versions = Array.from(verSet).sort().reverse();
-      if (hasLegacyVer) versions.push('LEGACY');
       // Filtr „Na čem“: CPU, pak souhrn všech grafik (jen když jsou ve frontě aspoň dvě různé), pak jednotliví výrobci
       const gpuDevs = HB_GPU_DEVICES.filter(d => encMap[d] > 0);
       if (gpuDevs.length >= 2) encMap.gpu = gpuDevs.reduce((sum, d) => sum + encMap[d], 0);
@@ -795,7 +717,7 @@ createApp({
       const wkOff = new Map();
       for (const w of (this.state?.workers || [])) {
         const o = offOf(w?.telemetry?.diag?.tz_off);
-        wkOff.set(w.worker_name, o !== null ? o : (w.is_windows ? null : 0));
+        wkOff.set(w.worker_name, o !== null ? o : (w.is_windows === false ? 0 : null));
       }
       const pad2 = (n) => String(n).padStart(2, '0');
       const toEpoch = (date, time, src) => {
@@ -833,7 +755,7 @@ createApp({
     },
     // Shrnutí nástrojů a úložiště pro sbalený řádek v Monitoringu
     monToolsSummary() {
-      if (this.isBuildRunning) return { level: 'build', cls: 'bg-sky-950 border-sky-600 text-sky-200', text: this.t('mon_tools_building') };
+      if (this.toolsetDownloading) return { level: 'build', cls: 'bg-sky-950 border-sky-600 text-sky-200', text: this.t('mon_tools_downloading') };
       if (this.missingBinariesCount > 0) return { level: 'err', cls: 'bg-rose-950 border-rose-600 text-rose-200', text: this.t('mon_tools_missing', this.missingBinariesCount) };
       if (this.anyToolNeedsUpdate) return { level: 'upd', cls: 'bg-violet-950 border-violet-500 text-violet-200', text: this.t('mon_tools_update') };
       return { level: 'ok', cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('mon_tools_ok') };
@@ -907,11 +829,14 @@ createApp({
     },
     onlineWorkers() { return (this.state.workers || []).filter(w => w.is_online); },
     linuxWorkersList() { return (this.state.workers || []).filter(w => String(w?.telemetry?.diag?.os || '').toLowerCase().includes('linux')); },
-    // Stavitel nástrojů = jen x86-64 Linux worker (sada „linux“ je pro amd64; podpora ARM, 2.13.0)
-    builderWorkersList() { return this.linuxWorkersList.filter(w => this.workerArch(w) === 'amd64'); },
-    isBuildRunning() { const s = this.state.binary_builder?.status; return s === 'QUEUED' || s === 'BUILDING'; },
-    missingBinariesCount() { return (this.state.binary_builder?.missing_binaries || []).length; },
-    updatesAvailableCount() { return (this.state.binary_builder?.updates_available || []).length; },
+    // Sada nástrojů (2.15): Manager stahuje / ověřuje / instaluje archiv platformy (kontrola GitHubu se nepočítá)
+    toolsetDownloading() { const ts = this.state.toolset || {}; return Boolean(ts.busy && ['download', 'verify', 'install'].includes(ts.phase)); },
+    toolsetProgressPct() {
+      const ts = this.state.toolset || {};
+      if (ts.phase !== 'download') return ts.busy ? 100 : 0;
+      return ts.total > 0 ? Math.min(100, Math.round((Number(ts.done || 0) / Number(ts.total)) * 100)) : 0;
+    },
+    missingBinariesCount() { return (this.state.toolset?.missing_binaries || []).length; },
     enabledWorkersCount() { return (this.state.workers || []).filter(w => w.is_enabled).length; },
     localTempWorkersCount() { return (this.state.workers || []).filter(w => w.use_local_temp).length; },
     prio4kWorkersCount() { return (this.state.workers || []).filter(w => w.prioritize_4k).length; },
@@ -959,19 +884,19 @@ createApp({
       const sysRamChars = (ramFmt === 'gb_pct' || ramFmt === 'pct_gb') ? 21 : (ramFmt === 'pct_only' ? 4 : 14);
       const ramChars = ramSrc === 'hb' ? 16 : (ramSrc === 'system' ? (5 + sysRamChars) : (5 + sysRamChars + 14));
       const telemWidthPx = Math.ceil(Math.max(cpuChars, ramChars) * 5.65 + 24);
+      // Tečka + jméno + pevná rezerva na ikony stavu (BUBBLE_ICON_RESERVE_PX). Stav šířku nemění: ikony, které se do
+      // rezervy nevejdou, zkrátí jméno (celé je v tooltipu), bublina zůstane stejně široká.
       let maxTopRowPx = 148;
       for (const w of (this.onlineWorkers || [])) {
         const nameLen = String(w?.worker_name || '').length;
-        let topPx = 28 + Math.ceil(nameLen * 6.8);
-        if (this.needsWorkerUpdate(w)) topPx += 14;
-        if ((w?.held_disk_jobs_count || 0) > 0) topPx += 66;
-        if (this.workerMissingTools(w).length > 0 && !this.isBuildRunning) topPx += 64;
-        else if (this.workerPendingBinaries(w).length > 0) topPx += 30;
-        if (this.hasStorageIssue(w)) topPx += 36;
-        if (!w?.is_enabled || this.state?.maintenance_mode) topPx += 44;
+        const topPx = 28 + Math.ceil(nameLen * 6.8) + BUBBLE_ICON_RESERVE_PX;
         if (topPx > maxTopRowPx) maxTopRowPx = topPx;
       }
-      return Math.max(telemWidthPx, maxTopRowPx);
+      // Odhad podle počtu znaků nesedí na každé písmo (Windows × Linux) – po vykreslení se jméno změří
+      // (measureBubbleContent) a bublina se rozšíří, aby se nemuselo zkracovat
+      const bc = this.bubbleContent;
+      const measuredPx = (bc.px && bc.sig === this.workersNameSignature()) ? bc.px : 0;
+      return Math.max(telemWidthPx, maxTopRowPx, measuredPx);
     },
     effectiveWorkersView() {
       if (this.workersPlacementMode === 'hidden') return 'hidden';
@@ -986,6 +911,14 @@ createApp({
     totalActiveCount() { return (this.state.queue || []).filter(j => RUNNING_STATES.includes(j.status)).length; },
     totalFrozenActiveCount() { return (this.state.queue || []).filter(j => RUNNING_STATES.includes(j.status) && j.is_paused).length; },
     allActiveFrozen() { return this.totalActiveCount > 0 && this.totalFrozenActiveCount === this.totalActiveCount; },
+    // Pozastavené (zmrazené) běžící převody podle workeru – ikona pauzy v bublině, oranžová barva, když stojí všechny
+    frozenJobsByWorker() {
+      const m = {};
+      for (const j of (this.state.queue || [])) {
+        if (j.is_paused && j.worker_name && RUNNING_STATES.includes(j.status)) m[j.worker_name] = (m[j.worker_name] || 0) + 1;
+      }
+      return m;
+    },
     totalWaitingCount() { return (this.state.queue || []).filter(j => j.status === 'WAITING').length; },
     totalWaitingDiskCount() { return (this.state.queue || []).filter(j => j.status === 'WAITING_DISK').length; },
     totalPausedCount() { return (this.state.queue || []).filter(j => j.status === 'PAUSED').length; },
@@ -1033,7 +966,7 @@ createApp({
       if (q) out.push({ key: 'search', label: '„' + q + '“' });
       if (this.filterPreset) out.push({ key: 'preset', label: this.filterPreset });
       if (this.filterWorker) out.push({ key: 'worker', label: 'Worker: ' + this.filterWorker });
-      if (this.filterVersion) out.push({ key: 'version', label: this.filterVersion === 'LEGACY' ? 'Legacy' : 'v' + this.filterVersion });
+      if (this.filterVersion) out.push({ key: 'version', label: 'v' + this.filterVersion });
       if (this.filterRes) out.push({ key: 'res', label: this.filterRes });
       if (this.filterEncDev) out.push({ key: 'enc', label: this.encDevLabel(this.filterEncDev) });
       if (this.filterPremux) out.push({ key: 'premux', label: this.filterPremux === 'OK' ? this.t('premux_ok') : this.t('filter_premux_fb') });
@@ -1155,7 +1088,7 @@ createApp({
     // Simulace fronty (2.14): odhad konce celé fronty i odhad převodu a workeru pro každou čekající úlohu.
     // Čas převodu na workeru počítá Manager z dokončených úloh (job.eta_w[worker] = [převod, mimo převod, podobných, základ]).
     queueEtaSim() {
-      const queue = (this.state.queue || []).filter(j => j && !j.is_system_job);
+      const queue = (this.state.queue || []).filter(j => j);
       const simJobs = {};
       if (!queue.length) return { total: 0, jobs: simJobs };
 
@@ -1256,6 +1189,10 @@ createApp({
         const st = job?.status;
         if (st === 'IN_PROGRESS') {
           const directEta = Number(job?.eta_sec || 0);
+          // Krok před vlastním převodem (2.15.0-dev.17 – hledání titulků, analýza, hledání začátku úseku): ETA HandBrake
+          // platí jen pro něj, převod teprve přijde → zbytek kroku + odhad celého převodu
+          const step = this.jobStep(job);
+          if (step && !step.last) return directEta + estimateFullEncodeSec(job, job?.worker_name, false);
           if (directEta > 0) return directEta;
           const fullSec = estimateFullEncodeSec(job, job?.worker_name);
           const pct = Math.max(0, Math.min(99, Number(job?.progress || 0)));
@@ -1368,9 +1305,12 @@ createApp({
               if (!lanes || !lanes.length || !(entry.worker.hw_encoders || []).includes(enc)) continue;
               // „Rozlišení“ workeru platí jen pro procesor (2.14) – úloha pro grafiku v jakémkoli rozlišení zabere jeden slot grafiky
               const picked = pickEarliestSlots(lanes, 1);
+              // Pozastavený kodér (po selhání HandBrake) úlohy nebere, dokud pauza neskončí (audit 2.14.0, nález 9)
+              const encSt = (entry.worker.gpu?.encoders || []).find(x => x.id === enc);
+              const start = Math.max(picked.availAt, Number(encSt?.blocked_s || 0));
               const durW = estimateFullEncodeSec(j, entry.worker.worker_name);
-              const finishAt = picked.availAt + durW;
-              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt, durW, start: picked.availAt, w: entry.worker.worker_name };
+              const finishAt = start + durW;
+              if (!best || finishAt < best.finishAt) best = { lanes, idx: picked.idxs[0], finishAt, durW, start, w: entry.worker.worker_name };
             }
             if (best) {
               best.lanes[best.idx] = best.finishAt;
@@ -1463,6 +1403,7 @@ createApp({
       const sockLine = m.linMountDockerSock
         ? `\n      - /var/run/docker.sock:/var/run/docker.sock           # ${cs ? 'Automatické GHCR aktualizace z webu Managera' : 'Automatic GHCR self-updates triggered from Manager UI'}`
         : `\n      # - /var/run/docker.sock:/var/run/docker.sock         # ${cs ? 'VOLITELNÉ: Povolí automatické GHCR aktualizace kontejneru z Managera' : 'OPTIONAL: Enables automatic GHCR container self-updates from Manager'}`;
+      const gpuLines = this.linuxGpuComposeLines(m, cs);
       return [
         `services:`,
         `  hb-worker-${wName.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}:`,
@@ -1478,6 +1419,7 @@ createApp({
         volOutLine,
         volDataLine,
         `${volTmpLine}${sockLine}`,
+        ...gpuLines,
         `    labels:`,
         `      - "com.centurylinklabs.watchtower.enable=false"       # ${cs ? 'Aktualizace řídí HB Manager (zabraňuje kolizi s Watchtower)' : 'Managed by HB Manager (prevents Watchtower collisions)'}`
       ].join('\n');
@@ -1508,6 +1450,11 @@ createApp({
       if (m.linMountDockerSock) {
         parts.push(`-v /var/run/docker.sock:/var/run/docker.sock`);
       }
+      if (this.linGpuOn(m, 'intel')) {
+        parts.push(`--device /dev/dri:/dev/dri`);
+        if (m.linGpuPerfmon) parts.push(`--cap-add PERFMON`);
+      }
+      if (this.linGpuOn(m, 'nvidia')) parts.push(`--gpus all`);
       parts.push(`--label "com.centurylinklabs.watchtower.enable=false"`, workerImage);
       return parts.join(' ');
     },
@@ -1638,14 +1585,14 @@ createApp({
           disabled: false
         });
       }
-      if (this.isBuildRunning) {
+      if (this.toolsetDownloading) {
         items.push({
           id: 'build',
           cls: 'bg-sky-600/90 hover:bg-sky-500 text-white font-mono font-bold',
-          icon: 'cog',
-          text: `${this.t('set_tool_preparing')} (${Number(this.state.binary_builder?.progress || 0).toFixed(0)}%)`,
+          icon: 'download',
+          text: `${this.t('ts_downloading_short')} (${this.toolsetProgressPct}%)`,
           title: '',
-          action: 'open_queue',
+          action: 'open_binaries',
           disabled: false
         });
       } else if (this.missingBinariesCount > 0) {
@@ -1663,8 +1610,8 @@ createApp({
           id: 'upd_tools',
           cls: 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-mono font-bold',
           icon: 'arrow-up-circle',
-          text: `${this.t('update_tools_hdr')}: ${this.updatesAvailableSummary}`,
-          title: this.updatesAvailableSummary,
+          text: `${this.t('update_tools_hdr')}: ${this.state.toolset?.newest?.set || ''}`,
+          title: this.toolsetVersionsText(this.state.toolset?.newest),
           action: 'open_binaries',
           disabled: false
         });
@@ -1737,6 +1684,18 @@ createApp({
       s.now = now;
       return s;
     },
+    // Krok HandBrake (2.15.0-dev.17): úloha s hledáním titulků nebo dvěma průchody běží ve víc krocích, u části filmu může
+    // HandBrake hledat začátek úseku – procenta i ETA platí jen pro právě běžící krok. null = jediný krok / starší worker.
+    jobStep(job) {
+      const s = job?.status === 'IN_PROGRESS' ? job?.hb_task : null;
+      if (!s || typeof s !== 'object') return null;
+      const n = Number(s.n) || 0, of = Number(s.of) || 0;
+      const kind = ['scan', 'analysis', 'encode', 'seek'].includes(s.kind) ? s.kind : '';
+      if (of <= 1 && kind !== 'seek') return null;
+      const last = kind !== 'seek' && n > 0 && n === of;
+      const name = this.t('job_step_' + (kind || 'other'));
+      return { kind, n, of, last, text: of > 1 ? `${name} ${n}/${of}` : name, tip: this.t('job_step_tip_' + (kind || 'other')) };
+    },
     jobProg(job) {
       const s = this._jobLive(job);
       return s ? s.shown : Math.max(0, Math.min(100, Number(job?.progress) || 0));
@@ -1787,34 +1746,32 @@ createApp({
       const areaStr = `0,${height} ${lineStr} ${width},${height}`;
       return { line: lineStr, area: areaStr };
     },
-    async uploadCustomBinary(ev) {
+    // Ruční nahrání sady (bez internetu, 2.15): archiv platformy z vydání tools-… (+ volitelně tools.json téže sady)
+    pickToolsetJson(ev) {
+      this.toolsetUploadJson = ev?.target?.files?.[0] || null;
+    },
+    async uploadToolsetArchive(ev) {
       const f = ev?.target?.files?.[0];
       if (!f) return;
-      this.isUploadingCustomBinary = true;
+      this.isUploadingToolset = true;
       try {
         const fd = new FormData();
         fd.append('file', f);
-        fd.append('is_custom', 'true');
-        if (this.manualUploadVersion.trim()) {
-          fd.append('version', this.manualUploadVersion.trim());
-        }
-        const r = await this.apiFetch(`/api/v2/binaries/upload/${encodeURIComponent(this.manualUploadOs)}/${encodeURIComponent(this.manualUploadTool)}`, {
-          method: 'POST',
-          body: fd
-        }, 0);
+        if (this.toolsetUploadJson) fd.append('tools_json', this.toolsetUploadJson);
+        const r = await this.apiFetch('/api/v2/toolset/upload', { method: 'POST', body: fd }, 0);
+        const d = await r.json().catch(() => ({}));
         if (r.ok) {
-          const d = await r.json();
-          this.toast(this.t('toast_bin_uploaded', d.os_type, d.tool, d.version));
-          this.manualUploadVersion = '';
+          const res = d.result || {};
+          this.toast(this.t(res.verified ? 'toast_ts_uploaded' : 'toast_ts_uploaded_unverified', res.set || '?', this.toolsetPlatformLabel(res.platform)), res.verified ? 'success' : 'warn');
+          this.applyToolsetPayload(d);
           this.fetchState(true);
         } else {
-          const err = await r.json().catch(() => ({}));
-          this.toast(err.detail || 'Upload failed!', 'error');
+          this.toast(d.detail || this.t('toast_ts_upload_failed'), 'error');
         }
       } catch (e) {
-        this.toast('Upload error!', 'error');
+        this.toast(this.t('toast_ts_upload_failed'), 'error');
       } finally {
-        this.isUploadingCustomBinary = false;
+        this.isUploadingToolset = false;
         if (ev?.target) ev.target.value = '';
       }
     },
@@ -1921,9 +1878,8 @@ createApp({
     updateDynamicFavicon() {
       try {
         const totalRemaining = this.totalActiveCount + this.totalWaitingCount + this.totalWaitingDiskCount;
-        const sysBuildFailed = String(this.state.binary_builder?.status || '').toUpperCase() === 'ERROR';
         const lowDiskCrit = Boolean(this.state.output_storage?.is_low_space);
-        const hasErr = (this.errorCount > 0) || sysBuildFailed || ((this.missingBinariesCount > 0) && !this.isBuildRunning) || lowDiskCrit || (this.onlineWorkers.length === 0 && totalRemaining > 0);
+        const hasErr = (this.errorCount > 0) || ((this.missingBinariesCount > 0) && !this.toolsetDownloading) || lowDiskCrit || (this.onlineWorkers.length === 0 && totalRemaining > 0);
         const hasGhUpd = Boolean(this.state.github_updater?.update_available);
         const hasWrkOrToolUpd = (this.outdatedWorkersCount > 0) || Boolean(this.anyToolNeedsUpdate);
         const hasUpd = hasGhUpd || hasWrkOrToolUpd;
@@ -2035,8 +1991,7 @@ createApp({
       if (this.filterIneffective && !j.is_ineffective) return false;
       if (this.filterVersion && this.searchInCompleted) {
         const v = this.extractJobWorkerVersion(j);
-        if (this.filterVersion === 'LEGACY' && v) return false;
-        if (this.filterVersion !== 'LEGACY' && v !== this.filterVersion) return false;
+        if (v !== this.filterVersion) return false;
       }
       const q = (this.searchQuery || '').toLowerCase().trim();
       if (q) {
@@ -2105,6 +2060,7 @@ createApp({
         if (this.smbModal?.open) { ev.preventDefault(); this.smbModal.open = false; this.confirmingClearSmb = false; return; }
         if (this.addWorkerModal?.open) { ev.preventDefault(); this.addWorkerModal.open = false; return; }
         if (this.dupModal?.open) { ev.preventDefault(); this.dupModal.open = false; return; }
+        if (this.delWorkerModal?.open) { ev.preventDefault(); this.delWorkerModal.open = false; return; }
         if (this.inspectModal?.open) { ev.preventDefault(); this.inspectModal.open = false; return; }
         if (this.moreActionsOpen) { ev.preventDefault(); this.closeMoreActions(); return; }
         if (this.mobileMoreOpen) { ev.preventDefault(); this.mobileMoreOpen = false; return; }
@@ -2145,9 +2101,9 @@ createApp({
     workerBoundElsewhere(w) {
       return this.wkBoundElsewhere.some(b => b.name === w?.worker_name);
     },
-    ico(name, sizeCls = 'w-4 h-4') {
+    ico(name, sizeCls = 'w-4 h-4', sw = 2) {
       const inner = SVG_ICONS[name] || SVG_ICONS['info'];
-      return `<svg class="${sizeCls}" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">${inner}</svg>`;
+      return `<svg class="${sizeCls}" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
     },
     hasValidInputBitrate(j) {
       const v = Number(j?.v_bitrate_in_kbps || 0);
@@ -2280,23 +2236,48 @@ createApp({
         this.fetchState(true);
       }
     },
-    async triggerRemoveWorker(w) {
+    triggerRemoveWorker(w) {
       if (w.active_jobs_count > 0 || w.held_disk_jobs_count > 0) {
         this.toast(this.t('wrk_locked_trash_tip'), 'warn');
         return;
       }
+      // 2.15.0-dev.15: místo dvojkliku potvrzení s volbami – Zrušit i schválení (jen se zapnutým schvalováním, výchozí zapnuto)
+      // a Smazat i historii převodů ve Statistikách (výchozí vypnuto, nevratné). Tlačítko říká, co přesně smaže.
       const name = w.worker_name;
-      if (this.requireTwoClickConfirm && !this.confirmingWorkerDelete[name]) {
-        this.confirmingWorkerDelete[name] = true;
-        setTimeout(() => { delete this.confirmingWorkerDelete[name]; }, 4000);
-        return;
-      }
-      delete this.confirmingWorkerDelete[name];
-      const r = await this.apiFetch(`/api/v2/workers/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      if (r.ok) { this.toast(this.t('toast_worker_deleted_fmt', name)); this.fetchState(true); }
-      else {
-        const err = await r.json().catch(() => ({}));
-        this.toast(err.detail || 'Cannot delete worker!', 'error');
+      this.delWorkerModal = {
+        open: true, name, approval: Boolean(this.secWk.approval), revoke: true, history: false,
+        statsCount: Number(this.state.analytics?.per_worker?.[name]?.count || 0), busy: false,
+      };
+    },
+    delWorkerConfirmLabel() {
+      const m = this.delWorkerModal;
+      const rv = m.approval && m.revoke;
+      return this.t(rv && m.history ? 'wrk_del_btn_all' : rv ? 'wrk_del_btn_revoke' : m.history ? 'wrk_del_btn_history' : 'wrk_del_btn_plain');
+    },
+    async confirmRemoveWorker() {
+      const m = this.delWorkerModal;
+      if (!m.open || m.busy) return;
+      m.busy = true;
+      const q = new URLSearchParams();
+      if (m.approval && m.revoke) q.set('revoke', '1');
+      if (m.history) q.set('history', '1');
+      const qs = q.toString();
+      try {
+        const r = await this.apiFetch(`/api/v2/workers/${encodeURIComponent(m.name)}${qs ? '?' + qs : ''}`, { method: 'DELETE' });
+        if (r.ok) {
+          const d = await r.json().catch(() => ({}));
+          const msg = [this.t('toast_worker_deleted_fmt', m.name)];
+          if (d.revoked) msg.push(this.t('toast_worker_del_revoked'));
+          if (d.history) msg.push(this.t('toast_worker_del_history_fmt', d.history.deleted_jobs || 0));
+          this.toast(msg.join(' '));
+          m.open = false;
+          this.fetchState(true);
+        } else {
+          const err = await r.json().catch(() => ({}));
+          this.toast(err.detail || 'Cannot delete worker!', 'error');
+        }
+      } finally {
+        m.busy = false;
       }
     },
     isWorkerPremuxReady(w) {
@@ -2335,6 +2316,17 @@ createApp({
     workerPendingToolNames(w) {
       return ['hbcli', 'ffmpeg', 'ffprobe', 'mkvpropedit', 'mkvmerge', '7z'].filter(k => this.isWorkerToolPendingSync(w, k)).map(k => this.toolTooltipLabel(k));
     },
+    // Worker nemá nástroje, ale brzy je mít bude: Manager sadu stahuje, nebo ji pro platformu workeru má a worker si ji
+    // stahuje (Manager to hlásí v tools_syncing, nejdéle 10 min). Není to chyba – červeně jen chyby (2.15).
+    workerToolsComing(w) {
+      return Boolean(this.toolsetDownloading || w?.tools_syncing);
+    },
+    // Štítek „! Pre-Mux“ (bublina v hlavičce, postranní panel): Smart Pre-Mux zapnutý a worker ho neumí. Ne když nástroje
+    // chybějí nebo se stahují – Pre-Mux nejde právě kvůli nim, to říká štítek „! Tools“ / „⬇ Tools“.
+    workerShowsPremuxChip(w) {
+      return Boolean(this.state?.settings?.smart_premux) && !this.isWorkerPremuxReady(w) && !this.workerToolsComing(w)
+        && this.workerMissingTools(w).length === 0;
+    },
     workerMissingTools(w) {
       const d = w?.telemetry?.diag;
       if (!d) return [];
@@ -2349,7 +2341,7 @@ createApp({
       const d = w?.telemetry?.diag || {};
       const osKey = this.getWorkerOsKey(w);
       const bins = (this.state.binaries && osKey) ? (this.state.binaries[osKey] || {}) : {};
-      const bld = this.isBuildRunning;
+      const bld = this.workerToolsComing(w);   // Manager sadu stahuje / worker si ji stahuje → chybějící nástroj brzy dorazí
       const items = [];
 
       const hbC = bins.hbcli || {};
@@ -2358,7 +2350,7 @@ createApp({
       const hbSync = Boolean(hbC.md5 && d.hb_md5 && hbC.md5 === d.hb_md5);
       items.push({
         key: 'hbcli',
-        label: hbMiss ? (bld ? '⚙️ HBCLI: Build...' : '! HBCLI: MISSING') : (hbPend ? 'HBCLI: Sync...' : `HBCLI: v${String(d.hb_version).replace(/^v/, '')}${hbSync ? ' ✓' : ''}`),
+        label: hbMiss ? (bld ? '⬇ HBCLI: Download...' : '! HBCLI: MISSING') : (hbPend ? 'HBCLI: Sync...' : `HBCLI: v${String(d.hb_version).replace(/^v/, '')}${hbSync ? ' ✓' : ''}`),
         cls: hbMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (hbPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `HandBrakeCLI ${hbMiss ? 'MISSING' : ('v' + String(d.hb_version).replace(/^v/, ''))} | x265 ${d.x265_version || '4.1'}\nMD5: ${d.hb_md5 || 'N/A'}`
       });
@@ -2370,7 +2362,7 @@ createApp({
       const ffVer = String(ffC.version || d.ffmpeg_version || 'OK').replace(/^v/, '');
       items.push({
         key: 'ffmpeg',
-        label: ffMiss ? (bld ? '⚙️ FFmpeg: Build...' : '! FFmpeg: MISSING') : (ffPend ? 'FFmpeg: Sync...' : `FFmpeg: v${ffVer}${ffSync ? ' ✓' : ''}`),
+        label: ffMiss ? (bld ? '⬇ FFmpeg: Download...' : '! FFmpeg: MISSING') : (ffPend ? 'FFmpeg: Sync...' : `FFmpeg: v${ffVer}${ffSync ? ' ✓' : ''}`),
         cls: ffMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (ffPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `FFmpeg + FFprobe (v${ffVer})\nMD5: ${d.ffmpeg_md5 || 'N/A'}`
       });
@@ -2382,7 +2374,7 @@ createApp({
       const mkvVer = String(d.mkv_version || mkvC.version || 'OK').replace(/^v/, '');
       items.push({
         key: 'mkv',
-        label: mkvMiss ? (bld ? '⚙️ MKVToolNix: Build...' : '! MKVToolNix: MISSING') : (mkvPend ? 'MKVToolNix: Sync...' : `MKVToolNix: v${mkvVer}${mkvSync ? ' ✓' : ''}`),
+        label: mkvMiss ? (bld ? '⬇ MKVToolNix: Download...' : '! MKVToolNix: MISSING') : (mkvPend ? 'MKVToolNix: Sync...' : `MKVToolNix: v${mkvVer}${mkvSync ? ' ✓' : ''}`),
         cls: mkvMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (mkvPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `MKVToolNix v${mkvVer}\nMD5: ${d.mkvmerge_md5 || 'N/A'}`
       });
@@ -2394,36 +2386,24 @@ createApp({
       const szVer = String((d.sevenzip_version && d.sevenzip_version !== 'OK') ? d.sevenzip_version : (szC.version || '26.06')).replace(/^v/, '');
       items.push({
         key: '7z',
-        label: szMiss ? (bld ? '⚙️ 7-Zip: Build...' : '! 7-Zip: MISSING') : (szPend ? '7-Zip: Sync...' : `7-Zip: v${szVer}${szSync ? ' ✓' : ''}`),
+        label: szMiss ? (bld ? '⬇ 7-Zip: Download...' : '! 7-Zip: MISSING') : (szPend ? '7-Zip: Sync...' : `7-Zip: v${szVer}${szSync ? ' ✓' : ''}`),
         cls: szMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (szPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
         tooltip: `7-Zip v${szVer} (.ISO UDF support)\nMD5: ${d.sevenzip_md5 || 'N/A'}`
       });
 
       return items;
     },
-    getUpstreamVerForTool(toolKey) {
-      const up = this.state.binary_builder?.upstream_versions || {};
-      if (toolKey === 'hbcli') return String(up.hb_latest || '').replace(/^v/, '');
-      if (toolKey === 'mkvmerge' || toolKey === 'mkvpropedit') return String(up.mkvtoolnix_latest || '').replace(/^v/, '');
-      if (toolKey === 'ffmpeg' || toolKey === 'ffprobe') return String(up.ffmpeg_latest || '').replace(/^v/, '');
-      if (toolKey === '7z') return String(up.sevenzip_latest || '').replace(/^v/, '');
-      return '';
-    },
     getBinaryBarBadge(osKey, toolKey) {
       const c = this.state.binaries?.[osKey]?.[toolKey];
       const pend = this.onlineWorkers.filter(w => this.getWorkerOsKey(w) === osKey && this.isWorkerToolPendingSync(w, toolKey));
-      if ((c && c.updating) || (!c?.available && this.isBuildRunning)) {
-        return { cls: 'bg-sky-950 border-sky-400 text-sky-200 font-bold hb-sync-pulse', text: '⚙️ ' + this.t('set_tool_preparing'), tooltip: 'SYSTEM_BUILD in progress.' };
+      if (c && c.updating) {
+        return { cls: 'bg-sky-950 border-sky-400 text-sky-200 font-bold hb-sync-pulse', text: '⬇ ' + this.t('ts_pl_downloading'), tooltip: this.t('ts_bar_downloading_tip') };
       }
       if (c && c.available) {
         const mb = (c.size / 1048576).toFixed(1) + ' MB';
         const curVer = c.version ? String(c.version).replace(/^v/, '') : '';
-        let upVer = this.getUpstreamVerForTool(toolKey);
-        if ((toolKey === 'ffmpeg' || toolKey === 'ffprobe') && curVer.startsWith('N-') && /^\d{4}-\d{2}-\d{2}$/.test(upVer)) {
-          upVer = curVer;
-        }
-        const hasUpd = Boolean(upVer && upVer !== 'latest' && curVer && curVer !== upVer);
         const v = curVer ? `v${curVer} ` : '';
+        const tip = `${c.set ? this.t('ts_bar_set_tip', c.set) + '\n' : ''}File: ${c.filename}\nMD5: ${c.md5}`;
         if (pend.length > 0) {
           return {
             cls: 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse',
@@ -2431,33 +2411,75 @@ createApp({
             tooltip: `Waiting sync to: ${pend.map(x => x.worker_name).join(', ')}`
           };
         }
-        if (hasUpd) {
-          return {
-            cls: 'bg-amber-950/90 border-amber-400 text-amber-200 font-bold hb-sync-pulse hover:bg-amber-900',
-            text: `v${curVer} → v${upVer} ↑ (${mb})`,
-            tooltip: `${this.t('set_tool_click_hint')}\nFile: ${c.filename}\nMD5: ${c.md5}`
-          };
+        if (!c.set) {
+          return { cls: 'bg-amber-950/90 border-amber-500 text-amber-200', text: `${v || '? '}(${mb})`, tooltip: this.t('ts_pl_unknown_tip') + '\n' + tip };
         }
-        return {
-          cls: 'bg-emerald-950 border-emerald-700 text-emerald-300 hover:border-emerald-500',
-          text: `${v || 'OK '}(${mb})`,
-          tooltip: `File: ${c.filename}\nMD5: ${c.md5}`
-        };
+        return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300 hover:border-emerald-500', text: `${v || 'OK '}(${mb})`, tooltip: tip };
       }
       return { cls: 'bg-rose-950 border-rose-600 text-rose-200 font-bold hb-sync-pulse', text: '! MISSING', tooltip: `Missing in /data/binaries/${osKey}/` };
     },
-    async checkUpstreamVersions() {
-      const r = await this.apiFetch('/api/v2/binaries/check_upstream', { method: 'POST' });
-      if (r && r.ok) { this.toast(this.t('toast_upstream_checked')); this.fetchState(true); }
-      else { this.toast(this.t('toast_action_failed'), 'error'); }
+    // Sada nástrojů (2.15): Manager stahuje hotové nástroje z vydání tools-… na GitHubu
+    // „Čeká na nástroje“ u workeru (2.15): na kterou sadu čeká, nebo že pro jeho platformu sada není
+    workerWaitsToolsTip(w) {
+      if (!w?.tools_platform) return this.t('w_waits_tools_tip_none');
+      return this.t('w_waits_tools_tip', this.toolsetPlatformLabel(w.tools_platform));
     },
-    async handleMainBuildBtn() {
-      if (this.isBuildRunning) return;
-      if (this.hasOutdatedOrMissingTools) return this.startOutdatedBinaryBuild();
-      return this.checkUpstreamVersions();
+    // Monitoring: platformu ukázat, když ji cluster potřebuje nebo pro ni Manager nástroje má
+    toolsetPlatformShown(p) {
+      const pl = (this.state.toolset?.platforms || {})[p] || {};
+      return Boolean(pl.needed || (this.state.binaries?.[p]?.hbcli?.available));
     },
-    async triggerForceReinstallAll() {
-      if (this.isBuildRunning) return;
+    toolsetPlatformLabel(p) {
+      return ({ linux: 'Linux x86-64', linux_arm64: 'Linux ARM64', windows: 'Windows x64' })[p] || String(p || '?');
+    },
+    toolsetVersionsText(m) {
+      const v = (m && m.versions) || {};
+      if (!v.handbrake) return '';
+      return `HandBrake ${v.handbrake} · FFmpeg ${v.ffmpeg} · MKVToolNix ${v.mkvtoolnix} · 7-Zip ${v['7zip']}`;
+    },
+    toolsetSourceLabel() {
+      const ts = this.state.toolset || {};
+      if (!ts.active) return '';
+      if (ts.active.unverified) return this.t('ts_src_unverified');
+      return this.t({ github: 'ts_src_github', image: 'ts_src_image', upload: 'ts_src_upload' }[ts.source] || 'ts_src_github');
+    },
+    toolsetPlatformBadge(p) {
+      const pl = (this.state.toolset?.platforms || {})[p] || {};
+      switch (pl.state) {
+        case 'ok': return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('ts_pl_ok') };
+        case 'downloading': return { cls: 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse', text: `${this.t('ts_pl_downloading')} ${this.toolsetProgressPct} %` };
+        case 'installing': return { cls: 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse', text: this.t('ts_pl_installing') };
+        case 'other_set': return { cls: 'bg-amber-950 border-amber-500 text-amber-200', text: this.t('ts_pl_other_set', pl.set) };
+        case 'unknown_origin': return { cls: 'bg-amber-950 border-amber-500 text-amber-200', text: this.t('ts_pl_unknown') };
+        case 'damaged': return { cls: 'bg-rose-950 border-rose-600 text-rose-200 hb-sync-pulse', text: this.t('ts_pl_damaged') };
+        default:
+          return pl.needed
+            ? { cls: 'bg-rose-950 border-rose-600 text-rose-200 hb-sync-pulse', text: this.t('ts_pl_missing') }
+            : { cls: 'bg-slate-900 border-slate-700 text-slate-400', text: this.t('ts_pl_not_needed') };
+      }
+    },
+    applyToolsetPayload(d) {
+      if (!d || !d.toolset) return;
+      this.state.toolset = Object.assign({}, d.toolset, { missing_binaries: d.missing_binaries || [] });
+      if (d.binaries) this.state.binaries = d.binaries;
+    },
+    async toolsetAction(path, okKey) {
+      const r = await this.apiFetch(`/api/v2/toolset/${path}`, { method: 'POST' });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        this.applyToolsetPayload(d);
+        if (okKey) this.toast(this.t(okKey));
+      } else {
+        this.toast(d.detail || this.t('toast_action_failed'), 'error');
+      }
+      return r.ok;
+    },
+    toolsetCheck() { return this.toolsetAction('check', 'toast_ts_checking'); },
+    toolsetSwitch() { return this.toolsetAction('switch', 'toast_ts_switching'); },
+    toolsetUnpin() { return this.toolsetAction('unpin', 'toast_ts_unpinned'); },
+    toolsetRetry() { return this.toolsetAction('retry', 'toast_ts_retrying'); },
+    async toolsetReinstall() {
+      if (this.toolsetDownloading) return;
       if (this.requireTwoClickConfirm && !this.confirmingForceReinstall) {
         this.confirmingForceReinstall = true;
         if (this._forceReinstallTimer) clearTimeout(this._forceReinstallTimer);
@@ -2466,41 +2488,7 @@ createApp({
       }
       this.confirmingForceReinstall = false;
       if (this._forceReinstallTimer) { clearTimeout(this._forceReinstallTimer); this._forceReinstallTimer = null; }
-      return this.startBinaryBuild(['all'], true, true);
-    },
-    async startOutdatedBinaryBuild() {
-      const tgts = this.outdatedOrMissingToolTargets;
-      if (!tgts.length) {
-        this.toast(this.t('set_build_uptodate'));
-        return;
-      }
-      return this.startBinaryBuild(tgts, false, false);
-    },
-    async startBinaryBuild(targets, forceRebuild = false, forceAll = false) {
-      const targetList = Array.isArray(targets) && targets.length > 0 ? targets : ['all'];
-      const r = await this.apiFetch('/api/v2/binaries/start_build', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          targets: targetList,
-          target_tools: targetList,
-          force_rebuild: Boolean(forceRebuild || forceAll),
-          force_all: Boolean(forceAll),
-          preferred_worker: this.state.settings?.preferred_builder_worker || 'AUTO'
-        })
-      });
-      if (r.ok) {
-        const d = await r.json();
-        if (d.skipped) {
-          this.toast(d.detail || this.t('set_build_uptodate'));
-          this.fetchState(true);
-          return;
-        }
-        this.toast(this.t('toast_build_queued_fmt', d.assigned_worker));
-        this.switchTab('queue'); this.fetchState(true);
-      } else {
-        const err = await r.json().catch(() => ({}));
-        this.toast(err.detail || 'Cannot start build!', 'error');
-      }
+      return this.toolsetAction('reinstall', 'toast_ts_reinstalling');
     },
     workerStorageDirectOk(w) {
       const d = w?.telemetry?.diag;
@@ -2693,7 +2681,7 @@ createApp({
       if (!e) return '';
       if (!e.ok) return this.t('wrk_gpu_enc_fail_tip', e.label || e.id, e.id, e.why || '?');
       if (e.blocked_s > 0) return this.t('wrk_gpu_enc_blocked_tip', e.id, Math.ceil(e.blocked_s / 60));
-      return Number(e.fps) > 0 ? this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id, e.fps) : this.t('wrk_gpu_enc_ok_tip_nofps', e.label || e.id, e.id);
+      return this.t('wrk_gpu_enc_ok_tip', e.label || e.id, e.id);
     },
     workerGpuGroups(w) {
       const g = w?.gpu;
@@ -2720,6 +2708,115 @@ createApp({
       }
       return groups.map(x => ({ ...x, name: x.names.join(' + '), tip: x.tips.join('\n') }));
     },
+    // Řádky compose pro grafiku v Linux workeru (okno Přidat worker). Intel: zařízení /dev/dri (root v kontejneru
+    // k němu má přístup bez group_add); PERFMON = celkové vytížení Intelu z čítačů i915. NVIDIA: rezervace zařízení –
+    // ovladač dodá NVIDIA Container Toolkit, video část (NVENC) zapíná NVIDIA_DRIVER_CAPABILITIES v obrazu workeru.
+    // Ověřovací příkaz na počítači pro grafiku (2.15.0-dev.11) a odkaz na návod v dokumentaci. Verze :dev odkazuje
+    // do větve dev (sekce tam je dřív než ve vydání), ostatní do main.
+    linuxGpuCheckCmd(key) {
+      if (key === 'nvidia') return 'docker run --rm --gpus all ubuntu nvidia-smi';
+      return key === 'intel' ? 'ls /dev/dri' : '';
+    },
+    // Volba grafiky v okně Přidat worker → Linux (2.15.0-dev.12): Intel a NVIDIA jdou zapnout zároveň, Žádná obě vypne.
+    linGpuOn(m, key) {
+      const on = Array.isArray(m?.linGpus) ? m.linGpus : [];
+      return key === 'none' ? !on.length : on.includes(key);
+    },
+    toggleLinGpu(m, key) {
+      if (!m) return;
+      const on = new Set(Array.isArray(m.linGpus) ? m.linGpus : []);
+      if (key === 'none') on.clear();
+      else if (on.has(key)) on.delete(key);
+      else on.add(key);
+      m.linGpus = ['intel', 'nvidia'].filter(k => on.has(k));
+      if (!on.has('intel')) m.linGpuPerfmon = false;
+    },
+    // Ověřovací příkazy pro zvolené grafiky (každá svůj řádek a kopírování)
+    linuxGpuChecks(m) {
+      return ['intel', 'nvidia'].filter(k => this.linGpuOn(m, k))
+        .map(k => ({ key: k, lbl: 'add_wrk_lin_gpu_check_' + k, cmd: this.linuxGpuCheckCmd(k) }));
+    },
+    linuxGpuDocsUrl() {
+      const base = String(this.state?.ghcr_images?.project_url || 'https://github.com/maseklab/hb-cluster').replace(/\/+$/, '');
+      const branch = /-dev\b/.test(String(this.state?.manager_version || '')) ? 'dev' : 'main';
+      return this.uiLang === 'cs' ? `${base}/blob/${branch}/docs/cs/workers.md#grafika-beta` : `${base}/blob/${branch}/docs/workers.md#graphics-card-beta`;
+    },
+    linuxGpuComposeLines(m, cs) {
+      const out = [];
+      if (this.linGpuOn(m, 'intel')) {
+        out.push(`    devices:`,
+                 `      - /dev/dri:/dev/dri                                   # ${cs ? 'Grafika Intel (Quick Sync)' : 'Intel graphics (Quick Sync)'}`);
+        if (m.linGpuPerfmon) {
+          out.push(`    cap_add:`,
+                   `      - PERFMON                                             # ${cs ? 'Celkové vytížení grafiky Intel (bez toho jen převody HB)' : 'Total load of the Intel graphics (otherwise HB encodes only)'}`);
+        }
+      }
+      if (this.linGpuOn(m, 'nvidia')) {
+        out.push(
+          `    deploy:`,
+          `      resources:`,
+          `        reservations:`,
+          `          devices:`,
+          `            - driver: nvidia                                # ${cs ? 'Grafika NVIDIA (NVENC) – na počítači musí být NVIDIA Container Toolkit' : 'NVIDIA graphics (NVENC) – needs the NVIDIA Container Toolkit on the computer'}`,
+          `              count: all`,
+          `              capabilities: [gpu]`
+        );
+      }
+      return out;
+    },
+    // Linux worker: grafika je v počítači, ale kontejner k ní nemá přístup – návod „Jak zapnout“ na kartě (2.15.0-dev.11):
+    // řádky do compose stejné jako v okně Přidat worker (bez komentářů, odsazení služby), přepínač pro docker run a u NVIDIA
+    // ověření na počítači. AMD ne – na Linuxu převádět neumí, /dev/dri by nic nepřidal. Windows grafiku nepředává.
+    workerGpuFix(w, g) {
+      if (!g?.noAccess || w?.is_windows !== false || (g.key !== 'intel' && g.key !== 'nvidia')) return null;
+      const m = { linGpus: [g.key], linGpuPerfmon: false };
+      const yaml = this.linuxGpuComposeLines(m, this.uiLang === 'cs').map(l => l.replace(/\s+#.*$/, '')).join('\n');
+      return { key: g.key, yaml, cli: g.key === 'nvidia' ? '--gpus all' : '--device /dev/dri:/dev/dri', check: this.linuxGpuCheckCmd(g.key) };
+    },
+    gpuFixKey(w, g) { return `${w?.worker_name || ''}|${g?.key || ''}`; },
+    toggleGpuFix(w, g) {
+      const k = this.gpuFixKey(w, g);
+      this.gpuFixOpen = { ...this.gpuFixOpen, [k]: !this.gpuFixOpen[k] };
+    },
+    // Celkové vytížení grafiky Intel na Linuxu (2.15.0-dev.13): worker hlásí, proč chybí (util_na) → u pruhu vytížení
+    // „Jak zapnout“. 2.15.0-dev.15 – jen chybějící krok: perfmon = řádky do compose (stejné jako v okně Přidat worker,
+    // bez komentáře; je-li na počítači perf_event_paranoid ≥ 3, navíc příkazy pro počítač), paranoid = jen příkazy pro
+    // počítač (PERFMON kontejner má, blokuje Debian), other = vysvětlení a odkaz na dokumentaci. Starší worker bez hodnoty
+    // paranoid (legacy): compose a obecná věta o Debianu jako v dev.14.
+    workerGpuPmFix(w, g, gl) {
+      if (w?.is_windows !== false || g?.key !== 'intel' || !gl || gl.util != null) return null;
+      const why = gl.util_na;
+      if (!['perfmon', 'paranoid', 'other'].includes(why)) return null;
+      const par = Number.isInteger(gl.paranoid) ? gl.paranoid : null;
+      const out = {
+        why, par, parTxt: par == null ? '?' : String(par), cap: why === 'perfmon',
+        host: why === 'paranoid' || (why === 'perfmon' && par != null && par >= 3),
+        legacy: why === 'perfmon' && par == null, hostCmd: this.perfParanoidCmd(), yaml: '', cli: '',
+      };
+      if (out.cap) {
+        const lines = this.linuxGpuComposeLines({ linGpus: ['intel'], linGpuPerfmon: true }, this.uiLang === 'cs').map(l => l.replace(/\s+#.*$/, ''));
+        const i = lines.indexOf('    cap_add:');
+        out.yaml = (i >= 0 ? lines.slice(i) : ['    cap_add:', '      - PERFMON']).join('\n');
+        out.cli = '--cap-add PERFMON';
+      }
+      return out;
+    },
+    // Jednorázové nastavení počítače pro celkové vytížení grafiky Intel (stejné jako v dokumentaci, Grafika (beta)).
+    perfParanoidCmd() {
+      return "echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf-event-paranoid.conf\nsudo sysctl -p /etc/sysctl.d/60-perf-event-paranoid.conf";
+    },
+    toggleGpuPm(w, g) {
+      const k = this.gpuFixKey(w, g);
+      this.gpuPmOpen = { ...this.gpuPmOpen, [k]: !this.gpuPmOpen[k] };
+    },
+    // Dekóduje procesor místo grafiky (2.15.0-dev.13): 'hb' = tento HandBrake na Linuxu neumí dekódovat přes Quick Sync,
+    // 'failed' = dekódování na grafice tu selhalo. Jen když je dekódování na grafice zapnuté a výrobce má funkční kodér.
+    gpuHwdecWhy(w, g) {
+      if (this.state?.settings?.gpu_hw_decode === false) return '';
+      const why = w?.gpu?.hwdec?.[g?.key];
+      if (!why || !(g?.encoders || []).some(e => e.ok)) return '';
+      return why === 'hb' ? 'hb' : 'failed';
+    },
     workerGpuStatus(w) {
       const g = w?.gpu;
       if (!g) return null;
@@ -2732,9 +2829,18 @@ createApp({
       }
       if (g.state === 'waiting') return { text: this.t('wrk_gpu_st_waiting'), cls: 'text-sky-300' };
       if (g.state === 'pending' && !(g.encoders || []).length) return { text: this.t('wrk_gpu_st_pending'), cls: 'text-slate-400' };
-      // Linux worker na grafice zatím nepřevádí – není to chyba, jen informace (Windows bez kodérů = skutečný problém)
-      if (g.state === 'no_encoders' && w.is_windows === false) return { text: this.t('wrk_gpu_linux_soon'), cls: 'text-slate-400' };
-      if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300' };
+      // Linux worker bez kodérů grafiky (2.15, část B): jen AMD (předaná i nepředaná) → HandBrake na Linuxu kóduje na AMD
+      // jen přes AMF z ovladače AMD (v kontejneru není) – informace, ne chyba; Intel / NVIDIA bez přístupu vysvětlí poznámka u nich
+      if (g.state === 'no_encoders' && w.is_windows === false) {
+        const devs = g.devices || [];
+        const usable = devs.filter(d => d.access !== false);
+        const amdOnly = list => list.length && list.every(d => d.vendor === 'amd');
+        if (amdOnly(devs) || amdOnly(usable)) return { text: this.t('wrk_gpu_st_lin_amd'), cls: 'text-slate-400' };
+        if (devs.length && !usable.length) return null;
+        return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip_lin'), cls: 'text-amber-300', detail: String(g.why || '') };
+      }
+      // detail = proč HandBrakeCLI kodéry grafiky nenabízí, jeho vlastními slovy (2.15.0-dev.11), např. „Cannot load libnvidia-encode.so.1“
+      if (g.state === 'no_encoders') return { text: this.t('wrk_gpu_st_no_encoders'), tip: this.t('wrk_gpu_st_no_encoders_tip'), cls: 'text-amber-300', detail: String(g.why || '') };
       if (g.state === 'no_hb') return { text: this.t('wrk_gpu_st_no_hb'), cls: 'text-amber-300' };
       if (g.state === 'error') return { text: this.t('wrk_gpu_st_error', g.why || '?'), cls: 'text-amber-300' };
       return null;
@@ -2753,28 +2859,55 @@ createApp({
       this.toast(this.t('toast_action_failed'), 'error');
     },
     workersBubbleSignature() {
-      return this.headerBubbleUniformWidthPx + ':' + this.onlineWorkers.map(w => [
-        w.worker_name, this.needsWorkerUpdate(w) ? 1 : 0, w.held_disk_jobs_count || 0,
-        this.hasStorageIssue(w) ? 1 : 0, (w.is_enabled && !this.state.maintenance_mode) ? 1 : 0,
-        w.active_jobs_count || 0, this.workerMissingTools(w).length, this.workerPendingBinaries(w).length
-      ].join('|')).join(';');
+      return this.headerBubbleUniformWidthPx + ':' + this.workersNameSignature();
+    },
+    // Na čem závisí šířka bublin: jména online workerů (stav ne – ikony mají pevnou rezervu)
+    workersNameSignature() {
+      return this.onlineWorkers.map(w => w.worker_name).join('|') + '|' + this.uiLang;
+    },
+    // Skutečná šířka tečky a celého jména (i zkráceného) + rezerva na ikony a okraje – nejširší bublina určí šířku všech
+    measureBubbleContent() {
+      const bEl = this.$refs.headerBubbles;
+      if (!bEl || this.effectiveWorkersView !== 'bubbles') return;
+      let need = 0;
+      for (const btn of bEl.children) {
+        const row = btn.firstElementChild;
+        const name = row && row.querySelector('.hb-bubble-name');
+        if (!name) continue;
+        const dot = row.querySelector('.hb-bubble-dot');
+        const bs = getComputedStyle(btn);
+        const frame = ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((a, k) => a + (parseFloat(bs[k]) || 0), 0);
+        const gap = parseFloat(getComputedStyle(row).columnGap) || 0;
+        const w = (dot ? dot.getBoundingClientRect().width + gap : 0) + name.scrollWidth + gap + BUBBLE_ICON_RESERVE_PX;
+        need = Math.max(need, Math.ceil(w + frame + 2));
+      }
+      const sig = this.workersNameSignature();
+      const bc = this.bubbleContent;
+      if (need > 0 && (bc.sig !== sig || Math.abs(bc.px - need) > 1)) {
+        this.bubbleContent = { sig, px: need };
+        this.$nextTick(() => this.recalcHeaderWorkersFit());
+      }
     },
     // Jediné místo, které určuje stavovou barvu workeru (čipy v hlavičce, Monitoring, Workery).
     // Modrá = v klidu, zelená = pracuje, oranžová = chce pozornost, červená = chyba / offline, fialová pulzace = aktualizace.
     workerStatusInfo(w) {
       const missing = this.workerMissingTools(w);
       const offline = !w?.is_online;
-      const err = offline || (missing.length > 0 && !this.isBuildRunning);
+      const coming = missing.length > 0 && this.workerToolsComing(w);
+      const err = offline || (missing.length > 0 && !coming);
       const heldDisk = (w?.held_disk_jobs_count || 0) > 0;
-      const premuxNotReady = Boolean(this.state?.settings?.smart_premux) && !this.isWorkerPremuxReady(w) && !this.isBuildRunning;
+      const premuxNotReady = Boolean(this.state?.settings?.smart_premux) && !this.isWorkerPremuxReady(w) && !this.workerToolsComing(w);
       const intakeOff = !w?.is_enabled || Boolean(this.state?.maintenance_mode);
-      const warn = intakeOff || heldDisk || premuxNotReady;
+      // pozastavené všechny jeho převody: nepracuje, čeká na pokyn – oranžově (2.15.0-dev.9)
+      const frozen = this.workerFrozenJobsCount(w);
+      const frozenAll = frozen > 0 && frozen >= Number(w?.active_jobs_count || 0);
+      const warn = intakeOff || heldDisk || premuxNotReady || frozenAll;
       const enc = (w?.active_jobs_count || 0) > 0;
       const needsUpd = this.needsWorkerUpdate(w);
       const updSuffix = needsUpd ? ' · ' + this.t('st_reason_update') : '';
       // Windows worker, který smí nechat PC usnout a je offline: spíš spí, než že by byla chyba
       const ws = w?.windows_settings || {};
-      if (offline && w?.is_windows !== false && ws.reported && ws.sleep_prevention_mode && ws.sleep_prevention_mode !== 'always') {
+      if (offline && w?.is_windows === true && ws.reported && ws.sleep_prevention_mode && ws.sleep_prevention_mode !== 'always') {
         return { boxCls: 'bg-slate-900/90 border-indigo-800', dotCls: 'bg-indigo-400', lineCls: 'text-indigo-200', updateGlowCls: '',
                  cardCls: 'border-indigo-800/80', stripeCls: 'border-l-4 border-l-indigo-500', reason: this.t('st_reason_sleeping') + updSuffix, sleeping: true };
       }
@@ -2784,9 +2917,14 @@ createApp({
                  cardCls: 'border-rose-700/80', stripeCls: 'border-l-4 border-l-rose-500', reason: reason + updSuffix };
       }
       if (warn) {
-        const reason = heldDisk ? this.t('st_reason_held_disk') : (intakeOff ? this.t('st_reason_intake_off') : this.t('st_reason_premux'));
+        const reason = heldDisk ? this.t('st_reason_held_disk') : (frozenAll ? this.t('st_reason_frozen')
+          : (intakeOff ? this.t('st_reason_intake_off') : this.t('st_reason_premux')));
         return { boxCls: 'bg-amber-900/90 border-amber-700', dotCls: 'bg-amber-400 hb-sync-pulse', lineCls: 'text-amber-200', updateGlowCls: needsUpd ? 'hb-bubble-upd-amber' : '',
                  cardCls: 'border-amber-700/80', stripeCls: 'border-l-4 border-l-amber-400', reason: reason + updSuffix };
+      }
+      if (coming) {   // stahuje nástroje ze sady – není to chyba
+        return { boxCls: 'bg-sky-950/90 border-sky-700/80', dotCls: 'bg-sky-400 hb-sync-pulse', lineCls: 'text-sky-200', updateGlowCls: '',
+                 cardCls: 'border-sky-800/80', stripeCls: 'border-l-4 border-l-sky-500', reason: this.t('st_reason_tools_sync') + updSuffix };
       }
       if (enc) {
         return { boxCls: 'bg-emerald-900/90 border-emerald-700', dotCls: 'bg-emerald-400', lineCls: 'text-emerald-200', updateGlowCls: needsUpd ? 'hb-bubble-upd-green' : '',
@@ -2809,6 +2947,46 @@ createApp({
       const l = this.ramLevel(t);
       return l === 'crit' ? 'text-rose-400' : (l === 'warn' ? 'text-amber-400' : 'text-slate-300');
     },
+    workerFrozenJobsCount(w) {
+      return this.frozenJobsByWorker[w?.worker_name] || 0;
+    },
+    // Ikony stavu v bublině workeru (hlavička i postranní panel) místo textových štítků (2.15.0-dev.9). Stejné ikony
+    // vysvětluje tooltip bubliny (tip). monitoring = klik na ikonu otevře Monitoring (nástroje).
+    workerBubbleIcons(w) {
+      const out = [];
+      const missing = this.workerMissingTools(w);
+      const coming = missing.length > 0 && this.workerToolsComing(w);
+      const upd = this.needsWorkerUpdate(w);
+      if (upd) out.push({ k: 'upd', icon: 'arrow-up-thin', cls: 'text-violet-300 hb-sync-pulse' });
+      if ((!upd && this.workerPendingBinaries(w).length > 0) || coming) {
+        out.push({ k: 'sync', icon: 'arrow-down-thin', cls: 'text-sky-300 hb-sync-pulse', monitoring: coming,
+                   tip: coming ? this.t('st_reason_tools_sync') : '', tipCls: 'sky' });
+      }
+      if (missing.length > 0 && !coming) {
+        out.push({ k: 'tools', icon: 'tool', cls: 'text-rose-300 hb-sync-pulse', monitoring: true,
+                   tip: this.t('st_reason_missing_tools', missing.join(', ')), tipCls: 'rose' });
+      }
+      if (this.hasStorageIssue(w)) out.push({ k: 'relay', icon: 'relay', cls: 'text-sky-300', tip: this.t('wrk_bubble_relay'), tipCls: 'sky' });
+      const held = Number(w?.held_disk_jobs_count || 0);
+      if (held > 0) {
+        out.push({ k: 'disk', icon: 'disk-hold', cls: 'text-amber-200 hb-sync-pulse', n: held,
+                   tip: `${this.t('st_reason_held_disk')} – ${held}×`, tipCls: 'amber' });
+      }
+      if (this.workerShowsPremuxChip(w)) out.push({ k: 'premux', icon: 'disc', cls: 'text-amber-200', tip: this.t('st_reason_premux'), tipCls: 'amber' });
+      if (!w?.is_enabled || this.state?.maintenance_mode) {
+        const act = Number(w?.active_jobs_count || 0);
+        out.push({ k: 'intake', icon: 'intake-off', cls: 'text-amber-200 hb-sync-pulse', n: act,
+                   tip: act > 0 ? this.t('wrk_bubble_draining', act) : this.t('wrk_bubble_intake_off'), tipCls: 'amber' });
+      }
+      const frozen = this.workerFrozenJobsCount(w);
+      if (frozen > 0) out.push({ k: 'frozen', icon: 'pause', cls: 'text-amber-200', tip: this.t('wrk_bubble_frozen', frozen), tipCls: 'amber' });
+      return out;
+    },
+    onBubbleIconClick(ev, ic) {
+      if (!ic?.monitoring) return;
+      ev.stopPropagation();
+      this.switchTab('monitoring');
+    },
     showWorkerBubbleTip(ev, w) {
       const el = ev?.currentTarget;
       if (!el || !w) return;
@@ -2818,10 +2996,10 @@ createApp({
       const needsUpd = this.needsWorkerUpdate(w);
       const pendingTools = this.workerPendingToolNames(w);
       const syncingTools = pendingTools.length > 0;
-      // vypnutý příjem úloh: vysvětlení hodin „(1×)“ / „(Pauza)“ v bublině hlavičky (dotaz autora 2.14.0-dev.14)
-      const intakeOff = !w.is_enabled || !!this.state?.maintenance_mode;
+      // každá ikona stavu v bublině má v tooltipu řádek se stejnou ikonou a vysvětlením (šipky mají vlastní bloky výše)
+      const lines = this.workerBubbleIcons(w).filter(ic => ic.tip && !(ic.k === 'sync' && syncingTools));
       const tipW = 310;
-      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0) + (intakeOff ? 40 : 0);
+      const tipH = 98 + (needsUpd ? 44 : 0) + (syncingTools ? 40 : 0) + lines.length * 40;
       let left = rect.left + (rect.width / 2) - (tipW / 2);
       left = Math.max(12, Math.min((window.innerWidth || 1280) - tipW - 12, left));
       let top = rect.bottom + 10;
@@ -2836,7 +3014,7 @@ createApp({
         version: String(w.version || '?'),
         targetVersion: String(this.state?.worker_target_version || '?'),
         needsUpdate: needsUpd,
-        intakeOff,
+        lines,
         syncingTools,
         pendingTools,
         pendingToolsCount: pendingTools.length,
@@ -2876,6 +3054,7 @@ createApp({
       // používáme klidovou šířku pravých tlačítek + pevnou rezervu (185 px) pro hover rozbalení,
       // aby najetí myší na Ko-fi / Pauzu / Příjem úloh nikdy neposunulo bubliny workerů mimo hlavičku.
       this.windowWidth = window.innerWidth;
+      this.measureBubbleContent();
       if (this.workersPlacementMode !== 'auto') return;
       const n = this.onlineWorkers.length;
       if (n === 0) { this.headerOverflowing = false; return; }
@@ -3023,8 +3202,7 @@ createApp({
     },
     handleHeaderNotificationClick(notif) {
       if (!notif) return;
-      if (notif.action === 'open_system') this.switchTab('settings', 'system');
-      else if (notif.action === 'open_security') this.switchTab('settings', 'security');
+      if (notif.action === 'open_security') this.switchTab('settings', 'security');
       else if (notif.action === 'open_workers_pending') { this.switchTab('workers'); this.secScrollTo('wkPendingCard'); }
       else if (notif.action === 'trigger_update') this.triggerClusterUpdate();
       else if (notif.action === 'open_onboarding') this.openOnboardingWizard(1);
@@ -3162,9 +3340,9 @@ createApp({
     togglePremuxFilter(val) { this.filterPremux = (this.filterPremux === val) ? '' : val; this.resetFilterPages(); },
     toggleEncFilter(dev) { if (!dev) return; this.filterEncDev = (this.filterEncDev === dev) ? '' : dev; this.resetFilterPages(); },
     // Na čem úloha pojede (2.14): cpu / nvidia / intel / amd (mf, apple = hardware, který žádný worker HB Clusteru nemá).
-    // Starší Manager pole enc_device neposílá -> CPU; systémové sestavení nástrojů štítek nemá.
+    // Starší Manager pole enc_device neposílá -> CPU.
     jobEncDevice(j) {
-      if (!j || j.is_system_job) return '';
+      if (!j) return '';
       return j.enc_device || 'cpu';
     },
     jobMatchesEncDev(j, key) {
@@ -3309,9 +3487,28 @@ createApp({
         tip.style.top = Math.round(Math.max(8, y)) + 'px';
       };
       const hide = () => { clearTimeout(timer); tip.classList.remove('show'); cur = null; };
+      // 2.15.0-dev.15: popisek, který jen opakuje text celý vidět v prvku, se neukáže – jen když je text opravdu zkrácený
+      // („…“, line-clamp, oříznutý rodičem). Popisky s něčím navíc (celá cesta, Zdroj / Cíl, ikony bez textu) beze změny.
+      const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+      const cut = (n) => {
+        if (!n || !n.clientWidth) return false;
+        if (n.scrollWidth > n.clientWidth + 1) return getComputedStyle(n).overflowX !== 'visible';
+        if (n.scrollHeight > n.clientHeight + 2) return getComputedStyle(n).overflowY !== 'visible';
+        return false;
+      };
+      const clipped = (el) => {
+        if (cut(el) || Array.from(el.querySelectorAll('*')).slice(0, 40).some(cut)) return true;
+        for (let p = el.parentElement, i = 0; p && i < 3; p = p.parentElement, i++) if (cut(p)) return true;
+        return false;
+      };
+      const repeatsVisible = (el, txt) => {
+        const t = norm(txt);
+        return !!t && norm(el.innerText || el.textContent).includes(t) && !clipped(el);
+      };
       const show = (el) => {
         const txt = el.getAttribute('data-hb-tip') || '';
         if (!txt || !el.isConnected) return;
+        if (repeatsVisible(el, txt)) { tip.classList.remove('show'); return; }
         tip.textContent = txt;
         tip.className = 'tone-' + (el.getAttribute('data-hb-tip-tone') || 'brand');
         place(el);
@@ -3744,9 +3941,9 @@ createApp({
       this.pushNavHistory();
     },
     setSettingsSection(sec) {
-      // „Systém“ a „Historie změn“ jsou od dev.5 součástí sekce „O aplikaci“ (staré odkazy přesměrovat)
+      // „Historie změn“ je součástí sekce „O aplikaci“
       const toChangelog = (sec === 'changelog');
-      if (sec === 'system' || sec === 'changelog') sec = 'about';
+      if (toChangelog) sec = 'about';
       if (!this.state) this.state = {};
       this.state.settingsSection = SETTINGS_SECTIONS.includes(sec) ? sec : 'general';
       if (this.isMobileSettings && this.mobileSetList) {
@@ -3833,7 +4030,7 @@ createApp({
           }
           {
             // nový worker čeká na schválení → upozornit (jen při nárůstu, ne při načtení stránky)
-            const pend = (((d.security || {}).workers || {}).entries || []).filter(r => r.status === 'pending' && !r.test).length;
+            const pend = (((d.security || {}).workers || {}).entries || []).filter(r => r.status === 'pending').length;
             if (this._wkPendPrev !== undefined && pend > this._wkPendPrev) this.toast(this.t('toast_sec_wk_new'), 'warn');
             this._wkPendPrev = pend;
           }
@@ -3986,18 +4183,24 @@ createApp({
     },
     workerActiveJobs(w) {
       const act = RUNNING_STATES.concat(['WAITING_DISK']);
-      return (this.state?.queue || []).filter(j => j.worker_name === w.worker_name && act.includes(j.status) && !j.is_system_job);
+      return (this.state?.queue || []).filter(j => j.worker_name === w.worker_name && act.includes(j.status));
     },
     // Ikona a popis systému workeru (stejné v Monitoringu i na záložce Workery)
     workerOsInfo(w) {
       const d = w?.telemetry?.diag || {};
       const os = String(d.os || '').trim();
       const archSfx = this.workerArchLabel(w) ? ` · ${this.workerArchLabel(w)}` : '';
-      if (w?.is_windows !== false) {
-        return { icon: 'windows', label: (/^Windows\s+\d+/i.test(os) ? os : 'Windows') + archSfx };
+      // 2.15.0-dev.21: offline worker po restartu Manageru = údaje z posledního spojení (Manager je má v databázi)
+      const cachedSfx = Number(w?.info_cached_ts || 0) > 0 ? '\n' + this.t('w_info_cached', this.formatDateTime(Number(w.info_cached_ts) * 1000)) : '';
+      if (w?.is_windows === true) {
+        return { icon: 'windows', label: (/^Windows\s+\d+/i.test(os) ? os : 'Windows') + archSfx + cachedSfx };
       }
-      const host = String(d.host_os || '').trim();
-      return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') + archSfx };
+      if (w?.is_windows === false) {
+        const host = String(d.host_os || '').trim();
+        return { icon: 'docker', label: 'Linux · Docker' + (host ? ` (${host})` : '') + archSfx + cachedSfx };
+      }
+      // systém neznámý (Manager od workeru ještě nemá hlášení) – dřív ikona Windows
+      return { icon: 'server', label: this.t('w_os_unknown') };
     },
     // Architektura procesoru workeru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
     // Starší workery ji neposílají → amd64 (Manager posílá w.arch už normalizovanou).
@@ -4133,8 +4336,7 @@ createApp({
     renumberLocalQueue(list) {
       let c = 1;
       for (const it of list) {
-        if (it.is_system_job) it.priority = 0;
-        else if (it.status === 'WAITING' || it.status === 'PAUSED') it.priority = c++;
+        if (it.status === 'WAITING' || it.status === 'PAUSED') it.priority = c++;
       }
     },
     async jobAction(jid, act) {
@@ -4158,7 +4360,7 @@ createApp({
           } else {
             const [it] = q.splice(idx, 1);
             it.status = 'WAITING'; it.is_paused = false; it.progress = 0; it.attempt_count = 0; it.error_code = '';
-            const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status) && !x.is_system_job);
+            const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status));
             q.splice(fIdx >= 0 ? fIdx : 0, 0, it);
           }
         } else if (act === 'release_disk') {
@@ -4167,7 +4369,7 @@ createApp({
         else if (act === 'down' && idx < q.length - 1) { [q[idx + 1], q[idx]] = [q[idx], q[idx + 1]]; }
         else if (act === 'to_top') {
           const [it] = q.splice(idx, 1);
-          const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status) && !x.is_system_job);
+          const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status));
           q.splice(fIdx >= 0 ? fIdx : 0, 0, it);
         } else if (act === 'to_bottom') { const [it] = q.splice(idx, 1); q.push(it); }
         this.renumberLocalQueue(q);
@@ -4525,7 +4727,7 @@ createApp({
         if (now - seen[n] < 60000) return;
         const card = document.querySelector(`[data-worker-card="${CSS.escape(n)}"]`);
         if (card && (card.matches(':hover') || card.contains(document.activeElement))) { seen[n] = now; return; }
-        if (w.is_windows !== false && this.workerWinDraftDirty(w)) return;
+        if (w.is_windows === true && this.workerWinDraftDirty(w)) return;
         this.toggleWorkerSettingsPanel(w);
         delete seen[n];
       });
@@ -4534,7 +4736,7 @@ createApp({
       if (!w || !w.worker_name) return;
       const open = !this.expandedWorkerSettings[w.worker_name];
       if (open) (this._panelSeen = this._panelSeen || {})[w.worker_name] = Date.now();
-      if (w.is_windows !== false && Boolean(this.expandedWinSettings[w.worker_name]) !== open) this.toggleWorkerWinSettings(w);
+      if (w.is_windows === true && Boolean(this.expandedWinSettings[w.worker_name]) !== open) this.toggleWorkerWinSettings(w);
       this.expandedWorkerSettings[w.worker_name] = open;
     },
     onWorkerPowerModeChange(w) {
@@ -4548,7 +4750,13 @@ createApp({
       if (this.workerArch(w) === 'arm64' || /\b(cortex|neoverse|arm)\b/i.test(m)) return 'ARM';
       return '';
     },
+    // Manager zná procesor workeru (živé hlášení nebo poslední známé, 2.15.0-dev.21); bez něj by výběr jader počítal s 8 vlákny
+    workerCpuKnown(w) {
+      const t = w?.telemetry || {};
+      return Boolean(t.diag?.cpu_topology?.total_threads || t.cores_total || t.cores);
+    },
     workerCpuShort(w) {
+      if (!this.workerCpuKnown(w) && !w?.telemetry?.diag?.cpu_model) return this.t('wrk_cpu_unknown');
       const m = String(w?.telemetry?.diag?.cpu_model || '').replace(/\((R|TM)\)/gi, ' ').replace(/\b\d+(th|st|nd|rd) Gen\b/i, ' ')
         .replace(/\b(Intel|AMD)\b/gi, ' ').replace(/\b\d+-Core\b/i, ' ').replace(/\bProcessor\b/i, ' ').replace(/\bCPU\b/g, ' ')
         .replace(/\s+/g, ' ').trim();
@@ -4670,12 +4878,12 @@ createApp({
       const p = this.winCaps(w).priv;
       if (!p || typeof p !== 'object') return '';
       const v = (x) => (x === 'ok' ? 'OK' : (x === 'unsupported' ? this.t('w_priv_unsupported') : this.t('w_priv_fail')));
-      const tk = { ok: 'w_priv_task_ok', legacy: 'w_priv_task_legacy', none: 'w_priv_task_none', highest: 'w_priv_task_legacy', limited: 'w_priv_task_legacy' }[p.task] || 'w_priv_task_unknown';
+      const tk = { ok: 'w_priv_task_ok', legacy: 'w_priv_task_legacy', none: 'w_priv_task_none' }[p.task] || 'w_priv_task_unknown';
       return this.t('w_priv_selftest', this.t(p.admin ? 'w_priv_yes' : 'w_priv_no'), v(p.priority), v(p.affinity), v(p.wake_timer), v(p.keep_awake), this.t(tk));
     },
     // Stav naplánované úlohy před přihlášením (C+): UAC na PC, chybějící nebo stará úloha → hláška + tlačítko opravy
     winAutostartAlert(w) {
-      if (!w || w.is_windows === false) return null;
+      if (!w || w.is_windows !== true) return null;
       const c = this.winCaps(w);
       const ws = w.windows_settings || {};
       const mode = ws.autostart_mode || 'after_login';
@@ -4702,10 +4910,10 @@ createApp({
       if (mode === 'before_login' && task === 'none') {
         return { level: 'warn', text: this.t('wrk_autostart_task_missing'), canRepair: canElev, repairLabel: this.t('w_autostart_repair_btn') };
       }
-      if (mode === 'before_login' && (task === 'legacy' || task === 'highest' || task === 'limited')) {
+      if (mode === 'before_login' && task === 'legacy') {
         return { level: 'warn', text: this.t('wrk_autostart_task_legacy'), canRepair: canElev, repairLabel: this.t('w_autostart_repair_btn') };
       }
-      if (mode !== 'before_login' && (task === 'ok' || task === 'legacy' || task === 'highest' || task === 'limited')) {
+      if (mode !== 'before_login' && (task === 'ok' || task === 'legacy')) {
         return { level: 'warn', text: this.t('wrk_autostart_task_leftover'), canRepair: canElev, repairLabel: this.t('w_autostart_remove_btn') };
       }
       return null;
@@ -5016,6 +5224,8 @@ createApp({
       this.addWorkerModal.linOutputsDir = s.linux_default_outputs_dir || '/mnt/nas/outputs';
       this.addWorkerModal.linUseCustomTemp = false;
       this.addWorkerModal.linTempDir = s.linux_default_temp_dir || '/mnt/nvme/hb_temp';
+      this.addWorkerModal.linGpus = [];             // grafika se volí pro každý počítač zvlášť
+      this.addWorkerModal.linGpuPerfmon = false;
       this.addWorkerModal.open = true;
       this.pushModalHistory();
     },
@@ -5138,15 +5348,21 @@ createApp({
         include_binaries: !!m.includeBinaries,
         dl: m.dlToken || ''
       };
+      // S nástroji: když je Manager ještě nemá (žádný Windows worker v clusteru), stáhne Windows sadu teď (2.15)
+      const needWinTools = payload.include_binaries && (this.state.toolset?.platforms?.windows?.state !== 'ok');
+      if (needWinTools) this.toast(this.t('toast_ts_pkg_fetching'));
       try {
         const r = await this.apiFetch('/api/v2/workers/package/windows', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        }, payload.include_binaries ? 240000 : 20000);
         if (!r.ok) {
           this.toast(this.t('toast_mgr_unreachable'), 'error');
           return;
+        }
+        if (payload.include_binaries && r.headers.get('x-hb-tools-included') === '0') {
+          this.toast(this.t('toast_ts_pkg_without_tools'), 'warn');
         }
         const blob = await r.blob();
         const cd = r.headers.get('content-disposition') || '';
