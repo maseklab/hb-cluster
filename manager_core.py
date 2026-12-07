@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0-dev.21"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.15.0-dev.22"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3137,6 +3137,24 @@ def resolve_input_path_smart(raw_path: str, input_root: str = None):
     return os.path.normpath(os.path.join(root, fb_rel)), fb_rel, False
 
 
+def payload_title_is_disc(pl) -> bool:
+    """Disk (DVD nebo Blu-ray) podle prohlídky HandBrake ve frontě – bez přístupu na disk a bez ohledu na název složky
+    (2.15.0-dev.22): typ titulu 0 = DVD, 1 = Blu-ray (HandBrake HB_DVD_TYPE / HB_BD_TYPE; soubor MKV, MP4, TS má 2 nebo 3)
+    nebo playlist Blu-ray „xxxxx.MPLS“. Fronta z GUI má obojí v SourceTitleInfo, fronta libhb v Title."""
+    if not isinstance(pl, dict):
+        return False
+    for node in (pl.get("SourceTitleInfo"), pl.get("Title")):
+        if not isinstance(node, dict):
+            continue
+        typ = node.get("Type")
+        if isinstance(typ, int) and not isinstance(typ, bool) and typ in (0, 1):
+            return True
+        p_ = node.get("Playlist")
+        if isinstance(p_, str) and p_.strip().lower().endswith(".mpls"):
+            return True
+    return False
+
+
 def is_job_disc_or_iso(job: models.Job, allow_disk_check: bool = False) -> bool:
     persisted = getattr(job, "is_disc_source", None)
     if persisted is True:
@@ -4381,7 +4399,7 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
             job.v_bitrate_in_kbps = 0
 
         pl, j_node = unwrap_job_payload_nodes(job.hb_json_payload)
-        is_disc = is_job_disc_or_iso(job, allow_disk_check=allow_disk_probe)
+        is_disc = is_job_disc_or_iso(job, allow_disk_check=allow_disk_probe) or payload_title_is_disc(pl)
         job.is_disc_source = bool(is_disc)
 
         min_valid_sz = 100 * 1024 * 1024 if dur_s >= 1200 else 1024 * 1024

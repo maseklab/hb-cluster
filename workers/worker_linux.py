@@ -2451,7 +2451,7 @@ def process_job_thread(
             )
             skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
             if lpcm_tr:
-                log(wc.T('w_id_detected_lpcm_pcm_2', job_id, len(lpcm_tr)))
+                log(wc.T('w_id_ffmpeg_audio_tracks', job_id, *wc.ffmpeg_audio_track_counts(lpcm_tr)))
 
             eff_cores = get_effective_cpu_cores()
             hyb = wc.detect_cpu_topology()
@@ -2652,7 +2652,7 @@ def process_job_thread(
                     m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
 
                     if to_rem or n_ass or (lpcm_tr and os.path.exists(orig_s)):
-                        log(wc.T('w_id_post_processing_removing', job_id, len(to_rem), len(lpcm_tr)))
+                        log(wc.T('w_id_post_processing_ffmpeg', job_id, len(to_rem), *wc.ffmpeg_audio_track_counts(lpcm_tr)))
                         t_mkv = wc.choose_safe_postproc_temp_mkv(w_dest, orig_d if not use_relay_mode else "")
                         f_cmd = wc.build_postproc_ffmpeg_cmd(ff_p, fp_p, w_dest, orig_s, t_mkv, lpcm_tr, m_list, to_rem, convert_ass)
                         def _reg_pp(p, _jid=job_id):
@@ -2675,7 +2675,7 @@ def process_job_thread(
                                 w_dest = t_mkv
                                 use_local_write = False
                             s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
-                            lpcm_c = len(lpcm_tr)
+                            lpcm_c = wc.ffmpeg_audio_track_counts(lpcm_tr)[0]   # štítek „LPCM 1:1“ jen pro LPCM/PCM, ne jádro DTS
                         else:
                             try:
                                 if os.path.exists(t_mkv):

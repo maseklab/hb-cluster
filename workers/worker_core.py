@@ -6350,6 +6350,14 @@ def detect_lpcm_audio_tracks_in_source(
         return []
 
 
+def ffmpeg_audio_track_counts(lpcm_tracks) -> tuple:
+    """Zvukové stopy, které v post-processingu 1:1 doplní FFmpeg: (LPCM/PCM, jádro DTS).
+    Jádro DTS (bsf dca_core) je běžná stopa jako z HandBrake – do logu i do štítku „LPCM 1:1“ se počítá zvlášť (2.15.0-dev.22)."""
+    tr = [x for x in (lpcm_tracks or []) if isinstance(x, dict)]
+    n_dts = sum(1 for x in tr if str(x.get("bsf") or "") == "dca_core")
+    return len(tr) - n_dts, n_dts
+
+
 def build_postproc_ffmpeg_cmd(
     ff_p: str,
     fp_p: str,
