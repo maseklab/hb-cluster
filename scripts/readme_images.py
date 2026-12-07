@@ -5,7 +5,8 @@
     python scripts/readme_images.py screens      # queue / workers / monitoring / mobile .png + demo.gif
 
 ``screens`` starts a demo Manager (a copy of this folder in a temp folder, its own data, no network) with four
-simulated workers, waits 5 minutes so the CPU / RAM history fills up, and takes the pictures. It needs:
+simulated workers (CPU and graphics cards, the tool set from toolset.json), waits 5 minutes so the CPU / RAM / GPU
+history fills up, and takes the pictures. It needs:
   * the Manager requirements (``pip install -r requirements.txt``) in the Python given by ``--python``
   * the built web assets in static/vendor (``npm ci && node web/build-vendor.js``)
   * Playwright with Chromium (``pip install playwright pillow && playwright install chromium``) and ffmpeg for the GIF.
@@ -146,15 +147,34 @@ def _launch(p):
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Demo cluster for the UI screenshots: a real Manager (copy of this repo in a temp folder, own data folder, no network)
-# with four simulated workers. Movies = open movies of the Blender Studio (CC BY); worker names, CPUs and IP addresses
-# are made up. Nothing here touches the real data of a Manager.
+# with four simulated workers. Movies = open movies of the Blender Studio (CC BY); worker names, CPUs, graphics cards
+# and IP addresses are made up. Nothing here touches the real data of a Manager.
 # ---------------------------------------------------------------------------------------------------------------------
 GB = 1024 ** 3
-TOOL_VERSIONS = {"hbcli": "1.10.2", "ffmpeg": "8.0", "ffprobe": "8.0", "mkvpropedit": "95.0", "mkvmerge": "95.0", "7z": "25.01"}
+
+
+def _toolset_meta() -> dict:
+    """The tool set of this version (toolset.json); the demo Manager shows it as installed. {} when it is missing."""
+    import json
+    try:
+        meta = json.loads((ROOT / "toolset.json").read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) and meta.get("set") and isinstance(meta.get("versions"), dict) else {}
+
+
+def _tool_versions() -> dict:
+    v = _toolset_meta().get("versions") or {}
+    hb, ff = v.get("handbrake") or "1.11.2", v.get("ffmpeg") or "9.1"
+    mkv, sz = v.get("mkvtoolnix") or "104.0", v.get("7zip") or "26.06"
+    return {"hbcli": hb, "ffmpeg": ff, "ffprobe": ff, "mkvpropedit": mkv, "mkvmerge": mkv, "7z": sz}
+
+
+TOOL_VERSIONS = _tool_versions()
 
 DEMO_WORKERS = [
     # name, os, cpu model, threads, RAM GB, slots, power mode, prioritize 4K, IP, CPU load %, RAM used GB
-    dict(name="Studio-PC", os="win", cpu="AMD Ryzen 9 7950X", threads=32, ram=64, slots=4, power="AUTO",
+    dict(name="Gaming-PC", os="win", cpu="AMD Ryzen 9 7950X", threads=32, ram=64, slots=4, power="AUTO",
          prio4k=True, ip="192.168.1.21", load=92.0, ram_used=27.6),
     dict(name="Render-Node", os="linux", cpu="AMD Ryzen 9 5950X", threads=32, ram=64, slots=4, power="FULL",
          prio4k=True, ip="192.168.1.30", load=96.5, ram_used=24.9),
@@ -164,16 +184,30 @@ DEMO_WORKERS = [
          prio4k=False, ip="192.168.1.50", load=90.5, ram_used=10.8),
 ]
 
+# Graphics cards of the demo workers (made up): vendor, name, driver, video memory GB (0 = shared memory, not
+# reported), PCI address (Linux) and the encoders the worker's graphics test verified. Render-Node has none.
+DEMO_GPUS = {
+    "Gaming-PC": dict(vendor="nvidia", name="NVIDIA GeForce RTX 4070", driver="566.36", mem=12.0, pci="",
+                      enc=("nvenc_h264", "nvenc_h265", "nvenc_h265_10bit", "nvenc_av1", "nvenc_av1_10bit")),
+    "Office-Laptop": dict(vendor="amd", name="AMD Radeon 780M Graphics", driver="32.0.12033.1030", mem=2.0, pci="",
+                          enc=("vce_h264", "vce_h265", "vce_h265_10bit", "vce_av1", "vce_av1_10bit")),
+    "Mini-Server": dict(vendor="intel", name="Intel UHD Graphics 770", driver="i915", mem=0.0, pci="0000:00:02.0",
+                        enc=("qsv_h264", "qsv_h265", "qsv_h265_10bit")),
+}
+# Workers without access to the NAS folders: source and result go through the Manager (HTTP relay)
+RELAY_WORKERS = {"Office-Laptop"}
+
 # file, source WxH, output WxH, length s, preset, RF
 MOVIES = {
     "sintel": ("Sintel (2010) [4K].mkv", (4096, 1744), (3840, 1636), 888, "4K Film – Grain", 19),
     "tos": ("Tears of Steel (2012) [4K].mkv", (3840, 1714), (3840, 1714), 734, "4K Digital Sharp", 20),
     "cosmos": ("Cosmos Laundromat (2015) [2K].mkv", (2048, 858), (1920, 804), 730, "1080p Film", 19),
     "ed": ("Elephants Dream (2006) [1080p].mkv", (1920, 1080), (1920, 1080), 654, "1080p Animation", 18),
-    "spring": ("Spring (2019) [4K].mkv", (3840, 1608), (3840, 1608), 464, "4K Animation", 18),
+    "spring": ("Spring (2019) [4K].mkv", (3840, 1608), (3840, 1608), 464, "4K NVENC 10-bit", 26),
     "sprite": ("Sprite Fright (2021) [4K].mkv", (3840, 1608), (3840, 1608), 629, "4K Animation", 18),
-    "charge": ("Charge (2022) [4K].mkv", (3840, 1608), (3840, 1608), 230, "4K Digital Sharp", 20),
-    "wingit": ("Wing It! (2023) [1080p].mkv", (1920, 1080), (1920, 1080), 210, "1080p Animation", 18),
+    "charge": ("Charge (2022) [4K].mkv", (3840, 1608), (3840, 1608), 230, "4K NVENC 10-bit", 26),
+    "wingit": ("Wing It! (2023) [1080p].mkv", (1920, 1080), (1920, 1080), 210, "1080p QSV 10-bit", 22),
+    "llamadrama": ("Caminandes - Llama Drama (2013) [1080p].mkv", (1920, 1080), (1920, 1080), 90, "1080p Animation", 18),
     "bbb": ("Big Buck Bunny (2008) [4K].mkv", (3840, 2160), (3840, 2160), 596, "4K Animation", 18),
     "glass": ("Glass Half (2015) [1080p].mkv", (1920, 1080), (1920, 1080), 193, "1080p Animation", 18),
     "llamigos": ("Caminandes - Llamigos (2016) [1080p].mkv", (1920, 1080), (1920, 1080), 150, "1080p Animation", 18),
@@ -184,39 +218,56 @@ MOVIES = {
     "dillama": ("Caminandes - Gran Dillama (2013) [1080p].mkv", (1920, 1080), (1920, 1080), 146, "1080p Animation", 18),
 }
 
-# movie, worker, progress % when the screenshots are taken, fps, video bitrate in kb/s, source GB
+# Video encoder of a movie's job (default x265 10-bit on the CPU); a graphics card job goes to the card's own slots
+MOVIE_ENCODER = {"spring": "nvenc_h265_10bit", "charge": "nvenc_h265_10bit", "wingit": "qsv_h265_10bit"}
+ENCODER_SPEED = {"nvenc": "slow", "qsv": "quality", "vce": "quality"}     # encoder preset in the queue
+
+# movie, worker, progress % when the screenshots are taken, fps, video bitrate in kb/s, source GB,
+# fps of a subtitle scan that HandBrake runs first (step 1 of 2, then the encode at `fps`; 0 = no scan)
 RUNNING = [
-    ("sintel", "Render-Node", 63.7, 8.1, 61000, 21.4),
-    ("tos", "Studio-PC", 42.0, 7.0, 58000, 18.9),
-    ("cosmos", "Office-Laptop", 23.0, 11.5, 29000, 7.6),
-    ("ed", "Mini-Server", 79.0, 14.6, 18000, 4.1),
+    ("sintel", "Render-Node", 63.7, 8.1, 61000, 21.4, 0),
+    ("spring", "Gaming-PC", 41.0, 94.0, 52000, 12.3, 0),          # NVIDIA, next to the CPU job of Gaming-PC
+    ("cosmos", "Office-Laptop", 23.0, 11.5, 29000, 7.6, 0),       # through the HTTP relay
+    ("tos", "Gaming-PC", 64.0, 7.0, 58000, 18.9, 176.0),          # Foreign Audio Search first
+    ("ed", "Mini-Server", 79.0, 14.6, 18000, 4.1, 0),
+    ("wingit", "Mini-Server", 52.0, 156.0, 16000, 1.6, 0),        # Intel Quick Sync
 ]
 # movie, source GB, fps, video bitrate in kb/s (used when a worker takes the job in the GIF)
-WAITING = [("spring", 12.3, 7.4, 52000), ("sprite", 16.5, 7.2, 56000), ("charge", 6.1, 7.6, 54000),
-           ("wingit", 1.6, 15.1, 16000)]
+WAITING = [("sprite", 16.5, 7.2, 56000), ("charge", 6.1, 98.0, 54000), ("llamadrama", 0.7, 15.8, 15000)]
 # movie, worker, source GB, output GB, encoding time s, video kb/s in, out, finished minutes ago
 COMPLETED = [
     ("bbb", "Render-Node", 9.8, 2.6, 1810, 132000, 33500, 610),
     ("dillama", "Mini-Server", 0.8, 0.21, 290, 41000, 10600, 560),
-    ("agent", "Studio-PC", 5.3, 1.4, 1020, 180000, 47000, 470),
+    ("agent", "Gaming-PC", 5.3, 1.4, 1020, 180000, 47000, 470),
     ("glass", "Mini-Server", 1.2, 0.31, 380, 49000, 12400, 400),
     ("hero", "Render-Node", 4.9, 1.6, 980, 162000, 52000, 300),
     ("llamigos", "Office-Laptop", 0.9, 0.24, 330, 47000, 12500, 210),
-    ("coffee", "Studio-PC", 3.6, 0.95, 760, 153000, 40000, 120),
+    ("coffee", "Gaming-PC", 3.6, 0.95, 760, 153000, 40000, 120),
     ("dweebs", "Mini-Server", 0.4, 0.11, 140, 51000, 14000, 45),
 ]
+
+
+def _encoder(key: str) -> str:
+    return MOVIE_ENCODER.get(key, "x265_10bit")
+
+
+def _encoder_device(enc: str) -> str:
+    """nvidia / intel / amd for a graphics card encoder, "" for the CPU."""
+    return {"nvenc": "nvidia", "qsv": "intel", "vce": "amd"}.get(enc.split("_")[0], "")
 
 
 def _hb_queue_item(key: str) -> dict:
     """One item of a HandBrake queue export (.json), as the HandBrake GUI writes it."""
     fname, (sw, sh), (ow, oh), length, preset, rf = MOVIES[key]
     crop_tb = max(0, (sh * ow // sw - oh) // 2) if sw == ow else 0
+    enc = _encoder(key)
     return {
         "Job": {
             "Source": {"Path": f"/inputs/{fname}", "Title": 1, "Range": {"Type": "chapter", "Start": 1, "End": 1}},
             "Destination": {"File": f"/outputs/{fname}", "Mux": "mkv"},
             "PAR": {"Num": 1, "Den": 1},
-            "Video": {"Encoder": "x265_10bit", "Quality": rf, "Preset": "slow", "Profile": "main10"},
+            "Video": {"Encoder": enc, "Quality": rf, "Preset": ENCODER_SPEED.get(enc.split("_")[0], "slow"),
+                      "Profile": "main10"},
             "Audio": {"AudioList": [{"Track": 0, "Encoder": "copy"}, {"Track": 1, "Encoder": "copy"}]},
             "Subtitle": {"SubtitleList": [{"Track": 0}, {"Track": 1}, {"Track": 2}]},
             "Filters": {"FilterList": [{"ID": 11, "Settings": {"crop-top": crop_tb, "crop-bottom": crop_tb,
@@ -244,6 +295,8 @@ class DemoCluster:
         self.running = []         # dicts with live state of the simulated encodes
         self.waiting = []
         self.speed = 1.0          # simulated time factor (GIF = time-lapse)
+        self.max_rate = 0.0       # GIF: at most this many % per second (fast graphics card jobs stay visible)
+        self.gpu_test_ts = 0
         self.md5 = {}
         self._stop = False
         self._thread = None
@@ -300,29 +353,55 @@ class DemoCluster:
         data, inputs, outputs = self.base / "data", self.base / "inputs", self.base / "outputs"
         for d in (data, inputs, outputs):
             d.mkdir(parents=True, exist_ok=True)
-        # Central tools: placeholder files with known versions, so the UI shows "all up to date" (nothing is run).
-        store = {}
+        # Central tools: placeholders installed as the tool set of this version (toolset.json), with the state file
+        # the Manager keeps for a downloaded and verified set – so it does not try to download it. They have the size
+        # of the real tools; the Linux ones are small shell scripts that only print their version (the Manager tries
+        # its own tools once), nothing is encoded.
+        ts = _toolset_meta()
+        ver_line = {"hbcli": f"HandBrake {TOOL_VERSIONS['hbcli']}", "ffmpeg": f"ffmpeg version {TOOL_VERSIONS['ffmpeg']}",
+                    "ffprobe": f"ffprobe version {TOOL_VERSIONS['ffprobe']}",
+                    "mkvmerge": f"mkvmerge v{TOOL_VERSIONS['mkvmerge']}",
+                    "mkvpropedit": f"mkvpropedit v{TOOL_VERSIONS['mkvpropedit']}", "7z": f"7-Zip (z) {TOOL_VERSIONS['7z']}"}
         names = {"linux": {"hbcli": "HandBrakeCLI", "ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "mkvpropedit": "mkvpropedit",
                            "mkvmerge": "mkvmerge", "7z": "7zz"},
                  "windows": {"hbcli": "HandBrakeCLI.exe", "ffmpeg": "ffmpeg.exe", "ffprobe": "ffprobe.exe",
                              "mkvpropedit": "mkvpropedit.exe", "mkvmerge": "mkvmerge.exe", "7z": "7z.exe", "7z_dll": "7z.dll"}}
+        platforms = {}
         for os_t, tools in names.items():
             (data / "binaries" / os_t).mkdir(parents=True, exist_ok=True)
+            files = {}
+            sizes = ((ts.get("platforms") or {}).get(os_t) or {}).get("files") or {}
             for tool, fn in tools.items():
-                blob = (f"HB demo placeholder {os_t}/{fn}\n" * 600).encode()
-                (data / "binaries" / os_t / fn).write_bytes(blob)
-                md5 = hashlib.md5(blob).hexdigest()
-                self.md5[(os_t, tool)] = md5
-                if tool in TOOL_VERSIONS:
-                    store[f"{os_t}_{tool}"] = {"version": TOOL_VERSIONS[tool], "md5": md5, "is_custom": False}
-        (data / "binaries" / "versions.json").write_text(json.dumps(store, indent=2), encoding="utf-8")
+                if os_t == "linux" and tool in ver_line:
+                    head = (f"#!/bin/sh\n# HB Cluster README demo: placeholder of {fn}\n"
+                            f"case \"$1\" in --version|-version|i) echo \"{ver_line[tool]}\"; exit 0 ;; esac\nexit 1\n")
+                else:
+                    head = f"HB Cluster README demo: placeholder of {os_t}/{fn}\n"
+                size = int((sizes.get(tool) or {}).get("size") or 0)
+                blob = head.encode().ljust(max(size, 20000), b"\n")
+                path = data / "binaries" / os_t / fn
+                path.write_bytes(blob)
+                path.chmod(0o755)
+                self.md5[(os_t, tool)] = hashlib.md5(blob).hexdigest()
+                files[fn] = {"sha256": hashlib.sha256(blob).hexdigest(), "size": len(blob),
+                             "mtime_ns": path.stat().st_mtime_ns}
+            if ts:
+                platforms[os_t] = {"set": ts["set"], "source": "image", "verified": True,
+                                   "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                   "versions": {k: str(ts["versions"].get(k) or "")
+                                                for k in ("handbrake", "ffmpeg", "mkvtoolnix", "7zip")},
+                                   "files": files}
+        if ts:
+            state = {"version": 1, "active": ts, "source": "image", "pinned": False, "platforms": platforms,
+                     "github": {"checked_at": 0, "newest": "", "newest_meta": None, "error": "", "attempt_at": 0}}
+            (data / "binaries" / "toolset_state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+        # Settings live in the data folder (2.15); tips and "what's new" already seen, no automatic updates
         cfg = {
-            "ui_lang": "en", "onboarding_done": True, "auto_build_on_first_run": False, "auto_update_binaries": False,
-            "auto_update_cluster": False,
+            "ui_lang": "en", "onboarding_done": True, "auto_update_binaries": False, "auto_update_cluster": False,
             "ui_prefs": {"tips_seen": ["queue_add", "workers_stop", "history_menu", "monitoring_ip"],
                          "changelog_seen": version, "logo_motion": "on"},
         }
-        (app / "manager_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        (data / "manager_config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         env = dict(os.environ)
         env.update({
             "HB_DATA_DIR": str(data), "INPUTS_DIR": str(inputs), "OUTPUTS_DIR": str(outputs), "TZ": "UTC",
@@ -365,6 +444,37 @@ class DemoCluster:
             shutil.rmtree(self.base, ignore_errors=True)
 
     # -- simulated workers ---------------------------------------------------------------------------------------
+    def _gpu_busy(self, w: dict) -> bool:
+        g = DEMO_GPUS.get(w["name"])
+        return bool(g) and any(r["worker"] == w["name"] and _encoder_device(_encoder(r["key"])) == g["vendor"]
+                               for r in self.running)
+
+    def gpu_probe(self, w: dict) -> dict:
+        """Result of the worker's graphics card test (diag.gpu): the card and the encoders that passed."""
+        g = DEMO_GPUS.get(w["name"])
+        if not g:
+            return {"v": 1, "state": "no_gpu", "ts": self.gpu_test_ts, "devices": [], "encoders": {}}
+        dev = {"vendor": g["vendor"], "name": g["name"], "driver": g["driver"], "id": "", "access": True, "pci": g["pci"]}
+        return {"v": 1, "state": "ok", "ts": self.gpu_test_ts, "devices": [dev],
+                "encoders": {e: {"ok": True} for e in g["enc"]}}
+
+    def gpu_load(self, w: dict) -> list:
+        """Graphics card load (telemetry.gpu): the whole card and the share of HB Cluster jobs."""
+        import random
+        g = DEMO_GPUS.get(w["name"])
+        if not g:
+            return []
+        busy = self._gpu_busy(w)
+        util = random.uniform(58.0, 66.0) if busy else random.uniform(1.0, 4.0)
+        ent = {"vendor": g["vendor"], "name": g["name"], "util": round(util, 1),
+               "hb": round(max(0.0, util - random.uniform(1.0, 3.0)), 1) if busy else 0.0}
+        if busy:
+            ent["enc"] = round(util, 1)
+        if g["mem"]:
+            ent["mem_total_gb"] = g["mem"]
+            ent["mem_used_gb"] = round((2.7 if busy else 0.4) + random.uniform(-0.1, 0.1), 2)
+        return [ent]
+
     def telemetry(self, w: dict, busy: bool = True) -> dict:
         import random
         os_t = "linux" if w["os"] == "linux" else "windows"
@@ -375,9 +485,10 @@ class DemoCluster:
             mode = f"ECO ({max(1, thr - 2)}/{thr}t)"
         else:
             mode = f"FULL ({thr}/{thr}t)"
+        nas = w["name"] not in RELAY_WORKERS
         diag = {
             "os": "Linux (Docker)" if os_t == "linux" else "Windows 11 Pro 24H2",
-            "host_os": "Ubuntu 24.04 LTS" if os_t == "linux" else "",
+            "host_os": "Ubuntu 24.04 LTS" if os_t == "linux" else "", "arch": "amd64",
             "net": {"route_ip": w["ip"], "ips": [w["ip"]]},
             "cpu_model": w["cpu"], "is_hybrid_cpu": False, "e_core_count": 0, "cpu_topology": {}, "custom_cores": [],
             "hb_version": TOOL_VERSIONS["hbcli"], "hb_source": "manager", "hb_md5": self.md5[(os_t, "hbcli")],
@@ -388,22 +499,23 @@ class DemoCluster:
             "mkvpropedit_ok": True, "mkvpropedit_md5": self.md5[(os_t, "mkvpropedit")],
             "mkvmerge_ok": True, "mkvmerge_md5": self.md5[(os_t, "mkvmerge")], "mkv_version": TOOL_VERSIONS["mkvmerge"],
             "sevenzip_ok": True, "sevenzip_version": TOOL_VERSIONS["7z"], "sevenzip_md5": self.md5[(os_t, "7z")],
-            "inputs_ok": True, "outputs_ok": True, "nas_dl_ok": True, "nas_out_ok": True,
-            "temp_free_gb": {"Studio-PC": 1612.4, "Render-Node": 812.6, "Office-Laptop": 241.7, "Mini-Server": 418.3}[w["name"]],
+            "inputs_ok": nas, "outputs_ok": nas, "nas_dl_ok": nas, "nas_out_ok": nas,
+            "temp_free_gb": {"Gaming-PC": 1612.4, "Render-Node": 812.6, "Office-Laptop": 241.7, "Mini-Server": 418.3}[w["name"]],
+            "gpu": self.gpu_probe(w),
         }
         hb_ram = 3.4 if busy else 0.0
         return {
             "cpu_total": round(load, 1), "cpu_hb": round(max(0.0, load - random.uniform(1.5, 3.5)) if busy else 0.0, 1),
             "cores": thr, "cores_total": thr,
             "ram_used_gb": round(w["ram_used"] + random.uniform(-0.3, 0.3), 1), "ram_total_gb": float(w["ram"]),
-            "ram_hb_gb": hb_ram, "power_mode_active": mode, "diag": diag,
+            "ram_hb_gb": hb_ram, "power_mode_active": mode, "diag": diag, "gpu": self.gpu_load(w),
         }
 
     def ping_all(self):
         for w in DEMO_WORKERS:
             busy = any(r["worker"] == w["name"] for r in self.running)
             self.api("POST", "/api/workers/ping", {"worker_name": w["name"], "version": self.version,
-                                                    "telemetry": self.telemetry(w, busy)})
+                                                    "telemetry": self.telemetry(w, busy), "storage_ok": True})
 
     def send_progress(self, r: dict):
         w = next(x for x in DEMO_WORKERS if x["name"] == r["worker"])
@@ -419,18 +531,20 @@ class DemoCluster:
             "telemetry": self.telemetry(w, True), "fps_current": r["fps"], "fps_avg": round(r["fps_avg"], 1),
             "speed_mbps": 0.0, "elapsed_sec": elapsed, "eta_sec": eta, "src_size_bytes": src,
             "transferred_bytes": int(src * r["progress"] / 100.0), "v_bitrate_in_kbps": r["kbps"],
-            "a_bitrate_in_kbps": 1509, "is_net_fallback": False, "premux_status": "OFF"})
+            "a_bitrate_in_kbps": 1509, "is_net_fallback": False, "premux_status": "OFF", "hb_task": r.get("step")})
 
     def seed(self, warmup: int = 0):
         import random
         import sqlite3
         import datetime
+        import time
         random.seed(7)
+        self.gpu_test_ts = int(time.time()) - 26 * 3600     # graphics card test: yesterday
         self.ping_all()
         for w in DEMO_WORKERS:
             self.api("POST", f"/api/v2/workers/{w['name']}/policy", {
                 "max_slots": w["slots"], "power_mode": w["power"], "prioritize_4k": w["prio4k"],
-                "allow_4k": w["slots"] >= 4, "is_enabled": True})
+                "allow_4k": w["slots"] >= 4, "is_enabled": True, "gpu_slots": 1})
         # history: imported, taken by a worker and finished
         self.import_queue([c[0] for c in COMPLETED])
         for key, wname, src_gb, out_gb, enc_s, kin, kout, _ in COMPLETED:
@@ -451,12 +565,18 @@ class DemoCluster:
                         (now - datetime.timedelta(minutes=ago + 40)).strftime("%Y-%m-%d %H:%M:%S.%f"), self.jobs[key]))
         db.commit()
         db.close()
-        # queue: four encodes running, four waiting
+        # queue: CPU and graphics card encodes running (every slot taken except the AMD card), a few waiting
         self.import_queue([r[0] for r in RUNNING] + [w[0] for w in WAITING])
-        for key, wname, prog, fps, kbps, src_gb in RUNNING:
-            start = max(1.0, prog - 100.0 * fps * warmup / (MOVIES[key][3] * 24.0))   # reaches `prog` after warm-up
-            self.running.append({"key": key, "worker": wname, "progress": start, "fps": fps, "base_fps": fps,
-                                 "kbps": kbps, "src_gb": src_gb})
+        for key, wname, prog, fps, kbps, src_gb, scan_fps in RUNNING:
+            cur = scan_fps or fps
+            adv = 100.0 * cur * warmup / (MOVIES[key][3] * 24.0)
+            # reaches `prog` after the warm-up; a job too fast for that (graphics card, subtitle scan) waits instead
+            hold = prog - adv < 1.0
+            r = {"key": key, "worker": wname, "progress": prog if hold else prog - adv, "fps": cur, "base_fps": cur,
+                 "enc_fps": fps, "kbps": kbps, "src_gb": src_gb, "hold": hold}
+            if scan_fps:
+                r["step"] = {"n": 1, "of": 2, "kind": "scan"}
+            self.running.append(r)
         self.waiting = list(WAITING)
         for r in self.running:
             self.send_progress(r)
@@ -467,18 +587,24 @@ class DemoCluster:
         src = int(r["src_gb"] * GB)
         self.api("POST", f"/api/jobs/{self.jobs[r['key']]}/complete", {
             "worker_name": r["worker"], "version": self.version, "src_size_bytes": src, "out_size_bytes": int(src * 0.27),
-            "duration_sec": int(length * 24.0 / max(0.5, r["base_fps"])), "v_bitrate_in_kbps": r["kbps"],
+            "duration_sec": int(length * 24.0 / max(0.5, r["enc_fps"])), "v_bitrate_in_kbps": r["kbps"],
             "a_bitrate_in_kbps": 1509, "v_bitrate_out_kbps": int(r["kbps"] * 0.27), "a_bitrate_out_kbps": 1509,
             "mkv_stats_written": True, "subs_status": "OK", "final_dest_path": f"/outputs/{MOVIES[r['key']][0]}"})
         self.running.remove(r)
         w = next(x for x in DEMO_WORKERS if x["name"] == r["worker"])
+        dev = _encoder_device(_encoder(r["key"]))          # the freed line: the CPU ("") or one graphics card
         for item in self.waiting:
             key, src_gb, fps, kbps = item
-            if MOVIES[key][2][0] > 1920 and w["slots"] < 4:
+            enc = _encoder(key)
+            if _encoder_device(enc) != dev:
+                continue
+            if dev and enc not in DEMO_GPUS.get(w["name"], {}).get("enc", ()):
+                continue
+            if not dev and MOVIES[key][2][0] > 1920 and w["slots"] < 4:
                 continue
             self.waiting.remove(item)
-            nr = {"key": key, "worker": w["name"], "progress": 0.3, "fps": fps, "base_fps": fps, "kbps": kbps,
-                  "src_gb": src_gb}
+            nr = {"key": key, "worker": w["name"], "progress": 0.3, "fps": fps, "base_fps": fps, "enc_fps": fps,
+                  "kbps": kbps, "src_gb": src_gb, "hold": False}
             self.running.append(nr)
             self.send_progress(nr)
             break
@@ -495,14 +621,29 @@ class DemoCluster:
                 for r in list(self.running):
                     length = MOVIES[r["key"]][3]
                     r["fps"] = round(max(0.5, r["base_fps"] + random.uniform(-0.4, 0.4)), 1)
-                    r["progress"] = r["progress"] + 100.0 * r["fps"] * dt * self.speed / (length * 24.0)
-                    if r["progress"] >= 100.0:
+                    if not r["hold"]:
+                        inc = 100.0 * r["fps"] * dt * self.speed / (length * 24.0)
+                        if self.max_rate:
+                            inc = min(inc, self.max_rate * dt)
+                        r["progress"] += inc
+                    if r["progress"] >= 100.0 and r.get("step") and r["step"]["n"] < r["step"]["of"]:
+                        # subtitle scan done: HandBrake starts the encode, the bar starts again from zero
+                        r["step"] = {"n": r["step"]["n"] + 1, "of": r["step"]["of"], "kind": "encode"}
+                        r["progress"], r["fps"], r["base_fps"] = 0.3, r["enc_fps"], r["enc_fps"]
+                        self.send_progress(r)
+                    elif r["progress"] >= 100.0:
                         self.finish(r)
                     else:
                         self.send_progress(r)
                 self.ping_all()
             except Exception as e:      # a busy Manager only delays the next tick
                 print("  tick failed:", e)
+
+    def release(self, max_rate: float = 0.0):
+        """Time-lapse for the GIF: jobs that waited during the warm-up run too; max_rate caps % per second."""
+        self.max_rate = max_rate
+        for r in self.running:
+            r["hold"] = False
 
     def run_background(self):
         import threading
@@ -518,15 +659,28 @@ def _find_vendor(arg: str = "") -> Path:
                      "(or pass --vendor <folder>)")
 
 
-def _shoot(page, url: str, out: Path, wait_ms: int = 2500):
+def _shoot(page, url: str, out: Path, wait_ms: int = 2500, prep=None):
     from PIL import Image
     page.goto(url)
     page.wait_for_timeout(wait_ms)
+    if prep:
+        prep(page)
     page.screenshot(path=str(out))
     # 256 colours are plenty for the dark UI and make the files ~7x smaller
     im = Image.open(out).convert("RGB")
     im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).save(out, optimize=True)
     print("wrote", out, f"({out.stat().st_size // 1024} kB)")
+
+
+def _open_tools_panel(page, base: str = ""):
+    """Monitoring: unfold the tools row (tool set and versions of every platform, Manager mounts). The demo folders
+    are shown as /inputs and /outputs, the paths a Manager in Docker has."""
+    page.locator("button[aria-expanded]", has_text="Tools").first.click()
+    page.wait_for_timeout(600)
+    if base:
+        page.evaluate("""(base) => { for (const el of document.querySelectorAll('span')) {
+            if (!el.children.length && el.textContent.includes(base)) el.textContent = el.textContent.split(base).join(''); } }""",
+                      base)
 
 
 def cmd_screens(args) -> int:
@@ -552,7 +706,8 @@ def cmd_screens(args) -> int:
                 _shoot(pg, demo.url + "/#queue", out / "queue.png")
                 pg.set_viewport_size({"width": 1680, "height": 1050})
                 _shoot(pg, demo.url + "/#workers", out / "workers.png")
-                _shoot(pg, demo.url + "/#monitoring", out / "monitoring.png")
+                _shoot(pg, demo.url + "/#monitoring", out / "monitoring.png",
+                       prep=lambda page: _open_tools_panel(page, str(demo.base)))
                 pg.close()
             if not only or "mobile" in only:
                 ctx = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2,
@@ -603,6 +758,7 @@ def make_gif(browser, demo: DemoCluster, target: Path, args):
         pg.wait_for_timeout(300)
 
     demo.speed = args.gif_speed
+    demo.release(args.gif_max_rate)
     try:
         grab(7.0, scroll_px=args.gif_scroll)
         go("workers")
@@ -663,6 +819,8 @@ def main(argv=None) -> int:
     s.add_argument("--gif-scale", type=float, default=1.5, help="GIF pixel ratio, default 1.5")
     s.add_argument("--gif-fps", type=int, default=5)
     s.add_argument("--gif-speed", type=float, default=40.0, help="time-lapse factor of the encodes in the GIF")
+    s.add_argument("--gif-max-rate", type=float, default=6.0,
+                   help="in the GIF a job moves at most this many %% per second (graphics card jobs), 0 = no limit")
     s.add_argument("--gif-scroll", type=int, default=0,
                    help="scroll the queue and monitoring this far in the GIF (CSS px); "
                         "every scrolled frame makes the GIF much bigger")
