@@ -11,6 +11,7 @@ import zlib
 import json
 import copy
 import math
+import datetime
 import base64
 import socket
 import struct
@@ -5997,6 +5998,187 @@ def probe_media_bitrates(file_path: str, ffprobe_bin: str = None):
         return 0, 0
 
 
+# ==============================================================================
+# OVĚŘENÍ PLAYLISTU PŘED PŘEVODEM BLU-RAY (2.16.0-dev.3)
+# ==============================================================================
+# Číslo titulu Blu-ray závisí na verzi HandBrake (libbluray). Úloha nese číslo titulu i playlist ze skenu, ze kterého
+# vznikla (GUI, Manager); worker si před převodem ověří, že jeho HandBrake má pod tímto číslem stejný playlist. Když ne,
+# najde titul se stejným playlistem, jinak úlohu zastaví se srozumitelnou chybou. Pre-Mux se netýká (převádí z MKV).
+_SCAN_TITLE_RE = re.compile(r"^\s*\+ title (\d+):", re.M)
+_SCAN_PLAYLIST_RE = re.compile(r"^\s*\+ playlist:\s*(\d{1,5})\.mpls", re.I | re.M)
+
+
+def expected_bd_playlist(job_node: dict, root_item: dict = None) -> str:
+    """Playlist úlohy („00800“) ze SourceTitleInfo / Title, jinak ""."""
+    ri = root_item if isinstance(root_item, dict) else {}
+    t_meta = ri.get("Title") if isinstance(ri.get("Title"), dict) else {}
+    s_info = ri.get("SourceTitleInfo") if isinstance(ri.get("SourceTitleInfo"), dict) else {}
+    pl = t_meta.get("Playlist") if t_meta.get("Playlist") is not None else s_info.get("Playlist")
+    if isinstance(pl, bool):
+        return ""
+    if isinstance(pl, int):
+        return f"{pl:05d}" if pl >= 0 else ""
+    m = re.search(r"(\d{1,5})\.mpls", str(pl or ""), re.I)
+    return f"{int(m.group(1)):05d}" if m else ""
+
+
+def job_title_number(job_node: dict) -> int:
+    src = job_node.get("Source") if isinstance(job_node.get("Source"), dict) else {}
+    for v in (job_node.get("Title"), src.get("Title")):
+        try:
+            if v is not None and int(v) > 0:
+                return int(v)
+        except (TypeError, ValueError):
+            pass
+    return 1
+
+
+_SCAN_DURATION_RE = re.compile(r"^\s*\+ duration:\s*(\d+):(\d\d):(\d\d)")
+_SCAN_SECTION_RE = re.compile(r"^\s*\+ (chapters|audio tracks|subtitle tracks):\s*$")
+_SCAN_CHAPTER_RE = re.compile(r"^\s*\+ (\d+): duration (\d+):(\d\d):(\d\d)")
+_SCAN_TRACK_RE = re.compile(r"^\s{4,}\+ (\d+), (.*)$")
+_SCAN_ISO639_RE = re.compile(r"\(iso639-2: ([a-z]{3})\)")
+
+
+def scan_titles_info(hb_bin: str, source: str, title: int = 0, timeout: int = 300) -> dict:
+    """{číslo titulu: {"playlist": „00800“, "duration": s, "chapters": [s, …], "audio": [jazyk, …], "subs": počet}}
+    ze skenu HandBrakeCLI (title 0 = všechny tituly). Krátké tituly se nevynechají."""
+    try:
+        res = subprocess.run([hb_bin, "-i", source, "-t", str(int(title)), "--previews", "2:0", "--min-duration", "0", "--scan"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                             creationflags=SubprocFlags(), env=hb_subprocess_env())
+    except Exception:
+        return {}
+    out = (res.stdout or "") + "\n" + (res.stderr or "")
+    found, cur, sec = {}, None, ""
+    for ln in out.splitlines():
+        mt = _SCAN_TITLE_RE.match(ln)
+        if mt:
+            cur, sec = int(mt.group(1)), ""
+            found.setdefault(cur, {"playlist": "", "duration": None, "chapters": [], "audio": [], "subs": 0})
+            continue
+        if cur is None:
+            continue
+        ti = found[cur]
+        mp = _SCAN_PLAYLIST_RE.match(ln)
+        if mp:
+            ti["playlist"] = ti["playlist"] or f"{int(mp.group(1)):05d}"
+            continue
+        md = _SCAN_DURATION_RE.match(ln)
+        if md and ti["duration"] is None:
+            ti["duration"] = int(md.group(1)) * 3600 + int(md.group(2)) * 60 + int(md.group(3))
+            continue
+        ms = _SCAN_SECTION_RE.match(ln)
+        if ms:
+            sec = ms.group(1)
+            continue
+        if sec == "chapters":
+            mc_ = _SCAN_CHAPTER_RE.match(ln)
+            if mc_:
+                ti["chapters"].append(int(mc_.group(2)) * 3600 + int(mc_.group(3)) * 60 + int(mc_.group(4)))
+                continue
+        mtr = _SCAN_TRACK_RE.match(ln)
+        if mtr and sec == "audio tracks":
+            ml = _SCAN_ISO639_RE.search(mtr.group(2))
+            ti["audio"].append(ml.group(1) if ml else "und")
+        elif mtr and sec == "subtitle tracks":
+            ti["subs"] += 1
+        elif not ln.startswith("    "):
+            sec = ""
+    return found
+
+
+def scan_title_playlists(hb_bin: str, source: str, title: int = 0, timeout: int = 300) -> dict:
+    """{číslo titulu: „00800“} ze skenu HandBrakeCLI (title 0 = všechny tituly)."""
+    return {t: x["playlist"] for t, x in scan_titles_info(hb_bin, source, title, timeout).items() if x.get("playlist")}
+
+
+def _hms_s(v):
+    """Délka z úlohy: „01:56:53“ (GUI) nebo {Hours, Minutes, Seconds} (libhb) → sekundy, jinak None."""
+    if isinstance(v, dict):
+        try:
+            return int(v.get("Hours") or 0) * 3600 + int(v.get("Minutes") or 0) * 60 + int(v.get("Seconds") or 0)
+        except (TypeError, ValueError):
+            return None
+    m = re.match(r"^\s*(\d+):(\d\d):(\d\d)", str(v or ""))
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else None
+
+
+def job_title_fingerprint(root_item: dict) -> dict:
+    """Délka, kapitoly, jazyky zvuku a počet titulků titulu z úlohy (SourceTitleInfo z GUI / Manageru, nebo Title
+    z formátu libhb) – k nalezení shodného playlistu, když HandBrake na tomto workeru playlist úlohy vynechal jako kopii."""
+    ri = root_item if isinstance(root_item, dict) else {}
+    sti = ri.get("SourceTitleInfo") if isinstance(ri.get("SourceTitleInfo"), dict) else None
+    tm = ri.get("Title") if isinstance(ri.get("Title"), dict) else None
+    src = sti if sti is not None else (tm or {})
+    chs = src.get("Chapters") if sti is not None else src.get("ChapterList")
+    aud = src.get("AudioTracks") if sti is not None else src.get("AudioList")
+    subs = src.get("Subtitles") if sti is not None else src.get("SubtitleList")
+    fp = {"duration": _hms_s(src.get("Duration")),
+          "chapters": [_hms_s(c.get("Duration")) for c in (chs or []) if isinstance(c, dict)],
+          "audio": [str(a.get("LanguageCode") or "und").lower()[:3] for a in (aud or []) if isinstance(a, dict)] if isinstance(aud, list) else None,
+          "subs": len(subs) if isinstance(subs, list) else None}
+    if fp["duration"] is None or any(c is None for c in fp["chapters"]):
+        return {}
+    return fp
+
+
+def _fingerprint_match(fp: dict, ti: dict) -> bool:
+    """Shodný obsah titulu (playlisty, které libbluray považuje za kopie, mají stejné úseky, kapitoly i stopy):
+    délka a kapitoly ±1 s (zaokrouhlení na sekundy), stejné jazyky zvukových stop, stejný počet titulků."""
+    if not fp or ti.get("duration") is None or abs(int(ti["duration"]) - fp["duration"]) > 1:
+        return False
+    if len(ti.get("chapters") or []) != len(fp["chapters"]) or \
+            any(abs(a - b) > 1 for a, b in zip(ti.get("chapters") or [], fp["chapters"])):
+        return False
+    if fp.get("audio") is not None and list(ti.get("audio") or []) != fp["audio"]:
+        return False
+    if fp.get("subs") is not None and int(ti.get("subs") or 0) != fp["subs"]:
+        return False
+    return True
+
+
+def verify_bd_playlist_title(hb_bin: str, source: str, job_node: dict, root_item: dict = None) -> tuple:
+    """(stav, popis): "ok" = titul má playlist úlohy, "renumbered" = číslo titulu v úloze opraveno (job_node),
+    "duplicate" = playlist úlohy HandBrake tohoto workeru vynechal jako kopii jiného playlistu (pořadí souborů ve
+    složce disku – např. místní kopie zdroje) → použije se titul se stejným obsahem (číslo opraveno),
+    "missing" = titul s playlistem úlohy ani se stejným obsahem na disku není (převod nesmí pokračovat),
+    "skipped" = netýká se (ne Blu-ray, úloha bez playlistu, HandBrake titul nenačetl)."""
+    if not hb_bin or not source or not isinstance(job_node, dict):
+        return "skipped", ""
+    s_low = source.lower()
+    if not (s_low.endswith(".iso") or os.path.isdir(source)):
+        return "skipped", ""
+    want = expected_bd_playlist(job_node, root_item)
+    if not want:
+        return "skipped", ""
+    title = job_title_number(job_node)
+    one = scan_title_playlists(hb_bin, source, title)
+    if one.get(title) == want:
+        return "ok", f"{title} = {want}.MPLS"
+    alli = scan_titles_info(hb_bin, source, 0, timeout=1800)
+    if not alli:
+        return "skipped", ""
+    hit = sorted(t for t, x in alli.items() if x.get("playlist") == want)
+    if hit:
+        new = hit[0]
+        set_job_title_number(job_node, new)
+        return "renumbered", f"{title} → {new} ({want}.MPLS)"
+    fp = job_title_fingerprint(root_item)
+    twins = sorted(t for t, x in alli.items() if _fingerprint_match(fp, x))
+    if len(twins) == 1:
+        new = twins[0]
+        set_job_title_number(job_node, new)
+        return "duplicate", f"{title} → {new} ({want}.MPLS = {alli[new].get('playlist')}.MPLS)"
+    return "missing", f"{want}.MPLS ({title})"
+
+
+def set_job_title_number(job_node: dict, title: int):
+    job_node["Title"] = int(title)
+    if isinstance(job_node.get("Source"), dict) and job_node["Source"].get("Title") is not None:
+        job_node["Source"]["Title"] = int(title)
+
+
 def probe_source_size_and_bitrates(orig_source: str, job_node: dict, hb_bin: str, root_item: dict = None, ffprobe_bin: str = None, sevenzip_bin: str = None):
     if not isinstance(job_node, dict):
         job_node = {}
@@ -6045,7 +6227,7 @@ def probe_source_size_and_bitrates(orig_source: str, job_node: dict, hb_bin: str
         try:
             if dur_s <= 0 or not mpls_n:
                 s_res = subprocess.run(
-                    [hb_bin, "-i", orig_source, "-t", str(t_num), "--previews", "1:0", "--scan"],
+                    [hb_bin, "-i", orig_source, "-t", str(t_num), "--previews", "2:0", "--scan"],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=SubprocFlags(),
                     env=hb_subprocess_env()
                 )
@@ -6163,6 +6345,194 @@ def write_mkv_statistics_tags(mkv_path: str, mkvpropedit_bin: str = None) -> boo
         return res.returncode == 0
     except Exception:
         return False
+
+
+# ==============================================================================
+# TECHNICKÉ ÚDAJE O PŘEVODU V GLOBÁLNÍCH TAZÍCH MKV (2.16.0-dev.3)
+# ==============================================================================
+# Jedna funkce pro Windows i Linux, převod na procesoru i na grafice: preset (od Manageru), parametry ze skutečně
+# spuštěného příkazu HandBrakeCLI (jen povolené volby), rozlišení a poměr bodu z hotového souboru, verze HandBrake
+# a datum. Nikdy cesty, názvy souborů a stop, jméno workeru ani počítače. Tag ENCODING_TOOL by FFmpeg při remuxu
+# zahodil, ENCODING_SOFTWARE zůstane (ověřeno i pro mkvmerge).
+ENC_TAG_NAMES = ("ENCODING_PRESET", "ENCODING_PRESET_VER", "ENCODING_PARAMS", "ENCODING_SOFTWARE", "ENCODING_DATE")
+_ENC_OPTS = {"-e": "encoder", "--encoder": "encoder", "-q": "rf", "--quality": "rf", "-b": "vb", "--vb": "vb",
+             "--encoder-preset": "preset", "--encoder-tune": "tune", "--encoder-profile": "profile",
+             "--encoder-level": "level", "-x": "encopts", "--encopts": "encopts", "--crop": "crop",
+             "-r": "rate", "--rate": "rate"}
+_ENC_FLAGS = {"--cfr": "cfr", "--pfr": "pfr", "--vfr": "vfr", "-2": "multipass", "--multi-pass": "multipass",
+              "-T": "turbo", "--turbo": "turbo"}
+# volby kodérů (x264, x265, SVT-AV1, NVENC…), jejichž hodnota je soubor – do tagu nikdy
+_ENC_FILE_KEYS = {"csv", "stats", "qpfile", "zonefile", "zones-file", "analysis-save", "analysis-load", "analysis-reuse-file",
+                  "dolby-vision-rpu", "dhdr10-info", "log-file", "lambda-file", "scaling-list", "fgs-table", "input",
+                  "output", "recon", "dump-yuv", "pass-stats", "film-grain-table", "roi-map-file", "fast-decode-file",
+                  "hdr10-plus-json", "master-display-file", "cudnn", "aq-file", "vbv-file"}
+_ENC_FILE_EXT = re.compile(r"\.(log|csv|txt|json|bin|rpu|dat|cfg|y4m|yuv|mbtree|stats|tbl)$", re.I)
+_ENC_TAG_TEXT_MAX = 1000
+_hb_cli_ver_cache = {}
+
+
+def hb_cli_version(hb_bin: str) -> str:
+    """Verze HandBrakeCLI („1.11.2“) – z mezipaměti podle cesty, velikosti a času souboru."""
+    if not hb_bin or not os.path.isfile(hb_bin):
+        return ""
+    try:
+        st = os.stat(hb_bin)
+        ck = (os.path.abspath(hb_bin), st.st_size, int(st.st_mtime))
+    except OSError:
+        return ""
+    if ck in _hb_cli_ver_cache:
+        return _hb_cli_ver_cache[ck]
+    ver = ""
+    try:
+        res = subprocess.run([hb_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=30, creationflags=SubprocFlags())
+        m = re.search(r"HandBrake\s+(\d+\.[\d.]+)", (res.stdout or "") + "\n" + (res.stderr or ""))
+        ver = m.group(1).rstrip(".") if m else ""
+    except Exception:
+        ver = ""
+    if ver:
+        _hb_cli_ver_cache[ck] = ver
+    return ver
+
+
+def _enc_safe(v) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(v if v is not None else "")).strip()
+
+
+def _enc_safe_encopts(v: str) -> str:
+    """Parametry kodéru bez voleb se souborem (cesta nesmí do tagu)."""
+    out = []
+    for tok in str(v or "").split(":"):
+        tok = tok.strip()
+        if not tok:
+            continue
+        k, _, val = tok.partition("=")
+        if k.strip().lower() in _ENC_FILE_KEYS or "/" in tok or "\\" in tok or _ENC_FILE_EXT.search(val.strip()):
+            continue
+        out.append(tok)
+    return ":".join(out)
+
+
+def encoding_params_text(hb_cmd, width: int = 0, height: int = 0, par: str = "") -> str:
+    """Stručný souhrn parametrů převodu z příkazu HandBrakeCLI: kodér, RF / datový tok, preset, tune, profil, level,
+    parametry kodéru, rozlišení a poměr bodu výsledku, ořez, snímková frekvence. Jen povolené volby (seznam výše)."""
+    vals, flags = {}, set()
+    args = [str(a) for a in (hb_cmd or [])]
+    i = 1
+    while i < len(args):
+        a = args[i]
+        key, val = a, None
+        if a.startswith("--") and "=" in a:
+            key, val = a.split("=", 1)
+        if key in _ENC_FLAGS:
+            flags.add(_ENC_FLAGS[key])
+        elif key in _ENC_OPTS:
+            if val is None and i + 1 < len(args):
+                val = args[i + 1]
+                i += 1
+            if val is not None:
+                vals[_ENC_OPTS[key]] = _enc_safe(val)
+        i += 1
+    parts = []
+    if vals.get("encoder"):
+        parts.append("encoder=" + vals["encoder"])
+    if vals.get("rf"):
+        parts.append("rf=" + vals["rf"])
+    elif vals.get("vb"):
+        parts.append("vb=" + vals["vb"] + "k" + (" multipass" if "multipass" in flags else "") + (" turbo" if "turbo" in flags else ""))
+    for k in ("preset", "tune", "profile", "level"):
+        if vals.get(k):
+            parts.append(f"{k}={vals[k]}")
+    eo = _enc_safe_encopts(vals.get("encopts", ""))
+    if eo:
+        parts.append("encopts=" + eo)
+    if width and height:
+        parts.append(f"res={int(width)}x{int(height)}")
+    if par:
+        parts.append("par=" + par)
+    if vals.get("crop") and re.match(r"^\d+:\d+:\d+:\d+$", vals["crop"]):
+        parts.append("crop=" + vals["crop"].replace(":", "/"))
+    mode = next((m for m in ("vfr", "pfr", "cfr") if m in flags), "")
+    rate = vals.get("rate", "") if re.match(r"^[\d.]+$", vals.get("rate", "")) else ""
+    if rate or mode:
+        parts.append("fps=" + " ".join(x for x in (rate, mode) if x))
+    return "; ".join(parts)[:_ENC_TAG_TEXT_MAX]
+
+
+def _ffprobe_json(ffprobe_bin: str, args: list, timeout: int = 30) -> dict:
+    try:
+        res = subprocess.run([ffprobe_bin, "-v", "error"] + args + ["-of", "json"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=timeout, creationflags=SubprocFlags())
+        return json.loads(res.stdout or "{}") if res.returncode == 0 else {}
+    except Exception:
+        return {}
+
+
+def _xml_text(s: str) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def write_encoding_tags(mkv_path: str, info: dict, hb_cmd, hb_version: str = "", ffprobe_bin: str = None,
+                        mkvpropedit_bin: str = None, hb_bin: str = None, now_utc=None) -> tuple:
+    """Zapíše do globálních tagů hotového MKV technické údaje o převodu. Stávající globální tagy (např. ENCODER,
+    metadata převzatá ze zdroje) zůstanou: mkvpropedit umí globální tagy jen nahradit celé, proto se nejdřív
+    přečtou přes ffprobe a zapíšou zpátky spolu s novými. Vrací (ok, popis) – chyba převod nezastaví."""
+    if not isinstance(info, dict):
+        return False, "off"
+    if not mkv_path or not os.path.isfile(mkv_path) or not output_is_mkv(mkv_path):
+        return False, "not mkv"
+    mp_b = mkvpropedit_bin or shutil.which("mkvpropedit")
+    fp_b = ffprobe_bin or shutil.which("ffprobe")
+    if not mp_b or not fp_b:
+        return False, "mkvpropedit / ffprobe missing"
+    fmt = (_ffprobe_json(fp_b, ["-show_entries", "format_tags", mkv_path]).get("format") or {}).get("tags") or {}
+    keep = [(k, _enc_safe(v)) for k, v in fmt.items()
+            if re.match(r"^[A-Z][A-Z0-9_]*$", str(k)) and k not in ENC_TAG_NAMES and _enc_safe(v)]
+    vs = (_ffprobe_json(fp_b, ["-select_streams", "v:0", "-show_entries", "stream=width,height,sample_aspect_ratio",
+                               mkv_path]).get("streams") or [{}])[0]
+    sar = str(vs.get("sample_aspect_ratio") or "")
+    par = sar if re.match(r"^[1-9]\d*:[1-9]\d*$", sar) else "1:1"
+    ver = hb_version if re.match(r"^\d+\.[\d.]+$", str(hb_version or "")) else hb_cli_version(hb_bin or "")
+    when = (now_utc or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    new = []
+    preset = _enc_safe(info.get("preset"))[:200]
+    if preset:
+        new.append(("ENCODING_PRESET", preset))
+    try:
+        pv = int(info.get("preset_ver") or 0)
+    except (TypeError, ValueError):
+        pv = 0
+    if pv > 0:
+        new.append(("ENCODING_PRESET_VER", str(pv)))
+    params = encoding_params_text(hb_cmd, int(vs.get("width") or 0), int(vs.get("height") or 0), par)
+    if params:
+        new.append(("ENCODING_PARAMS", params))
+    new.append(("ENCODING_SOFTWARE", "HandBrake " + ver if ver else "HandBrake"))
+    new.append(("ENCODING_DATE", when))
+    xml = ['<?xml version="1.0" encoding="UTF-8"?>', '<!DOCTYPE Tags SYSTEM "matroskatags.dtd">', "<Tags>", "  <Tag>",
+           "    <Targets/>"]
+    for k, v in keep + new:
+        xml.append(f"    <Simple><Name>{_xml_text(k)}</Name><String>{_xml_text(v)}</String></Simple>")
+    xml += ["  </Tag>", "</Tags>", ""]
+    fd, xml_p = tempfile.mkstemp(prefix="hbc-tags-", suffix=".xml")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(xml))
+        res = subprocess.run([mp_b, mkv_path, "--tags", "global:" + xml_p], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=120, creationflags=SubprocFlags())
+        if res.returncode not in (0, 1):                 # 1 = jen varování mkvpropedit
+            return False, ((res.stdout or "") + (res.stderr or "")).strip()[-300:] or f"rc={res.returncode}"
+    except Exception as e:
+        return False, str(e)[:300]
+    finally:
+        try:
+            os.remove(xml_p)
+        except OSError:
+            pass
+    back = (_ffprobe_json(fp_b, ["-show_entries", "format_tags", mkv_path]).get("format") or {}).get("tags") or {}
+    if back.get("ENCODING_DATE") != when:
+        return False, "tags not readable after write"
+    return True, ", ".join(k for k, _ in new)
 
 
 def _build_source_audio_ord_map(t_alist: list) -> dict:
@@ -7062,6 +7432,109 @@ def _gui_passthru_needs_fallback(track: dict, scanned: dict) -> bool:
     return (sc_codec & enc_id) == 0
 
 
+def remap_external_subtitles(job_node: dict, source_path: str) -> list:
+    """Titulky ze souboru přidané v editoru Manageru (2.16.0-dev.3): SrtPath je cesta na Manageru, SrtRel cesta vůči
+    složce zdroje. Když soubor na SrtPath tento worker nevidí, najde ho podle SrtRel vedle zdroje (síťová cesta zdroje,
+    ne místní kopie) a SrtPath přepíše – převodník i kontrola výstupu pak pracují se stejnou cestou.
+    Vrací cesty (SrtRel), které se nenašly."""
+    subs = job_node.get("SubtitleTracks") if isinstance(job_node, dict) else None
+    if not isinstance(subs, list) or not source_path:
+        return []
+    base = source_path if os.path.isdir(source_path) else os.path.dirname(source_path)
+    missing = []
+    for t in subs:
+        if not isinstance(t, dict):
+            continue
+        rel = str(t.get("SrtRel") or "").replace("\\", "/").strip()
+        if not rel:
+            continue
+        cur = str(t.get("SrtPath") or "")
+        if cur and os.path.isfile(cur):
+            continue
+        parts = [x for x in rel.split("/") if x not in ("", ".")]
+        if not parts or ".." in parts or re.match(r"^[A-Za-z]:", rel) or rel.startswith("/"):
+            missing.append(rel)
+            continue
+        cand = os.path.normpath(os.path.join(base, *parts))
+        if os.path.isfile(cand):
+            t["SrtPath"] = cand
+        else:
+            missing.append(rel)
+    return missing
+
+
+def chapter_names_csv(job_node: dict, sti: dict):
+    """Text souboru s názvy kapitol pro HandBrakeCLI (--markers=soubor: řádek = kapitola, „číslo,název“, čárka
+    a zpětné lomítko se uvozují zpětným lomítkem), nebo None, když se názvy neliší od zdroje."""
+    names = job_node.get("ChapterNames") if isinstance(job_node.get("ChapterNames"), list) else []
+    if not names:
+        return None
+    src = {}
+    for c in ((sti or {}).get("Chapters") or []):
+        if isinstance(c, dict):
+            try:
+                src[int(c.get("ChapterNumber") or 0)] = str(c.get("ChapterName") or "")
+            except (TypeError, ValueError):
+                pass
+    rows, differs = [], False
+    for c in names:
+        if not isinstance(c, dict):
+            return None
+        try:
+            n = int(c.get("ChapterNumber") or 0)
+        except (TypeError, ValueError):
+            return None
+        nm = re.sub(r"[\x00-\x1f\x7f]", " ", str(c.get("ChapterName") or "")).strip()[:200]
+        dflt = src.get(n) or f"Chapter {n}"
+        if nm and nm != dflt:
+            differs = True
+        rows.append((n, nm or dflt))
+    if not differs:
+        return None
+    rows.sort()
+    return "".join(f"{n},{nm.replace(chr(92), chr(92) * 2).replace(',', chr(92) + ',')}\n" for n, nm in rows)
+
+
+def manual_size_side(job_node: dict, sti: dict, exp_w, exp_h) -> str:
+    """Úloha s vypnutou optimální velikostí (OptimalSize false): "w" = předat šířku, "h" = výšku, "" = nic (rozměr
+    dopočítá HandBrake z limitu jako dřív). HandBrakeCLI s -w / -l zachová poměr stran a druhou stranu zaokrouhlí na
+    násobek 2 – u anamorfního Žádné se proto zkusí, která strana dá přesně rozměr z úlohy (GUI dopočítá tu, kterou
+    uživatel neměnil); u ostatních režimů šířka (libhb odvodí výšku a poměr bodu stejně jako GUI)."""
+    if not isinstance(job_node, dict) or job_node.get("OptimalSize") is not False:
+        return ""
+    try:
+        w, h = int(float(exp_w or 0)), int(float(exp_h or 0))
+    except (TypeError, ValueError):
+        return ""
+    if w <= 0 or h <= 0:
+        return ""
+    if int(job_node.get("Anamorphic") or 0) != 0:
+        return "w"
+    res = (sti or {}).get("Resolution") or {}
+    pv = (sti or {}).get("ParVal") or {}
+    c = job_node.get("Cropping") or {}
+    try:
+        sw, sh = int(res.get("Width") or 0), int(res.get("Height") or 0)
+        if int(job_node.get("Rotation") or 0) in (90, 270):
+            sw, sh = sh, sw
+        cw = sw - int(c.get("Left") or 0) - int(c.get("Right") or 0)
+        ch = sh - int(c.get("Top") or 0) - int(c.get("Bottom") or 0)
+        par = float(pv.get("Width") or 1) / float(pv.get("Height") or 1)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return "w"
+    if cw <= 0 or ch <= 0 or par <= 0:
+        return "w"
+    dar = cw * par / ch
+
+    def mod2(v):
+        return int(math.floor(v / 2.0 + 0.5) * 2)
+    if mod2(w / dar) == h:
+        return "w"
+    if mod2(h * dar) == w:
+        return "h"
+    return "w"
+
+
 def build_hb_cmd_from_windows_json(
     hb_bin,
     job_node,
@@ -7073,9 +7546,12 @@ def build_hb_cmd_from_windows_json(
     eco_mode: bool = False,
     eco_threads: int = 0,
     burn_in_mode: str = "separate",
-    dts_hd_mode: str = "keep_both"
+    dts_hd_mode: str = "keep_both",
+    marker_dir=None
 ):
-    """burn_in_mode (R1, Nastavení → Video): "respect" = titulky s Burn In z HandBrake GUI se vypálí do obrazu,
+    """marker_dir (2.16.0-dev.3): složka úlohy pro soubor s názvy kapitol (zapíše se jen, když se názvy liší od zdroje);
+    "" = náhled v editoru Manageru (bez zápisu), None = názvy kapitol se nepředávají (chování do 2.16.0-dev.2).
+    burn_in_mode (R1, Nastavení → Video): "respect" = titulky s Burn In z HandBrake GUI se vypálí do obrazu,
     "separate" = uloží se jako samostatná stopa (chování do dev.43; i když Manager volbu neposílá).
     dts_hd_mode: "keep_both" = podle HandBrake GUI, "merge" = vynechá nadbytečné DTS jádro, pokud je současně DTS-HD MA."""
     if not isinstance(job_node, dict):
@@ -7167,13 +7643,16 @@ def build_hb_cmd_from_windows_json(
     mh = job_node.get("MaxHeight") or pic_d.get("MaxHeight") or ui_cfg.get("PictureHeight") or pic_d.get("Height")
     exp_w = job_node.get("Width") or flt_crop_scale.get("width")
     exp_h = job_node.get("Height") or flt_crop_scale.get("height")
+    # Ruční rozměr (2.16.0-dev.3): optimální velikost vypnutá → HandBrake musí dostat rozměr, jinak by převedl do limitu.
+    # Jedna strana stačí (druhou dopočítá podle poměru stran) – vybere se ta, která dá přesně rozměr z úlohy.
+    man_side = manual_size_side(job_node, s_info or t_meta, exp_w, exp_h)
     if mw:
         cli.extend(["--maxWidth", str(int(float(mw)))])
-    elif exp_w and int(float(exp_w)) > 0:
+    if (man_side == "w") or (not mw and not man_side and exp_w and int(float(exp_w)) > 0):
         cli.extend(["-w", str(int(float(exp_w)))])
     if mh:
         cli.extend(["--maxHeight", str(int(float(mh)))])
-    elif exp_h and int(float(exp_h)) > 0:
+    if (man_side == "h") or (not mh and not man_side and exp_h and int(float(exp_h)) > 0):
         cli.extend(["-l", str(int(float(exp_h)))])
     if job_node.get("AllowUpscaling") or ui_cfg.get("PictureAllowUpscaling"):
         cli.append("--allow-upscaling")
@@ -7912,7 +8391,25 @@ def build_hb_cmd_from_windows_json(
     inc_m = job_node.get("IncludeChapterMarkers")
     if inc_m is None and isinstance(dst_d.get("ChapterMarkers"), bool):
         inc_m = dst_d.get("ChapterMarkers")
-    cli.append("--markers" if (inc_m is None or inc_m) else "--no-markers")
+    if inc_m is None or inc_m:
+        # Názvy kapitol (2.16.0-dev.3): jen když se liší od zdroje (úprava v editoru, vlastní názvy z GUI) – jinak
+        # HandBrake vezme názvy ze zdroje stejně jako dřív
+        csv_txt = chapter_names_csv(job_node, s_info) if marker_dir is not None else None
+        if csv_txt is not None and marker_dir:
+            try:
+                os.makedirs(marker_dir, exist_ok=True)
+                mk_p = os.path.join(marker_dir, "chapters.csv")
+                with open(mk_p, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(csv_txt)
+                cli.append("--markers=" + mk_p)
+            except OSError:
+                cli.append("--markers")
+        elif csv_txt is not None:
+            cli.append("--markers=chapters.csv")          # náhled příkazu v editoru Manageru
+        else:
+            cli.append("--markers")
+    else:
+        cli.append("--no-markers")
 
     return cli
 

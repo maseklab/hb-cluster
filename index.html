@@ -940,6 +940,11 @@ Core UI Architecture:
               <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 xl:ml-auto pt-2 xl:pt-0 border-t border-slate-800/60 xl:border-t-0">
                 <button @click="inspectJob(job.id)" class="group hb-btn-sq text-sky-400 hover:text-sky-300" :aria-label="t('act_detail')"><span class="ico-box" v-html="ico('info', 'w-5 h-5')"></span><span class="hb-btn-expand">{{ t('act_detail') }}</span></button>
                 <button v-for="mv in moveButtons" :key="mv.act" type="button" @click="jobAction(job.id, mv.act)" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-slate-200 hover:text-white" :aria-label="t(mv.tipKey)"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t(mv.tipKey) }}</span></button>
+                <button v-if="(job.status === 'WAITING' || job.status === 'PAUSED') && !isMobileSettings" type="button" @click="edOpenJob(job)" :disabled="busyJobs[job.id]"
+                        :class="edJobForce === job.id ? 'bg-amber-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs font-bold' : 'hb-btn-sq text-sky-300 hover:text-sky-200'" class="group" :aria-label="t('act_edit')" data-job-edit>
+                  <span v-if="edJobForce === job.id">{{ t('act_edit_force') }}</span><span v-else class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span>
+                  <span :class="edJobForce === job.id ? 'is-active' : ''" class="hb-btn-expand">{{ edJobForce === job.id ? t('act_edit_force_tip') : t('act_edit') }}</span>
+                </button>
                 <button v-if="job.status === 'WAITING'" @click="jobAction(job.id, 'pause')" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-indigo-400 hover:text-indigo-300" :aria-label="t('act_postpone')"><span class="ico-box" v-html="ico('pause', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_postpone') }}</span></button>
                 <button v-if="job.status === 'CANCELLED' || job.status === 'ERROR' || job.status === 'PAUSED'" @click="jobAction(job.id, 'requeue')" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-emerald-400 hover:text-emerald-300" :aria-label="t('act_requeue')"><span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_requeue') }}</span></button>
                 <button v-if="job.status !== 'CANCELLED' && job.status !== 'ERROR'" @click="triggerDestructiveAction(job.id, 'cancel')" :disabled="busyJobs[job.id]" :class="confirmingMap[job.id] === 'cancel' ? 'bg-rose-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs font-bold' : 'hb-btn-stop'" class="group" :aria-label="t('act_stop')">
@@ -1151,6 +1156,9 @@ Core UI Architecture:
               <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" class="bg-amber-950/60 hover:bg-amber-900/70 border border-amber-600 text-amber-200 text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center gap-1.5">
                 <span class="ico-box" v-html="ico('stop-sign', 'w-4 h-4')"></span><span>{{ t('prep_cancel_all_btn') }}</span>
               </button>
+              <button type="button" @click="ppOpen()" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center gap-1.5" data-pp-open>
+                <span class="ico-box" v-html="ico('sliders', 'w-4 h-4')"></span><span>{{ t('pp_btn') }}</span>
+              </button>
               <button type="button" @click="prepOpenPicker()" class="bg-sky-600 hover:bg-sky-500 text-white text-xs font-black px-3 py-1.5 rounded-lg shadow transition cursor-pointer flex items-center gap-1.5">
                 <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ t('prep_add_btn') }}</span>
               </button>
@@ -1197,6 +1205,7 @@ Core UI Architecture:
                 <th class="p-2.5 text-left font-bold">{{ t('prep_col_audio') }}</th>
                 <th class="p-2.5 text-left font-bold">{{ t('prep_col_subs') }}</th>
                 <th class="p-2.5 text-left font-bold">{{ t('prep_col_status') }}</th>
+                <th class="p-2.5 text-left font-bold">{{ t('prep_col_job') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-800/80">
@@ -1249,6 +1258,15 @@ Core UI Architecture:
                   <div v-else-if="row.status === 'ready'" class="text-[11px] text-slate-500 font-mono mt-1" :title="prepTimingTip(row)">{{ prepTimingShort(row) }}</div>
                   <div v-for="w in prepWarnings(row)" :key="w.k" :title="w.tip" class="text-[11px] text-amber-300 mt-1">⚠ {{ w.label }}</div>
                 </td>
+                <td class="p-2.5 whitespace-nowrap" @click.stop>
+                  <button v-if="row.status === 'ready'" type="button" @click="edOpenDraft(row)"
+                          :class="(prepDraftOf(row) && prepDraftOf(row).draft) ? 'bg-amber-950/60 hover:bg-amber-900/70 border-amber-600 text-amber-200' : 'bg-sky-950/60 hover:bg-sky-900/70 border-sky-600 text-sky-200'"
+                          class="border text-[11px] font-bold px-2.5 py-1 rounded-lg cursor-pointer inline-flex items-center gap-1.5" data-prep-job>
+                    <span class="ico-box" v-html="ico((prepDraftOf(row) && prepDraftOf(row).draft) ? 'pencil' : 'plus', 'w-3.5 h-3.5')"></span>
+                    <span>{{ (prepDraftOf(row) && prepDraftOf(row).draft) ? t('prep_job_continue') : t('prep_job_create') }}</span>
+                  </button>
+                  <div v-if="prepDraftOf(row) && prepDraftOf(row).queued" class="text-[11px] text-emerald-300 mt-1">{{ t('prep_job_queued_n', prepDraftOf(row).queued) }}</div>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -1281,6 +1299,13 @@ Core UI Architecture:
             </div>
             <div v-if="prepLive(row)" class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
             <div v-if="row.status === 'error'" class="text-[11px] text-rose-300 break-words">{{ prepErrText(row) }}</div>
+            <div v-if="row.status === 'ready'" class="flex items-center gap-2 pt-1" @click.stop>
+              <button type="button" @click="edOpenDraft(row)" class="bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-black px-3 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5">
+                <span class="ico-box" v-html="ico((prepDraftOf(row) && prepDraftOf(row).draft) ? 'pencil' : 'plus', 'w-3.5 h-3.5')"></span>
+                <span>{{ (prepDraftOf(row) && prepDraftOf(row).draft) ? t('prep_job_continue') : t('prep_job_create') }}</span>
+              </button>
+              <span v-if="prepDraftOf(row) && prepDraftOf(row).queued" class="text-[11px] text-emerald-300">{{ t('prep_job_queued_n', prepDraftOf(row).queued) }}</span>
+            </div>
           </div>
         </div>
       </section>
@@ -2496,6 +2521,14 @@ Core UI Architecture:
               </div>
             </button>
 
+            <button type="button" role="switch" :aria-checked="state.settings.write_encoding_tags !== false" @click="state.settings.write_encoding_tags = (state.settings.write_encoding_tags === false); saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer" data-set-enctags>
+              <div :class="state.settings.write_encoding_tags !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="state.settings.write_encoding_tags !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('set_enctags_title') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_enctags_desc') }}</div>
+              </div>
+            </button>
+
             <button type="button" role="switch" :aria-checked="Boolean(state.settings.lpcm_passthru)" @click="state.settings.lpcm_passthru = !state.settings.lpcm_passthru; saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer">
               <div :class="state.settings.lpcm_passthru ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="state.settings.lpcm_passthru ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
               <div>
@@ -2585,6 +2618,29 @@ Core UI Architecture:
                   <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_burn_separate_desc') }}</div>
                 </button>
               </div>
+            </div>
+
+            <!-- Nové úlohy (2.16.0-dev.3): výchozí preset pro filmy a prokládaný zdroj (totéž je v okně Presety) -->
+            <div class="pt-4 border-t border-slate-800 space-y-3" data-set-prep>
+              <div class="text-sm font-bold text-slate-100 flex items-center gap-2 flex-wrap"><span class="ico-box text-sky-400" v-html="ico('film', 'w-4 h-4')"></span><span>{{ t('set_prep_title') }}</span><span class="hb-beta">BETA</span></div>
+              <div>
+                <div class="text-xs font-bold text-slate-200">{{ t('pp_default_title') }}</div>
+                <select name="set_prep_default_preset" :aria-label="t('pp_default_title')" v-model="ppDefaultSel" class="w-full hb-field font-bold mt-1">
+                  <option value="auto">{{ t('pp_default_auto') }}</option>
+                  <option value="manual">{{ t('pp_default_manual') }}</option>
+                  <optgroup v-for="g in edPresetGroups" :key="'sg' + g.label" :label="g.label">
+                    <option v-for="p in g.items" :key="'sp' + p.key" :value="p.key">{{ p.name }}</option>
+                  </optgroup>
+                </select>
+                <div class="text-xs text-slate-400 mt-1">{{ t('pp_default_tip') }}</div>
+              </div>
+              <button type="button" role="switch" :aria-checked="presets.interlaceAuto" @click="ppSetInterlace(!presets.interlaceAuto)" class="w-full text-left flex items-start gap-3 cursor-pointer">
+                <div :class="presets.interlaceAuto ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="presets.interlaceAuto ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                <div>
+                  <div class="text-sm font-bold text-slate-100">{{ t('pp_interlace_title') }}</div>
+                  <div class="text-xs text-slate-400 mt-0.5">{{ t('pp_interlace_desc') }}</div>
+                </div>
+              </button>
             </div>
 
             <!-- Kodéry grafiky (2.14): předvolby HandBrake → Preferences → Video, které se do exportované fronty neukládají -->
@@ -4490,6 +4546,732 @@ Core UI Architecture:
 
   <!-- MODAL: PROCHÁZET SLOŽKY (PRO VÝBĚR CESTY) -->
   <!-- NOVÉ ÚLOHY (2.16, BETA): výběr zdrojů v Inputs – soubory i složky, složka disku je jeden zdroj -->
+  <!-- EDITOR ÚLOHY (2.16.0-dev.3): nová úloha ze zdroje (Nové úlohy) i čekající úloha ve frontě. Záložky a pojmy jako
+       HandBrake GUI; každou změnu přepočítá Manager (rozměry, stopy, kodéry) a ukáže výsledný příkaz HandBrakeCLI. -->
+  <div v-if="ed.open" v-cloak role="dialog" aria-modal="true" class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4" data-ed>
+    <div class="hb-card w-full max-w-6xl max-h-[95vh] lg:h-[90vh] flex flex-col text-xs relative">
+      <div class="flex items-start justify-between gap-3 border-b border-slate-800 px-4 pt-4 pb-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="ico-box text-sky-400" v-html="ico(ed.mode === 'job' ? 'pencil' : 'film', 'w-5 h-5')"></span>
+            <h3 class="text-base font-bold text-white truncate max-w-[60vw]">{{ ed.mode === 'job' ? t('ed_head_job', ed.id) : t('ed_head_new') }}</h3>
+            <span class="bg-amber-400/15 text-amber-300 border border-amber-500/60 text-[10px] font-black px-1.5 py-0.5 rounded">BETA</span>
+            <span v-if="ed.busy || ed.inflight" class="text-[11px] text-sky-300 font-mono">{{ t('ed_recalc') }}</span>
+          </div>
+          <div v-if="ed.m" class="text-[11px] font-mono text-slate-500 truncate mt-0.5" :title="(ed.m.item && ed.m.item.Task && ed.m.item.Task.Source) || ''">
+            {{ ed.m.source ? ed.m.source.rel : ((ed.m.job && ed.m.job.name) || '') }}
+          </div>
+        </div>
+        <button type="button" @click="edClose()" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1 shrink-0">✕</button>
+      </div>
+
+      <div v-if="ed.loading" class="p-10 text-center text-slate-400 space-y-2">
+        <div class="text-sm font-bold text-slate-200">{{ t('ed_loading') }}</div>
+        <div class="text-[11px]">{{ t('ed_loading_tip') }}</div>
+      </div>
+      <div v-else-if="ed.error" class="p-8 text-center space-y-3">
+        <div class="text-rose-300 font-bold text-sm">{{ ed.error }}</div>
+        <button type="button" @click="edClose()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('prep_close_btn') }}</button>
+      </div>
+      <template v-else-if="ed.task">
+        <!-- titul, úhel, rozsah a preset -->
+        <div class="px-4 pt-3 pb-2 grid grid-cols-1 lg:grid-cols-2 gap-3 border-b border-slate-800/70">
+          <div class="space-y-2 min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="text-slate-400 font-bold w-16 shrink-0">{{ t('ed_lbl_title') }}</label>
+              <select v-if="ed.mode === 'draft' && (ed.m.titles || []).length > 1" name="ed_title" :aria-label="t('ed_lbl_title')" :value="ed.m.title" @change="edSetTitle($event.target.value)" :disabled="ed.busy" class="hb-field font-mono flex-1 min-w-0">
+                <option v-for="tt in ed.m.titles" :key="'tt' + tt.title" :value="tt.title">{{ edTitleLabel(tt) }}</option>
+              </select>
+              <span v-else class="font-mono text-slate-200">{{ t('ed_title_no', ed.task.Title) }} · {{ prepFmtDur(edDurationS) }}<template v-if="edSti.Type === 1 && ed.m.titles && ed.m.titles.length === 1 && ed.m.titles[0].playlist"> · {{ ed.m.titles[0].playlist }}</template></span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="text-slate-400 font-bold w-16 shrink-0">{{ t('ed_lbl_range') }}</label>
+              <select name="ed_range_mode" :aria-label="t('ed_lbl_range')" :value="ed.task.PointToPointMode" @change="edSetRangeMode($event.target.value)" class="hb-field">
+                <option :value="0">{{ t('ed_range_chapters') }}</option>
+                <option :value="1">{{ t('ed_range_seconds') }}</option>
+                <option :value="2">{{ t('ed_range_frames') }}</option>
+              </select>
+              <template v-if="Number(ed.task.PointToPointMode) === 0">
+                <select name="ed_range_start" :aria-label="t('ed_range_from')" v-model.number="ed.task.StartPoint" @change="edChanged('')" class="hb-field font-mono">
+                  <option v-for="n in edRangeMax()" :key="'cs' + n" :value="n">{{ n }}</option>
+                </select>
+                <span class="text-slate-500">–</span>
+                <select name="ed_range_end" :aria-label="t('ed_range_to')" v-model.number="ed.task.EndPoint" @change="edChanged('')" class="hb-field font-mono">
+                  <option v-for="n in edRangeMax()" :key="'ce' + n" :value="n" :disabled="n < ed.task.StartPoint">{{ n }}</option>
+                </select>
+              </template>
+              <template v-else>
+                <input type="number" min="0" name="ed_range_start_n" :aria-label="t('ed_range_from')" v-model.number="ed.task.StartPoint" @change="edChanged('')" class="hb-field font-mono w-28">
+                <span class="text-slate-500">–</span>
+                <input type="number" min="1" name="ed_range_end_n" :aria-label="t('ed_range_to')" v-model.number="ed.task.EndPoint" @change="edChanged('')" class="hb-field font-mono w-28">
+              </template>
+              <template v-if="Number(edSti.AngleCount || 1) > 1">
+                <label class="text-slate-400 font-bold ml-2">{{ t('ed_lbl_angle') }}</label>
+                <select name="ed_angle" :aria-label="t('ed_lbl_angle')" v-model.number="ed.task.Angle" @change="edChanged('')" class="hb-field font-mono">
+                  <option v-for="n in Number(edSti.AngleCount)" :key="'an' + n" :value="n">{{ n }}</option>
+                </select>
+              </template>
+            </div>
+          </div>
+          <div class="space-y-1.5 min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="text-slate-400 font-bold w-16 shrink-0">{{ t('ed_lbl_preset') }}</label>
+              <select name="ed_preset" :aria-label="t('ed_lbl_preset')" v-model="edPresetSel" :disabled="ed.busy" class="hb-field font-bold flex-1 min-w-0">
+                <option v-if="!ed.presetKey" value="">{{ t('ed_preset_choose') }}</option>
+                <optgroup v-for="g in edPresetGroups" :key="'pg' + g.label" :label="g.label">
+                  <option v-for="p in g.items" :key="p.key" :value="p.key">{{ edPresetLabel(p) }}</option>
+                </optgroup>
+              </select>
+              <span v-if="ed.m.modified && ed.m.modified.length" :title="ed.m.modified.join(', ')" class="bg-amber-950/70 border border-amber-600/70 text-amber-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ t('ed_modified') }}</span>
+              <button v-if="!isMobileSettings" type="button" @click="edOpenSavePreset()" :title="t('ed_preset_save_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5">
+                <span class="ico-box" v-html="ico('save', 'w-3.5 h-3.5')"></span><span>{{ t('ed_preset_save_btn') }}</span>
+              </button>
+            </div>
+            <div v-if="ppDesc(ed.m.preset)" class="text-[11px] text-slate-400 leading-snug pl-0 sm:pl-[4.5rem]">{{ ppDesc(ed.m.preset) }}</div>
+            <div v-if="ed.mode === 'draft' && ed.m.default && ed.m.default.verify && ed.presetKey === ed.m.default.key" class="text-[11px] text-amber-300 pl-0 sm:pl-[4.5rem]">⚠ {{ t('ed_default_verify', ed.m.default.year) }}</div>
+            <div v-if="ed.mode === 'draft' && !ed.presetKey" class="text-[11px] text-amber-300 pl-0 sm:pl-[4.5rem]">{{ t('ed_preset_manual_tip') }}</div>
+          </div>
+        </div>
+
+        <!-- záložky (počítač); na mobilu jen přehled a odeslání -->
+        <div v-if="!isMobileSettings" class="flex gap-1 px-4 pt-2 border-b border-slate-800 overflow-x-auto" role="tablist">
+          <button v-for="tb in edTabs" :key="'tab' + tb.id" type="button" role="tab" :aria-selected="ed.tab === tb.id" @click="ed.tab = tb.id"
+                  :class="ed.tab === tb.id ? 'text-white border-sky-500 bg-slate-800/60' : 'text-slate-400 border-transparent hover:text-slate-200'"
+                  class="px-3 py-2 font-bold border-b-2 rounded-t-lg cursor-pointer whitespace-nowrap">
+            {{ tb.label }}<span v-if="tb.count != null" class="ml-1 text-[10px] font-mono text-slate-500">{{ tb.count }}</span>
+          </button>
+        </div>
+
+        <div class="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-h-[16rem]">
+          <!-- MOBIL: přehled -->
+          <template v-if="isMobileSettings">
+            <div class="hb-well p-3 space-y-1.5">
+              <div class="font-bold text-slate-200">{{ t('ed_sum_output') }}</div>
+              <div class="text-slate-300 font-mono">{{ edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY) }}</div>
+              <div class="text-slate-300">{{ (ed.task.VideoEncoder && ed.task.VideoEncoder.DisplayName) || '' }} · {{ edIsCq ? (edQuality.name + ' ' + ed.task.Quality) : (ed.task.VideoBitrate + ' kb/s') }}</div>
+            </div>
+            <div class="hb-well p-3 space-y-1">
+              <div class="font-bold text-slate-200">{{ t('ed_tab_audio') }}</div>
+              <div v-for="(a, i) in ed.task.AudioTracks" :key="'ma' + i" class="text-slate-300 truncate">{{ i + 1 }}. {{ edAudioSrcLabel(a.ScannedTrack) }} → {{ a.Encoder && a.Encoder.DisplayName }}</div>
+              <div v-if="!ed.task.AudioTracks.length" class="text-slate-500">{{ t('prep_none') }}</div>
+            </div>
+            <div class="hb-well p-3 space-y-1">
+              <div class="font-bold text-slate-200">{{ t('ed_tab_subtitles') }}</div>
+              <div v-for="(s, i) in ed.task.SubtitleTracks" :key="'ms' + i" class="text-slate-300 truncate">{{ i + 1 }}. {{ edSubLabel(s) }}<template v-if="s.Forced"> · {{ t('ed_sub_forced') }}</template><template v-if="s.Burned"> · {{ t('ed_sub_burn') }}</template></div>
+              <div v-if="!ed.task.SubtitleTracks.length" class="text-slate-500">{{ t('prep_none') }}</div>
+            </div>
+            <div class="text-[11px] text-slate-500">{{ t('ed_mobile_tip') }}</div>
+          </template>
+
+          <template v-else>
+            <!-- SOUHRN -->
+            <div v-if="ed.tab === 'summary'" class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div class="hb-well p-3 space-y-2.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-28">{{ t('ed_lbl_format') }}</label>
+                  <select name="ed_format" :aria-label="t('ed_lbl_format')" :value="ed.task.OutputFormat" @change="ed.task.OutputFormat = Number($event.target.value); edChanged('')" class="hb-field font-bold">
+                    <option v-for="c in (edOpts ? edOpts.containers : [])" :key="'ct' + c.id" :value="c.id">{{ c.name }}</option>
+                  </select>
+                </div>
+                <label class="flex items-center gap-2 cursor-pointer" :class="Number(ed.task.OutputFormat) !== 0 ? 'opacity-50' : ''"><input type="checkbox" v-model="ed.task.Optimize" @change="edChanged('')" :disabled="Number(ed.task.OutputFormat) !== 0" class="accent-sky-500"> {{ t('ed_web_optimized') }}</label>
+                <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.AlignAVStart" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_align_av') }}</label>
+                <label class="flex items-center gap-2 cursor-pointer" :class="Number(ed.task.OutputFormat) !== 0 ? 'opacity-50' : ''"><input type="checkbox" v-model="ed.task.IPod5GSupport" @change="edChanged('')" :disabled="Number(ed.task.OutputFormat) !== 0" class="accent-sky-500"> {{ t('ed_ipod') }}</label>
+                <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.PassthruMetadataEnabled" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_meta_passthru') }}</label>
+              </div>
+              <div class="hb-well p-3 space-y-1.5">
+                <div class="font-bold text-slate-200">{{ t('ed_sum_source') }}</div>
+                <div class="text-slate-300 font-mono">{{ (edSti.Resolution || {}).Width }}×{{ (edSti.Resolution || {}).Height }} · {{ Number(edSti.Fps || 0).toFixed(3) }} fps · {{ prepFmtDur(edDurationS) }}</div>
+                <div class="text-slate-400">{{ (edSti.ColorInformation || {}).BitDepth || 8 }}-bit<template v-if="(edSti.ColorInformation || {}).HDR"> · HDR</template><template v-if="(edSti.ColorInformation || {}).DBV"> · Dolby Vision</template><template v-if="(edSti.ColorInformation || {}).HDR10plus"> · HDR10+</template></div>
+                <div class="font-bold text-slate-200 pt-1.5">{{ t('ed_sum_output') }}</div>
+                <div class="text-slate-300 font-mono">{{ edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY) }}</div>
+                <div class="text-slate-300">{{ (ed.task.VideoEncoder && ed.task.VideoEncoder.DisplayName) || '' }} · {{ edIsCq ? (edQuality.name + ' ' + ed.task.Quality) : (ed.task.VideoBitrate + ' kb/s') }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></div>
+                <div class="text-slate-400">{{ t('ed_sum_tracks', (ed.task.AudioTracks || []).length, (ed.task.SubtitleTracks || []).length) }}<template v-if="ed.task.IncludeChapterMarkers"> · {{ t('ed_sum_chapters') }}</template></div>
+              </div>
+            </div>
+
+            <!-- ROZMĚRY -->
+            <div v-if="ed.tab === 'dimensions'" class="space-y-3">
+              <div v-if="edAnamWarn" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg">⚠ {{ t('ed_anam_warn') }}</div>
+              <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                <div class="hb-well p-3 space-y-2">
+                  <div class="font-bold text-slate-200">{{ t('ed_dim_rotate_crop') }}</div>
+                  <div class="flex items-center gap-2">
+                    <label class="text-slate-400 w-24">{{ t('ed_dim_rotate') }}</label>
+                    <select name="ed_rotate" :aria-label="t('ed_dim_rotate')" v-model.number="ed.task.Rotation" @change="edChanged('width')" class="hb-field">
+                      <option :value="0">0°</option><option :value="90">90°</option><option :value="180">180°</option><option :value="270">270°</option>
+                    </select>
+                    <label class="flex items-center gap-1.5 cursor-pointer ml-1"><input type="checkbox" v-model="ed.task.FlipVideo" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_dim_flip') }}</label>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <label class="text-slate-400 w-24">{{ t('ed_dim_crop') }}</label>
+                    <select name="ed_crop_mode" :aria-label="t('ed_dim_crop')" :value="ed.task.Cropping.CropMode" @change="edSetCropMode($event.target.value)" class="hb-field">
+                      <option :value="0">{{ t('ed_crop_auto') }}</option><option :value="1">{{ t('ed_crop_loose') }}</option>
+                      <option :value="2">{{ t('ed_crop_none') }}</option><option :value="3">{{ t('ed_crop_custom') }}</option>
+                    </select>
+                  </div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <label v-for="side in ['Top', 'Bottom', 'Left', 'Right']" :key="'cr' + side" class="flex items-center gap-1.5">
+                      <span class="text-slate-500 w-12">{{ t('ed_side_' + side.toLowerCase()) }}</span>
+                      <input type="number" min="0" :name="'ed_crop_' + side" :aria-label="t('ed_side_' + side.toLowerCase())" v-model.number="ed.task.Cropping[side]" @change="edChanged('width')" :disabled="Number(ed.task.Cropping.CropMode) !== 3" class="hb-field font-mono w-20 disabled:opacity-50">
+                    </label>
+                  </div>
+                </div>
+                <div class="hb-well p-3 space-y-2">
+                  <div class="font-bold text-slate-200">{{ t('ed_dim_res_scale') }}</div>
+                  <div class="flex items-center gap-2">
+                    <label class="text-slate-400 w-28">{{ t('ed_dim_res_limit') }}</label>
+                    <select name="ed_res_limit" :aria-label="t('ed_dim_res_limit')" :value="edResLimit()" @change="edSetResLimit($event.target.value)" class="hb-field">
+                      <option value="none">{{ t('ed_res_none') }}</option>
+                      <option v-for="r in edResLimits" :key="'rl' + r.key" :value="r.key">{{ r.label }}</option>
+                      <option value="custom">{{ t('ed_res_custom') }}</option>
+                    </select>
+                  </div>
+                  <div v-if="edResLimit() === 'custom'" class="flex items-center gap-2">
+                    <label class="text-slate-400 w-28">{{ t('ed_dim_max') }}</label>
+                    <input type="number" min="32" name="ed_max_w" :aria-label="t('ed_dim_max_w')" v-model.number="ed.task.MaxWidth" @change="edChanged('width')" class="hb-field font-mono w-20">
+                    <span class="text-slate-500">×</span>
+                    <input type="number" min="32" name="ed_max_h" :aria-label="t('ed_dim_max_h')" v-model.number="ed.task.MaxHeight" @change="edChanged('height')" class="hb-field font-mono w-20">
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <label class="text-slate-400 w-28">{{ t('ed_dim_anamorphic') }}</label>
+                    <select name="ed_anamorphic" :aria-label="t('ed_dim_anamorphic')" v-model.number="ed.task.Anamorphic" @change="edChanged('width')" class="hb-field">
+                      <option :value="0">{{ t('ed_anam_none') }}</option><option :value="4">{{ t('ed_anam_auto') }}</option>
+                      <option v-if="Number(ed.task.Anamorphic) === 2" :value="2">{{ t('ed_anam_loose') }}</option>
+                      <option :value="3">{{ t('ed_anam_custom') }}</option>
+                    </select>
+                  </div>
+                  <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.OptimalSize" @change="edChanged('width')" class="accent-sky-500"> {{ t('ed_dim_optimal') }}</label>
+                  <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.AllowUpscaling" @change="edChanged('width')" class="accent-sky-500"> {{ t('ed_dim_upscale') }}</label>
+                  <div class="flex items-center gap-2">
+                    <label class="text-slate-400 w-28">{{ t('ed_dim_size') }}</label>
+                    <input type="number" min="32" step="2" name="ed_width" :aria-label="t('ed_dim_width')" v-model.number="ed.task.Width" @change="edChanged('width')" :disabled="ed.task.OptimalSize" class="hb-field font-mono w-20 disabled:opacity-50">
+                    <span class="text-slate-500">×</span>
+                    <input type="number" min="32" step="2" name="ed_height" :aria-label="t('ed_dim_height')" v-model.number="ed.task.Height" @change="edChanged('height')" :disabled="ed.task.OptimalSize" class="hb-field font-mono w-20 disabled:opacity-50">
+                  </div>
+                  <template v-if="Number(ed.task.Anamorphic) === 3">
+                    <div class="flex items-center gap-2">
+                      <label class="text-slate-400 w-28">{{ t('ed_dim_display_w') }}</label>
+                      <input type="number" min="32" name="ed_disp_w" :aria-label="t('ed_dim_display_w')" v-model.number="ed.task.DisplayWidth" @change="edChanged('display_width')" class="hb-field font-mono w-20">
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <label class="text-slate-400 w-28">{{ t('ed_dim_par') }}</label>
+                      <input type="number" min="1" name="ed_par_x" :aria-label="t('ed_dim_par')" v-model.number="ed.task.PixelAspectX" @change="edChanged('par')" class="hb-field font-mono w-16">
+                      <span class="text-slate-500">:</span>
+                      <input type="number" min="1" name="ed_par_y" :aria-label="t('ed_dim_par')" v-model.number="ed.task.PixelAspectY" @change="edChanged('par')" class="hb-field font-mono w-16">
+                    </div>
+                    <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.KeepDisplayAspect" @change="edChanged('width')" class="accent-sky-500"> {{ t('ed_dim_keep_ar') }}</label>
+                  </template>
+                </div>
+                <div class="hb-well p-3 space-y-2">
+                  <div class="font-bold text-slate-200">{{ t('ed_dim_borders') }}</div>
+                  <div class="flex items-center gap-2">
+                    <label class="text-slate-400 w-20">{{ t('ed_dim_fill') }}</label>
+                    <select name="ed_pad_mode" :aria-label="t('ed_dim_fill')" :value="(ed.task.Padding || {}).Mode || 0" @change="edSetPadMode($event.target.value)" class="hb-field">
+                      <option v-for="pm in edPadModes" :key="'pm' + pm.v" :value="pm.v" :disabled="pm.disabled">{{ pm.label }}</option>
+                    </select>
+                  </div>
+                  <template v-if="ed.task.Padding && Number(ed.task.Padding.Mode) !== 0">
+                    <div class="grid grid-cols-2 gap-2">
+                      <label v-for="pf in [['Y', 'top'], ['Bottom', 'bottom'], ['X', 'left'], ['Right', 'right']]" :key="'pd' + pf[0]" class="flex items-center gap-1.5">
+                        <span class="text-slate-500 w-12">{{ t('ed_side_' + pf[1]) }}</span>
+                        <input type="number" min="0" :name="'ed_pad_' + pf[1]" :aria-label="t('ed_side_' + pf[1])" v-model.number="ed.task.Padding[pf[0]]" @change="edChanged('pad')" :disabled="Number(ed.task.Padding.Mode) !== 4" class="hb-field font-mono w-20 disabled:opacity-50">
+                      </label>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <label class="text-slate-400 w-20">{{ t('ed_dim_pad_color') }}</label>
+                      <select name="ed_pad_color" :aria-label="t('ed_dim_pad_color')" v-model="ed.task.Padding.Color" @change="edChanged('pad')" class="hb-field">
+                        <option value="black">{{ t('ed_color_black') }}</option><option value="white">{{ t('ed_color_white') }}</option><option value="gray">{{ t('ed_color_gray') }}</option>
+                      </select>
+                    </div>
+                  </template>
+                  <div class="font-bold text-slate-200 pt-2">{{ t('ed_dim_result') }}</div>
+                  <div class="text-slate-400">{{ t('ed_dim_source') }}: <span class="font-mono text-slate-200">{{ (edSti.Resolution || {}).Width }}×{{ (edSti.Resolution || {}).Height }}</span></div>
+                  <div class="text-slate-400">{{ t('ed_dim_output') }}: <span class="font-mono text-slate-100 font-bold">{{ edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY) }}</span></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- FILTRY -->
+            <div v-if="ed.tab === 'filters'" class="space-y-3">
+              <div v-if="edInterlaced && !Number(ed.task.DeinterlaceFilter)" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2">
+                <span>⚠ {{ t('ed_interlace_rec') }}</span>
+                <button type="button" @click="edInterlaceFix()" class="bg-amber-600 hover:bg-amber-500 text-white font-bold px-2.5 py-1 rounded-lg cursor-pointer">{{ t('ed_interlace_fix_btn') }}</button>
+              </div>
+              <div class="hb-well p-3 grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-2.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_detelecine') }}</label>
+                  <select name="ed_detel" :aria-label="t('ed_flt_detelecine')" v-model.number="ed.task.Detelecine" @change="edChanged('')" class="hb-field">
+                    <option :value="0">{{ t('ed_off') }}</option><option :value="2">{{ t('ed_default') }}</option><option :value="1">{{ t('ed_custom') }}</option>
+                  </select>
+                  <input v-if="Number(ed.task.Detelecine) === 1" type="text" name="ed_detel_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomDetelecine" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_comb') }}</label>
+                  <select name="ed_comb" :aria-label="t('ed_flt_comb')" v-model.number="ed.task.CombDetect" @change="edChanged('')" class="hb-field">
+                    <option :value="0">{{ t('ed_off') }}</option><option :value="2">{{ t('ed_default') }}</option><option :value="3">{{ t('ed_comb_less') }}</option>
+                    <option :value="4">{{ t('ed_comb_fast') }}</option><option :value="1">{{ t('ed_custom') }}</option>
+                  </select>
+                  <input v-if="Number(ed.task.CombDetect) === 1" type="text" name="ed_comb_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomCombDetect" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_deint') }}</label>
+                  <select name="ed_deint" :aria-label="t('ed_flt_deint')" :value="ed.task.DeinterlaceFilter" @change="edSetDeint($event.target.value)" class="hb-field">
+                    <option :value="0">{{ t('ed_off') }}</option><option :value="1">Yadif</option><option :value="2">Decomb</option><option :value="3">Bwdif</option>
+                  </select>
+                  <select v-if="Number(ed.task.DeinterlaceFilter)" name="ed_deint_preset" :aria-label="t('ed_flt_preset')" :value="edFilterKey(ed.task.DeinterlacePreset, 'ShortName')" @change="edSetFilterObj('DeinterlacePreset', $event.target.value, 'ShortName')" class="hb-field">
+                    <option v-for="f in edFilterList(['', 'yadif', 'decomb', 'bwdif'][Number(ed.task.DeinterlaceFilter)])" :key="'di' + f.key" :value="f.key">{{ f.name }}</option>
+                  </select>
+                  <input v-if="Number(ed.task.DeinterlaceFilter) && edFilterKey(ed.task.DeinterlacePreset, 'ShortName') === 'custom'" type="text" name="ed_deint_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomDeinterlaceSettings" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_denoise') }}</label>
+                  <select name="ed_denoise" :aria-label="t('ed_flt_denoise')" :value="ed.task.Denoise" @change="edSetDenoise($event.target.value)" class="hb-field">
+                    <option :value="0">{{ t('ed_off') }}</option><option :value="2">NLMeans</option><option :value="1">HQDN3D</option>
+                  </select>
+                  <select v-if="Number(ed.task.Denoise)" name="ed_denoise_preset" :aria-label="t('ed_flt_preset')" :value="edFilterKey(ed.task.DenoisePreset, 'ShortName')" @change="edSetFilterObj('DenoisePreset', $event.target.value, 'ShortName')" class="hb-field">
+                    <option v-for="f in edFilterList(Number(ed.task.Denoise) === 2 ? 'nlmeans' : 'hqdn3d')" :key="'dn' + f.key" :value="f.key">{{ f.name }}</option>
+                  </select>
+                  <select v-if="Number(ed.task.Denoise) === 2" name="ed_denoise_tune" :aria-label="t('ed_flt_tune')" :value="edFilterKey(ed.task.DenoiseTune, 'ShortName')" @change="edSetFilterObj('DenoiseTune', $event.target.value, 'ShortName')" class="hb-field">
+                    <option v-for="f in edFilterList('nlmeans_tune')" :key="'dt' + f.key" :value="f.key">{{ f.name }}</option>
+                  </select>
+                  <input v-if="Number(ed.task.Denoise) && edFilterKey(ed.task.DenoisePreset, 'ShortName') === 'custom'" type="text" name="ed_denoise_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomDenoise" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_chroma') }}</label>
+                  <select name="ed_chroma" :aria-label="t('ed_flt_chroma')" :value="edFilterKey(ed.task.ChromaSmooth)" @change="edSetFilterObj('ChromaSmooth', $event.target.value)" class="hb-field">
+                    <option v-for="f in edFilterList('chroma_smooth')" :key="'cs' + f.key" :value="f.key">{{ f.key === 'off' ? t('ed_off') : f.name }}</option>
+                  </select>
+                  <select v-if="edFilterKey(ed.task.ChromaSmooth) !== 'off' && edFilterKey(ed.task.ChromaSmooth) !== 'custom'" name="ed_chroma_tune" :aria-label="t('ed_flt_tune')" :value="edFilterKey(ed.task.ChromaSmoothTune)" @change="edSetFilterObj('ChromaSmoothTune', $event.target.value)" class="hb-field">
+                    <option v-for="f in edFilterList('chroma_smooth_tune')" :key="'ct' + f.key" :value="f.key">{{ f.name }}</option>
+                  </select>
+                  <input v-if="edFilterKey(ed.task.ChromaSmooth) === 'custom'" type="text" name="ed_chroma_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomChromaSmooth" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_sharpen') }}</label>
+                  <select name="ed_sharpen" :aria-label="t('ed_flt_sharpen')" :value="ed.task.Sharpen" @change="edSetSharpen($event.target.value)" class="hb-field">
+                    <option :value="0">{{ t('ed_off') }}</option><option :value="1">Unsharp</option><option :value="2">Lapsharp</option>
+                  </select>
+                  <select v-if="Number(ed.task.Sharpen)" name="ed_sharpen_preset" :aria-label="t('ed_flt_preset')" :value="edFilterKey(ed.task.SharpenPreset)" @change="edSetFilterObj('SharpenPreset', $event.target.value)" class="hb-field">
+                    <option v-for="f in edFilterList(Number(ed.task.Sharpen) === 2 ? 'lapsharp' : 'unsharp')" :key="'sp' + f.key" :value="f.key">{{ f.name }}</option>
+                  </select>
+                  <select v-if="Number(ed.task.Sharpen) && edFilterKey(ed.task.SharpenPreset) !== 'custom'" name="ed_sharpen_tune" :aria-label="t('ed_flt_tune')" :value="edFilterKey(ed.task.SharpenTune)" @change="edSetFilterObj('SharpenTune', $event.target.value)" class="hb-field">
+                    <option v-for="f in edFilterList(Number(ed.task.Sharpen) === 2 ? 'lapsharp_tune' : 'unsharp_tune')" :key="'st' + f.key" :value="f.key">{{ f.name }}</option>
+                  </select>
+                  <input v-if="Number(ed.task.Sharpen) && edFilterKey(ed.task.SharpenPreset) === 'custom'" type="text" name="ed_sharpen_custom" :aria-label="t('ed_custom')" v-model="ed.task.SharpenCustom" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_deblock') }}</label>
+                  <select name="ed_deblock" :aria-label="t('ed_flt_deblock')" :value="edFilterKey(ed.task.DeblockPreset)" @change="edSetFilterObj('DeblockPreset', $event.target.value)" class="hb-field">
+                    <option v-for="f in edFilterList('deblock')" :key="'db' + f.key" :value="f.key">{{ f.key === 'off' ? t('ed_off') : f.name }}</option>
+                  </select>
+                  <select v-if="edFilterKey(ed.task.DeblockPreset) !== 'off' && edFilterKey(ed.task.DeblockPreset) !== 'custom'" name="ed_deblock_tune" :aria-label="t('ed_flt_tune')" :value="edFilterKey(ed.task.DeblockTune)" @change="edSetFilterObj('DeblockTune', $event.target.value)" class="hb-field">
+                    <option v-for="f in edFilterList('deblock_tune')" :key="'dbt' + f.key" :value="f.key">{{ f.name }}</option>
+                  </select>
+                  <input v-if="edFilterKey(ed.task.DeblockPreset) === 'custom'" type="text" name="ed_deblock_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomDeblock" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_colourspace') }}</label>
+                  <select name="ed_colourspace" :aria-label="t('ed_flt_colourspace')" :value="edFilterKey(ed.task.Colourspace)" @change="edSetFilterObj('Colourspace', $event.target.value)" class="hb-field">
+                    <option v-for="f in edFilterList('colorspace')" :key="'csp' + f.key" :value="f.key">{{ f.key === 'off' ? t('ed_off') : f.name }}</option>
+                  </select>
+                  <input v-if="edFilterKey(ed.task.Colourspace) === 'custom'" type="text" name="ed_colourspace_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomColourspace" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.Grayscale" @change="edChanged('')" class="accent-sky-500"> <span class="font-bold text-slate-400">{{ t('ed_flt_grayscale') }}</span></label>
+              </div>
+            </div>
+
+            <!-- VIDEO -->
+            <div v-if="ed.tab === 'video'" class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div class="hb-well p-3 space-y-2.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-32">{{ t('ed_vid_encoder') }}</label>
+                  <select name="ed_venc" :aria-label="t('ed_vid_encoder')" :value="ed.task.VideoEncoder && ed.task.VideoEncoder.ShortName" @change="edSetVideoEncoder($event.target.value)" class="hb-field font-bold flex-1 min-w-0">
+                    <option v-for="v in (edOpts ? edOpts.video : [])" :key="'ve' + v.id" :value="v.id">{{ v.name }}<template v-if="v.hw"> – {{ v.workers && v.workers.length ? t('ed_enc_gpu_n', v.workers.length) : t('ed_enc_gpu_none') }}</template></option>
+                  </select>
+                </div>
+                <div v-if="edEncInfo && edEncInfo.hw" class="text-[11px]" :class="(edEncInfo.workers || []).length ? 'text-emerald-300' : 'text-amber-300'">{{ edEncWorkersText(edEncInfo) }}</div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-32">{{ t('ed_vid_fps') }}</label>
+                  <select name="ed_fps" :aria-label="t('ed_vid_fps')" :value="edFps()" @change="edSetFps($event.target.value)" class="hb-field font-mono">
+                    <option value="auto">{{ t('ed_fps_same') }}</option>
+                    <option v-for="f in edFpsList" :key="'fps' + f" :value="String(f)">{{ f }}</option>
+                  </select>
+                </div>
+                <div class="flex flex-wrap items-center gap-3 pl-0 sm:pl-[8.5rem]">
+                  <label class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_fpsmode" :value="0" v-model.number="ed.task.FramerateMode" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_fps_cfr') }}</label>
+                  <label v-if="edFps() !== 'auto'" class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_fpsmode" :value="1" v-model.number="ed.task.FramerateMode" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_fps_pfr') }}</label>
+                  <label v-else class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_fpsmode" :value="2" v-model.number="ed.task.FramerateMode" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_fps_vfr') }}</label>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-32">{{ t('ed_vid_range') }}</label>
+                  <select name="ed_colour_range" :aria-label="t('ed_vid_range')" v-model.number="ed.task.VideoColourRange" @change="edChanged('')" class="hb-field">
+                    <option :value="0">{{ t('ed_range_same') }}</option><option :value="1">{{ t('ed_range_limited') }}</option><option :value="2">{{ t('ed_range_full') }}</option>
+                  </select>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-slate-400 font-bold w-32">{{ t('ed_vid_hdr') }}</label>
+                  <select name="ed_hdr" :aria-label="t('ed_vid_hdr')" v-model.number="ed.task.PasshtruHDRDynamicMetadata" @change="edChanged('')" class="hb-field">
+                    <option :value="6">{{ t('ed_hdr_all') }}</option><option :value="2">HDR10+</option><option :value="4">Dolby Vision</option><option :value="0">{{ t('ed_off') }}</option>
+                  </select>
+                </div>
+              </div>
+              <div class="hb-well p-3 space-y-2.5">
+                <div class="font-bold text-slate-200">{{ t('ed_vid_quality') }}</div>
+                <div class="flex flex-wrap items-center gap-3">
+                  <label class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_rate" :value="2" v-model.number="ed.task.VideoEncodeRateType" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_vid_cq') }}</label>
+                  <label class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_rate" :value="1" v-model.number="ed.task.VideoEncodeRateType" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_vid_abr') }}</label>
+                </div>
+                <div v-if="edIsCq" class="flex items-center gap-2">
+                  <span class="font-mono text-slate-400 w-10">{{ edQuality.name }}</span>
+                  <input type="range" name="ed_rf_slider" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edQuality.step || 1" v-model.number="ed.task.Quality" @change="edChanged('')" class="flex-1 accent-sky-500">
+                  <input type="number" name="ed_rf" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edQuality.step || 1" v-model.number="ed.task.Quality" @change="edChanged('')" class="hb-field font-mono w-20">
+                </div>
+                <div v-else class="flex items-center gap-2">
+                  <span class="text-slate-400 w-24">{{ t('ed_vid_bitrate') }}</span>
+                  <input type="number" min="100" name="ed_vbitrate" :aria-label="t('ed_vid_bitrate')" v-model.number="ed.task.VideoBitrate" @change="edChanged('')" class="hb-field font-mono w-28">
+                  <span class="text-slate-500">kb/s</span>
+                </div>
+                <label class="flex items-center gap-2" :class="edIsCq ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'" :title="edIsCq ? t('ed_vid_multipass_cq') : ''"><input type="checkbox" v-model="ed.task.MultiPass" @change="edChanged('')" :disabled="edIsCq" class="accent-sky-500"> {{ t('ed_vid_multipass') }}</label>
+                <label class="flex items-center gap-2 pl-5" :class="(edIsCq || !ed.task.MultiPass) ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'"><input type="checkbox" v-model="ed.task.TurboAnalysisPass" @change="edChanged('')" :disabled="edIsCq || !ed.task.MultiPass" class="accent-sky-500"> {{ t('ed_vid_turbo') }}</label>
+                <div class="font-bold text-slate-200 pt-1">{{ t('ed_vid_encoder_opts') }}</div>
+                <div v-if="edEncLists.presets.length" class="flex items-center gap-2">
+                  <label class="text-slate-400 w-24">{{ t('ed_vid_preset') }}</label>
+                  <select name="ed_vpreset" :aria-label="t('ed_vid_preset')" :value="(ed.task.VideoPreset || {}).ShortName || ''" @change="edSetShort('VideoPreset', $event.target.value)" class="hb-field font-mono">
+                    <option v-for="x in edEncLists.presets" :key="'vp' + x" :value="x">{{ x }}</option>
+                  </select>
+                </div>
+                <div v-if="edEncLists.tunes.length" class="flex items-center gap-2">
+                  <label class="text-slate-400 w-24">{{ t('ed_vid_tune') }}</label>
+                  <select name="ed_vtune" :aria-label="t('ed_vid_tune')" :value="edVideoTune()" @change="edSetVideoTune($event.target.value)" class="hb-field font-mono">
+                    <option value="none">none</option>
+                    <option v-for="x in edEncLists.tunes.filter(y => y !== 'none')" :key="'vt' + x" :value="x">{{ x }}</option>
+                  </select>
+                </div>
+                <div v-if="edEncLists.profiles.length" class="flex items-center gap-2">
+                  <label class="text-slate-400 w-24">{{ t('ed_vid_profile') }}</label>
+                  <select name="ed_vprofile" :aria-label="t('ed_vid_profile')" :value="(ed.task.VideoProfile || {}).ShortName || 'auto'" @change="edSetShort('VideoProfile', $event.target.value)" class="hb-field font-mono">
+                    <option v-for="x in edEncLists.profiles" :key="'vpr' + x" :value="x">{{ x }}</option>
+                  </select>
+                </div>
+                <div v-if="edEncLists.levels.length" class="flex items-center gap-2">
+                  <label class="text-slate-400 w-24">{{ t('ed_vid_level') }}</label>
+                  <select name="ed_vlevel" :aria-label="t('ed_vid_level')" :value="(ed.task.VideoLevel || {}).ShortName || 'auto'" @change="edSetShort('VideoLevel', $event.target.value)" class="hb-field font-mono">
+                    <option v-for="x in edEncLists.levels" :key="'vl' + x" :value="x">{{ x }}</option>
+                  </select>
+                </div>
+                <div class="space-y-1">
+                  <label class="text-slate-400">{{ t('ed_vid_extra') }}</label>
+                  <input type="text" name="ed_encopts" :aria-label="t('ed_vid_extra')" v-model="ed.task.ExtraAdvancedArguments" @change="edChanged('')" spellcheck="false" class="hb-field font-mono w-full">
+                </div>
+              </div>
+            </div>
+
+            <!-- ZVUK -->
+            <div v-if="ed.tab === 'audio'" class="space-y-3">
+              <div v-if="ed.m.dts && ed.m.dts.pairs && ed.m.dts.pairs.length" :class="ed.dtsMode === 'merge' ? 'bg-violet-950/40 border-violet-600/70 text-violet-100' : 'bg-slate-900 border-slate-700 text-slate-200'" class="border px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2" data-ed-dts>
+                <span>
+                  <span class="font-bold">{{ ed.dtsMode === 'merge' ? t('ed_dts_merged') : t('ed_dts_split') }}</span>
+                  <span class="text-[11px] text-slate-400 ml-1">{{ ed.dtsMode === ed.m.dts_setting ? t('ed_dts_by_setting') : t('ed_dts_this_job') }}</span>
+                </span>
+                <button type="button" @click="edDtsToggle()" :title="t('ed_dts_save_tip', edFmtBytes(ed.m.dts.save_bytes))" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 font-bold px-2.5 py-1 rounded-lg cursor-pointer">{{ ed.dtsMode === 'merge' ? t('ed_dts_split_btn') : t('ed_dts_merge_btn') }}</button>
+              </div>
+              <div class="hb-well overflow-x-auto">
+                <table class="w-full text-[11px]">
+                  <thead class="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th class="px-2 py-1.5 text-left">#</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_source') }}</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_codec') }}</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_mixdown') }}</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_samplerate') }}</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_bitrate') }}</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_gain') }}</th>
+                      <th class="px-2 py-1.5 text-left">DRC</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_name') }}</th>
+                      <th class="px-2 py-1.5"></th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-900">
+                    <tr v-for="(a, i) in ed.task.AudioTracks" :key="'at' + i" :class="(edDtsPairOf(i) && ed.dtsMode === 'merge') ? 'opacity-60' : ''">
+                      <td class="px-2 py-1 font-mono text-slate-500">{{ i + 1 }}</td>
+                      <td class="px-2 py-1 min-w-[13rem]">
+                        <select :name="'ed_asrc' + i" :aria-label="t('ed_aud_source')" :value="a.ScannedTrack && a.ScannedTrack.TrackNumber" @change="edSetAudioSrc(a, $event.target.value)" class="hb-field w-full">
+                          <option v-for="s in (edSti.AudioTracks || [])" :key="'as' + s.TrackNumber" :value="s.TrackNumber">{{ edAudioSrcLabel(s) }}</option>
+                        </select>
+                        <div v-if="edDtsPairOf(i)" class="text-[10px] mt-0.5" :class="ed.dtsMode === 'merge' ? 'text-violet-300' : 'text-slate-500'" :title="t('ed_dts_save_tip', edFmtBytes(ed.m.dts.save_bytes))">{{ ed.dtsMode === 'merge' ? t('ed_dts_core_merged') : t('ed_dts_core') }}</div>
+                      </td>
+                      <td class="px-2 py-1">
+                        <select :name="'ed_aenc' + i" :aria-label="t('ed_aud_codec')" :value="a.Encoder && a.Encoder.ShortName" @change="edSetAudioEncoder(a, $event.target.value)" class="hb-field">
+                          <option v-for="e in edAudioEncoders()" :key="'ae' + e.ShortName" :value="e.ShortName">{{ e.DisplayName }}</option>
+                        </select>
+                      </td>
+                      <td v-if="edAudioIsPass(a)" colspan="5" class="px-2 py-1 text-slate-500" data-ed-pass>{{ t('ed_aud_passthru_note') }}</td>
+                      <template v-else>
+                        <td class="px-2 py-1">
+                          <select :name="'ed_amix' + i" :aria-label="t('ed_aud_mixdown')" v-model="a.MixDown" @change="edChanged('')" class="hb-field">
+                            <option v-for="mx in (edOpts ? edOpts.mixdowns : [])" :key="'mx' + mx.key" :value="mx.key">{{ mx.name }}</option>
+                          </select>
+                        </td>
+                        <td class="px-2 py-1">
+                          <select :name="'ed_asr' + i" :aria-label="t('ed_aud_samplerate')" v-model.number="a.SampleRate" @change="edChanged('')" class="hb-field font-mono">
+                            <option v-for="sr in (edOpts ? edOpts.samplerates : [])" :key="'sr' + sr.key" :value="sr.rate">{{ sr.rate ? sr.key : t('ed_auto') }}</option>
+                          </select>
+                        </td>
+                        <td class="px-2 py-1">
+                          <select :name="'ed_abr' + i" :aria-label="t('ed_aud_bitrate')" v-model.number="a.Bitrate" @change="edChanged('')" class="hb-field font-mono">
+                            <option v-if="!(edOpts && edOpts.bitrates.includes(Number(a.Bitrate)))" :value="Number(a.Bitrate) || 0">{{ Number(a.Bitrate) || t('ed_auto') }}</option>
+                            <option v-for="b in (edOpts ? edOpts.bitrates : [])" :key="'br' + b" :value="b">{{ b }}</option>
+                          </select>
+                        </td>
+                        <td class="px-2 py-1"><input type="number" min="-20" max="20" :name="'ed_again' + i" :aria-label="t('ed_aud_gain')" v-model.number="a.Gain" @change="edChanged('')" class="hb-field font-mono w-14"></td>
+                        <td class="px-2 py-1"><input type="number" min="0" max="4" step="0.1" :name="'ed_adrc' + i" aria-label="DRC" v-model.number="a.DRC" @change="edChanged('')" class="hb-field font-mono w-14"></td>
+                      </template>
+                      <td class="px-2 py-1"><input type="text" :name="'ed_aname' + i" :aria-label="t('ed_aud_name')" v-model="a.TrackName" @change="edChanged('')" class="hb-field w-28"></td>
+                      <td class="px-2 py-1 whitespace-nowrap">
+                        <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, -1)" :disabled="i === 0" :aria-label="t('ed_move_up')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">▲</button>
+                        <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, 1)" :disabled="i === ed.task.AudioTracks.length - 1" :aria-label="t('ed_move_down')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">▼</button>
+                        <button type="button" @click="edTrackRemove(ed.task.AudioTracks, i)" :aria-label="t('ed_remove')" class="text-rose-400 hover:text-rose-300 px-1 cursor-pointer">✕</button>
+                      </td>
+                    </tr>
+                    <tr v-if="!ed.task.AudioTracks.length"><td colspan="10" class="px-2 py-3 text-center text-slate-500">{{ t('ed_aud_none') }}</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="flex flex-wrap items-start justify-between gap-3">
+                <button type="button" @click="edAudioAdd()" :disabled="!(edSti.AudioTracks || []).length" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5 disabled:opacity-40">
+                  <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('ed_aud_add') }}</span>
+                </button>
+                <details class="hb-well p-2.5 max-w-xl">
+                  <summary class="cursor-pointer font-bold text-slate-300">{{ t('ed_aud_autopass') }}</summary>
+                  <div class="text-[11px] text-slate-500 mt-1">{{ t('ed_aud_autopass_tip') }}</div>
+                  <div class="flex flex-wrap gap-x-3 gap-y-1 mt-2">
+                    <label v-for="c in edPassthruCodecs" :key="'pt' + c" class="flex items-center gap-1 cursor-pointer font-mono"><input type="checkbox" :checked="edPassthruOn(c)" @change="edTogglePassthru(c)" class="accent-sky-500"> {{ c.replace('copy:', '') }}</label>
+                  </div>
+                  <div class="flex items-center gap-2 mt-2">
+                    <label class="text-slate-400">{{ t('ed_aud_fallback') }}</label>
+                    <select name="ed_afallback" :aria-label="t('ed_aud_fallback')" :value="(ed.task.AudioFallbackEncoder || {}).ShortName || 'ac3'" @change="ed.task.AudioFallbackEncoder = { ShortName: $event.target.value }; edChanged('')" class="hb-field">
+                      <option v-for="e in edAudioEncoders().filter(x => !x.IsPassthru)" :key="'fb' + e.ShortName" :value="e.ShortName">{{ e.DisplayName }}</option>
+                    </select>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <!-- TITULKY -->
+            <div v-if="ed.tab === 'subtitles'" class="space-y-3">
+              <div class="hb-well overflow-x-auto">
+                <table class="w-full text-[11px]">
+                  <thead class="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th class="px-2 py-1.5 text-left">#</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_sub_source') }}</th>
+                      <th class="px-2 py-1.5 text-center">{{ t('ed_sub_forced') }}</th>
+                      <th class="px-2 py-1.5 text-center">{{ t('ed_sub_burn') }}</th>
+                      <th class="px-2 py-1.5 text-center">{{ t('ed_sub_default') }}</th>
+                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_name') }}</th>
+                      <th class="px-2 py-1.5"></th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-900">
+                    <tr v-for="(s, i) in ed.task.SubtitleTracks" :key="'st' + i">
+                      <td class="px-2 py-1 font-mono text-slate-500">{{ i + 1 }}</td>
+                      <td class="px-2 py-1 text-slate-200">{{ edSubLabel(s) }}</td>
+                      <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Forced" @change="edSubFlag(s, 'Forced')" :aria-label="t('ed_sub_forced')" class="accent-sky-500 cursor-pointer"></td>
+                      <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Burned" @change="edSubFlag(s, 'Burned')" :disabled="s.CanBeBurned === false" :aria-label="t('ed_sub_burn')" class="accent-sky-500 cursor-pointer disabled:opacity-30"></td>
+                      <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Default" @change="edSubFlag(s, 'Default')" :aria-label="t('ed_sub_default')" class="accent-sky-500 cursor-pointer"></td>
+                      <td class="px-2 py-1"><input type="text" :name="'ed_sname' + i" :aria-label="t('ed_aud_name')" v-model="s.Name" @change="edChanged('')" class="hb-field w-40"></td>
+                      <td class="px-2 py-1 whitespace-nowrap">
+                        <button type="button" @click="edTrackMove(ed.task.SubtitleTracks, i, -1)" :disabled="i === 0" :aria-label="t('ed_move_up')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">▲</button>
+                        <button type="button" @click="edTrackMove(ed.task.SubtitleTracks, i, 1)" :disabled="i === ed.task.SubtitleTracks.length - 1" :aria-label="t('ed_move_down')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">▼</button>
+                        <button type="button" @click="edTrackRemove(ed.task.SubtitleTracks, i)" :aria-label="t('ed_remove')" class="text-rose-400 hover:text-rose-300 px-1 cursor-pointer">✕</button>
+                      </td>
+                    </tr>
+                    <tr v-if="!ed.task.SubtitleTracks.length"><td colspan="7" class="px-2 py-3 text-center text-slate-500">{{ t('ed_sub_none') }}</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <select name="ed_sub_add" :aria-label="t('ed_sub_add')" value="" @change="edSubAdd($event.target.value); $event.target.value = ''" class="hb-field">
+                  <option value="">{{ t('ed_sub_add') }}</option>
+                  <option value="fas">{{ t('ed_sub_fas') }}</option>
+                  <option v-for="s in edSubSources" :key="'ss' + s.TrackNumber" :value="s.TrackNumber">{{ edSubSrcLabel(s) }}</option>
+                </select>
+                <select v-if="ed.m.srt_files && ed.m.srt_files.length" name="ed_srt_add" :aria-label="t('ed_sub_add_file')" value="" @change="edSrtAdd($event.target.value); $event.target.value = ''" class="hb-field">
+                  <option value="">{{ t('ed_sub_add_file') }}</option>
+                  <option v-for="f in ed.m.srt_files" :key="'sf' + f.path" :value="f.path">{{ f.name }} ({{ f.lang || 'und' }})</option>
+                </select>
+                <span v-else class="text-[11px] text-slate-500">{{ t('ed_sub_no_files') }}</span>
+              </div>
+            </div>
+
+            <!-- KAPITOLY -->
+            <div v-if="ed.tab === 'chapters'" class="space-y-3">
+              <label class="flex items-center gap-2 cursor-pointer font-bold text-slate-200"><input type="checkbox" v-model="ed.task.IncludeChapterMarkers" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_chap_markers') }}</label>
+              <div class="hb-well overflow-x-auto max-h-[50vh]">
+                <table class="w-full text-[11px]">
+                  <thead class="text-slate-400 border-b border-slate-800">
+                    <tr><th class="px-2 py-1.5 text-left w-12">#</th><th class="px-2 py-1.5 text-left w-24">{{ t('prep_th_duration') }}</th><th class="px-2 py-1.5 text-left">{{ t('ed_aud_name') }}</th></tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-900">
+                    <tr v-for="c in (ed.task.ChapterNames || [])" :key="'ch' + c.ChapterNumber">
+                      <td class="px-2 py-1 font-mono text-slate-500">{{ c.ChapterNumber }}</td>
+                      <td class="px-2 py-1 font-mono text-slate-300">{{ c.Duration }}</td>
+                      <td class="px-2 py-1"><input type="text" :name="'ed_chap' + c.ChapterNumber" :aria-label="t('ed_aud_name')" v-model="c.ChapterName" @change="edChanged('')" :disabled="!ed.task.IncludeChapterMarkers" class="hb-field w-full disabled:opacity-40"></td>
+                    </tr>
+                    <tr v-if="!(ed.task.ChapterNames || []).length"><td colspan="3" class="px-2 py-3 text-center text-slate-500">{{ t('ed_chap_none') }}</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- PŘÍKAZ -->
+            <div v-if="ed.tab === 'cli'" class="space-y-2">
+              <div class="text-[11px] text-slate-400">{{ t('ed_cli_tip') }}</div>
+              <pre class="hb-well p-3 font-mono text-[11px] text-emerald-200 whitespace-pre-wrap break-all select-all" data-ed-cli>{{ edCliText() }}</pre>
+              <button type="button" @click="edCopyCli()" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5">
+                <span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span><span>{{ ed.cliCopied ? t('ed_cli_copied') : t('ed_cli_copy') }}</span>
+              </button>
+            </div>
+          </template>
+        </div>
+
+        <!-- výstup, kontroly a tlačítka -->
+        <div class="border-t border-slate-800 px-4 pt-3 pb-4 space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <label class="text-slate-400 font-bold">{{ t('ed_out_name') }}</label>
+            <input type="text" name="ed_out_name" :aria-label="t('ed_out_name')" v-model="ed.outName" @input="edChanged('name')" spellcheck="false" class="hb-field font-mono flex-1 min-w-[12rem]">
+            <span class="font-mono text-slate-400">{{ ed.m.out_ext }}</span>
+          </div>
+          <div v-if="ed.lockLost" class="bg-rose-950/60 border border-rose-600 text-rose-200 font-bold px-3 py-2 rounded-lg">{{ t('ed_lock_lost') }}</div>
+          <div v-for="c in edChecksErr" :key="'ce' + c.code" class="text-rose-300 font-bold">✕ {{ edCheckText(c) }}</div>
+          <div v-for="c in edChecksOther" :key="'cw' + c.code" :class="c.level === 'warn' ? 'text-amber-300' : 'text-slate-400'">{{ c.level === 'warn' ? '⚠' : 'ℹ' }} {{ edCheckText(c) }}</div>
+          <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <span v-if="ed.mode === 'draft'" class="text-[11px] text-slate-500 mr-auto">{{ t('ed_draft_saved_tip') }}</span>
+            <button v-if="ed.mode === 'draft'" type="button" @click="edDiscardDraft()"
+                    :class="ed.confirm === 'discard' ? 'bg-rose-600 text-white border-rose-400 hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-rose-300'"
+                    class="border font-bold px-3 py-2 rounded-lg cursor-pointer">{{ ed.confirm === 'discard' ? t('confirm_click_again') : t('ed_discard_btn') }}</button>
+            <button type="button" @click="edClose()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ ed.mode === 'job' ? t('ed_cancel_btn') : t('prep_close_btn') }}</button>
+            <button v-if="ed.mode === 'draft'" type="button" @click="edQueue()" :disabled="!edCanQueue"
+                    :class="ed.confirm === 'queue' ? 'bg-amber-600 hover:bg-amber-500 hb-sync-pulse' : 'bg-sky-600 hover:bg-sky-500'"
+                    class="text-white font-black px-4 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-queue>
+              <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ ed.confirm === 'queue' ? t('ed_queue_anyway') : t('ed_queue_btn') }}</span>
+            </button>
+            <button v-else type="button" @click="edSaveJob()" :disabled="ed.saving || ed.busy || ed.lockLost"
+                    class="bg-emerald-600 hover:bg-emerald-500 text-white font-black px-4 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-save>
+              <span class="ico-box" v-html="ico('save', 'w-4 h-4')"></span><span>{{ t('ed_save_btn') }}</span>
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <!-- uložit jako preset -->
+      <div v-if="ed.save.open" class="absolute inset-0 bg-black/70 flex items-center justify-center p-4 rounded-xl" @click.self="ed.save.open = false">
+        <div class="hb-card w-full max-w-md p-4 space-y-3 border-sky-700/70">
+          <div class="font-bold text-white text-sm">{{ t('ed_preset_save_title') }}</div>
+          <label class="block space-y-1"><span class="text-slate-400">{{ t('pp_name') }}</span>
+            <input type="text" name="ed_preset_name" :aria-label="t('pp_name')" v-model="ed.save.name" maxlength="80" class="hb-field w-full font-bold"></label>
+          <label class="block space-y-1"><span class="text-slate-400">{{ t('pp_desc') }}</span>
+            <input type="text" name="ed_preset_desc" :aria-label="t('pp_desc')" v-model="ed.save.desc" maxlength="500" class="hb-field w-full"></label>
+          <label v-if="ed.m && ed.m.preset && ed.m.preset.kind === 'user'" class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.save.replace" class="accent-sky-500"> {{ t('ed_preset_replace', ed.m.preset.name) }}</label>
+          <div class="text-[11px] text-slate-500">{{ t('ed_preset_save_tip2') }}</div>
+          <div class="flex justify-end gap-2">
+            <button type="button" @click="ed.save.open = false" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3 py-1.5 rounded-lg cursor-pointer">{{ t('dup_cancel_btn') }}</button>
+            <button type="button" @click="edSavePreset()" :disabled="ed.save.busy || !String(ed.save.name || '').trim()" class="bg-sky-600 hover:bg-sky-500 text-white font-bold px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-40">{{ t('ed_preset_save_do') }}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PRESETY (2.16.0-dev.3): HB Cluster, vlastní a vestavěné HandBrake – import, export, přejmenování, smazání -->
+  <div v-if="pp.open" v-cloak role="dialog" aria-modal="true" @click.self="pp.open = false" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" data-pp>
+    <div class="hb-card max-w-5xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 text-xs">
+      <div class="hb-modal-head flex items-center justify-between gap-3 border-b border-slate-800 pb-3">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="ico-box text-sky-400" v-html="ico('sliders', 'w-5 h-5')"></span>
+          <h3 class="text-base font-bold text-white">{{ t('pp_title') }}</h3>
+          <span class="bg-amber-400/15 text-amber-300 border border-amber-500/60 text-[10px] font-black px-1.5 py-0.5 rounded">BETA</span>
+        </div>
+        <button type="button" @click="pp.open = false" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1 shrink-0">✕</button>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div class="hb-well p-3 space-y-2">
+          <div class="font-bold text-slate-200">{{ t('pp_default_title') }}</div>
+          <select name="pp_default" :aria-label="t('pp_default_title')" v-model="ppDefaultSel" class="hb-field w-full font-bold">
+            <option value="auto">{{ t('pp_default_auto') }}</option>
+            <option value="manual">{{ t('pp_default_manual') }}</option>
+            <optgroup v-for="g in edPresetGroups" :key="'dg' + g.label" :label="g.label">
+              <option v-for="p in g.items" :key="'dp' + p.key" :value="p.key">{{ p.name }}</option>
+            </optgroup>
+          </select>
+          <div class="text-[11px] text-slate-500 leading-snug">{{ t('pp_default_tip') }}</div>
+          <button type="button" role="switch" :aria-checked="presets.interlaceAuto" @click="ppSetInterlace(!presets.interlaceAuto)" class="w-full text-left flex items-start gap-3 cursor-pointer pt-1">
+            <div :class="presets.interlaceAuto ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="presets.interlaceAuto ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+            <div><div class="font-bold text-slate-100">{{ t('pp_interlace_title') }}</div><div class="text-[11px] text-slate-400 mt-0.5">{{ t('pp_interlace_desc') }}</div></div>
+          </button>
+        </div>
+        <div class="hb-well p-3 space-y-2">
+          <div class="font-bold text-slate-200">{{ t('pp_import_title') }}</div>
+          <div class="text-[11px] text-slate-500 leading-snug">{{ t('pp_import_tip') }}</div>
+          <div class="flex flex-wrap items-center gap-2">
+            <label :class="pp.importing ? 'opacity-50 cursor-wait' : 'cursor-pointer'" class="bg-sky-600 hover:bg-sky-500 text-white font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5">
+              <span class="ico-box" v-html="ico('upload', 'w-4 h-4')"></span><span>{{ pp.importing ? t('pp_importing') : t('pp_import_btn') }}</span>
+              <input type="file" accept=".json,application/json" class="hidden" :disabled="pp.importing" @change="ppImport($event)">
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer text-slate-300"><input type="checkbox" v-model="pp.replace" class="accent-sky-500"> {{ t('pp_import_replace') }}</label>
+            <button type="button" @click="ppExport(pp.sel)" :disabled="!pp.sel.length" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-3 py-1.5 rounded-lg cursor-pointer flex items-center gap-1.5 disabled:opacity-40">
+              <span class="ico-box" v-html="ico('download', 'w-4 h-4')"></span><span>{{ t('pp_export_btn', pp.sel.length) }}</span>
+            </button>
+          </div>
+          <div v-if="pp.result" class="space-y-0.5 text-[11px]" data-pp-result>
+            <div v-if="pp.result.added.length" class="text-emerald-300">✓ {{ t('pp_res_added', pp.result.added.join(', ')) }}</div>
+            <div v-if="pp.result.replaced.length" class="text-sky-300">↻ {{ t('pp_res_replaced', pp.result.replaced.join(', ')) }}</div>
+            <div v-for="rn in (pp.result.renamed || [])" :key="'rn' + rn.to" class="text-slate-300">↳ {{ t('pp_res_renamed_' + rn.why, rn.from, rn.to) }}</div>
+            <div v-for="sk in pp.result.skipped" :key="'sk' + sk.name" class="text-slate-400">– {{ t('pp_res_skipped_' + sk.why, sk.name) }}</div>
+            <div v-for="er in pp.result.errors" :key="'er' + er.name" class="text-rose-300">✕ {{ t('pp_res_error', er.name, edErrText(er.why)) }}<span v-if="er.detail" class="block font-mono text-rose-400/80 break-all">{{ er.detail }}</span></div>
+            <div v-for="wr in pp.result.warnings" :key="'wr' + wr.name" class="text-amber-300">⚠ {{ t('pp_res_warning', wr.name, (wr.items || []).map(ppWarnText).join('; ')) }}</div>
+          </div>
+        </div>
+      </div>
+      <div v-if="presets.builtin && presets.builtin.loading" class="text-[11px] text-sky-300">{{ t('pp_builtin_loading', presets.builtin.loaded || 0, presets.builtin.count || 0) }}</div>
+      <div v-for="g in ppGroups" :key="'ppg' + g.label" class="space-y-1.5">
+        <div class="font-bold text-slate-200 text-sm">{{ g.label }}</div>
+        <div class="hb-well divide-y divide-slate-900">
+          <div v-for="p in g.items" :key="'pp' + p.key" class="flex flex-wrap items-start gap-2 px-2.5 py-2" :data-pp-row="p.key">
+            <input type="checkbox" :value="p.key" v-model="pp.sel" :aria-label="t('pp_select', p.name)" class="mt-0.5 accent-sky-500 cursor-pointer">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <input v-if="pp.renameKey === p.key" type="text" name="pp_rename" :aria-label="t('pp_rename')" v-model="pp.renameVal" maxlength="80" @keydown.enter="ppRename()" @keydown.esc.stop="pp.renameKey = ''" class="hb-field font-bold w-60">
+                <span v-else class="font-bold text-slate-100">{{ p.name }}</span>
+                <span v-if="p.encoder" class="bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono px-1.5 py-0.5 rounded">{{ p.encoder }}</span>
+                <span v-if="ppQualityText(p)" class="bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono px-1.5 py-0.5 rounded">{{ ppQualityText(p) }}</span>
+                <span v-if="p.max" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 text-[10px] font-mono px-1.5 py-0.5 rounded">{{ p.max }}</span>
+                <span class="text-[10px] font-mono text-slate-500">{{ p.container }}</span>
+                <span v-if="p.ver" :title="t('pp_ver_tip')" class="text-[10px] font-mono text-slate-500">{{ t('pp_ver', p.ver) }}</span>
+                <span v-if="!p.loaded" class="text-[10px] text-sky-300">{{ t('pp_loading_one') }}</span>
+              </div>
+              <div v-if="ppDesc(p)" class="text-[11px] text-slate-400 mt-0.5 leading-snug">{{ ppDesc(p) }}</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" @click="ppExport([p.key])" :title="t('pp_export_one')" :aria-label="t('pp_export_one')" class="hb-btn-sq text-sky-300"><span class="ico-box" v-html="ico('download', 'w-4 h-4')"></span></button>
+              <template v-if="p.kind === 'user'">
+                <button v-if="pp.renameKey === p.key" type="button" @click="ppRename()" class="bg-sky-600 hover:bg-sky-500 text-white font-bold px-2.5 py-1 rounded-lg cursor-pointer">{{ t('pp_rename_do') }}</button>
+                <button v-else type="button" @click="ppStartRename(p)" :title="t('pp_rename')" :aria-label="t('pp_rename')" class="hb-btn-sq text-slate-200"><span class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span></button>
+                <button type="button" @click="ppDelete(p)" :aria-label="t('act_delete')"
+                        :class="pp.confirm === 'del:' + p.key ? 'bg-rose-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse font-bold' : 'hb-btn-sq text-rose-400 hover:text-rose-300'">
+                  <span v-if="pp.confirm === 'del:' + p.key">{{ t('confirm_click_again') }}</span><span v-else class="ico-box" v-html="ico('trash', 'w-4 h-4')"></span>
+                </button>
+              </template>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="flex justify-end pt-2 border-t border-slate-800">
+        <button type="button" @click="pp.open = false" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('prep_close_btn') }}</button>
+      </div>
+    </div>
+  </div>
+
   <div v-if="prepPicker.open" v-cloak role="dialog" aria-modal="true" @click.self="prepPicker.open = false" class="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="hb-card max-w-2xl w-full h-[86vh] max-h-[46rem] flex flex-col p-4 space-y-3 text-xs border-sky-500/80 shadow-2xl" data-prep-picker>
       <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
@@ -4668,6 +5450,9 @@ Core UI Architecture:
             <span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span>{{ t('prep_rescan_btn') }}</span>
           </button>
           <button type="button" @click="prepDetail.open = false" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('prep_close_btn') }}</button>
+          <button v-if="prepDetail.src.status === 'ready'" type="button" @click="prepDetail.open = false; edOpenDraft(prepDetail.src)" class="bg-sky-600 hover:bg-sky-500 text-white font-black px-3.5 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5">
+            <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ (prepDraftOf(prepDetail.src) && prepDraftOf(prepDetail.src).draft) ? t('prep_job_continue') : t('prep_job_create') }}</span>
+          </button>
         </div>
       </template>
     </div>

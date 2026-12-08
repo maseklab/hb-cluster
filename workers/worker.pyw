@@ -8003,7 +8003,8 @@ class HandBrakeWorkerApp:
                                 d.get("smart_premux", False), d.get("ineffective_action", "both"),
                                 d.get("ineffective_prefix", "[HIGHER_BITRATE]_"), d.get("ineffective_subfolder", "_HIGHER_BITRATE_THAN_SOURCE"),
                                 str(d.get("burn_in_mode") or "separate"),
-                                str(d.get("dts_hd_mode") or "keep_both")
+                                str(d.get("dts_hd_mode") or "keep_both"),
+                                d.get("encoding_tags") if isinstance(d.get("encoding_tags"), dict) else None
                             ),
                             daemon=True
                         )
@@ -8086,13 +8087,14 @@ class HandBrakeWorkerApp:
         auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
         lpcm_passthru, smart_premux, ineffective_action="both",
         ineffective_prefix="[HIGHER_BITRATE]_", ineffective_subfolder="_HIGHER_BITRATE_THAN_SOURCE",
-        burn_in_mode="separate", dts_hd_mode="keep_both"
+        burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None
     ):
         jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
         hb_p = None
         t0 = time.time()
         j_tmp = os.path.join(LOCAL_TEMP_DIR, f"job_{job_id}")
         pm_done = False
+        bd_pl_checked, bd_title_fix = False, 0    # ověření playlistu Blu-ray (jednou na úlohu; oprava čísla titulu)
         pm_stat = ""
         keep_temp_for_disk_hold = False
         use_relay_mode = False
@@ -8248,6 +8250,10 @@ class HandBrakeWorkerApp:
                     raise RuntimeError(o_refuse)
 
             base_orig_s = orig_s
+            # Titulky ze souboru přidané v editoru Manageru: cesta na tomto workeru podle složky zdroje (2.16.0-dev.3)
+            srt_missing = wc.remap_external_subtitles(job_node, base_orig_s)
+            if srt_missing:
+                self.log(wc.T('w_id_srt_missing', job_id, ', '.join(srt_missing)))
             base_src_sz = src_sz
             base_phys_sz = phys_sz
             base_v_in = v_in
@@ -8513,6 +8519,19 @@ class HandBrakeWorkerApp:
                 except Exception:
                     pass
 
+                # Blu-ray: titul na tomto HandBrake musí mít playlist z úlohy (2.16.0-dev.3); Pre-Mux převádí z MKV
+                if not pm_done and bd_pl_checked and bd_title_fix:
+                    wc.set_job_title_number(job_node, bd_title_fix)      # nová kopie úlohy (druhý pokus) – oprava zůstává
+                if not pm_done and not bd_pl_checked:
+                    bd_pl_checked = True
+                    pl_st, pl_msg = wc.verify_bd_playlist_title(hb_bin, orig_s, job_node, root_item=it)
+                    if pl_st in ("renumbered", "duplicate"):
+                        bd_title_fix = wc.job_title_number(job_node)
+                        self.log(wc.T('w_id_bd_title_renumbered' if pl_st == "renumbered" else 'w_id_bd_title_duplicate', job_id, pl_msg))
+                    elif pl_st == "ok":
+                        self.log(wc.T('w_id_bd_playlist_ok', job_id, pl_msg))
+                    elif pl_st == "missing":
+                        raise RuntimeError(wc.T('w_bd_playlist_missing', pl_msg))
                 lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
                     orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
                     lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
@@ -8534,7 +8553,7 @@ class HandBrakeWorkerApp:
                     hb_bin, job_node, orig_s, w_dest,
                     auto_extract_forced_subs, skip_a, root_item=it,
                     eco_mode=(eff_pm in ("ECO", "HYBRID_ECO", "CUSTOM")), eco_threads=eco_t_cmd,
-                    burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
+                    burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
                 )
                 # Dekódování na grafice (2.15.0-dev.13): dřív na tomto počítači selhalo (C) → dekóduje procesor, kodér
                 # grafiky zůstává. Chyba HandBrake 1.11 s číslem grafiky (A) se týká jen Linuxu – na Windows je číslo správně.
@@ -8822,6 +8841,11 @@ class HandBrakeWorkerApp:
                     m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                     if m_stats_ok:
                         self.log(wc.T('w_id_mkv_track_statistics', job_id))
+                # Technické údaje o převodu v globálních tazích MKV (2.16.0-dev.3) – chyba převod nezastaví
+                if encoding_tags is not None and wc.output_is_mkv(w_dest):
+                    et_ok, et_msg = wc.write_encoding_tags(w_dest, encoding_tags, cmd, "", ffprobe_bin=jt.get("ffprobe"),
+                                                           mkvpropedit_bin=jt.get("mkvpropedit"), hb_bin=jt.get("hbcli"))
+                    self.log(wc.T('w_id_encoding_tags' if et_ok else 'w_id_encoding_tags_failed', job_id, et_msg))
 
                 v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
                 o_sz = wc.get_file_size(w_dest)

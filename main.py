@@ -35,6 +35,7 @@ import package_layout as pkg  # jediný seznam souborů Windows balíčku (worke
 import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_encoders.py, 2.14)
 import security as sec       # volitelné přihlášení do webu (Nastavení → Zabezpečení)
 import prep                  # záložka Nové úlohy – načtení zdrojů z Inputs a sken HandBrake (2.16, BETA)
+import job_editor as je      # Nové úlohy: presety, editor úlohy, do fronty, úprava čekající úlohy (2.16.0-dev.3)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
@@ -883,6 +884,10 @@ def startup_event():
         prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
+    try:
+        je.prefetch_lists(delay_s=45)             # nabídky editoru a vestavěné presety HandBrake z HandBrakeCLI
+    except Exception as e:
+        mc.logger.warning(f"job editor prefetch failed: {e}")
     mc.append_manager_log(
         mc.T("api_hb_cluster_manager_v", mc.MANAGER_VERSION)
     )
@@ -934,6 +939,7 @@ def shutdown_event():
     try:
         prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
         prep.FOLDERS.stop()                       # uložit spočítané velikosti složek (výběr zdrojů)
+        je.stop()
     except Exception:
         pass
     mc.shutdown_database_cleanly()
@@ -1953,7 +1959,9 @@ class PrepIdsData(BaseModel):
 
 
 class PrepSettingsData(BaseModel):
-    parallel: int = 1
+    parallel: Optional[int] = None
+    default_preset: Optional[str] = None
+    interlace_auto: Optional[bool] = None
 
 
 class PrepFoldersData(BaseModel):
@@ -1984,7 +1992,12 @@ def api_v2_prep_add(data: PrepAddData):
 
 @fastapi_app.get("/api/v2/prep/sources")
 def api_v2_prep_sources(since: int = 0):
-    return prep.list_sources(since)
+    res = prep.list_sources(since)
+    try:
+        res["drafts"] = je.drafts_by_source()
+    except Exception:
+        res["drafts"] = {}
+    return res
 
 
 @fastapi_app.get("/api/v2/prep/sources/{sid}")
@@ -2002,7 +2015,13 @@ def api_v2_prep_rescan(data: PrepIdsData):
 
 @fastapi_app.post("/api/v2/prep/remove")
 def api_v2_prep_remove(data: PrepIdsData):
-    return prep.remove((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
+    ids = (data.ids or [])[:PREP_MAX_IDS]
+    res = prep.remove(ids, all_flag=bool(data.all))
+    try:
+        je.forget_orphans()                       # rozpracované úlohy odebraných zdrojů pryč (odeslané zůstanou)
+    except Exception as e:
+        mc.logger.warning(f"prep remove drafts failed: {e}")
+    return res
 
 
 @fastapi_app.post("/api/v2/prep/cancel")
@@ -2012,7 +2031,205 @@ def api_v2_prep_cancel(data: PrepIdsData):
 
 @fastapi_app.post("/api/v2/prep/settings")
 def api_v2_prep_settings(data: PrepSettingsData):
-    return prep.set_parallel(data.parallel)
+    """Nastavení Nových úloh: skenů najednou, výchozí preset pro filmy, prokládání (filtr rovnou zapnout)."""
+    res = {"ok": True}
+    if data.parallel is not None:
+        res.update(prep.set_parallel(data.parallel))
+    if data.default_preset is not None:
+        v = str(data.default_preset)[:200]
+        if v in ("auto", "manual") or (re.match(r"^(hbc|hb|user):.+$", v) and je.get_preset(v)[0] is not None):
+            mc.AppState.prep_default_preset = v
+        else:
+            return JSONResponse({"ok": False, "detail": "bad_preset"}, status_code=400)
+    if data.interlace_auto is not None:
+        mc.AppState.prep_interlace_auto = bool(data.interlace_auto)
+    if data.default_preset is not None or data.interlace_auto is not None:
+        mc.save_manager_config()
+    res.update({"default_preset": mc.AppState.prep_default_preset, "interlace_auto": bool(mc.AppState.prep_interlace_auto)})
+    return res
+
+
+# ------------------------------------------------------------------------------
+# Nové úlohy (2.16.0-dev.3): presety, editor úlohy, do fronty, úprava čekající úlohy (job_editor.py)
+# ------------------------------------------------------------------------------
+class EdOpenData(BaseModel):
+    source_id: int
+    title: Optional[int] = None
+    preset_key: Optional[str] = ""
+    new: bool = False
+
+
+class EdTaskData(BaseModel):
+    task: Optional[dict] = None
+    out_name: Optional[str] = None
+    dts_mode: Optional[str] = ""
+    changed: Optional[str] = ""
+    preset_key: Optional[str] = None
+    title: Optional[int] = None
+    token: Optional[str] = ""
+    force: bool = False
+    rebuild: bool = False                         # jiný preset / titul → úloha se sestaví znovu
+    rebuilt_item: Optional[dict] = None
+
+
+class PresetSaveData(BaseModel):
+    name: str
+    task: Optional[dict] = None
+    base_key: Optional[str] = ""
+    replace_key: Optional[str] = ""
+    description: Optional[str] = ""
+
+
+class PresetKeyData(BaseModel):
+    key: str
+    name: Optional[str] = ""
+
+
+class PresetKeysData(BaseModel):
+    keys: List[str] = []
+
+
+PRESET_MAX_EXPORT = 300
+
+
+@fastapi_app.get("/api/v2/presets")
+def api_v2_presets():
+    return je.list_presets()
+
+
+@fastapi_app.get("/api/v2/presets/item")
+def api_v2_preset_item(key: str):
+    d, meta = je.get_preset(key)
+    if d is None:
+        return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+    return {"ok": True, "preset": d, "meta": meta}
+
+
+@fastapi_app.post("/api/v2/presets/import")
+def api_v2_presets_import(file: UploadFile = File(...), replace: bool = False):
+    raw = file.file.read(je.ps.MAX_IMPORT_BYTES + 1)
+    res = je.import_presets(raw, bool(replace))
+    if not res.get("ok"):
+        return JSONResponse(res, status_code=400)
+    return res
+
+
+@fastapi_app.post("/api/v2/presets/export")
+def api_v2_presets_export(data: PresetKeysData):
+    keys = [str(k)[:300] for k in (data.keys or [])][:PRESET_MAX_EXPORT]
+    doc = je.export_presets(keys)
+    names = [p.get("PresetName") for f in doc.get("PresetList") or [] for p in f.get("ChildrenArray") or []]
+    fn = (names[0] if len(names) == 1 else "presets") + ".json"
+    return Response(content=json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"), media_type="application/json",
+                    headers={"Content-Disposition": _safe_content_disposition(fn)})
+
+
+@fastapi_app.post("/api/v2/presets/save")
+def api_v2_presets_save(data: PresetSaveData):
+    res = je.save_preset(data.name, data.task or {}, data.base_key or "", data.replace_key or "", data.description or "")
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/presets/rename")
+def api_v2_presets_rename(data: PresetKeyData):
+    res = je.rename_preset(data.key, data.name or "")
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/presets/delete")
+def api_v2_presets_delete(data: PresetKeyData):
+    res = je.delete_preset(data.key)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.get("/api/v2/editor/options")
+def api_v2_editor_options():
+    return je.options()
+
+
+@fastapi_app.get("/api/v2/editor/encoder")
+def api_v2_editor_encoder(id: str):
+    return je.encoder_options(str(id)[:40])
+
+
+@fastapi_app.post("/api/v2/prep/draft")
+def api_v2_prep_draft_open(data: EdOpenData):
+    res = je.draft_open(data.source_id, data.title, data.preset_key or "", bool(data.new))
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/update")
+def api_v2_prep_draft_update(did: int, data: EdTaskData):
+    if data.rebuild:
+        res = je.draft_rebuild(did, data.preset_key, data.title)
+    else:
+        res = je.draft_update(did, data.task or {}, data.out_name, data.dts_mode or "", data.changed or "",
+                              data.preset_key or None)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/queue")
+def api_v2_prep_draft_queue(did: int, data: EdTaskData):
+    if data.task:
+        upd = je.draft_update(did, data.task, data.out_name, data.dts_mode or "", "")
+        if not upd.get("ok"):
+            return JSONResponse(upd, status_code=400)
+    res = je.draft_queue(did, bool(data.force))
+    return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") == "checks" else 400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/delete")
+def api_v2_prep_draft_delete(did: int):
+    return je.draft_delete(did)
+
+
+@fastapi_app.get("/api/v2/prep/draft/{did}/checks")
+def api_v2_prep_draft_checks(did: int):
+    db = SessionLocal()
+    try:
+        d = db.query(models.PrepItem).filter(models.PrepItem.id == int(did)).first()
+        if d is None:
+            return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+        row = db.query(models.PrepSource).filter(models.PrepSource.id == d.source_id).first()
+        item = json.loads(d.payload or "{}")
+        src = prep.resolve_rel(row.rel_path) if row is not None else ""
+        return {"ok": True, "checks": je.checks(item, d.preset_key or "", source_abs=src)}
+    finally:
+        db.close()
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/open")
+def api_v2_job_edit_open(job_id: int, data: EdTaskData):
+    res = je.job_open(job_id, bool(data.force), job_assignment_lock)   # zámek přidělení jen na ověření stavu
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/keep")
+def api_v2_job_edit_keep(job_id: int, data: EdTaskData):
+    return je.job_keep(job_id, data.token or "")
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/update")
+def api_v2_job_edit_update(job_id: int, data: EdTaskData):
+    if data.rebuild and data.preset_key:
+        res = je.job_rebuild(job_id, data.token or "", data.preset_key)
+    else:
+        res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                            data.changed or "", data.preset_key or "", data.rebuilt_item)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/save")
+def api_v2_job_edit_save(job_id: int, data: EdTaskData):
+    with job_assignment_lock:
+        res = je.job_save(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                          data.preset_key or "", data.rebuilt_item)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/close")
+def api_v2_job_edit_close(job_id: int, data: EdTaskData):
+    return je.job_close(job_id, data.token or "")
 
 
 # ==============================================================================
@@ -2491,6 +2708,9 @@ def _get_next_job_locked(
             )
             if rep_run:
                 wait_all = [j for j in wait_all if j.id not in rep_run]
+            ed_locked = je.locked_ids()                 # úloha otevřená v editoru (Fronta → Upravit, 2.16.0-dev.3)
+            if ed_locked:
+                wait_all = [j for j in wait_all if j.id not in ed_locked]
 
             # Pokud worker hlásí nedostupné úložiště (SMB odpojeno, vypnutá VPN a není relay), nepřidělovat video úlohy
             mc.note_worker_storage_ok(worker_name, storage_ok)
@@ -2646,10 +2866,12 @@ def _get_next_job_locked(
                     "convert_ass_to_srt": mc.AppState.convert_ass_to_srt,
                     "ass_srt_mode": mc.AppState.ass_srt_mode,
                     "burn_in_mode": mc.AppState.burn_in_subs,
-                    "dts_hd_mode": mc.AppState.dts_hd_mode,
+                    "dts_hd_mode": je.job_dts_mode(j_pl),     # Rozdělit / Sloučit u úlohy v editoru (2.16.0-dev.3)
                     "auto_clean_empty_subs": mc.AppState.auto_clean_empty_subs,
                     "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                     "write_mkv_stats": mc.AppState.write_mkv_stats,
+                    # technické údaje o převodu do výsledného MKV (2.16.0-dev.3); starší worker klíč ignoruje
+                    "encoding_tags": je.encoding_tags_info(j_pl) if getattr(mc.AppState, "write_encoding_tags", True) else None,
                     "lpcm_passthru": mc.AppState.lpcm_passthru,
                     "smart_premux": eff_premux,
                     "ineffective_action": mc.AppState.ineffective_action,
@@ -3587,6 +3809,7 @@ def api_v2_get_state(request: Request):
                 "auto_clean_empty_subs": mc.AppState.auto_clean_empty_subs,
                 "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                 "write_mkv_stats": mc.AppState.write_mkv_stats,
+                "write_encoding_tags": bool(getattr(mc.AppState, "write_encoding_tags", True)),
                 "lpcm_passthru": mc.AppState.lpcm_passthru,
                 "gpu_hw_decode": mc.AppState.gpu_hw_decode,
                 "qsv_low_power": mc.AppState.qsv_low_power,
@@ -4543,8 +4766,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 for bk in (
                     "onboarding_done",
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
-                    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
-                    "smart_premux", "auto_update_binaries", "auto_update_cluster",
+                    "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
+                    "qsv_low_power", "smart_premux", "auto_update_binaries", "auto_update_cluster",
                     "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full"
                 ):
                     if bk in req.settings:

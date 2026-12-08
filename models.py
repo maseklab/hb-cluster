@@ -177,6 +177,40 @@ class PrepSource(Base):
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class Preset(Base):
+    """Vlastní preset HandBrake (2.16.0-dev.3): import z HandBrake nebo uložený z editoru. Preset leží beze změny
+    ve formátu HandBrake (data, JSON), doplňky HB Clusteru vedle (extras, JSON) – export vrátí do HandBrake totéž.
+    Presety HB Clusteru a vestavěné presety HandBrake v tabulce nejsou (jsou v kódu / bere je HandBrakeCLI)."""
+    __tablename__ = "presets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, index=True)
+    folder = Column(String, default="")
+    data = Column(String, default="")
+    extras = Column(String, default="")
+    source = Column(String, default="import")      # import / web
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class PrepItem(Base):
+    """Rozpracovaná úloha v Nových úlohách (2.16.0-dev.3): položka fronty ve tvaru exportu z HandBrake GUI (payload),
+    zdroj, titul a preset. Po odeslání do fronty zůstane jako záznam (status queued, job_id). Základ pro dávku (dev.4)."""
+    __tablename__ = "prep_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_id = Column(Integer, index=True)
+    title = Column(Integer, default=1)
+    preset_key = Column(String, default="")
+    payload = Column(String, default="")
+    out_name = Column(String, default="")
+    status = Column(String, default="draft", index=True)     # draft / queued
+    job_id = Column(Integer, nullable=True)
+    notes = Column(String, default="")             # JSON – např. jak vznikl výchozí preset
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class EncodingStats(Base):
     __tablename__ = "encoding_stats"
 

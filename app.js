@@ -66,6 +66,14 @@ const HB_ENC_DEVICE_ORDER = ['cpu', 'gpu', 'nvidia', 'intel', 'amd', 'mf', 'appl
 const HB_ENC_DEVICE_LABELS = { cpu: 'CPU', nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD', mf: 'MediaFoundation', apple: 'Apple' };
 // Nové úlohy (2.16, BETA): stavy zdroje, kdy se ještě načítá (prep.py ACTIVE_STATUSES)
 const PREP_ACTIVE = ['waiting', 'reading', 'scan_wait', 'scanning'];
+// Editor úlohy (2.16.0-dev.3): limity rozlišení jako HandBrake GUI a nabídka snímkových frekvencí
+const ED_RES_LIMITS = [
+  { key: '4320p', w: 7680, h: 4320, label: '4320p 8K' }, { key: '2160p', w: 3840, h: 2160, label: '2160p 4K' },
+  { key: '1440p', w: 2560, h: 1440, label: '1440p 2.5K' }, { key: '1080p', w: 1920, h: 1080, label: '1080p HD' },
+  { key: '720p', w: 1280, h: 720, label: '720p HD' }, { key: '576p', w: 720, h: 576, label: '576p PAL SD' },
+  { key: '480p', w: 720, h: 480, label: '480p NTSC SD' }
+];
+const ED_FPS = [5, 10, 12, 15, 20, 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 72, 75, 90, 100, 120];
 const PREP_CODEC_NAMES = { h264: 'H.264', hevc: 'HEVC', h265: 'HEVC', mpeg2video: 'MPEG-2', mpeg2: 'MPEG-2', mpeg1video: 'MPEG-1', mpeg1: 'MPEG-1',
   vc1: 'VC-1', av1: 'AV1', vp9: 'VP9', vp8: 'VP8', mvc: 'MVC', mpeg4: 'MPEG-4', prores: 'ProRes' };
 // Loga výrobců: skutečný obrys cesty v SVG_ICONS (nápisy Intel / AMD / Arm mají ve čtverci 24×24 hodně prázdna).
@@ -93,6 +101,7 @@ function brandLogoBox(key) {
 // Volitelná loga výrobců na kartě workeru (štítky Procesor / Grafika): 'brand-intel', 'brand-amd', 'brand-nvidia', 'brand-arm'.
 // Vložte cestu SVG o rozměru 24×24 s fill="currentColor" stroke="none" (stejně jako 'windows'); bez nich štítek ukáže jen název.
 const SVG_ICONS = {
+  'pencil': '<path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0115.75 21H5.25A2.25 2.25 0 013 18.75V8.25A2.25 2.25 0 015.25 6H10"/>',
   'list': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>',
   'chart': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/>',
   'clock': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/>',
@@ -185,11 +194,21 @@ createApp({
       availableLangs: window.HB_AVAILABLE_LANGS || [{code:'en', label:'English'}, {code:'cs', label:'Čeština'}],
       activeTab: 'queue',
       // Nové úlohy (2.16, BETA): zdroje z Inputs načtené Managerem (prep.py), výběr zdrojů a detail
-      prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {} },
+      prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {}, drafts: {} },
       prepSel: [],
       prepConfirm: '',
       prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '' },
       prepDetail: { open: false, id: 0, src: null, error: '', onlyLong: true },
+      // Nové úlohy (2.16.0-dev.3): editor úlohy (nová úloha ze zdroje i čekající úloha ve frontě) a presety
+      ed: { open: false, mode: '', id: 0, token: '', loading: false, busy: false, error: '', m: null, task: null, outName: '',
+            presetKey: '', dtsMode: '', rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '', checks: [],
+            lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, timer: null,
+            save: { open: false, name: '', desc: '', replace: false, busy: false } },
+      edOpts: null,                  // nabídky editoru z HandBrakeCLI Manageru (/api/v2/editor/options)
+      edEnc: {},                     // kodér → předvolby, ladění, profily, levely
+      edJobForce: 0,                 // úloha otevřená jinde: druhé kliknutí na Upravit ji otevře i tak
+      presets: { items: [], loaded: false, builtin: {}, def: 'auto', interlaceAuto: false, hbVersion: '' },
+      pp: { open: false, sel: [], confirm: '', renameKey: '', renameVal: '', replace: false, importing: false, result: null },
       progTick: 0,                   // plynulý průběh běžících úloh – zvyšuje se po 500 ms (_progTickRun)
       pulseAddBtn: false,
       pulseAddWorkerBtn: false,      // „+“ Přidat worker na záložce Workery (bez workerů chvíli pulzuje)
@@ -332,7 +351,7 @@ createApp({
           ui_lang: 'en',
           onboarding_done: false,
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
-          auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, lpcm_passthru: true,
+          auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, write_encoding_tags: true, lpcm_passthru: true,
           gpu_hw_decode: true, qsv_low_power: true,
           smart_premux: false, ineffective_action: 'both', ineffective_prefix: '[HIGHER_BITRATE]_',
           ineffective_subfolder: '_HIGHER_BITRATE_THAN_SOURCE',
@@ -658,6 +677,85 @@ createApp({
         const k = keys.filter(x => x.name === w.worker_name).sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0))[0];
         return { name: w.worker_name, hasKey: !!k, lastSeen: k ? k.last_seen : 0, version: w.version || '' };
       }).sort((a, b) => a.name.localeCompare(b.name));
+    },
+    // ---------------------------------------------------------------- EDITOR ÚLOHY A PRESETY (2.16.0-dev.3)
+    edSti() { return (this.ed.m && this.ed.m.item && this.ed.m.item.SourceTitleInfo) || {}; },
+    edDurationS() {
+      const h = this.edSti.HBC || {};
+      if (Number(h.DurationS) > 0) return Number(h.DurationS);
+      const p = String(this.edSti.Duration || '').split(':').map(Number);
+      return p.length === 3 ? (p[0] * 3600 + p[1] * 60 + p[2]) : 0;
+    },
+    edEncInfo() {
+      const id = this.ed.task?.VideoEncoder?.ShortName || '';
+      return (this.edOpts?.video || []).find(v => v.id === id) || null;
+    },
+    edEncLists() {
+      const id = this.ed.task?.VideoEncoder?.ShortName || '';
+      return this.edEnc[id] || { presets: [], tunes: [], profiles: [], levels: [] };
+    },
+    edIsCq() { return Number(this.ed.task?.VideoEncodeRateType ?? 2) === 2; },
+    edQuality() { return (this.edEncInfo && this.edEncInfo.quality) || { name: 'RF', min: 0, max: 51, step: 1 }; },
+    edInterlaced() { return Boolean((this.edSti.HBC || {}).InterlaceDetected); },
+    edAnamWarn() {
+      const t = this.ed.task || {};
+      const sh = Number((this.edSti.Resolution || {}).Height || 0);
+      return Number(t.Anamorphic) === 4 && Number(t.MaxHeight || 0) > 0 && sh > Number(t.MaxHeight) &&
+        Number(t.PixelAspectX || 1) !== Number(t.PixelAspectY || 1);
+    },
+    edChecksErr() { return (this.ed.checks || []).filter(c => c.level === 'error'); },
+    edChecksOther() { return (this.ed.checks || []).filter(c => c.level !== 'error'); },
+    edPresetGroups() {
+      // výběr presetu: HB Cluster, vlastní (podle složek), vestavěné HandBrake (podle složek)
+      const order = [], by = {};
+      const add = (label, p) => { if (!by[label]) { by[label] = []; order.push(label); } by[label].push(p); };
+      for (const p of this.presets.items || []) if (p.kind === 'hbc') add('HB Cluster', p);
+      for (const p of this.presets.items || []) if (p.kind === 'user') add(this.t('pp_group_user', p.folder), p);
+      for (const p of this.presets.items || []) if (p.kind === 'hb') add(this.t('pp_group_hb', p.folder), p);
+      return order.map(label => ({ label, items: by[label] }));
+    },
+    edSubSources() { return this.edSti.Subtitles || []; },
+    edPresetSel: {
+      get() { return this.ed.presetKey || ''; },
+      set(v) { this.edSetPreset(v); }
+    },
+    ppDefaultSel: {
+      get() { return this.presets.def || 'auto'; },
+      set(v) { this.ppSetDefault(v); }
+    },
+    edTabs() {
+      const n = this.ed.task || {};
+      return [
+        { id: 'summary', label: this.t('ed_tab_summary') },
+        { id: 'dimensions', label: this.t('ed_tab_dimensions') },
+        { id: 'filters', label: this.t('ed_tab_filters') },
+        { id: 'video', label: this.t('ed_tab_video') },
+        { id: 'audio', label: this.t('ed_tab_audio'), count: (n.AudioTracks || []).length },
+        { id: 'subtitles', label: this.t('ed_tab_subtitles'), count: (n.SubtitleTracks || []).length },
+        { id: 'chapters', label: this.t('ed_tab_chapters') },
+        { id: 'cli', label: this.t('ed_tab_cli') }
+      ];
+    },
+    edCanQueue() {
+      return this.ed.mode === 'draft' && Boolean(this.ed.m) && !this.ed.busy && !this.ed.saving && !this.edChecksErr.length;
+    },
+    ppGroups() {
+      const out = [];
+      for (const g of this.edPresetGroups) out.push(g);
+      return out;
+    },
+    ppUserCount() { return (this.presets.items || []).filter(p => p.kind === 'user').length; },
+    edPadModes() {
+      const cur = Number((this.ed.task?.Padding || {}).Mode || 0);
+      const out = [{ v: 0, label: this.t('ed_pad_none') }];
+      if (cur >= 1 && cur <= 3) out.push({ v: cur, label: this.t('ed_pad_mode_' + cur), disabled: true });
+      out.push({ v: 4, label: this.t('ed_pad_custom') });
+      return out;
+    },
+    edResLimits() { return ED_RES_LIMITS; },
+    edFpsList() { return ED_FPS; },
+    edPassthruCodecs() {
+      return (this.edOpts?.audio || []).filter(a => a.IsPassthru && !a.IsAutoPassthru).map(a => a.ShortName);
     },
     isMobileSettings() { return this.windowWidth < 768; },   // stejná hranice jako spodní lišta (md)
     mobileBottomItems() {
@@ -2101,6 +2199,9 @@ createApp({
       const isEditable = ae && (['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) || ae.isContentEditable);
       if (ev.key === 'Escape') {
         if (this.folderBrowser?.open) { ev.preventDefault(); this.folderBrowser.open = false; return; }
+        if (this.ed?.save?.open) { ev.preventDefault(); this.ed.save.open = false; return; }
+        if (this.ed?.open) { ev.preventDefault(); this.edClose(); return; }
+        if (this.pp?.open) { ev.preventDefault(); this.pp.open = false; return; }
         if (this.prepPicker?.open) { ev.preventDefault(); this.prepPicker.open = false; return; }
         if (this.prepDetail?.open) { ev.preventDefault(); this.prepDetail.open = false; return; }
         if (this.showOnboardingModal) { return; } // Průvodce je chráněn proti nechtěnému zavření klávesou Escape
@@ -3221,8 +3322,8 @@ createApp({
     videoProfileValues(kind) {
       // „Doporučeno“ = výchozí hodnoty Manageru (manager_core.AppState); „Přesně jako HandBrake“ = všechny úpravy navíc vypnuté
       const base = { burn_in_subs: 'respect', dts_hd_mode: 'keep_both', convert_ass_to_srt: false };
-      if (kind === 'handbrake') return { ...base, auto_clean_empty_subs: false, auto_extract_forced_subs: false, lpcm_passthru: false, write_mkv_stats: false, ineffective_action: 'none' };
-      return { ...base, auto_clean_empty_subs: true, auto_extract_forced_subs: true, lpcm_passthru: true, write_mkv_stats: true, ineffective_action: 'both' };
+      if (kind === 'handbrake') return { ...base, auto_clean_empty_subs: false, auto_extract_forced_subs: false, lpcm_passthru: false, write_mkv_stats: false, write_encoding_tags: false, ineffective_action: 'none' };
+      return { ...base, auto_clean_empty_subs: true, auto_extract_forced_subs: true, lpcm_passthru: true, write_mkv_stats: true, write_encoding_tags: true, ineffective_action: 'both' };
     },
     applyVideoProfile(kind, toastIt = false) {
       const s = this.state.settings;
@@ -3645,6 +3746,7 @@ createApp({
         if (!d || !d.ok) return;
         this.prep.live = d.live || {};
         this.prep.engine = d.engine || {};
+        if (d.drafts) this.prep.drafts = d.drafts;
         if (!d.unchanged) {
           this.prep.items = Array.isArray(d.items) ? d.items : [];
           this.prep.ver = d.ver || 0;
@@ -4085,6 +4187,626 @@ createApp({
       if (f.reason === 'repeats') return this.t('prep_filt_repeats');
       return this.t('prep_filt_unreadable');
     },
+    // ---------------------------------------------------------------- EDITOR ÚLOHY A PRESETY (2.16.0-dev.3)
+    // Nová úloha ze zdroje (Nové úlohy) i čekající úloha ve frontě. Každou změnu pošle editor Manageru, ten úlohu
+    // přepočítá stejně jako HandBrake GUI (rozměry, stopy, kodéry) a vrátí ji i s výsledným příkazem HandBrakeCLI.
+    async edPost(url, body, timeoutMs = 60000) {
+      const r = await this.apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, timeoutMs);
+      const d = await r.json().catch(() => ({}));
+      return { ok: Boolean(r.ok && d && d.ok !== false), status: r.status, d: d || {} };
+    },
+    async edLoadOpts(force = false) {
+      if (this.edOpts && !force) return;
+      const r = await this.apiFetch('/api/v2/editor/options', { cache: 'no-store' }, 60000);
+      if (r.ok) this.edOpts = await r.json().catch(() => null);
+    },
+    async edLoadEnc(id) {
+      const k = String(id || '');
+      if (!k || this.edEnc[k]) return;
+      this.edEnc = { ...this.edEnc, [k]: { presets: [], tunes: [], profiles: [], levels: [], loading: true } };
+      const r = await this.apiFetch('/api/v2/editor/encoder?id=' + encodeURIComponent(k), { cache: 'no-store' }, 60000);
+      const d = r.ok ? await r.json().catch(() => ({})) : {};
+      this.edEnc = { ...this.edEnc, [k]: { presets: d.presets || [], tunes: d.tunes || [], profiles: d.profiles || [], levels: d.levels || [] } };
+    },
+    async presetsLoad() {
+      const r = await this.apiFetch('/api/v2/presets', { cache: 'no-store' }, 30000);
+      if (!r.ok) return;
+      const d = await r.json().catch(() => ({}));
+      this.presets.items = Array.isArray(d.items) ? d.items : [];
+      this.presets.builtin = d.builtin || {};
+      this.presets.def = d.default || 'auto';
+      this.presets.interlaceAuto = Boolean(d.interlace_auto);
+      this.presets.hbVersion = d.hb_version || '';
+      this.presets.loaded = true;
+      clearTimeout(this._presetsTimer);
+      if (this.presets.builtin.loading && (this.pp.open || this.ed.open)) this._presetsTimer = setTimeout(() => this.presetsLoad(), 4000);
+    },
+    edApply(m, keepTask = false) {
+      if (!m || !m.item) return;
+      const ed = this.ed;
+      ed.m = m;
+      if (!keepTask) {
+        ed.task = JSON.parse(JSON.stringify(m.item.Task || {}));
+        ed.outName = m.out_name || '';
+      }
+      ed.presetKey = m.preset_key || '';
+      ed.dtsMode = ((m.item.HBCluster || {}).dts_hd_mode) || m.dts_setting || 'keep_both';
+      if (m.mode === 'job' && m.token) ed.token = m.token;
+      const enc = ed.task && ed.task.VideoEncoder && ed.task.VideoEncoder.ShortName;
+      if (enc) this.edLoadEnc(enc);
+    },
+    edReset(mode, id) {
+      clearTimeout(this.ed.timer);
+      clearInterval(this._edKeepTimer);
+      Object.assign(this.ed, { open: true, mode, id, token: '', loading: true, busy: false, error: '', m: null, task: null,
+        outName: '', presetKey: '', dtsMode: '', rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '',
+        checks: [], lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false,
+        save: { open: false, name: '', desc: '', replace: false, busy: false } });
+    },
+    async edOpenDraft(row, opts = {}) {
+      if (!row || row.status !== 'ready') return;
+      this.edReset('draft', 0);
+      this.pushModalHistory();
+      const pre = Promise.all([this.edLoadOpts(), this.presets.loaded ? null : this.presetsLoad()]);
+      const body = { source_id: row.id };
+      if (opts.title != null) body.title = Number(opts.title);
+      if (opts.isNew) body.new = true;
+      const res = await this.edPost('/api/v2/prep/draft', body, 180000);
+      await pre;
+      if (!this.ed.open) return;
+      this.ed.loading = false;
+      if (!res.ok) { this.ed.error = this.edErrText(res.d.error || res.d.detail); return; }
+      this.ed.id = res.d.id;
+      this.edApply(res.d);
+      this.edFetchChecks();
+      this.prepFetch(true);
+    },
+    async edOpenJob(job) {
+      if (!job || !['WAITING', 'PAUSED'].includes(job.status)) return;
+      const force = this.edJobForce === job.id;
+      this.edJobForce = 0;
+      this.edReset('job', job.id);
+      this.pushModalHistory();
+      const pre = Promise.all([this.edLoadOpts(), this.presets.loaded ? null : this.presetsLoad()]);
+      const res = await this.edPost(`/api/v2/jobs/${job.id}/edit/open`, { force }, 120000);
+      await pre;
+      if (!this.ed.open) { if (res.ok) this.edPost(`/api/v2/jobs/${job.id}/edit/close`, { token: res.d.token }); return; }
+      this.ed.loading = false;
+      if (!res.ok) {
+        if (res.d.error === 'editing_elsewhere') {
+          this.ed.open = false;
+          this.edJobForce = job.id;
+          clearTimeout(this._edForceTimer);
+          this._edForceTimer = setTimeout(() => { this.edJobForce = 0; }, 6000);
+          this.toast(this.t('toast_ed_editing_elsewhere'), 'warn');
+          return;
+        }
+        this.ed.error = this.edErrText(res.d.error || res.d.detail);
+        return;
+      }
+      this.edApply(res.d);
+      this.ed.token = res.d.token || '';
+      clearInterval(this._edKeepTimer);
+      this._edKeepTimer = setInterval(() => this.edKeep(), 30000);
+    },
+    async edKeep() {
+      if (!this.ed.open || this.ed.mode !== 'job' || !this.ed.token) { clearInterval(this._edKeepTimer); return; }
+      const res = await this.edPost(`/api/v2/jobs/${this.ed.id}/edit/keep`, { token: this.ed.token }, 15000);
+      if (!res.ok && res.d.error === 'lock_lost') { this.ed.lockLost = true; clearInterval(this._edKeepTimer); }
+    },
+    edChanged(kind = '') {
+      // změna v editoru: po krátké pauze se úloha pošle Manageru (přepočet rozměrů, stop a příkazu)
+      if (!this.ed.task) return;
+      this.ed.seq += 1;
+      if (kind) this.ed.changed = kind;
+      this.ed.confirm = '';
+      clearTimeout(this.ed.timer);
+      this.ed.timer = setTimeout(() => this.edSend(), kind === 'name' ? 600 : 350);
+    },
+    async edSend() {
+      const ed = this.ed;
+      if (!ed.open || !ed.task) return;
+      if (ed.inflight) { ed.pending = true; return; }
+      ed.inflight = true;
+      ed.pending = false;
+      const seq = ed.seq;
+      const body = { task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, changed: ed.changed };
+      ed.changed = '';
+      let url;
+      if (ed.mode === 'job') {
+        url = `/api/v2/jobs/${ed.id}/edit/update`;
+        Object.assign(body, { token: ed.token, preset_key: ed.presetKey, rebuilt_item: ed.rebuiltItem });
+      } else {
+        url = `/api/v2/prep/draft/${ed.id}/update`;
+      }
+      const res = await this.edPost(url, body);
+      ed.inflight = false;
+      if (!ed.open) return;
+      if (!res.ok) {
+        if (res.d.error === 'lock_lost') ed.lockLost = true;
+        else this.toast(this.edErrText(res.d.error || res.d.detail), 'error');
+      } else {
+        this.edApply(res.d, ed.seq !== seq);
+        if (ed.mode === 'draft' && res.d.out_name !== undefined) this.edFetchChecks();
+      }
+      if (ed.pending || ed.seq !== seq) this.edSend();
+    },
+    async edFlush() {
+      // před odesláním / uložením: počkat na rozeslané změny
+      clearTimeout(this.ed.timer);
+      for (let i = 0; i < 60 && this.ed.inflight; i++) await new Promise(r => setTimeout(r, 100));
+      if (this.ed.seq !== this._edSentSeq) {
+        const seq = this.ed.seq;
+        await this.edSend();
+        for (let i = 0; i < 60 && this.ed.inflight; i++) await new Promise(r => setTimeout(r, 100));
+        this._edSentSeq = seq;
+      }
+    },
+    async edRebuild(presetKey, title) {
+      // jiný preset nebo titul: Manager úlohu sestaví znovu jako HandBrake GUI (stopy podle presetu)
+      const ed = this.ed;
+      if (!ed.open || ed.busy) return;
+      clearTimeout(ed.timer);
+      ed.busy = true;
+      let res;
+      if (ed.mode === 'job') {
+        res = await this.edPost(`/api/v2/jobs/${ed.id}/edit/update`, { token: ed.token, preset_key: presetKey, rebuild: true });
+        if (res.ok) ed.rebuiltItem = res.d.item;
+      } else {
+        const body = { rebuild: true };
+        if (presetKey != null) body.preset_key = presetKey;
+        if (title != null) body.title = Number(title);
+        res = await this.edPost(`/api/v2/prep/draft/${ed.id}/update`, body, 180000);
+      }
+      ed.busy = false;
+      if (!ed.open) return;
+      if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
+      ed.seq += 1;
+      this._edSentSeq = ed.seq;
+      this.edApply(res.d);
+      this.edFetchChecks();
+    },
+    edSetPreset(key) {
+      if (!key || key === this.ed.presetKey) return;
+      this.edRebuild(key, null);
+    },
+    edSetTitle(n) {
+      if (this.ed.mode !== 'draft' || Number(n) === Number(this.ed.m?.title)) return;
+      this.edRebuild(null, Number(n));
+    },
+    async edFetchChecks() {
+      if (this.ed.mode !== 'draft' || !this.ed.id) return;
+      const r = await this.apiFetch(`/api/v2/prep/draft/${this.ed.id}/checks`, { cache: 'no-store' });
+      const d = r.ok ? await r.json().catch(() => ({})) : {};
+      if (this.ed.open && Array.isArray(d.checks)) this.ed.checks = d.checks;
+    },
+    async edQueue() {
+      // Do fronty: chyby zastaví, varování projdou až na druhé kliknutí
+      const ed = this.ed;
+      if (ed.saving || !ed.m) return;
+      const force = ed.confirm === 'queue';
+      ed.saving = true;
+      await this.edFlush();
+      const res = await this.edPost(`/api/v2/prep/draft/${ed.id}/queue`, { force }, 60000);
+      ed.saving = false;
+      if (res.ok) {
+        this.toast(this.t('toast_ed_queued', ed.outName + (ed.m.out_ext || ''), res.d.job_id), 'success');
+        this.edClose(true);
+        this.prepFetch(true);
+        this.fetchState?.(true);
+        return;
+      }
+      if (res.d.error === 'checks') {
+        ed.checks = res.d.checks || [];
+        if (!ed.checks.some(c => c.level === 'error')) {
+          ed.confirm = 'queue';
+          clearTimeout(this._edConfirmTimer);
+          this._edConfirmTimer = setTimeout(() => { if (this.ed.confirm === 'queue') this.ed.confirm = ''; }, 8000);
+        }
+        return;
+      }
+      this.toast(this.edErrText(res.d.error || res.d.detail), 'error');
+    },
+    async edSaveJob() {
+      const ed = this.ed;
+      if (ed.saving || ed.lockLost || !ed.m) return;
+      ed.saving = true;
+      await this.edFlush();
+      const res = await this.edPost(`/api/v2/jobs/${ed.id}/edit/save`, {
+        token: ed.token, task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, preset_key: ed.presetKey, rebuilt_item: ed.rebuiltItem
+      }, 60000);
+      ed.saving = false;
+      if (res.ok) {
+        this.toast(this.t('toast_ed_job_saved', ed.id), 'success');
+        ed.token = '';
+        this.edClose(true);
+        this.fetchState?.(true);
+        return;
+      }
+      if (res.d.error === 'lock_lost') { ed.lockLost = true; return; }
+      this.toast(this.edErrText(res.d.error || res.d.detail), 'error');
+    },
+    edClose(done = false) {
+      const ed = this.ed;
+      clearTimeout(ed.timer);
+      clearInterval(this._edKeepTimer);
+      if (ed.mode === 'job' && ed.token) this.edPost(`/api/v2/jobs/${ed.id}/edit/close`, { token: ed.token });
+      else if (ed.mode === 'draft' && !done && ed.task && ed.seq !== this._edSentSeq && !ed.inflight) this.edSend();
+      ed.open = false;
+      ed.save.open = false;
+      if (ed.mode === 'draft') setTimeout(() => this.prepFetch(true), 400);
+    },
+    async edDiscardDraft() {
+      // rozpracovanou úlohu zahodit (dvojí kliknutí)
+      if (this.ed.confirm !== 'discard') {
+        this.ed.confirm = 'discard';
+        clearTimeout(this._edConfirmTimer);
+        this._edConfirmTimer = setTimeout(() => { if (this.ed.confirm === 'discard') this.ed.confirm = ''; }, 4000);
+        return;
+      }
+      clearTimeout(this.ed.timer);
+      await this.edPost(`/api/v2/prep/draft/${this.ed.id}/delete`, {});
+      this.ed.open = false;
+      this.prepFetch(true);
+    },
+    edErrText(code) {
+      const c = String(code || 'failed');
+      const k = 'ed_err_' + c;
+      const s = this.t(k);
+      return s === k ? this.t('ed_err_failed') : s;
+    },
+    edCheckText(c) {
+      if (!c) return '';
+      if (c.code === 'name_in_queue') return this.t('ed_chk_name_in_queue', c.job_id || '?');
+      if (c.code === 'hb_version') return this.t('ed_chk_hb_version', c.scan || '?', c.cluster || '?');
+      const k = 'ed_chk_' + c.code;
+      const s = this.t(k);
+      return s === k ? c.code : s;
+    },
+    // --- titul, rozsah
+    edTitleLabel(tt) {
+      const parts = [this.t('ed_title_no', tt.title)];
+      if (tt.playlist) parts.push(tt.playlist);
+      if (tt.duration) parts.push(this.prepFmtDur(tt.duration));
+      if (tt.chapters) parts.push(this.t('ed_title_chapters', tt.chapters));
+      if (tt.main) parts.push('★');
+      return parts.join(' · ');
+    },
+    edRangeMax() {
+      const t = this.ed.task || {};
+      if (Number(t.PointToPointMode) === 0) return Math.max(1, (this.edSti.Chapters || []).length);
+      return 0;
+    },
+    edSetRangeMode(v) {
+      const t = this.ed.task;
+      const mode = Number(v);
+      t.PointToPointMode = mode;
+      const dur = Math.max(1, Math.round(this.edDurationS || 0));
+      if (mode === 0) { t.StartPoint = 1; t.EndPoint = Math.max(1, (this.edSti.Chapters || []).length); }
+      else if (mode === 1) { t.StartPoint = 0; t.EndPoint = dur; }
+      else { const fps = Number(this.edSti.Fps || 25); t.StartPoint = 0; t.EndPoint = Math.round(dur * fps); }
+      this.edChanged('');
+    },
+    // --- rozměry
+    edResLimit() {
+      const t = this.ed.task || {};
+      const w = Number(t.MaxWidth || 0), h = Number(t.MaxHeight || 0);
+      if (!w && !h) return 'none';
+      const hit = ED_RES_LIMITS.find(x => x.w === w && x.h === h);
+      return hit ? hit.key : 'custom';
+    },
+    edSetResLimit(key) {
+      const t = this.ed.task;
+      if (key === 'none') { t.MaxWidth = null; t.MaxHeight = null; }
+      else if (key !== 'custom') { const x = ED_RES_LIMITS.find(r => r.key === key); if (x) { t.MaxWidth = x.w; t.MaxHeight = x.h; } }
+      else { t.MaxWidth = t.MaxWidth || t.Width || 1920; t.MaxHeight = t.MaxHeight || t.Height || 1080; }
+      this.edChanged('width');
+    },
+    edSetCropMode(v) {
+      this.ed.task.Cropping.CropMode = Number(v);
+      this.edChanged('crop');
+    },
+    edSetPadMode(v) {
+      const p = this.ed.task.Padding || (this.ed.task.Padding = { Color: 'black', Mode: 0, X: 0, Y: 0, W: 0, H: 0, Bottom: 0, Right: 0 });
+      p.Mode = Number(v);
+      if (!p.Mode) { p.X = 0; p.Y = 0; p.Bottom = 0; p.Right = 0; }
+      this.edChanged('pad');
+    },
+    edSizeText(w, h, parX, parY) {
+      if (!w || !h) return '—';
+      const dw = Math.round(w * (Number(parX) || 1) / (Number(parY) || 1));
+      const ar = (dw / h).toFixed(2);
+      return `${w}×${h}` + (dw !== Number(w) ? ` → ${dw}×${h}` : '') + ` · ${ar}:1`;
+    },
+    // --- filtry: objekty {DisplayName, Key/ShortName} – editor pracuje s klíčem, Manager doplní název z katalogu
+    edFilterKey(obj, field = 'Key') { return (obj && (obj[field] || obj.Key || obj.ShortName)) || ''; },
+    edSetFilterObj(prop, key, field = 'Key') {
+      this.ed.task[prop] = { DisplayName: key, [field]: key };
+      this.edChanged('');
+    },
+    edFilterList(kind) { return (this.edOpts && this.edOpts.filters && this.edOpts.filters[kind]) || []; },
+    edSetDeint(v) {
+      const t = this.ed.task;
+      t.DeinterlaceFilter = Number(v);
+      if (t.DeinterlaceFilter && !t.CombDetect) t.CombDetect = 2;
+      t.DeinterlacePreset = { DisplayName: 'Default', ShortName: 'default' };
+      this.edChanged('');
+    },
+    edSetDenoise(v) {
+      const t = this.ed.task;
+      t.Denoise = Number(v);
+      t.DenoisePreset = { DisplayName: 'Medium', ShortName: 'medium' };
+      t.DenoiseTune = { DisplayName: 'None', ShortName: 'none' };
+      this.edChanged('');
+    },
+    edSetSharpen(v) {
+      const t = this.ed.task;
+      t.Sharpen = Number(v);
+      t.SharpenPreset = { DisplayName: 'Medium', Key: 'medium' };
+      t.SharpenTune = { DisplayName: 'None', Key: 'none' };
+      this.edChanged('');
+    },
+    edInterlaceFix() {
+      // doporučení: prokládaný zdroj → Decomb s výchozí detekcí prokládání (jako HandBrake)
+      const t = this.ed.task;
+      t.DeinterlaceFilter = 2;
+      t.DeinterlacePreset = { DisplayName: 'Default', ShortName: 'default' };
+      if (!t.CombDetect) t.CombDetect = 2;
+      this.edChanged('');
+    },
+    // --- video
+    edSetVideoEncoder(id) {
+      const t = this.ed.task;
+      t.VideoEncoder = { ShortName: id };
+      t.VideoPreset = null;
+      t.VideoTunes = [];
+      t.VideoProfile = { ShortName: 'auto' };
+      t.VideoLevel = { ShortName: 'auto' };
+      this.edLoadEnc(id);
+      this.edChanged('');
+    },
+    edVideoTune() { const v = (this.ed.task.VideoTunes || [])[0]; return (v && v.ShortName) || 'none'; },
+    edSetVideoTune(v) { this.ed.task.VideoTunes = (v && v !== 'none') ? [{ ShortName: v }] : []; this.edChanged(''); },
+    edSetShort(prop, v) { this.ed.task[prop] = v ? { ShortName: v } : null; this.edChanged(''); },
+    edEncWorkersText(v) {
+      if (!v) return '';
+      if (!v.hw) return '';
+      return (v.workers && v.workers.length) ? this.t('ed_enc_workers', v.workers.join(', ')) : this.t('ed_enc_no_workers');
+    },
+    edFps() { const f = this.ed.task?.Framerate; return (f == null || f === '' || f === 0) ? 'auto' : String(f); },
+    edSetFps(v) {
+      const t = this.ed.task;
+      if (v === 'auto') { t.Framerate = null; if (Number(t.FramerateMode) === 1) t.FramerateMode = 2; }
+      else { t.Framerate = Number(v); if (Number(t.FramerateMode) === 2) t.FramerateMode = 1; }
+      this.edChanged('');
+    },
+    // --- zvuk
+    edAudioEncoders() {
+      const fmt = Number(this.ed.task?.OutputFormat ?? 2);
+      const key = fmt === 0 ? 'SupportsMP4' : (fmt === 3 ? 'SupportsWebM' : 'SupportsMkv');
+      return (this.edOpts?.audio || []).filter(a => a[key] !== false);
+    },
+    edAudioIsPass(tr) { return Boolean(tr && tr.Encoder && tr.Encoder.IsPassthru); },
+    edAudioAdd() {
+      const src = this.edSti.AudioTracks || [];
+      if (!src.length) return;
+      this.ed.task.AudioTracks.push({ ScannedTrack: { TrackNumber: src[0].TrackNumber }, Encoder: { ShortName: 'copy' }, MixDown: '', Bitrate: 0,
+        SampleRate: 0, EncoderRateType: 0, Quality: null, Gain: 0, DRC: 0 });
+      this.edChanged('');
+    },
+    edTrackRemove(list, i) { list.splice(i, 1); this.edChanged(''); },
+    edTrackMove(list, i, d) {
+      const j = i + d;
+      if (j < 0 || j >= list.length) return;
+      const x = list.splice(i, 1)[0];
+      list.splice(j, 0, x);
+      this.edChanged('');
+    },
+    edAudioSrcLabel(a) {
+      if (!a) return '';
+      return `${a.TrackNumber}: ${a.Description || a.Language || ''}` + (a.Name ? ` – ${a.Name}` : '');
+    },
+    edSetAudioEncoder(tr, id) {
+      tr.Encoder = { ShortName: id };
+      tr.Bitrate = 0;
+      tr.MixDown = '';
+      this.edChanged('');
+    },
+    edSetAudioSrc(tr, tn) { tr.ScannedTrack = { TrackNumber: Number(tn) }; this.edChanged(''); },
+    edPassthruOn(short) { return (this.ed.task.AudioPassthruOptions || []).some(x => (x.ShortName || x) === short); },
+    edTogglePassthru(short) {
+      const t = this.ed.task;
+      const cur = (t.AudioPassthruOptions || []).map(x => x.ShortName || x);
+      t.AudioPassthruOptions = (cur.includes(short) ? cur.filter(x => x !== short) : cur.concat([short])).map(x => ({ ShortName: x }));
+      this.edChanged('');
+    },
+    edDtsPairOf(i) { return ((this.ed.m?.dts?.pairs) || []).find(p => p.index === i) || null; },
+    edDtsToggle() {
+      this.ed.dtsMode = this.ed.dtsMode === 'merge' ? 'keep_both' : 'merge';
+      this.edChanged('');
+    },
+    edFmtBytes(b) {
+      const n = Number(b || 0);
+      if (n >= 1073741824) return (n / 1073741824).toFixed(1).replace('.', this.uiLang === 'cs' ? ',' : '.') + ' GB';
+      return Math.max(1, Math.round(n / 1048576)) + ' MB';
+    },
+    // --- titulky
+    edSubSrcLabel(s) {
+      if (!s) return '';
+      if (s.IsFakeForeignAudioScanTrack) return this.t('ed_sub_fas');
+      return `${s.TrackNumber}: ${s.Language || s.LanguageCode || ''}` + (s.Name ? ` – ${s.Name}` : '');
+    },
+    edSubLabel(tr) {
+      const st = tr.SourceTrack || {};
+      if (tr.IsSrtSubtitle) return this.t('ed_sub_file', (tr.SrtPath || '').split(/[\\/]/).pop(), st.LanguageCode || 'und');
+      return this.edSubSrcLabel(st);
+    },
+    edSubAdd(v) {
+      if (v === '' || v == null) return;
+      const list = this.ed.task.SubtitleTracks || (this.ed.task.SubtitleTracks = []);
+      if (v === 'fas') list.push({ SourceTrack: { IsFakeForeignAudioScanTrack: true, TrackNumber: 0 }, Forced: true, Burned: false, Default: false });
+      else list.push({ SourceTrack: { TrackNumber: Number(v) }, Forced: false, Burned: false, Default: false });
+      this.edChanged('');
+    },
+    edSrtAdd(path) {
+      const f = ((this.ed.m && this.ed.m.srt_files) || []).find(x => x.path === path);
+      if (!f) return;
+      const list = this.ed.task.SubtitleTracks || (this.ed.task.SubtitleTracks = []);
+      list.push({ IsSrtSubtitle: true, SrtPath: f.path, SrtLangCode: f.lang || 'und', SrtCharCode: 'UTF-8', SrtOffset: 0, Forced: false, Burned: false, Default: false, SourceTrack: {} });
+      this.ed.srtSel = '';
+      this.edChanged('');
+    },
+    edSubFlag(tr, flag) {
+      // výchozí i vypálená smí být jen jedna stopa (jako HandBrake)
+      const v = !tr[flag];
+      if (v && (flag === 'Default' || flag === 'Burned')) (this.ed.task.SubtitleTracks || []).forEach(x => { x[flag] = false; });
+      tr[flag] = v;
+      this.edChanged('');
+    },
+    // --- příkaz a uložení jako preset
+    edCliText() {
+      const q = s => (/^[A-Za-z0-9_\-.,:=/+@%]+$/.test(s) ? s : `"${String(s).replace(/(["\\$`])/g, '\\$1')}"`);
+      return ((this.ed.m && this.ed.m.cli) || []).map(q).join(' ');
+    },
+    async edCopyCli() {
+      const txt = this.edCliText();
+      let ok = false;
+      try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(txt); ok = true; } } catch (e) { ok = false; }
+      if (!ok) {
+        // http:// v LAN nemá clipboard API → záložní kopírování přes skryté pole
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = txt; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); document.body.removeChild(ta);
+        } catch (e) { ok = false; }
+      }
+      if (ok) { this.ed.cliCopied = true; setTimeout(() => { this.ed.cliCopied = false; }, 1500); }
+      else this.toast(this.t('ed_cli_copy_failed'), 'warn');
+    },
+    edOpenSavePreset() {
+      const p = this.ed.m?.preset || {};
+      Object.assign(this.ed.save, { open: true, busy: false, replace: false,
+        name: p.kind === 'user' ? p.name : ((p.name || this.t('ed_preset_new_name')) + ' ' + this.t('ed_preset_copy_suffix')), desc: '' });
+    },
+    async edSavePreset() {
+      const ed = this.ed, sv = ed.save;
+      const name = String(sv.name || '').trim();
+      if (!name || sv.busy) return;
+      sv.busy = true;
+      await this.edFlush();
+      const cur = ed.m?.preset || {};
+      const body = { name, task: ed.task, base_key: ed.presetKey, description: sv.desc || '' };
+      if (sv.replace && cur.kind === 'user') body.replace_key = cur.key;
+      const res = await this.edPost('/api/v2/presets/save', body, 60000);
+      sv.busy = false;
+      if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
+      sv.open = false;
+      this.toast(this.t('toast_pp_saved', res.d.name), 'success');
+      await this.presetsLoad();
+      // úloha teď odpovídá uloženému presetu (už není „upravená“); nic se nepřestavuje
+      ed.presetKey = res.d.key;
+      if (ed.mode === 'draft') {
+        const r2 = await this.edPost(`/api/v2/prep/draft/${ed.id}/update`, { task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, preset_key: res.d.key });
+        if (r2.ok) this.edApply(r2.d);
+      } else {
+        this.edChanged('');
+      }
+    },
+    edPresetLabel(p) {
+      if (!p) return '';
+      return p.name + (p.loaded === false ? ' …' : '');
+    },
+    // ---------------------------------------------------------------- PRESETY (okno Presety)
+    ppOpen() {
+      this.pp.open = true;
+      this.pp.result = null;
+      this.pp.confirm = '';
+      this.pushModalHistory();
+      this.presetsLoad();
+    },
+    async ppImport(ev) {
+      const f = ev && ev.target && ev.target.files && ev.target.files[0];
+      if (ev && ev.target) ev.target.value = '';
+      if (!f || this.pp.importing) return;
+      this.pp.importing = true;
+      this.pp.result = null;
+      const fd = new FormData();
+      fd.append('file', f, f.name);
+      const r = await this.apiFetch('/api/v2/presets/import' + (this.pp.replace ? '?replace=true' : ''), { method: 'POST', body: fd }, 120000);
+      const d = await r.json().catch(() => ({}));
+      this.pp.importing = false;
+      if (!r.ok || !d.ok) { this.toast(this.t('toast_pp_import_failed', this.edErrText(d.error || d.detail)), 'error'); return; }
+      this.pp.result = d;
+      await this.presetsLoad();
+    },
+    async ppExport(keys) {
+      const list = (keys || []).filter(Boolean);
+      if (!list.length) return;
+      const r = await this.apiFetch('/api/v2/presets/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: list }) }, 60000);
+      if (!r.ok) { this.toast(this.t('toast_prep_failed'), 'error'); return; }
+      const blob = await r.blob();
+      const cd = r.headers.get('content-disposition') || '';
+      const m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+      const name = m ? decodeURIComponent(m[1]) : 'presets.json';
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    },
+    ppStartRename(p) { this.pp.renameKey = p.key; this.pp.renameVal = p.name; },
+    async ppRename() {
+      const key = this.pp.renameKey, name = String(this.pp.renameVal || '').trim();
+      if (!key || !name) { this.pp.renameKey = ''; return; }
+      const res = await this.edPost('/api/v2/presets/rename', { key, name });
+      if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
+      this.pp.renameKey = '';
+      await this.presetsLoad();
+    },
+    async ppDelete(p) {
+      // nevratné → dvojí kliknutí
+      if (this.pp.confirm !== 'del:' + p.key) {
+        this.pp.confirm = 'del:' + p.key;
+        clearTimeout(this._ppConfirmTimer);
+        this._ppConfirmTimer = setTimeout(() => { this.pp.confirm = ''; }, 4000);
+        return;
+      }
+      this.pp.confirm = '';
+      const res = await this.edPost('/api/v2/presets/delete', { key: p.key });
+      if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
+      this.pp.sel = this.pp.sel.filter(k => k !== p.key);
+      this.toast(this.t('toast_pp_deleted', p.name), 'info');
+      await this.presetsLoad();
+    },
+    async ppSetDefault(v) {
+      const d = await this.prepPost('/api/v2/prep/settings', { default_preset: String(v || 'auto') });
+      if (d) this.presets.def = d.default_preset || 'auto';
+    },
+    async ppSetInterlace(on) {
+      const d = await this.prepPost('/api/v2/prep/settings', { interlace_auto: Boolean(on) });
+      if (d) this.presets.interlaceAuto = Boolean(d.interlace_auto);
+    },
+    ppKindLabel(p) { return this.t(p.kind === 'hbc' ? 'pp_kind_hbc' : (p.kind === 'user' ? 'pp_kind_user' : 'pp_kind_hb')); },
+    ppQualityText(p) {
+      if (p.rf != null) return 'RF ' + String(p.rf).replace('.', this.uiLang === 'cs' ? ',' : '.');
+      return p.bitrate ? (p.bitrate + ' kb/s') : '';
+    },
+    prepDraftOf(row) { return (row && (this.prep.drafts || {})[row.id]) || null; },
+    ppDesc(p) {
+      // popis presetu v jazyce webu (presety HB Clusteru mají text v locales), jinak popis z presetu
+      if (!p) return '';
+      if (p.desc_key) { const s = this.t(p.desc_key); if (s !== p.desc_key) return s; }
+      return p.desc || '';
+    },
+    ppWarnText(w) {
+      const str = String(w || '');
+      const i = str.indexOf(':');
+      if (i < 0) return str;
+      const k = 'pp_warn_' + str.slice(0, i);
+      const s = this.t(k, str.slice(i + 1));
+      return s === k ? str : s;
+    },
     switchTab(t, settingsSec = null, preserveSearch = false) {
       {
         // krátká animace loga podle záložky: fronta/dokončené/hledání = pulz středu, workery/monitoring = rohy,
@@ -4211,6 +4933,8 @@ createApp({
     onPopState(ev) {
       // Gesto / tlačítko Zpět na mobilu i desktopu: nejdřív zavřít otevřené okno/nabídku, pak vrátit předchozí záložku nebo sekci Nastavení.
       if (this.folderBrowser?.open) { this.folderBrowser.open = false; return; }
+      if (this.ed?.open) { this.edClose(); return; }
+      if (this.pp?.open) { this.pp.open = false; return; }
       if (this.prepPicker?.open) { this.prepPicker.open = false; return; }
       if (this.prepDetail?.open) { this.prepDetail.open = false; return; }
       if (this.smbModal?.open) { this.smbModal.open = false; this.confirmingClearSmb = false; return; }
@@ -6144,6 +6868,7 @@ createApp({
       this.$nextTick(() => { this.initSortable(); this.checkHeaderWorkersOverflow(); this.syncPulseAnimations(); });
     });
     this.checkGhcrUpdate(false, true);
+    setTimeout(() => this.presetsLoad(), 2500);     // presety a výchozí preset (Nové úlohy, Nastavení) – 2.16.0-dev.3
     if (typeof ResizeObserver !== 'undefined' && this.$refs.headerTopRow) {
       this.resizeObserver = new ResizeObserver(() => { this.checkHeaderWorkersOverflow(); });
       this.resizeObserver.observe(this.$refs.headerTopRow);

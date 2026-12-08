@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.16.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -379,6 +379,9 @@ class AppState:
     auto_clean_empty_subs = True
     auto_extract_forced_subs = True
     write_mkv_stats = True
+    # Technické údaje o převodu v globálních tagech výsledného MKV (2.16.0-dev.3): preset, generace presetu, parametry
+    # převodu, verze HandBrake a datum – nikdy jméno, počítač, worker ani název HB Clusteru (zapisuje worker)
+    write_encoding_tags = True
     lpcm_passthru = True
     # Kodéry grafiky (2.14) – stejné předvolby jako HandBrake → Preferences → Video (do exportované fronty se neukládají),
     # výchozí hodnoty jako v HandBrake: dekódovat na grafice (QSV / NVDEC) a Intel QSV v režimu Low Power.
@@ -414,6 +417,10 @@ class AppState:
     linux_default_outputs_dir = "/mnt/nas/outputs"
     linux_default_temp_dir = "/mnt/nvme/hb_temp"
     prep_scan_parallel = 1   # Nové úlohy (2.16): skenů HandBrake na Manageru najednou (1–2)
+    # Nové úlohy (2.16.0-dev.3): výchozí preset nového filmu – "auto" = podle roku a rozlišení (presety HB Clusteru),
+    # "manual" = vybrat ručně, jinak klíč presetu (hbc:… / user:… / hb:…); prokládaný zdroj → filtr rovnou zapnout
+    prep_default_preset = "auto"
+    prep_interlace_auto = False
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -989,8 +996,8 @@ def get_effective_ui_prefs() -> dict:
 
 CONFIG_KEYS = (
     "ui_lang", "onboarding_done", "maintenance_mode", "auto_clean_history", "convert_ass_to_srt", "ass_srt_mode", "burn_in_subs", "dts_hd_mode", "auto_clean_empty_subs",
-    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power", "smart_premux",
-    "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
+    "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
+    "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
     "default_prioritize_4k", "min_free_output_gb", "continue_encoding_on_disk_full",
@@ -998,7 +1005,7 @@ CONFIG_KEYS = (
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
     "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
-    "prep_scan_parallel"
+    "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto"
 )
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
@@ -1051,6 +1058,9 @@ def load_manager_config():
         if isinstance(cfg.get("pending_worker_windows_settings"), dict):
             AppState.pending_worker_windows_settings = dict(cfg["pending_worker_windows_settings"])
         AppState.analytics_seeded = bool(cfg.get("analytics_seeded", False))
+        if "write_encoding_tags" not in cfg:
+            # nové nastavení (2.16.0-dev.3): kdo má vypnuté statistiky stop (profil „Přesně jako HandBrake“), má vypnuté i tohle
+            AppState.write_encoding_tags = bool(AppState.write_mkv_stats)
         if AppState.ui_lang not in ("en", "cs"):
             AppState.ui_lang = "en"
         if AppState.ass_srt_mode not in VALID_ASS_SRT_MODES:
@@ -1069,6 +1079,10 @@ def load_manager_config():
             AppState.ram_format = "gb_ratio"
         if AppState.default_power_mode not in VALID_POWER_MODES:
             AppState.default_power_mode = "AUTO"
+        if not isinstance(AppState.prep_default_preset, str) or len(AppState.prep_default_preset) > 200 or \
+                not re.match(r"^(auto|manual|(hbc|hb|user):.+)$", AppState.prep_default_preset or ""):
+            AppState.prep_default_preset = "auto"
+        AppState.prep_interlace_auto = bool(AppState.prep_interlace_auto)
         if AppState.prep_scan_parallel not in (1, 2):
             AppState.prep_scan_parallel = 2 if AppState.prep_scan_parallel > 2 else 1
     except Exception as e:
@@ -3799,7 +3813,7 @@ def ffprobe_worker_loop():
                     hb_bin = resolve_manager_own_tool("hbcli") or shutil.which("HandBrakeCLI")
                     if hb_bin:
                         try:
-                            s_res = subprocess.run([hb_bin, "-i", trans_p, "-t", str(t_num or 1), "--previews", "1:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
+                            s_res = subprocess.run([hb_bin, "-i", trans_p, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
                             s_out = (s_res.stdout or "") + "\n" + (s_res.stderr or "")
                             m_sz = re.search(r"\+\s*size:\s*(\d+)x(\d+)", s_out)
                             if m_sz:
