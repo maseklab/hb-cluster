@@ -3,7 +3,11 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.16.0] - Unreleased
 ### Added
-- **New jobs tab (beta):** pick films, folders or Blu-ray and DVD discs (folders or ISO) in Inputs and the Manager lists what they contain – titles, audio and subtitle tracks, HDR – using the same HandBrake scan as the HandBrake GUI, so title numbers and crop match. Results are cached across restarts and sources already in the queue or history are marked; creating jobs from the list comes next.
+- **New jobs tab (beta):** pick films, folders or Blu-ray and DVD discs (folders or ISO) in Inputs and the Manager lists what they contain – titles, audio and subtitle tracks, HDR, average bitrate – using the same HandBrake scan as the HandBrake GUI, so title numbers, chapters and crop match. The picker shows folder sizes and what a folder holds (a disc deeper inside, ISO, MKV, REMUX, a series with its seasons and episodes) and greys out samples; results are cached across restarts and sources already in the queue or history are marked. Creating jobs from the list comes next.
+
+### Fixed
+- **Deleting a worker** needs a second click when *Require two-click confirmation* is on, like other irreversible actions.
+- **Manager log:** a worker connected through a tunnel no longer gets a "new IP address" note every hour.
 
 ## [2.15.0] - 2026-12-07
 ### Added

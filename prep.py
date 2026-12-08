@@ -33,12 +33,21 @@ from collections import deque
 import models
 import manager_core as mc
 import disc_structure as ds
+import media_names as mn
 from database import SessionLocal, DATA_DIR, set_tx_immediate
 
 PREP_DIR = os.path.join(DATA_DIR, "prep")
 CACHE_DIR = os.path.join(PREP_DIR, "cache")
 TMP_DIR = os.path.join(PREP_DIR, "tmp")
-CACHE_FORMAT = 1                    # zvýšit, když se změní obsah mezipaměti (struktura, sken, souhrn)
+CACHE_FORMAT = 2                    # zvýšit, když se změní obsah mezipaměti (struktura, sken); 2 = dev.2 (tituly
+                                    # Blu-ray přesně jako libbluray 1.4 – stopy STN, kapitoly, zvuk z vybraného úseku)
+INFO_FORMAT = 2                     # zvýšit, když se změní souhrn pro tabulku (build_info) – stačí přepočítat z mezipaměti
+FOLDERS_FILE = os.path.join(PREP_DIR, "folders.json")
+FOLDER_FORMAT = 1
+FOLDER_STALE_S = 300                # údaje o složce starší než 5 min se ukážou hned a přepočítají na pozadí
+FOLDER_MAX_ENTRIES = 100000         # pojistka pro jednu složku (položek při procházení)
+FOLDER_MAX_S = 60.0
+FOLDER_CACHE_MAX = 20000
 CACHE_MAX_BYTES = 256 * 1024 * 1024
 CACHE_MAX_FILES = 20000
 
@@ -147,7 +156,9 @@ def _kind_of_file(name: str) -> str:
 
 # ------------------------------------------------------------------------------ procházení (výběr zdroje)
 def browse(rel: str = "") -> dict:
-    """Obsah složky v Inputs pro výběr zdroje: složky (u disků druh) a video soubory / ISO. Nic nečte uvnitř souborů."""
+    """Obsah složky v Inputs pro výběr zdroje: složky (u disků druh; velikost a obsah z mezipaměti – počítá se na
+    pozadí) a video soubory / ISO (u dílu seriálu štítek S01E02). Ukázky (sample) jsou vidět, ale nejdou vybrat.
+    Nic nečte uvnitř souborů."""
     root = inputs_root()
     if not os.path.isdir(root):
         return {"ok": False, "detail": "inputs_missing", "root": root}
@@ -156,13 +167,16 @@ def browse(rel: str = "") -> dict:
         raise ValueError("not_a_folder")
     cur_rel = to_rel(cur)
     kind_here, _ = _kind_of_dir(cur)
+    own_seasons = mn.seasons_of_name(os.path.basename(cur))
+    hint = own_seasons[0] if len(own_seasons) == 1 and own_seasons[0] > 0 else None
     dirs, files, hidden = [], [], 0
     try:
         entries = sorted(os.scandir(cur), key=lambda e: e.name.lower())
     except OSError as e:
         raise ValueError(f"unreadable: {e.strerror or e}")
     for e in entries[:MAX_BROWSE_ENTRIES * 2]:
-        if _hidden(e.name):
+        sample_dir = e.name.lower() in ("sample", "samples")
+        if _hidden(e.name) and not sample_dir:
             hidden += 1
             continue
         try:
@@ -174,10 +188,14 @@ def browse(rel: str = "") -> dict:
             continue
         rel_e = (cur_rel + "/" + e.name) if cur_rel else e.name
         if is_dir:
+            if sample_dir:
+                dirs.append({"name": e.name, "rel": rel_e, "kind": "", "sample": True})
+                continue
             k, _ = _kind_of_dir(e.path)
             if not k and e.name.upper() in ("BDMV", "VIDEO_TS") and kind_here:
                 continue                       # vnitřek disku – zdrojem je složka disku
-            dirs.append({"name": e.name, "rel": rel_e, "kind": k})
+            dirs.append({"name": e.name, "rel": rel_e, "kind": k, "remux": mn.is_remux(e.name),
+                         "seasons": mn.seasons_of_name(e.name)[:20]})
         else:
             k = _kind_of_file(e.name)
             if not k:
@@ -188,21 +206,249 @@ def browse(rel: str = "") -> dict:
                 size, mtime = st.st_size, st.st_mtime
             except OSError:
                 size, mtime = 0, 0
+            it = {"name": e.name, "rel": rel_e, "kind": k, "size": size, "mtime": mtime}
             if _is_sample(e.name, size):
-                hidden += 1
-                continue
-            files.append({"name": e.name, "rel": rel_e, "kind": k, "size": size, "mtime": mtime})
+                it["sample"] = True
+            else:
+                it["ep"] = mn.episode_label(e.name, hint) if k == "file" else ""
+                it["remux"] = mn.is_remux(e.name)
+            files.append(it)
         if len(dirs) + len(files) >= MAX_BROWSE_ENTRIES:
             break
-    listed = _listed_rels([d["rel"] for d in dirs if d["kind"]] + [f["rel"] for f in files])
+    listed = _listed_rels([d["rel"] for d in dirs if d.get("kind")] + [f["rel"] for f in files if not f.get("sample")])
     for it in dirs + files:
         it["in_list"] = it["rel"] in listed
+    infos = FOLDERS.lookup([d["rel"] for d in dirs if not d.get("sample")], request=True)
+    for d in dirs:
+        if not d.get("sample"):
+            d["info"], d["fresh"] = infos.get(d["rel"], (None, False))
     parent = None
     if cur_rel:
         parent = cur_rel.rsplit("/", 1)[0] if "/" in cur_rel else ""
     return {"ok": True, "rel": cur_rel, "parent": parent, "root_name": os.path.basename(os.path.normpath(root)) or root,
             "kind": kind_here, "dirs": dirs, "files": files, "hidden": hidden,
             "truncated": len(dirs) + len(files) >= MAX_BROWSE_ENTRIES}
+
+
+# ------------------------------------------------------------------------------ velikost a obsah složek (na pozadí)
+def folder_summary(path: str) -> dict:
+    """Celá složka (i podsložky): velikost všech souborů (bez systémových složek NASu), počet videí a ISO, disky
+    Blu-ray / DVD uvnitř, ukázky, REMUX, seriál. Jen názvy a velikosti (stat) – do souborů nečte."""
+    t0 = time.monotonic()
+    root = inputs_root()
+    size = n_files = n_samples = walked = 0
+    videos, direct_videos, isos, discs, child_dirs = [], [], [], [], []
+    ext = {}
+    biggest = None
+    remux = mn.is_remux(os.path.basename(path))
+    truncated = False
+    stack = [(path, 0, "", False)]                   # (složka, hloubka, kořen disku, ve kterém leží, ve složce Sample)
+    while stack and not truncated:
+        folder, depth, in_disc, in_sample = stack.pop()
+        if depth > MAX_DEPTH:
+            truncated = True
+            break
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for e in entries:
+            walked += 1
+            if walked > FOLDER_MAX_ENTRIES or time.monotonic() - t0 > FOLDER_MAX_S:
+                truncated = True
+                break
+            name = e.name
+            try:
+                if e.is_symlink():
+                    if not mc.is_path_within(root, e.path) or e.is_dir(follow_symlinks=True):
+                        continue                      # odkazy ven a odkazy na složky nesledovat (smyčky)
+                is_dir = e.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                low = name.lower()
+                if depth == 0:
+                    child_dirs.append(name)
+                sample = in_sample or low in ("sample", "samples")
+                if not sample and _hidden(name):
+                    continue                          # @eaDir, #recycle … se do velikosti nepočítají
+                disc = in_disc
+                if not in_disc and not sample:
+                    k, droot = _kind_of_dir(e.path)
+                    if k:
+                        disc = droot
+                        if len(discs) < 50:
+                            discs.append({"kind": k, "rel": to_rel(droot), "name": os.path.basename(droot)})
+                        remux = remux or mn.is_remux(name)
+                stack.append((e.path, depth + 1, disc, sample))
+                continue
+            try:
+                sz = e.stat(follow_symlinks=True).st_size
+            except OSError:
+                continue
+            size += sz
+            n_files += 1
+            if in_disc:
+                continue                              # obsah disku (m2ts, VOB) nejsou samostatná videa
+            k = _kind_of_file(name)
+            if not k:
+                continue
+            if in_sample or _is_sample(name, sz):
+                n_samples += 1
+                continue
+            remux = remux or mn.is_remux(name)
+            if k == "iso":
+                isos.append(name)
+                continue
+            videos.append(name)
+            if depth == 0:
+                direct_videos.append(name)
+            x = os.path.splitext(name)[1].lower().lstrip(".")
+            ext[x] = ext.get(x, 0) + 1
+            if biggest is None or sz > biggest["size"]:
+                biggest = {"name": name, "size": sz}
+    disc_names = [d["name"] for d in discs]
+    series = mn.series_summary(os.path.basename(path), child_dirs + [n for n in isos], videos, direct_videos)
+    if series is None and len(discs) >= 2:
+        series = mn.series_summary(os.path.basename(path), disc_names, [], [])
+    top_ext = sorted(ext.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+    return {"v": FOLDER_FORMAT, "size": size, "files": n_files, "videos": len(videos), "ext": [x for x, _ in top_ext],
+            "isos": len(isos), "iso_name": isos[0] if len(isos) == 1 else "", "n_discs": len(discs), "discs": discs[:20],
+            "samples": n_samples, "remux": remux, "series": series, "biggest": biggest, "truncated": truncated,
+            "ms": int((time.monotonic() - t0) * 1000)}
+
+
+class _Folders:
+    """Velikost a obsah složek pro výběr zdrojů: počítá jedno vlákno na pozadí (nejdřív právě otevřená složka),
+    výsledky v paměti a v /data/prep/folders.json – po znovuotevření se ukážou hned a starší než 5 min se přepočítají."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.q = deque()
+        self.queued = set()
+        self.cache = None
+        self.dirty = False
+        self.last_save = 0.0
+        self.thread = None
+        self.busy = ""
+        self.stopping = False
+
+    def _ensure(self):
+        if self.cache is None:
+            self.cache = {}
+            try:
+                with open(FOLDERS_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if d.get("format") == FOLDER_FORMAT and isinstance(d.get("items"), dict):
+                    self.cache = d["items"]
+            except (OSError, ValueError):
+                pass
+        if self.thread is None or not self.thread.is_alive():
+            self.stopping = False
+            self.thread = threading.Thread(target=self._loop, name="hb-prep-folders", daemon=True)
+            self.thread.start()
+
+    @staticmethod
+    def _mtime(abs_p):
+        try:
+            return int(os.stat(abs_p).st_mtime)
+        except OSError:
+            return None
+
+    def lookup(self, rels, request=True) -> dict:
+        """rel → (údaje nebo None, aktuální). Chybějící a zastaralé zařadí k přepočtu (request=True)."""
+        out, want = {}, []
+        now = time.time()
+        with self.lock:
+            self._ensure()
+            for rel in rels or []:
+                try:
+                    abs_p = resolve_rel(rel)
+                except ValueError:
+                    continue
+                ent = self.cache.get(rel)
+                m = self._mtime(abs_p)
+                fresh = bool(ent) and now - float(ent.get("t") or 0) < FOLDER_STALE_S and ent.get("m") == m
+                out[rel] = ((ent or {}).get("s"), fresh)
+                if not fresh and rel not in self.queued and rel != self.busy:
+                    want.append(rel)
+            if request and want:
+                for rel in reversed(want):          # nejdřív to, co uživatel právě vidí
+                    self.q.appendleft(rel)
+                    self.queued.add(rel)
+                self.cond.notify_all()
+        return out
+
+    def pending(self, rels) -> list:
+        with self.lock:
+            return [r for r in rels or [] if r in self.queued or r == self.busy]
+
+    def _loop(self):
+        while True:
+            with self.lock:
+                while not self.stopping and not self.q:
+                    self.cond.wait(10)
+                    if not self.q and self.dirty:
+                        break
+                if self.stopping:
+                    return
+                rel = self.q.popleft() if self.q else None
+                if rel is not None:
+                    self.queued.discard(rel)
+                    self.busy = rel
+            if rel is not None:
+                try:
+                    abs_p = resolve_rel(rel)
+                    m = self._mtime(abs_p)
+                    s = folder_summary(abs_p) if os.path.isdir(abs_p) else None
+                except Exception as e:
+                    mc.logger.debug(f"prep: folder {rel}: {e}")
+                    s, m = None, None
+                with self.lock:
+                    self.busy = ""
+                    if s is not None:
+                        self.cache[rel] = {"t": time.time(), "m": m, "s": s}
+                        self.dirty = True
+            self._save()
+
+    def _save(self, force=False):
+        with self.lock:
+            if not self.dirty or (not force and time.monotonic() - self.last_save < 5 and self.q):
+                return
+            items = self.cache
+            if len(items) > FOLDER_CACHE_MAX:
+                keep = sorted(items.items(), key=lambda kv: -float(kv[1].get("t") or 0))[:FOLDER_CACHE_MAX]
+                items = self.cache = dict(keep)
+            data = json.dumps({"format": FOLDER_FORMAT, "items": items}, ensure_ascii=False, separators=(",", ":"))
+            self.dirty = False
+            self.last_save = time.monotonic()
+        try:
+            os.makedirs(PREP_DIR, exist_ok=True)
+            tmp = FOLDERS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, FOLDERS_FILE)
+        except OSError as e:
+            mc.logger.debug(f"prep: folders save: {e}")
+
+    def stop(self):
+        with self.lock:
+            self.stopping = True
+            self.cond.notify_all()
+        self._save(force=True)
+
+
+FOLDERS = _Folders()
+
+
+def folder_infos(rels) -> dict:
+    """Pro výběr zdrojů (dotazuje se, dokud se počítá): {rel: {"info", "fresh"}} a seznam ještě počítaných."""
+    rels = [str(r)[:1000] for r in (rels or [])][:MAX_BROWSE_ENTRIES]
+    got = FOLDERS.lookup(rels, request=True)
+    pend = set(FOLDERS.pending(rels))
+    return {"ok": True, "items": {r: {"info": i, "fresh": f and r not in pend} for r, (i, f) in got.items()},
+            "pending": sorted(pend)}
 
 
 def _listed_rels(rels) -> set:
@@ -546,10 +792,24 @@ def summarize_ffprobe(d: dict) -> dict:
         "chapters": len(d.get("chapters") or []),
         "video": {"codec": str(v.get("codec_name") or ""), "width": int(v.get("width") or 0), "height": int(v.get("height") or 0),
                   "fps": _rate(v.get("avg_frame_rate") or v.get("r_frame_rate") or 0), "hdr": hdr,
-                  "pix_fmt": str(v.get("pix_fmt") or ""), "field_order": str(v.get("field_order") or "")},
+                  "pix_fmt": str(v.get("pix_fmt") or ""), "field_order": str(v.get("field_order") or ""),
+                  "bitrate": _stream_bitrate(v)},
         "audio": audio[:48],
         "subs": subs[:96],
     }
+
+
+def _stream_bitrate(s: dict) -> int:
+    """Datový tok stopy: bit_rate z ffprobe, u MKV statistika ze mkvmerge (tag BPS, BPS-eng …)."""
+    b = int(_num(s.get("bit_rate")))
+    if b > 0:
+        return b
+    for k, v in (s.get("tags") or {}).items():
+        if str(k).upper() == "BPS" or str(k).upper().startswith("BPS-"):
+            b = int(_num(v))
+            if b > 0:
+                return b
+    return 0
 
 
 def _channels_label(n: int, layout: str = "") -> str:
@@ -859,8 +1119,9 @@ class _Engine:
         pending = []
         db = SessionLocal()
         try:
-            for r in db.query(models.PrepSource).filter(models.PrepSource.status.in_(ACTIVE_STATUSES)).order_by(models.PrepSource.sort_order).all():
-                pending.append(r.id)
+            for r in db.query(models.PrepSource).filter(models.PrepSource.status.in_(ACTIVE_STATUSES + ("ready", "error"))).order_by(models.PrepSource.sort_order).all():
+                if r.status in ACTIVE_STATUSES or _info_outdated(r.info):
+                    pending.append(r.id)          # po aktualizaci s novým formátem souhrnu / mezipaměti načíst znovu
         except Exception as e:
             mc.logger.warning(f"prep: start: {e}")
         finally:
@@ -1068,7 +1329,7 @@ class _Engine:
         key = cache_key(row["rel"], kind, fp, hb_ver)
         cached = cache_load(key)
         if cached and cached.get("complete"):
-            info = dict(cached.get("info") or {})
+            info = build_info(cached)
             tm = dict(cached.get("timings") or {})
             tm["cache"] = True
             tm["cache_ms"] = int((time.monotonic() - t0) * 1000)
@@ -1077,7 +1338,8 @@ class _Engine:
                              cache_key=key, size_bytes=size, kind=cached.get("kind") or kind)
             return
         data = {"rel": row["rel"], "kind": kind, "fp_len": len(fp), "hb_version": hb_ver, "created": time.time(),
-                "structure": None, "probe": None, "hb": {}, "complete": False}
+                "structure": None, "probe": None, "hb": {}, "complete": False,
+                "size": _source_size(kind, abs_p, {}) if kind in ("file", "iso") else 0}
         timings = {}
         on_proc = lambda p: self._set_proc(sid, p)  # noqa: E731
         try:
@@ -1332,7 +1594,7 @@ def build_info(data: dict) -> dict:
     titles_hb = hbres.get("titles") or {}
     info = {"kind": kind, "disc": "", "titles": 0, "titles_long": 0, "main": None, "candidates": [], "disc_name": "",
             "hb_version": data.get("hb_version", ""), "numbering": hbres.get("numbering") or st.get("numbering") or "",
-            "warnings": []}
+            "warnings": [], "cf": CACHE_FORMAT, "if": INFO_FORMAT}
     if kind == "file":
         pr = data.get("probe") or {}
         info["disc"] = "file"
@@ -1373,6 +1635,7 @@ def build_info(data: dict) -> dict:
                                        "duration": round(int((x.get("Duration") or {}).get("Ticks") or 0) / 90000.0, 3),
                                        "chapters": len(x.get("ChapterList") or []), "scanned": True} for x in longest]
     m = info.get("main") or {}
+    _add_bitrate(info, data)
     if m.get("interlaced"):
         info["warnings"].append("interlaced")
     if hbres.get("numbering") == "handbrake" and st.get("disc") == "bd":
@@ -1381,6 +1644,38 @@ def build_info(data: dict) -> dict:
     if hbv and _cluster_hb_version() and hbv != _cluster_hb_version():
         info["warnings"].append("hb_version_differs")
     return info
+
+
+def _add_bitrate(info: dict, data: dict):
+    """Průměrný datový tok hlavního titulu (celkem: velikost × 8 / délka; u souboru i obraz z ffprobe, je-li uložen
+    – MKV ze mkvmerge má statistiku stopy BPS)."""
+    m = info.get("main") or {}
+    dur = float(m.get("duration") or 0)
+    kind = data.get("kind") or ""
+    size = 0
+    if kind == "file":
+        pr = data.get("probe") or {}
+        if pr.get("bitrate"):
+            info["bitrate"] = int(pr["bitrate"])
+        size = int(data.get("size") or 0)
+        vb = int(((pr.get("video") or {}).get("bitrate")) or 0)
+        if vb:
+            info["vbitrate"] = vb
+    else:
+        st = data.get("structure") or {}
+        t = next((x for x in st.get("titles") or [] if m.get("mpls") and x.get("mpls") == m.get("mpls")), None)
+        if t is not None:
+            size = int(t.get("size") or 0)
+    if not info.get("bitrate") and size and dur > 0:
+        info["bitrate"] = int(size * 8 / dur)
+
+
+def _info_outdated(raw) -> bool:
+    try:
+        i = json.loads(raw) if raw else {}
+    except ValueError:
+        return True
+    return i.get("cf") != CACHE_FORMAT or i.get("if") != INFO_FORMAT
 
 
 def _cluster_hb_version() -> str:

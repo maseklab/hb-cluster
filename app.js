@@ -2293,17 +2293,32 @@ createApp({
       const name = w.worker_name;
       this.delWorkerModal = {
         open: true, name, approval: Boolean(this.secWk.approval), revoke: true, history: false,
-        statsCount: Number(this.state.analytics?.per_worker?.[name]?.count || 0), busy: false,
+        statsCount: Number(this.state.analytics?.per_worker?.[name]?.count || 0), busy: false, armed: false,
       };
     },
     delWorkerConfirmLabel() {
       const m = this.delWorkerModal;
+      if (m.armed) return this.t('wrk_delete_confirm');
       const rv = m.approval && m.revoke;
       return this.t(rv && m.history ? 'wrk_del_btn_all' : rv ? 'wrk_del_btn_revoke' : m.history ? 'wrk_del_btn_history' : 'wrk_del_btn_plain');
+    },
+    delWorkerDisarm() {
+      // změna voleb: potvrzuje se znovu to, co je teď vidět na tlačítku
+      this.delWorkerModal.armed = false;
+      clearTimeout(this._delWorkerArmTimer);
     },
     async confirmRemoveWorker() {
       const m = this.delWorkerModal;
       if (!m.open || m.busy) return;
+      // 2.16.0-dev.2: dvojí potvrzení jako u ostatních nevratných akcí (Nastavení → Potvrzovat dvojím kliknutím)
+      if (this.requireTwoClickConfirm && !m.armed) {
+        m.armed = true;
+        clearTimeout(this._delWorkerArmTimer);
+        this._delWorkerArmTimer = setTimeout(() => { m.armed = false; }, 4000);
+        return;
+      }
+      m.armed = false;
+      clearTimeout(this._delWorkerArmTimer);
       m.busy = true;
       const q = new URLSearchParams();
       if (m.approval && m.revoke) q.set('revoke', '1');
@@ -3683,6 +3698,110 @@ createApp({
       p.files = d.files || [];
       p.hidden = d.hidden || 0;
       p.truncated = Boolean(d.truncated);
+      this.prepPollFolders();
+    },
+    prepPollFolders() {
+      // velikost a obsah složek počítá Manager na pozadí – ptát se, dokud nejsou spočítané (nejvýš ~3 min)
+      const p = this.prepPicker;
+      clearTimeout(this._prepFolderTimer);
+      const token = (this._prepFolderToken || 0) + 1;
+      this._prepFolderToken = token;
+      let rounds = 0;
+      const tick = async () => {
+        if (!p.open || token !== this._prepFolderToken) return;
+        const want = (p.dirs || []).filter(d => !d.sample && !d.fresh).map(d => d.rel);
+        if (!want.length || ++rounds > 150) return;
+        let d = null;
+        try {
+          const r = await this.apiFetch('/api/v2/prep/folders', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rels: want.slice(0, 2000) })
+          }, 30000);
+          d = r.ok ? await r.json().catch(() => null) : null;
+        } catch (e) { d = null; }
+        if (!p.open || token !== this._prepFolderToken) return;
+        const items = (d && d.items) || {};
+        for (const x of p.dirs) {
+          const it = items[x.rel];
+          if (it) { x.info = it.info || x.info || null; x.fresh = Boolean(it.fresh); }
+        }
+        this._prepFolderTimer = setTimeout(tick, 1200);
+      };
+      this._prepFolderTimer = setTimeout(tick, 500);
+    },
+    prepDirSingle(d) {
+      // složka s jediným zdrojem uvnitř (disk o úroveň níž, jedno ISO nebo jedno video – typicky stažený film)
+      const i = d && d.info;
+      if (!i || d.kind || d.sample || i.series) return false;
+      return (Number(i.n_discs || 0) + Number(i.isos || 0) + Number(i.videos || 0)) === 1;
+    },
+    prepDirClick(d) {
+      if (d.sample) return;
+      if (d.kind || this.prepDirSingle(d)) this.prepTogglePick(d.rel);
+      else this.prepBrowse(d.rel);
+    },
+    prepSeasonsText(list) {
+      const a = [...new Set((list || []).map(Number).filter(x => x > 0))].sort((x, y) => x - y);
+      if (!a.length) return '';
+      const pad = n => 'S' + String(n).padStart(2, '0');
+      const parts = [];
+      let i = 0;
+      while (i < a.length) {
+        let j = i;
+        while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++;
+        parts.push(j > i ? `${pad(a[i])}–${pad(a[j])}` : pad(a[i]));
+        i = j + 1;
+      }
+      return parts.slice(0, 4).join(', ') + (parts.length > 4 ? ', …' : '');
+    },
+    prepDirTags(d) {
+      // štítky složky: disk (i o úroveň níž), ISO, kontejner videa, REMUX, seriál (se sériemi)
+      const out = [];
+      if (!d || d.sample) return out;
+      const i = d.info || {};
+      const violet = 'bg-violet-950/70 border-violet-600/70 text-violet-200';
+      const discName = k => (k === 'dvd' ? 'DVD' : 'Blu-ray');
+      if (d.kind) {
+        out.push({ k: 'disc', text: discName(d.kind), cls: violet, tip: this.t('prep_picker_disc_tip') });
+      } else if (Number(i.n_discs) === 1 && !i.videos && !i.isos) {
+        const dd = (i.discs || [])[0] || {};
+        out.push({ k: 'disc', text: discName(dd.kind) + ' · ' + this.t('prep_tag_inside'), cls: violet, tip: this.t('prep_tag_inside_tip', dd.rel || '') });
+      } else if (Number(i.n_discs) > 1) {
+        const kinds = new Set((i.discs || []).map(x => x.kind));
+        const label = kinds.size === 1 ? discName([...kinds][0]) : this.t('prep_tag_discs');
+        out.push({ k: 'disc', text: `${label} ×${i.n_discs}`, cls: violet, tip: (i.discs || []).map(x => x.rel).slice(0, 12).join('\n') });
+      }
+      if (Number(i.isos) > 0) out.push({ k: 'iso', text: Number(i.isos) > 1 ? `ISO ×${i.isos}` : 'ISO', cls: violet, tip: i.iso_name || '' });
+      if (Number(i.videos) > 0 && !i.series) {
+        const ext = String((i.ext || [])[0] || '').toUpperCase();
+        if (ext) out.push({ k: 'ext', text: ext + (Number(i.videos) > 1 ? ` ×${i.videos}` : ''), cls: 'bg-sky-950/60 border-sky-700/70 text-sky-200',
+                            tip: i.biggest ? `${i.biggest.name} (${this.prepFmtSize(i.biggest.size)})` : '' });
+      }
+      if (i.remux || d.remux) out.push({ k: 'remux', text: 'REMUX', cls: 'bg-amber-950/60 border-amber-600/70 text-amber-200', tip: this.t('prep_tag_remux_tip') });
+      const ser = i.series || ((d.seasons || []).length ? { seasons: d.seasons, episodes: 0 } : null);
+      if (ser) {
+        const st = this.prepSeasonsText(ser.seasons);
+        const eps = Number(ser.episodes || 0);
+        out.push({ k: 'series', text: this.t('prep_tag_series') + (st ? ' · ' + st : ''), cls: 'bg-teal-950/60 border-teal-600/70 text-teal-200',
+                   tip: eps ? this.t('prep_tag_series_tip', eps) : this.t('prep_tag_series') });
+      }
+      return out;
+    },
+    prepDirSize(d) {
+      const i = d && d.info;
+      if (!i) return d && !d.sample ? '…' : '';
+      return this.prepFmtSize(i.size) + (i.truncated ? '+' : '') || '0 MB';
+    },
+    prepBitrateText(row) {
+      const b = Number(row?.info?.bitrate || 0);
+      if (b <= 0) return '';
+      return '≈ ' + (b / 1e6).toFixed(b >= 1e7 ? 0 : 1) + ' Mb/s';
+    },
+    prepBitrateTip(row) {
+      const i = row?.info || {};
+      const parts = [];
+      if (i.bitrate) parts.push(this.t('prep_bitrate_total', (Number(i.bitrate) / 1e6).toFixed(1)));
+      if (i.vbitrate) parts.push(this.t('prep_bitrate_video', (Number(i.vbitrate) / 1e6).toFixed(1)));
+      return parts.join(' · ');
     },
     prepTogglePick(rel) {
       const s = this.prepPicker.sel;

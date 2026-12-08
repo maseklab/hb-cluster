@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.16.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1612,13 +1612,13 @@ def take_worker_gpu_retest(w_name: str) -> bool:
 
 
 worker_seen_ip_recent = {}   # worker → {adresa: kdy naposledy} – jen kvůli tichému střídání adres v logu
-WORKER_IP_NOTE_QUIET_S = 1800
+WORKER_IP_NOTE_QUIET_S = 86400    # 2.16.0-dev.2: 24 h (dřív 30 min – přes tunel se adresy NASu střídaly po hodině)
 
 
 def record_worker_seen_ip(w_name: str, ip: str, now: float | None = None):
     """Uloží adresu workeru; při změně zapíše krátkou poznámku do logu Manageru (nic neblokuje).
-    Poznámka jen u adresy, kterou worker posledních 30 min neměl: přes tunel (Cloudflare / WARP) Manager vidí
-    adresu toho, kdo požadavek předal, a ta se může střídat každých pár sekund – to není změna workeru."""
+    Poznámka jen u adresy, kterou worker posledních 24 h neměl: přes tunel (Cloudflare / WARP) Manager vidí
+    adresu toho, kdo požadavek předal, a ta se může střídat (po sekundách i po hodinách) – to není změna workeru."""
     if not w_name or not ip:
         return
     now = time.time() if now is None else now

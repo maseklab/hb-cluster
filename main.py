@@ -933,6 +933,7 @@ def shutdown_event():
         pass
     try:
         prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
+        prep.FOLDERS.stop()                       # uložit spočítané velikosti složek (výběr zdrojů)
     except Exception:
         pass
     mc.shutdown_database_cleanly()
@@ -1955,6 +1956,10 @@ class PrepSettingsData(BaseModel):
     parallel: int = 1
 
 
+class PrepFoldersData(BaseModel):
+    rels: List[str] = []
+
+
 @fastapi_app.get("/api/v2/prep/browse")
 def api_v2_prep_browse(path: str = ""):
     """Obsah složky v Inputs pro výběr zdroje (jen uvnitř Inputs, soubory i složky disků)."""
@@ -1962,6 +1967,12 @@ def api_v2_prep_browse(path: str = ""):
         return prep.browse(path)
     except ValueError as e:
         return JSONResponse({"ok": False, "detail": str(e)[:200]}, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/folders")
+def api_v2_prep_folders(data: PrepFoldersData):
+    """Velikost a obsah složek z výběru zdrojů (počítá se na pozadí; web se ptá, dokud nejsou všechny spočítané)."""
+    return prep.folder_infos(data.rels or [])
 
 
 @fastapi_app.post("/api/v2/prep/add")
