@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.16.0] - Unreleased
+### Added
+- **New jobs tab (beta):** pick films, folders or Blu-ray and DVD discs (folders or ISO) in Inputs and the Manager lists what they contain – titles, audio and subtitle tracks, HDR – using the same HandBrake scan as the HandBrake GUI, so title numbers and crop match. Results are cached across restarts and sources already in the queue or history are marked; creating jobs from the list comes next.
+
 ## [2.15.0] - 2026-12-07
 ### Added
 - **Tool sets from GitHub:** HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip are built and tested by GitHub Actions in this repository for Linux x86-64, Linux ARM64 and Windows x64 and published as tool sets (`tools-…` releases with the complete source code). The Manager downloads only the platforms your cluster uses, checks their SHA-256 and hands them to the workers. A release uses the tool set it was tested with, `:dev` follows the newest one, and new tool versions can come as a small release (for example 2.15.1) without waiting for the next HB Cluster version. Without internet, upload the archives in Settings → Tools → Advanced.

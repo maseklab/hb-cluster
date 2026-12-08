@@ -49,7 +49,7 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 
-FALLBACK_VERSION = "2.15.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -413,6 +413,7 @@ class AppState:
     linux_default_inputs_dir = "/mnt/nas/inputs"
     linux_default_outputs_dir = "/mnt/nas/outputs"
     linux_default_temp_dir = "/mnt/nvme/hb_temp"
+    prep_scan_parallel = 1   # Nové úlohy (2.16): skenů HandBrake na Manageru najednou (1–2)
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -996,7 +997,8 @@ CONFIG_KEYS = (
     "telemetry_source", "worker_cpu_source", "worker_ram_source", "ram_format",
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
-    "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir"
+    "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
+    "prep_scan_parallel"
 )
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
@@ -1067,6 +1069,8 @@ def load_manager_config():
             AppState.ram_format = "gb_ratio"
         if AppState.default_power_mode not in VALID_POWER_MODES:
             AppState.default_power_mode = "AUTO"
+        if AppState.prep_scan_parallel not in (1, 2):
+            AppState.prep_scan_parallel = 2 if AppState.prep_scan_parallel > 2 else 1
     except Exception as e:
         logger.error(f"Config load error ({cand}): {e}")
 

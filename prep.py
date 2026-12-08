@@ -1,0 +1,1624 @@
+# ==============================================================================
+# HB CLUSTER MANAGER - PŘÍPRAVA ÚLOH VE WEBU (prep.py, 2.16.0 – záložka Nové úlohy, BETA)
+# ==============================================================================
+"""Nové úlohy bez HandBrake GUI – první krok (2.16.0-dev.1): načtení zdrojů z Inputs.
+
+1. Nalezení: vybrané soubory a složky v Inputs (i s podsložkami) → zdroje: video soubor, ISO, složka Blu-ray (BDMV)
+   nebo DVD (VIDEO_TS). Složka disku je jeden zdroj; do ní se nesestupuje.
+2. Struktura (bez dekódování obrazu): Blu-ray z playlistů a popisů klipů (disc_structure.py), u ISO malé soubory
+   vybere 7-Zip, soubory přečte ffprobe. DVD jde rovnou na sken HandBrake.
+3. Sken HandBrake (--scan --json) na Manageru se stejným počtem náhledů jako HandBrake GUI (ořez pak odpovídá GUI):
+   u souboru jeho titul, u Blu-ray kandidáti na hlavní film (číslo titulu se ověří podle playlistu ve výsledku skenu),
+   u DVD celý disk. Nejvýš 1–2 skeny najednou (Nastavení v záložce), s nižší prioritou procesu.
+4. Mezipaměť v /data/prep/cache podle zdroje (cesta, velikost, čas změny, u složky disku otisk souborů) a verze
+   HandBrake – znovu přidaný zdroj naskočí hned, vydrží i restart Manageru.
+
+Zdroje se jen čtou: nic se nezapisuje do Inputs (dočasné soubory jen v /data/prep/tmp). Všechny cesty musí ležet
+uvnitř Inputs (absolutní cesty mimo, „..“ ani symbolický odkaz ven se nepoužijí).
+"""
+
+import os
+import re
+import json
+import time
+import uuid
+import signal
+import shutil
+import hashlib
+import datetime
+import threading
+import subprocess
+from collections import deque
+
+import models
+import manager_core as mc
+import disc_structure as ds
+from database import SessionLocal, DATA_DIR, set_tx_immediate
+
+PREP_DIR = os.path.join(DATA_DIR, "prep")
+CACHE_DIR = os.path.join(PREP_DIR, "cache")
+TMP_DIR = os.path.join(PREP_DIR, "tmp")
+CACHE_FORMAT = 1                    # zvýšit, když se změní obsah mezipaměti (struktura, sken, souhrn)
+CACHE_MAX_BYTES = 256 * 1024 * 1024
+CACHE_MAX_FILES = 20000
+
+VIDEO_EXTS = (".mkv", ".mp4", ".m4v", ".ts", ".m2ts", ".mts", ".mov", ".avi", ".webm", ".mpg", ".mpeg", ".wmv")
+ISO_EXTS = (".iso",)
+SKIP_DIRS = {"@eadir", "#recycle", "#snapshot", "$recycle.bin", "system volume information", "lost+found", ".trash",
+             "sample", "samples"}
+SAMPLE_RE = re.compile(r"(^|[\W_])sample([\W_]|$)", re.I)
+SAMPLE_MAX_BYTES = 1024 ** 3        # „sample“ v názvu: ukázka scény (malá); větší soubor je film (např. „The Sample“)
+
+MAX_ADD_SOURCES = 2000              # jedno přidání (složka se stovkami filmů je v pořádku)
+MAX_SOURCES_TOTAL = 5000
+MAX_WALK_ENTRIES = 200000
+MAX_DEPTH = 16
+MAX_BROWSE_ENTRIES = 2000
+
+HB_PREVIEWS = 10                    # jako HandBrake GUI (Předvolby → Pokročilé → počet náhledů při skenu)
+HB_MIN_DURATION = 10                # jako HandBrake GUI (nejkratší titul v sekundách)
+HB_LIST_PREVIEWS = 2                # rychlý sken celého Blu-ray jen kvůli číslům titulů (s 1 náhledem HandBrake titul
+                                    # „zkouší víc“ a může ho vynechat)
+MAIN_CANDIDATES = 3
+SCAN_TIMEOUT_S = 1800
+PRESENCE_CHECK_S = 120
+STRUCT_TIMEOUT_S = 180
+
+ACTIVE_STATUSES = ("waiting", "reading", "scan_wait", "scanning")
+QUEUE_JOB_STATUSES = ("WAITING", "PAUSED", "STAGING", "PREMUX", "IN_PROGRESS", "COPYING", "WAITING_DISK")
+
+
+# ------------------------------------------------------------------------------ cesty (jen uvnitř Inputs)
+def inputs_root() -> str:
+    return mc.get_manager_inputs_dir()
+
+
+def _real(p: str) -> str:
+    return os.path.realpath(p)
+
+
+def resolve_rel(rel) -> str:
+    """Cesta relativní k Inputs → absolutní. Odmítne „..“, nulové znaky, absolutní cesty mimo Inputs a symbolické
+    odkazy, které vedou ven (ValueError)."""
+    root = inputs_root()
+    s = str(rel if rel is not None else "")
+    if "\x00" in s:
+        raise ValueError("bad_path")
+    s = s.replace("\\", "/")
+    if os.path.isabs(s):
+        if not mc.is_path_within(root, s):
+            raise ValueError("outside_inputs")
+        s = os.path.relpath(_real(s), _real(root)).replace("\\", "/")
+        if s == ".":
+            s = ""
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError("bad_path")
+    full = os.path.join(root, *parts) if parts else root
+    if not mc.is_path_within(root, full):
+        raise ValueError("outside_inputs")
+    return full
+
+
+def to_rel(abs_path: str) -> str:
+    root = inputs_root()
+    try:
+        r = os.path.relpath(_real(abs_path), _real(root)).replace("\\", "/")
+    except ValueError:
+        return ""
+    return "" if r == "." else r
+
+
+def _hidden(name: str) -> bool:
+    n = name.lower()
+    return name.startswith((".", "@", "#", "$", "._")) or n in SKIP_DIRS
+
+
+def _kind_of_dir(path: str):
+    """(druh, kořen disku) pro složku: ("bd", kořen) / ("dvd", kořen) / ("", "")."""
+    r = ds.bd_root_of(path)
+    if r:
+        return "bd", r
+    r = ds.dvd_root_of(path)
+    if r:
+        return "dvd", r
+    return "", ""
+
+
+def _is_sample(name: str, size: int) -> bool:
+    return bool(SAMPLE_RE.search(os.path.splitext(name)[0])) and 0 <= int(size or 0) < SAMPLE_MAX_BYTES
+
+
+def _size_of(entry) -> int:
+    try:
+        return entry.stat().st_size
+    except OSError:
+        return 0
+
+
+def _kind_of_file(name: str) -> str:
+    n = name.lower()
+    if n.endswith(ISO_EXTS):
+        return "iso"
+    if n.endswith(VIDEO_EXTS):
+        return "file"
+    return ""
+
+
+# ------------------------------------------------------------------------------ procházení (výběr zdroje)
+def browse(rel: str = "") -> dict:
+    """Obsah složky v Inputs pro výběr zdroje: složky (u disků druh) a video soubory / ISO. Nic nečte uvnitř souborů."""
+    root = inputs_root()
+    if not os.path.isdir(root):
+        return {"ok": False, "detail": "inputs_missing", "root": root}
+    cur = resolve_rel(rel)
+    if not os.path.isdir(cur):
+        raise ValueError("not_a_folder")
+    cur_rel = to_rel(cur)
+    kind_here, _ = _kind_of_dir(cur)
+    dirs, files, hidden = [], [], 0
+    try:
+        entries = sorted(os.scandir(cur), key=lambda e: e.name.lower())
+    except OSError as e:
+        raise ValueError(f"unreadable: {e.strerror or e}")
+    for e in entries[:MAX_BROWSE_ENTRIES * 2]:
+        if _hidden(e.name):
+            hidden += 1
+            continue
+        try:
+            is_dir = e.is_dir(follow_symlinks=True)
+            if e.is_symlink() and not mc.is_path_within(root, e.path):
+                hidden += 1
+                continue
+        except OSError:
+            continue
+        rel_e = (cur_rel + "/" + e.name) if cur_rel else e.name
+        if is_dir:
+            k, _ = _kind_of_dir(e.path)
+            if not k and e.name.upper() in ("BDMV", "VIDEO_TS") and kind_here:
+                continue                       # vnitřek disku – zdrojem je složka disku
+            dirs.append({"name": e.name, "rel": rel_e, "kind": k})
+        else:
+            k = _kind_of_file(e.name)
+            if not k:
+                hidden += 1
+                continue
+            try:
+                st = e.stat()
+                size, mtime = st.st_size, st.st_mtime
+            except OSError:
+                size, mtime = 0, 0
+            if _is_sample(e.name, size):
+                hidden += 1
+                continue
+            files.append({"name": e.name, "rel": rel_e, "kind": k, "size": size, "mtime": mtime})
+        if len(dirs) + len(files) >= MAX_BROWSE_ENTRIES:
+            break
+    listed = _listed_rels([d["rel"] for d in dirs if d["kind"]] + [f["rel"] for f in files])
+    for it in dirs + files:
+        it["in_list"] = it["rel"] in listed
+    parent = None
+    if cur_rel:
+        parent = cur_rel.rsplit("/", 1)[0] if "/" in cur_rel else ""
+    return {"ok": True, "rel": cur_rel, "parent": parent, "root_name": os.path.basename(os.path.normpath(root)) or root,
+            "kind": kind_here, "dirs": dirs, "files": files, "hidden": hidden,
+            "truncated": len(dirs) + len(files) >= MAX_BROWSE_ENTRIES}
+
+
+def _listed_rels(rels) -> set:
+    out = set()
+    if not rels:
+        return out
+    db = SessionLocal()
+    try:
+        for i in range(0, len(rels), 500):
+            out.update(r[0] for r in db.query(models.PrepSource.rel_path).filter(models.PrepSource.rel_path.in_(rels[i:i + 500])).all())
+    finally:
+        db.close()
+    return out
+
+
+# ------------------------------------------------------------------------------ nalezení zdrojů
+def discover(rel_paths, recursive: bool = True, limit: int = MAX_ADD_SOURCES) -> dict:
+    """Vybrané položky → seznam zdrojů. Složka disku = jeden zdroj, jinak se prochází (s podsložkami, je-li recursive)."""
+    t0 = time.monotonic()
+    root = inputs_root()
+    found, skipped = [], []
+    seen_abs = set()
+    visited_real = set()
+    walked = [0]
+
+    def add(kind, path, name=None):
+        ap = os.path.normpath(path)
+        key = _real(ap)
+        if key in seen_abs:
+            return
+        if len(found) >= limit:
+            skipped.append({"rel": to_rel(ap), "reason": "limit"})
+            return
+        seen_abs.add(key)
+        try:
+            st = os.stat(ap)
+            size = st.st_size if kind in ("file", "iso") else 0
+            mtime = st.st_mtime
+        except OSError:
+            size, mtime = 0, 0.0
+        found.append({"rel": to_rel(ap), "abs": ap, "kind": kind, "name": name or os.path.basename(ap) or ap,
+                      "size": size, "mtime": mtime})
+
+    def walk(folder, depth):
+        if depth > MAX_DEPTH or walked[0] > MAX_WALK_ENTRIES:
+            return
+        rp = _real(folder)
+        if rp in visited_real:
+            return
+        visited_real.add(rp)
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
+        except OSError:
+            skipped.append({"rel": to_rel(folder), "reason": "unreadable"})
+            return
+        for e in entries:
+            walked[0] += 1
+            if walked[0] > MAX_WALK_ENTRIES:
+                skipped.append({"rel": to_rel(folder), "reason": "too_many_entries"})
+                return
+            if _hidden(e.name):
+                continue
+            try:
+                if e.is_symlink() and not mc.is_path_within(root, e.path):
+                    skipped.append({"rel": to_rel(folder) + "/" + e.name, "reason": "symlink_outside"})
+                    continue
+                is_dir = e.is_dir(follow_symlinks=True)
+            except OSError:
+                continue
+            if is_dir:
+                k, disc_root = _kind_of_dir(e.path)
+                if k:
+                    add(k, disc_root)
+                elif recursive:
+                    walk(e.path, depth + 1)
+            else:
+                k = _kind_of_file(e.name)
+                if k and not _is_sample(e.name, _size_of(e)):
+                    add(k, e.path)
+
+    for rel in rel_paths or []:
+        try:
+            p = resolve_rel(rel)
+        except ValueError as e:
+            skipped.append({"rel": str(rel)[:300], "reason": str(e)})
+            continue
+        if not os.path.exists(p):
+            skipped.append({"rel": str(rel)[:300], "reason": "missing"})
+            continue
+        if os.path.isdir(p):
+            k, disc_root = _kind_of_dir(p)
+            if k:
+                add(k, disc_root)
+            else:
+                walk(p, 0)
+        else:
+            k = _kind_of_file(os.path.basename(p))
+            if k:
+                add(k, p)
+            else:
+                skipped.append({"rel": to_rel(p), "reason": "not_video"})
+    return {"found": found, "skipped": skipped, "ms": int((time.monotonic() - t0) * 1000), "walked": walked[0]}
+
+
+# ------------------------------------------------------------------------------ nástroje
+_hb_version_cache = {}
+
+
+def hb_binary() -> str:
+    return mc.resolve_manager_own_tool("hbcli") or shutil.which("HandBrakeCLI") or ""
+
+
+def ffprobe_binary() -> str:
+    return mc.resolve_manager_own_tool("ffprobe") or shutil.which("ffprobe") or ""
+
+
+def sevenzip_binary() -> str:
+    return ds.find_7z(mc.resolve_manager_own_tool("7z") or "")
+
+
+def hb_version(hb: str = "") -> str:
+    hb = hb or hb_binary()
+    if not hb:
+        return ""
+    try:
+        st = os.stat(hb)
+        key = (hb, st.st_mtime, st.st_size)
+    except OSError:
+        return ""
+    if key in _hb_version_cache:
+        return _hb_version_cache[key]
+    ver = ""
+    try:
+        r = subprocess.run([hb, "--version"], capture_output=True, text=True, errors="replace", timeout=30,
+                           stdin=subprocess.DEVNULL)
+        m = re.search(r"HandBrake\s+(\d+\.\d+(?:\.\d+)?)", (r.stdout or "") + (r.stderr or ""))
+        ver = m.group(1) if m else ""
+    except Exception:
+        ver = ""
+    _hb_version_cache.clear()
+    _hb_version_cache[key] = ver
+    return ver
+
+
+def kill_tree(p, grace: float = 5.0):
+    """Ukončí proces i jeho potomky (spuštěné s vlastní skupinou procesů). Nástroje ze sady jsou zabalené staticx:
+    spouštěč rozbalí program do /tmp a spustí ho jako potomka – po SIGKILL jen spouštěče by program běžel dál
+    a držel výstup. Nejdřív SIGTERM celé skupině (spouštěč po skončení programu uklidí /tmp), pak SIGKILL."""
+    if p is None or p.poll() is not None:
+        return
+    try:
+        pg = os.getpgid(p.pid)
+    except OSError:
+        pg = None
+    try:
+        if pg is not None and pg == p.pid:
+            os.killpg(pg, signal.SIGTERM)
+        else:
+            p.terminate()
+    except OSError:
+        pass
+    try:
+        p.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if pg is not None and pg == p.pid:
+            os.killpg(pg, signal.SIGKILL)
+        else:
+            p.kill()
+    except OSError:
+        pass
+
+
+def _nice_prefix() -> list:
+    n = shutil.which("nice")
+    return [n, "-n", "10"] if n else []
+
+
+def _decode_json_after(text: str, marker: str):
+    i = text.rfind(marker)
+    if i < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[i + len(marker):].lstrip())
+        return obj
+    except ValueError:
+        return None
+
+
+def run_hb_scan(src: str, title: int, previews: int, min_duration: int, on_proc=None, on_progress=None,
+                timeout: float = SCAN_TIMEOUT_S, should_stop=None) -> dict:
+    """HandBrakeCLI --scan --json. Vrátí {"ok", "titles", "main_feature", "rc", "err", "ms", "cancelled"}.
+    Postup (Progress:) průběžně hlásí on_progress(titul, počet titulů, náhled, počet náhledů, podíl)."""
+    hb = hb_binary()
+    if not hb:
+        return {"ok": False, "err": "hb_missing", "titles": [], "rc": -1, "ms": 0, "cancelled": False}
+    os.makedirs(TMP_DIR, exist_ok=True)
+    log_path = os.path.join(TMP_DIR, f"hbscan-{uuid.uuid4().hex[:12]}.log")
+    cmd = _nice_prefix() + [hb, "-i", src, "--scan", "--json", "-t", str(int(title)),
+                            "--previews", f"{int(previews)}:0", "--min-duration", str(int(min_duration))]
+    t0 = time.monotonic()
+    out_chunks = []
+    cancelled = [False]
+    with open(log_path, "wb") as lf:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf, stdin=subprocess.DEVNULL, start_new_session=True)
+    if on_proc:
+        on_proc(p)
+    killer = threading.Timer(timeout, lambda: kill_tree(p))
+    killer.daemon = True
+    killer.start()
+    buf, depth = None, 0
+    try:
+        for raw in p.stdout:
+            line = raw.decode("utf-8", "replace")
+            out_chunks.append(line)
+            if should_stop and should_stop():
+                cancelled[0] = True
+                kill_tree(p)
+                break
+            if buf is None and line.startswith("Progress:"):
+                buf, depth = [line[len("Progress:"):]], 0
+                depth = line.count("{") - line.count("}")
+            elif buf is not None:
+                buf.append(line)
+                depth += line.count("{") - line.count("}")
+            else:
+                continue
+            if depth <= 0 and buf is not None:
+                txt = "".join(buf)
+                buf = None
+                if on_progress:
+                    try:
+                        sc = (json.loads(txt) or {}).get("Scanning") or {}
+                        on_progress(int(sc.get("Title") or 0), int(sc.get("TitleCount") or 0),
+                                    int(sc.get("Preview") or 0), int(sc.get("PreviewCount") or 0),
+                                    float(sc.get("Progress") or 0.0))
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+        p.wait(timeout=30)
+    except Exception:
+        kill_tree(p, grace=2.0)
+    finally:
+        killer.cancel()
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+        if on_proc:
+            on_proc(None)
+    rc = p.returncode
+    ms = int((time.monotonic() - t0) * 1000)
+    err_tail = ""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            sz = f.tell()
+            f.seek(max(0, sz - 4000))
+            err_tail = f.read().decode("utf-8", "replace")
+        os.remove(log_path)
+    except OSError:
+        pass
+    ts = _decode_json_after("".join(out_chunks), "JSON Title Set:")
+    titles = (ts or {}).get("TitleList") or []
+    return {"ok": ts is not None and not cancelled[0], "titles": titles, "main_feature": int((ts or {}).get("MainFeature") or 0),
+            "rc": rc, "err": _last_error_line(err_tail), "ms": ms, "cancelled": cancelled[0]}
+
+
+def _last_error_line(tail: str) -> str:
+    lines = [ln.strip() for ln in (tail or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if re.search(r"error|invalid|no title|not found|failed|unrecognized", ln, re.I):
+            return re.sub(r"^\[\d\d:\d\d:\d\d\]\s*", "", ln)[:300]
+    return (re.sub(r"^\[\d\d:\d\d:\d\d\]\s*", "", lines[-1])[:300]) if lines else ""
+
+
+# ------------------------------------------------------------------------------ ffprobe (soubory)
+def ffprobe_file(path: str, on_proc=None) -> dict:
+    fp = ffprobe_binary()
+    if not fp:
+        raise RuntimeError("ffprobe_missing")
+    rc, out, err = ds._run([fp, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters",
+                            "-i", path], STRUCT_TIMEOUT_S, on_proc)
+    try:
+        d = json.loads(out.decode("utf-8", "replace") or "{}")
+    except ValueError:
+        d = {}
+    if not d.get("streams"):
+        raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"ffprobe rc={rc}")
+    return summarize_ffprobe(d)
+
+
+def _num(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _rate(s) -> float:
+    try:
+        a, b = str(s).split("/")
+        return round(float(a) / float(b), 3) if float(b) else 0.0
+    except (ValueError, ZeroDivisionError):
+        return _num(s)
+
+
+def summarize_ffprobe(d: dict) -> dict:
+    fmt = d.get("format") or {}
+    vids = [s for s in d.get("streams") or [] if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
+    v = vids[0] if vids else {}
+    hdr = ""
+    trc = str(v.get("color_transfer") or "")
+    sd = [str(x.get("side_data_type") or "") for x in (v.get("side_data_list") or [])]
+    if any("DOVI" in x or "Dolby Vision" in x for x in sd):
+        hdr = "DV"
+    elif trc == "smpte2084":
+        hdr = "HDR10"
+    elif trc == "arib-std-b67":
+        hdr = "HLG"
+    audio, subs = [], []
+    for s in d.get("streams") or []:
+        tags = s.get("tags") or {}
+        disp = s.get("disposition") or {}
+        lang = str(tags.get("language") or "und").lower()[:8]
+        if s.get("codec_type") == "audio":
+            prof = str(s.get("profile") or "")
+            codec = prof if prof and prof.lower() not in ("lc", "unknown") and s.get("codec_name") in ("dts", "truehd", "eac3", "ac3") else str(s.get("codec_name") or "")
+            title = str(tags.get("title") or "")[:120]
+            audio.append({"lang": lang, "codec": codec, "ch": _channels_label(int(s.get("channels") or 0), str(s.get("channel_layout") or "")),
+                          "name": title, "default": bool(disp.get("default")),
+                          "commentary": bool(disp.get("comment") or COMMENTARY_RE.search(title))})
+        elif s.get("codec_type") == "subtitle":
+            subs.append({"lang": lang, "codec": str(s.get("codec_name") or ""), "name": str(tags.get("title") or "")[:120],
+                         "forced": bool(disp.get("forced")), "default": bool(disp.get("default"))})
+    return {
+        "container": str(fmt.get("format_name") or "").split(",")[0],
+        "duration": round(_num(fmt.get("duration")), 3),
+        "bitrate": int(_num(fmt.get("bit_rate"))),
+        "chapters": len(d.get("chapters") or []),
+        "video": {"codec": str(v.get("codec_name") or ""), "width": int(v.get("width") or 0), "height": int(v.get("height") or 0),
+                  "fps": _rate(v.get("avg_frame_rate") or v.get("r_frame_rate") or 0), "hdr": hdr,
+                  "pix_fmt": str(v.get("pix_fmt") or ""), "field_order": str(v.get("field_order") or "")},
+        "audio": audio[:48],
+        "subs": subs[:96],
+    }
+
+
+def _channels_label(n: int, layout: str = "") -> str:
+    lay = (layout or "").split("(")[0]
+    if re.match(r"^\d+\.\d$", lay):
+        return lay
+    return {1: "1.0", 2: "2.0", 3: "2.1", 6: "5.1", 7: "6.1", 8: "7.1"}.get(n, str(n) if n else "")
+
+
+# ------------------------------------------------------------------------------ souhrn pro tabulku
+COMMENTARY_RE = re.compile(r"comment|koment", re.I)
+SUB_SOURCE_LABELS = {"UTF-8": "SRT", "VOBSUB": "VobSub", "CC608": "CC", "CC708": "CC"}
+HDR_TRANSFER_PQ = 16
+HDR_TRANSFER_HLG = 18
+
+
+def _res_label(w: int, h: int) -> str:
+    return mc.classify_pixels(w, h) or ""
+
+
+def _hb_audio_codec(a: dict) -> str:
+    desc = str(a.get("Description") or "")
+    m = re.search(r"\(([^,()]+)", desc)
+    return (m.group(1).strip() if m else str(a.get("CodecName") or ""))[:40]
+
+
+def hb_title_summary(t: dict) -> dict:
+    """Údaje titulu ze skenu HandBrake pro tabulku a detail."""
+    geo = t.get("Geometry") or {}
+    col = t.get("Color") or {}
+    fr = t.get("FrameRate") or {}
+    dur = t.get("Duration") or {}
+    hdr = ""
+    if t.get("DolbyVisionConfigurationRecord"):
+        hdr = "DV"
+    elif int(col.get("Transfer") or 0) == HDR_TRANSFER_PQ:
+        hdr = "HDR10"
+    elif int(col.get("Transfer") or 0) == HDR_TRANSFER_HLG:
+        hdr = "HLG"
+    w, h = int(geo.get("Width") or 0), int(geo.get("Height") or 0)
+    audio = []
+    for a in t.get("AudioList") or []:
+        att = a.get("Attributes") or {}
+        lfe = int(a.get("LFECount") or 0)
+        chn = int(a.get("ChannelCount") or 0)
+        name = str(a.get("Name") or "")[:120]
+        audio.append({"lang": str(a.get("LanguageCode") or "und"), "codec": _hb_audio_codec(a),
+                      "ch": f"{chn - lfe}.{lfe}" if chn else "", "name": name,
+                      "commentary": bool(att.get("Commentary") or att.get("AltCommentary") or COMMENTARY_RE.search(name)),
+                      "default": bool(att.get("Default"))})
+    subs = []
+    for s in t.get("SubtitleList") or []:
+        att = s.get("Attributes") or {}
+        subs.append({"lang": str(s.get("LanguageCode") or "und"), "codec": SUB_SOURCE_LABELS.get(str(s.get("SourceName") or ""), str(s.get("SourceName") or "")),
+                     "name": str(s.get("Name") or "")[:120], "forced": bool(att.get("Forced")), "default": bool(att.get("Default"))})
+    try:
+        fps = round(float(fr.get("Num") or 0) / float(fr.get("Den") or 1), 3)
+    except (ValueError, ZeroDivisionError):
+        fps = 0.0
+    return {
+        "hb": int(t.get("Index") or 0),
+        "mpls": f"{int(t['Playlist']):05d}.mpls" if int(t.get("Playlist") if t.get("Playlist") is not None else -1) >= 0 else "",
+        "duration": round(int(dur.get("Ticks") or 0) / 90000.0, 3),
+        "chapters": len(t.get("ChapterList") or []),
+        "width": w, "height": h, "res": _res_label(w, h), "fps": fps,
+        "codec": str(t.get("VideoCodec") or ""), "hdr": hdr, "bit_depth": int(col.get("BitDepth") or 0),
+        "interlaced": bool(t.get("InterlaceDetected")),
+        "crop": [int(x) for x in (t.get("Crop") or [0, 0, 0, 0])][:4],
+        "par": [int((geo.get("PAR") or {}).get("Num") or 1), int((geo.get("PAR") or {}).get("Den") or 1)],
+        "audio": audio[:48], "subs": subs[:96], "source": "hb",
+    }
+
+
+def _struct_title_main(t: dict) -> dict:
+    """Údaje titulu jen ze struktury disku (než doběhne sken HandBrake)."""
+    v = t.get("video") or {}
+    h = int(v.get("height") or 0)
+    w = {2160: 3840, 1080: 1920, 720: 1280, 576: 720, 480: 720}.get(h, 0)
+    hdr = {"hdr10": "HDR10", "hdr10plus": "HDR10+", "dv": "DV"}.get(v.get("hdr", ""), "")
+    return {
+        "hb": t.get("hb"), "mpls": t.get("mpls", ""), "duration": t.get("duration", 0.0), "chapters": t.get("chapters", 0),
+        "width": w, "height": h, "res": _res_label(w, h), "fps": v.get("fps", 0.0), "codec": v.get("codec", ""), "hdr": hdr,
+        "interlaced": str(v.get("format", "")).endswith("i"), "crop": None,
+        "audio": [{"lang": a["lang"], "codec": _bd_codec_label(a["codec"]), "ch": a.get("ch", "")} for a in t.get("audio") or []],
+        "subs": [{"lang": s["lang"], "codec": "PGS" if s.get("codec") == "pgs" else s.get("codec", "")} for s in t.get("subs") or []],
+        "source": "structure",
+    }
+
+
+_BD_CODEC_LABELS = {"lpcm": "LPCM", "ac3": "AC3", "dts": "DTS", "truehd": "TrueHD", "eac3": "E-AC3",
+                    "dtshd_hra": "DTS-HD HRA", "dtshd_ma": "DTS-HD MA", "dtshd": "DTS-HD", "mp1": "MP1", "mp2": "MP2"}
+
+
+def _bd_codec_label(c: str) -> str:
+    return _BD_CODEC_LABELS.get(c, c.upper() if c else "")
+
+
+def _probe_main(pr: dict) -> dict:
+    v = pr.get("video") or {}
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    return {
+        "hb": 1, "mpls": "", "duration": pr.get("duration", 0.0), "chapters": pr.get("chapters", 0),
+        "width": w, "height": h, "res": _res_label(w, h), "fps": v.get("fps", 0.0), "codec": v.get("codec", ""),
+        "hdr": v.get("hdr", ""), "interlaced": v.get("field_order", "") in ("tt", "bb", "tb", "bt"), "crop": None,
+        "audio": [{"lang": a["lang"], "codec": a["codec"], "ch": a["ch"], "name": a.get("name", ""), "commentary": a.get("commentary", False)}
+                  for a in pr.get("audio") or []],
+        "subs": [{"lang": s["lang"], "codec": s["codec"], "name": s.get("name", ""), "forced": s.get("forced", False)}
+                 for s in pr.get("subs") or []],
+        "source": "ffprobe",
+    }
+
+
+def bd_main_candidates(structure: dict, n: int = MAIN_CANDIDATES) -> list:
+    """Kandidáti na hlavní film: nejdelší tituly (aspoň 70 % nejdelšího), každá jiná skladba úseků jen jednou;
+    přednost má delší, při shodě víc kapitol a nižší číslo titulu (podobně jako výběr hlavního filmu v HandBrake)."""
+    titles = [t for t in (structure or {}).get("titles") or [] if (t.get("video") or {}).get("codec")]
+    if not titles:
+        return []
+    longest = max(t["duration"] for t in titles)
+    pool = [t for t in titles if t["duration"] >= 0.7 * longest]
+    pool.sort(key=lambda t: (-round(t["duration"]), -t["chapters"], t["hb"]))
+    out, seen = [], set()
+    for t in pool:
+        sig = tuple(tuple(s) for s in t.get("segments") or [])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(t)
+        if len(out) >= n:
+            break
+    return out
+
+
+# ------------------------------------------------------------------------------ mezipaměť
+def _cache_path(key: str) -> str:
+    return os.path.join(CACHE_DIR, key[:2], key + ".json")
+
+
+def cache_load(key: str):
+    p = _cache_path(key)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("format") != CACHE_FORMAT or d.get("key") != key:
+            return None
+        try:
+            os.utime(p, None)              # naposledy použito – úklid maže nejdéle nepoužité
+        except OSError:
+            pass
+        return d
+    except (OSError, ValueError):
+        return None
+
+
+def cache_save(key: str, data: dict):
+    p = _cache_path(key)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    data = dict(data, format=CACHE_FORMAT, key=key)
+    mc.atomic_write_json(p, data, mode=0o640, indent=None)
+
+
+def cache_prune(max_bytes: int = CACHE_MAX_BYTES, max_files: int = CACHE_MAX_FILES) -> int:
+    files = []
+    try:
+        for d in os.scandir(CACHE_DIR):
+            if not d.is_dir():
+                continue
+            for f in os.scandir(d.path):
+                if f.name.endswith(".json"):
+                    st = f.stat()
+                    files.append((st.st_mtime, st.st_size, f.path))
+    except OSError:
+        return 0
+    total = sum(x[1] for x in files)
+    if total <= max_bytes and len(files) <= max_files:
+        return 0
+    files.sort()
+    removed = 0
+    while files and (total > max_bytes * 0.8 or len(files) > max_files * 0.8):
+        _, sz, path = files.pop(0)
+        try:
+            os.remove(path)
+            total -= sz
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _dvd_fingerprint(root: str) -> str:
+    vts = ds._find_ci(root, "VIDEO_TS")
+    parts = []
+    try:
+        for e in sorted(os.scandir(vts), key=lambda x: x.name):
+            st = e.stat()
+            parts.append(f"{e.name}:{st.st_size}:{int(st.st_mtime)}")
+    except OSError:
+        pass
+    return "\n".join(parts)
+
+
+def source_fingerprint(kind: str, abs_path: str) -> str:
+    if kind == "bd":
+        return ds.bd_folder_fingerprint(abs_path)
+    if kind == "dvd":
+        return _dvd_fingerprint(abs_path)
+    st = os.stat(abs_path)
+    return f"{st.st_size}:{int(st.st_mtime_ns)}"
+
+
+def cache_key(rel: str, kind: str, fp: str, hb_ver: str) -> str:
+    h = hashlib.sha256(f"{CACHE_FORMAT}\n{rel}\n{kind}\n{hb_ver}\n{fp}".encode("utf-8", "replace")).hexdigest()
+    return h[:40]
+
+
+# ------------------------------------------------------------------------------ označení „už ve frontě / v historii“
+_job_index = {"ts": 0.0, "map": {}}
+_job_index_lock = threading.Lock()
+JOB_INDEX_TTL_S = 15.0
+_DISC_TAILS = (("bdmv", "index.bdmv"), ("bdmv",), ("video_ts", "video_ts.ifo"), ("video_ts",))
+
+
+def _path_parts(p: str) -> list:
+    parts = [x for x in str(p or "").replace("\\", "/").split("/") if x and not x.endswith(":")]
+    low = [x.lower() for x in parts]
+    for tail in _DISC_TAILS:
+        if len(low) > len(tail) and tuple(low[-len(tail):]) == tail:
+            low = low[:-len(tail)]
+            break
+    return low
+
+
+def job_source_index(force: bool = False) -> dict:
+    now = time.monotonic()
+    with _job_index_lock:
+        if not force and now - _job_index["ts"] < JOB_INDEX_TTL_S:
+            return _job_index["map"]
+    m = {}
+    db = SessionLocal()
+    try:
+        rows = db.query(models.Job.id, models.Job.source_path, models.Job.status).filter(models.Job.status != "DELETED").all()
+    finally:
+        db.close()
+    for jid, src, status in rows:
+        parts = _path_parts(src)
+        if not parts:
+            continue
+        kind = "queued" if status in QUEUE_JOB_STATUSES else ("done" if status == "COMPLETED" else "failed")
+        for i in range(len(parts)):
+            key = "/".join(parts[i:])
+            rec = m.get(key)
+            if rec is None:
+                rec = m[key] = {"queued": 0, "done": 0, "failed": 0, "ids": []}
+            rec[kind] += 1
+            if len(rec["ids"]) < 5:
+                rec["ids"].append(jid)
+    with _job_index_lock:
+        _job_index["map"] = m
+        _job_index["ts"] = now
+    return m
+
+
+def job_marks_for(rel: str, index: dict) -> dict:
+    rec = index.get("/".join(_path_parts(rel))) if rel else None
+    return dict(rec) if rec else {}
+
+
+# ------------------------------------------------------------------------------ fronta zpracování na pozadí
+def _fmt_s(ms) -> str:
+    s = (ms or 0) / 1000.0
+    txt = f"{s:.1f} s" if s < 100 else f"{int(round(s))} s"
+    return txt.replace(".", ",") if getattr(mc.AppState, "ui_lang", "en") == "cs" else txt
+
+
+class _Engine:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        self.read_q = deque()
+        self.scan_q = deque()
+        self.active = {}          # id → {"phase", "proc", "progress", "since"}
+        self.stop_ids = set()
+        self.ver = 1
+        self.started = False
+        self.stopping = False
+        self.scans_running = 0
+        self.saves = 0
+        self.last_presence_check = 0.0
+        self._pending = {}        # id → struktura čekající na sken HandBrake (jen v paměti)
+        self._scan_data = {}      # id → struktura právě skenovaného zdroje (pro detail během skenu)
+
+    # -------------------------------------------------------------- spuštění
+    def start(self):
+        with self.lock:
+            if self.started:
+                return
+            self.started = True
+        for d in (PREP_DIR, CACHE_DIR, TMP_DIR):
+            os.makedirs(d, exist_ok=True)
+        for name in os.listdir(TMP_DIR):                     # zbytky po přerušeném běhu (jen naše dočasné soubory)
+            p = os.path.join(TMP_DIR, name)
+            shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else _silent_remove(p)
+        try:
+            cache_prune()
+        except Exception:
+            pass
+        pending = []
+        db = SessionLocal()
+        try:
+            for r in db.query(models.PrepSource).filter(models.PrepSource.status.in_(ACTIVE_STATUSES)).order_by(models.PrepSource.sort_order).all():
+                pending.append(r.id)
+        except Exception as e:
+            mc.logger.warning(f"prep: start: {e}")
+        finally:
+            db.close()
+        if pending:
+            self._set_status(pending, "waiting", "")
+            with self.lock:
+                self.read_q.extend(pending)
+        threading.Thread(target=self._reader_loop, name="hb-prep-read", daemon=True).start()
+        for i in range(2):
+            threading.Thread(target=self._scanner_loop, name=f"hb-prep-scan{i + 1}", daemon=True).start()
+
+    def stop(self):
+        with self.lock:
+            self.stopping = True
+            procs = [a.get("proc") for a in self.active.values() if a.get("proc")]
+            self.cond.notify_all()
+        for p in procs:
+            kill_tree(p, grace=2.0)
+
+    def bump(self):
+        with self.lock:
+            self.ver += 1
+
+    # -------------------------------------------------------------- databáze
+    def _set_status(self, ids, status, detail="", **fields):
+        if not ids:
+            return
+        prev = set_tx_immediate(True)
+        db = SessionLocal()
+        try:
+            now = datetime.datetime.utcnow()
+            for r in db.query(models.PrepSource).filter(models.PrepSource.id.in_(list(ids))).all():
+                r.status = status
+                r.detail = (detail or "")[:500]
+                r.updated_at = now
+                for k, v in fields.items():
+                    setattr(r, k, v)
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            mc.logger.warning(f"prep: status update failed: {e}")
+        finally:
+            db.close()
+            set_tx_immediate(prev)
+        self.bump()
+
+    def _row(self, sid):
+        db = SessionLocal()
+        try:
+            r = db.query(models.PrepSource).filter(models.PrepSource.id == sid).first()
+            if r is None:
+                return None
+            return {"id": r.id, "rel": r.rel_path, "kind": r.kind, "name": r.name, "status": r.status}
+        finally:
+            db.close()
+
+    # -------------------------------------------------------------- zařazení, zrušení
+    def enqueue(self, ids, front=False):
+        ids = [int(i) for i in ids]
+        with self.lock:
+            for i in ids:
+                self.stop_ids.discard(i)
+                if i in self.read_q or i in self.scan_q or i in self.active:
+                    continue
+                if front:
+                    self.read_q.appendleft(i)
+                else:
+                    self.read_q.append(i)
+            self.cond.notify_all()
+
+    def cancel(self, ids=None) -> int:
+        """Zastaví načítání vybraných zdrojů (None = všech). Vrátí počet zastavených."""
+        with self.lock:
+            if ids is None:
+                ids = set(self.read_q) | set(self.scan_q) | set(self.active)
+            ids = {int(i) for i in ids}
+            hit = set()
+            for q in (self.read_q, self.scan_q):
+                for i in list(q):
+                    if i in ids:
+                        q.remove(i)
+                        hit.add(i)
+            for i, a in self.active.items():
+                if i in ids:
+                    self.stop_ids.add(i)
+                    hit.add(i)
+                    p = a.get("proc")
+                    if p is not None:
+                        threading.Thread(target=kill_tree, args=(p,), daemon=True).start()
+            queued_only = [i for i in hit if i not in self.active]
+        if queued_only:
+            self._set_status(queued_only, "cancelled", "")
+        return len(hit)
+
+    def forget(self, ids):
+        self.cancel(ids)
+
+    def live(self) -> dict:
+        with self.lock:
+            out = {}
+            for i, a in self.active.items():
+                out[i] = {"phase": a.get("phase"), "progress": dict(a.get("progress") or {}),
+                          "elapsed": round(time.monotonic() - a.get("since", time.monotonic()), 1)}
+            return {"active": out, "read_q": len(self.read_q), "scan_q": len(self.scan_q), "ver": self.ver,
+                    "parallel": prep_parallel(), "running": self.scans_running}
+
+    def _stopped(self, sid) -> bool:
+        with self.lock:
+            return self.stopping or sid in self.stop_ids
+
+    # -------------------------------------------------------------- 1. fáze: struktura
+    def _reader_loop(self):
+        while True:
+            with self.lock:
+                while not self.read_q and not self.stopping:
+                    self.cond.wait(5)
+                    if not self.read_q and not self.stopping and time.monotonic() - self.last_presence_check > PRESENCE_CHECK_S:
+                        break
+                if self.stopping:
+                    return
+                if not self.read_q:
+                    self.last_presence_check = time.monotonic()
+            if not self.read_q:
+                try:
+                    self._presence_check()
+                except Exception as e:
+                    mc.logger.warning(f"prep: presence check: {e}")
+                continue
+            with self.lock:
+                if not self.read_q:
+                    continue
+                sid = self.read_q.popleft()
+                self.active[sid] = {"phase": "reading", "proc": None, "progress": {}, "since": time.monotonic()}
+            try:
+                self._read_one(sid)
+            except Exception as e:
+                mc.logger.warning(f"prep: read {sid}: {e}")
+                self._finish_error(sid, str(e))
+            finally:
+                with self.lock:
+                    a = self.active.get(sid)
+                    if a and a.get("phase") == "reading":
+                        self.active.pop(sid, None)
+                    self.cond.notify_all()
+
+    def _presence_check(self):
+        """Zdroj smazaný z Inputs → „Nenalezeno“; vrácený zpět → načíst znovu (obvykle z mezipaměti). Jen stat."""
+        gone, back = [], []
+        if not os.path.isdir(inputs_root()):          # celé Inputs nedostupné (nepřipojený disk) – nic neměnit
+            return
+        db = SessionLocal()
+        try:
+            rows = db.query(models.PrepSource.id, models.PrepSource.rel_path, models.PrepSource.status).filter(
+                models.PrepSource.status.in_(("ready", "error", "cancelled", "missing"))).all()
+        finally:
+            db.close()
+        for sid, rel, st in rows:
+            try:
+                ok = os.path.exists(resolve_rel(rel))
+            except ValueError:
+                ok = False
+            if st == "missing" and ok:
+                back.append(sid)
+            elif st != "missing" and not ok:
+                gone.append(sid)
+        if gone:
+            self._set_status(gone, "missing", "")
+        if back:
+            self._set_status(back, "waiting", "")
+            self.enqueue(back)
+
+    def _set_proc(self, sid, p):
+        with self.lock:
+            a = self.active.get(sid)
+            if a is not None:
+                a["proc"] = p
+            if p is not None and sid in self.stop_ids:
+                threading.Thread(target=kill_tree, args=(p,), daemon=True).start()
+
+    def _read_one(self, sid):
+        row = self._row(sid)
+        if row is None:
+            return
+        if self._stopped(sid):
+            self._set_status([sid], "cancelled", "")
+            return
+        try:
+            abs_p = resolve_rel(row["rel"])
+        except ValueError as e:
+            self._finish_error(sid, str(e))
+            return
+        if not os.path.exists(abs_p):
+            self._set_status([sid], "missing", "")
+            return
+        self._set_status([sid], "reading", "")
+        t0 = time.monotonic()
+        kind = row["kind"]
+        hb_ver = hb_version()
+        try:
+            fp = source_fingerprint(kind, abs_p)
+        except OSError as e:
+            self._finish_error(sid, str(e))
+            return
+        key = cache_key(row["rel"], kind, fp, hb_ver)
+        cached = cache_load(key)
+        if cached and cached.get("complete"):
+            info = dict(cached.get("info") or {})
+            tm = dict(cached.get("timings") or {})
+            tm["cache"] = True
+            tm["cache_ms"] = int((time.monotonic() - t0) * 1000)
+            size = _source_size(kind, abs_p, cached)
+            self._set_status([sid], "ready", "", info=json.dumps(info, ensure_ascii=False), timings=json.dumps(tm),
+                             cache_key=key, size_bytes=size, kind=cached.get("kind") or kind)
+            return
+        data = {"rel": row["rel"], "kind": kind, "fp_len": len(fp), "hb_version": hb_ver, "created": time.time(),
+                "structure": None, "probe": None, "hb": {}, "complete": False}
+        timings = {}
+        on_proc = lambda p: self._set_proc(sid, p)  # noqa: E731
+        try:
+            if kind == "file":
+                data["probe"] = ffprobe_file(abs_p, on_proc)
+            elif kind == "bd":
+                data["structure"] = ds.read_bd_folder(abs_p)
+            elif kind == "iso":
+                sz = sevenzip_binary()
+                if not sz:
+                    raise RuntimeError("sevenzip_missing")
+                listing = ds.list_iso(abs_p, sz, proc_cb=on_proc)
+                disc = ds.iso_disc_kind(listing)
+                if disc == "bd":
+                    tmp = os.path.join(TMP_DIR, f"iso-{sid}-{uuid.uuid4().hex[:8]}")
+                    try:
+                        data["structure"] = ds.read_bd_iso(abs_p, sz, tmp, listing, proc_cb=on_proc)
+                    finally:
+                        shutil.rmtree(tmp, ignore_errors=True)
+                    data["kind"] = "iso_bd"
+                elif disc == "dvd":
+                    data["kind"] = "iso_dvd"
+                    data["structure"] = {"disc": "dvd"}
+                else:
+                    data["kind"] = "iso"
+            elif kind == "dvd":
+                data["structure"] = {"disc": "dvd"}
+        except Exception as e:
+            if self._stopped(sid):
+                self._set_status([sid], "cancelled", "")
+                return
+            self._finish_error(sid, _err_text(e))
+            return
+        if self._stopped(sid):
+            self._set_status([sid], "cancelled", "")
+            return
+        timings["structure"] = int((time.monotonic() - t0) * 1000)
+        info = build_info(data)
+        # stav zapsat dřív, než si zdroj vezme skener (jinak by „Čeká na sken“ přepsalo „Sken HandBrake“)
+        self._set_status([sid], "scan_wait", "", info=json.dumps(info, ensure_ascii=False), timings=json.dumps(timings),
+                         cache_key=key, kind=data["kind"], size_bytes=_source_size(data["kind"], abs_p, data))
+        with self.lock:
+            self.active.pop(sid, None)
+            stopped = self.stopping or sid in self.stop_ids
+            if not stopped:
+                self._pending[sid] = {"data": data, "key": key, "timings": timings, "abs": abs_p}
+                self.scan_q.append(sid)
+            self.stop_ids.discard(sid)
+            self.cond.notify_all()
+        if stopped:
+            self._set_status([sid], "cancelled", "")
+
+    # -------------------------------------------------------------- 2. fáze: sken HandBrake
+    def _scanner_loop(self):
+        while True:
+            with self.lock:
+                while not self.stopping and (not self.scan_q or self.scans_running >= prep_parallel()):
+                    self.cond.wait(5)
+                if self.stopping:
+                    return
+                sid = self.scan_q.popleft()
+                job = self._pending.pop(sid, None)
+                if job is not None:
+                    self._scan_data[sid] = job
+                self.scans_running += 1
+                self.active[sid] = {"phase": "scanning", "proc": None, "progress": {}, "since": time.monotonic()}
+            try:
+                if job is None:                       # zdroj zařazený znovu po restartu – začít strukturou
+                    self.enqueue([sid], front=True)
+                else:
+                    self._scan_one(sid, job)
+            except Exception as e:
+                mc.logger.warning(f"prep: scan {sid}: {e}")
+                self._finish_error(sid, _err_text(e))
+            finally:
+                with self.lock:
+                    self.scans_running -= 1
+                    self.active.pop(sid, None)
+                    self._scan_data.pop(sid, None)
+                    self.stop_ids.discard(sid)
+                    self.cond.notify_all()
+
+    def _progress(self, sid, title, titles, prev, prevs, frac, step=0, steps=1):
+        with self.lock:
+            a = self.active.get(sid)
+            if a is not None:
+                a["progress"] = {"title": title, "titles": titles, "preview": prev, "previews": prevs,
+                                 "frac": round((step + max(0.0, min(1.0, frac))) / max(1, steps), 3), "step": step + 1, "steps": steps}
+
+    def _scan_one(self, sid, job):
+        data, key, timings, abs_p = job["data"], job["key"], job["timings"], job["abs"]
+        self._set_status([sid], "scanning", "")
+        t0 = time.monotonic()
+        kind = data["kind"]
+        stop = lambda: self._stopped(sid)  # noqa: E731
+        on_proc = lambda p: self._set_proc(sid, p)  # noqa: E731
+        hbres = data["hb"] = {"titles": {}, "numbering": "", "runs": [], "main": None}
+        err = ""
+        if kind == "file":
+            r = run_hb_scan(abs_p, 1, HB_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
+            hbres["runs"].append({"t": 1, "ms": r["ms"], "rc": r["rc"]})
+            if r["titles"]:
+                hbres["titles"]["1"] = r["titles"][0]
+                hbres["main"] = 1
+            err = "" if r["titles"] else (r["err"] or "no_title")
+        elif kind in ("bd", "iso_bd"):
+            err = self._scan_bd(sid, abs_p, data, hbres, on_proc, stop)
+        else:                                           # dvd, iso_dvd, neznámé ISO: celý disk jako HandBrake GUI
+            r = run_hb_scan(abs_p, 0, HB_PREVIEWS, HB_MIN_DURATION, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
+            hbres["runs"].append({"t": 0, "ms": r["ms"], "rc": r["rc"]})
+            for t in r["titles"]:
+                hbres["titles"][str(int(t.get("Index") or 0))] = t
+            hbres["numbering"] = "handbrake"
+            if r["titles"]:
+                mf = r.get("main_feature") or 0
+                if str(mf) not in hbres["titles"]:
+                    mf = max(r["titles"], key=lambda t: int((t.get("Duration") or {}).get("Ticks") or 0)).get("Index")
+                hbres["main"] = int(mf)
+                if kind == "iso":
+                    data["kind"] = kind = "iso_dvd" if int(r["titles"][0].get("Type", -1)) == 0 else ("iso_bd" if int(r["titles"][0].get("Type", -1)) == 1 else "iso")
+            err = "" if r["titles"] else (r["err"] or "no_title")
+        if self._stopped(sid):
+            self._set_status([sid], "cancelled", "")
+            return
+        timings["scan"] = int((time.monotonic() - t0) * 1000)
+        timings["scan_titles"] = len(hbres["titles"])
+        timings["scan_runs"] = len(hbres["runs"])
+        info = build_info(data)
+        if err and not hbres["titles"]:
+            self._finish_error(sid, err, info=info, timings=timings)
+            return
+        data["complete"] = True
+        data["info"] = info
+        data["timings"] = timings
+        try:
+            cache_save(key, data)
+            self.saves += 1
+            if self.saves % 50 == 0:
+                cache_prune()
+        except OSError as e:
+            mc.logger.warning(f"prep: cache save failed: {e}")
+        self._set_status([sid], "ready", "", info=json.dumps(info, ensure_ascii=False), timings=json.dumps(timings),
+                         cache_key=key, kind=data["kind"])
+        row = self._row(sid) or {}
+        mc.append_manager_log(mc.T("prep_log_ready", row.get("name") or row.get("rel") or "?", _fmt_s(timings.get("structure")),
+                                   _fmt_s(timings.get("scan")), timings.get("scan_titles", 0)))
+
+    def _scan_bd(self, sid, abs_p, data, hbres, on_proc, stop) -> str:
+        st = data.get("structure") or {}
+        cands = bd_main_candidates(st)
+        if not cands:
+            return "no_video_title"
+        steps = len(cands)
+        bad = []
+        for i, c in enumerate(cands):
+            if stop():
+                return "cancelled"
+            r = run_hb_scan(abs_p, c["hb"], HB_PREVIEWS, 0, on_proc,
+                            lambda a, b, cc, d, e, _i=i: self._progress(sid, a, b, cc, d, e, _i, steps), should_stop=stop)
+            hbres["runs"].append({"t": c["hb"], "ms": r["ms"], "rc": r["rc"]})
+            t = r["titles"][0] if r["titles"] else None
+            if t is not None and int(t.get("Playlist", -1)) == c["num"]:
+                hbres["titles"][str(c["hb"])] = t
+            else:
+                bad.append(c)
+        hbres["numbering"] = "emulated"
+        if bad and not stop():
+            # Čísla titulů HandBrake se liší od odhadu (jiné pořadí souborů na disku, jiná verze libbluray):
+            # rychlý sken celého disku → skutečná čísla, pak znovu jen kandidáti, kteří nesouhlasili.
+            r = run_hb_scan(abs_p, 0, HB_LIST_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
+            hbres["runs"].append({"t": 0, "ms": r["ms"], "rc": r["rc"], "list": True})
+            by_pl = {int(t.get("Playlist", -1)): int(t.get("Index") or 0) for t in r["titles"]}
+            hbres["numbering"] = "handbrake"
+            remap = {}
+            for t in st.get("titles") or []:
+                new = by_pl.get(t["num"])
+                remap[t["mpls"]] = new
+                t["hb"] = new
+            st["numbering"] = "handbrake"
+            row = self._row(sid) or {}
+            mc.append_manager_log(mc.T("prep_log_numbering", row.get("name") or "?", len(bad)))
+            for c in bad:
+                n = remap.get(c["mpls"])
+                if not n or stop():
+                    continue
+                r2 = run_hb_scan(abs_p, n, HB_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
+                hbres["runs"].append({"t": n, "ms": r2["ms"], "rc": r2["rc"]})
+                t = r2["titles"][0] if r2["titles"] else None
+                if t is not None and int(t.get("Playlist", -1)) == c["num"]:
+                    hbres["titles"][str(n)] = t
+        first = next((c for c in cands if str(c.get("hb")) in hbres["titles"]), None)
+        if first is not None:
+            hbres["main"] = int(first["hb"])
+        elif cands:
+            hbres["main"] = None
+        return "" if hbres["titles"] else "scan_failed"
+
+    def _finish_error(self, sid, msg, info=None, timings=None):
+        fields = {}
+        if info is not None:
+            fields["info"] = json.dumps(info, ensure_ascii=False)
+        if timings is not None:
+            fields["timings"] = json.dumps(timings)
+        self._set_status([sid], "error", msg, **fields)
+        row = self._row(sid) or {}
+        mc.append_manager_log(mc.T("prep_log_failed", row.get("name") or row.get("rel") or "?", msg))
+
+
+def _err_text(e) -> str:
+    """Chyba pro řádek tabulky: krátký kód (ffprobe_missing …) web přeloží, jinak „Typ: text“."""
+    msg = str(e or "").strip()
+    if re.fullmatch(r"[a-z][a-z0-9_]{2,40}", msg):
+        return msg
+    if isinstance(e, subprocess.TimeoutExpired):
+        return "timeout"
+    return f"{type(e).__name__}: {msg}"[:300]
+
+
+def _silent_remove(p):
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+
+
+def _source_size(kind: str, abs_p: str, data: dict) -> int:
+    if kind in ("file", "iso", "iso_bd", "iso_dvd"):
+        try:
+            return os.path.getsize(abs_p)
+        except OSError:
+            return 0
+    if kind == "bd":
+        return int(((data or {}).get("structure") or {}).get("stream_bytes") or 0)
+    if kind == "dvd":
+        tot = 0
+        vts = ds._find_ci(abs_p, "VIDEO_TS")
+        try:
+            for e in os.scandir(vts):
+                if e.name.upper().endswith(".VOB"):
+                    tot += e.stat().st_size
+        except OSError:
+            pass
+        return tot
+    return 0
+
+
+def build_info(data: dict) -> dict:
+    """Souhrn zdroje pro řádek tabulky: druh, počet titulů, hlavní titul (sken HandBrake, jinak struktura / ffprobe)."""
+    kind = data.get("kind") or ""
+    st = data.get("structure") or {}
+    hbres = data.get("hb") or {}
+    titles_hb = hbres.get("titles") or {}
+    info = {"kind": kind, "disc": "", "titles": 0, "titles_long": 0, "main": None, "candidates": [], "disc_name": "",
+            "hb_version": data.get("hb_version", ""), "numbering": hbres.get("numbering") or st.get("numbering") or "",
+            "warnings": []}
+    if kind == "file":
+        pr = data.get("probe") or {}
+        info["disc"] = "file"
+        info["container"] = pr.get("container", "")
+        info["titles"] = info["titles_long"] = 1
+        info["main"] = _probe_main(pr) if pr else None
+    elif st.get("disc") == "bd":
+        info["disc"] = "uhd" if st.get("uhd") else "bd"
+        info["disc_name"] = st.get("disc_name", "")
+        ts = st.get("titles") or []
+        info["titles"] = len(ts)
+        info["titles_long"] = sum(1 for t in ts if t.get("duration", 0) >= HB_MIN_DURATION)
+        info["playlists_total"] = st.get("playlists_total", 0)
+        cands = bd_main_candidates(st)
+        info["candidates"] = [{"hb": c["hb"], "mpls": c["mpls"], "duration": c["duration"], "chapters": c["chapters"],
+                               "scanned": str(c["hb"]) in titles_hb} for c in cands]
+        if cands:
+            info["main"] = _struct_title_main(cands[0])
+    elif st.get("disc") == "dvd" or kind in ("dvd", "iso_dvd"):
+        info["disc"] = "dvd"
+    if titles_hb:
+        main = hbres.get("main")
+        t = titles_hb.get(str(main)) if main is not None else None
+        if t is None:
+            t = next(iter(titles_hb.values()))
+        info["main"] = hb_title_summary(t)
+        if info["disc"] == "dvd" or not info["disc"]:
+            vals = list(titles_hb.values())
+            info["titles"] = len(vals)
+            info["titles_long"] = sum(1 for x in vals if int((x.get("Duration") or {}).get("Ticks") or 0) >= HB_MIN_DURATION * 90000)
+            if not info["disc"]:
+                ty = int(vals[0].get("Type", -1))
+                info["disc"] = {0: "dvd", 1: "bd"}.get(ty, "file")
+            info["disc_name"] = str(vals[0].get("Name") or "")[:200] if info["disc"] != "file" else ""
+            if info["disc"] == "dvd":
+                longest = sorted(vals, key=lambda x: -int((x.get("Duration") or {}).get("Ticks") or 0))[:MAIN_CANDIDATES]
+                info["candidates"] = [{"hb": int(x.get("Index") or 0), "mpls": "",
+                                       "duration": round(int((x.get("Duration") or {}).get("Ticks") or 0) / 90000.0, 3),
+                                       "chapters": len(x.get("ChapterList") or []), "scanned": True} for x in longest]
+    m = info.get("main") or {}
+    if m.get("interlaced"):
+        info["warnings"].append("interlaced")
+    if hbres.get("numbering") == "handbrake" and st.get("disc") == "bd":
+        info["warnings"].append("numbering_handbrake")
+    hbv = info.get("hb_version") or ""
+    if hbv and _cluster_hb_version() and hbv != _cluster_hb_version():
+        info["warnings"].append("hb_version_differs")
+    return info
+
+
+def _cluster_hb_version() -> str:
+    """Verze HandBrake v sadě nástrojů clusteru (jakou mají workery) – sken se stejnou verzí dá stejná čísla titulů."""
+    try:
+        for plat in (mc.MANAGER_LINUX_SET, "linux", "windows", "linux_arm64"):
+            v = (mc.toolsets.platform_versions(plat) or {}).get("handbrake") if plat else ""
+            if v:
+                return str(v)
+    except Exception:
+        pass
+    return ""
+
+
+ENGINE = _Engine()
+
+
+def prep_parallel() -> int:
+    try:
+        v = int(getattr(mc.AppState, "prep_scan_parallel", 1) or 1)
+    except (TypeError, ValueError):
+        v = 1
+    return 2 if v >= 2 else 1
+
+
+# ------------------------------------------------------------------------------ rozhraní pro main.py
+def add_sources(rel_paths, recursive: bool = True) -> dict:
+    t0 = time.monotonic()
+    disc = discover(rel_paths, recursive=recursive)
+    added, existing = [], []
+    prev = set_tx_immediate(True)
+    db = SessionLocal()
+    try:
+        total = db.query(models.PrepSource).count()
+        rels = [f["rel"] for f in disc["found"]]
+        have = {}
+        for i in range(0, len(rels), 500):
+            for r in db.query(models.PrepSource).filter(models.PrepSource.rel_path.in_(rels[i:i + 500])).all():
+                have[r.rel_path] = r
+        top = db.query(models.PrepSource.sort_order).order_by(models.PrepSource.sort_order.desc()).first()
+        order = (top[0] if top and top[0] is not None else 0) + 1
+        now = datetime.datetime.utcnow()
+        for f in disc["found"]:
+            r = have.get(f["rel"])
+            if r is not None:
+                existing.append(r.id)
+                continue
+            if total + len(added) >= MAX_SOURCES_TOTAL:
+                disc["skipped"].append({"rel": f["rel"], "reason": "list_full"})
+                continue
+            r = models.PrepSource(rel_path=f["rel"], kind=f["kind"], name=f["name"][:300], size_bytes=int(f["size"] or 0),
+                                  mtime=float(f["mtime"] or 0.0), status="waiting", detail="", info="", timings="",
+                                  cache_key="", sort_order=order, added_at=now, updated_at=now)
+            order += 1
+            db.add(r)
+            db.flush()
+            added.append(r.id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+        set_tx_immediate(prev)
+    retry = []
+    if existing:                                   # už v seznamu: chybu nebo zastavené načíst znovu
+        db = SessionLocal()
+        try:
+            retry = [r.id for r in db.query(models.PrepSource).filter(models.PrepSource.id.in_(existing),
+                     models.PrepSource.status.in_(("error", "cancelled", "missing"))).all()]
+        finally:
+            db.close()
+    ENGINE.enqueue(added + retry)
+    ENGINE.bump()
+    ms = int((time.monotonic() - t0) * 1000)
+    mc.append_manager_log(mc.T("prep_log_added", len(added), len(existing), len(disc["skipped"]), _fmt_s(disc["ms"])))
+    return {"ok": True, "added": len(added), "existing": len(existing), "skipped": disc["skipped"][:200],
+            "skipped_count": len(disc["skipped"]), "discover_ms": disc["ms"], "ms": ms, "ids": added + existing}
+
+
+def _row_view(r, index, live) -> dict:
+    try:
+        info = json.loads(r.info) if r.info else {}
+    except ValueError:
+        info = {}
+    try:
+        tm = json.loads(r.timings) if r.timings else {}
+    except ValueError:
+        tm = {}
+    v = {"id": r.id, "rel": r.rel_path, "name": r.name, "kind": r.kind, "size": int(r.size_bytes or 0), "status": r.status,
+         "detail": r.detail or "", "info": info, "timings": tm, "marks": job_marks_for(r.rel_path, index),
+         "added_at": r.added_at.isoformat() + "Z" if r.added_at else None}
+    lv = live.get(r.id)
+    if lv:
+        v["live"] = lv
+    return v
+
+
+def list_sources(since: int = 0) -> dict:
+    lv = ENGINE.live()
+    if since and since == lv["ver"]:
+        return {"ok": True, "ver": lv["ver"], "unchanged": True, "live": {str(k): v for k, v in lv["active"].items()},
+                "engine": {k: lv[k] for k in ("read_q", "scan_q", "parallel", "running")}}
+    index = job_source_index()
+    db = SessionLocal()
+    try:
+        rows = db.query(models.PrepSource).order_by(models.PrepSource.sort_order, models.PrepSource.id).all()
+        items = [_row_view(r, index, lv["active"]) for r in rows]
+    finally:
+        db.close()
+    hbv = hb_version()
+    return {"ok": True, "ver": lv["ver"], "items": items, "live": {str(k): v for k, v in lv["active"].items()},
+            "engine": {k: lv[k] for k in ("read_q", "scan_q", "parallel", "running")},
+            "hb_version": hbv, "cluster_hb_version": _cluster_hb_version(), "inputs_ok": os.path.isdir(inputs_root()),
+            "limits": {"max_sources": MAX_SOURCES_TOTAL, "previews": HB_PREVIEWS, "min_duration": HB_MIN_DURATION}}
+
+
+def source_detail(sid: int) -> dict:
+    db = SessionLocal()
+    try:
+        r = db.query(models.PrepSource).filter(models.PrepSource.id == int(sid)).first()
+        if r is None:
+            return None
+        view = _row_view(r, job_source_index(), ENGINE.live()["active"])
+        key = r.cache_key or ""
+    finally:
+        db.close()
+    data = cache_load(key) if key else None
+    if data is None and view["status"] in ("scan_wait", "scanning"):
+        with ENGINE.lock:
+            data = (ENGINE._pending.get(view["id"]) or ENGINE._scan_data.get(view["id"]) or {}).get("data")
+    st = (data or {}).get("structure") or {}
+    hbres = (data or {}).get("hb") or {}
+    scanned = {k: hb_title_summary(t) for k, t in (hbres.get("titles") or {}).items()}
+    titles = []
+    for t in st.get("titles") or []:
+        tv = {k: t[k] for k in ("hb", "mpls", "duration", "chapters", "items", "angles", "size") if k in t}
+        tv["video"] = t.get("video")
+        tv["audio"] = t.get("audio")
+        tv["subs"] = t.get("subs")
+        tv["clips"] = sorted({s[0] for s in t.get("segments") or []})[:50]
+        tv["scanned"] = str(t.get("hb")) in scanned
+        titles.append(tv)
+    if not titles and scanned:                       # DVD a soubory: tituly ze skenu HandBrake
+        for k, s in sorted(scanned.items(), key=lambda kv: int(kv[0])):
+            titles.append({"hb": s["hb"], "mpls": s["mpls"], "duration": s["duration"], "chapters": s["chapters"],
+                           "video": {"codec": s["codec"], "height": s["height"], "hdr": s["hdr"]},
+                           "audio": s["audio"], "subs": s["subs"], "scanned": True})
+    view["detail_titles"] = titles[:2000]
+    view["filtered"] = (st.get("filtered") or [])[:500]
+    view["scanned"] = scanned
+    view["probe"] = (data or {}).get("probe")
+    view["runs"] = hbres.get("runs") or []
+    view["numbering"] = hbres.get("numbering") or st.get("numbering") or ""
+    view["playlists_total"] = st.get("playlists_total", 0)
+    return view
+
+
+def _ids_or_all(ids, all_flag: bool):
+    if all_flag:
+        db = SessionLocal()
+        try:
+            return [r[0] for r in db.query(models.PrepSource.id).all()]
+        finally:
+            db.close()
+    return [int(i) for i in (ids or []) if str(i).isdigit()]
+
+
+def rescan(ids, all_flag: bool = False) -> dict:
+    """Načíst znovu (bez mezipaměti): smaže záznam v mezipaměti a zařadí zdroje na začátek fronty."""
+    ids = _ids_or_all(ids, all_flag)
+    if not ids:
+        return {"ok": True, "count": 0}
+    ENGINE.cancel(ids)
+    db = SessionLocal()
+    try:
+        keys = [r.cache_key for r in db.query(models.PrepSource).filter(models.PrepSource.id.in_(ids)).all() if r.cache_key]
+    finally:
+        db.close()
+    for k in keys:
+        _silent_remove(_cache_path(k))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:            # zastavené zdroje dojedou (HandBrake se ukončí), pak zařadit
+        with ENGINE.lock:
+            busy = [i for i in ids if i in ENGINE.active]
+        if not busy:
+            break
+        time.sleep(0.1)
+    ENGINE._set_status(ids, "waiting", "", info="", timings="", cache_key="")
+    with ENGINE.lock:
+        for i in ids:
+            ENGINE._pending.pop(i, None)
+    ENGINE.enqueue(ids, front=True)
+    return {"ok": True, "count": len(ids)}
+
+
+def remove(ids, all_flag: bool = False) -> dict:
+    """Odebere zdroje ze seznamu (mezipaměť zůstává – znovu přidaný zdroj naskočí hned). Zdroj na disku se nemění."""
+    ids = _ids_or_all(ids, all_flag)
+    if not ids:
+        return {"ok": True, "count": 0}
+    ENGINE.cancel(ids)
+    prev = set_tx_immediate(True)
+    db = SessionLocal()
+    n = 0
+    try:
+        n = db.query(models.PrepSource).filter(models.PrepSource.id.in_(ids)).delete(synchronize_session=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+        set_tx_immediate(prev)
+    with ENGINE.lock:
+        for i in ids:
+            ENGINE._pending.pop(i, None)
+    ENGINE.bump()
+    if n:
+        mc.append_manager_log(mc.T("prep_log_removed", n))
+    return {"ok": True, "count": n}
+
+
+def cancel(ids, all_flag: bool = False) -> dict:
+    n = ENGINE.cancel(None if all_flag else [int(i) for i in (ids or []) if str(i).isdigit()])
+    if n:
+        mc.append_manager_log(mc.T("prep_log_cancelled", n))
+    return {"ok": True, "count": n}
+
+
+def set_parallel(n) -> dict:
+    try:
+        v = 2 if int(n) >= 2 else 1
+    except (TypeError, ValueError):
+        v = 1
+    mc.AppState.prep_scan_parallel = v
+    mc.save_manager_config()
+    with ENGINE.lock:
+        ENGINE.cond.notify_all()
+    ENGINE.bump()
+    return {"ok": True, "parallel": v}

@@ -64,6 +64,10 @@ function favGlyphRow(txt, inkH, sw, gapPx, fill, scaleX = 1.0) {
 const HB_GPU_DEVICES = ['nvidia', 'intel', 'amd'];
 const HB_ENC_DEVICE_ORDER = ['cpu', 'gpu', 'nvidia', 'intel', 'amd', 'mf', 'apple'];
 const HB_ENC_DEVICE_LABELS = { cpu: 'CPU', nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD', mf: 'MediaFoundation', apple: 'Apple' };
+// Nové úlohy (2.16, BETA): stavy zdroje, kdy se ještě načítá (prep.py ACTIVE_STATUSES)
+const PREP_ACTIVE = ['waiting', 'reading', 'scan_wait', 'scanning'];
+const PREP_CODEC_NAMES = { h264: 'H.264', hevc: 'HEVC', h265: 'HEVC', mpeg2video: 'MPEG-2', mpeg2: 'MPEG-2', mpeg1video: 'MPEG-1', mpeg1: 'MPEG-1',
+  vc1: 'VC-1', av1: 'AV1', vp9: 'VP9', vp8: 'VP8', mvc: 'MVC', mpeg4: 'MPEG-4', prores: 'ProRes' };
 // Loga výrobců: skutečný obrys cesty v SVG_ICONS (nápisy Intel / AMD / Arm mají ve čtverci 24×24 hodně prázdna).
 // Změří se jednou v prohlížeči, takže sedí i na logo, které někdo vymění; když měření selže, bere se celý čtverec.
 const _brandLogoBoxes = {};
@@ -180,6 +184,12 @@ createApp({
       isFetchingLogs: false,
       availableLangs: window.HB_AVAILABLE_LANGS || [{code:'en', label:'English'}, {code:'cs', label:'Čeština'}],
       activeTab: 'queue',
+      // Nové úlohy (2.16, BETA): zdroje z Inputs načtené Managerem (prep.py), výběr zdrojů a detail
+      prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {} },
+      prepSel: [],
+      prepConfirm: '',
+      prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '' },
+      prepDetail: { open: false, id: 0, src: null, error: '', onlyLong: true },
       progTick: 0,                   // plynulý průběh běžících úloh – zvyšuje se po 500 ms (_progTickRun)
       pulseAddBtn: false,
       pulseAddWorkerBtn: false,      // „+“ Přidat worker na záložce Workery (bez workerů chvíli pulzuje)
@@ -552,6 +562,7 @@ createApp({
       return [
         [
           { id: 'queue', label: this.t('tab_queue'), icon: 'list', badgeText: qLen > 0 ? String(qLen) : '', badgeCls: 'bg-sky-600 text-white' },
+          { id: 'prep', label: this.t('tab_prep'), icon: 'film', badgeText: this.prepActiveCount > 0 ? String(this.prepActiveCount) : '', badgeCls: 'bg-sky-600 text-white hb-sync-pulse', beta: true },
           { id: 'history', label: this.t('tab_history'), icon: 'clock', badgeText: compLen > 0 ? String(compLen) : '', badgeCls: 'bg-slate-700 text-slate-200' }
         ],
         [
@@ -563,6 +574,40 @@ createApp({
           { id: 'settings', label: this.t('tab_settings'), icon: 'cog', iconCls: setIconCls, badgeText: setBadge, badgeCls: setCls, iconOnly: true }
         ]
       ];
+    },
+    // ---------------------------------------------------------------- NOVÉ ÚLOHY (2.16, BETA)
+    prepActiveCount() {
+      return (this.prep.items || []).filter(r => PREP_ACTIVE.includes(r.status)).length;
+    },
+    prepAllSelected() {
+      const n = (this.prep.items || []).length;
+      return n > 0 && this.prepSel.length === n;
+    },
+    prepSelBusy() {
+      const sel = new Set(this.prepSel);
+      return (this.prep.items || []).some(r => sel.has(r.id) && PREP_ACTIVE.includes(r.status));
+    },
+    prepCrumbs() {
+      const p = this.prepPicker;
+      const out = [{ name: 'Inputs', rel: '' }];
+      let acc = '';
+      for (const part of String(p.rel || '').split('/').filter(Boolean)) {
+        acc = acc ? (acc + '/' + part) : part;
+        out.push({ name: part, rel: acc });
+      }
+      return out;
+    },
+    prepHbWarn() {
+      const a = this.prep.hbVersion, b = this.prep.clusterHbVersion;
+      if (!a) return this.prep.loaded ? this.t('prep_hb_missing') : '';
+      return (b && a !== b) ? this.t('prep_hb_differs', a, b) : '';
+    },
+    prepDetailTitles() {
+      const s = this.prepDetail.src;
+      if (!s) return [];
+      const min = Number(this.prep.limits?.min_duration || 10);
+      const all = s.detail_titles || [];
+      return this.prepDetail.onlyLong ? all.filter(x => Number(x.duration || 0) >= min || x.scanned) : all;
     },
     // Jednorázový tip pro aktuální záložku (nejvýš jeden najednou)
     activeTip() {
@@ -622,7 +667,7 @@ createApp({
     mobileMoreItems() {
       const all = this.navTabGroups.flat();
       return [{ id: 'search', label: this.t('mobile_search_lbl'), icon: 'search', badgeText: '', badgeCls: '' }]
-        .concat(['logs', 'settings'].map(id => all.find(x => x.id === id)).filter(Boolean));
+        .concat(['prep', 'logs', 'settings'].map(id => all.find(x => x.id === id)).filter(Boolean));
     },
     isSearchPanelOpen() {
       return this.activeTab === 'search' || this.activeTab === 'history' || this.queueFiltersExpanded;
@@ -2056,6 +2101,8 @@ createApp({
       const isEditable = ae && (['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) || ae.isContentEditable);
       if (ev.key === 'Escape') {
         if (this.folderBrowser?.open) { ev.preventDefault(); this.folderBrowser.open = false; return; }
+        if (this.prepPicker?.open) { ev.preventDefault(); this.prepPicker.open = false; return; }
+        if (this.prepDetail?.open) { ev.preventDefault(); this.prepDetail.open = false; return; }
         if (this.showOnboardingModal) { return; } // Průvodce je chráněn proti nechtěnému zavření klávesou Escape
         if (this.smbModal?.open) { ev.preventDefault(); this.smbModal.open = false; this.confirmingClearSmb = false; return; }
         if (this.addWorkerModal?.open) { ev.preventDefault(); this.addWorkerModal.open = false; return; }
@@ -3571,11 +3618,359 @@ createApp({
       this.saveUiPref('logo_motion', this.logoMotion);
       if (this.logoMotion !== 'off') this.playLogoFx('cycle');
     },
+    // ---------------------------------------------------------------- NOVÉ ÚLOHY (2.16, BETA): načtení zdrojů z Inputs
+    async prepFetch(force = false) {
+      if (this._prepFetching) return;
+      this._prepFetching = true;
+      try {
+        const since = (!force && this.prep.loaded) ? this.prep.ver : 0;
+        const r = await this.apiFetch('/api/v2/prep/sources' + (since ? ('?since=' + since) : ''), { cache: 'no-store' });
+        if (!r.ok) return;
+        const d = await r.json().catch(() => null);
+        if (!d || !d.ok) return;
+        this.prep.live = d.live || {};
+        this.prep.engine = d.engine || {};
+        if (!d.unchanged) {
+          this.prep.items = Array.isArray(d.items) ? d.items : [];
+          this.prep.ver = d.ver || 0;
+          this.prep.hbVersion = d.hb_version || '';
+          this.prep.clusterHbVersion = d.cluster_hb_version || '';
+          this.prep.inputsOk = d.inputs_ok !== false;
+          this.prep.limits = d.limits || {};
+          const ids = new Set(this.prep.items.map(x => x.id));
+          this.prepSel = this.prepSel.filter(i => ids.has(i));
+          if (this.prepDetail.open && this.prepDetail.id) this.prepLoadDetail(this.prepDetail.id);
+        }
+        this.prep.loaded = true;
+      } finally {
+        this._prepFetching = false;
+      }
+    },
+    prepSchedule() {
+      // na záložce každých 1,5 s (načítá se) / 6 s; mimo ni jen dokud se něco načítá (číslo u záložky), pak konec
+      clearTimeout(this._prepTimer);
+      const onTab = this.activeTab === 'prep';
+      if (!onTab && this.prepActiveCount === 0) return;
+      this._prepTimer = setTimeout(async () => {
+        if (!document.hidden) await this.prepFetch(false);
+        this.prepSchedule();
+      }, onTab ? (this.prepActiveCount > 0 ? 1500 : 6000) : 5000);
+    },
+    async prepOpenPicker() {
+      const p = this.prepPicker;
+      p.open = true;
+      p.sel = [];
+      p.error = '';
+      this.pushModalHistory();
+      await this.prepBrowse(p.rel || '');
+    },
+    async prepBrowse(rel) {
+      const p = this.prepPicker;
+      p.loading = true;
+      p.error = '';
+      const r = await this.apiFetch('/api/v2/prep/browse?path=' + encodeURIComponent(rel || ''), { cache: 'no-store' });
+      const d = await r.json().catch(() => ({}));
+      p.loading = false;
+      if (!r.ok || !d.ok) {
+        p.error = this.prepErrorText(d.detail || 'failed');
+        if (rel) { p.rel = ''; }
+        return;
+      }
+      p.rel = d.rel || '';
+      p.parent = (d.parent === null || d.parent === undefined) ? null : d.parent;
+      p.rootName = d.root_name || 'Inputs';
+      p.dirs = d.dirs || [];
+      p.files = d.files || [];
+      p.hidden = d.hidden || 0;
+      p.truncated = Boolean(d.truncated);
+    },
+    prepTogglePick(rel) {
+      const s = this.prepPicker.sel;
+      const i = s.indexOf(rel);
+      if (i >= 0) s.splice(i, 1);
+      else s.push(rel);
+    },
+    async prepAddPaths(paths) {
+      const p = this.prepPicker;
+      if (p.adding) return;
+      p.adding = true;
+      try {
+        const r = await this.apiFetch('/api/v2/prep/add', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: (paths || []).slice(0, 500), recursive: Boolean(p.recursive) })
+        }, 180000);
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || !d.ok) { this.toast(this.t('toast_prep_failed'), 'error'); return; }
+        if (!d.added && !d.existing) { this.toast(this.t('toast_prep_nothing'), 'warn'); return; }
+        this.toast(this.t('toast_prep_added', d.added, d.existing), 'info');
+        p.open = false;
+        p.sel = [];
+        await this.prepFetch(true);
+        this.prepSchedule();
+      } finally {
+        p.adding = false;
+      }
+    },
+    async prepPost(url, body) {
+      const r = await this.apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, 30000);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) { this.toast(this.t('toast_prep_failed'), 'error'); return null; }
+      return d;
+    },
+    async prepRescan(ids) {
+      const list = (ids || []).slice();
+      if (!list.length) return;
+      const d = await this.prepPost('/api/v2/prep/rescan', { ids: list });
+      if (d) this.toast(this.t('toast_prep_rescan', d.count), 'info');
+      await this.prepFetch(true);
+      this.prepSchedule();
+    },
+    async prepCancel(all) {
+      const d = await this.prepPost('/api/v2/prep/cancel', all ? { all: true } : { ids: this.prepSel.slice() });
+      if (d) this.toast(this.t('toast_prep_cancelled', d.count), 'info');
+      await this.prepFetch(true);
+    },
+    async prepRemove() {
+      // dvojí potvrzení (zdroje zmizí jen ze seznamu, soubory v Inputs zůstanou)
+      if (this.prepConfirm !== 'remove') {
+        this.prepConfirm = 'remove';
+        clearTimeout(this._prepConfirmTimer);
+        this._prepConfirmTimer = setTimeout(() => { this.prepConfirm = ''; }, 4000);
+        return;
+      }
+      this.prepConfirm = '';
+      const ids = this.prepSel.slice();
+      const d = await this.prepPost('/api/v2/prep/remove', { ids });
+      if (d) {
+        this.toast(this.t('toast_prep_removed', d.count), 'info');
+        this.prepSel = [];
+        if (this.prepDetail.open && ids.includes(this.prepDetail.id)) this.prepDetail.open = false;
+      }
+      await this.prepFetch(true);
+    },
+    async prepSetParallel(v) {
+      const d = await this.prepPost('/api/v2/prep/settings', { parallel: Number(v) || 1 });
+      if (d) this.prep.engine = { ...this.prep.engine, parallel: d.parallel };
+    },
+    prepToggleAll(on) {
+      this.prepSel = on ? (this.prep.items || []).map(r => r.id) : [];
+    },
+    prepOpenDetail(row) {
+      if (!row) return;
+      this.prepDetail.open = true;
+      this.prepDetail.id = row.id;
+      this.prepDetail.src = null;
+      this.prepDetail.error = '';
+      this.pushModalHistory();
+      this.prepLoadDetail(row.id);
+    },
+    async prepLoadDetail(id) {
+      if (this._prepDetailBusy) return;
+      this._prepDetailBusy = true;
+      try {
+        const r = await this.apiFetch('/api/v2/prep/sources/' + encodeURIComponent(id), { cache: 'no-store' });
+        const d = await r.json().catch(() => ({}));
+        if (this.prepDetail.id !== id) return;
+        if (r.ok && d.ok && d.source) this.prepDetail.src = d.source;
+        else if (!this.prepDetail.src) this.prepDetail.error = this.t('toast_prep_failed');
+      } finally {
+        this._prepDetailBusy = false;
+      }
+    },
+    prepFmtSize(b) {
+      const n = Number(b || 0);
+      if (n <= 0) return '';
+      if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0) + ' MB';
+      return this.formatBytes(n);
+    },
+    prepCodec(c) {
+      const k = String(c || '').toLowerCase();
+      return PREP_CODEC_NAMES[k] || String(c || '').toUpperCase();
+    },
+    prepParentPath(row) {
+      const rel = String(row?.rel || '');
+      const i = rel.lastIndexOf('/');
+      return i > 0 ? rel.slice(0, i) : '/';
+    },
+    prepKindLabel(row) {
+      const info = row?.info || {};
+      const k = row?.kind || '';
+      const disc = info.disc || (k === 'bd' || k === 'iso_bd' ? 'bd' : (k === 'dvd' || k === 'iso_dvd' ? 'dvd' : (k === 'file' ? 'file' : '')));
+      const base = { file: this.t('prep_kind_file'), bd: 'Blu-ray', uhd: 'UHD Blu-ray', dvd: 'DVD' }[disc] || 'ISO';
+      if (disc === 'file') {
+        const nm = String(row?.name || '');
+        const ext = nm.includes('.') ? nm.split('.').pop().toUpperCase() : '';
+        const c = ext || String(info.container || '').toUpperCase();
+        return c ? `${base} · ${c === 'MATROSKA' ? 'MKV' : c}` : base;
+      }
+      return k.startsWith('iso') ? `${base} · ISO` : (disc ? `${base} · ${this.t('prep_kind_folder')}` : base);
+    },
+    prepKindCls(row) {
+      const disc = row?.info?.disc || '';
+      if (disc === 'uhd') return 'bg-violet-950/70 border-violet-500/70 text-violet-200';
+      if (disc === 'bd') return 'bg-sky-950/70 border-sky-600/70 text-sky-200';
+      if (disc === 'dvd') return 'bg-amber-950/60 border-amber-600/70 text-amber-200';
+      return 'bg-slate-900 border-slate-700 text-slate-300';
+    },
+    prepStatusLabel(row) {
+      return this.t('prep_st_' + (row?.status || 'waiting'));
+    },
+    prepStatusCls(row) {
+      const s = row?.status || '';
+      if (s === 'ready') return 'bg-emerald-950/60 border-emerald-600/70 text-emerald-300';
+      if (s === 'error' || s === 'missing') return 'bg-rose-950/60 border-rose-600/70 text-rose-300';
+      if (s === 'cancelled') return 'bg-slate-900 border-slate-700 text-slate-400';
+      if (s === 'reading' || s === 'scanning') return 'bg-sky-950/60 border-sky-500/70 text-sky-200 hb-sync-pulse';
+      return 'bg-slate-900 border-slate-700 text-slate-300';
+    },
+    prepLive(row) {
+      return (this.prep.live || {})[String(row?.id)] || null;
+    },
+    prepLivePct(row) {
+      const lv = this.prepLive(row);
+      const f = Number(lv?.progress?.frac || 0);
+      return Math.max(3, Math.min(100, Math.round(f * 100)));
+    },
+    prepLiveText(row) {
+      const lv = this.prepLive(row);
+      if (!lv) return '';
+      const p = lv.progress || {};
+      const el = this.prepFmtSec(lv.elapsed || 0);
+      if (lv.phase === 'scanning' && p.previews) {
+        const step = p.steps > 1 ? `${p.step}/${p.steps} · ` : '';
+        return `${step}${this.t('prep_scan_progress', p.title || 1, p.titles || 1, p.preview || 0, p.previews)} · ${el}`;
+      }
+      return el;
+    },
+    prepMain(row) {
+      return row?.info?.main || null;
+    },
+    prepMainSub(row) {
+      const m = this.prepMain(row);
+      if (!m) return '';
+      const parts = [];
+      if (m.hb && row?.info?.disc !== 'file') parts.push(this.t('prep_title_no', m.hb));
+      if (m.mpls) parts.push(m.mpls);
+      if (m.codec) parts.push(this.prepCodec(m.codec));
+      if (m.source === 'structure') parts.push(this.t('prep_main_from_structure'));
+      return parts.join(' · ');
+    },
+    prepFmtSec(s) {
+      const v = Number(s || 0);
+      const txt = v < 100 ? v.toFixed(1) + ' s' : Math.round(v) + ' s';
+      return this.uiLang === 'cs' ? txt.replace('.', ',') : txt;
+    },
+    prepFmtDur(sec) {
+      const s = Math.max(0, Math.round(Number(sec || 0)));
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+      return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+    },
+    prepTitlesText(row) {
+      const info = row?.info || {};
+      if (!info.titles) return '—';
+      return info.titles_long !== undefined && info.titles_long !== info.titles ? `${info.titles_long} / ${info.titles}` : String(info.titles);
+    },
+    prepTitlesTip(row) {
+      const info = row?.info || {};
+      if (!info.titles) return '';
+      return this.t('prep_titles_tip', info.titles, info.titles_long ?? info.titles, this.prep.limits?.min_duration || 10);
+    },
+    prepLangName(code) {
+      const c = String(code || 'und').toLowerCase();
+      return c === 'und' ? this.t('prep_lang_und') : c;
+    },
+    prepAudioChips(row) {
+      const a = (this.prepMain(row)?.audio || []);
+      const out = a.slice(0, 4).map(x => ({ label: `${this.prepLangName(x.lang)} ${x.codec || ''} ${x.ch || ''}`.replace(/\s+/g, ' ').trim(), tip: x.name || '' }));
+      if (a.length > 4) out.push({ label: '+' + (a.length - 4), tip: a.slice(4).map(x => `${x.lang} ${x.codec} ${x.ch}`).join(', ') });
+      return out;
+    },
+    prepSubChips(row) {
+      const s = (this.prepMain(row)?.subs || []);
+      const out = s.slice(0, 6).map(x => ({ label: this.prepLangName(x.lang) + (x.forced ? '*' : ''), tip: [x.codec, x.name, x.forced ? this.t('prep_forced') : ''].filter(Boolean).join(' · ') }));
+      if (s.length > 6) out.push({ label: '+' + (s.length - 6), tip: s.slice(6).map(x => x.lang).join(', ') });
+      return out;
+    },
+    prepMarks(row) {
+      const m = row?.marks || {};
+      const ids = (m.ids || []).map(i => '#' + i).join(', ');
+      const out = [];
+      if (m.queued) out.push({ k: 'q', label: this.t('prep_mark_queued'), cls: 'bg-sky-950/60 border-sky-600/70 text-sky-200', tip: this.t('prep_mark_tip', ids) });
+      if (m.done) out.push({ k: 'd', label: this.t('prep_mark_done'), cls: 'bg-emerald-950/60 border-emerald-600/70 text-emerald-300', tip: this.t('prep_mark_tip', ids) });
+      if (m.failed && !m.queued && !m.done) out.push({ k: 'f', label: this.t('prep_mark_failed'), cls: 'bg-slate-900 border-slate-700 text-slate-400', tip: this.t('prep_mark_tip', ids) });
+      return out;
+    },
+    prepWarnings(row) {
+      const w = row?.info?.warnings || [];
+      const out = [];
+      if (w.includes('numbering_handbrake')) out.push({ k: 'n', label: this.t('prep_warn_numbering'), tip: this.t('prep_warn_numbering_tip') });
+      if (w.includes('hb_version_differs')) out.push({ k: 'v', label: this.t('prep_warn_hbver'), tip: this.t('prep_hb_differs', row?.info?.hb_version || '?', this.prep.clusterHbVersion || '?') });
+      return out;
+    },
+    prepErrorText(code) {
+      const c = String(code || '');
+      const key = 'prep_err_' + c.replace(/[^a-z_]/g, '');
+      const txt = this.t(key);
+      return txt !== key ? txt : (c || this.t('toast_prep_failed'));
+    },
+    prepErrText(row) {
+      if (row?.status === 'missing') return this.t('prep_err_missing');
+      return this.prepErrorText(row?.detail || '');
+    },
+    prepTimingShort(row) {
+      const tm = row?.timings || {};
+      if (tm.cache) return this.t('prep_from_cache');
+      const tot = (Number(tm.structure || 0) + Number(tm.scan || 0)) / 1000;
+      return tot > 0 ? this.prepFmtSec(tot) : '';
+    },
+    prepTimingTip(row) {
+      const tm = row?.timings || {};
+      if (!tm || (!tm.structure && !tm.scan && !tm.cache)) return '';
+      const base = this.t('prep_timing_tip', this.prepFmtSec((tm.structure || 0) / 1000), this.prepFmtSec((tm.scan || 0) / 1000), tm.scan_titles || 0);
+      return tm.cache ? this.t('prep_timing_cache', this.prepFmtSec((tm.cache_ms || 0) / 1000), base) : base;
+    },
+    prepRunsText(src) {
+      return (src?.runs || []).map(r => `${r.list ? this.t('prep_run_list') : this.t('prep_title_no', r.t || 0)}: ${this.prepFmtSec((r.ms || 0) / 1000)}`).join(' · ');
+    },
+    prepVideoText(m) {
+      if (!m) return '—';
+      const parts = [];
+      if (m.width && m.height) parts.push(`${m.width}×${m.height}`);
+      else if (m.res) parts.push(m.res);
+      if (m.fps) parts.push(`${Number(m.fps).toFixed(3).replace(/\.?0+$/, '')} fps`);
+      if (m.hdr) parts.push(m.hdr);
+      if (m.bit_depth) parts.push(`${m.bit_depth}bit`);
+      if (m.par && (m.par[0] !== m.par[1])) parts.push(`PAR ${m.par[0]}:${m.par[1]}`);
+      if (m.interlaced) parts.push(this.t('prep_warn_interlaced'));
+      return parts.join(' · ') || '—';
+    },
+    prepCropText(m) {
+      return (m && Array.isArray(m.crop)) ? m.crop.join(':') : this.t('prep_crop_after_scan');
+    },
+    prepIsMainTitle(tt) {
+      const m = this.prepMain(this.prepDetail.src);
+      return Boolean(m && tt && ((m.mpls && tt.mpls === m.mpls) || (!m.mpls && m.hb && tt.hb === m.hb)));
+    },
+    prepTitleVideo(tt) {
+      const v = tt?.video || {};
+      const res = v.height ? (v.height >= 2000 ? '4K' : `${v.height}${v.format && String(v.format).endsWith('i') ? 'i' : 'p'}`) : '';
+      const hdr = { hdr10: 'HDR10', hdr10plus: 'HDR10+', dv: 'DV' }[v.hdr] || v.hdr || '';
+      return [this.prepCodec(v.codec), res, hdr].filter(Boolean).join(' ');
+    },
+    prepLangList(list) {
+      const l = (list || []).map(x => x.lang || 'und');
+      return l.length ? (l.slice(0, 8).join(', ') + (l.length > 8 ? ` +${l.length - 8}` : '')) : '—';
+    },
+    prepFilteredReason(f) {
+      if (f.reason === 'duplicate') return this.t('prep_filt_duplicate', f.of || '?');
+      if (f.reason === 'repeats') return this.t('prep_filt_repeats');
+      return this.t('prep_filt_unreadable');
+    },
     switchTab(t, settingsSec = null, preserveSearch = false) {
       {
         // krátká animace loga podle záložky: fronta/dokončené/hledání = pulz středu, workery/monitoring = rohy,
         // živé logy = tečky z rohů do středu (logy tečou od workerů k Manageru), nastavení = postupně se rozsvítí nožičky čipu
-        const fx = { queue: 'hub', history: 'hub', search: 'hub', workers: 'nodes', monitoring: 'nodes', logs: 'flow', settings: 'pins', changelog: 'pins', import: 'hub' }[t];
+        const fx = { queue: 'hub', prep: 'hub', history: 'hub', search: 'hub', workers: 'nodes', monitoring: 'nodes', logs: 'flow', settings: 'pins', changelog: 'pins', import: 'hub' }[t];
         if (fx && this.activeTab !== t) this.playLogoFx(fx);
       }
       if (t === 'changelog') { t = 'settings'; settingsSec = 'changelog'; }
@@ -3621,6 +4016,7 @@ createApp({
       }
       if (t === 'changelog') this.fetchChangelog();
       if (t === 'logs') this.fetchLogs();
+      if (t === 'prep') this.prepFetch(true).then(() => this.prepSchedule());
       if (t === 'queue') {
         this.searchInQueue = true;
         this.searchInCompleted = false;
@@ -3651,7 +4047,7 @@ createApp({
       const raw = String(window.location.hash || '').replace(/^#\/?/, '').trim();
       if (!raw) return null;
       const [head, sub] = raw.split('/');
-      const validTabs = ['queue', 'history', 'search', 'workers', 'monitoring', 'logs', 'settings'];
+      const validTabs = ['queue', 'prep', 'history', 'search', 'workers', 'monitoring', 'logs', 'settings'];
       if (!validTabs.includes(head)) return null;
       if (head === 'settings') {
         if (sub && SETTINGS_SECTIONS.includes(sub)) {
@@ -3696,6 +4092,8 @@ createApp({
     onPopState(ev) {
       // Gesto / tlačítko Zpět na mobilu i desktopu: nejdřív zavřít otevřené okno/nabídku, pak vrátit předchozí záložku nebo sekci Nastavení.
       if (this.folderBrowser?.open) { this.folderBrowser.open = false; return; }
+      if (this.prepPicker?.open) { this.prepPicker.open = false; return; }
+      if (this.prepDetail?.open) { this.prepDetail.open = false; return; }
       if (this.smbModal?.open) { this.smbModal.open = false; this.confirmingClearSmb = false; return; }
       if (this.addWorkerModal?.open) { this.addWorkerModal.open = false; return; }
       if (this.dupModal?.open) { this.dupModal.open = false; return; }
@@ -5678,6 +6076,8 @@ createApp({
     if (this._forceReinstallTimer) clearTimeout(this._forceReinstallTimer);
     if (this._clearSmbTimer) clearTimeout(this._clearSmbTimer);
     Object.values(this._histDelTimers || {}).forEach(tid => clearTimeout(tid));
+    if (this._prepTimer) clearTimeout(this._prepTimer);
+    if (this._prepConfirmTimer) clearTimeout(this._prepConfirmTimer);
     if (this.resizeObserver) this.resizeObserver.disconnect();
     window.removeEventListener('resize', this.checkHeaderWorkersOverflow);
     window.removeEventListener('keydown', this.onGlobalKeyDown);

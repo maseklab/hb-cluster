@@ -155,6 +155,28 @@ class EncodeSample(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 
+class PrepSource(Base):
+    """Zdroj v záložce Nové úlohy (2.16.0): soubor, ISO nebo složka disku v Inputs, který se načítá pro založení úloh
+    ve webu. Souhrn pro tabulku (info) a časy fází (timings) jsou JSON; celá struktura a výsledek skenu HandBrake leží
+    v mezipaměti /data/prep/cache (cache_key). Tabulka úloh se tím nemění."""
+    __tablename__ = "prep_sources"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rel_path = Column(String, unique=True, index=True)  # cesta relativně k Inputs (oddělovač /)
+    kind = Column(String, default="file")          # file, bd, dvd, iso (před načtením), iso_bd, iso_dvd
+    name = Column(String, default="")
+    size_bytes = Column(BigInteger, default=0)
+    mtime = Column(Float, default=0.0)
+    status = Column(String, default="waiting", index=True)   # waiting, reading, scan_wait, scanning, ready, error, cancelled, missing
+    detail = Column(String, default="")            # chyba / poznámka ke stavu
+    info = Column(String, default="")              # JSON – souhrn pro řádek tabulky
+    timings = Column(String, default="")           # JSON – časy fází v ms (struktura, sken HandBrake, mezipaměť)
+    cache_key = Column(String, default="")
+    sort_order = Column(Integer, default=0, index=True)
+    added_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class EncodingStats(Base):
     __tablename__ = "encoding_stats"
 

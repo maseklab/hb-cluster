@@ -34,6 +34,7 @@ import manager_core as mc
 import package_layout as pkg  # jediný seznam souborů Windows balíčku (workers/package_layout.py)
 import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_encoders.py, 2.14)
 import security as sec       # volitelné přihlášení do webu (Nastavení → Zabezpečení)
+import prep                  # záložka Nové úlohy – načtení zdrojů z Inputs a sken HandBrake (2.16, BETA)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
@@ -878,6 +879,10 @@ def startup_event():
     for target_fn in (mc.poll_directory, mc.ffprobe_worker_loop, mc.background_watcher_loop, mc.udp_discovery_responder_loop):
         threading.Thread(target=target_fn, daemon=True).start()
     threading.Thread(target=maintenance_loop, name="hb-maintenance", daemon=True).start()
+    try:
+        prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
+    except Exception as e:
+        mc.logger.warning(f"prep engine start failed: {e}")
     mc.append_manager_log(
         mc.T("api_hb_cluster_manager_v", mc.MANAGER_VERSION)
     )
@@ -924,6 +929,10 @@ def shutdown_event():
         pass
     try:
         mc.append_manager_log(mc.T("api_manager_shutting_down"))
+    except Exception:
+        pass
+    try:
+        prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
     except Exception:
         pass
     mc.shutdown_database_cleanly()
@@ -1923,6 +1932,76 @@ def api_v2_browse_filesystem(path: str = ""):
         "roots": roots,
         "directories": dirs[:200],
     }
+
+
+# ==============================================================================
+# NOVÉ ÚLOHY (2.16, BETA): výběr zdrojů v Inputs, jejich načtení a sken HandBrake na Manageru (prep.py)
+# ==============================================================================
+PREP_MAX_PATHS = 500
+PREP_MAX_IDS = 5000
+
+
+class PrepAddData(BaseModel):
+    paths: List[str] = []
+    recursive: bool = True
+
+
+class PrepIdsData(BaseModel):
+    ids: List[int] = []
+    all: bool = False
+
+
+class PrepSettingsData(BaseModel):
+    parallel: int = 1
+
+
+@fastapi_app.get("/api/v2/prep/browse")
+def api_v2_prep_browse(path: str = ""):
+    """Obsah složky v Inputs pro výběr zdroje (jen uvnitř Inputs, soubory i složky disků)."""
+    try:
+        return prep.browse(path)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)[:200]}, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/add")
+def api_v2_prep_add(data: PrepAddData):
+    if len(data.paths or []) > PREP_MAX_PATHS:
+        return JSONResponse({"ok": False, "detail": "too_many_paths"}, status_code=400)
+    return prep.add_sources([str(p)[:1000] for p in (data.paths or [])], recursive=bool(data.recursive))
+
+
+@fastapi_app.get("/api/v2/prep/sources")
+def api_v2_prep_sources(since: int = 0):
+    return prep.list_sources(since)
+
+
+@fastapi_app.get("/api/v2/prep/sources/{sid}")
+def api_v2_prep_source_detail(sid: int):
+    d = prep.source_detail(sid)
+    if d is None:
+        return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+    return {"ok": True, "source": d}
+
+
+@fastapi_app.post("/api/v2/prep/rescan")
+def api_v2_prep_rescan(data: PrepIdsData):
+    return prep.rescan((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
+
+
+@fastapi_app.post("/api/v2/prep/remove")
+def api_v2_prep_remove(data: PrepIdsData):
+    return prep.remove((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
+
+
+@fastapi_app.post("/api/v2/prep/cancel")
+def api_v2_prep_cancel(data: PrepIdsData):
+    return prep.cancel((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
+
+
+@fastapi_app.post("/api/v2/prep/settings")
+def api_v2_prep_settings(data: PrepSettingsData):
+    return prep.set_parallel(data.parallel)
 
 
 # ==============================================================================
