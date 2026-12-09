@@ -30,8 +30,11 @@ import threading
 import subprocess
 from collections import deque
 
+from sqlalchemy import event as _sa_event
+
 import models
 import manager_core as mc
+import bd_names  # noqa: E402  (workers/bd_names.py – zrcadlo Blu-ray s nesprávnými názvy souborů; cestu přidá manager_core)
 import disc_structure as ds
 import media_names as mn
 from database import SessionLocal, DATA_DIR, set_tx_immediate
@@ -39,6 +42,7 @@ from database import SessionLocal, DATA_DIR, set_tx_immediate
 PREP_DIR = os.path.join(DATA_DIR, "prep")
 CACHE_DIR = os.path.join(PREP_DIR, "cache")
 TMP_DIR = os.path.join(PREP_DIR, "tmp")
+MIRROR_DIR = os.path.join(PREP_DIR, "mirror")   # zrcadla Blu-ray s nesprávnými názvy souborů (workers/bd_names.py)
 CACHE_FORMAT = 2                    # zvýšit, když se změní obsah mezipaměti (struktura, sken); 2 = dev.2 (tituly
                                     # Blu-ray přesně jako libbluray 1.4 – stopy STN, kapitoly, zvuk z vybraného úseku)
 INFO_FORMAT = 2                     # zvýšit, když se změní souhrn pro tabulku (build_info) – stačí přepočítat z mezipaměti
@@ -194,8 +198,12 @@ def browse(rel: str = "") -> dict:
             k, _ = _kind_of_dir(e.path)
             if not k and e.name.upper() in ("BDMV", "VIDEO_TS") and kind_here:
                 continue                       # vnitřek disku – zdrojem je složka disku
+            try:
+                d_mtime = e.stat(follow_symlinks=True).st_mtime
+            except OSError:
+                d_mtime = 0
             dirs.append({"name": e.name, "rel": rel_e, "kind": k, "remux": mn.is_remux(e.name),
-                         "seasons": mn.seasons_of_name(e.name)[:20]})
+                         "seasons": mn.seasons_of_name(e.name)[:20], "mtime": d_mtime})
         else:
             k = _kind_of_file(e.name)
             if not k:
@@ -218,6 +226,12 @@ def browse(rel: str = "") -> dict:
     listed = _listed_rels([d["rel"] for d in dirs if d.get("kind")] + [f["rel"] for f in files if not f.get("sample")])
     for it in dirs + files:
         it["in_list"] = it["rel"] in listed
+    # Stav ve výběru (2.16.0-dev.4): u souboru a disku ve frontě / převedeno (stejný index jako stav v seznamu),
+    # u složky počty uvnitř – index úloh se projde jednou za dotaz, zdroje ze seznamu jedním dotazem do databáze
+    try:
+        _picker_marks(cur_rel, dirs, files)
+    except Exception as e:                                # výběr musí fungovat i bez stavu
+        mc.logger.warning(f"prep browse marks: {e}")
     infos = FOLDERS.lookup([d["rel"] for d in dirs if not d.get("sample")], request=True)
     for d in dirs:
         if not d.get("sample"):
@@ -228,6 +242,52 @@ def browse(rel: str = "") -> dict:
     return {"ok": True, "rel": cur_rel, "parent": parent, "root_name": os.path.basename(os.path.normpath(root)) or root,
             "kind": kind_here, "dirs": dirs, "files": files, "hidden": hidden,
             "truncated": len(dirs) + len(files) >= MAX_BROWSE_ENTRIES}
+
+
+def _picker_marks(cur_rel: str, dirs: list, files: list):
+    pre = (cur_rel + "/") if cur_rel else ""
+    db = SessionLocal()
+    try:
+        listed = [r[0] for r in db.query(models.PrepSource.rel_path).filter(models.PrepSource.rel_path.like(pre + "%")).all()]
+    finally:
+        db.close()
+    inside = {}
+    for x in listed:
+        if not x.startswith(pre):
+            continue
+        child = x[len(pre):].split("/", 1)
+        if len(child) == 2:                     # zdroj uvnitř podsložky
+            inside[child[0]] = inside.get(child[0], 0) + 1
+    idx = job_source_index()
+    cur_key = "/".join(_path_parts(cur_rel)) if cur_rel else ""
+    kpre = (cur_key + "/") if cur_key else ""
+    want = {d["name"].lower(): d for d in dirs if not d.get("sample") and not d.get("kind")}
+    agg = {}
+    for k, rec in idx.items():
+        if kpre and not k.startswith(kpre):
+            continue
+        rest = k[len(kpre):].split("/", 1)
+        if len(rest) < 2 or rest[0] not in want:
+            continue
+        a = agg.setdefault(rest[0], {"q": set(), "d": set(), "f": set()})
+        for kk in ("q", "d", "f"):
+            a[kk].update(rec.get(kk) or [])
+    for d in dirs:
+        d["listed_inside"] = inside.get(d["name"], 0)
+        if d.get("sample"):
+            continue
+        if d.get("kind"):                       # složka disku = jeden zdroj
+            d["marks"] = job_marks_for(d["rel"], idx)
+            continue
+        a = agg.get(d["name"].lower())
+        if a:
+            d["marks"] = {"queued": len(a["q"]), "done": len(a["d"] - a["q"]), "failed": len(a["f"] - a["d"] - a["q"]),
+                          "ids": sorted(a["q"] | a["d"])[:5]}
+        else:
+            d["marks"] = {}
+    for f in files:
+        if not f.get("sample"):
+            f["marks"] = job_marks_for(f["rel"], idx)
 
 
 # ------------------------------------------------------------------------------ velikost a obsah složek (na pozadí)
@@ -593,6 +653,33 @@ def hb_version(hb: str = "") -> str:
     return ver
 
 
+_hb_version_bg = threading.Lock()
+
+
+def hb_version_nowait() -> str:
+    """Verze HandBrake jen z mezipaměti; když ještě není známá (první dotaz po startu – HandBrakeCLI --version trvá
+    i několik sekund), zjistí se na pozadí a seznam Nových úloh na ni nečeká (2.16.0-dev.4)."""
+    hb = hb_binary()
+    if not hb:
+        return ""
+    try:
+        st = os.stat(hb)
+        key = (hb, st.st_mtime, st.st_size)
+    except OSError:
+        return ""
+    if key in _hb_version_cache:
+        return _hb_version_cache[key]
+    if _hb_version_bg.acquire(blocking=False):
+        def run():
+            try:
+                hb_version(hb)
+            finally:
+                _hb_version_bg.release()
+                ENGINE.bump()
+        threading.Thread(target=run, name="prep-hb-version", daemon=True).start()
+    return ""
+
+
 def kill_tree(p, grace: float = 5.0):
     """Ukončí proces i jeho potomky (spuštěné s vlastní skupinou procesů). Nástroje ze sady jsou zabalené staticx:
     spouštěč rozbalí program do /tmp a spustí ho jako potomka – po SIGKILL jen spouštěče by program běžel dál
@@ -649,6 +736,9 @@ def run_hb_scan(src: str, title: int, previews: int, min_duration: int, on_proc=
         return {"ok": False, "err": "hb_missing", "titles": [], "rc": -1, "ms": 0, "cancelled": False}
     os.makedirs(TMP_DIR, exist_ok=True)
     log_path = os.path.join(TMP_DIR, f"hbscan-{uuid.uuid4().hex[:12]}.log")
+    # Blu-ray s názvy playlistů velkými písmeny („00800.MPLS“): HandBrake na Linuxu spadne → čte zrcadlo disku se
+    # správnými názvy (odkazy na původní soubory, zdroj se nemění; 2.16.0-dev.4)
+    src = bd_names.hb_view(src, MIRROR_DIR)
     cmd = _nice_prefix() + [hb, "-i", src, "--scan", "--json", "-t", str(int(title)),
                             "--previews", f"{int(previews)}:0", "--min-duration", str(int(min_duration))]
     t0 = time.monotonic()
@@ -1042,7 +1132,15 @@ def _path_parts(p: str) -> list:
     return low
 
 
+def norm_key(p: str) -> str:
+    """Normalizovaná cesta zdroje pro porovnání se seznamem (malá písmena, bez složky disku BDMV / VIDEO_TS)."""
+    return "/".join(_path_parts(p))
+
+
 def job_source_index(force: bool = False) -> dict:
+    """{konec cesty zdroje: záznam} z úloh (Fronta, Dokončené, chyby) a z převedených zdrojů (prep_done – zůstanou
+    i po smazání historie, 2.16.0-dev.4). Záznam: queued / done / failed (počty), ids (prvních 5 úloh), q / d / f (čísla
+    úloh podle stavu), done_at / done_job / done_name (poslední převod). Zrušené úlohy se nepočítají jako chyba."""
     now = time.monotonic()
     with _job_index_lock:
         if not force and now - _job_index["ts"] < JOB_INDEX_TTL_S:
@@ -1050,22 +1148,52 @@ def job_source_index(force: bool = False) -> dict:
     m = {}
     db = SessionLocal()
     try:
-        rows = db.query(models.Job.id, models.Job.source_path, models.Job.status).filter(models.Job.status != "DELETED").all()
+        rows = db.query(models.Job.id, models.Job.source_path, models.Job.status, models.Job.completed_at,
+                        models.Job.dest_path).filter(models.Job.status != "DELETED").all()
+        done_rows = db.query(models.PrepDone.path_key, models.PrepDone.job_id, models.PrepDone.out_name,
+                             models.PrepDone.done_at).all()
     finally:
         db.close()
-    for jid, src, status in rows:
-        parts = _path_parts(src)
+    entries = {}
+    for jid, src, status, comp, dest in rows:
+        if status in QUEUE_JOB_STATUSES:
+            kind = "queued"
+        elif status == "COMPLETED":
+            kind = "done"
+        elif status == "ERROR":
+            kind = "failed"
+        else:
+            kind = "cancelled"
+        entries[int(jid)] = (_path_parts(src), kind, comp, os.path.basename(str(dest or "").replace("\\", "/")))
+    for key, jid, name, at in done_rows:
+        jid = int(jid or 0)
+        cur = entries.get(jid)
+        if cur is None or cur[1] == "cancelled":           # úloha smazaná z historie (nebo zrušená) – převod platí
+            entries[jid] = ([x for x in str(key or "").split("/") if x], "done", at, name or "")
+        elif cur[1] == "done" and not cur[3]:
+            entries[jid] = (cur[0], "done", cur[2] or at, name or "")
+    for jid in sorted(entries):
+        parts, kind, at, name = entries[jid]
         if not parts:
             continue
-        kind = "queued" if status in QUEUE_JOB_STATUSES else ("done" if status == "COMPLETED" else "failed")
         for i in range(len(parts)):
             key = "/".join(parts[i:])
             rec = m.get(key)
             if rec is None:
-                rec = m[key] = {"queued": 0, "done": 0, "failed": 0, "ids": []}
+                rec = m[key] = {"queued": 0, "done": 0, "failed": 0, "ids": [], "q": [], "d": [], "f": []}
+            if kind == "cancelled":
+                continue
             rec[kind] += 1
             if len(rec["ids"]) < 5:
                 rec["ids"].append(jid)
+            lst = rec[kind[0]]
+            if len(lst) < 20:
+                lst.append(jid)
+            if kind == "done":
+                ts = at.isoformat() + "Z" if isinstance(at, datetime.datetime) else None
+                if not rec.get("done_job") or jid > rec["done_job"]:
+                    rec["done_job"], rec["done_at"], rec["done_name"] = jid, ts, name
+    m = {k: v for k, v in m.items() if v["queued"] or v["done"] or v["failed"]}
     with _job_index_lock:
         _job_index["map"] = m
         _job_index["ts"] = now
@@ -1075,6 +1203,64 @@ def job_source_index(force: bool = False) -> dict:
 def job_marks_for(rel: str, index: dict) -> dict:
     rec = index.get("/".join(_path_parts(rel))) if rel else None
     return dict(rec) if rec else {}
+
+
+def invalidate_job_index():
+    with _job_index_lock:
+        _job_index["ts"] = 0.0
+
+
+def record_done(db, job) -> bool:
+    """Převedený zdroj do prep_done (volá Manager při dokončení úlohy ve stejné transakci). True = nový záznam."""
+    try:
+        jid = int(job.id)
+        if db.query(models.PrepDone.id).filter(models.PrepDone.job_id == jid).first():
+            return False
+        key = norm_key(job.source_path)
+        if not key:
+            return False
+        db.add(models.PrepDone(path_key=key[:2000], job_id=jid,
+                               out_name=os.path.basename(str(job.dest_path or "").replace("\\", "/"))[:500],
+                               done_at=job.completed_at or datetime.datetime.utcnow()))
+        invalidate_job_index()
+        try:                                     # znovu až po zápisu (seznam se mezitím mohl načíst se starým stavem)
+            _sa_event.listen(db, "after_commit", lambda _s: invalidate_job_index(), once=True)
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        mc.logger.warning(f"prep: done record {getattr(job, 'id', '?')}: {e}")
+        return False
+
+
+def backfill_done() -> int:
+    """Dokončené úlohy z doby před 2.16.0-dev.4 (a úlohy dokončené mimo complete_job) → prep_done. Jen chybějící."""
+    prev = set_tx_immediate(True)
+    db = SessionLocal()
+    n = 0
+    try:
+        have = {int(r[0]) for r in db.query(models.PrepDone.job_id).all()}
+        for jid, src, dest, comp in db.query(models.Job.id, models.Job.source_path, models.Job.dest_path,
+                                             models.Job.completed_at).filter(models.Job.status == "COMPLETED").all():
+            if int(jid) in have:
+                continue
+            key = norm_key(src)
+            if not key:
+                continue
+            db.add(models.PrepDone(path_key=key[:2000], job_id=int(jid),
+                                   out_name=os.path.basename(str(dest or "").replace("\\", "/"))[:500],
+                                   done_at=comp or datetime.datetime.utcnow()))
+            n += 1
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        mc.logger.warning(f"prep: done backfill: {e}")
+    finally:
+        db.close()
+        set_tx_immediate(prev)
+    if n:
+        invalidate_job_index()
+    return n
 
 
 # ------------------------------------------------------------------------------ fronta zpracování na pozadí
@@ -1112,6 +1298,7 @@ class _Engine:
         for name in os.listdir(TMP_DIR):                     # zbytky po přerušeném běhu (jen naše dočasné soubory)
             p = os.path.join(TMP_DIR, name)
             shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else _silent_remove(p)
+        bd_names.remove_mirror(MIRROR_DIR)                    # zrcadla disků: jen odkazy (zdroje se nemažou)
         try:
             cache_prune()
         except Exception:
@@ -1158,6 +1345,12 @@ class _Engine:
                 r.status = status
                 r.detail = (detail or "")[:500]
                 r.updated_at = now
+                # kdy zdroj zmizel z Inputs (automatický úklid převedených zdrojů po N dnech, 2.16.0-dev.4)
+                if status == "missing":
+                    if not float(getattr(r, "missing_since", 0) or 0):
+                        r.missing_since = time.time()
+                else:
+                    r.missing_since = 0.0
                 for k, v in fields.items():
                     setattr(r, k, v)
             db.commit()
@@ -1293,6 +1486,10 @@ class _Engine:
         if back:
             self._set_status(back, "waiting", "")
             self.enqueue(back)
+        try:
+            auto_clean()
+        except Exception as e:
+            mc.logger.warning(f"prep: auto clean: {e}")
 
     def _set_proc(self, sid, p):
         with self.lock:
@@ -1320,6 +1517,11 @@ class _Engine:
         self._set_status([sid], "reading", "")
         t0 = time.monotonic()
         kind = row["kind"]
+        if kind in ("iso_bd", "iso_dvd"):
+            # ISO se při prvním načtení přeznačí podle obsahu (iso_bd / iso_dvd); při opětovném načtení (Načíst znovu,
+            # restart s novým formátem souhrnu) se musí číst znovu jako ISO – dřív skončilo „Nenalezen titul s videem“
+            # (2.16.0-dev.4). Klíč mezipaměti tak zůstává stejný jako při prvním načtení.
+            kind = "iso"
         hb_ver = hb_version()
         try:
             fp = source_fingerprint(kind, abs_p)
@@ -1756,7 +1958,100 @@ def add_sources(rel_paths, recursive: bool = True) -> dict:
             "skipped_count": len(disc["skipped"]), "discover_ms": disc["ms"], "ms": ms, "ids": added + existing}
 
 
-def _row_view(r, index, live) -> dict:
+_FILM_CACHE = {}
+
+
+def film_of(rel: str, name: str, kind: str) -> dict:
+    """Název, rok, edice a díl seriálu (media_names.film_info) pro řádek seznamu – v paměti podle cesty."""
+    key = (rel or "", kind or "")
+    v = _FILM_CACHE.get(key)
+    if v is None:
+        parts = [x for x in str(rel or "").split("/") if x]
+        parents = list(reversed(parts[:-1]))
+        v = mn.film_info(name or (parts[-1] if parts else ""), parents, kind or "")
+        if len(_FILM_CACHE) > 20000:
+            _FILM_CACHE.clear()
+        _FILM_CACHE[key] = v
+    return dict(v)
+
+
+# Stav práce u zdroje (2.16.0-dev.4) – počítá se jen tady (seznam, detail, filtr na webu).
+# Pořadí důležitosti: Nenalezeno, Načítá se, Chyba načtení, Ve frontě, Převedeno, Zkontrolovat / Připraveno.
+# Nová úloha (rozpracovaná) u převedeného zdroje ukáže svůj stav s poznámkou „převedeno dříve“.
+HARD_REVIEW = ("no_preset", "prefill_failed")
+
+
+def draft_view(d: dict, marks: dict) -> dict:
+    """Jedna rozpracovaná úloha zdroje pro seznam: stav Připraveno / Zkontrolovat s důvody."""
+    notes = d.get("notes") or {}
+    reasons = [dict(x) for x in (notes.get("review") or []) if isinstance(x, dict) and x.get("code")]
+    if notes.get("variant", "main") == "main" and marks.get("failed") and not marks.get("queued") and not marks.get("done"):
+        reasons.append({"code": "failed", "job": (marks.get("f") or [None])[-1]})
+    hard = [x for x in reasons if x["code"] in HARD_REVIEW]
+    k = "review" if hard or (reasons and not notes.get("reviewed")) else "ready"
+    sm = notes.get("sum") or {}
+    return {"draft": d["id"], "k": k, "reasons": reasons if k == "review" else [], "variant": notes.get("variant", "main"),
+            "title": d.get("title"), "preset_key": d.get("preset_key") or "", "preset": sm.get("preset_name", ""),
+            "preset_why": notes.get("default") or {}, "out": sm.get("out", ""), "res": sm.get("res", ""),
+            "tracks": sm.get("tracks") or {"audio": [], "subs": []}, "manual": bool(notes.get("manual")),
+            "no_audio_first": bool(sm.get("no_audio_first")), "lang": sm.get("lang", ""),
+            "updated": d.get("updated") or ""}
+
+
+def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "") -> dict:
+    marks = marks or {}
+    st = {"k": "", "reasons": [], "manual": any(d.get("manual") for d in drafts), "done_at": marks.get("done_at"),
+          "done_job": marks.get("done_job"), "done_name": marks.get("done_name") or "", "queued_ids": marks.get("q") or [],
+          "failed_ids": marks.get("f") or [], "done_before": False}
+    if status == "missing":
+        st["k"] = "missing"
+    elif status in ACTIVE_STATUSES:
+        st["k"] = "loading"
+    elif status in ("error", "cancelled"):
+        st["k"] = "error"
+    elif marks.get("queued"):
+        st["k"] = "queued"
+        st["done_before"] = bool(marks.get("done"))
+    elif drafts:
+        st["k"] = "review" if any(d["k"] == "review" for d in drafts) else "ready"
+        for d in drafts:
+            if d["k"] == "review":
+                st["reasons"] += [r for r in d["reasons"] if r not in st["reasons"]]
+        st["done_before"] = bool(marks.get("done"))
+    elif marks.get("done"):
+        st["k"] = "done"
+    elif prefill_err:
+        st["k"] = "review"
+        st["reasons"] = [{"code": "prefill_failed", "detail": prefill_err}]
+    else:
+        st["k"] = "loading"                       # připravuje se úloha (předvyplnění běží na pozadí)
+        st["prefill"] = True
+    return st
+
+
+# Předvyplnění, které se nepovedlo (zdroj → kód chyby) – nastavuje job_editor; bez záznamu = zatím neproběhlo
+PREFILL_ERRORS = {}
+
+
+def _drafts_by_source(db, sids=None) -> dict:
+    q = db.query(models.PrepItem.id, models.PrepItem.source_id, models.PrepItem.title, models.PrepItem.preset_key,
+                 models.PrepItem.notes, models.PrepItem.updated_at).filter(models.PrepItem.status == "draft")
+    if sids is not None:
+        q = q.filter(models.PrepItem.source_id.in_(list(sids)))
+    out = {}
+    for did, sid, title, pk, notes, upd in q.order_by(models.PrepItem.id).all():
+        try:
+            nt = json.loads(notes) if notes else {}
+        except ValueError:
+            nt = {}
+        out.setdefault(int(sid), []).append({"id": int(did), "title": title, "preset_key": pk or "", "notes": nt,
+                                             "updated": upd.isoformat() + "Z" if upd else ""})
+    for lst in out.values():                      # hlavní úloha první, odvozené verze za ní
+        lst.sort(key=lambda d: (0 if (d["notes"].get("variant") or "main") == "main" else 1, d["id"]))
+    return out
+
+
+def _row_view(r, index, live, drafts=None) -> dict:
     try:
         info = json.loads(r.info) if r.info else {}
     except ValueError:
@@ -1765,9 +2060,15 @@ def _row_view(r, index, live) -> dict:
         tm = json.loads(r.timings) if r.timings else {}
     except ValueError:
         tm = {}
+    marks = job_marks_for(r.rel_path, index)
     v = {"id": r.id, "rel": r.rel_path, "name": r.name, "kind": r.kind, "size": int(r.size_bytes or 0), "status": r.status,
-         "detail": r.detail or "", "info": info, "timings": tm, "marks": job_marks_for(r.rel_path, index),
-         "added_at": r.added_at.isoformat() + "Z" if r.added_at else None}
+         "detail": r.detail or "", "info": info, "timings": tm, "marks": marks,
+         "added_at": r.added_at.isoformat() + "Z" if r.added_at else None,
+         "missing_since": float(getattr(r, "missing_since", 0) or 0),
+         "film": film_of(r.rel_path, r.name, r.kind)}
+    dv = [draft_view(d, marks) for d in (drafts or [])]
+    v["jobs"] = dv
+    v["state"] = source_state(r.status, marks, dv, PREFILL_ERRORS.get(r.id, ""))
     lv = live.get(r.id)
     if lv:
         v["live"] = lv
@@ -1783,14 +2084,51 @@ def list_sources(since: int = 0) -> dict:
     db = SessionLocal()
     try:
         rows = db.query(models.PrepSource).order_by(models.PrepSource.sort_order, models.PrepSource.id).all()
-        items = [_row_view(r, index, lv["active"]) for r in rows]
+        drafts = _drafts_by_source(db)
+        items = [_row_view(r, index, lv["active"], drafts.get(r.id)) for r in rows]
     finally:
         db.close()
-    hbv = hb_version()
+    hbv = hb_version_nowait()
     return {"ok": True, "ver": lv["ver"], "items": items, "live": {str(k): v for k, v in lv["active"].items()},
             "engine": {k: lv[k] for k in ("read_q", "scan_q", "parallel", "running")},
             "hb_version": hbv, "cluster_hb_version": _cluster_hb_version(), "inputs_ok": os.path.isdir(inputs_root()),
-            "limits": {"max_sources": MAX_SOURCES_TOTAL, "previews": HB_PREVIEWS, "min_duration": HB_MIN_DURATION}}
+            "limits": {"max_sources": MAX_SOURCES_TOTAL, "previews": HB_PREVIEWS, "min_duration": HB_MIN_DURATION},
+            "clean": {"auto": bool(getattr(mc.AppState, "prep_auto_clean", True)),
+                      "days": int(getattr(mc.AppState, "prep_auto_clean_days", 7) or 7)}}
+
+
+def _inputs_available() -> bool:
+    """Inputs jsou dostupné: složka existuje a není prázdná (prázdná složka bývá nepřipojený disk NASu)."""
+    try:
+        with os.scandir(inputs_root()) as it:
+            return any(True for _ in it)
+    except OSError:
+        return False
+
+
+def auto_clean(now: float = None) -> int:
+    """Automatický úklid seznamu (Nastavení → Nové úlohy): převedené zdroje, které z Inputs zmizely před víc než N dny.
+    Nikdy zdroje nepřevedené ani převedené, které v Inputs pořád jsou; když Inputs nejsou dostupné, nic."""
+    if not bool(getattr(mc.AppState, "prep_auto_clean", True)):
+        return 0
+    if not _inputs_available():
+        return 0
+    days = int(getattr(mc.AppState, "prep_auto_clean_days", 7) or 7)
+    cutoff = (now or time.time()) - days * 86400
+    db = SessionLocal()
+    try:
+        rows = db.query(models.PrepSource.id, models.PrepSource.rel_path, models.PrepSource.missing_since).filter(
+            models.PrepSource.status == "missing").all()
+    finally:
+        db.close()
+    idx = job_source_index()
+    ids = [sid for sid, rel, ms in rows if float(ms or 0) > 0 and float(ms) < cutoff and job_marks_for(rel, idx).get("done")]
+    if not ids:
+        return 0
+    res = remove(ids, log=False)
+    if res.get("count"):
+        mc.append_manager_log(mc.T("prep_log_auto_removed", res["count"], days))
+    return res.get("count", 0)
 
 
 def source_detail(sid: int) -> dict:
@@ -1799,7 +2137,7 @@ def source_detail(sid: int) -> dict:
         r = db.query(models.PrepSource).filter(models.PrepSource.id == int(sid)).first()
         if r is None:
             return None
-        view = _row_view(r, job_source_index(), ENGINE.live()["active"])
+        view = _row_view(r, job_source_index(), ENGINE.live()["active"], _drafts_by_source(db, [r.id]).get(r.id))
         key = r.cache_key or ""
     finally:
         db.close()
@@ -1872,8 +2210,9 @@ def rescan(ids, all_flag: bool = False) -> dict:
     return {"ok": True, "count": len(ids)}
 
 
-def remove(ids, all_flag: bool = False) -> dict:
-    """Odebere zdroje ze seznamu (mezipaměť zůstává – znovu přidaný zdroj naskočí hned). Zdroj na disku se nemění."""
+def remove(ids, all_flag: bool = False, log: bool = True) -> dict:
+    """Odebere zdroje ze seznamu (mezipaměť zůstává – znovu přidaný zdroj naskočí hned). Zdroj na disku se nemění.
+    Rozpracované úlohy odebraných zdrojů zmizí s nimi (odeslané úlohy jsou ve Frontě / Dokončených)."""
     ids = _ids_or_all(ids, all_flag)
     if not ids:
         return {"ok": True, "count": 0}
@@ -1883,6 +2222,8 @@ def remove(ids, all_flag: bool = False) -> dict:
     n = 0
     try:
         n = db.query(models.PrepSource).filter(models.PrepSource.id.in_(ids)).delete(synchronize_session=False)
+        db.query(models.PrepItem).filter(models.PrepItem.source_id.in_(ids),
+                                          models.PrepItem.status == "draft").delete(synchronize_session=False)
         db.commit()
     except Exception:
         db.rollback()
@@ -1893,8 +2234,10 @@ def remove(ids, all_flag: bool = False) -> dict:
     with ENGINE.lock:
         for i in ids:
             ENGINE._pending.pop(i, None)
+    for i in ids:
+        PREFILL_ERRORS.pop(i, None)
     ENGINE.bump()
-    if n:
+    if n and log:
         mc.append_manager_log(mc.T("prep_log_removed", n))
     return {"ok": True, "count": n}
 

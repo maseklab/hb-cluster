@@ -1,0 +1,390 @@
+# ==============================================================================
+# HB CLUSTER MANAGER - PRAVIDLA STOP A NÁZVY VÝSTUPU (prep_rules.py, 2.16.0-dev.4 – Nové úlohy, dávka)
+# ==============================================================================
+"""Společná pravidla stop a šablony názvů pro úlohy z Nových úloh. Jen čisté funkce nad úlohou ve tvaru HandBrake GUI
+(job_builder) – nic nečtou z disku ani nezapisují.
+
+Pravidla stop (Nastavení → Nové úlohy) se uplatní po výběru stop podle presetu (job_builder = přesně jako HandBrake
+GUI) a nahradí jazyky presetu společným seznamem:
+- jazyky v nastaveném pořadí (výchozí čeština, angličtina, nezjištěný jazyk – pořadí autora z jeho front);
+  v jazyce pořadí zdroje, ostatní jazyky vynechat / ponechat za nimi;
+- komentáře (podle názvu stopy „Commentary“, „Komentář“ …) vynechat / ponechat na konci jazyka – Blu-ray stopy názvy
+  nemají, tam komentář poznat nejde;
+- záložní AC3: když film nemá žádnou stopu AC3, přidá se jedna AC3 (448 nebo 640 kb/s, 5.1 – u stereo zdroje stereo)
+  z hlavní stopy; stopa AC3 ze zdroje (i 640 kb/s) se jen zkopíruje;
+- titulky: v jazyce vynucené → plné → SDH → ostatní (podle názvu stopy; titulky PGS na Blu-ray názvy nemají).
+Vestavěné presety HandBrake ve výchozím stavu vybírají stopy přesně jako HandBrake (rozsah pravidel jde změnit).
+
+Šablony názvů: značky {title} {year} {edition} {resolution} {codec} {hdr} {source} {folder}; část v <…> zmizí, když je
+některá značka v ní prázdná. Profily Plex, Jellyfin, Emby, Kodi, Vlastní; „Vypnuto“ = název podle zdroje.
+Výstup je vždy jen název souboru (workery zapisují do Outputs bez podsložek)."""
+
+import copy
+import re
+
+import hb_catalog as hc
+import job_builder as jb
+
+# ------------------------------------------------------------------------------ pravidla stop
+LANG_RE = re.compile(r"^[a-z]{3}$")
+DEFAULT_TRACK_RULES = {
+    "scope": "hbc_user",          # hbc_user = presety HB Clusteru a vlastní; all = i vestavěné HandBrake; off = jen preset
+    "langs": ["ces", "eng", "und"],
+    "others": "drop",             # ostatní jazyky: drop / keep
+    "commentary": "drop",         # komentáře: drop / keep
+    "ac3": "448",                 # záložní AC3: off / 448 / 640
+    "sub_order": True,            # titulky v jazyce: vynucené → plné → SDH → ostatní
+}
+COMMENTARY_RE = re.compile(r"comment|koment|kommentar|commentaire|commento|audio.?descri|popis.?pro.?nevid|"
+                           r"descriptive|director.?s.?track", re.I)
+FORCED_RE = re.compile(r"forced|vynucen|nur.?erzwungen|forc[ée]s?", re.I)
+SDH_RE = re.compile(r"(?<![a-z])(?:sdh|cc|hi|hoh)(?![a-z])|hearing.?impaired|neslyš|hörgeschädigt", re.I)
+
+
+def sanitize_track_rules(d) -> dict:
+    out = copy.deepcopy(DEFAULT_TRACK_RULES)
+    if not isinstance(d, dict):
+        return out
+    if d.get("scope") in ("hbc_user", "all", "off"):
+        out["scope"] = d["scope"]
+    if isinstance(d.get("langs"), list):
+        langs = []
+        for x in d["langs"][:20]:
+            s = str(x or "").strip().lower()
+            if LANG_RE.match(s) and s not in langs:
+                langs.append(s)
+        out["langs"] = langs
+    if d.get("others") in ("drop", "keep"):
+        out["others"] = d["others"]
+    if d.get("commentary") in ("drop", "keep"):
+        out["commentary"] = d["commentary"]
+    if str(d.get("ac3")) in ("off", "448", "640"):
+        out["ac3"] = str(d["ac3"])
+    if "sub_order" in d:
+        out["sub_order"] = bool(d["sub_order"])
+    return out
+
+
+def rules_apply_to(rules: dict, preset_key: str) -> bool:
+    """Platí pravidla pro tento preset? (hbc:…, user:…, hb:…)."""
+    sc = (rules or {}).get("scope", "hbc_user")
+    if sc == "off":
+        return False
+    if sc == "all":
+        return True
+    return str(preset_key or "").startswith(("hbc:", "user:"))
+
+
+def _codec(track: dict) -> int:
+    return int((track or {}).get("Codec") or 0)
+
+
+def _is_ac3_out(tr: dict) -> bool:
+    sn = str((tr.get("Encoder") or {}).get("ShortName") or "")
+    return sn in ("ac3", "copy:ac3")
+
+
+def _lang_of(track: dict) -> str:
+    return str((track or {}).get("LanguageCode") or "und").strip().lower() or "und"
+
+
+def _ordered_langs(rules: dict, tracks) -> list:
+    langs = list(rules.get("langs") or [])
+    if rules.get("others") == "keep":
+        for t in tracks or []:
+            lc = _lang_of(t)
+            if lc not in langs:
+                langs.append(lc)
+    return langs
+
+
+def _group_by_lang(items, lang_of, order):
+    """Stabilní seřazení podle pořadí jazyků (neznámé jazyky na konec v původním pořadí)."""
+    pos = {lc: i for i, lc in enumerate(order)}
+    return sorted(items, key=lambda it: (pos.get(lang_of(it), len(order)), 0))
+
+
+def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
+    """Upraví AudioTracks a SubtitleTracks úlohy podle pravidel. Vrátí zprávu
+    {"langs": [...], "missing_first": bool, "no_audio_first": bool, "commentary": n, "ac3_added": bool}."""
+    rules = sanitize_track_rules(rules)
+    v = jb.preset_view(preset or {})
+    src_a = sti.get("AudioTracks") or []
+    src_s = sti.get("Subtitles") or []
+    langs_a = _ordered_langs(rules, src_a)
+    langs_s = _ordered_langs(rules, src_s)
+    rep = {"langs": list(rules["langs"]), "missing_first": False, "no_audio_first": False, "commentary": 0,
+           "ac3_added": False}
+    # --- zvuk: výběr jako HandBrake GUI, ale s jazyky z pravidel a všemi stopami v nich
+    v2 = dict(v)
+    # jen jazyky, které zdroj má: první stopa (hlavní) je pak z prvního jazyka pravidel, který ve filmu je – ne první
+    # stopa zdroje v jazyce mimo pravidla; když zdroj nemá žádný z jazyků, zůstane první stopa zdroje (jako GUI)
+    present = [lc for lc in langs_a if any(_lang_of(t) == lc for t in src_a)]
+    v2["AudioLanguages"] = present or langs_a or ["und"]
+    v2["AudioAll"] = True
+    audio = jb.select_audio(sti, v2) if langs_a else []
+    if not langs_a:
+        audio = []
+    comm, keep = [], []
+    for tr in audio:
+        nm = str((tr.get("ScannedTrack") or {}).get("Name") or "")
+        if nm and COMMENTARY_RE.search(nm):
+            comm.append(tr)
+        else:
+            keep.append(tr)
+    rep["commentary"] = len(comm)
+    if rules["commentary"] == "keep" and comm:
+        # komentáře na konec svého jazyka
+        merged = []
+        for lc in langs_a:
+            merged += [t for t in keep if _lang_of(t.get("ScannedTrack")) == lc]
+            merged += [t for t in comm if _lang_of(t.get("ScannedTrack")) == lc]
+        rest = [t for t in keep + comm if t not in merged]
+        audio = merged + rest
+    else:
+        audio = keep
+    # záložní AC3 pro celý film (autor: jedna stopa AC3 na film, 448 kb/s; AC3 ze zdroje stačí)
+    if rules["ac3"] != "off" and audio and not any(_is_ac3_out(t) for t in audio):
+        main = audio[0].get("ScannedTrack") or {}
+        enc = hc.audio_encoder("ac3")
+        if enc and (v["container"]["mux"] & int(enc.get("CompatibleContainers") or 0)):
+            ch = hc.layout_channels(main.get("ChannelLayout"))
+            # 5.1 v nastavené kvalitě; stereo a mono jako výchozí HandBrake (224 / 96 kb/s), nikdy víc než nastavení
+            br = int(rules["ac3"]) if ch >= 5 else min(int(rules["ac3"]), 224 if ch >= 2 else 96)
+            tmpl = {"encoder": "ac3", "mixdown": "5point1" if ch >= 5 else ("stereo" if ch >= 2 else "mono"),
+                    "bitrate": br, "samplerate": 0, "quality_mode": False, "quality": None,
+                    "gain": 0, "drc": 0}
+            src = next((s for s in src_a if s.get("TrackNumber") == main.get("TrackNumber")), main)
+            new = jb.make_audio_track(src, tmpl, v["AudioCopyMask"], v["AudioFallback"], v["container"]["mux"],
+                                      v["AudioNamePassthru"])
+            lc = _lang_of(src)
+            last = max((i for i, t in enumerate(audio) if _lang_of(t.get("ScannedTrack")) == lc), default=len(audio) - 1)
+            audio.insert(last + 1, new)
+            rep["ac3_added"] = True
+    task["AudioTracks"] = audio
+    # --- titulky: jazyky z pravidel, všechny stopy; v jazyce vynucené → plné → SDH → ostatní (komentáře)
+    v3 = dict(v)
+    v3["SubLanguages"] = langs_s or ["und"]
+    v3["SubMode"] = "all" if langs_s else "none"
+    subs = jb.select_subtitles(sti, v3)
+
+    forced_src = {int(x) for x in ((sti.get("HBC") or {}).get("SubForced") or []) if str(x).isdigit()}
+
+    def s_kind(tr):
+        st = tr.get("SourceTrack") or {}
+        if st.get("IsFakeForeignAudioScanTrack"):
+            return -1
+        nm = str(st.get("Name") or tr.get("Name") or "")
+        if nm and COMMENTARY_RE.search(nm):
+            return 3
+        if (nm and FORCED_RE.search(nm)) or int(st.get("TrackNumber") or 0) in forced_src:
+            return 0
+        if nm and SDH_RE.search(nm):
+            return 2
+        return 1
+
+    out_s = []
+    for tr in subs:
+        if s_kind(tr) == 3 and rules["commentary"] == "drop":
+            rep["commentary"] += 1
+            continue
+        out_s.append(tr)
+    if rules["sub_order"]:
+        pos = {lc: i for i, lc in enumerate(langs_s)}
+        idx = {id(t): i for i, t in enumerate(out_s)}
+        out_s.sort(key=lambda t: (-1 if s_kind(t) == -1 else pos.get(_lang_of(t.get("SourceTrack")), len(pos)),
+                                  s_kind(t), idx[id(t)]))
+    task["SubtitleTracks"] = out_s
+    first = rules["langs"][0] if rules["langs"] else ""
+    if first:
+        has_a = any(_lang_of(t.get("ScannedTrack")) == first for t in audio)
+        has_s = any(_lang_of(t.get("SourceTrack")) == first for t in out_s)
+        rep["no_audio_first"] = not has_a
+        rep["missing_first"] = not has_a and not has_s
+    return rep
+
+
+def tracks_summary(task: dict) -> dict:
+    """Stručný přehled výsledných stop pro tabulku (sloupce Zvuk a Titulky ve výsledku)."""
+    a_out = []
+    for tr in (task or {}).get("AudioTracks") or []:
+        st = tr.get("ScannedTrack") or {}
+        enc = tr.get("Encoder") or {}
+        sn = str(enc.get("ShortName") or "")
+        a_out.append({"lang": _lang_of(st), "src": _src_codec_label(st), "ch": str(st.get("ChannelLayout") or ""),
+                      "copy": bool(enc.get("IsPassthru")), "enc": "" if enc.get("IsPassthru") else (enc.get("CodecName") or sn),
+                      "br": int(tr.get("Bitrate") or 0) if not enc.get("IsPassthru") else 0,
+                      "mix": str(tr.get("MixDown") or "") if not enc.get("IsPassthru") else ""})
+    s_out = []
+    for tr in (task or {}).get("SubtitleTracks") or []:
+        st = tr.get("SourceTrack") or {}
+        if st.get("IsFakeForeignAudioScanTrack"):
+            s_out.append({"lang": "fas", "forced": True})
+            continue
+        nm = str(st.get("Name") or tr.get("Name") or "")
+        s_out.append({"lang": _lang_of(st), "forced": bool(tr.get("Forced")) or bool(nm and FORCED_RE.search(nm)),
+                      "sdh": bool(nm and SDH_RE.search(nm)), "burn": bool(tr.get("Burned")),
+                      "srt": bool(tr.get("IsSrtSubtitle"))})
+    return {"audio": a_out[:30], "subs": s_out[:40]}
+
+
+_SRC_CODECS = ((hc.AC_FFTRUEHD, "TrueHD"), (hc.AC_DCA_HD, "DTS-HD"), (hc.AC_DCA, "DTS"), (hc.AC_FFEAC3, "E-AC3"),
+               (hc.AC_AC3, "AC3"), (hc.AC_FFFLAC, "FLAC"), (hc.AC_LPCM, "LPCM"), (hc.AC_FFAAC, "AAC"),
+               (hc.AC_OPUS, "Opus"), (hc.AC_MP3, "MP3"), (hc.AC_MP2, "MP2"), (hc.AC_VORBIS, "Vorbis"))
+
+
+def _src_codec_label(st: dict) -> str:
+    c = _codec(st)
+    for bit, label in _SRC_CODECS:
+        if c & bit:
+            return label
+    d = str(st.get("Description") or "")
+    m = re.search(r"\(([^,)]+)", d)
+    return m.group(1).strip() if m else ""
+
+
+# ------------------------------------------------------------------------------ verze 1080p ze 4K
+_HBC_1080 = {"hbc:4K Analog": "hbc:1080p Analog", "hbc:4K Digital": "hbc:1080p Digital",
+             "hbc:4K Purist": "hbc:1080p Analog"}
+
+
+def is_4k_sti(sti: dict) -> bool:
+    res = (sti or {}).get("Resolution") or {}
+    return int(res.get("Width") or 0) > 1920 or int(res.get("Height") or 0) > 1088
+
+
+def preset_1080p_for(preset_key: str) -> str:
+    """Preset verze 1080p k presetu 4K filmu: 4K Analog → 1080p Analog, 4K Digital → 1080p Digital, 4K Purist →
+    1080p Analog; jiný preset → "" (použije se týž preset s omezením na 1920 × 1080)."""
+    return _HBC_1080.get(str(preset_key or ""), "")
+
+
+def limit_task_to_1080p(task: dict, sti: dict):
+    """Omezí úlohu na nejvýš 1920 × 1080 (anamorfní Žádné) – verze 1080p s vlastním presetem."""
+    task["MaxWidth"] = 1920
+    task["MaxHeight"] = 1080
+    task["Anamorphic"] = jb.ANAM_NONE
+    task["Width"] = 0
+    task["Height"] = 0
+    jb.apply_picture(task, sti, "source")
+
+
+# ------------------------------------------------------------------------------ názvy výstupu
+TOKENS = ("title", "year", "edition", "resolution", "codec", "hdr", "source", "folder")
+NAMING_PROFILES = {
+    "off": {"template": "", "version": " - {version}"},
+    "plex": {"template": "{title} ({year})< {edition-{edition}}>", "version": " - {version}"},
+    "jellyfin": {"template": "{title} ({year})", "version": " - {version}"},
+    "emby": {"template": "{title} ({year})", "version": " - {version}"},
+    "kodi": {"template": "{title} ({year})", "version": " - {version}"},
+    "custom": {"template": "{title} ({year})< - {edition}>", "version": " - {version}"},
+}
+DEFAULT_NAMING = {"profile": "off", "template": NAMING_PROFILES["custom"]["template"]}
+_BAD_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def sanitize_naming(d) -> dict:
+    out = dict(DEFAULT_NAMING)
+    if not isinstance(d, dict):
+        return out
+    if d.get("profile") in NAMING_PROFILES:
+        out["profile"] = d["profile"]
+    t = str(d.get("template") or "").strip()
+    if t and len(t) <= 300:
+        out["template"] = t
+    return out
+
+
+def _fill(tpl: str, fields: dict) -> str:
+    """Značky {x} a volitelné části <…> (zmizí, když je některá značka v nich prázdná). Plex {edition-…} je značka
+    edice v názvu (Plex ji čte ze složených závorek)."""
+    def seg(m):
+        inner = m.group(1)
+        names = re.findall(r"\{([a-z_]+)\}", inner)
+        if any(not str(fields.get(n) or "").strip() for n in names):
+            return ""
+        return inner
+    s = re.sub(r"<([^<>]*)>", seg, tpl)
+    # {edition-{edition}} (Plex): vnitřní značku nahradit, vnější závorky ponechat
+    s = re.sub(r"\{edition-\{edition\}\}", lambda m: "{edition-" + str(fields.get("edition") or "") + "}", s)
+    s = re.sub(r"\{([a-z_]+)\}", lambda m: str(fields.get(m.group(1), m.group(0))) if m.group(1) in TOKENS
+               else m.group(0), s)
+    return s
+
+
+def clean_file_stem(s: str) -> str:
+    s = _BAD_CHARS_RE.sub(" ", str(s or ""))
+    s = re.sub(r"\(\s*\)", "", s)
+    s = re.sub(r"\s+", " ", s).strip(" .-")
+    return s[:180]
+
+
+def render_name(naming: dict, fields: dict, fallback: str, version: str = "") -> str:
+    """Název výstupu (bez přípony). naming = Nastavení (profile, template); fallback = název podle zdroje (Vypnuto,
+    nebo chybí název filmu); version = např. „1080p“ u odvozené verze."""
+    nm = sanitize_naming(naming)
+    prof = NAMING_PROFILES[nm["profile"]]
+    tpl = nm["template"] if nm["profile"] == "custom" else prof["template"]
+    if tpl and str(fields.get("title") or "").strip():
+        f = dict(fields)
+        if not f.get("year"):
+            # rok chybí: „Název ()“ nedává smysl – kolem roku se odstraní i závorky
+            tpl = re.sub(r"\s*\(\{year\}\)", "", tpl)
+        base = clean_file_stem(_fill(tpl, {k: ("" if v is None else str(v)) for k, v in f.items()}))
+    else:
+        base = clean_file_stem(fallback)
+    if version:
+        base = clean_file_stem(base + prof["version"].replace("{version}", version))
+    return base or "output"
+
+
+def resolution_label(w: int, h: int) -> str:
+    w, h = int(w or 0), int(h or 0)
+    if w >= 3200 or h >= 1800:
+        return "2160p"
+    if w >= 1700 or h >= 1000:
+        return "1080p"
+    if w >= 1100 or h >= 700:
+        return "720p"
+    if h >= 560:
+        return "576p"
+    return "480p" if h else ""
+
+
+def codec_label(task: dict) -> str:
+    sn = str(((task or {}).get("VideoEncoder") or {}).get("ShortName") or "").lower()
+    if "265" in sn or "hevc" in sn:
+        return "HEVC"
+    if "264" in sn or "avc" in sn:
+        return "H.264"
+    if "av1" in sn:
+        return "AV1"
+    if "vp9" in sn:
+        return "VP9"
+    return sn.upper()
+
+
+_SRC_TAGS = ((r"remux", "Remux"), (r"web-?dl", "WEB-DL"), (r"webrip", "WEBRip"), (r"hdtv", "HDTV"),
+             (r"blu-?ray|bdrip|brrip", "BluRay"), (r"dvd", "DVD"))
+
+
+def source_label(kind: str, name: str, is_4k: bool) -> str:
+    if kind in ("bd", "iso_bd"):
+        return "UHD BluRay" if is_4k else "BluRay"
+    if kind in ("dvd", "iso_dvd"):
+        return "DVD"
+    for rx, label in _SRC_TAGS:
+        if re.search(r"(?<![a-z])" + rx + r"(?![a-z])", str(name or ""), re.I):
+            return label
+    return ""
+
+
+def name_fields(film: dict, task: dict, sti: dict, kind: str, src_name: str, folder: str, hdr: str = "") -> dict:
+    """Hodnoty značek šablony z rozpoznaného filmu a úlohy (hdr = HDR10 / Dolby Vision ze souhrnu zdroje)."""
+    res = (sti or {}).get("Resolution") or {}
+    ow, oh = int((task or {}).get("Width") or 0), int((task or {}).get("Height") or 0)
+    return {"title": str((film or {}).get("title") or ""), "year": (film or {}).get("year") or "",
+            "edition": str((film or {}).get("edition") or ""),
+            "resolution": resolution_label(ow or res.get("Width"), oh or res.get("Height")),
+            "codec": codec_label(task), "hdr": str(hdr or ""),
+            "source": source_label(kind, src_name, is_4k_sti(sti)), "folder": str(folder or "")}

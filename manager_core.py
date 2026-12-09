@@ -48,8 +48,9 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
+import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -74,6 +75,10 @@ def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
 
 APP_VERSION = _load_app_version()
 MANAGER_VERSION = APP_VERSION
+# Start procesu Manageru (2.16.0-dev.4): web podle doby běhu Manageru nehlásí „žádný worker online“ jako chybu hned
+# po restartu – workery se ozvou do několika sekund (logo modře „Workery se připojují…“).
+MANAGER_STARTED_MONO = time.monotonic()
+WORKERS_CONNECT_GRACE_S = 60
 WORKER_VERSION = APP_VERSION
 VERSION = APP_VERSION
 UDP_DISCOVERY_PORT = 8383
@@ -420,7 +425,15 @@ class AppState:
     # Nové úlohy (2.16.0-dev.3): výchozí preset nového filmu – "auto" = podle roku a rozlišení (presety HB Clusteru),
     # "manual" = vybrat ručně, jinak klíč presetu (hbc:… / user:… / hb:…); prokládaný zdroj → filtr rovnou zapnout
     prep_default_preset = "auto"
-    prep_interlace_auto = False
+    prep_interlace_auto = True     # 2.16.0-dev.4: výchozí zapnuto (součást profilu „Doporučeno“)
+    # Nové úlohy – dávka (2.16.0-dev.4): pravidla stop, pojmenování výstupu, verze 1080p u 4K, úklid seznamu a presety
+    # seriálů (slovníky se ukládají v manager_config.json; ověřuje je prep_rules / sanitize_prep_settings)
+    prep_track_rules = {}          # {} = výchozí pravidla (prep_rules.DEFAULT_TRACK_RULES)
+    prep_naming = {}               # {} = Vypnuto (název podle zdroje)
+    prep_add_1080p = "never"       # never / always – u 4K zdroje přidat verzi 1080p
+    prep_auto_clean = True         # převedené zdroje, které zmizely z Inputs, odebrat ze seznamu po N dnech
+    prep_auto_clean_days = 7
+    prep_series_presets = {}       # {klíč seriálu: {"*": preset, "1": preset …}} – preset pro seriál a série
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -764,6 +777,7 @@ DB_MIGRATION_COLS = [
     ("worker_policies", "gpu_slots_dev", "VARCHAR"),
     ("jobs", "range_duration_sec", "FLOAT DEFAULT -1"),
     ("jobs", "eta_feat", "VARCHAR"),
+    ("prep_sources", "missing_since", "FLOAT DEFAULT 0"),   # 2.16.0-dev.4 (tabulka z 2.16.0-dev.1)
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -799,6 +813,7 @@ def init_database_and_migrations():
         "worker_policies": getattr(models, "WorkerPolicy", None),
         "jobs": getattr(models, "Job", None),
         "encoding_stats": getattr(models, "EncodingStats", None),
+        "prep_sources": getattr(models, "PrepSource", None),
     }
     for tbl_name, col_n, col_spec in DB_MIGRATION_COLS:
         cls = model_map.get(tbl_name)
@@ -1005,8 +1020,42 @@ CONFIG_KEYS = (
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
     "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
-    "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto"
+    "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
+    "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days"
 )
+# Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
+CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets")
+
+
+def sanitize_series_presets(d) -> dict:
+    """{klíč seriálu: {"*" nebo číslo série: klíč presetu}} – nejvýš 500 seriálů, klíče presetů jako u výchozího presetu."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:500]:
+        ks = str(k or "").strip().lower()[:200]
+        if not ks or not isinstance(v, dict):
+            continue
+        m = {}
+        for sk, pk in list(v.items())[:100]:
+            sk = str(sk)
+            if (sk == "*" or sk.isdigit()) and isinstance(pk, str) and re.match(r"^(hbc|hb|user):.{1,190}$", pk):
+                m[sk] = pk
+        if m:
+            out[ks] = m
+    return out
+
+
+def sanitize_prep_settings():
+    """Ověří slovníková a výčtová nastavení Nových úloh (po načtení i po uložení z webu)."""
+    import prep_rules as _pr
+    AppState.prep_track_rules = _pr.sanitize_track_rules(AppState.prep_track_rules)
+    AppState.prep_naming = _pr.sanitize_naming(AppState.prep_naming)
+    AppState.prep_series_presets = sanitize_series_presets(AppState.prep_series_presets)
+    if AppState.prep_add_1080p not in ("never", "always"):
+        AppState.prep_add_1080p = "never"
+    AppState.prep_auto_clean = bool(AppState.prep_auto_clean)
+    AppState.prep_auto_clean_days = clamp_num(AppState.prep_auto_clean_days, 1, 365, 7, as_int=True)
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
 config_file_lock = threading.Lock()
@@ -1058,9 +1107,6 @@ def load_manager_config():
         if isinstance(cfg.get("pending_worker_windows_settings"), dict):
             AppState.pending_worker_windows_settings = dict(cfg["pending_worker_windows_settings"])
         AppState.analytics_seeded = bool(cfg.get("analytics_seeded", False))
-        if "write_encoding_tags" not in cfg:
-            # nové nastavení (2.16.0-dev.3): kdo má vypnuté statistiky stop (profil „Přesně jako HandBrake“), má vypnuté i tohle
-            AppState.write_encoding_tags = bool(AppState.write_mkv_stats)
         if AppState.ui_lang not in ("en", "cs"):
             AppState.ui_lang = "en"
         if AppState.ass_srt_mode not in VALID_ASS_SRT_MODES:
@@ -1085,6 +1131,10 @@ def load_manager_config():
         AppState.prep_interlace_auto = bool(AppState.prep_interlace_auto)
         if AppState.prep_scan_parallel not in (1, 2):
             AppState.prep_scan_parallel = 2 if AppState.prep_scan_parallel > 2 else 1
+        for k in CONFIG_DICT_KEYS:
+            if isinstance(cfg.get(k), dict):
+                setattr(AppState, k, cfg[k])
+        sanitize_prep_settings()
     except Exception as e:
         logger.error(f"Config load error ({cand}): {e}")
 
@@ -1119,6 +1169,8 @@ def save_manager_config(db_session=None):
     with config_file_lock:
         try:
             payload = {k: getattr(AppState, k) for k in CONFIG_KEYS}
+            for k in CONFIG_DICT_KEYS:
+                payload[k] = copy.deepcopy(getattr(AppState, k, {}) or {})
             payload["analytics_seeded"] = bool(getattr(AppState, "analytics_seeded", False))
             payload["worker_policies"] = dict(getattr(AppState, "worker_policies_backup", {}) or {})
             payload["ui_prefs"] = sanitize_ui_prefs(getattr(AppState, "ui_prefs", {}) or {})
@@ -3813,7 +3865,9 @@ def ffprobe_worker_loop():
                     hb_bin = resolve_manager_own_tool("hbcli") or shutil.which("HandBrakeCLI")
                     if hb_bin:
                         try:
-                            s_res = subprocess.run([hb_bin, "-i", trans_p, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
+                            # Blu-ray s názvy playlistů velkými písmeny: HandBrake čte zrcadlo disku (workers/bd_names.py)
+                            hb_in = bd_names.hb_view(trans_p, os.path.join(DATA_DIR, "prep", "mirror"))
+                            s_res = subprocess.run([hb_bin, "-i", hb_in, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
                             s_out = (s_res.stdout or "") + "\n" + (s_res.stderr or "")
                             m_sz = re.search(r"\+\s*size:\s*(\d+)x(\d+)", s_out)
                             if m_sz:

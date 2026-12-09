@@ -117,6 +117,8 @@ Core UI Architecture:
     .hb-logo-st-updating .hb-logo-led { fill: #a78bfa; animation: hbLogoLed .9s ease-in-out infinite; }
     /* modrá = sestavují se nástroje (první spuštění / aktualizace nástrojů), není to chyba */
     .hb-logo-st-building .hb-logo-led { fill: #38bdf8; animation: hbLogoLed 1.6s ease-in-out infinite; }
+    /* modrá = Manager právě naběhl a workery se připojují (první minuta po startu), není to chyba */
+    .hb-logo-st-connecting .hb-logo-led { fill: #38bdf8; animation: hbLogoLed 1.6s ease-in-out infinite; }
     .hb-logo-breathe .hb-logo-hub { animation: hbLogoBreathe 4s ease-in-out infinite; }
     /* běží převod: zelené okénko jemně pulzuje (pomaleji a méně než oranžová / červená) */
     .hb-logo-breathe.hb-logo-st-run .hb-logo-led { animation: hbLogoLedSoft 3s ease-in-out infinite; }
@@ -363,6 +365,9 @@ Core UI Architecture:
               </div>
             </button>
           </template>
+          <div v-else-if="stateLoaded && logoWorkersConnecting" data-wk-connecting class="bg-sky-950/90 border border-sky-800 text-sky-200 text-xs font-bold px-3.5 py-1 rounded-full flex items-center gap-2 whitespace-nowrap">
+            <span class="w-2 h-2 rounded-full bg-sky-400 hb-sync-pulse"></span><span>{{ t('wk_connecting_pill') }}</span>
+          </div>
           <div v-else-if="stateLoaded" class="bg-rose-950/90 border border-rose-800 text-rose-200 text-xs font-bold px-3.5 py-1 rounded-full flex items-center gap-2 whitespace-nowrap">
             <span class="w-2 h-2 rounded-full bg-rose-500"></span><span>{{ t('no_worker_online') }}</span>
           </div>
@@ -375,6 +380,9 @@ Core UI Architecture:
             <span class="text-emerald-300/90 font-mono tabular-nums hidden sm:inline">| {{ formatHeaderClusterCpu() }}</span>
             <span v-if="outdatedWorkersCount > 0" class="bg-violet-600 text-white text-[10px] font-mono font-black px-1.5 rounded-full hb-sync-pulse">↑{{ outdatedWorkersCount }}</span>
           </button>
+          <div v-else-if="stateLoaded && logoWorkersConnecting" class="bg-sky-950/90 border border-sky-800 text-sky-200 text-[11px] sm:text-xs font-bold px-2.5 py-1 rounded-full flex items-center gap-1.5 whitespace-nowrap" :title="t('logo_st_connecting')">
+            <span class="w-2 h-2 rounded-full bg-sky-400 hb-sync-pulse shrink-0"></span><span>0 online…</span>
+          </div>
           <div v-else-if="stateLoaded" class="bg-rose-950/90 border border-rose-800 text-rose-200 text-[11px] sm:text-xs font-bold px-2.5 py-1 rounded-full flex items-center gap-1.5 whitespace-nowrap">
             <span class="w-2 h-2 rounded-full bg-rose-500 shrink-0"></span><span>0 online</span>
           </div>
@@ -940,7 +948,7 @@ Core UI Architecture:
               <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 xl:ml-auto pt-2 xl:pt-0 border-t border-slate-800/60 xl:border-t-0">
                 <button @click="inspectJob(job.id)" class="group hb-btn-sq text-sky-400 hover:text-sky-300" :aria-label="t('act_detail')"><span class="ico-box" v-html="ico('info', 'w-5 h-5')"></span><span class="hb-btn-expand">{{ t('act_detail') }}</span></button>
                 <button v-for="mv in moveButtons" :key="mv.act" type="button" @click="jobAction(job.id, mv.act)" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-slate-200 hover:text-white" :aria-label="t(mv.tipKey)"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t(mv.tipKey) }}</span></button>
-                <button v-if="(job.status === 'WAITING' || job.status === 'PAUSED') && !isMobileSettings" type="button" @click="edOpenJob(job)" :disabled="busyJobs[job.id]"
+                <button v-if="(job.status === 'WAITING' || job.status === 'PAUSED')" type="button" @click="edOpenJob(job)" :disabled="busyJobs[job.id]"
                         :class="edJobForce === job.id ? 'bg-amber-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs font-bold' : 'hb-btn-sq text-sky-300 hover:text-sky-200'" class="group" :aria-label="t('act_edit')" data-job-edit>
                   <span v-if="edJobForce === job.id">{{ t('act_edit_force') }}</span><span v-else class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span>
                   <span :class="edJobForce === job.id ? 'is-active' : ''" class="hb-btn-expand">{{ edJobForce === job.id ? t('act_edit_force_tip') : t('act_edit') }}</span>
@@ -1135,40 +1143,92 @@ Core UI Architecture:
       </section>
 
       <!-- 2. ZÁLOŽKA: MONITORING -->
-      <!-- ZÁLOŽKA NOVÉ ÚLOHY (2.16, BETA): zdroje z Inputs načtené Managerem (prep.py) – zatím přehled, úlohy z nich v další verzi -->
-      <section v-if="activeTab === 'prep'" class="space-y-3.5 w-full">
+      <!-- ZÁLOŽKA NOVÉ ÚLOHY (2.16, BETA): pracovní seznam zdrojů z Inputs (prep.py) – stav práce u každého zdroje
+           (počítá Manager), filtr a řazení, hromadné úpravy, úlohy filmu pod ním, seriály po sériích (2.16.0-dev.4) -->
+      <section v-if="activeTab === 'prep'" class="space-y-3 w-full" data-prep-tab>
         <div class="hb-card p-3.5 sm:p-4 w-full space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0 flex-wrap">
               <span class="ico-box text-sky-400" v-html="ico('film', 'w-5 h-5')"></span>
               <h2 class="text-sm font-black uppercase tracking-wide text-white">{{ t('prep_title') }}</h2>
               <span :title="t('prep_beta_tip')" class="bg-amber-400/15 text-amber-300 border border-amber-500/60 text-[10px] font-black px-1.5 py-0.5 rounded">BETA</span>
-              <span v-if="prep.items.length" class="text-xs text-slate-400 font-mono">{{ t('prep_count_lbl') }}: {{ prep.items.length }}</span>
               <span v-if="prepActiveCount" class="text-xs text-sky-300 font-mono">{{ t('prep_engine_status', prepActiveCount) }}</span>
             </div>
             <div class="flex items-center gap-2 flex-wrap">
-              <label class="flex items-center gap-1.5 text-xs text-slate-400" :title="t('prep_parallel_tip')">
-                <span>{{ t('prep_parallel_lbl') }}</span>
-                <select name="prep_parallel" :aria-label="t('prep_parallel_lbl')" :value="prep.engine.parallel || 1" @change="prepSetParallel($event.target.value)" class="hb-field font-bold">
-                  <option :value="1">1</option><option :value="2">2</option>
-                </select>
-              </label>
               <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" class="bg-amber-950/60 hover:bg-amber-900/70 border border-amber-600 text-amber-200 text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center gap-1.5">
                 <span class="ico-box" v-html="ico('stop-sign', 'w-4 h-4')"></span><span>{{ t('prep_cancel_all_btn') }}</span>
               </button>
               <button type="button" @click="ppOpen()" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center gap-1.5" data-pp-open>
                 <span class="ico-box" v-html="ico('sliders', 'w-4 h-4')"></span><span>{{ t('pp_btn') }}</span>
               </button>
+              <button type="button" @click="prepOpenSettings()" :title="t('prep_settings_tip')" :aria-label="t('prep_settings_tip')" class="hb-btn-sq text-slate-300" data-prep-settings>
+                <span class="ico-box" v-html="ico('cog', 'w-4 h-4')"></span>
+              </button>
               <button type="button" @click="prepOpenPicker()" class="bg-sky-600 hover:bg-sky-500 text-white text-xs font-black px-3 py-1.5 rounded-lg shadow transition cursor-pointer flex items-center gap-1.5">
                 <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ t('prep_add_btn') }}</span>
               </button>
             </div>
           </div>
-          <p class="text-xs text-slate-400 leading-relaxed">{{ t('prep_intro') }}</p>
+          <!-- krátké vysvětlení: pracovní seznam, ne zrcadlo Inputs (na mobilu jen odkaz) -->
+          <div class="text-xs text-slate-300 leading-relaxed">
+            <span class="hidden sm:inline">{{ t('prep_intro') }}</span>
+            <button type="button" @click="prepHelpOpen = !prepHelpOpen" class="text-sky-300 hover:text-sky-200 font-bold underline underline-offset-2 cursor-pointer sm:ml-1" data-prep-help-toggle>{{ prepHelpOpen ? t('prep_help_hide') : t('prep_help_show') }}</button>
+          </div>
+          <div v-if="prepHelpOpen" class="space-y-2" data-prep-help>
+            <div class="sm:hidden text-xs text-slate-300 leading-relaxed">{{ t('prep_intro') }}</div>
+            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2 text-[11px] text-slate-300">
+              <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">1. {{ t('prep_help1_t') }}</div>{{ t('prep_help1') }}</div>
+              <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">2. {{ t('prep_help2_t') }}</div>{{ t('prep_help2') }}</div>
+              <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">3. {{ t('prep_help3_t') }}</div>{{ t('prep_help3') }}</div>
+              <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">4. {{ t('prep_help4_t') }}</div>{{ t('prep_help4') }}</div>
+            </div>
+          </div>
           <div v-if="prep.loaded && !prep.inputsOk" class="bg-rose-950/60 border border-rose-600 text-rose-200 text-xs font-bold px-3 py-2 rounded-lg">{{ t('prep_inputs_missing') }}</div>
           <div v-if="prep.loaded && prepHbWarn" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 text-xs px-3 py-2 rounded-lg">{{ prepHbWarn }}</div>
-          <div v-if="prepSel.length" class="flex flex-wrap items-center gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 text-xs">
-            <span class="font-bold text-slate-200">{{ t('prep_sel_count', prepSel.length) }}</span>
+
+          <!-- filtr podle stavu práce (stejný vzhled jako STAV ve Frontě), řazení, úklid -->
+          <div v-if="prep.items.length" class="flex flex-wrap items-center gap-1.5 pt-0.5" data-prep-chips>
+            <span class="text-xs font-bold text-slate-400 mr-1 uppercase tracking-wide">{{ t('prep_state_lbl') }}:</span>
+            <button v-for="c in prepChips" :key="'ch' + c.k" type="button" @click="prepSetFilter(c.k)" :data-prep-chip="c.k"
+                    :class="prepFilter === c.k ? 'bg-sky-600 text-white border-sky-300 ring-2 ring-sky-300/50' : ({ sky: 'bg-sky-950/40 text-sky-300 border-sky-700', slate: 'bg-slate-900 text-slate-200 border-slate-600', amber: 'bg-amber-950/40 text-amber-300 border-amber-600', emerald: 'bg-emerald-950/40 text-emerald-300 border-emerald-700', rose: 'bg-rose-950/40 text-rose-300 border-rose-600' })[c.cls]"
+                    class="border text-xs font-bold px-2.5 py-1 rounded-lg transition cursor-pointer whitespace-nowrap">{{ c.label }}: {{ c.n }}</button>
+            <div class="flex items-center gap-1.5 sm:ml-auto">
+              <label class="flex items-center gap-1.5 text-xs text-slate-400">
+                <span class="font-bold uppercase tracking-wide">{{ t('prep_sort_lbl') }}:</span>
+                <select name="prep_sort" :aria-label="t('prep_sort_lbl')" :value="prepSort" @change="prepSetSort($event.target.value)" class="hb-field font-bold" data-prep-sort>
+                  <option value="new">{{ t('prep_sort_new') }}</option>
+                  <option value="old">{{ t('prep_sort_old') }}</option>
+                  <option value="name">{{ t('prep_sort_name') }}</option>
+                  <option value="year">{{ t('prep_sort_year') }}</option>
+                  <option value="size">{{ t('prep_sort_size') }}</option>
+                  <option value="state">{{ t('prep_sort_state') }}</option>
+                </select>
+              </label>
+              <button v-if="prepCleanCount" type="button" @click="prepCleanList()" :title="t('prep_clean_tip')" data-prep-clean
+                      :class="prepConfirmClean ? 'bg-rose-600 text-white border-rose-400 hb-sync-pulse' : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'"
+                      class="border text-xs font-bold px-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
+                <span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span><span>{{ prepConfirmClean ? t('confirm_click_again') : t('prep_clean_btn', prepCleanCount) }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- lišta výběru: hromadné úpravy (B2) -->
+          <div v-if="prepSel.length" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/70 rounded-xl px-3 py-2 text-xs" data-prep-bulk>
+            <span class="font-bold text-sky-100 mr-1">{{ t('prep_sel_count', prepSel.length) }}</span>
+            <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
+              <option value="">{{ t('prep_bulk_preset') }}…</option>
+              <optgroup v-for="g in edPresetGroups" :key="'bg' + g.label" :label="g.label">
+                <option v-for="p in g.items" :key="'bp' + p.key" :value="p.key">{{ p.name }}</option>
+              </optgroup>
+            </select>
+            <select name="prep_bulk_rf" :aria-label="t('prep_bulk_rf')" @change="prepBulkRf($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-bulk-rf>
+              <option value="">RF…</option>
+              <option v-for="q in [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28]" :key="'rf' + q" :value="q">RF {{ q }}</option>
+            </select>
+            <button type="button" @click="prepBulk('rules')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_rules_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-40" data-prep-bulk-rules>{{ t('prep_bulk_rules') }}</button>
+            <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_1080p_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-40" data-prep-bulk-1080p>+ {{ t('prep_bulk_1080p') }}</button>
+            <button type="button" @click="prepBulk('rename')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_rename_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-40" data-prep-bulk-rename>{{ t('prep_bulk_rename') }}</button>
+            <span class="w-px h-5 bg-slate-700 mx-0.5 hidden sm:block"></span>
             <button type="button" @click="prepRescan(prepSel)" :title="t('prep_rescan_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5">
               <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('prep_rescan_btn') }}</span>
             </button>
@@ -1178,6 +1238,8 @@ Core UI Architecture:
                     class="border font-bold px-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5">
               <span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span><span>{{ prepConfirm === 'remove' ? t('confirm_click_again') : t('prep_remove_btn') }}</span>
             </button>
+            <button type="button" @click="prepQueueDrafts(prepSelDrafts)" :disabled="!prepSelDrafts.length || Boolean(prepBulkBusy)" :title="t('prep_bulk_queue_tip')"
+                    class="sm:ml-auto bg-sky-600 hover:bg-sky-500 text-white font-black px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed" data-prep-bulk-queue>{{ t('prep_bulk_queue', prepSelDrafts.length) }}</button>
             <button type="button" @click="prepSel = []" :aria-label="t('prep_sel_clear')" class="text-slate-400 hover:text-white px-1.5 cursor-pointer">✕</button>
           </div>
         </div>
@@ -1191,122 +1253,234 @@ Core UI Architecture:
             <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ t('prep_add_btn') }}</span>
           </button>
         </div>
+        <div v-else-if="!prepView.length" class="hb-card p-6 text-center text-xs text-slate-400 space-y-2" data-prep-filter-empty>
+          <div>{{ t('prep_filter_empty') }}</div>
+          <button type="button" @click="prepSetFilter('all')" class="text-sky-300 font-bold underline underline-offset-2 cursor-pointer">{{ t('prep_filter_reset') }}</button>
+        </div>
 
-        <!-- tabulka (počítač) -->
-        <div v-if="prep.items.length && !isMobileSettings" class="hb-card p-0 overflow-x-auto">
+        <!-- tabulka (počítač): film, pod ním jeho úlohy; seriál jako skupina po sériích -->
+        <div v-if="prepView.length && !isMobileSettings" class="hb-card p-0 overflow-x-auto">
           <table class="w-full text-xs" data-prep-table>
             <thead class="text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
               <tr>
-                <th class="p-2.5 w-8 text-left"><input type="checkbox" :checked="prepAllSelected" @change="prepToggleAll($event.target.checked)" :aria-label="t('aria_prep_select_all')" class="accent-sky-500 cursor-pointer"></th>
-                <th class="p-2.5 text-left font-bold">{{ t('prep_col_source') }}</th>
-                <th class="p-2.5 text-left font-bold">{{ t('prep_col_kind') }}</th>
-                <th class="p-2.5 text-right font-bold">{{ t('prep_col_titles') }}</th>
-                <th class="p-2.5 text-left font-bold">{{ t('prep_col_main') }}</th>
-                <th class="p-2.5 text-left font-bold">{{ t('prep_col_audio') }}</th>
-                <th class="p-2.5 text-left font-bold">{{ t('prep_col_subs') }}</th>
-                <th class="p-2.5 text-left font-bold">{{ t('prep_col_status') }}</th>
-                <th class="p-2.5 text-left font-bold">{{ t('prep_col_job') }}</th>
+                <th class="p-2 pl-3 w-8 text-left"><input type="checkbox" :checked="prepAllSelected" @change="prepToggleAll($event.target.checked)" :aria-label="t('aria_prep_select_all')" class="accent-sky-500 cursor-pointer"></th>
+                <th class="p-2 text-left font-bold">{{ t('prep_col_film') }}</th>
+                <th class="p-2 text-left font-bold">{{ t('prep_col_picture') }}</th>
+                <th class="p-2 text-left font-bold">{{ t('prep_col_audio_out') }}</th>
+                <th class="p-2 text-left font-bold">{{ t('prep_col_subs_out') }}</th>
+                <th class="p-2 text-left font-bold">{{ t('prep_col_preset') }}</th>
+                <th class="p-2 text-left font-bold">{{ t('prep_col_output') }}</th>
+                <th class="p-2 text-left font-bold">{{ t('prep_col_status') }}</th>
+                <th class="p-2 pr-3 text-right font-bold"></th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-800/80">
-              <tr v-for="row in prep.items" :key="row.id" :data-prep-row="row.id" @click="prepOpenDetail(row)"
-                  :class="prepSel.includes(row.id) ? 'bg-sky-950/30' : ''" class="hover:bg-slate-800/40 cursor-pointer align-top">
-                <td class="p-2.5" @click.stop><input type="checkbox" :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer"></td>
-                <td class="p-2.5 max-w-[340px]">
-                  <div class="font-bold text-slate-100 truncate" :title="row.rel">{{ row.name }}</div>
-                  <div class="text-[11px] text-slate-500 font-mono truncate">{{ prepParentPath(row) }}</div>
-                  <div v-if="row.info && row.info.disc_name && row.info.disc_name !== row.name" class="text-[11px] text-slate-400 truncate">{{ row.info.disc_name }}</div>
-                  <div v-if="prepMarks(row).length" class="flex flex-wrap gap-1 mt-1">
-                    <span v-for="m in prepMarks(row)" :key="m.k" :class="m.cls" :title="m.tip" class="text-[10px] font-bold px-1.5 py-0.5 rounded border">{{ m.label }}</span>
-                  </div>
-                </td>
-                <td class="p-2.5 whitespace-nowrap">
-                  <span :class="prepKindCls(row)" class="text-[11px] font-bold px-1.5 py-0.5 rounded border">{{ prepKindLabel(row) }}</span>
-                  <div class="text-[11px] text-slate-500 font-mono mt-1">{{ prepFmtSize(row.size) }}</div>
-                  <div v-if="prepBitrateText(row)" class="text-[10px] text-slate-500 font-mono" :title="prepBitrateTip(row)" data-prep-bitrate>{{ prepBitrateText(row) }}</div>
-                </td>
-                <td class="p-2.5 text-right font-mono text-slate-200 whitespace-nowrap" :title="prepTitlesTip(row)">{{ prepTitlesText(row) }}</td>
-                <td class="p-2.5">
-                  <template v-if="prepMain(row)">
-                    <div class="flex flex-wrap items-center gap-1">
-                      <span class="font-mono font-bold text-slate-100">{{ prepFmtDur(prepMain(row).duration) }}</span>
-                      <span v-if="prepMain(row).res" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).res }}</span>
-                      <span v-if="prepMain(row).hdr" class="bg-violet-950/70 border border-violet-500/70 text-violet-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).hdr }}</span>
-                      <span v-if="prepMain(row).interlaced" :title="t('prep_warn_interlaced_tip')" class="bg-amber-950/70 border border-amber-500/70 text-amber-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ t('prep_warn_interlaced') }}</span>
-                    </div>
-                    <div class="text-[11px] text-slate-500 font-mono mt-0.5">{{ prepMainSub(row) }}</div>
+              <template v-for="e in prepView" :key="e.key">
+                <!-- seriál: hlavička série -->
+                <tr v-if="e.type === 'series'" class="bg-teal-950/20 align-top" :data-prep-series="e.show + '|' + (e.season == null ? '' : e.season)">
+                  <td class="p-2 pl-3"><input type="checkbox" :checked="prepSeriesSel(e)" @change="prepSeriesToggleSel(e, $event.target.checked)" :aria-label="e.show" class="accent-sky-500 cursor-pointer mt-0.5"></td>
+                  <td class="p-2" colspan="4">
+                    <div class="font-bold text-slate-50 text-[13px]">{{ e.show }}<template v-if="e.season != null"> · {{ t('prep_series_season', e.season) }}</template></div>
+                    <div class="text-[11px] text-slate-400">{{ t('prep_series_eps', e.rows.length) }}</div>
+                  </td>
+                  <td class="p-2" colspan="2">
+                    <select name="prep_series_preset" :aria-label="t('prep_series_preset')" :value="prepSeriesPresetKey(e)" @change="prepSeriesPresetChange(e, $event, false)" class="hb-field font-bold max-w-[12rem]" data-prep-series-preset>
+                      <option value="">{{ t('prep_series_preset') }}</option>
+                      <optgroup v-for="g in edPresetGroups" :key="'sg' + g.label" :label="g.label">
+                        <option v-for="p in g.items" :key="'sp' + p.key" :value="p.key">{{ p.name }}</option>
+                      </optgroup>
+                    </select>
+                    <div class="text-[11px] text-slate-500 mt-1">{{ e.season != null ? t('prep_series_preset_tip') : t('prep_series_preset_tip_show') }}</div>
+                  </td>
+                  <td class="p-2"><span :class="prepSeriesSummary(e).cls" class="text-[11px] font-bold px-2 py-0.5 rounded border whitespace-nowrap">{{ prepSeriesSummary(e).label }}</span></td>
+                  <td class="p-2 pr-3 text-right">
+                    <button type="button" @click="prepToggleSeries(e)" class="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap" data-prep-series-toggle>{{ prepOpenSeries[e.key] ? '▾' : '▸' }} {{ t('prep_series_episodes') }}</button>
+                  </td>
+                </tr>
+                <!-- film (nebo díl rozbalené série) -->
+                <template v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'r' + row.id">
+                  <tr :data-prep-row="row.id" @click="prepOpenDetail(row)"
+                      :class="[prepSel.includes(row.id) ? 'bg-sky-950/30' : '', prepRowDim(row) ? 'opacity-70' : '']" class="hover:bg-slate-800/40 cursor-pointer align-top">
+                    <td class="p-2 pl-3" @click.stop><input type="checkbox" :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer mt-0.5"></td>
+                    <td class="p-2 max-w-[340px]" :class="e.type === 'series' ? 'pl-6' : ''">
+                      <div class="font-bold text-slate-50 text-[13px] truncate" :title="row.rel" data-prep-film>{{ prepFilmTitle(row) }}</div>
+                      <div class="text-[11px] text-slate-500 font-mono truncate" :title="row.rel">{{ row.name }}</div>
+                      <div class="text-[11px] text-slate-400 truncate mt-0.5">{{ prepFilmSub(row) }}<template v-if="prepBitrateText(row)"> · <span :title="prepBitrateTip(row)" data-prep-bitrate>{{ prepBitrateText(row) }}</span></template><template v-if="(row.jobs || []).length > 1"> · {{ t('prep_jobs_n', row.jobs.length) }}</template></div>
+                    </td>
+                    <td class="p-2 whitespace-nowrap">
+                      <template v-if="prepMain(row)">
+                        <div class="flex flex-wrap items-center gap-1">
+                          <span class="font-mono font-bold text-slate-100">{{ prepFmtDur(prepMain(row).duration) }}</span>
+                          <span v-if="prepMain(row).res" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).res }}</span>
+                          <span v-if="prepMain(row).hdr" class="bg-violet-950/70 border border-violet-500/70 text-violet-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).hdr }}</span>
+                          <span v-if="prepMain(row).interlaced" :title="t('prep_warn_interlaced_tip')" class="bg-amber-950/70 border border-amber-500/70 text-amber-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ t('prep_warn_interlaced') }}</span>
+                        </div>
+                        <div v-if="row.info && row.info.disc && row.info.disc !== 'file'" class="text-[11px] text-slate-500 mt-0.5" :title="prepTitlesTip(row)">{{ t('prep_disc_titles', prepMain(row).hb || '?', row.info.titles_long || row.info.titles || 0) }}</div>
+                      </template>
+                      <span v-else class="text-slate-600">—</span>
+                    </td>
+                    <!-- jediná úloha: výsledek přímo v řádku; víc úloh: pod filmem; bez úlohy: stopy zdroje šedě -->
+                    <template v-if="(row.jobs || []).length === 1">
+                      <td class="p-2 max-w-[230px]">
+                        <div v-for="a in prepAudioOut(row.jobs[0])" :key="a.k" :class="a.warn ? 'text-amber-300 font-bold' : 'text-slate-200'" class="font-mono text-[11px] whitespace-nowrap truncate" :title="a.text">{{ a.warn ? '⚠ ' : '' }}{{ a.text }}</div>
+                      </td>
+                      <td class="p-2 max-w-[170px] text-[11px] text-slate-300">{{ prepSubsOut(row.jobs[0]) }}</td>
+                      <td class="p-2 whitespace-nowrap">
+                        <span v-if="row.jobs[0].preset_key" class="bg-slate-900 border border-slate-500 text-slate-100 text-[11px] font-bold px-1.5 py-0.5 rounded" data-prep-preset>{{ row.jobs[0].preset }}</span>
+                        <span v-else class="bg-amber-950/60 border border-amber-500/80 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded">{{ t('prep_preset_pick') }}</span>
+                        <div v-if="row.jobs[0].preset_key && prepPresetWhy(row.jobs[0]).text" :class="prepPresetWhy(row.jobs[0]).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(row.jobs[0]).text }}</div>
+                      </td>
+                      <td class="p-2 max-w-[200px] font-mono text-[11px] text-slate-200 truncate" :title="row.jobs[0].out" data-prep-out>{{ row.jobs[0].out }}</td>
+                    </template>
+                    <template v-else-if="(row.jobs || []).length > 1">
+                      <td class="p-2 text-[11px] text-slate-500" colspan="4">↳ {{ t('prep_jobs_below') }}</td>
+                    </template>
+                    <template v-else>
+                      <td class="p-2">
+                        <div class="flex flex-wrap gap-1 max-w-[230px] opacity-70">
+                          <span v-for="(a, i) in prepAudioChips(row)" :key="'a' + i" :title="a.tip" class="bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono px-1.5 py-0.5 rounded whitespace-nowrap">{{ a.label }}</span>
+                        </div>
+                      </td>
+                      <td class="p-2">
+                        <div class="flex flex-wrap gap-1 max-w-[170px] opacity-70">
+                          <span v-for="(s, i) in prepSubChips(row)" :key="'s' + i" :title="s.tip" class="bg-slate-900 border border-slate-700 text-slate-400 text-[10px] font-mono px-1.5 py-0.5 rounded whitespace-nowrap">{{ s.label }}</span>
+                        </div>
+                      </td>
+                      <td class="p-2 text-slate-600">—</td>
+                      <td class="p-2 max-w-[200px] font-mono text-[11px] text-slate-400 truncate" :title="row.state && row.state.done_name">{{ (row.state && row.state.k === 'done' && row.state.done_name) || '—' }}</td>
+                    </template>
+                    <td class="p-2 min-w-[150px]">
+                      <span :class="prepState(row).cls" class="text-[11px] font-bold px-2 py-0.5 rounded border inline-flex items-center gap-1 whitespace-nowrap" :data-prep-state="prepState(row).k">{{ prepState(row).label }}</span>
+                      <div v-if="prepLive(row)" class="mt-1.5 space-y-1">
+                        <div class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
+                        <div class="text-[10px] text-slate-400 font-mono">{{ prepLiveText(row) }}</div>
+                      </div>
+                      <div v-for="ln in prepStateLines(row)" :key="ln.k" :class="ln.cls" class="text-[11px] mt-1 break-words">{{ ln.text }}</div>
+                      <div v-for="w in prepWarnings(row)" :key="w.k" :title="w.tip" class="text-[11px] text-amber-300 mt-1">⚠ {{ w.label }}</div>
+                    </td>
+                    <td class="p-2 pr-3 text-right whitespace-nowrap" @click.stop>
+                      <div class="inline-flex flex-wrap justify-end gap-1.5">
+                        <button v-if="prepState(row).k === 'ready' && (row.jobs || []).length === 1" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" class="bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-black px-2.5 py-1.5 rounded-lg cursor-pointer disabled:opacity-40" data-prep-queue>{{ t('prep_act_queue') }}</button>
+                        <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length === 1" type="button" @click="edOpenDraft(row, { draft: row.jobs[0].draft })"
+                                :class="prepState(row).k === 'review' ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400' : 'bg-slate-800 hover:bg-slate-700 text-sky-200 border-slate-600'"
+                                class="border text-[11px] font-black px-2.5 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5" data-prep-job>
+                          <span class="ico-box" v-html="ico('pencil', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_edit') }}</span>
+                        </button>
+                        <button v-if="(row.jobs || []).length > 1 && prepState(row).k !== 'queued'" type="button" @click="prepToggleJobs(row)" class="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer">{{ prepJobsOpen(row) ? '▾' : '▸' }}</button>
+                        <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" class="bg-slate-800 hover:bg-slate-700 border border-sky-700 text-sky-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5">
+                          <span class="ico-box" v-html="ico('list', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_in_queue') }}</span>
+                        </button>
+                        <button v-if="prepState(row).k === 'done'" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" class="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-slate-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer disabled:opacity-40" data-prep-again>{{ t('prep_act_again') }}</button>
+                        <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)"
+                                :class="prepConfirmRow === row.id ? 'bg-rose-600 text-white border-rose-400 hb-sync-pulse' : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'"
+                                class="border text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer" data-prep-remove-one>{{ prepConfirmRow === row.id ? t('confirm_click_again') : t('prep_act_remove') }}</button>
+                        <button v-if="prepState(row).k === 'error'" type="button" @click="prepRescan([row.id])" class="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5">
+                          <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('prep_rescan_btn') }}</span>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                  <!-- úlohy filmu (víc úloh: hlavní úloha, verze 1080p …) -->
+                  <template v-if="(row.jobs || []).length > 1 && prepJobsOpen(row)">
+                    <tr v-for="j in row.jobs" :key="'j' + j.draft" class="align-top bg-slate-950/30" :data-prep-subjob="j.draft">
+                      <td class="p-2 pl-3"></td>
+                      <td class="p-2 pl-6 border-l-2 border-sky-800/70">
+                        <div class="font-bold text-slate-200 text-[12px]">{{ prepJobLabel(row, j) }}</div>
+                        <div v-if="j.variant === '1080p'" class="text-[11px] text-slate-500">{{ t('prep_job_1080p_sub') }}</div>
+                      </td>
+                      <td class="p-2"><span v-if="j.res" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ j.res }}</span></td>
+                      <td class="p-2 max-w-[230px]">
+                        <div v-for="a in prepAudioOut(j)" :key="a.k" :class="a.warn ? 'text-amber-300 font-bold' : 'text-slate-200'" class="font-mono text-[11px] whitespace-nowrap truncate" :title="a.text">{{ a.warn ? '⚠ ' : '' }}{{ a.text }}</div>
+                      </td>
+                      <td class="p-2 max-w-[170px] text-[11px] text-slate-300">{{ prepSubsOut(j) }}</td>
+                      <td class="p-2 whitespace-nowrap">
+                        <span v-if="j.preset_key" class="bg-slate-900 border border-slate-500 text-slate-100 text-[11px] font-bold px-1.5 py-0.5 rounded">{{ j.preset }}</span>
+                        <span v-else class="bg-amber-950/60 border border-amber-500/80 text-amber-200 text-[11px] font-bold px-1.5 py-0.5 rounded">{{ t('prep_preset_pick') }}</span>
+                        <div v-if="j.preset_key && prepPresetWhy(j).text" :class="prepPresetWhy(j).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(j).text }}</div>
+                      </td>
+                      <td class="p-2 max-w-[200px] font-mono text-[11px] text-slate-200 truncate" :title="j.out">{{ j.out }}</td>
+                      <td class="p-2">
+                        <span :class="prepJobState(j).cls" class="text-[11px] font-bold px-2 py-0.5 rounded border whitespace-nowrap">{{ prepJobState(j).label }}</span>
+                        <div v-for="r in j.reasons" :key="'jr' + r.code" class="text-[11px] text-amber-300 mt-1">{{ prepReasonText(r) }}</div>
+                        <div v-if="j.manual" class="text-[11px] text-sky-300/80 mt-1">{{ t('prep_state_manual') }}</div>
+                      </td>
+                      <td class="p-2 pr-3 text-right whitespace-nowrap">
+                        <div class="inline-flex gap-1.5">
+                          <button v-if="j.k === 'ready'" type="button" @click="prepQueueDrafts([j.draft])" :disabled="Boolean(prepBulkBusy)" class="bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-black px-2.5 py-1.5 rounded-lg cursor-pointer disabled:opacity-40">{{ t('prep_act_queue') }}</button>
+                          <button type="button" @click="edOpenDraft(row, { draft: j.draft })" :class="j.k === 'review' ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400' : 'bg-slate-800 hover:bg-slate-700 text-sky-200 border-slate-600'" class="border text-[11px] font-black px-2.5 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5">
+                            <span class="ico-box" v-html="ico('pencil', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_edit') }}</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
                   </template>
-                  <span v-else class="text-slate-600">—</span>
-                </td>
-                <td class="p-2.5">
-                  <div class="flex flex-wrap gap-1 max-w-[280px]">
-                    <span v-for="(a, i) in prepAudioChips(row)" :key="'a' + i" :title="a.tip" class="bg-slate-900 border border-slate-700 text-slate-200 text-[10px] font-mono px-1.5 py-0.5 rounded whitespace-nowrap">{{ a.label }}</span>
-                  </div>
-                </td>
-                <td class="p-2.5">
-                  <div class="flex flex-wrap gap-1 max-w-[200px]">
-                    <span v-for="(s, i) in prepSubChips(row)" :key="'s' + i" :title="s.tip" class="bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono px-1.5 py-0.5 rounded whitespace-nowrap">{{ s.label }}</span>
-                  </div>
-                </td>
-                <td class="p-2.5 min-w-[160px]">
-                  <span :class="prepStatusCls(row)" class="text-[11px] font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-1 whitespace-nowrap">{{ prepStatusLabel(row) }}</span>
-                  <div v-if="prepLive(row)" class="mt-1.5 space-y-1">
-                    <div class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
-                    <div class="text-[10px] text-slate-400 font-mono">{{ prepLiveText(row) }}</div>
-                  </div>
-                  <div v-else-if="row.status === 'error'" class="text-[11px] text-rose-300 mt-1 break-words">{{ prepErrText(row) }}</div>
-                  <div v-else-if="row.status === 'ready'" class="text-[11px] text-slate-500 font-mono mt-1" :title="prepTimingTip(row)">{{ prepTimingShort(row) }}</div>
-                  <div v-for="w in prepWarnings(row)" :key="w.k" :title="w.tip" class="text-[11px] text-amber-300 mt-1">⚠ {{ w.label }}</div>
-                </td>
-                <td class="p-2.5 whitespace-nowrap" @click.stop>
-                  <button v-if="row.status === 'ready'" type="button" @click="edOpenDraft(row)"
-                          :class="(prepDraftOf(row) && prepDraftOf(row).draft) ? 'bg-amber-950/60 hover:bg-amber-900/70 border-amber-600 text-amber-200' : 'bg-sky-950/60 hover:bg-sky-900/70 border-sky-600 text-sky-200'"
-                          class="border text-[11px] font-bold px-2.5 py-1 rounded-lg cursor-pointer inline-flex items-center gap-1.5" data-prep-job>
-                    <span class="ico-box" v-html="ico((prepDraftOf(row) && prepDraftOf(row).draft) ? 'pencil' : 'plus', 'w-3.5 h-3.5')"></span>
-                    <span>{{ (prepDraftOf(row) && prepDraftOf(row).draft) ? t('prep_job_continue') : t('prep_job_create') }}</span>
-                  </button>
-                  <div v-if="prepDraftOf(row) && prepDraftOf(row).queued" class="text-[11px] text-emerald-300 mt-1">{{ t('prep_job_queued_n', prepDraftOf(row).queued) }}</div>
-                </td>
-              </tr>
+                </template>
+              </template>
             </tbody>
           </table>
         </div>
 
         <!-- karty (mobil) -->
-        <div v-if="prep.items.length && isMobileSettings" class="space-y-2">
-          <div v-for="row in prep.items" :key="'pm' + row.id" @click="prepOpenDetail(row)" :class="prepSel.includes(row.id) ? 'border-sky-600' : ''" class="hb-card p-3 space-y-1.5 cursor-pointer">
-            <div class="flex items-start gap-2">
-              <input type="checkbox" @click.stop :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
-              <div class="min-w-0 flex-1">
-                <div class="font-bold text-slate-100 text-sm truncate">{{ row.name }}</div>
-                <div class="text-[11px] text-slate-500 font-mono truncate">{{ prepParentPath(row) }}</div>
+        <div v-if="prepView.length && isMobileSettings" class="space-y-2" data-prep-cards>
+          <template v-for="e in prepView" :key="'m' + e.key">
+            <div v-if="e.type === 'series'" class="hb-card p-3 space-y-1.5 border-teal-800/70" :data-prep-series="e.show + '|' + (e.season == null ? '' : e.season)">
+              <div class="flex items-start gap-2">
+                <input type="checkbox" :checked="prepSeriesSel(e)" @change="prepSeriesToggleSel(e, $event.target.checked)" :aria-label="e.show" class="mt-1 accent-sky-500 cursor-pointer">
+                <div class="min-w-0 flex-1">
+                  <div class="font-bold text-slate-50 text-sm truncate">{{ e.show }}<template v-if="e.season != null"> · {{ t('prep_series_season', e.season) }}</template></div>
+                  <div class="text-[11px] text-slate-400">{{ t('prep_series_eps', e.rows.length) }}</div>
+                </div>
+                <span :class="prepSeriesSummary(e).cls" class="text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0">{{ prepSeriesSummary(e).label }}</span>
               </div>
-              <span :class="prepStatusCls(row)" class="text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0">{{ prepStatusLabel(row) }}</span>
+              <div class="flex items-center gap-2">
+                <select name="prep_series_preset_m" :aria-label="t('prep_series_preset')" :value="prepSeriesPresetKey(e)" @change="prepSeriesPresetChange(e, $event, false)" class="hb-field font-bold flex-1 min-w-0">
+                  <option value="">{{ t('prep_series_preset') }}</option>
+                  <optgroup v-for="g in edPresetGroups" :key="'msg' + g.label" :label="g.label">
+                    <option v-for="p in g.items" :key="'msp' + p.key" :value="p.key">{{ p.name }}</option>
+                  </optgroup>
+                </select>
+                <button type="button" @click="prepToggleSeries(e)" class="bg-slate-900 border border-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer whitespace-nowrap">{{ prepOpenSeries[e.key] ? '▾' : '▸' }} {{ t('prep_series_episodes') }}</button>
+              </div>
             </div>
-            <div class="flex flex-wrap items-center gap-1 text-[11px]">
-              <span :class="prepKindCls(row)" class="font-bold px-1.5 py-0.5 rounded border">{{ prepKindLabel(row) }}</span>
-              <template v-if="prepMain(row)">
-                <span class="font-mono font-bold text-slate-200">{{ prepFmtDur(prepMain(row).duration) }}</span>
-                <span v-if="prepMain(row).res" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).res }}</span>
-                <span v-if="prepMain(row).hdr" class="bg-violet-950/70 border border-violet-500/70 text-violet-200 font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).hdr }}</span>
-              </template>
-              <span v-if="row.size" class="text-slate-500 font-mono">{{ prepFmtSize(row.size) }}<template v-if="prepBitrateText(row)"> · {{ prepBitrateText(row) }}</template></span>
-              <span v-if="row.info && row.info.titles" class="text-slate-500 font-mono">{{ t('prep_col_titles') }}: {{ prepTitlesText(row) }}</span>
-              <span v-for="m in prepMarks(row)" :key="m.k" :class="m.cls" class="text-[10px] font-bold px-1.5 py-0.5 rounded border">{{ m.label }}</span>
+            <div v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'pm' + row.id" @click="prepOpenDetail(row)" :data-prep-card="row.id"
+                 :class="[prepSel.includes(row.id) ? 'border-sky-600' : '', prepRowDim(row) ? 'opacity-70' : '', e.type === 'series' ? 'ml-3' : '']" class="hb-card p-3 space-y-1.5 cursor-pointer">
+              <div class="flex items-start gap-2">
+                <input type="checkbox" @click.stop :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
+                <div class="min-w-0 flex-1">
+                  <div class="font-bold text-slate-50 text-sm truncate">{{ prepFilmTitle(row) }}</div>
+                  <div class="text-[11px] text-slate-500 font-mono truncate">{{ row.name }}</div>
+                </div>
+                <span :class="prepState(row).cls" class="text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0">{{ prepState(row).label }}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1 text-[11px]">
+                <span :class="prepKindCls(row)" class="font-bold px-1.5 py-0.5 rounded border">{{ prepKindLabel(row) }}</span>
+                <template v-if="prepMain(row)">
+                  <span class="font-mono font-bold text-slate-200">{{ prepFmtDur(prepMain(row).duration) }}</span>
+                  <span v-if="prepMain(row).res" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).res }}</span>
+                  <span v-if="prepMain(row).hdr" class="bg-violet-950/70 border border-violet-500/70 text-violet-200 font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).hdr }}</span>
+                </template>
+                <span v-if="row.size" class="text-slate-500 font-mono">{{ prepFmtSize(row.size) }}</span>
+              </div>
+              <div v-for="j in (row.jobs || [])" :key="'mj' + j.draft" class="text-[11px] text-slate-300 border-l-2 border-sky-800/70 pl-2">
+                <div><span class="font-bold text-slate-100">{{ j.preset_key ? j.preset : t('prep_preset_pick') }}</span> · <span class="font-mono">{{ j.out }}</span></div>
+                <div v-if="(row.jobs || []).length > 1" class="text-slate-500">{{ prepJobLabel(row, j) }} – {{ prepJobState(j).label }}</div>
+              </div>
+              <div v-if="prepLive(row)" class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
+              <div v-for="ln in prepStateLines(row)" :key="'ml' + ln.k" :class="ln.cls" class="text-[11px] break-words">{{ ln.text }}</div>
+              <div class="flex flex-wrap items-center gap-2 pt-1" @click.stop>
+                <button v-if="prepState(row).k === 'ready'" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" class="bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-black px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-40">{{ t('prep_act_queue') }}</button>
+                <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length" type="button" @click="edOpenDraft(row, { draft: row.jobs[0].draft })"
+                        :class="prepState(row).k === 'review' ? 'bg-amber-600 text-white border-amber-400' : 'bg-slate-800 text-sky-200 border-slate-600'" class="border text-[11px] font-black px-3 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5">
+                  <span class="ico-box" v-html="ico('pencil', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_edit') }}</span>
+                </button>
+                <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" class="bg-slate-800 border border-sky-700 text-sky-200 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer">{{ t('prep_act_in_queue') }}</button>
+                <button v-if="prepState(row).k === 'done'" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" class="bg-slate-900 border border-slate-700 text-slate-400 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-40">{{ t('prep_act_again') }}</button>
+                <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)"
+                        :class="prepConfirmRow === row.id ? 'bg-rose-600 text-white border-rose-400' : 'bg-slate-900 border-slate-700 text-slate-300'" class="border text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer">{{ prepConfirmRow === row.id ? t('confirm_click_again') : t('prep_act_remove') }}</button>
+                <button v-if="prepState(row).k === 'error'" type="button" @click="prepRescan([row.id])" class="bg-slate-900 border border-slate-700 text-sky-300 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer">{{ t('prep_rescan_btn') }}</button>
+              </div>
             </div>
-            <div v-if="prepAudioChips(row).length" class="flex flex-wrap gap-1">
-              <span v-for="(a, i) in prepAudioChips(row)" :key="'ma' + i" class="bg-slate-900 border border-slate-700 text-slate-200 text-[10px] font-mono px-1.5 py-0.5 rounded">{{ a.label }}</span>
-            </div>
-            <div v-if="prepLive(row)" class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
-            <div v-if="row.status === 'error'" class="text-[11px] text-rose-300 break-words">{{ prepErrText(row) }}</div>
-            <div v-if="row.status === 'ready'" class="flex items-center gap-2 pt-1" @click.stop>
-              <button type="button" @click="edOpenDraft(row)" class="bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-black px-3 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5">
-                <span class="ico-box" v-html="ico((prepDraftOf(row) && prepDraftOf(row).draft) ? 'pencil' : 'plus', 'w-3.5 h-3.5')"></span>
-                <span>{{ (prepDraftOf(row) && prepDraftOf(row).draft) ? t('prep_job_continue') : t('prep_job_create') }}</span>
-              </button>
-              <span v-if="prepDraftOf(row) && prepDraftOf(row).queued" class="text-[11px] text-emerald-300">{{ t('prep_job_queued_n', prepDraftOf(row).queued) }}</span>
-            </div>
-          </div>
+          </template>
         </div>
       </section>
 
@@ -2620,28 +2794,8 @@ Core UI Architecture:
               </div>
             </div>
 
-            <!-- Nové úlohy (2.16.0-dev.3): výchozí preset pro filmy a prokládaný zdroj (totéž je v okně Presety) -->
-            <div class="pt-4 border-t border-slate-800 space-y-3" data-set-prep>
-              <div class="text-sm font-bold text-slate-100 flex items-center gap-2 flex-wrap"><span class="ico-box text-sky-400" v-html="ico('film', 'w-4 h-4')"></span><span>{{ t('set_prep_title') }}</span><span class="hb-beta">BETA</span></div>
-              <div>
-                <div class="text-xs font-bold text-slate-200">{{ t('pp_default_title') }}</div>
-                <select name="set_prep_default_preset" :aria-label="t('pp_default_title')" v-model="ppDefaultSel" class="w-full hb-field font-bold mt-1">
-                  <option value="auto">{{ t('pp_default_auto') }}</option>
-                  <option value="manual">{{ t('pp_default_manual') }}</option>
-                  <optgroup v-for="g in edPresetGroups" :key="'sg' + g.label" :label="g.label">
-                    <option v-for="p in g.items" :key="'sp' + p.key" :value="p.key">{{ p.name }}</option>
-                  </optgroup>
-                </select>
-                <div class="text-xs text-slate-400 mt-1">{{ t('pp_default_tip') }}</div>
-              </div>
-              <button type="button" role="switch" :aria-checked="presets.interlaceAuto" @click="ppSetInterlace(!presets.interlaceAuto)" class="w-full text-left flex items-start gap-3 cursor-pointer">
-                <div :class="presets.interlaceAuto ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="presets.interlaceAuto ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
-                <div>
-                  <div class="text-sm font-bold text-slate-100">{{ t('pp_interlace_title') }}</div>
-                  <div class="text-xs text-slate-400 mt-0.5">{{ t('pp_interlace_desc') }}</div>
-                </div>
-              </button>
-            </div>
+            <!-- Nové úlohy (výchozí preset, prokládání, pravidla stop, názvy…) mají od 2.16.0-dev.4 vlastní sekci Nastavení -->
+            <button type="button" @click="setSettingsSection('prep')" class="w-full text-left text-xs text-sky-300 hover:text-sky-200 font-bold cursor-pointer" data-set-prep-link>{{ t('set_prep_moved') }} ›</button>
 
             <!-- Kodéry grafiky (2.14): předvolby HandBrake → Preferences → Video, které se do exportované fronty neukládají -->
             <div class="pt-4 border-t border-slate-800 space-y-3">
@@ -2689,6 +2843,168 @@ Core UI Architecture:
               <div v-if="state.settings.ineffective_action !== 'none'" class="bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-[11px] font-mono text-slate-400">
                 {{ t('set_ineff_example_lbl') }} <span class="text-amber-300">{{ ineffectiveExamplePath }}</span>
               </div>
+            </div>
+          </div>
+
+          <!-- SEKCE: NOVÉ ÚLOHY (2.16.0-dev.4) – jedno místo pro výchozí volby dávky: výchozí preset, prokládání, skeny,
+               pravidla stop, verze 1080p, pojmenování výstupu, úklid seznamu (v záložce Nové úlohy vede tlačítko ⚙) -->
+          <div v-if="state.settingsSection === 'prep'" class="hb-card p-5 space-y-5" data-set-prep>
+            <div class="border-b border-slate-800 pb-3">
+              <h2 class="text-lg font-bold text-white flex items-center gap-2">
+                <span class="ico-box text-sky-400" v-html="ico('film', 'w-5 h-5')"></span>
+                <span>{{ t('set_prep_title') }}</span><span class="hb-beta">BETA</span>
+              </h2>
+              <div class="text-xs text-slate-400 mt-1">{{ t('set_prep_desc') }}</div>
+            </div>
+
+            <!-- výchozí preset pro filmy -->
+            <div>
+              <div class="text-sm font-bold text-slate-100">{{ t('pp_default_title') }}</div>
+              <select name="set_prep_default_preset" :aria-label="t('pp_default_title')" v-model="ppDefaultSel" class="w-full hb-field font-bold mt-1">
+                <option value="auto">{{ t('pp_default_auto') }}</option>
+                <option value="manual">{{ t('pp_default_manual') }}</option>
+                <optgroup v-for="g in edPresetGroups" :key="'sg' + g.label" :label="g.label">
+                  <option v-for="p in g.items" :key="'sp' + p.key" :value="p.key">{{ p.name }}</option>
+                </optgroup>
+              </select>
+              <div class="text-xs text-slate-400 mt-1">{{ t('pp_default_tip') }}</div>
+            </div>
+
+            <!-- prokládaný zdroj -->
+            <button type="button" role="switch" :aria-checked="state.settings.prep_interlace_auto !== false" @click="ppSetInterlace(state.settings.prep_interlace_auto === false)" class="w-full text-left flex items-start gap-3 cursor-pointer" data-set-prep-interlace>
+              <div :class="state.settings.prep_interlace_auto !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="state.settings.prep_interlace_auto !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('pp_interlace_title') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('pp_interlace_desc') }}</div>
+              </div>
+            </button>
+
+            <!-- skenů najednou -->
+            <div class="flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('prep_parallel_lbl') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('prep_parallel_tip') }}</div>
+              </div>
+              <select name="set_prep_parallel" :aria-label="t('prep_parallel_lbl')" :value="state.settings.prep_scan_parallel || 1" @change="prepSetParallel($event.target.value)" class="hb-field font-bold w-24" data-set-prep-parallel>
+                <option :value="1">1</option><option :value="2">2</option>
+              </select>
+            </div>
+
+            <!-- pravidla stop -->
+            <div class="pt-4 border-t border-slate-800 space-y-3" data-set-prep-rules>
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('set_prep_rules_title') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_prep_rules_desc') }}</div>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button v-for="sc in ['hbc_user', 'all', 'off']" :key="'rsc' + sc" type="button" @click="setPrepRule('scope', sc)"
+                        :class="prepRules.scope === sc ? 'border-emerald-500 bg-emerald-500/10 text-emerald-200' : 'border-slate-700 bg-slate-900/60 text-slate-300 hover:border-slate-500'"
+                        class="text-left border rounded-lg px-3 py-2 transition cursor-pointer" :data-set-prep-scope="sc">
+                  <div class="text-xs font-bold">{{ t('set_prep_scope_' + sc) }}</div>
+                  <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_scope_' + sc + '_desc') }}</div>
+                </button>
+              </div>
+              <template v-if="prepRules.scope !== 'off'">
+                <div>
+                  <div class="text-xs font-bold text-slate-200">{{ t('set_prep_langs_title') }}</div>
+                  <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_langs_desc') }}</div>
+                  <div class="flex flex-wrap items-center gap-1.5 mt-1.5" data-set-prep-langs>
+                    <span v-for="(lc, i) in prepRules.langs" :key="'pl' + lc" class="bg-slate-900 border border-slate-600 text-slate-100 rounded-lg pl-2 pr-1 py-1 flex items-center gap-1 text-xs font-bold">
+                      <span class="text-slate-500 font-mono">{{ i + 1 }}.</span><span>{{ prepLangLabel(lc) }}</span>
+                      <button type="button" @click="prepRuleLangMove(i, -1)" :disabled="i === 0" :aria-label="t('set_prep_lang_up')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↑</button>
+                      <button type="button" @click="prepRuleLangMove(i, 1)" :disabled="i === prepRules.langs.length - 1" :aria-label="t('set_prep_lang_down')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↓</button>
+                      <button type="button" @click="prepRuleLangRemove(i)" :aria-label="t('set_prep_lang_remove')" class="text-slate-400 hover:text-rose-300 px-1 cursor-pointer">✕</button>
+                    </span>
+                    <select name="set_prep_lang_add" :aria-label="t('set_prep_lang_add')" @change="prepRuleLangAdd($event)" class="hb-field font-bold">
+                      <option value="">+ {{ t('set_prep_lang_add') }}</option>
+                      <option v-for="lc in prepLangChoices" :key="'pla' + lc" :value="lc">{{ prepLangLabel(lc) }}</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <label class="block">
+                    <span class="text-xs font-bold text-slate-200">{{ t('set_prep_others_title') }}</span>
+                    <select name="set_prep_others" :value="prepRules.others" @change="setPrepRule('others', $event.target.value)" class="w-full hb-field font-bold mt-1">
+                      <option value="drop">{{ t('set_prep_others_drop') }}</option>
+                      <option value="keep">{{ t('set_prep_others_keep') }}</option>
+                    </select>
+                  </label>
+                  <label class="block">
+                    <span class="text-xs font-bold text-slate-200">{{ t('set_prep_comm_title') }}</span>
+                    <select name="set_prep_commentary" :value="prepRules.commentary" @change="setPrepRule('commentary', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-commentary>
+                      <option value="drop">{{ t('set_prep_comm_drop') }}</option>
+                      <option value="keep">{{ t('set_prep_comm_keep') }}</option>
+                    </select>
+                    <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_comm_desc') }}</span>
+                  </label>
+                  <label class="block">
+                    <span class="text-xs font-bold text-slate-200">{{ t('set_prep_ac3_title') }}</span>
+                    <select name="set_prep_ac3" :value="prepRules.ac3" @change="setPrepRule('ac3', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-ac3>
+                      <option value="off">{{ t('set_prep_ac3_off') }}</option>
+                      <option value="448">{{ t('set_prep_ac3_n', 448) }}</option>
+                      <option value="640">{{ t('set_prep_ac3_n', 640) }}</option>
+                    </select>
+                    <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_ac3_desc') }}</span>
+                  </label>
+                  <button type="button" role="switch" :aria-checked="prepRules.sub_order !== false" @click="setPrepRule('sub_order', prepRules.sub_order === false)" class="text-left flex items-start gap-3 cursor-pointer">
+                    <div :class="prepRules.sub_order !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="prepRules.sub_order !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                    <div>
+                      <div class="text-xs font-bold text-slate-200">{{ t('set_prep_suborder_title') }}</div>
+                      <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_suborder_desc') }}</div>
+                    </div>
+                  </button>
+                </div>
+              </template>
+            </div>
+
+            <!-- verze 1080p u 4K -->
+            <div class="pt-4 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('set_prep_1080_title') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_prep_1080_desc') }}</div>
+              </div>
+              <select name="set_prep_1080" :value="state.settings.prep_add_1080p || 'never'" @change="setPrepSetting('prep_add_1080p', $event.target.value)" class="hb-field font-bold sm:w-56" data-set-prep-1080>
+                <option value="never">{{ t('set_prep_1080_never') }}</option>
+                <option value="always">{{ t('set_prep_1080_always') }}</option>
+              </select>
+            </div>
+
+            <!-- pojmenování výstupu -->
+            <div class="pt-4 border-t border-slate-800 space-y-2" data-set-prep-naming>
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('set_prep_naming_title') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_prep_naming_desc') }}</div>
+              </div>
+              <select name="set_prep_naming_profile" :value="prepNaming.profile" @change="setPrepNaming('profile', $event.target.value)" class="w-full hb-field font-bold" data-set-prep-naming-profile>
+                <option v-for="pf in ['off', 'plex', 'jellyfin', 'emby', 'kodi', 'custom']" :key="'npf' + pf" :value="pf">{{ t('set_prep_naming_' + pf) }}</option>
+              </select>
+              <div v-if="prepNaming.profile === 'custom'">
+                <input type="text" name="set_prep_naming_template" :aria-label="t('set_prep_naming_tpl')" :value="prepNaming.template" @change="setPrepNaming('template', $event.target.value)" spellcheck="false" class="w-full hb-field font-mono" data-set-prep-naming-tpl>
+                <div class="text-[11px] text-slate-400 mt-1">{{ t('set_prep_naming_tokens') }}</div>
+              </div>
+              <div class="hb-well p-2.5 space-y-1 text-[11px] font-mono" data-set-prep-naming-preview>
+                <div class="text-slate-500 font-sans font-bold">{{ t('set_prep_naming_preview') }}</div>
+                <div v-for="(x, i) in prepNamingPreview" :key="'nprev' + i" class="break-all">
+                  <span class="text-slate-500">{{ x.src }}</span> → <span class="text-emerald-300">{{ x.out }}</span>
+                  <span class="text-slate-500"> · 1080p: </span><span class="text-sky-300">{{ x.out_1080p }}</span>
+                </div>
+                <div v-if="!prepNamingPreview.length" class="text-slate-500">…</div>
+              </div>
+            </div>
+
+            <!-- automatický úklid seznamu -->
+            <div class="pt-4 border-t border-slate-800 space-y-2" data-set-prep-clean>
+              <button type="button" role="switch" :aria-checked="state.settings.prep_auto_clean !== false" @click="setPrepSetting('prep_auto_clean', state.settings.prep_auto_clean === false)" class="w-full text-left flex items-start gap-3 cursor-pointer">
+                <div :class="state.settings.prep_auto_clean !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="state.settings.prep_auto_clean !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                <div>
+                  <div class="text-sm font-bold text-slate-100">{{ t('set_prep_clean_title') }}</div>
+                  <div class="text-xs text-slate-400 mt-0.5">{{ t('set_prep_clean_desc', state.settings.prep_auto_clean_days || 7) }}</div>
+                </div>
+              </button>
+              <label v-if="state.settings.prep_auto_clean !== false" class="flex items-center gap-2 pl-0 sm:pl-14 text-xs text-slate-300">
+                <span>{{ t('set_prep_clean_days') }}</span>
+                <input type="number" name="set_prep_clean_days" min="1" max="365" :value="state.settings.prep_auto_clean_days || 7" @change="setPrepSetting('prep_auto_clean_days', Number($event.target.value) || 7)" class="hb-field font-bold w-20" data-set-prep-clean-days>
+              </label>
             </div>
           </div>
 
@@ -3355,7 +3671,7 @@ Core UI Architecture:
     <!-- POSTRANNÍ PANEL WORKERŮ (PEVNÁ STABILNÍ ŠÍŘKA BEZ POSKAKOVÁNÍ) -->
     <aside v-if="effectiveWorkersView === 'sidebar'" :class="sidebarSide === 'left' ? 'xl:order-first' : 'xl:order-last'" class="hidden xl:block w-64 px-3.5 py-3.5 shrink-0 sticky top-[154px] hb-card space-y-2.5">
       <div class="flex items-center justify-between gap-3 border-b border-slate-800 pb-2">
-        <span class="text-xs font-bold uppercase text-slate-300 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" :class="onlineWorkers.length > 0 ? 'bg-emerald-400 hb-sync-pulse' : 'bg-rose-500'"></span><span>Online ({{ onlineWorkers.length }})</span></span>
+        <span class="text-xs font-bold uppercase text-slate-300 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" :class="onlineWorkers.length > 0 ? 'bg-emerald-400 hb-sync-pulse' : (logoWorkersConnecting ? 'bg-sky-400 hb-sync-pulse' : 'bg-rose-500')"></span><span>Online ({{ onlineWorkers.length }})</span></span>
         <div class="flex items-center gap-2">
           <button @click="setSidebarSide(sidebarSide === 'left' ? 'right' : 'left')" :title="t('workers_pos_sidebar')" class="text-xs text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 px-1.5 py-0.5 rounded font-mono cursor-pointer transition">⇄</button>
         </div>
@@ -3377,6 +3693,9 @@ Core UI Architecture:
             {{ formatWorkerBubbleRam(w) }}
           </div>
         </button>
+      </div>
+      <div v-else-if="logoWorkersConnecting" class="bg-sky-950/90 border border-sky-800 text-sky-200 text-xs font-bold px-3 py-2 rounded-2xl flex items-center justify-center gap-2 whitespace-nowrap">
+        <span class="w-2 h-2 rounded-full bg-sky-400 hb-sync-pulse shrink-0"></span><span>{{ t('wk_connecting_pill') }}</span>
       </div>
       <div v-else class="bg-rose-950/90 border border-rose-800 text-rose-200 text-xs font-bold px-3 py-2 rounded-2xl flex items-center justify-center gap-2 whitespace-nowrap">
         <span class="w-2 h-2 rounded-full bg-rose-500 shrink-0"></span><span>{{ t('no_worker_online') }}</span>
@@ -4554,7 +4873,8 @@ Core UI Architecture:
         <div class="min-w-0">
           <div class="flex items-center gap-2 flex-wrap">
             <span class="ico-box text-sky-400" v-html="ico(ed.mode === 'job' ? 'pencil' : 'film', 'w-5 h-5')"></span>
-            <h3 class="text-base font-bold text-white truncate max-w-[60vw]">{{ ed.mode === 'job' ? t('ed_head_job', ed.id) : t('ed_head_new') }}</h3>
+            <span :class="ed.mode === 'job' ? 'bg-emerald-950/60 border-emerald-600/70 text-emerald-200' : 'bg-sky-950/60 border-sky-600/70 text-sky-200'" class="border text-[10px] font-black uppercase tracking-wide px-1.5 py-0.5 rounded">{{ ed.mode === 'job' ? t('ed_head_job', ed.id) : t('ed_head_new') }}</span>
+            <h3 class="text-base font-bold text-white truncate max-w-[55vw]">{{ (ed.outName || '') + ((ed.m && ed.m.out_ext) || '') }}</h3>
             <span class="bg-amber-400/15 text-amber-300 border border-amber-500/60 text-[10px] font-black px-1.5 py-0.5 rounded">BETA</span>
             <span v-if="ed.busy || ed.inflight" class="text-[11px] text-sky-300 font-mono">{{ t('ed_recalc') }}</span>
           </div>
@@ -4565,6 +4885,7 @@ Core UI Architecture:
         <button type="button" @click="edClose()" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1 shrink-0">✕</button>
       </div>
 
+      <div v-if="ed.mode === 'job' && !ed.loading && !ed.error" class="mx-4 mt-2 bg-emerald-950/30 border border-emerald-800/70 text-emerald-200 text-[11px] px-3 py-1.5 rounded-lg" data-ed-lock>{{ t('ed_job_lock_note') }}</div>
       <div v-if="ed.loading" class="p-10 text-center text-slate-400 space-y-2">
         <div class="text-sm font-bold text-slate-200">{{ t('ed_loading') }}</div>
         <div class="text-[11px]">{{ t('ed_loading_tip') }}</div>
@@ -4622,7 +4943,7 @@ Core UI Architecture:
                   <option v-for="p in g.items" :key="p.key" :value="p.key">{{ edPresetLabel(p) }}</option>
                 </optgroup>
               </select>
-              <span v-if="ed.m.modified && ed.m.modified.length" :title="ed.m.modified.join(', ')" class="bg-amber-950/70 border border-amber-600/70 text-amber-200 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ t('ed_modified') }}</span>
+              <span v-if="ed.m.modified && ed.m.modified.length" :title="edModifiedText" class="bg-amber-950/70 border border-amber-600/70 text-amber-200 text-[10px] font-bold px-1.5 py-0.5 rounded cursor-help">{{ t('ed_modified') }}: {{ edModifiedText }}</span>
               <button v-if="!isMobileSettings" type="button" @click="edOpenSavePreset()" :title="t('ed_preset_save_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5">
                 <span class="ico-box" v-html="ico('save', 'w-3.5 h-3.5')"></span><span>{{ t('ed_preset_save_btn') }}</span>
               </button>
@@ -4638,7 +4959,7 @@ Core UI Architecture:
           <button v-for="tb in edTabs" :key="'tab' + tb.id" type="button" role="tab" :aria-selected="ed.tab === tb.id" @click="ed.tab = tb.id"
                   :class="ed.tab === tb.id ? 'text-white border-sky-500 bg-slate-800/60' : 'text-slate-400 border-transparent hover:text-slate-200'"
                   class="px-3 py-2 font-bold border-b-2 rounded-t-lg cursor-pointer whitespace-nowrap">
-            {{ tb.label }}<span v-if="tb.count != null" class="ml-1 text-[10px] font-mono text-slate-500">{{ tb.count }}</span>
+            {{ tb.label }}<span v-if="tb.count != null" class="ml-1 text-[10px] font-mono text-slate-500">{{ tb.count }}</span><span v-if="edTabFlags[tb.id]" :class="edTabFlags[tb.id] === 'warn' ? 'bg-amber-400' : 'bg-sky-400'" :title="edTabFlags[tb.id] === 'warn' ? t('ed_tab_warn') : t('ed_tab_mod')" class="inline-block w-1.5 h-1.5 rounded-full ml-1.5 align-middle"></span>
           </button>
         </div>
 
@@ -4664,28 +4985,53 @@ Core UI Architecture:
           </template>
 
           <template v-else>
-            <!-- SOUHRN -->
-            <div v-if="ed.tab === 'summary'" class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              <div class="hb-well p-3 space-y-2.5">
-                <div class="flex flex-wrap items-center gap-2">
-                  <label class="text-slate-400 font-bold w-28">{{ t('ed_lbl_format') }}</label>
+            <!-- SOUHRN (2.16.0-dev.4) = přehled celé úlohy na jeden pohled; každý blok vede na svou záložku -->
+            <div v-if="ed.tab === 'summary'" class="grid grid-cols-1 lg:grid-cols-3 gap-3" data-ed-summary>
+              <div class="hb-well p-3 space-y-1.5 lg:col-span-1">
+                <div class="flex items-center justify-between"><span class="font-bold text-slate-200">{{ t('ed_sum_result') }}</span></div>
+                <div class="font-mono text-slate-100 break-all">{{ ed.outName }}{{ ed.m.out_ext }}</div>
+                <div class="text-slate-300"><span class="text-slate-500">{{ t('ed_sum_source') }}:</span> <span class="font-mono">{{ (edSti.Resolution || {}).Width }}×{{ (edSti.Resolution || {}).Height }} · {{ Number(edSti.Fps || 0).toFixed(3) }} fps · {{ prepFmtDur(edDurationS) }}</span><template v-if="(edSti.ColorInformation || {}).HDR"> · HDR</template></div>
+                <div class="text-slate-300"><span class="text-slate-500">{{ t('ed_sum_output') }}:</span> <span class="font-mono">{{ edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY) }}</span>
+                  <button type="button" @click="ed.tab = 'dimensions'" class="text-sky-300 hover:text-sky-100 font-bold ml-1 cursor-pointer">{{ t('ed_edit_link') }} ›</button></div>
+                <div class="text-slate-300"><span class="text-slate-500">{{ t('ed_tab_video') }}:</span> {{ (ed.task.VideoEncoder && ed.task.VideoEncoder.DisplayName) || '' }} · {{ edIsCq ? (edQuality.name + ' ' + ed.task.Quality) : (ed.task.VideoBitrate + ' kb/s') }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template>
+                  <button type="button" @click="ed.tab = 'video'" class="text-sky-300 hover:text-sky-100 font-bold ml-1 cursor-pointer">{{ t('ed_edit_link') }} ›</button></div>
+                <div class="text-slate-300"><span class="text-slate-500">{{ t('ed_tab_filters') }}:</span> {{ edActiveFilters.length ? edActiveFilters.join(', ') : t('ed_filters_none') }}
+                  <button type="button" @click="ed.tab = 'filters'" class="text-sky-300 hover:text-sky-100 font-bold ml-1 cursor-pointer">{{ t('ed_edit_link') }} ›</button></div>
+                <div class="text-slate-300"><span class="text-slate-500">{{ t('ed_lbl_range') }}:</span> {{ Number(ed.task.PointToPointMode) === 0 ? t('ed_range_ch', ed.task.StartPoint, ed.task.EndPoint) : (ed.task.StartPoint + ' – ' + ed.task.EndPoint) }}<template v-if="ed.task.IncludeChapterMarkers"> · {{ t('ed_sum_chapters') }}</template></div>
+                <div class="pt-2 mt-1 border-t border-slate-800 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <label class="text-slate-500">{{ t('ed_lbl_format') }}</label>
                   <select name="ed_format" :aria-label="t('ed_lbl_format')" :value="ed.task.OutputFormat" @change="ed.task.OutputFormat = Number($event.target.value); edChanged('')" class="hb-field font-bold">
                     <option v-for="c in (edOpts ? edOpts.containers : [])" :key="'ct' + c.id" :value="c.id">{{ c.name }}</option>
                   </select>
+                  <details class="w-full">
+                    <summary class="cursor-pointer text-slate-400">{{ t('ed_container_more') }}</summary>
+                    <div class="space-y-1.5 mt-1.5">
+                      <label class="flex items-center gap-2 cursor-pointer" :class="Number(ed.task.OutputFormat) !== 0 ? 'opacity-50' : ''"><input type="checkbox" v-model="ed.task.Optimize" @change="edChanged('')" :disabled="Number(ed.task.OutputFormat) !== 0" class="accent-sky-500"> {{ t('ed_web_optimized') }}</label>
+                      <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.AlignAVStart" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_align_av') }}</label>
+                      <label class="flex items-center gap-2 cursor-pointer" :class="Number(ed.task.OutputFormat) !== 0 ? 'opacity-50' : ''"><input type="checkbox" v-model="ed.task.IPod5GSupport" @change="edChanged('')" :disabled="Number(ed.task.OutputFormat) !== 0" class="accent-sky-500"> {{ t('ed_ipod') }}</label>
+                      <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.PassthruMetadataEnabled" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_meta_passthru') }}</label>
+                    </div>
+                  </details>
                 </div>
-                <label class="flex items-center gap-2 cursor-pointer" :class="Number(ed.task.OutputFormat) !== 0 ? 'opacity-50' : ''"><input type="checkbox" v-model="ed.task.Optimize" @change="edChanged('')" :disabled="Number(ed.task.OutputFormat) !== 0" class="accent-sky-500"> {{ t('ed_web_optimized') }}</label>
-                <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.AlignAVStart" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_align_av') }}</label>
-                <label class="flex items-center gap-2 cursor-pointer" :class="Number(ed.task.OutputFormat) !== 0 ? 'opacity-50' : ''"><input type="checkbox" v-model="ed.task.IPod5GSupport" @change="edChanged('')" :disabled="Number(ed.task.OutputFormat) !== 0" class="accent-sky-500"> {{ t('ed_ipod') }}</label>
-                <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.PassthruMetadataEnabled" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_meta_passthru') }}</label>
               </div>
-              <div class="hb-well p-3 space-y-1.5">
-                <div class="font-bold text-slate-200">{{ t('ed_sum_source') }}</div>
-                <div class="text-slate-300 font-mono">{{ (edSti.Resolution || {}).Width }}×{{ (edSti.Resolution || {}).Height }} · {{ Number(edSti.Fps || 0).toFixed(3) }} fps · {{ prepFmtDur(edDurationS) }}</div>
-                <div class="text-slate-400">{{ (edSti.ColorInformation || {}).BitDepth || 8 }}-bit<template v-if="(edSti.ColorInformation || {}).HDR"> · HDR</template><template v-if="(edSti.ColorInformation || {}).DBV"> · Dolby Vision</template><template v-if="(edSti.ColorInformation || {}).HDR10plus"> · HDR10+</template></div>
-                <div class="font-bold text-slate-200 pt-1.5">{{ t('ed_sum_output') }}</div>
-                <div class="text-slate-300 font-mono">{{ edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY) }}</div>
-                <div class="text-slate-300">{{ (ed.task.VideoEncoder && ed.task.VideoEncoder.DisplayName) || '' }} · {{ edIsCq ? (edQuality.name + ' ' + ed.task.Quality) : (ed.task.VideoBitrate + ' kb/s') }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></div>
-                <div class="text-slate-400">{{ t('ed_sum_tracks', (ed.task.AudioTracks || []).length, (ed.task.SubtitleTracks || []).length) }}<template v-if="ed.task.IncludeChapterMarkers"> · {{ t('ed_sum_chapters') }}</template></div>
+              <div class="hb-well p-3 space-y-1">
+                <div class="flex items-center justify-between"><span class="font-bold text-slate-200">{{ t('ed_tab_audio') }} ({{ (ed.task.AudioTracks || []).length }})</span>
+                  <button type="button" @click="ed.tab = 'audio'" class="text-sky-300 hover:text-sky-100 font-bold cursor-pointer">{{ t('ed_edit_link') }} ›</button></div>
+                <div v-for="(a, i) in ed.task.AudioTracks" :key="'sa' + i" class="text-slate-300 flex gap-1.5" :class="(edDtsPairOf(i) && ed.dtsMode === 'merge') ? 'opacity-50' : ''">
+                  <span class="font-mono text-slate-500 shrink-0">{{ i + 1 }}.</span>
+                  <span class="min-w-0"><span class="text-slate-100">{{ edAudioSrcLabel(a.ScannedTrack) }}</span> <span class="text-slate-500">→</span> <span class="text-sky-300">{{ a.Encoder && a.Encoder.DisplayName }}</span><template v-if="!edAudioIsPass(a) && a.Bitrate"> {{ a.Bitrate }} kb/s</template><template v-if="a.TrackName"> · „{{ a.TrackName }}“</template></span>
+                </div>
+                <div v-if="!ed.task.AudioTracks.length" class="text-amber-300">{{ t('ed_aud_none') }}</div>
+                <div v-if="ed.m.dts && ed.m.dts.pairs && ed.m.dts.pairs.length" class="text-[11px] text-violet-300 pt-1">{{ ed.dtsMode === 'merge' ? t('ed_dts_merged') : t('ed_dts_split') }}</div>
+              </div>
+              <div class="hb-well p-3 space-y-1">
+                <div class="flex items-center justify-between"><span class="font-bold text-slate-200">{{ t('ed_tab_subtitles') }} ({{ (ed.task.SubtitleTracks || []).length }})</span>
+                  <button type="button" @click="ed.tab = 'subtitles'" class="text-sky-300 hover:text-sky-100 font-bold cursor-pointer">{{ t('ed_edit_link') }} ›</button></div>
+                <div v-for="(s, i) in ed.task.SubtitleTracks" :key="'ss' + i" class="text-slate-300 flex gap-1.5">
+                  <span class="font-mono text-slate-500 shrink-0">{{ i + 1 }}.</span>
+                  <span class="min-w-0 text-slate-100">{{ edSubLabel(s) }}<span v-if="s.Forced" class="text-amber-300"> · {{ t('ed_sub_forced') }}</span><span v-if="s.Burned" class="text-rose-300"> · {{ t('ed_sub_burn') }}</span><span v-if="s.Default" class="text-slate-400"> · {{ t('ed_sub_default') }}</span></span>
+                </div>
+                <div v-if="!ed.task.SubtitleTracks.length" class="text-slate-500">{{ t('ed_sub_none') }}</div>
               </div>
             </div>
 
@@ -5147,10 +5493,15 @@ Core UI Architecture:
           <div v-for="c in edChecksOther" :key="'cw' + c.code" :class="c.level === 'warn' ? 'text-amber-300' : 'text-slate-400'">{{ c.level === 'warn' ? '⚠' : 'ℹ' }} {{ edCheckText(c) }}</div>
           <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
             <span v-if="ed.mode === 'draft'" class="text-[11px] text-slate-500 mr-auto">{{ t('ed_draft_saved_tip') }}</span>
-            <button v-if="ed.mode === 'draft'" type="button" @click="edDiscardDraft()"
+            <button v-if="ed.mode === 'draft'" type="button" @click="edDiscardDraft()" :title="edIsVariant ? t('ed_discard_variant_tip') : t('ed_discard_tip')"
                     :class="ed.confirm === 'discard' ? 'bg-rose-600 text-white border-rose-400 hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-rose-300'"
-                    class="border font-bold px-3 py-2 rounded-lg cursor-pointer">{{ ed.confirm === 'discard' ? t('confirm_click_again') : t('ed_discard_btn') }}</button>
+                    class="border font-bold px-3 py-2 rounded-lg cursor-pointer" data-ed-discard>{{ ed.confirm === 'discard' ? t('confirm_click_again') : (edIsVariant ? t('ed_discard_variant_btn') : t('ed_discard_btn')) }}</button>
             <button type="button" @click="edClose()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ ed.mode === 'job' ? t('ed_cancel_btn') : t('prep_close_btn') }}</button>
+            <button v-if="ed.mode === 'draft'" type="button" @click="edQueue(true)" :disabled="!edCanQueue" :title="t('ed_queue_next_tip')"
+                    :class="ed.confirm === 'queue_next' ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400 hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 text-sky-200 border-sky-700'"
+                    class="border font-black px-3.5 py-2 rounded-lg cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-queue-next>
+              <span>{{ ed.confirm === 'queue_next' ? t('ed_queue_anyway') : t('ed_queue_next_btn') }}</span>
+            </button>
             <button v-if="ed.mode === 'draft'" type="button" @click="edQueue()" :disabled="!edCanQueue"
                     :class="ed.confirm === 'queue' ? 'bg-amber-600 hover:bg-amber-500 hb-sync-pulse' : 'bg-sky-600 hover:bg-sky-500'"
                     class="text-white font-black px-4 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-queue>
@@ -5205,10 +5556,7 @@ Core UI Architecture:
             </optgroup>
           </select>
           <div class="text-[11px] text-slate-500 leading-snug">{{ t('pp_default_tip') }}</div>
-          <button type="button" role="switch" :aria-checked="presets.interlaceAuto" @click="ppSetInterlace(!presets.interlaceAuto)" class="w-full text-left flex items-start gap-3 cursor-pointer pt-1">
-            <div :class="presets.interlaceAuto ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="presets.interlaceAuto ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
-            <div><div class="font-bold text-slate-100">{{ t('pp_interlace_title') }}</div><div class="text-[11px] text-slate-400 mt-0.5">{{ t('pp_interlace_desc') }}</div></div>
-          </button>
+          <div class="text-[11px] text-slate-400 pt-1">{{ t('pp_more_settings') }} <button type="button" @click="pp.open = false; switchTab('settings')" class="text-sky-300 hover:text-sky-100 font-bold underline underline-offset-2 cursor-pointer">{{ t('pp_to_settings') }}</button></div>
         </div>
         <div class="hb-well p-3 space-y-2">
           <div class="font-bold text-slate-200">{{ t('pp_import_title') }}</div>
@@ -5234,9 +5582,16 @@ Core UI Architecture:
         </div>
       </div>
       <div v-if="presets.builtin && presets.builtin.loading" class="text-[11px] text-sky-300">{{ t('pp_builtin_loading', presets.builtin.loaded || 0, presets.builtin.count || 0) }}</div>
-      <div v-for="g in ppGroups" :key="'ppg' + g.label" class="space-y-1.5">
-        <div class="font-bold text-slate-200 text-sm">{{ g.label }}</div>
-        <div class="hb-well divide-y divide-slate-900">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex-1 min-w-[14rem]">
+          <span class="ico-box absolute left-2 top-1/2 -translate-y-1/2 text-slate-500" v-html="ico('search', 'w-3.5 h-3.5')"></span>
+          <input type="search" name="pp_q" v-model="ppSearch" :placeholder="t('pp_search')" :aria-label="t('pp_search')" class="hb-field w-full pl-7">
+        </div>
+        <span class="text-[11px] text-slate-500">{{ t('pp_check_tip') }}</span>
+      </div>
+      <details v-for="g in ppGroupsView" :key="'ppg' + g.label" :open="!g.hb || !!ppSearch" class="space-y-1.5 group">
+        <summary class="font-bold text-slate-200 text-sm cursor-pointer select-none">{{ g.label }} <span class="text-[11px] font-normal text-slate-500">({{ g.items.length }})</span></summary>
+        <div class="hb-well divide-y divide-slate-900 mt-1.5">
           <div v-for="p in g.items" :key="'pp' + p.key" class="flex flex-wrap items-start gap-2 px-2.5 py-2" :data-pp-row="p.key">
             <input type="checkbox" :value="p.key" v-model="pp.sel" :aria-label="t('pp_select', p.name)" class="mt-0.5 accent-sky-500 cursor-pointer">
             <div class="min-w-0 flex-1">
@@ -5247,7 +5602,7 @@ Core UI Architecture:
                 <span v-if="ppQualityText(p)" class="bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono px-1.5 py-0.5 rounded">{{ ppQualityText(p) }}</span>
                 <span v-if="p.max" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 text-[10px] font-mono px-1.5 py-0.5 rounded">{{ p.max }}</span>
                 <span class="text-[10px] font-mono text-slate-500">{{ p.container }}</span>
-                <span v-if="p.ver" :title="t('pp_ver_tip')" class="text-[10px] font-mono text-slate-500">{{ t('pp_ver', p.ver) }}</span>
+                
                 <span v-if="!p.loaded" class="text-[10px] text-sky-300">{{ t('pp_loading_one') }}</span>
               </div>
               <div v-if="ppDesc(p)" class="text-[11px] text-slate-400 mt-0.5 leading-snug">{{ ppDesc(p) }}</div>
@@ -5265,113 +5620,157 @@ Core UI Architecture:
             </div>
           </div>
         </div>
-      </div>
+      </details>
       <div class="flex justify-end pt-2 border-t border-slate-800">
         <button type="button" @click="pp.open = false" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('prep_close_btn') }}</button>
       </div>
     </div>
   </div>
 
-  <div v-if="prepPicker.open" v-cloak role="dialog" aria-modal="true" @click.self="prepPicker.open = false" class="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="hb-card max-w-2xl w-full h-[86vh] max-h-[46rem] flex flex-col p-4 space-y-3 text-xs border-sky-500/80 shadow-2xl" data-prep-picker>
-      <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
-        <span class="font-black text-sm text-white">{{ t('prep_picker_title') }}</span>
+  <!-- VÝBĚR ZDROJŮ (2.16.0-dev.4): větší okno, sloupce Obsah / Stav / Velikost / Změněno,
+       cesta jako navigace (Zpět + klikací části), hledání a řazení, vybrané položky dole -->
+  <div v-if="prepPicker.open" v-cloak role="dialog" aria-modal="true" @click.self="prepPicker.open = false" class="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-stretch md:items-center justify-center p-0 md:p-4">
+    <div class="hb-card w-full md:max-w-6xl h-full md:h-[90vh] md:max-h-[60rem] flex flex-col p-3 md:p-4 gap-2.5 text-xs border-sky-500/80 shadow-2xl rounded-none md:rounded-xl" data-prep-picker>
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-black text-sm text-white flex items-center gap-2"><span class="ico-box text-sky-400" v-html="ico('folder', 'w-5 h-5')"></span>{{ t('prep_picker_title') }}</span>
         <button type="button" @click="prepPicker.open = false" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-base cursor-pointer px-2">✕</button>
       </div>
-      <div class="flex flex-wrap items-center gap-1 font-mono text-[11px]">
-        <template v-for="(c, i) in prepCrumbs" :key="'cr' + i">
-          <span v-if="i > 0" class="text-slate-600">/</span>
-          <button type="button" @click="prepBrowse(c.rel)" :class="i === prepCrumbs.length - 1 ? 'text-white font-bold' : 'text-sky-300 hover:text-sky-200'" class="px-1 py-0.5 rounded hover:bg-slate-800 cursor-pointer">{{ c.name }}</button>
-        </template>
+
+      <!-- navigace: Zpět + cesta jako tlačítka | hledání | řazení -->
+      <div class="flex flex-col md:flex-row md:items-center gap-2">
+        <div class="flex items-center gap-1.5 min-w-0 flex-1">
+          <button type="button" @click="prepBrowse(prepPicker.parent)" :disabled="prepPicker.parent === null || prepPicker.parent === undefined"
+                  :title="t('prep_picker_up')" :aria-label="t('prep_picker_up')"
+                  class="shrink-0 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-sky-200 font-bold px-2.5 py-1.5 rounded-lg cursor-pointer flex items-center gap-1 disabled:opacity-30 disabled:cursor-default" data-prep-up>
+            <span class="ico-box" v-html="ico('arrow-up', 'w-4 h-4')"></span><span class="hidden sm:inline">{{ t('prep_picker_up_short') }}</span>
+          </button>
+          <nav class="flex items-center gap-0.5 min-w-0 overflow-x-auto bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 flex-1" :aria-label="t('prep_picker_path')" data-prep-crumbs>
+            <template v-for="(c, i) in prepCrumbs" :key="'cr' + i">
+              <span v-if="i > 0" class="text-slate-500 px-0.5 shrink-0">›</span>
+              <button type="button" @click="prepBrowse(c.rel)" :disabled="i === prepCrumbs.length - 1"
+                      :class="i === prepCrumbs.length - 1 ? 'text-white font-black cursor-default' : 'text-sky-300 hover:text-sky-100 hover:bg-slate-800 underline decoration-sky-700 underline-offset-2 cursor-pointer'"
+                      class="shrink-0 px-1.5 py-0.5 rounded flex items-center gap-1 whitespace-nowrap">
+                <span v-if="i === 0" class="ico-box" v-html="ico('folder', 'w-3.5 h-3.5')"></span>{{ c.name }}
+              </button>
+            </template>
+          </nav>
+        </div>
+        <div class="flex items-center gap-2">
+          <div class="relative flex-1 md:w-60">
+            <span class="ico-box absolute left-2 top-1/2 -translate-y-1/2 text-slate-500" v-html="ico('search', 'w-3.5 h-3.5')"></span>
+            <input type="search" name="prep_picker_q" v-model="prepPicker.q" :placeholder="t('prep_picker_search')" :aria-label="t('prep_picker_search')" class="hb-field w-full pl-7">
+          </div>
+          <select name="prep_picker_sort" :value="prepPicker.sort" @change="prepPickSetSort($event.target.value)" :aria-label="t('prep_picker_sort')" class="hb-field font-bold">
+            <option value="new">{{ t('prep_picker_sort_new') }}</option>
+            <option value="name">{{ t('prep_picker_sort_name') }}</option>
+            <option value="size">{{ t('prep_picker_sort_size') }}</option>
+          </select>
+        </div>
       </div>
-      <div class="bg-slate-950 border border-slate-800 rounded-xl p-1.5 flex-1 min-h-0 overflow-y-auto divide-y divide-slate-900">
+
+      <!-- seznam: na počítači sloupce, na mobilu název nahoře a pod ním obsah, stav a velikost -->
+      <div class="bg-slate-950 border border-slate-800 rounded-xl flex-1 min-h-0 overflow-y-auto">
+        <div class="hidden md:grid grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_13rem_10rem_5rem_6.5rem_4.5rem] gap-x-2 items-center px-2.5 py-2 border-b border-slate-800 text-[10px] uppercase tracking-wider font-bold text-slate-500 sticky top-0 bg-slate-950 z-10">
+          <span></span><span></span><span>{{ t('prep_picker_col_name') }}</span><span>{{ t('prep_picker_col_content') }}</span><span>{{ t('prep_picker_col_state') }}</span>
+          <span class="text-right">{{ t('prep_th_size') }}</span><span class="text-right">{{ t('prep_picker_col_changed') }}</span><span></span>
+        </div>
         <div v-if="prepPicker.loading && !prepPicker.dirs.length && !prepPicker.files.length" class="text-slate-500 italic py-6 text-center">{{ t('prep_loading') }}</div>
-        <div v-if="prepPicker.parent !== null && prepPicker.parent !== undefined" class="px-2 py-1.5">
-          <button type="button" @click="prepBrowse(prepPicker.parent)" class="text-sky-300 hover:text-sky-200 font-bold cursor-pointer">⬆ {{ t('prep_picker_up') }}</button>
+        <div v-for="r in prepPickerRows" :key="'pk' + r.src.rel" :data-prep-dir="r.isDir ? r.src.rel : null" :data-prep-file="r.isDir ? null : r.src.rel"
+             @click="prepPickRowClick(r)" @dblclick="r.isDir && !r.src.kind && r.kindRow !== 'sample' && prepBrowse(r.src.rel)"
+             :class="[r.kindRow === 'sample' ? 'opacity-45 cursor-default' : 'cursor-pointer hover:bg-slate-800/70', prepPicker.sel.includes(r.src.rel) ? 'bg-sky-950/50' : '']"
+             class="grid grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_auto] md:grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_13rem_10rem_5rem_6.5rem_4.5rem] gap-x-2 gap-y-1 items-center px-2.5 py-2 border-b border-slate-900">
+          <input type="checkbox" :value="r.src.rel" v-model="prepPicker.sel" @click.stop :disabled="r.kindRow === 'sample'" :aria-label="r.src.name" class="accent-sky-500 cursor-pointer disabled:cursor-not-allowed">
+          <span class="ico-box" :class="r.kindRow === 'folder' ? 'text-amber-300' : (r.kindRow === 'disc' ? 'text-violet-300' : (r.kindRow === 'sample' ? 'text-slate-500' : 'text-sky-300'))"
+                v-html="ico(r.kindRow === 'folder' ? 'folder' : (r.kindRow === 'disc' ? 'disc' : 'film'), 'w-4 h-4')"></span>
+          <span class="min-w-0">
+            <span class="block truncate text-slate-100" :class="r.kindRow === 'folder' ? 'font-bold' : ''" :title="r.src.name" data-prep-name>{{ r.src.name }}</span>
+          </span>
+          <!-- mobil: šipka do složky vpravo od názvu -->
+          <span class="md:hidden">
+            <button v-if="r.isDir && r.kindRow !== 'sample' && !r.src.kind" type="button" @click.stop="prepBrowse(r.src.rel)" class="text-sky-300 font-bold px-1.5 cursor-pointer text-base leading-none" :aria-label="t('prep_picker_open')">›</button>
+          </span>
+          <!-- Obsah -->
+          <span class="col-start-3 md:col-start-auto flex flex-wrap items-center gap-1 min-w-0">
+            <span v-if="r.kindRow === 'sample'" class="bg-slate-800 border border-slate-600 text-slate-300 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ t('prep_tag_sample') }}</span>
+            <template v-else>
+              <span v-if="prepPickContent(r).lead" class="text-slate-300 text-[11px] font-bold whitespace-nowrap">{{ prepPickContent(r).lead }}</span>
+              <span v-for="g in prepPickContent(r).tags" :key="g.k" :class="g.cls" :title="g.tip" :data-prep-tag="r.isDir ? g.k : null" :data-prep-ep="g.k === 'ep' ? '' : null" class="border text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap">{{ g.text }}</span>
+              <span v-if="r.isDir && !r.src.info" class="text-slate-600 text-[11px]">{{ t('prep_picker_size_wait') }}</span>
+              <span v-for="s in prepPickState(r)" :key="'m' + s.k" :class="s.cls" class="md:hidden border text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap">{{ s.text }}</span>
+            </template>
+          </span>
+          <!-- Stav (v seznamu, ve frontě, převedeno) -->
+          <span class="hidden md:flex flex-wrap items-center gap-1 min-w-0">
+            <span v-for="s in prepPickState(r)" :key="s.k" :class="s.cls" class="border text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap">{{ s.text }}</span>
+          </span>
+          <!-- Velikost, změněno -->
+          <span class="hidden md:block text-right font-mono text-[11px]" :class="(!r.isDir || r.src.fresh) ? 'text-slate-300' : 'text-slate-600'" :data-prep-dir-size="r.isDir && r.kindRow !== 'sample' ? '' : null">{{ r.isDir ? (r.kindRow === 'sample' ? '' : prepDirSize(r.src)) : prepFmtSize(r.src.size) }}</span>
+          <span class="hidden md:block text-right font-mono text-[11px] text-slate-500">{{ prepFmtDate(r.src.mtime) }}</span>
+          <span class="hidden md:block text-right">
+            <button v-if="r.isDir && r.kindRow !== 'sample' && !r.src.kind" type="button" @click.stop="prepBrowse(r.src.rel)" class="text-sky-300 hover:text-sky-100 font-bold px-1.5 py-0.5 rounded hover:bg-slate-800 cursor-pointer">{{ t('prep_picker_open') }} ›</button>
+          </span>
+          <!-- mobil: velikost pod názvem -->
+          <span class="col-start-3 md:hidden font-mono text-[10px] text-slate-500">{{ r.isDir ? (r.kindRow === 'sample' ? '' : prepDirSize(r.src)) : prepFmtSize(r.src.size) }}<template v-if="r.src.mtime"> · {{ prepFmtDate(r.src.mtime) }}</template></span>
         </div>
-        <div v-for="d in prepPicker.dirs" :key="'pd' + d.rel" :data-prep-dir="d.rel" :class="d.sample ? 'opacity-50' : 'hover:bg-slate-800/70'" class="flex items-center gap-2 px-2 py-1.5 rounded-lg">
-          <input type="checkbox" :value="d.rel" v-model="prepPicker.sel" :disabled="d.sample" :aria-label="d.name" class="accent-sky-500 cursor-pointer shrink-0 disabled:cursor-not-allowed">
-          <button type="button" @click="prepDirClick(d)" :disabled="d.sample" :title="d.sample ? t('prep_picker_sample_tip') : ((d.kind || prepDirSingle(d)) ? t('prep_picker_disc_tip') : '')" class="flex-1 min-w-0 text-left flex items-center gap-2 cursor-pointer disabled:cursor-default">
-            <span class="ico-box shrink-0" :class="(d.kind || (d.info && d.info.n_discs)) ? 'text-violet-300' : (d.sample ? 'text-slate-500' : 'text-amber-300')" v-html="ico((d.kind || (prepDirSingle(d) && d.info.n_discs)) ? 'disc' : 'folder', 'w-4 h-4')"></span>
-            <span class="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center gap-x-2 gap-y-0.5">
-              <span class="truncate text-slate-100" :title="d.name">{{ d.name }}</span>
-              <span class="flex flex-wrap gap-1 sm:shrink-0 empty:hidden">
-                <span v-if="d.sample" class="bg-slate-800 border border-slate-600 text-slate-300 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ t('prep_tag_sample') }}</span>
-                <span v-for="g in prepDirTags(d)" :key="g.k" :class="g.cls" :title="g.tip" :data-prep-tag="g.k" class="border text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap">{{ g.text }}</span>
-                <span v-if="d.in_list" class="bg-emerald-950/60 border border-emerald-600/70 text-emerald-300 text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap">{{ t('prep_picker_in_list') }}</span>
-              </span>
-            </span>
-          </button>
-          <span v-if="!d.sample" :class="d.fresh ? 'text-slate-400' : 'text-slate-600'" :title="d.fresh ? '' : t('prep_picker_size_wait')" class="text-[10px] font-mono shrink-0 min-w-[4.5rem] text-right" data-prep-dir-size>{{ prepDirSize(d) }}</span>
-          <button v-if="!d.kind && !d.sample" type="button" @click="prepBrowse(d.rel)" class="text-sky-300 hover:text-sky-200 text-[11px] font-bold px-1.5 cursor-pointer shrink-0">{{ t('prep_picker_open') }} ›</button>
-        </div>
-        <div v-for="f in prepPicker.files" :key="'pf' + f.rel" :data-prep-file="f.rel" :class="f.sample ? 'opacity-50' : 'hover:bg-slate-800/70'" class="flex items-center gap-2 px-2 py-1.5 rounded-lg">
-          <input type="checkbox" :value="f.rel" v-model="prepPicker.sel" :disabled="f.sample" :aria-label="f.name" class="accent-sky-500 cursor-pointer shrink-0 disabled:cursor-not-allowed">
-          <button type="button" @click="f.sample || prepTogglePick(f.rel)" :disabled="f.sample" :title="f.sample ? t('prep_picker_sample_tip') : ''" class="flex-1 min-w-0 text-left flex items-center gap-2 cursor-pointer disabled:cursor-default">
-            <span class="ico-box shrink-0" :class="f.kind === 'iso' ? 'text-violet-300' : (f.sample ? 'text-slate-500' : 'text-sky-300')" v-html="ico(f.kind === 'iso' ? 'disc' : 'film', 'w-4 h-4')"></span>
-            <span class="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center gap-x-2 gap-y-0.5">
-              <span class="truncate text-slate-100" :title="f.name">{{ f.name }}</span>
-              <span class="flex flex-wrap gap-1 sm:shrink-0 empty:hidden">
-                <span v-if="f.sample" class="bg-slate-800 border border-slate-600 text-slate-300 text-[10px] font-bold px-1.5 py-0.5 rounded">{{ t('prep_tag_sample') }}</span>
-                <span v-if="f.ep" class="bg-teal-950/60 border border-teal-600/70 text-teal-200 text-[10px] font-bold font-mono px-1.5 py-0.5 rounded" data-prep-ep>{{ f.ep }}</span>
-                <span v-if="f.remux" class="bg-amber-950/60 border border-amber-600/70 text-amber-200 text-[10px] font-bold px-1.5 py-0.5 rounded" :title="t('prep_tag_remux_tip')">REMUX</span>
-                <span v-if="f.in_list" class="bg-emerald-950/60 border border-emerald-600/70 text-emerald-300 text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap">{{ t('prep_picker_in_list') }}</span>
-              </span>
-            </span>
-          </button>
-          <span class="text-[10px] font-mono text-slate-500 shrink-0 min-w-[4.5rem] text-right">{{ prepFmtSize(f.size) }}</span>
-        </div>
-        <div v-if="!prepPicker.loading && !prepPicker.dirs.length && !prepPicker.files.length" class="text-slate-500 italic py-6 text-center">{{ t('prep_picker_empty') }}</div>
+        <div v-if="!prepPicker.loading && !prepPickerRows.length" class="text-slate-500 italic py-6 text-center">{{ prepPicker.q ? t('prep_picker_search_none') : t('prep_picker_empty') }}</div>
       </div>
-      <div v-if="prepPicker.hidden || prepPicker.truncated" class="text-[11px] text-slate-500">{{ t('prep_picker_hidden', prepPicker.hidden) }}</div>
+
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-slate-500">
+        <span>{{ t('prep_picker_click_hint') }}</span>
+        <span v-if="prepPicker.hidden || prepPicker.truncated">{{ t('prep_picker_hidden', prepPicker.hidden) }}</span>
+      </div>
       <div v-if="prepPicker.error" class="text-rose-300 font-bold">{{ prepPicker.error }}</div>
-      <label class="flex items-center gap-2 text-slate-300 cursor-pointer w-fit"><input type="checkbox" v-model="prepPicker.recursive" class="accent-sky-500"> {{ t('prep_picker_recursive') }}</label>
-      <div class="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800">
-        <button type="button" :disabled="prepPicker.adding || prepPicker.loading" @click="prepAddPaths([prepPicker.rel])" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-3 py-2 rounded-lg cursor-pointer disabled:opacity-40">{{ t('prep_picker_add_folder') }}</button>
-        <button type="button" @click="prepPicker.open = false" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('dup_cancel_btn') }}</button>
-        <button type="button" :disabled="!prepPicker.sel.length || prepPicker.adding" @click="prepAddPaths(prepPicker.sel)" class="bg-sky-600 hover:bg-sky-500 text-white font-black px-4 py-2 rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">{{ t('prep_picker_add_sel', prepPicker.sel.length) }}</button>
+
+      <!-- vybrané (i z jiných složek) -->
+      <div v-if="prepPicker.sel.length" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/60 rounded-lg px-2.5 py-1.5" data-prep-tray>
+        <span class="font-bold text-sky-200 mr-1">{{ t('prep_picker_selected', prepPicker.sel.length) }}</span>
+        <span v-for="s in prepPicker.sel" :key="'sel' + s" class="bg-slate-900 border border-slate-700 text-slate-200 rounded px-1.5 py-0.5 flex items-center gap-1 max-w-[18rem]">
+          <span class="truncate" :title="s">{{ prepSelName(s) }}</span>
+          <button type="button" @click="prepTogglePick(s)" class="text-slate-400 hover:text-white cursor-pointer" :aria-label="t('ed_remove')">✕</button>
+        </span>
+      </div>
+
+      <div class="flex flex-col-reverse md:flex-row md:items-center justify-between gap-2 pt-2 border-t border-slate-800">
+        <label class="flex items-center gap-2 text-slate-300 cursor-pointer w-fit" :title="t('prep_picker_recursive_tip')"><input type="checkbox" v-model="prepPicker.recursive" class="accent-sky-500"> {{ t('prep_picker_recursive') }}</label>
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <button type="button" :disabled="prepPicker.adding || prepPicker.loading" @click="prepAddPaths([prepPicker.rel])" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-3 py-2 rounded-lg cursor-pointer disabled:opacity-40">{{ t('prep_picker_add_all', prepPickAllCount) }}</button>
+          <button type="button" @click="prepPicker.open = false" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('dup_cancel_btn') }}</button>
+          <button type="button" :disabled="!prepPicker.sel.length || prepPicker.adding" @click="prepAddPaths(prepPicker.sel)" class="bg-sky-600 hover:bg-sky-500 text-white font-black px-4 py-2 rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">{{ t('prep_picker_add_sel', prepPicker.sel.length) }}</button>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- NOVÉ ÚLOHY (2.16, BETA): detail zdroje – hlavní titul ze skenu HandBrake, tituly disku, časy načtení -->
-  <div v-if="prepDetail.open" v-cloak role="dialog" aria-modal="true" @click.self="prepDetail.open = false" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="hb-card max-w-5xl w-full max-h-[88vh] overflow-y-auto p-5 space-y-4 text-xs" data-prep-detail>
-      <div class="hb-modal-head flex items-center justify-between gap-3 border-b border-slate-800 pb-3">
+  <!-- DETAIL ZDROJE (2.16.0-dev.4): nahoře film, stav práce s odkazem na úlohu, obsah; tituly disku
+       s tlačítkem „Úloha z titulu“; technické údaje (časy načtení, HandBrake, vynechané playlisty) sbalené dole -->
+  <div v-if="prepDetail.open" v-cloak role="dialog" aria-modal="true" @click.self="prepDetail.open = false" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="hb-card max-w-5xl w-full max-h-[92vh] overflow-y-auto p-4 sm:p-5 space-y-3.5 text-xs" data-prep-detail>
+      <div class="hb-modal-head flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
         <div class="min-w-0">
-          <h3 class="text-base font-bold text-white truncate">{{ prepDetail.src ? prepDetail.src.name : '…' }}</h3>
-          <div v-if="prepDetail.src" class="text-[11px] font-mono text-slate-500 truncate">{{ prepDetail.src.rel || '/' }}</div>
+          <h3 class="text-base font-bold text-white truncate">{{ prepDetail.src ? prepFilmTitle(prepDetail.src) : '…' }}</h3>
+          <div v-if="prepDetail.src" class="text-[11px] font-mono text-slate-400 truncate" :title="prepDetail.src.rel">{{ prepDetail.src.name }}</div>
+          <div v-if="prepDetail.src" class="text-[11px] font-mono text-slate-600 truncate">{{ prepParentPath(prepDetail.src) }}</div>
         </div>
         <button type="button" @click="prepDetail.open = false" :aria-label="t('aria_close_modal')" class="text-slate-400 hover:text-white text-lg cursor-pointer px-1 shrink-0">✕</button>
       </div>
       <div v-if="!prepDetail.src" class="text-slate-400 py-6 text-center">{{ prepDetail.error || t('prep_loading') }}</div>
       <template v-else>
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_col_kind') }}</div><div class="font-bold text-white mt-0.5">{{ prepKindLabel(prepDetail.src) }}</div></div>
-          <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_col_status') }}</div><div class="mt-0.5"><span :class="prepStatusCls(prepDetail.src)" class="text-[11px] font-bold px-1.5 py-0.5 rounded border">{{ prepStatusLabel(prepDetail.src) }}</span></div></div>
-          <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_th_size') }}</div><div class="font-mono font-bold text-white mt-0.5">{{ prepFmtSize(prepDetail.src.size) || '—' }}</div><div v-if="prepBitrateTip(prepDetail.src)" class="text-[11px] font-mono text-slate-400 mt-0.5">{{ prepBitrateTip(prepDetail.src) }}</div></div>
-          <div class="hb-well p-2.5"><div class="text-slate-400">HandBrake</div><div class="font-mono font-bold text-white mt-0.5">{{ (prepDetail.src.info && prepDetail.src.info.hb_version) || prep.hbVersion || '—' }}</div></div>
+        <!-- stav práce -->
+        <div class="flex flex-wrap items-center gap-2" data-prep-detail-state>
+          <span :class="prepState(prepDetail.src).cls" class="text-[11px] font-bold px-2 py-0.5 rounded border">{{ prepState(prepDetail.src).label }}</span>
+          <span v-for="ln in prepStateLines(prepDetail.src)" :key="'dl' + ln.k" :class="ln.cls">{{ ln.text }}</span>
+          <button v-for="jid in ((prepDetail.src.state || {}).queued_ids || [])" :key="'dj' + jid" type="button" @click="prepDetailGoQueue(prepDetail.src)"
+                  class="text-sky-300 hover:text-sky-100 font-bold underline underline-offset-2 cursor-pointer">{{ t('prep_open_job', jid) }}</button>
         </div>
-        <div v-if="prepDetail.src.info && prepDetail.src.info.disc_name" class="hb-well p-2.5"><span class="text-slate-400">{{ t('prep_detail_disc_name') }}:</span> <span class="font-bold text-white">{{ prepDetail.src.info.disc_name }}</span></div>
         <div v-if="prepDetail.src.status === 'error'" class="bg-rose-950/60 border border-rose-600 text-rose-200 px-3 py-2 rounded-lg break-words">{{ prepErrText(prepDetail.src) }}</div>
-        <div v-if="prepMarks(prepDetail.src).length" class="flex flex-wrap gap-1.5">
-          <span v-for="m in prepMarks(prepDetail.src)" :key="'dm' + m.k" :class="m.cls" class="text-[11px] font-bold px-2 py-0.5 rounded border">{{ m.tip }}</span>
-        </div>
         <div v-for="w in prepWarnings(prepDetail.src)" :key="'dw' + w.k" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg">⚠ <strong>{{ w.label }}</strong> – {{ w.tip }}</div>
 
-        <div class="hb-well p-3 text-[11px] text-slate-300 space-y-1">
-          <div class="font-bold text-slate-200">{{ t('prep_detail_timings') }}</div>
-          <div class="font-mono">{{ prepTimingTip(prepDetail.src) || '—' }}</div>
-          <div v-if="prepDetail.src.runs && prepDetail.src.runs.length" class="font-mono text-slate-500">{{ prepRunsText(prepDetail.src) }}</div>
-        </div>
-
         <div v-if="prepMain(prepDetail.src)" class="space-y-2">
-          <div class="font-bold text-slate-200 text-sm">{{ t('prep_detail_main') }} <span class="text-[11px] font-normal text-slate-500 font-mono">{{ prepMainSub(prepDetail.src) }}</span></div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_th_duration') }}</div><div class="font-mono font-bold text-white mt-0.5">{{ prepFmtDur(prepMain(prepDetail.src).duration) }}</div></div>
-            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_th_video') }}</div><div class="font-bold text-indigo-300 mt-0.5">{{ prepVideoText(prepMain(prepDetail.src)) }}</div></div>
-            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_crop') }} (T:B:L:R)</div><div class="font-mono font-bold text-amber-300 mt-0.5">{{ prepCropText(prepMain(prepDetail.src)) }}</div></div>
-            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_th_chapters') }}</div><div class="font-mono font-bold text-white mt-0.5">{{ prepMain(prepDetail.src).chapters || 0 }}</div></div>
+            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_col_kind') }}</div><div class="font-bold text-white mt-0.5">{{ prepKindLabel(prepDetail.src) }}</div><div v-if="prepDetail.src.info && prepDetail.src.info.disc_name" class="text-[11px] text-slate-400 mt-0.5 truncate">{{ prepDetail.src.info.disc_name }}</div></div>
+            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_th_size') }}</div><div class="font-mono font-bold text-white mt-0.5">{{ prepFmtSize(prepDetail.src.size) || '—' }}</div><div v-if="prepBitrateTip(prepDetail.src)" class="text-[11px] font-mono text-slate-400 mt-0.5">{{ prepBitrateTip(prepDetail.src) }}</div></div>
+            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_th_duration') }}</div><div class="font-mono font-bold text-white mt-0.5">{{ prepFmtDur(prepMain(prepDetail.src).duration) }}</div><div class="text-[11px] text-slate-400 mt-0.5">{{ t('prep_chapters_n', prepMain(prepDetail.src).chapters || 0) }}</div></div>
+            <div class="hb-well p-2.5"><div class="text-slate-400">{{ t('prep_th_video') }}</div><div class="font-bold text-indigo-300 mt-0.5">{{ prepVideoText(prepMain(prepDetail.src)) }}</div><div class="text-[11px] text-slate-400 mt-0.5">{{ prepMainSub(prepDetail.src) }}</div></div>
           </div>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
             <div>
@@ -5397,11 +5796,12 @@ Core UI Architecture:
           </div>
         </div>
 
-        <div v-if="(prepDetail.src.detail_titles || []).length > 1 || (prepDetail.src.detail_titles || []).some(x => x.mpls)" class="space-y-2">
+        <div v-if="(prepDetail.src.detail_titles || []).length > 1 || (prepDetail.src.detail_titles || []).some(x => x.mpls)" class="space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="font-bold text-slate-200 text-sm">{{ t('prep_detail_titles', prepDetailTitles.length) }}</div>
             <label class="flex items-center gap-2 text-slate-300 cursor-pointer"><input type="checkbox" v-model="prepDetail.onlyLong" class="accent-sky-500"> {{ t('prep_detail_only_long', prep.limits.min_duration || 10) }}</label>
           </div>
+          <div class="text-[11px] text-slate-400">{{ t('prep_titles_legend') }}</div>
           <div class="hb-well overflow-x-auto">
             <table class="w-full text-[11px] font-mono">
               <thead class="text-slate-400 border-b border-slate-800">
@@ -5410,49 +5810,66 @@ Core UI Architecture:
                   <th class="px-2 py-1.5 text-left">{{ t('prep_th_playlist') }}</th>
                   <th class="px-2 py-1.5 text-right">{{ t('prep_th_duration') }}</th>
                   <th class="px-2 py-1.5 text-right">{{ t('prep_th_chapters') }}</th>
-                  <th class="px-2 py-1.5 text-right">{{ t('prep_th_segments') }}</th>
                   <th class="px-2 py-1.5 text-right">{{ t('prep_th_size') }}</th>
                   <th class="px-2 py-1.5 text-left">{{ t('prep_th_video') }}</th>
                   <th class="px-2 py-1.5 text-left">{{ t('prep_col_audio') }}</th>
                   <th class="px-2 py-1.5 text-left">{{ t('prep_col_subs') }}</th>
+                  <th class="px-2 py-1.5"></th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-900">
                 <tr v-for="tt in prepDetailTitles" :key="'dt' + (tt.hb || tt.mpls)" :class="prepIsMainTitle(tt) ? 'bg-sky-950/40' : ''">
                   <td class="px-2 py-1 whitespace-nowrap">
                     <span class="text-white font-bold">{{ tt.hb || '–' }}</span>
-                    <span v-if="prepIsMainTitle(tt)" :title="t('prep_main_tip')" class="text-amber-300"> ★</span>
+                    <span v-if="prepIsMainTitle(tt)" :title="t('prep_main_tip')" class="text-amber-300"> ★ {{ t('prep_main_film') }}</span>
                     <span v-if="tt.scanned" :title="t('prep_scanned_tip')" class="text-emerald-400"> ✓</span>
                   </td>
                   <td class="px-2 py-1 text-slate-300">{{ tt.mpls || '—' }}</td>
                   <td class="px-2 py-1 text-right text-slate-200">{{ prepFmtDur(tt.duration) }}</td>
                   <td class="px-2 py-1 text-right">{{ tt.chapters || 0 }}</td>
-                  <td class="px-2 py-1 text-right">{{ tt.items || 1 }}</td>
                   <td class="px-2 py-1 text-right text-slate-400">{{ prepFmtSize(tt.size) }}</td>
                   <td class="px-2 py-1 text-indigo-300 whitespace-nowrap">{{ prepTitleVideo(tt) }}</td>
                   <td class="px-2 py-1 text-slate-300">{{ prepLangList(tt.audio) }}</td>
                   <td class="px-2 py-1 text-slate-400">{{ prepLangList(tt.subs) }}</td>
+                  <td class="px-2 py-1 text-right font-sans">
+                    <button v-if="prepDetail.src.status === 'ready' && tt.hb" type="button" @click="prepTitleJob(tt)" :title="(prepDetail.src.jobs || []).length ? t('prep_title_job_more_tip') : ''" class="text-sky-300 hover:text-sky-100 font-bold whitespace-nowrap cursor-pointer" data-prep-title-job>{{ (prepDetail.src.jobs || []).length ? t('prep_title_job_more') : t('prep_title_job') }} ›</button>
+                  </td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <details v-if="(prepDetail.src.filtered || []).length" class="hb-well p-2.5">
-            <summary class="cursor-pointer text-slate-300 font-bold">{{ t('prep_detail_filtered', prepDetail.src.filtered.length) }}</summary>
-            <div class="text-[11px] text-slate-500 mt-1.5">{{ t('prep_detail_filtered_tip') }}</div>
-            <div class="font-mono text-[11px] text-slate-400 mt-1.5 space-y-0.5">
-              <div v-for="f in prepDetail.src.filtered" :key="'df' + f.mpls">{{ f.mpls }} – {{ prepFilteredReason(f) }}</div>
-            </div>
-          </details>
         </div>
 
+        <!-- technické údaje: sbalené -->
+        <details class="hb-well p-2.5" data-prep-tech>
+          <summary class="cursor-pointer text-slate-300 font-bold">{{ t('prep_tech') }}</summary>
+          <div class="mt-2 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1 text-[11px] text-slate-300 font-mono">
+            <div><span class="text-slate-500">{{ t('prep_tech_load') }}:</span> {{ prepStatusLabel(prepDetail.src) }}</div>
+            <div><span class="text-slate-500">HandBrake:</span> {{ (prepDetail.src.info && prepDetail.src.info.hb_version) || prep.hbVersion || '—' }}</div>
+            <div class="md:col-span-2"><span class="text-slate-500">{{ t('prep_detail_timings') }}:</span> {{ prepTimingTip(prepDetail.src) || '—' }}<template v-if="prepDetail.src.runs && prepDetail.src.runs.length"> ({{ prepRunsText(prepDetail.src) }})</template></div>
+            <div v-if="prepMain(prepDetail.src)"><span class="text-slate-500">{{ t('prep_crop') }} (T:B:L:R):</span> {{ prepCropText(prepMain(prepDetail.src)) }}</div>
+            <div v-if="prepDetail.src.info && prepDetail.src.info.titles"><span class="text-slate-500">{{ t('prep_col_titles') }}:</span> {{ prepTitlesTip(prepDetail.src) }}</div>
+          </div>
+          <div v-if="(prepDetail.src.filtered || []).length" class="mt-2">
+            <div class="text-slate-300 font-bold">{{ t('prep_detail_filtered', prepDetail.src.filtered.length) }}</div>
+            <div class="text-[11px] text-slate-500 mt-0.5">{{ t('prep_detail_filtered_tip') }}</div>
+            <div class="font-mono text-[11px] text-slate-400 mt-1 space-y-0.5">
+              <div v-for="f in prepDetail.src.filtered" :key="'df' + f.mpls">{{ f.mpls }} – {{ prepFilteredReason(f) }}</div>
+            </div>
+          </div>
+        </details>
+
         <div class="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-800">
-          <button type="button" @click="prepRescan([prepDetail.src.id])" :title="t('prep_rescan_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-3 py-2 rounded-lg cursor-pointer flex items-center gap-1.5">
+          <button type="button" @click="prepRescan([prepDetail.src.id])" :title="t('prep_rescan_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold px-3 py-2 rounded-lg cursor-pointer flex items-center gap-1.5 mr-auto">
             <span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span>{{ t('prep_rescan_btn') }}</span>
           </button>
           <button type="button" @click="prepDetail.open = false" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('prep_close_btn') }}</button>
-          <button v-if="prepDetail.src.status === 'ready'" type="button" @click="prepDetail.open = false; edOpenDraft(prepDetail.src)" class="bg-sky-600 hover:bg-sky-500 text-white font-black px-3.5 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5">
-            <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ (prepDraftOf(prepDetail.src) && prepDraftOf(prepDetail.src).draft) ? t('prep_job_continue') : t('prep_job_create') }}</span>
+          <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).length" type="button" @click="prepDetailEdit(prepDetail.src)"
+                  class="bg-amber-600 hover:bg-amber-500 text-white font-black px-3.5 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5">
+            <span class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span><span>{{ t('prep_act_edit') }}</span>
           </button>
+          <button v-else-if="prepDetail.src.status === 'ready' && (prepDetail.src.state || {}).k === 'done'" type="button" @click="prepDetailAgain(prepDetail.src)"
+                  class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('prep_act_again') }}</button>
         </div>
       </template>
     </div>

@@ -175,6 +175,19 @@ class PrepSource(Base):
     sort_order = Column(Integer, default=0, index=True)
     added_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+    missing_since = Column(Float, default=0.0)     # 2.16.0-dev.4: kdy zdroj zmizel z Inputs (automatický úklid seznamu)
+
+
+class PrepDone(Base):
+    """Převedený zdroj (2.16.0-dev.4): po dokončení každé úlohy (i importované z HandBrake GUI) se uloží cesta jejího
+    zdroje. Stav „Převedeno“ v Nových úlohách pak nezávisí na mazání historie Dokončených."""
+    __tablename__ = "prep_done"
+
+    id = Column(Integer, primary_key=True, index=True)
+    path_key = Column(String, index=True)          # cesta zdroje úlohy: malá písmena, oddělovač /, bez BDMV / VIDEO_TS
+    job_id = Column(Integer, unique=True, index=True)
+    out_name = Column(String, default="")          # název hotového souboru (bez složky)
+    done_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class Preset(Base):

@@ -309,7 +309,10 @@ def sti_from_scan(t: dict, source_path: str, display_name: str = "", drive_label
     sti["ColorInformation"] = _color_info(t)
     # HB Cluster: prokládání a metadata zdroje (GUI je v SourceTitleInfo nemá – navíc, převodník je nečte)
     sti["HBC"] = {"InterlaceDetected": bool(t.get("InterlaceDetected")), "Metadata": t.get("Metadata") or {},
-                  "DurationS": round(duration_s(t.get("Duration")), 3)}
+                  "DurationS": round(duration_s(t.get("Duration")), 3),
+                  # titulky označené ve zdroji jako vynucené (pořadí titulků v Nových úlohách, 2.16.0-dev.4)
+                  "SubForced": [int(s.get("TrackNumber") or (i + 1)) for i, s in enumerate(t.get("SubtitleList") or [])
+                                if (s.get("Attributes") or {}).get("Forced")]}
     return sti
 
 

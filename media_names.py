@@ -186,3 +186,137 @@ def series_summary(folder_name: str, child_dirs=(), videos=(), direct_videos=())
         return None
     seasons = {e[0] for e in eps if e[0] is not None} | child_seasons | {x for x in own if x > 0}
     return {"seasons": sorted(seasons)[:100], "episodes": len(eps) or numbered}
+
+
+# ------------------------------------------------------------------------------ název a rok filmu (2.16.0-dev.4)
+# Jedna funkce pro sloupec Film v Nových úlohách, řazení podle roku i šablonu názvů výstupu.
+_EXT_RE = re.compile(r"\.(mkv|mp4|m4v|ts|m2ts|mts|mov|avi|webm|mpg|mpeg|wmv|iso)$", re.I)
+_EDITIONS = (
+    (r"director'?s" + _SEP + r"*cut", "Director's Cut"), (r"extended" + _SEP + r"*(?:edition|cut|version)?", "Extended"),
+    (r"theatrical" + _SEP + r"*(?:cut|edition|version)?", "Theatrical"), (r"unrated", "Unrated"), (r"uncut", "Uncut"),
+    (r"final" + _SEP + r"*cut", "Final Cut"), (r"ultimate" + _SEP + r"*(?:edition|cut)", "Ultimate Edition"),
+    (r"special" + _SEP + r"*edition", "Special Edition"), (r"collector'?s" + _SEP + r"*edition", "Collector's Edition"),
+    (r"anniversary" + _SEP + r"*edition", "Anniversary Edition"), (r"open" + _SEP + r"*matte", "Open Matte"),
+    (r"remastered", "Remastered"), (r"imax", "IMAX"), (r"criterion", "Criterion"), (r"redux", "Redux"),
+)
+_EDITION_RES = [(re.compile(r"(?<![a-z])" + rx + r"(?![a-z])", re.I), label) for rx, label in _EDITIONS]
+_EXTRA_RE = re.compile(r"(?<![a-z])(?:extras?|bonus(?:es)?|featurettes?|trailers?|behind" + _SEP + r"*the" + _SEP +
+                       r"*scenes|deleted" + _SEP + r"*scenes|making" + _SEP + r"*of)(?![a-z])", re.I)
+# Začátek technické části názvu vydání (po roce nebo bez roku): rozlišení, zdroj, kodek …
+_TECH_START_RE = re.compile(r"(?<![a-z0-9])(?:\d{3,4}[pi]|4k|uhd|hdr\d*|dv|sdr|blu-?ray|bdrip|brrip|bdremux|remux|web(?:-?dl|rip)?|"
+                            r"hdtv|dvd(?:rip|5|9)?|[xh]\.?26[45]|hevc|avc|av1|10.?bit|dts(?:-?hd)?|truehd|atmos|ddp?5\.1|"
+                            r"aac|ac3|flac|multi|complete|proper|repack|internal|limited)(?![a-z0-9])", re.I)
+_DISC_LABEL_RE = re.compile(r"^[A-Z0-9_]+$")
+# Obecný název souboru bez názvu filmu (MakeMKV „title_t00“, „A1_t00“, „movie.mkv“) – název a rok ze složky
+_MAKEMKV_SUFFIX_RE = re.compile(r"_t\d{2,3}$", re.I)
+_GENERIC_FILE_RE = re.compile(r"^(?:movie|film|title|main|feature|video|untitled|[a-z]\d{1,2})?$", re.I)
+
+
+def _clean_title(s: str) -> str:
+    s = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", s)
+    s = re.sub(r"[._]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -([")
+    s = re.sub(r"\(\s*\)", "", s).strip(" -([")
+    if s and s == s.lower():
+        s = re.sub(r"(?<![\w'])(\w)", lambda m: m.group(1).upper(), s)
+    return s
+
+
+def _year_split(stem: str):
+    """(název, rok) z jednoho názvu: poslední rozumný rok, před kterým je nějaký text (1917.2019 → 1917, 2019)."""
+    import datetime as _dt
+    max_y = _dt.date.today().year + 1
+    best = None
+    for m in _YEAR_RE.finditer(stem):
+        y = int(m.group(1))
+        if y < 1920 or y > max_y:
+            continue
+        before = stem[:m.start()]
+        if not re.sub(r"[\W_]+", "", before):
+            continue
+        best = (before, y)
+    if best is None:
+        return None
+    title = _clean_title(best[0])
+    return (title, best[1]) if title else None
+
+
+def _no_year_title(stem: str) -> str:
+    m = _TECH_START_RE.search(stem)
+    cut = stem[:m.start()] if m and m.start() > 0 else stem
+    return _clean_title(cut)
+
+
+def film_info(name: str, parents=(), kind: str = "") -> dict:
+    """Název, rok, edice a díl seriálu z názvu zdroje a nadřazených složek (nejbližší první).
+
+    → {"title", "year" (int nebo None), "edition", "show", "season", "episode", "episode_last", "ep_label", "extra"}.
+    Disk ve vnořené složce („SPRING_UHD“ v „Spring.2019.2160p…“) bere název ze složky vydání."""
+    base = _EXT_RE.sub("", str(name or ""))
+    parents = [str(p or "") for p in (parents or []) if p]
+    out = {"title": "", "year": None, "edition": "", "show": "", "season": None, "episode": None, "episode_last": None,
+           "ep_label": "", "extra": False}
+    joined = " ".join([base] + parents[:2])
+    for rx, label in _EDITION_RES:
+        if rx.search(joined):
+            out["edition"] = label
+            break
+    out["extra"] = bool(_EXTRA_RE.search(base) or (parents and _EXTRA_RE.search(parents[0])))
+    # díl seriálu (série může být jen ve složce)
+    hint = None
+    for p in parents[:2]:
+        ss = [x for x in seasons_of_name(p) if x > 0]
+        if len(ss) == 1:
+            hint = ss[0]
+            break
+    ep = episode_of(base, hint) if kind in ("", "file") else None
+    if ep:
+        out["season"], out["episode"], out["episode_last"] = ep[0], ep[1], ep[2]
+        out["ep_label"] = _fmt_ep(ep[0], ep[1], ep[2])
+        stem = base
+        cut = len(stem)
+        for rx in (_SXE_RE, _NXN_RE, _WORDS_RE, _CZ_RE, _EP_ONLY_RE):
+            m = rx.search(stem)
+            if m:
+                cut = min(cut, m.start())
+        show = _clean_title(_YEAR_RE.sub(" ", stem[:cut]))
+        if not show:                         # „S01E02.mkv“ ve složce seriálu
+            for p in parents:
+                s2 = _SEASON_WORD_RE.sub(" ", _SEASON_TOKEN_RE.sub(" ", p))
+                s2 = _no_year_title(_YEAR_RE.sub(" ", s2))
+                if s2:
+                    show = s2
+                    break
+        out["show"] = show
+        out["title"] = show
+        yr = _year_split(base[:cut]) or (parents and _year_split(parents[0]))
+        if yr:
+            out["year"] = yr[1]
+        return out
+    is_disc = kind in ("bd", "dvd", "iso", "iso_bd", "iso_dvd")
+    if not is_disc:
+        base = _MAKEMKV_SUFFIX_RE.sub("", base)          # „Inception_t00“ (MakeMKV) → „Inception“
+    generic = (not is_disc) and bool(parents) and bool(_GENERIC_FILE_RE.match(re.sub(r"[\s._-]+", "", base)))
+    # soubor: jen nejbližší složka (Radarr „Film (2020)/Film.mkv“); disk: i složka vydání nad složkou disku
+    cands = [base] + (parents[:2] if is_disc else parents[:1])
+    if generic:
+        cands = parents[:1] + [base]
+    disc_label = is_disc and bool(_DISC_LABEL_RE.match(base)) and ("_" in base or base.upper() in ("BDMV", "VIDEO_TS"))
+    if disc_label and parents:
+        cands = parents[:2] + [base]
+    own_words = set() if generic else set(re.findall(r"[a-z0-9]{3,}", _no_year_title(base).lower()))
+    for c in cands:
+        ys = _year_split(c)
+        if not ys:
+            continue
+        if c is not base and not is_disc and own_words and not (own_words & set(re.findall(r"[a-z0-9]{3,}", ys[0].lower()))):
+            continue                         # soubor bez roku ve složce s jiným názvem (např. „Movies 2020“)
+        out["title"], out["year"] = ys
+        return out
+    for c in cands:
+        t = _no_year_title(c)
+        if t and not (disc_label and c == base and parents) and not (generic and c is base):
+            out["title"] = t
+            return out
+    out["title"] = _clean_title(base) or base
+    return out

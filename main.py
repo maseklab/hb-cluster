@@ -22,7 +22,7 @@ import datetime
 import threading
 import urllib.parse
 import ipaddress
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Union
 import anyio
 from sqlalchemy import or_
 from sqlalchemy.exc import OperationalError
@@ -36,6 +36,7 @@ import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_en
 import security as sec       # volitelné přihlášení do webu (Nastavení → Zabezpečení)
 import prep                  # záložka Nové úlohy – načtení zdrojů z Inputs a sken HandBrake (2.16, BETA)
 import job_editor as je      # Nové úlohy: presety, editor úlohy, do fronty, úprava čekající úlohy (2.16.0-dev.3)
+import prep_rules           # Nové úlohy: pravidla stop a šablony názvů výstupu (2.16.0-dev.4)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
@@ -884,6 +885,14 @@ def startup_event():
         prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
+    try:
+        prep.backfill_done()                      # převedené zdroje z dokončených úloh (stav „Převedeno“, 2.16.0-dev.4)
+    except Exception as e:
+        mc.logger.warning(f"prep done backfill failed: {e}")
+    try:
+        je.start_autofill()                       # předvyplnění úloh u načtených zdrojů (dávka, 2.16.0-dev.4)
+    except Exception as e:
+        mc.logger.warning(f"prep autofill start failed: {e}")
     try:
         je.prefetch_lists(delay_s=45)             # nabídky editoru a vestavěné presety HandBrake z HandBrakeCLI
     except Exception as e:
@@ -2057,6 +2066,7 @@ class EdOpenData(BaseModel):
     title: Optional[int] = None
     preset_key: Optional[str] = ""
     new: bool = False
+    draft_id: Optional[int] = None      # konkrétní rozpracovaná úloha zdroje (verze 1080p …, 2.16.0-dev.4)
 
 
 class EdTaskData(BaseModel):
@@ -2154,7 +2164,7 @@ def api_v2_editor_encoder(id: str):
 
 @fastapi_app.post("/api/v2/prep/draft")
 def api_v2_prep_draft_open(data: EdOpenData):
-    res = je.draft_open(data.source_id, data.title, data.preset_key or "", bool(data.new))
+    res = je.draft_open(data.source_id, data.title, data.preset_key or "", bool(data.new), draft_id=data.draft_id)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
@@ -2181,6 +2191,51 @@ def api_v2_prep_draft_queue(did: int, data: EdTaskData):
 @fastapi_app.post("/api/v2/prep/draft/{did}/delete")
 def api_v2_prep_draft_delete(did: int):
     return je.draft_delete(did)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/reviewed")
+def api_v2_prep_draft_reviewed(did: int):
+    """Editor rozpracované úlohy zavřen: úloha je zkontrolovaná (mírné důvody ke kontrole pominou, 2.16.0-dev.4)."""
+    res = je.draft_reviewed(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=404)
+
+
+class PrepBulkData(BaseModel):
+    action: str
+    ids: List[int] = []
+    draft_ids: List[int] = []
+    value: Optional[Union[str, float, int]] = None
+
+
+@fastapi_app.post("/api/v2/prep/bulk")
+def api_v2_prep_bulk(data: PrepBulkData):
+    """Hromadné úpravy vybraných zdrojů (Nové úlohy, 2.16.0-dev.4): preset, RF, pravidla stop znovu, verze 1080p,
+    název podle šablony, Do fronty (jen Připraveno, v pořadí tabulky)."""
+    res = je.bulk(str(data.action or ""), (data.ids or [])[:PREP_MAX_IDS], data.value, (data.draft_ids or [])[:PREP_MAX_IDS])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepNamingData(BaseModel):
+    naming: Dict = {}
+
+
+@fastapi_app.post("/api/v2/prep/naming_preview")
+def api_v2_prep_naming_preview(data: PrepNamingData):
+    """Živý náhled šablony názvů výstupu (Nastavení → Nové úlohy, 2.16.0-dev.4)."""
+    return {"ok": True, "items": je.naming_preview(data.naming or {})}
+
+
+class PrepSeriesData(BaseModel):
+    show: str
+    season: Optional[int] = None
+    preset_key: str = ""
+
+
+@fastapi_app.post("/api/v2/prep/series")
+def api_v2_prep_series(data: PrepSeriesData):
+    """Preset pro celý seriál nebo jednu sérii (zapamatuje se pro další díly, 2.16.0-dev.4)."""
+    res = je.set_series_preset(str(data.show or "")[:300], data.season, str(data.preset_key or "")[:200])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
 @fastapi_app.get("/api/v2/prep/draft/{did}/checks")
@@ -3326,6 +3381,7 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
             setattr(job, "is_paused", False)
             job.progress = 100.0
             job.completed_at = datetime.datetime.utcnow()
+            prep.record_done(db, job)    # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4)
             job.error_code = None
             job.error_detail = None
             setattr(job, "disk_hold_reason", "")
@@ -3782,6 +3838,8 @@ def api_v2_get_state(request: Request):
             "server_time": int(now_t),
             "version": mc.MANAGER_VERSION,
             "manager_version": mc.MANAGER_VERSION,
+            "manager_uptime_s": int(time.monotonic() - mc.MANAGER_STARTED_MONO),
+            "workers_connect_grace_s": mc.WORKERS_CONNECT_GRACE_S,
             "tz_offset_min": mc.utc_offset_minutes(),
             "eta_accuracy": mc.eta_accuracy_summary(),
             "worker_target_version": mc.WORKER_VERSION,
@@ -3810,6 +3868,8 @@ def api_v2_get_state(request: Request):
                 "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                 "write_mkv_stats": mc.AppState.write_mkv_stats,
                 "write_encoding_tags": bool(getattr(mc.AppState, "write_encoding_tags", True)),
+                "prep_interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", True)),
+                **_prep_settings_view(),
                 "lpcm_passthru": mc.AppState.lpcm_passthru,
                 "gpu_hw_decode": mc.AppState.gpu_hw_decode,
                 "qsv_low_power": mc.AppState.qsv_low_power,
@@ -4768,7 +4828,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
                     "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
                     "qsv_low_power", "smart_premux", "auto_update_binaries", "auto_update_cluster",
-                    "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full"
+                    "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full",
+                    "prep_interlace_auto"
                 ):
                     if bk in req.settings:
                         setattr(mc.AppState, bk, False if (bk == "smart_premux" and not pm_ok) else bool(req.settings[bk]))
@@ -4821,7 +4882,11 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                         else:
                             val_p = mc.sanitize_path(req.settings[pk]) if pk.endswith("_dir") else str(req.settings[pk]).strip()
                         setattr(mc.AppState, pk, val_p)
+                # Nové úlohy (2.16.0-dev.4): pravidla stop, názvy, verze 1080p, úklid seznamu, skeny, výchozí preset
+                prep_changed = _apply_prep_settings(req.settings)
                 mc.save_manager_config()
+                if prep_changed:
+                    prep.ENGINE.bump()
                 if "auto_update_binaries" in req.settings:
                     mc.toolsets.tick(force=True)   # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
     except HTTPException:
@@ -4836,6 +4901,41 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
         "ui_lang": mc.AppState.ui_lang,
         **action_extra
     }
+
+
+def _prep_settings_view() -> dict:
+    """Nastavení Nových úloh pro web (Nastavení → Nové úlohy, 2.16.0-dev.4)."""
+    return {
+        "prep_scan_parallel": int(getattr(mc.AppState, "prep_scan_parallel", 1) or 1),
+        "prep_default_preset": str(getattr(mc.AppState, "prep_default_preset", "auto") or "auto"),
+        "prep_track_rules": prep_rules.sanitize_track_rules(getattr(mc.AppState, "prep_track_rules", {})),
+        "prep_naming": prep_rules.sanitize_naming(getattr(mc.AppState, "prep_naming", {})),
+        "prep_add_1080p": str(getattr(mc.AppState, "prep_add_1080p", "never") or "never"),
+        "prep_auto_clean": bool(getattr(mc.AppState, "prep_auto_clean", True)),
+        "prep_auto_clean_days": int(getattr(mc.AppState, "prep_auto_clean_days", 7) or 7),
+    }
+
+
+def _apply_prep_settings(st: dict) -> bool:
+    """Nastavení Nových úloh z webu (update_settings). Vrátí True, když se něco změnilo."""
+    before = json.dumps(_prep_settings_view(), sort_keys=True)
+    if "prep_track_rules" in st:
+        mc.AppState.prep_track_rules = prep_rules.sanitize_track_rules(st.get("prep_track_rules"))
+    if "prep_naming" in st:
+        mc.AppState.prep_naming = prep_rules.sanitize_naming(st.get("prep_naming"))
+    if st.get("prep_add_1080p") in ("never", "always"):
+        mc.AppState.prep_add_1080p = st["prep_add_1080p"]
+    if "prep_auto_clean" in st:
+        mc.AppState.prep_auto_clean = bool(st["prep_auto_clean"])
+    if st.get("prep_auto_clean_days") is not None:
+        mc.AppState.prep_auto_clean_days = mc.clamp_num(st["prep_auto_clean_days"], 1, 365, 7, as_int=True)
+    if st.get("prep_scan_parallel") is not None:
+        prep.set_parallel(st["prep_scan_parallel"])
+    dp = st.get("prep_default_preset")
+    if isinstance(dp, str) and len(dp) <= 200 and re.match(r"^(auto|manual|(hbc|hb|user):.+)$", dp):
+        mc.AppState.prep_default_preset = dp
+    mc.sanitize_prep_settings()
+    return json.dumps(_prep_settings_view(), sort_keys=True) != before
 
 
 @fastapi_app.get("/api/v2/changelog")

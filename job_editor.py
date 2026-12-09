@@ -34,6 +34,8 @@ import prep
 import presets as ps
 import job_builder as jb
 import hb_catalog as hc
+import prep_rules as pr
+import media_names as mn
 from database import SessionLocal, set_tx_immediate
 
 PRESET_CACHE_DIR = os.path.join(prep.PREP_DIR, "presets")
@@ -1005,7 +1007,113 @@ def _set_preset_ref(item: dict, preset_key: str, meta: dict = None):
         hbo.pop("preset_ver", None)
 
 
-def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: str = "") -> tuple:
+# ------------------------------------------------------------------------------ dávka (2.16.0-dev.4)
+# Předvyplnění všech načtených zdrojů, pravidla stop, šablony názvů, verze 1080p ze 4K, presety seriálů, hromadné
+# úpravy. Rozpracovaná úloha (prep_items) má v notes: default (proč tento preset), review (co zkontrolovat), variant
+# (main / 1080p), manual (upraveno ručně), reviewed (uživatel úlohu prošel v editoru), sum (přehled pro tabulku),
+# rules (zpráva pravidel stop).
+_draft_lock = threading.RLock()
+DRAFT_VARIANTS = ("main", "1080p")
+DISPLAY_PRESET = "hbc:1080p Digital"      # „vybrat ručně“: úloha se zobrazí s tímto presetem, do fronty nepůjde
+AUTOFILL_EVERY_S = 15.0
+_autofill = {"started": False, "event": threading.Event(), "stop": False}
+
+
+def _rules_now() -> dict:
+    return pr.sanitize_track_rules(getattr(mc.AppState, "prep_track_rules", {}))
+
+
+def _naming_now() -> dict:
+    return pr.sanitize_naming(getattr(mc.AppState, "prep_naming", {}))
+
+
+def _row_info(row) -> dict:
+    try:
+        return json.loads(row.info) if row.info else {}
+    except ValueError:
+        return {}
+
+
+def series_key(film: dict) -> str:
+    return re.sub(r"[\W_]+", " ", str((film or {}).get("show") or "").lower()).strip()[:200]
+
+
+def series_preset_for(film: dict):
+    """Preset pro díl seriálu: série, jinak celý seriál (Nové úlohy → seriál). → klíč nebo ""."""
+    k = series_key(film)
+    if not k:
+        return ""
+    m = (getattr(mc.AppState, "prep_series_presets", {}) or {}).get(k) or {}
+    se = film.get("season")
+    return m.get(str(se)) if se is not None and m.get(str(se)) else (m.get("*") or "")
+
+
+def _source_stem(row) -> str:
+    base = os.path.splitext(row.name)[0] if row.kind in ("file", "iso", "iso_bd", "iso_dvd") else row.name
+    return safe_out_name(base)
+
+
+def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant: str) -> str:
+    """Název výstupu: šablona z Nastavení (u filmů), jinak podle zdroje; u verze 1080p přípona podle knihovny."""
+    film = prep.film_of(row.rel_path, row.name, row.kind)
+    version = ""
+    if variant == "1080p":
+        version = "1080p"
+    elif preset_key and pr.is_4k_sti(sti) and 0 < int(preset.get("PictureHeight") or 0) <= 1080:
+        version = "1080p"                     # 4K zdroj s presetem 1080p (konvence autora: „Název (ROK) - 1080p“)
+    parts = [x for x in str(row.rel_path or "").split("/") if x]
+    folder = parts[-2] if len(parts) >= 2 else ""
+    hdr = str(((_row_info(row).get("main") or {}).get("hdr")) or "")
+    fields = pr.name_fields(film, task, sti, row.kind, row.name, folder, hdr)
+    naming = _naming_now()
+    if film.get("ep_label"):                  # díly seriálu: šablony jsou pro filmy – název podle zdroje
+        naming = dict(naming, profile="off")
+    return safe_out_name(pr.render_name(naming, fields, _source_stem(row), version))
+
+
+def _lang_present(task: dict, lang: str) -> tuple:
+    a = any(str(((t.get("ScannedTrack") or {}).get("LanguageCode")) or "und").lower() == lang
+            for t in task.get("AudioTracks") or [])
+    s = any(str(((t.get("SourceTrack") or {}).get("LanguageCode")) or (t.get("SrtLangCode") or "und")).lower() == lang
+            for t in task.get("SubtitleTracks") or [])
+    return a, s
+
+
+def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: bool, variant: str = "main",
+                prev: dict = None, manual=None, reviewed=None) -> dict:
+    """Poznámky rozpracované úlohy: co zkontrolovat a přehled pro tabulku (počítá se při každém uložení)."""
+    prev = prev or {}
+    t = item.get("Task") or {}
+    sti = item.get("SourceTitleInfo") or {}
+    d = dflt if dflt is not None else prev.get("default")
+    rules = _rules_now()
+    first = rules["langs"][0] if rules["langs"] else ""
+    review = []
+    if not preset_key:
+        review.append({"code": "no_preset"})
+    elif d and d.get("verify") and preset_key == d.get("key"):
+        review.append({"code": "verify_preset", "year": d.get("year")})
+    has_a, has_s = _lang_present(t, first) if first else (True, True)
+    if rules_on and first and first != "und" and not has_a and not has_s:
+        review.append({"code": "no_lang", "lang": first})
+    if (sti.get("HBC") or {}).get("InterlaceDetected") and not t.get("DeinterlaceFilter"):
+        review.append({"code": "interlaced"})
+    stem, ext = _out_name_of(item)
+    res = sti.get("Resolution") or {}
+    ow, oh = int(t.get("Width") or 0), int(t.get("Height") or 0)
+    sm = {"preset_name": (meta or {}).get("name") or "", "out": stem + ext,
+          "res": pr.resolution_label(ow or res.get("Width"), oh or res.get("Height")), "tracks": pr.tracks_summary(t),
+          "no_audio_first": bool(rules_on and first and first != "und" and not has_a), "lang": first if rules_on else ""}
+    return {"default": d, "review": review, "variant": variant if variant in DRAFT_VARIANTS else "main",
+            "manual": bool(prev.get("manual")) if manual is None else bool(manual),
+            "reviewed": bool(prev.get("reviewed")) if reviewed is None else bool(reviewed),
+            "rules_on": bool(rules_on), "sum": sm}
+
+
+def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: str = "", variant: str = "main",
+                      base_task: dict = None) -> tuple:
+    """Úloha ze zdroje jako HandBrake GUI + pravidla stop + název podle šablony.
+    → (položka fronty, klíč presetu, výchozí preset (proč), pravidla použita)"""
     titles = (data.get("hb") or {}).get("titles") or {}
     tj = titles.get(str(int(title)))
     if tj is None:
@@ -1016,41 +1124,80 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     disc_name = ((data.get("info") or {}).get("disc_name")) or ""
     sti = jb.sti_from_scan(tj, abs_src, row.name, disc_name or row.name, (data.get("hb") or {}).get("main") or 0)
     dflt = None
+    limit_1080 = False
+    if variant == "1080p" and preset_key:
+        mapped = pr.preset_1080p_for(preset_key)
+        if mapped:
+            preset_key = mapped               # 4K Analog → 1080p Analog, 4K Digital → 1080p Digital, 4K Purist → 1080p Analog
+        else:
+            p0 = get_preset(preset_key)[0] or {}
+            h0 = int(p0.get("PictureHeight") or 0)
+            limit_1080 = not (0 < h0 <= 1080)  # jiný preset: týž preset s omezením na 1920 × 1080
     if not preset_key:
-        dflt = default_preset_for(sti, [row.name, row.rel_path])
-        preset_key = dflt["key"]
+        film = prep.film_of(row.rel_path, row.name, row.kind)
+        sp = series_preset_for(film)
+        if sp and get_preset(sp)[0] is not None:
+            preset_key = sp
+            dflt = {"key": sp, "reason": "series", "verify": False, "season": film.get("season")}
+        else:
+            dflt = default_preset_for(sti, [row.name, row.rel_path])
+            preset_key = dflt["key"]
     preset, meta = get_preset(preset_key) if preset_key else (None, None)
     if preset is None:
         preset_key = ""
-        preset, meta = get_preset("hbc:1080p Digital")      # jen pro zobrazení – do fronty nepůjde bez volby presetu
+        preset, meta = get_preset(DISPLAY_PRESET)        # jen pro zobrazení – do fronty nepůjde bez volby presetu
     container = hc.container_from_fileformat(preset.get("FileFormat"))
-    if not out_name:
-        base = os.path.splitext(row.name)[0] if row.kind in ("file", "iso", "iso_bd", "iso_dvd") else row.name
-        out_name = safe_out_name(base)
-        res = sti.get("Resolution") or {}
-        if preset_key and (int(res.get("Width") or 0) > 1920 or int(res.get("Height") or 0) > 1080) \
-                and 0 < int(preset.get("PictureHeight") or 0) <= 1080:
-            out_name = safe_out_name(out_name + " - 1080p")       # konvence autora: „Název (ROK) - 1080p“
-    dest = os.path.join(mc.get_manager_outputs_dir(), out_name + container["ext"])
-    task = jb.build_task(sti, preset, source=abs_src, destination=dest,
+    task = jb.build_task(sti, preset, source=abs_src, destination="",
                          encoder_lists=_encoder_lists_for(str(preset.get("VideoEncoder") or "")),
-                         interlace_auto=bool(getattr(mc.AppState, "prep_interlace_auto", False)))
+                         interlace_auto=bool(getattr(mc.AppState, "prep_interlace_auto", True)))
+    if limit_1080:
+        pr.limit_task_to_1080p(task, sti)
+    rules = _rules_now()
+    rules_on = pr.rules_apply_to(rules, preset_key or DISPLAY_PRESET)
+    if rules_on:
+        pr.apply_track_rules(task, sti, preset, rules)
+    if base_task is not None:                 # verze 1080p: stejné stopy jako hlavní úloha
+        task["AudioTracks"] = copy.deepcopy(base_task.get("AudioTracks") or [])
+        task["SubtitleTracks"] = copy.deepcopy(base_task.get("SubtitleTracks") or [])
+    if not out_name:
+        out_name = _out_stem(row, sti, task, preset, preset_key, variant)
+    task["Destination"] = os.path.join(mc.get_manager_outputs_dir(), safe_out_name(out_name) + container["ext"])
     name = (meta or {}).get("name") or preset.get("PresetName") or ""
     item = jb.build_item(sti, task, name, abs_src, {"origin": "web", "prep_source": row.id,
                                                     "scan_hb": prep.hb_version(), "preset_key": preset_key})
     if preset_key:
         _set_preset_ref(item, preset_key, meta)
-    return item, preset_key, dflt
+    return item, preset_key, dflt, rules_on
 
 
-def draft_open(source_id: int, title=None, preset_key: str = "", new: bool = False) -> dict:
+def _main_title(data: dict) -> int:
+    return int((data.get("hb") or {}).get("main") or next(iter(((data.get("hb") or {}).get("titles") or {"1": 0}))))
+
+
+def _insert_draft(db, row, title, preset_key, item, notes) -> models.PrepItem:
+    d2 = models.PrepItem(source_id=row.id, created_at=_now())
+    db.add(d2)
+    d2.title, d2.preset_key, d2.payload = int(title), preset_key, json.dumps(item, ensure_ascii=False)
+    d2.out_name, d2.status, d2.updated_at = _out_name_of(item)[0], "draft", _now()
+    d2.notes = json.dumps(notes, ensure_ascii=False)
+    db.flush()
+    return d2
+
+
+def draft_open(source_id: int, title=None, preset_key: str = "", new: bool = False, draft_id=None) -> dict:
     db = SessionLocal()
     try:
         row = _source_row(db, source_id)
         d = None
-        if row is not None and not new:
-            d = (db.query(models.PrepItem).filter(models.PrepItem.source_id == row.id, models.PrepItem.status == "draft")
-                 .order_by(models.PrepItem.updated_at.desc()).first())
+        if row is not None and draft_id is not None and not new:
+            d = db.query(models.PrepItem).filter(models.PrepItem.id == int(draft_id), models.PrepItem.source_id == row.id,
+                                                 models.PrepItem.status == "draft").first()
+        elif row is not None and not new:
+            ds_ = (db.query(models.PrepItem).filter(models.PrepItem.source_id == row.id, models.PrepItem.status == "draft")
+                   .order_by(models.PrepItem.updated_at.desc()).all())
+            # hlavní úloha má přednost před odvozenou verzí 1080p
+            ds_.sort(key=lambda x: 0 if (_notes(x).get("variant") or "main") == "main" else 1)
+            d = ds_[0] if ds_ else None
     finally:
         db.close()                      # jen čtení – sken a sestavení úlohy běží mimo transakci (viz _tx)
     if row is None:
@@ -1062,36 +1209,46 @@ def draft_open(source_id: int, title=None, preset_key: str = "", new: bool = Fal
         return {"ok": False, "error": "not_ready"}
     if d is not None and title is None and not preset_key:
         return model(json.loads(d.payload or "{}"), d.preset_key or "", "draft", d.id, extra=_draft_extra(row, data, d))
-    t_no = int(title) if title is not None else int((data.get("hb") or {}).get("main") or
-                                                    next(iter((data["hb"]["titles"]))))
+    t_no = int(title) if title is not None else _main_title(data)
     try:
-        item, pk, dflt = _build_draft_item(row, data, t_no, preset_key)
+        item, pk, dflt, rules_on = _build_draft_item(row, data, t_no, preset_key)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
-    with _tx() as db:
+    meta = get_preset(pk)[1] if pk else None
+    with _draft_lock, _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first() if d is not None else None
+        prev = _notes(d2) if d2 is not None else {}
+        variant = (prev.get("variant") or "main") if d2 is not None else "main"
+        notes = draft_notes(item, pk, meta, dflt, rules_on, variant, prev, manual=False)
         if d2 is None or d2.status != "draft":
-            d2 = models.PrepItem(source_id=row.id, created_at=_now())
-            db.add(d2)
-        d2.title, d2.preset_key, d2.payload = t_no, pk, json.dumps(item, ensure_ascii=False)
-        d2.out_name, d2.status, d2.updated_at = _out_name_of(item)[0], "draft", _now()
-        if dflt:
-            d2.notes = json.dumps({"default": dflt}, ensure_ascii=False)
-        db.flush()
+            d2 = _insert_draft(db, row, t_no, pk, item, notes)
+        else:
+            d2.title, d2.preset_key, d2.payload = t_no, pk, json.dumps(item, ensure_ascii=False)
+            d2.out_name, d2.status, d2.updated_at = _out_name_of(item)[0], "draft", _now()
+            d2.notes = json.dumps(notes, ensure_ascii=False)
+            db.flush()
         extra = _draft_extra(row, data, d2)
         did = d2.id
+    prep.PREFILL_ERRORS.pop(row.id, None)
+    prep.ENGINE.bump()
     return model(item, pk, "draft", did, extra=extra)
 
 
-def _draft_extra(row, data, d) -> dict:
+def _notes(d) -> dict:
     try:
-        notes = json.loads(d.notes or "{}")
+        return json.loads(d.notes or "{}") if d is not None else {}
     except ValueError:
-        notes = {}
-    return {"source": {"id": row.id, "name": row.name, "rel": row.rel_path, "kind": row.kind},
+        return {}
+
+
+def _draft_extra(row, data, d) -> dict:
+    notes = _notes(d)
+    return {"source": {"id": row.id, "name": row.name, "rel": row.rel_path, "kind": row.kind,
+                       "film": prep.film_of(row.rel_path, row.name, row.kind)},
             "titles": _titles_of(data), "title": d.title, "default": notes.get("default"),
             "srt_files": [{k: v for k, v in f.items()} for f in subtitle_files(prep.resolve_rel(row.rel_path))],
-            "status": d.status, "job_id": d.job_id}
+            "status": d.status, "job_id": d.job_id, "variant": notes.get("variant") or "main",
+            "review": notes.get("review") or [], "manual": bool(notes.get("manual")), "reviewed": bool(notes.get("reviewed"))}
 
 
 def _read_draft(draft_id):
@@ -1107,19 +1264,24 @@ def _read_draft(draft_id):
     return d, row, prep.cache_load(row.cache_key) or {}
 
 
-def draft_rebuild(draft_id: int, preset_key: str = None, title=None) -> dict:
-    """Jiný preset nebo titul: úloha se sestaví znovu (jako v GUI – stopy podle nového presetu)."""
+def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=None, why: dict = None) -> dict:
+    """Jiný preset nebo titul: úloha se sestaví znovu (jako v GUI – stopy podle nového presetu).
+    why = proč tento preset (sloupec Preset): zvolený uživatelem, pro sérii …; None = beze změny."""
     d, row, data = _read_draft(draft_id)
     if d is None or row is None:
         return {"ok": False, "error": "not_found"}
     if d.status != "draft":
         return {"ok": False, "error": "queued"}
     item_old = json.loads(d.payload or "{}")
+    prev = _notes(d)
+    variant = prev.get("variant") or "main"
     t_no = int(title) if title is not None else int(d.title or 1)
     pk = preset_key if preset_key is not None else (d.preset_key or "")
     keep_name = _out_name_of(item_old)[0] if title is None else ""
+    base_task = _main_task_of(row.id) if variant == "1080p" else None
     try:
-        item, pk2, _ = _build_draft_item(row, data, t_no, pk, keep_name if preset_key is None else "")
+        item, pk2, _, rules_on = _build_draft_item(row, data, t_no, pk, keep_name if preset_key is None else "",
+                                                   variant=variant, base_task=base_task)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     if pk and not pk2:
@@ -1127,14 +1289,33 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None) -> dict:
     hbo = item_old.get("HBCluster") or {}
     if hbo.get("dts_hd_mode"):
         item["HBCluster"]["dts_hd_mode"] = hbo["dts_hd_mode"]
+    meta = get_preset(pk2)[1] if pk2 else None
     with _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
         if d2 is None or d2.status != "draft":
             return {"ok": False, "error": "not_found" if d2 is None else "queued"}
         d2.title, d2.preset_key, d2.payload, d2.updated_at = t_no, pk2, json.dumps(item, ensure_ascii=False), _now()
         d2.out_name = _out_name_of(item)[0]
+        if why is None and preset_key is not None and preset_key != (d.preset_key or ""):
+            why = {"key": pk2, "reason": "chosen", "verify": False}      # preset vybraný v editoru
+        d2.notes = json.dumps(draft_notes(item, pk2, meta, why, rules_on, variant, prev, manual=False, reviewed=reviewed),
+                              ensure_ascii=False)
         extra = _draft_extra(row, data, d2)
+    prep.ENGINE.bump()
     return model(item, pk2, "draft", d.id, extra=extra)
+
+
+def _main_task_of(source_id: int):
+    """Úloha (Task) hlavní rozpracované úlohy zdroje – pro verzi 1080p se stejnými stopami. Jinak None."""
+    db = SessionLocal()
+    try:
+        for d in db.query(models.PrepItem).filter(models.PrepItem.source_id == int(source_id),
+                                                  models.PrepItem.status == "draft").order_by(models.PrepItem.id).all():
+            if (_notes(d).get("variant") or "main") == "main":
+                return (json.loads(d.payload or "{}").get("Task")) or None
+    finally:
+        db.close()
+    return None
 
 
 def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, changed: str, preset_key: str) -> dict:
@@ -1171,7 +1352,7 @@ def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, change
 
 
 def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str = "", changed: str = "",
-                 preset_key: str = None) -> dict:
+                 preset_key: str = None, manual: bool = True) -> dict:
     """Úprava rozpracované úlohy (uloží se hned). preset_key bez přestavby = jen odkaz na preset (např. po uložení
     nastavení jako nový preset – úloha se nemění, jen přestane být „(Modified)“)."""
     d, row, data = _read_draft(draft_id)
@@ -1186,17 +1367,40 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
         if base is None:
             return {"ok": False, "error": "preset_not_found"}
         pk = preset_key
+    old_item = json.loads(d.payload or "{}")
+    old_sig = json.dumps([old_item.get("Task"), old_item.get("HBCluster")], sort_keys=True)
     item = _apply_edits(json.loads(d.payload or "{}"), task, out_name, dts_mode, changed, pk)
     if meta is not None:
         _set_preset_ref(item, pk, meta)
+    prev = _notes(d)
+    # „upraveno ručně“ jen při skutečné změně (zavření editoru bez úprav úlohu neoznačí)
+    edited = json.dumps([item.get("Task"), item.get("HBCluster")], sort_keys=True) != old_sig
+    meta2 = meta or (get_preset(pk)[1] if pk else None)
     with _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
         if d2 is None or d2.status != "draft":
             return {"ok": False, "error": "not_found" if d2 is None else "queued"}
         d2.payload, d2.out_name, d2.updated_at = json.dumps(item, ensure_ascii=False), _out_name_of(item)[0], _now()
         d2.preset_key = pk
+        d2.notes = json.dumps(draft_notes(item, pk, meta2, None, bool(prev.get("rules_on")), prev.get("variant") or "main",
+                                          prev, manual=True if (manual and edited) else None), ensure_ascii=False)
         extra = _draft_extra(row, data, d2)
+    prep.ENGINE.bump()
     return model(item, pk, "draft", d.id, extra=extra)
+
+
+def draft_reviewed(draft_id: int) -> dict:
+    """Uživatel úlohu prošel v editoru (zavřel ho): mírné důvody ke kontrole (ověřit preset, chybí jazyk, prokládání,
+    minulá chyba) už stav Zkontrolovat nedrží. Bez presetu zůstává Zkontrolovat."""
+    with _tx() as db:
+        d = db.query(models.PrepItem).filter(models.PrepItem.id == int(draft_id)).first()
+        if d is None or d.status != "draft":
+            return {"ok": False, "error": "not_found"}
+        n = _notes(d)
+        n["reviewed"] = True
+        d.notes = json.dumps(n, ensure_ascii=False)
+    prep.ENGINE.bump()
+    return {"ok": True}
 
 
 def draft_queue(draft_id: int, force: bool = False) -> dict:
@@ -1223,32 +1427,413 @@ def draft_queue(draft_id: int, force: bool = False) -> dict:
                 d2.payload = json.dumps(item, ensure_ascii=False)
     if jid is None:
         return {"ok": False, "error": "import_failed"}
+    prep.invalidate_job_index()
+    prep.ENGINE.bump()
     mc.append_manager_log(mc.T("prep_log_queued", row.name, jid))
     return {"ok": True, "added": added, "job_id": jid}
 
 
 def draft_delete(draft_id: int) -> dict:
+    """Zahodit rozpracovanou úlohu. U hlavní úlohy zdroje, který není ve frontě ani převedený, připraví předvyplnění
+    za chvíli novou s výchozími hodnotami (= vrátit výchozí); odvozená verze 1080p zmizí."""
     with _tx() as db:
         d = db.query(models.PrepItem).filter(models.PrepItem.id == int(draft_id)).first()
         if d is not None and d.status == "draft":
             db.delete(d)
+    prep.ENGINE.bump()
+    trigger_autofill()
     return {"ok": True}
 
 
 def drafts_by_source() -> dict:
-    """{id zdroje: {"draft": id, "queued": počet}} pro tabulku Nových úloh."""
+    """{id zdroje: {"draft": id hlavní rozpracované úlohy, "queued": úloh ve frontě}} – pro starší web a testy.
+    Počet ve frontě se bere z úloh (Fronta), ne z odeslaných záznamů (dřív zůstával navždy, 2.16.0-dev.4)."""
+    idx = prep.job_source_index()
+    db = SessionLocal()
+    try:
+        rows = db.query(models.PrepSource.id, models.PrepSource.rel_path).all()
+        drafts = prep._drafts_by_source(db)
+    finally:
+        db.close()
+    out = {}
+    for sid, rel in rows:
+        q = int(prep.job_marks_for(rel, idx).get("queued") or 0)
+        ds_ = drafts.get(int(sid)) or []
+        if q or ds_:
+            out[int(sid)] = {"draft": ds_[0]["id"] if ds_ else None, "queued": q, "drafts": [x["id"] for x in ds_]}
+    return out
+
+
+# ------------------------------------------------------------------------------ předvyplnění (B1)
+def trigger_autofill():
+    _autofill["event"].set()
+
+
+def start_autofill():
+    if _autofill["started"]:
+        return
+    _autofill["started"] = True
+    _autofill["stop"] = False
+    threading.Thread(target=_autofill_loop, name="prep-autofill", daemon=True).start()
+
+
+def stop_autofill():
+    _autofill["stop"] = True
+    _autofill["event"].set()
+
+
+def refresh_legacy_drafts() -> int:
+    """Rozpracované úlohy z 2.16.0-dev.3 (v poznámkách jen výchozí preset): doplní přehled pro tabulku a důvody ke
+    kontrole z uložené úlohy – úloha samotná se nemění (pravidla stop se na ni dodatečně nepoužijí)."""
+    db = SessionLocal()
+    try:
+        rows = [(d.id, d.preset_key or "", d.payload, d.notes) for d in
+                db.query(models.PrepItem).filter(models.PrepItem.status == "draft").all()]
+    finally:
+        db.close()
+    n = 0
+    for did, pk, payload, notes in rows:
+        try:
+            nt = json.loads(notes) if notes else {}
+            if not isinstance(nt, dict):
+                nt = {}
+        except ValueError:
+            nt = {}
+        if "sum" in nt:
+            continue
+        try:
+            item = json.loads(payload or "{}")
+            meta = get_preset(pk)[1] if pk else None
+            new = draft_notes(item, pk, meta, nt.get("default"), False, "main", nt)
+        except Exception as e:
+            mc.logger.warning(f"prep: draft {did} notes: {e}")
+            continue
+        with _tx() as db2:
+            d = db2.query(models.PrepItem).filter(models.PrepItem.id == did).first()
+            if d is not None and d.status == "draft":
+                d.notes = json.dumps(new, ensure_ascii=False)
+                n += 1
+    if n:
+        prep.ENGINE.bump()
+    return n
+
+
+def _autofill_loop():
+    time.sleep(2.0)
+    try:
+        refresh_legacy_drafts()
+    except Exception as e:
+        mc.logger.warning(f"prep: legacy drafts: {e}")
+    while not _autofill["stop"]:
+        try:
+            if getattr(mc.AppState, "prep_autofill", True):
+                autofill_pass()
+        except Exception as e:
+            mc.logger.warning(f"prep autofill: {e}")
+        _autofill["event"].wait(AUTOFILL_EVERY_S)
+        _autofill["event"].clear()
+
+
+def autofill_pass(limit: int = 40) -> int:
+    """Načtené zdroje bez hlavní rozpracované úlohy, které nejsou ve frontě ani převedené → úloha z výchozího presetu
+    a pravidel (Připraveno / Zkontrolovat). Při nastavení „vždy“ i verze 1080p u 4K. Vrátí počet nových úloh."""
+    idx = prep.job_source_index()
+    db = SessionLocal()
+    try:
+        rows = db.query(models.PrepSource).filter(models.PrepSource.status == "ready").order_by(models.PrepSource.id).all()
+        drafts = prep._drafts_by_source(db)
+        db.expunge_all()
+    finally:
+        db.close()
+    n = 0
+    for row in rows:
+        if n >= limit or _autofill["stop"]:
+            break
+        if row.id in prep.PREFILL_ERRORS:
+            continue
+        ds_ = drafts.get(row.id) or []
+        if any((x["notes"].get("variant") or "main") == "main" for x in ds_):
+            continue
+        mk = prep.job_marks_for(row.rel_path, idx)
+        if mk.get("queued") or mk.get("done"):
+            continue
+        try:
+            if _prefill_one(row):
+                n += 1
+        except Exception as e:
+            prep.PREFILL_ERRORS[row.id] = _safe_text(str(e) or type(e).__name__, 200)
+            mc.logger.warning(f"prep prefill {row.id}: {e}")
+    if n:
+        prep.ENGINE.bump()
+    return n
+
+
+def _prefill_one(row) -> bool:
+    data = prep.cache_load(row.cache_key) or {}
+    if not (data.get("hb") or {}).get("titles"):
+        prep.PREFILL_ERRORS[row.id] = "not_ready"
+        return False
+    t_no = _main_title(data)
+    item, pk, dflt, rules_on = _build_draft_item(row, data, t_no, "")
+    meta = get_preset(pk)[1] if pk else None
+    want_1080 = (getattr(mc.AppState, "prep_add_1080p", "never") == "always" and pk
+                 and pr.is_4k_sti(item.get("SourceTitleInfo") or {})
+                 and int((get_preset(pk)[0] or {}).get("PictureHeight") or 0) > 1080)
+    with _draft_lock, _tx() as db:
+        cur = db.query(models.PrepItem).filter(models.PrepItem.source_id == row.id, models.PrepItem.status == "draft").all()
+        if any((_notes(x).get("variant") or "main") == "main" for x in cur):
+            return False                      # mezitím ji založil editor
+        _insert_draft(db, row, t_no, pk, item, draft_notes(item, pk, meta, dflt, rules_on, "main"))
+        has_1080 = any(_notes(x).get("variant") == "1080p" for x in cur)
+    if want_1080 and not has_1080:
+        add_1080p_version(row.id)
+    return True
+
+
+def add_1080p_version(source_id: int) -> dict:
+    """Verze 1080p 4K filmu: odvozená rozpracovaná úloha se stejnými stopami, nejvýš 1920 × 1080 (HDR zůstává),
+    preset 1080p téže řady (4K Analog → 1080p Analog …), název s příponou verze podle cílové knihovny."""
+    db = SessionLocal()
+    try:
+        row = _source_row(db, source_id)
+        cur = db.query(models.PrepItem).filter(models.PrepItem.source_id == int(source_id),
+                                               models.PrepItem.status == "draft").order_by(models.PrepItem.id).all()
+        db.expunge_all()
+    finally:
+        db.close()
+    if row is None or row.status != "ready":
+        return {"ok": False, "error": "not_found"}
+    if any(_notes(x).get("variant") == "1080p" for x in cur):
+        return {"ok": False, "error": "exists"}
+    main = next((x for x in cur if (_notes(x).get("variant") or "main") == "main"), None)
+    if main is None:
+        return {"ok": False, "error": "no_main"}
+    data = prep.cache_load(row.cache_key) or {}
+    mitem = json.loads(main.payload or "{}")
+    if not pr.is_4k_sti(mitem.get("SourceTitleInfo") or {}):
+        return {"ok": False, "error": "not_4k"}
+    try:
+        item, pk, _, rules_on = _build_draft_item(row, data, int(main.title or 1), main.preset_key or "", variant="1080p",
+                                                  base_task=mitem.get("Task") or {})
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    meta = get_preset(pk)[1] if pk else None
+    with _draft_lock, _tx() as db:
+        d2 = _insert_draft(db, row, int(main.title or 1), pk, item,
+                           draft_notes(item, pk, meta, _notes(main).get("default"), rules_on, "1080p"))
+        did = d2.id
+    prep.ENGINE.bump()
+    return {"ok": True, "id": did}
+
+
+# ------------------------------------------------------------------------------ hromadné úpravy (B2) a seriály (B5)
+BULK_ACTIONS = ("preset", "rf", "rules", "add1080", "rename", "queue", "reviewed")
+
+
+def _source_drafts(source_ids) -> dict:
     db = SessionLocal()
     try:
         out = {}
-        for sid, st, did in db.query(models.PrepItem.source_id, models.PrepItem.status, models.PrepItem.id).all():
-            x = out.setdefault(int(sid), {"draft": None, "queued": 0})
-            if st == "draft":
-                x["draft"] = int(did)
-            elif st == "queued":
-                x["queued"] += 1
+        for d in db.query(models.PrepItem).filter(models.PrepItem.source_id.in_([int(i) for i in source_ids]),
+                                                  models.PrepItem.status == "draft").order_by(models.PrepItem.id).all():
+            out.setdefault(int(d.source_id), []).append(d)
+        db.expunge_all()
         return out
     finally:
         db.close()
+
+
+def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict = None) -> dict:
+    """Hromadná úprava vybraných zdrojů (lišta výběru v Nových úlohách). → {"ok", "done", "skipped": [...], ...}"""
+    if action not in BULK_ACTIONS:
+        return {"ok": False, "error": "bad_action"}
+    sids = [int(i) for i in (source_ids or []) if str(i).isdigit()][:2000]
+    res = {"ok": True, "done": 0, "skipped": []}
+    if action == "queue":
+        return _bulk_queue([int(i) for i in (draft_ids or []) if str(i).isdigit()][:2000], res)
+    if action == "add1080":
+        for sid in sids:
+            r = add_1080p_version(sid)
+            if r.get("ok"):
+                res["done"] += 1
+            else:
+                res["skipped"].append({"source": sid, "why": r.get("error")})
+        return res
+    by_src = _source_drafts(sids)
+    if action == "preset":
+        pk = str(value or "")
+        if pk and get_preset(pk)[0] is None:
+            return {"ok": False, "error": "preset_not_found"}
+        why = value_why if isinstance(value_why, dict) else {"key": pk, "reason": "chosen", "verify": False}
+        for sid in sids:
+            for d in by_src.get(sid) or []:
+                r = draft_rebuild(d.id, preset_key=pk, reviewed=True if pk else None, why=why if pk else None)
+                if r.get("ok"):
+                    res["done"] += 1
+                else:
+                    res["skipped"].append({"draft": d.id, "why": r.get("error")})
+        return res
+    if action == "rf":
+        try:
+            q = float(value)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad_value"}
+        if not 0 <= q <= 70:
+            return {"ok": False, "error": "bad_value"}
+        for sid in sids:
+            for d in by_src.get(sid) or []:
+                t = (json.loads(d.payload or "{}").get("Task")) or {}
+                if int(t.get("VideoEncodeRateType") or 2) != jb.RATE_CQ:
+                    res["skipped"].append({"draft": d.id, "why": "bitrate"})
+                    continue
+                t["Quality"] = q
+                r = draft_update(d.id, t, changed="quality")
+                res["done"] += 1 if r.get("ok") else 0
+        return res
+    if action == "rules":
+        for sid in sids:
+            ds_ = sorted(by_src.get(sid) or [], key=lambda x: 0 if (_notes(x).get("variant") or "main") == "main" else 1)
+            for d in ds_:
+                r = _rules_again(d)
+                if r:
+                    res["done"] += 1
+                else:
+                    res["skipped"].append({"draft": d.id, "why": "failed"})
+        return res
+    if action == "rename":
+        for sid in sids:
+            for d in by_src.get(sid) or []:
+                if _rename_by_template(d):
+                    res["done"] += 1
+        return res
+    if action == "reviewed":
+        for sid in sids:
+            for d in by_src.get(sid) or []:
+                draft_reviewed(d.id)
+                res["done"] += 1
+        return res
+    return res
+
+
+def _rules_again(d) -> bool:
+    """Pravidla stop znovu: stopy se vyberou podle aktuálních pravidel a presetu, ostatní úpravy úlohy zůstanou."""
+    d0, row, data = _read_draft(d.id)
+    if d0 is None or row is None or d0.status != "draft":
+        return False
+    prev = _notes(d0)
+    variant = prev.get("variant") or "main"
+    try:
+        fresh, _pk, _, rules_on = _build_draft_item(row, data, int(d0.title or 1), d0.preset_key or "",
+                                                    out_name=_out_name_of(json.loads(d0.payload or "{}"))[0],
+                                                    variant=variant,
+                                                    base_task=_main_task_of(row.id) if variant == "1080p" else None)
+    except ValueError:
+        return False
+    item = json.loads(d0.payload or "{}")
+    t = item.get("Task") or {}
+    t["AudioTracks"] = fresh["Task"].get("AudioTracks") or []
+    t["SubtitleTracks"] = fresh["Task"].get("SubtitleTracks") or []
+    meta = get_preset(d0.preset_key)[1] if d0.preset_key else None
+    with _tx() as db:
+        d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d0.id).first()
+        if d2 is None or d2.status != "draft":
+            return False
+        d2.payload, d2.updated_at = json.dumps(item, ensure_ascii=False), _now()
+        d2.notes = json.dumps(draft_notes(item, d0.preset_key or "", meta, None, rules_on, variant, prev), ensure_ascii=False)
+    prep.ENGINE.bump()
+    return True
+
+
+def _rename_by_template(d) -> bool:
+    d0, row, data = _read_draft(d.id)
+    if d0 is None or row is None or d0.status != "draft":
+        return False
+    item = json.loads(d0.payload or "{}")
+    variant = _notes(d0).get("variant") or "main"
+    preset = get_preset(d0.preset_key)[0] if d0.preset_key else (get_preset(DISPLAY_PRESET)[0] or {})
+    stem = _out_stem(row, item.get("SourceTitleInfo") or {}, item.get("Task") or {}, preset or {}, d0.preset_key or "",
+                     variant)
+    r = draft_update(d0.id, item.get("Task") or {}, out_name=stem, manual=False)
+    return bool(r.get("ok"))
+
+
+def _bulk_queue(draft_ids, res) -> dict:
+    """Do fronty (N úloh): jen úlohy ve stavu Připraveno, v pořadí z tabulky. Úloha s varováním (stejný název…) nebo
+    chybou se přeskočí – vyřešit ji jde v editoru."""
+    idx = prep.job_source_index()
+    db = SessionLocal()
+    try:
+        items = {d.id: d for d in db.query(models.PrepItem).filter(models.PrepItem.id.in_(draft_ids)).all()}
+        srcs = {r.id: r for r in db.query(models.PrepSource).filter(
+            models.PrepSource.id.in_({d.source_id for d in items.values()})).all()}
+        db.expunge_all()
+    finally:
+        db.close()
+    res["jobs"] = []
+    for did in draft_ids:
+        d = items.get(did)
+        if d is None or d.status != "draft":
+            res["skipped"].append({"draft": did, "why": "not_found"})
+            continue
+        row = srcs.get(d.source_id)
+        if row is None:
+            res["skipped"].append({"draft": did, "why": "not_found"})
+            continue
+        dv = prep.draft_view({"id": d.id, "title": d.title, "preset_key": d.preset_key, "notes": _notes(d)},
+                             prep.job_marks_for(row.rel_path, idx))
+        if dv["k"] != "ready":
+            res["skipped"].append({"draft": did, "why": "review", "reasons": dv["reasons"]})
+            continue
+        r = draft_queue(did, force=False)
+        if r.get("ok"):
+            res["done"] += 1
+            res["jobs"].append(r["job_id"])
+        else:
+            res["skipped"].append({"draft": did, "why": r.get("error"),
+                                   "checks": [c.get("code") for c in r.get("checks") or []]})
+    return res
+
+
+def set_series_preset(show: str, season, preset_key: str, apply: bool = True) -> dict:
+    """Preset pro celý seriál (season None) nebo jednu sérii; zapamatuje se pro další díly a použije se na rozpracované
+    úlohy dílů v seznamu."""
+    k = re.sub(r"[\W_]+", " ", str(show or "").lower()).strip()[:200]
+    if not k:
+        return {"ok": False, "error": "bad_show"}
+    pk = str(preset_key or "")
+    if pk and get_preset(pk)[0] is None:
+        return {"ok": False, "error": "preset_not_found"}
+    sp = dict(getattr(mc.AppState, "prep_series_presets", {}) or {})
+    m = dict(sp.get(k) or {})
+    sk = "*" if season in (None, "", "*") else str(int(season))
+    if pk:
+        m[sk] = pk
+    else:
+        m.pop(sk, None)
+    if sk == "*" and pk:
+        m = {"*": pk}                        # celý seriál přepíše presety jednotlivých sérií
+    sp[k] = m
+    if not m:
+        sp.pop(k, None)
+    mc.AppState.prep_series_presets = mc.sanitize_series_presets(sp)
+    mc.save_manager_config()
+    n = 0
+    if apply and pk:
+        db = SessionLocal()
+        try:
+            rows = db.query(models.PrepSource.id, models.PrepSource.rel_path, models.PrepSource.name,
+                            models.PrepSource.kind).all()
+        finally:
+            db.close()
+        sids = []
+        for sid, rel, name, kind in rows:
+            f = prep.film_of(rel, name, kind)
+            if series_key(f) == k and (sk == "*" or str(f.get("season")) == sk):
+                sids.append(sid)
+        if sids:
+            why = {"key": pk, "reason": "series", "verify": False, "season": None if sk == "*" else int(sk)}
+            n = bulk("preset", sids, pk, value_why=why).get("done", 0)
+    return {"ok": True, "applied": n, "presets": mc.AppState.prep_series_presets.get(k, {})}
 
 
 def forget_orphans():
@@ -1472,3 +2057,47 @@ def encoding_tags_info(payload) -> dict:
         ver = None
     return {"preset": name, "preset_ver": ver}
 
+
+
+# ------------------------------------------------------------------------------ náhled šablony názvů (Nastavení)
+_NAMING_SAMPLES = (("Spring.2019.2160p.UHD.BluRay.REMUX.HDR.HEVC-HBC", "bd", 3840, 2160, "HDR10"),
+                   ("The.Others.2001.Remastered.1080p.BluRay.x264.mkv", "file", 1920, 1080, ""),
+                   ("Charge.2022.1080p.WEB-DL.DDP5.1.H.264-HBC.mkv", "file", 1920, 1080, ""))
+
+
+def naming_preview(naming: dict) -> list:
+    """Živý náhled pojmenování (Nastavení → Nové úlohy): několik filmů ze seznamu (nebo ukázky) → název výstupu
+    a název verze 1080p podle zvolené cílové knihovny / šablony."""
+    nm = pr.sanitize_naming(naming)
+    samples = []
+    db = SessionLocal()
+    try:
+        for r in db.query(models.PrepSource).filter(models.PrepSource.status == "ready").order_by(models.PrepSource.id.desc()).limit(40).all():
+            f = prep.film_of(r.rel_path, r.name, r.kind)
+            if f.get("ep_label") or not f.get("title"):
+                continue
+            m = (_row_info(r).get("main") or {})
+            w, h = int(m.get("width") or 0), int(m.get("height") or 0)
+            if not w and str(m.get("res") or "").endswith("p"):
+                h = int(str(m.get("res"))[:-1] or 0)
+            samples.append((r.name, r.kind, w, h, str(m.get("hdr") or ""), f, r.rel_path))
+            if len(samples) >= 3:
+                break
+    finally:
+        db.close()
+    for name, kind, w, h, hdr in _NAMING_SAMPLES:
+        if len(samples) >= 3:
+            break
+        samples.append((name, kind, w, h, hdr, None, name))
+    out = []
+    for name, kind, w, h, hdr, film, rel in samples:
+        film = film or mn.film_info(name, [], kind)
+        parts = [x for x in str(rel or "").split("/") if x]
+        task = {"Width": w, "Height": h, "VideoEncoder": {"ShortName": "x265_10bit"}}
+        sti = {"Resolution": {"Width": w, "Height": h}}
+        fields = pr.name_fields(film, task, sti, kind, name, parts[-2] if len(parts) >= 2 else "", hdr)
+        stem = os.path.splitext(name)[0] if kind in ("file", "iso", "iso_bd", "iso_dvd") else name
+        ext = ".mkv"
+        out.append({"src": name, "out": pr.render_name(nm, fields, safe_out_name(stem)) + ext,
+                    "out_1080p": pr.render_name(nm, fields, safe_out_name(stem), version="1080p") + ext})
+    return out

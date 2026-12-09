@@ -407,6 +407,15 @@ def ensure_worker_core_module():
 
 ensure_worker_core_module()
 import worker_core as wc
+try:
+    import bd_names  # Blu-ray s názvy playlistů velkými písmeny – HandBrake čte zrcadlo disku (2.16.0-dev.4)
+except ImportError:                       # obraz bez modulu (nemělo by nastat – workers/ jde do obrazu celá)
+    bd_names = None
+
+
+def hb_source_view(path: str, work_dir: str) -> str:
+    """Cesta ke zdroji pro HandBrakeCLI: Blu-ray s nesprávnými názvy souborů přes zrcadlo ve složce úlohy."""
+    return bd_names.hb_view(path, work_dir) if bd_names is not None else path
 
 # Architektura procesoru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
 # Nástroje dává Manager ze sady nástrojů (2.15): platforma "linux" (x86-64) nebo "linux_arm64" (ARM).
@@ -2161,7 +2170,7 @@ def process_job_thread(
                 return
 
         src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
-            orig_s, job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
+            hb_source_view(orig_s, j_tmp), job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
         )
         phys_sz = wc.get_file_size(orig_s)
         job_dur_s = wc.extract_job_duration_seconds(job_node, it)
@@ -2455,7 +2464,7 @@ def process_job_thread(
                 wc.set_job_title_number(job_node, bd_title_fix)      # nová kopie úlohy (druhý pokus) – oprava zůstává
             if not pm_done and not bd_pl_checked:
                 bd_pl_checked = True
-                pl_st, pl_msg = wc.verify_bd_playlist_title(jt.get("hbcli"), orig_s, job_node, root_item=it)
+                pl_st, pl_msg = wc.verify_bd_playlist_title(jt.get("hbcli"), hb_source_view(orig_s, j_tmp), job_node, root_item=it)
                 if pl_st in ("renumbered", "duplicate"):
                     bd_title_fix = wc.job_title_number(job_node)
                     log(wc.T('w_id_bd_title_renumbered' if pl_st == "renumbered" else 'w_id_bd_title_duplicate', job_id, pl_msg))
@@ -2484,7 +2493,7 @@ def process_job_thread(
                 is_eco_start = (eff_pm == "ECO")
                 eco_t_start = max(1, eff_cores - 2)
             cmd = wc.build_hb_cmd_from_windows_json(
-                jt.get("hbcli"), job_node, orig_s, w_dest,
+                jt.get("hbcli"), job_node, hb_source_view(orig_s, j_tmp), w_dest,
                 auto_extract_forced_subs, skip_a, root_item=it,
                 eco_mode=is_eco_start, eco_threads=eco_t_start,
                 burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
