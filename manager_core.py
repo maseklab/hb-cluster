@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.7"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -467,6 +467,8 @@ class AppState:
     # vlastní šablonou (zvlášť od šablony názvu souboru – výhledově český název z databáze filmů)
     prep_film_folder = "bonus"
     prep_folder_tpl = "{title} ({year})"
+    # 2.16.0-dev.7: náhledy (prep_frames.py) – limit mezipaměti v MB; nad ním se mažou nejdéle nepoužité náhledy
+    prep_frames_cache_mb = 500
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -1058,7 +1060,7 @@ CONFIG_KEYS = (
     "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
     "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
     "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check",
-    "prep_scan_where", "prep_film_folder", "prep_folder_tpl"
+    "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb"
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
 CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets")
@@ -1105,6 +1107,7 @@ def sanitize_prep_settings():
     if AppState.prep_film_folder not in ("bonus", "always"):
         AppState.prep_film_folder = "bonus"
     AppState.prep_folder_tpl = _pr.sanitize_folder_template(AppState.prep_folder_tpl)
+    AppState.prep_frames_cache_mb = clamp_num(AppState.prep_frames_cache_mb, 100, 20000, 500, as_int=True)
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
 config_file_lock = threading.Lock()

@@ -53,6 +53,25 @@ Core UI Architecture:
     .ico-box { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
     .ico-box > svg { display: block; }
     .hb-field { background: #090d16; border: 1px solid #334155; border-radius: 0.5rem; padding: 0.375rem 0.65rem; font-size: 0.75rem; color: #f8fafc; outline: none; }
+    /* Editor úlohy (2.16.0-dev.7): písmo podle velikosti obrazovky – 12 px v malém okně, ~14 px na Full HD, nejvýš 15,5 px.
+       Velikosti z Tailwindu se uvnitř editoru počítají z tohoto základu (em), aby rostlo všechno stejně.
+       Dvě třídy (.hb-card.hb-ed), protože Tailwind se načítá až za těmito styly a jeho .text-xs by jinak vyhrál. */
+    .hb-card.hb-ed { font-size: clamp(12px, calc(5.6px + 0.45vw), 15.5px); line-height: 1.45; }
+    .hb-ed .hb-field { font-size: 1em; }
+    .hb-ed .text-xs { font-size: 1em; line-height: 1.45; }
+    .hb-ed .text-\[11px\] { font-size: 0.917em; line-height: 1.4; }
+    .hb-ed .text-\[10px\] { font-size: 0.834em; line-height: 1.35; }
+    .hb-ed .text-sm { font-size: 1.167em; line-height: 1.45; }
+    .hb-ed .text-base { font-size: 1.334em; line-height: 1.45; }
+    .hb-ed .text-lg { font-size: 1.5em; line-height: 1.4; }
+    /* náhled s vyznačeným ořezem: ztmavené okraje, které převod odřízne, a přerušovaná čára ořezu */
+    .hb-crop-band { position: absolute; background: rgba(2, 6, 23, 0.66); pointer-events: none; }
+    .hb-crop-line { position: absolute; border: 1px dashed rgba(251, 191, 36, 0.95); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45); pointer-events: none; }
+    /* výška náhledu v Rozměrech na širokém okně: náhled i s pásem snímků se má vejít do viditelné části editoru – tu změří
+       app.js (edFrameFit: tělo editoru bez patičky s kontrolami minus zbytek karty náhledu → --ed-frame-max); bez měření odhad */
+    @media (min-width: 1280px) {
+      .hb-ed .hb-fr-max { max-height: var(--ed-frame-max, max(12rem, calc(93vh - 20.5rem - 13em))); }
+    }
     .hb-field:focus { border-color: #38bdf8; }
     .hb-field-lg { background: #090d16; border: 1px solid #334155; border-radius: 0.5rem; padding: 0.48rem 0.75rem; font-size: 0.82rem; color: #f8fafc; outline: none; }
     .hb-field-lg:focus { border-color: #38bdf8; }
@@ -241,6 +260,12 @@ Core UI Architecture:
     html.hb-pop-on [data-hb-pop] .hb-btn-expand.is-active, html.hb-pop-on [data-hb-pop] .bulk-stop-expand.is-confirm { max-width: 0; opacity: 0; margin-left: 0; margin-right: 0; }
     /* bez popisků T/L (dotyk, omezit animace): ve čtvercových tlačítkách úloh text v řadě nevysouvat – nevešel by se */
     html:not(.hb-pop-on) .hb-btn-sq .hb-btn-expand, html:not(.hb-pop-on) .hb-btn-stop .hb-btn-expand, html:not(.hb-pop-on) .hb-pop-only { display: none; }
+    /* fokus z klávesnice (Tab, po zavření okna klávesou Esc se fokus vrátí na tlačítko, které ho otevřelo): čtvercové
+       tlačítko text v řadě nevysouvá – vešlo by se jen první písmeno vedle ikony („D“ u Detailu); popis má v aria-label.
+       Stejně v řadách s popisky T / L – ty se ukazují jen pod myší (2.16.0-dev.7) */
+    .hb-btn-sq:focus-visible .hb-btn-expand:not(.is-active),
+    html.hb-pop-on [data-hb-pop] .group:focus-visible .hb-btn-expand:not(.is-active),
+    html.hb-pop-on [data-hb-pop] .group:focus-visible .bulk-stop-expand:not(.is-confirm) { max-width: 0; opacity: 0; margin-left: 0; margin-right: 0; }
     /* rychlé vysunutí / zasunutí panelů Nastavení workeru (Vue <transition name="hb-slide">) */
     .hb-slide-enter-active, .hb-slide-leave-active { transition: clip-path 0.18s ease-out, opacity 0.18s ease-out, transform 0.18s ease-out; }
     .hb-slide-enter-from, .hb-slide-leave-to { clip-path: inset(0 0 100% 0 round 0.75rem); opacity: 0; transform: translateY(-6px); }
@@ -1031,14 +1056,14 @@ Core UI Architecture:
                 </div>
                 <div class="flex items-center gap-3 shrink-0">
                   <button type="button" @click="sortHistoryBy('saved_bytes')" :class="historySortKey === 'saved_bytes' ? 'text-sky-400 font-black' : 'hover:text-sky-400 font-bold'" class="hidden md:inline-block sm:w-[270px] text-left cursor-pointer whitespace-nowrap">{{ t('hist_col_br_size') }}<span v-if="historySortKey === 'saved_bytes'">{{ historySortDir === 'asc' ? ' ▲' : ' ▼' }}</span></button>
-                  <span class="hidden sm:inline-block w-[112px] text-center font-bold whitespace-nowrap">{{ t('hist_col_actions') }}</span>
+                  <span class="hidden sm:inline-block w-[150px] text-center font-bold whitespace-nowrap">{{ t('hist_col_actions') }}</span>
                 </div>
               </div>
 
               <!-- ŘÁDKY DOKONČENÝCH ÚLOH (DYNAMICKÉ PŘESKLÁDÁNÍ NA UŽŠÍCH OKNECH PODOBNĚ JAKO VE FRONTĚ) -->
               <div class="divide-y divide-slate-800/70 text-xs">
                 <div v-if="stateLoaded && paginatedHistory.length === 0" class="p-8 text-center text-slate-400 italic">{{ t('empty_queue_msg') }}</div>
-                <div v-for="h in paginatedHistory" :key="h.id" class="p-3 hover:bg-slate-800/40 transition flex flex-col lg:flex-row lg:items-center justify-between gap-3 w-full">
+                <div v-for="h in paginatedHistory" :key="h.id" :data-hist-row="h.id" class="p-3 hover:bg-slate-800/40 transition flex flex-col lg:flex-row lg:items-center justify-between gap-3 w-full">
                   <div class="flex items-start sm:items-center gap-2.5 flex-1 min-w-0">
                     <div class="w-5 shrink-0 pt-1 sm:pt-0 flex items-center">
                       <input type="checkbox" :name="'sel_hist_' + h.id" :aria-label="t('aria_select_job', h.id)" :checked="selectedHistoryIds.includes(h.id)" @click="toggleSelectHistory(h.id, $event)" class="w-4 h-4 rounded bg-slate-950 border-slate-600 text-sky-500 cursor-pointer">
@@ -1118,8 +1143,9 @@ Core UI Architecture:
                       </div>
                     </div>
 
-                    <div data-hb-pop="end" class="col-start-2 w-auto sm:w-[112px] shrink-0 flex items-center justify-end sm:justify-center gap-1.5">
+                    <div data-hb-pop="end" class="col-start-2 w-auto sm:w-[150px] shrink-0 flex items-center justify-end sm:justify-center gap-1.5">
                       <button @click="inspectJob(h.id)" class="group hb-btn-sq text-sky-400 hover:text-sky-300" :aria-label="t('act_detail')"><span class="ico-box" v-html="ico('info', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_detail') }}</span></button>
+                      <button v-if="['COMPLETED', 'ERROR', 'CANCELLED'].includes(h.status)" type="button" @click="edOpenCopy(h)" class="group hb-btn-sq text-violet-300 hover:text-violet-200" :aria-label="t('act_edit_copy')" data-hist-edit-copy><span class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_edit_copy') }}</span></button>
                       <button @click="historyJobAction(h.id, 'requeue')" class="group hb-btn-sq text-emerald-400 hover:text-emerald-300" :aria-label="t('act_requeue')"><span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_requeue') }}</span></button>
                       <button type="button" @click="triggerHistoryDelete(h.id)" :class="confirmingHistoryDelMap[h.id] ? 'bg-rose-600 text-white px-2 py-1 rounded-lg hb-sync-pulse text-xs font-bold cursor-pointer' : 'hb-btn-sq text-rose-400 hover:text-rose-300'" class="group" :aria-label="t('act_hist_delete')">
                         <span v-if="confirmingHistoryDelMap[h.id]">Del?</span><span v-else class="ico-box" v-html="ico('trash', 'w-4 h-4')"></span>
@@ -1192,7 +1218,16 @@ Core UI Architecture:
             <button v-for="c in prepChips" :key="'ch' + c.k" type="button" @click="prepSetFilter(c.k)" :data-prep-chip="c.k"
                     :class="prepFilter === c.k ? 'bg-sky-600 text-white border-sky-300 ring-2 ring-sky-300/50' : ({ sky: 'bg-sky-950/40 text-sky-300 border-sky-700', slate: 'bg-slate-900 text-slate-200 border-slate-600', amber: 'bg-amber-950/40 text-amber-300 border-amber-600', emerald: 'bg-emerald-950/40 text-emerald-300 border-emerald-700', rose: 'bg-rose-950/40 text-rose-300 border-rose-600' })[c.cls]"
                     class="border text-xs font-bold px-2.5 py-1 rounded-lg transition cursor-pointer whitespace-nowrap">{{ c.label }}: {{ c.n }}</button>
-            <div class="flex items-center gap-1.5 sm:ml-auto">
+            <div class="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:ml-auto">
+              <!-- hledání textem (2.16.0-dev.7): film, soubor / složka, výstup; Esc vymaže -->
+              <div class="relative w-full sm:w-60" data-prep-search>
+                <span class="ico-box text-sky-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" v-html="ico('search', 'w-3.5 h-3.5')"></span>
+                <input type="text" name="prep_search" v-model="prepQ" @keydown.esc="prepQ = ''" :placeholder="t('prep_search_ph')" :aria-label="t('prep_search_aria')"
+                       autocomplete="off" spellcheck="false" class="w-full hb-field pl-8 pr-7" data-prep-search-input>
+                <button v-if="prepQ" type="button" @click="prepQ = ''" :aria-label="t('prep_search_clear')" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-0.5 cursor-pointer" data-prep-search-clear>
+                  <span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span>
+                </button>
+              </div>
               <label class="flex items-center gap-1.5 text-xs text-slate-400">
                 <span class="font-bold uppercase tracking-wide">{{ t('prep_sort_lbl') }}:</span>
                 <select name="prep_sort" :aria-label="t('prep_sort_lbl')" :value="prepSort" @change="prepSetSort($event.target.value)" class="hb-field font-bold" data-prep-sort>
@@ -1223,7 +1258,7 @@ Core UI Architecture:
             </select>
             <select name="prep_bulk_rf" :aria-label="t('prep_bulk_rf')" @change="prepBulkRf($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-bulk-rf>
               <option value="">RF…</option>
-              <option v-for="q in [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28]" :key="'rf' + q" :value="q">RF {{ q }}</option>
+              <option v-for="q in prepRfOptions" :key="'rf' + q" :value="q">RF {{ q }}</option>
             </select>
             <button type="button" @click="prepBulk('rules')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_rules_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-40" data-prep-bulk-rules>{{ t('prep_bulk_rules') }}</button>
             <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_1080p_tip')" class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold px-2.5 py-1 rounded-lg cursor-pointer disabled:opacity-40" data-prep-bulk-1080p>+ {{ t('prep_bulk_1080p') }}</button>
@@ -1255,7 +1290,8 @@ Core UI Architecture:
         </div>
         <div v-else-if="!prepView.length" class="hb-card p-6 text-center text-xs text-slate-400 space-y-2" data-prep-filter-empty>
           <div>{{ t('prep_filter_empty') }}</div>
-          <button type="button" @click="prepSetFilter('all')" class="text-sky-300 font-bold underline underline-offset-2 cursor-pointer">{{ t('prep_filter_reset') }}</button>
+          <div v-if="prepQ.trim()" class="text-slate-500">{{ t('prep_search_none', prepQ.trim()) }}</div>
+          <button type="button" @click="prepResetFilters()" class="text-sky-300 font-bold underline underline-offset-2 cursor-pointer" data-prep-filter-reset>{{ t('prep_filter_reset') }}</button>
         </div>
 
         <!-- tabulka (počítač): film, pod ním jeho úlohy; seriál jako skupina po sériích -->
@@ -1370,7 +1406,7 @@ Core UI Architecture:
                         <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" class="bg-slate-800 hover:bg-slate-700 border border-sky-700 text-sky-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer inline-flex items-center gap-1.5">
                           <span class="ico-box" v-html="ico('list', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_in_queue') }}</span>
                         </button>
-                        <button v-if="prepState(row).k === 'done'" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" class="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-slate-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer disabled:opacity-40" data-prep-again>{{ t('prep_act_again') }}</button>
+                        <button v-if="['done', 'queued'].includes(prepState(row).k)" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" :title="t('prep_act_again_tip')" class="bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-slate-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer disabled:opacity-40" data-prep-again>{{ t('prep_act_again') }}</button>
                         <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)"
                                 :class="prepConfirmRow === row.id ? 'bg-rose-600 text-white border-rose-400 hb-sync-pulse' : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'"
                                 class="border text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer" data-prep-remove-one>{{ prepConfirmRow === row.id ? t('confirm_click_again') : t('prep_act_remove') }}</button>
@@ -1474,7 +1510,7 @@ Core UI Architecture:
                   <span class="ico-box" v-html="ico('pencil', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_edit') }}</span>
                 </button>
                 <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" class="bg-slate-800 border border-sky-700 text-sky-200 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer">{{ t('prep_act_in_queue') }}</button>
-                <button v-if="prepState(row).k === 'done'" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" class="bg-slate-900 border border-slate-700 text-slate-400 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-40">{{ t('prep_act_again') }}</button>
+                <button v-if="['done', 'queued'].includes(prepState(row).k)" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" class="bg-slate-900 border border-slate-700 text-slate-400 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer disabled:opacity-40">{{ t('prep_act_again') }}</button>
                 <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)"
                         :class="prepConfirmRow === row.id ? 'bg-rose-600 text-white border-rose-400' : 'bg-slate-900 border-slate-700 text-slate-300'" class="border text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer">{{ prepConfirmRow === row.id ? t('confirm_click_again') : t('prep_act_remove') }}</button>
                 <button v-if="prepState(row).k === 'error'" type="button" @click="prepRescan([row.id])" class="bg-slate-900 border border-slate-700 text-sky-300 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer">{{ t('prep_rescan_btn') }}</button>
@@ -1888,10 +1924,10 @@ Core UI Architecture:
               </div>
             </div>
 
-            <div class="hb-well p-3.5 flex flex-col justify-between gap-2.5">
+            <div class="hb-well p-3.5 flex flex-col justify-between gap-2.5 min-w-0" data-bulk-power-card>
               <div class="font-bold text-slate-100">{{ t('wrk_power_all_title') }}</div>
-              <div class="flex items-center gap-2">
-                <select name="bulk_power_mode" :aria-label="t('aria_bulk_power')" v-model="bulkPowerSelect" class="flex-1 hb-field-lg font-bold"><option value="AUTO">AUTO (Windows Eco/Full, Linux Full)</option><option value="FULL">FULL (100%)</option><option value="ECO">ECO</option><option value="NIGHT">NIGHT (22:00–06:00 Full)</option><option v-if="hasAnyHybridWorker" value="HYBRID_ECO">HYBRID ECO (E-cores)</option><option value="CUSTOM">CUSTOM ({{ t('wrk_cpu_custom_opt') }})</option></select>
+              <div class="flex items-center gap-2 min-w-0">
+                <select name="bulk_power_mode" :aria-label="t('aria_bulk_power')" v-model="bulkPowerSelect" class="flex-1 min-w-0 hb-field-lg font-bold"><option value="AUTO">AUTO (Windows Eco/Full, Linux Full)</option><option value="FULL">FULL (100%)</option><option value="ECO">ECO</option><option value="NIGHT">NIGHT (22:00–06:00 Full)</option><option v-if="hasAnyHybridWorker" value="HYBRID_ECO">HYBRID ECO (E-cores)</option><option value="CUSTOM">CUSTOM ({{ t('wrk_cpu_custom_opt') }})</option></select>
                 <button @click="bulkUpdateWorkers({ power_mode: bulkPowerSelect }, 'OK')" class="bg-indigo-700 hover:bg-indigo-600 text-white font-bold py-2 px-3.5 rounded-lg cursor-pointer">{{ t('wrk_set_btn') }}</button>
               </div>
             </div>
@@ -2926,6 +2962,23 @@ Core UI Architecture:
                 <option value="manager">{{ t('set_prep_where_manager') }}</option>
                 <option value="workers">{{ t('set_prep_where_workers') }}</option>
               </select>
+            </div>
+
+            <!-- mezipaměť náhledů (2.16.0-dev.7): limit velikosti, obsazení, vymazání dvěma kliknutími -->
+            <div class="flex flex-col sm:flex-row sm:items-center gap-2 justify-between" data-set-frames>
+              <div class="min-w-0">
+                <div class="text-sm font-bold text-slate-100">{{ t('set_frames_title') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_frames_desc') }}</div>
+                <div class="text-xs text-slate-300 mt-1" data-set-frames-usage>{{ framesUsage ? framesSizeText(framesUsage) : '…' }}</div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <label class="flex items-center gap-1.5 text-xs text-slate-300">
+                  <span>{{ t('set_frames_limit') }}</span>
+                  <input type="number" name="set_frames_cache_mb" min="100" max="20000" step="100" :value="state.settings.prep_frames_cache_mb || 500" @change="setFramesCacheMb($event.target.value)" class="hb-field font-bold w-24" data-set-frames-mb>
+                  <span>MB</span>
+                </label>
+                <button type="button" @click="framesClear()" :class="framesClearConfirm ? 'bg-red-700 hover:bg-red-600 border-red-500 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'" class="border rounded-lg px-3 py-1.5 text-xs font-bold cursor-pointer" data-set-frames-clear>{{ framesClearConfirm ? t('set_frames_clear_confirm') : t('set_frames_clear') }}</button>
+              </div>
             </div>
 
             <!-- pravidla stop -->
@@ -4965,12 +5018,12 @@ Core UI Architecture:
   <!-- EDITOR ÚLOHY (2.16.0-dev.3): nová úloha ze zdroje (Nové úlohy) i čekající úloha ve frontě. Záložky a pojmy jako
        HandBrake GUI; každou změnu přepočítá Manager (rozměry, stopy, kodéry) a ukáže výsledný příkaz HandBrakeCLI. -->
   <div v-if="ed.open" v-cloak role="dialog" aria-modal="true" class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4" data-ed>
-    <div class="hb-card w-full max-w-6xl max-h-[95vh] lg:h-[90vh] flex flex-col text-xs relative">
+    <div class="hb-card hb-ed w-full max-w-6xl xl:max-w-[92vw] 2xl:max-w-[min(94vw,2000px)] max-h-[96vh] lg:h-[93vh] flex flex-col text-xs relative" data-ed-card>
       <div class="flex items-start justify-between gap-3 border-b border-slate-800 px-4 pt-4 pb-3">
         <div class="min-w-0">
           <div class="flex items-center gap-2 flex-wrap">
-            <span class="ico-box text-sky-400" v-html="ico(ed.mode === 'job' ? 'pencil' : 'film', 'w-5 h-5')"></span>
-            <span :class="ed.mode === 'job' ? 'bg-emerald-950/60 border-emerald-600/70 text-emerald-200' : 'bg-sky-950/60 border-sky-600/70 text-sky-200'" class="border text-[10px] font-black uppercase tracking-wide px-1.5 py-0.5 rounded">{{ ed.mode === 'job' ? t('ed_head_job', ed.id) : t('ed_head_new') }}</span>
+            <span class="ico-box text-sky-400" v-html="ico(ed.mode === 'job' ? 'pencil' : (ed.mode === 'copy' ? 'copy' : 'film'), 'w-5 h-5')"></span>
+            <span :class="ed.mode === 'job' ? 'bg-emerald-950/60 border-emerald-600/70 text-emerald-200' : (ed.mode === 'copy' ? 'bg-violet-950/60 border-violet-600/70 text-violet-200' : 'bg-sky-950/60 border-sky-600/70 text-sky-200')" class="border text-[10px] font-black uppercase tracking-wide px-1.5 py-0.5 rounded" data-ed-head-mode>{{ ed.mode === 'job' ? t('ed_head_job', ed.id) : (ed.mode === 'copy' ? t('ed_head_copy', ed.id) : t('ed_head_new')) }}</span>
             <h3 class="text-base font-bold text-white truncate max-w-[55vw]">{{ (ed.outName || '') + ((ed.m && ed.m.out_ext) || '') }}</h3>
             <span class="bg-amber-400/15 text-amber-300 border border-amber-500/60 text-[10px] font-black px-1.5 py-0.5 rounded">BETA</span>
             <span v-if="ed.busy || ed.inflight" class="text-[11px] text-sky-300 font-mono">{{ t('ed_recalc') }}</span>
@@ -4983,6 +5036,7 @@ Core UI Architecture:
       </div>
 
       <div v-if="ed.mode === 'job' && !ed.loading && !ed.error" class="mx-4 mt-2 bg-emerald-950/30 border border-emerald-800/70 text-emerald-200 text-[11px] px-3 py-1.5 rounded-lg" data-ed-lock>{{ t('ed_job_lock_note') }}</div>
+      <div v-if="ed.mode === 'copy' && !ed.loading && !ed.error" class="mx-4 mt-2 bg-violet-950/30 border border-violet-800/70 text-violet-200 text-[11px] px-3 py-1.5 rounded-lg" data-ed-copy-note>{{ t('ed_copy_note', ed.id) }}</div>
       <div v-if="ed.loading" class="p-10 text-center text-slate-400 space-y-2">
         <div class="text-sm font-bold text-slate-200">{{ t('ed_loading') }}</div>
         <div class="text-[11px]">{{ t('ed_loading_tip') }}</div>
@@ -5060,9 +5114,25 @@ Core UI Architecture:
           </button>
         </div>
 
-        <div class="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-h-[16rem]">
+        <div class="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-h-[16rem]" :ref="edBodyRef" data-ed-body>
           <!-- MOBIL: přehled -->
           <template v-if="isMobileSettings">
+            <div class="hb-well p-3 space-y-1.5" data-ed-mob-frames>
+              <div class="font-bold text-slate-200">{{ t('ed_frames_title') }}</div>
+              <div v-if="ed.fr.state === 'ready'" class="flex gap-1.5 overflow-x-auto pb-1">
+                <div v-for="(f, k) in ed.fr.frames" :key="'mfr' + k" class="shrink-0 relative border border-slate-700 rounded overflow-hidden bg-black">
+                  <img v-if="f.url" :src="f.url" :alt="t('ed_frames_alt', k + 1)" loading="lazy" class="block h-24 w-auto">
+                  <template v-if="f.url && edCropBox && edCropBox.any">
+                    <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
+                    <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
+                    <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: 0, width: edCropBox.l + '%' }"></div>
+                    <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', right: 0, width: edCropBox.r + '%' }"></div>
+                  </template>
+                </div>
+              </div>
+              <div v-else-if="ed.fr.state === 'pending' || !ed.fr.state" class="text-sky-300">{{ t('frames_preparing') }} – {{ framesSvcText(ed.fr.svc) }}</div>
+              <div v-else class="text-slate-400">{{ framesErrText(ed.fr.err) }}</div>
+            </div>
             <div class="hb-well p-3 space-y-1.5">
               <div class="font-bold text-slate-200">{{ t('ed_sum_output') }}</div>
               <div class="text-slate-300 font-mono">{{ edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY) }}</div>
@@ -5133,10 +5203,104 @@ Core UI Architecture:
               </div>
             </div>
 
+            <!-- SOUHRN: pás náhledů (2.16.0-dev.7) – klik otevře snímek v Rozměrech -->
+            <div v-if="ed.tab === 'summary'" class="hb-well p-2.5 mt-3 space-y-1.5" data-ed-sum-frames>
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-bold text-slate-200">{{ t('ed_frames_title') }}</span>
+                <button v-if="ed.fr.state === 'ready'" type="button" @click="ed.tab = 'dimensions'" class="text-sky-300 hover:text-sky-100 font-bold cursor-pointer">{{ t('ed_frames_open') }} ›</button>
+              </div>
+              <div v-if="ed.fr.state === 'ready'" class="flex gap-1.5 overflow-x-auto pb-1">
+                <button v-for="(f, k) in ed.fr.frames" :key="'sfr' + k" type="button" @click="ed.fr.i = k; ed.tab = 'dimensions'" :aria-label="t('ed_frames_alt', k + 1)" class="shrink-0 relative border border-slate-700 rounded overflow-hidden bg-black cursor-pointer hover:border-sky-500">
+                  <img v-if="f.url" :src="f.url" alt="" loading="lazy" class="block h-20 w-auto">
+                  <span v-else class="block h-20 w-28 text-[10px] text-slate-500 flex items-center justify-center">–</span>
+                  <template v-if="f.url && edCropBox && edCropBox.any">
+                    <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
+                    <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
+                  </template>
+                </button>
+              </div>
+              <div v-else-if="ed.fr.state === 'pending' || !ed.fr.state" class="text-sky-300">{{ t('frames_preparing') }} – {{ framesSvcText(ed.fr.svc) }}</div>
+              <div v-else class="text-slate-400">{{ framesErrText(ed.fr.err) }}</div>
+            </div>
+
             <!-- ROZMĚRY -->
             <div v-if="ed.tab === 'dimensions'" class="space-y-3">
-              <div v-if="edAnamWarn" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg">⚠ {{ t('ed_anam_warn') }}</div>
-              <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              <!-- Široké okno (xl): náhled vlevo, nastavení rozměrů vpravo – změna ořezu je hned vidět (2.16.0-dev.7) -->
+              <div class="grid grid-cols-1 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-3 items-start" data-ed-dim-layout>
+              <!-- NÁHLED (2.16.0-dev.7): 10 snímků zdroje s vyznačeným ořezem; Původní / Po převodu ve skutečném rozlišení -->
+              <div class="hb-well p-2.5 space-y-2 min-w-0 xl:sticky xl:top-0 xl:z-10" :ref="edFramesRef" data-ed-frames>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-bold text-slate-200">{{ t('ed_frames_title') }}<span v-if="edFrameCur && ed.fr.state === 'ready'" class="ml-2 font-mono font-normal text-slate-400">{{ ed.fr.i + 1 }}/{{ ed.fr.frames.length }} · {{ edFrameTime(edFrameCur) }}</span></div>
+                  <div v-if="ed.fr.state === 'ready'" class="flex flex-wrap items-center gap-1.5">
+                    <div class="inline-flex rounded-lg border border-slate-700 overflow-hidden" role="group" :aria-label="t('ed_frames_view')">
+                      <button type="button" @click="edFrameSet('source')" :aria-pressed="ed.fr.mode === 'source'" :class="ed.fr.mode === 'source' ? 'bg-sky-600 text-white' : 'bg-slate-900 text-slate-300 hover:bg-slate-800'" class="px-2.5 py-1 font-bold cursor-pointer" data-ed-fr-mode="source">{{ t('ed_frames_source') }}</button>
+                      <button type="button" @click="edFrameSet('result')" :aria-pressed="ed.fr.mode === 'result'" :class="ed.fr.mode === 'result' ? 'bg-sky-600 text-white' : 'bg-slate-900 text-slate-300 hover:bg-slate-800'" class="px-2.5 py-1 font-bold cursor-pointer border-l border-slate-700" data-ed-fr-mode="result">{{ t('ed_frames_result') }}</button>
+                    </div>
+                    <div class="inline-flex rounded-lg border border-slate-700 overflow-hidden" role="group" :aria-label="t('ed_frames_zoom')">
+                      <button type="button" @click="edFrameSet('', 'fit')" :aria-pressed="ed.fr.zoom === 'fit'" :class="ed.fr.zoom === 'fit' ? 'bg-slate-600 text-white' : 'bg-slate-900 text-slate-300 hover:bg-slate-800'" class="px-2.5 py-1 font-bold cursor-pointer" data-ed-fr-zoom="fit">{{ t('ed_frames_fit') }}</button>
+                      <button type="button" @click="edFrameSet('', '100')" :aria-pressed="ed.fr.zoom === '100'" :class="ed.fr.zoom === '100' ? 'bg-slate-600 text-white' : 'bg-slate-900 text-slate-300 hover:bg-slate-800'" class="px-2.5 py-1 font-bold cursor-pointer border-l border-slate-700" data-ed-fr-zoom="100">100 %</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="relative" data-ed-fr-box>
+                <div class="bg-black rounded-lg overflow-auto flex min-h-[10rem]" :class="ed.fr.zoom === '100' ? 'max-h-[54vh] hb-fr-max' : ''" data-ed-fr-view>
+                  <div v-if="ed.fr.state === 'none'" class="m-auto p-6 text-slate-400 text-center">{{ framesErrText(ed.fr.err || 'not_in_inputs') }}</div>
+                  <div v-else-if="ed.fr.state === 'error'" class="m-auto p-6 text-center space-y-2">
+                    <div class="text-amber-300">⚠ {{ framesErrText(ed.fr.err) }}</div>
+                    <button type="button" @click="edFramesLoad(true)" class="text-sky-300 hover:text-sky-100 font-bold cursor-pointer">{{ t('frames_retry') }}</button>
+                  </div>
+                  <div v-else-if="ed.fr.state !== 'ready' || !edFrameCur" class="m-auto p-6 text-sky-300 text-center" data-ed-fr-pending>{{ t('frames_preparing') }} – {{ framesSvcText(ed.fr.svc) }}</div>
+                  <template v-else>
+                    <!-- Původní, přizpůsobit oknu: snímek editoru s ořezem -->
+                    <div v-if="ed.fr.mode === 'source' && ed.fr.zoom === 'fit'" class="relative inline-block max-w-full m-auto">
+                      <img v-if="edFrameCur.url" :src="edFrameCur.url" :alt="t('ed_frames_alt', ed.fr.i + 1)" class="block max-w-full max-h-[54vh] hb-fr-max w-auto h-auto" data-ed-fr-img>
+                      <div v-else class="p-6 text-slate-500 text-center">{{ t('frames_missing') }}</div>
+                      <template v-if="edFrameCur.url && edCropBox && edCropBox.any">
+                        <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
+                        <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
+                        <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: 0, width: edCropBox.l + '%' }"></div>
+                        <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', right: 0, width: edCropBox.r + '%' }"></div>
+                        <div class="hb-crop-line" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: edCropBox.l + '%', right: edCropBox.r + '%' }" data-ed-fr-crop></div>
+                      </template>
+                    </div>
+                    <!-- skutečné rozlišení (100 %) nebo Po převodu: snímek připraví Manager -->
+                    <template v-else>
+                      <div v-if="!ed.fr.big || ed.fr.big.state === 'pending'" class="m-auto p-6 text-sky-300 text-center" data-ed-fr-big-pending>{{ t('frames_preparing_big') }}<template v-if="ed.fr.big && ed.fr.big.svc"> – {{ framesSvcText(ed.fr.big.svc) }}</template></div>
+                      <div v-else-if="ed.fr.big.state !== 'ready'" class="m-auto p-6 text-center space-y-2">
+                        <div class="text-amber-300">⚠ {{ framesErrText(ed.fr.big.err) }}</div>
+                        <button type="button" @click="edFrameBigLoad()" class="text-sky-300 hover:text-sky-100 font-bold cursor-pointer">{{ t('frames_retry') }}</button>
+                      </div>
+                      <div v-else class="relative inline-block m-auto" :class="ed.fr.zoom === 'fit' ? 'max-w-full' : 'shrink-0'">
+                        <img :src="ed.fr.big.url" :alt="t('ed_frames_alt', ed.fr.i + 1)" :style="edFrameImgStyle(ed.fr.big)" :class="ed.fr.zoom === 'fit' ? 'block max-w-full max-h-[54vh] hb-fr-max w-auto h-auto' : 'block'" @load="edFrameCenter($event)" data-ed-fr-big>
+                        <template v-if="ed.fr.big.view === 'source' && edCropBox && edCropBox.any">
+                          <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
+                          <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
+                          <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: 0, width: edCropBox.l + '%' }"></div>
+                          <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', right: 0, width: edCropBox.r + '%' }"></div>
+                          <div class="hb-crop-line" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: edCropBox.l + '%', right: edCropBox.r + '%' }"></div>
+                        </template>
+                      </div>
+                    </template>
+                  </template>
+                </div>
+                <template v-if="ed.fr.state === 'ready' && ed.fr.frames.length > 1">
+                  <button type="button" @click="edFrameGo(ed.fr.i - 1)" :aria-label="t('ed_frames_prev')" class="absolute left-1.5 top-1/2 -translate-y-1/2 bg-slate-900/80 hover:bg-slate-800 border border-slate-600 text-white rounded-full w-8 h-8 flex items-center justify-center cursor-pointer" data-ed-fr-prev>‹</button>
+                  <button type="button" @click="edFrameGo(ed.fr.i + 1)" :aria-label="t('ed_frames_next')" class="absolute right-1.5 top-1/2 -translate-y-1/2 bg-slate-900/80 hover:bg-slate-800 border border-slate-600 text-white rounded-full w-8 h-8 flex items-center justify-center cursor-pointer" data-ed-fr-next>›</button>
+                </template>
+                </div>
+                <div v-if="ed.fr.state === 'ready'" class="text-[11px] text-slate-400" data-ed-fr-note>
+                  <template v-if="ed.fr.mode === 'result'">{{ t('ed_frames_note_result', edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY)) }}</template>
+                  <template v-else>{{ t('ed_frames_note_source', ((edSti.Resolution || {}).Width || '?') + '×' + ((edSti.Resolution || {}).Height || '?')) }}<template v-if="edCropBox && edCropBox.any"> · {{ t('ed_frames_note_crop', prepCropText({ crop: [ed.task.Cropping.Top, ed.task.Cropping.Bottom, ed.task.Cropping.Left, ed.task.Cropping.Right] })) }}</template></template>
+                  <template v-if="ed.fr.zoom === '100' && ed.fr.big && ed.fr.big.w"> · {{ t('ed_frames_note_100', ed.fr.big.w + '×' + ed.fr.big.h) }}</template>
+                </div>
+                <div v-if="ed.fr.state === 'ready' && ed.fr.frames.length > 1" class="flex gap-1.5 overflow-x-auto pb-1" data-ed-fr-strip>
+                  <button v-for="(f, k) in ed.fr.frames" :key="'efr' + k" type="button" @click="edFrameGo(k)" :aria-label="t('ed_frames_alt', k + 1)" :class="k === ed.fr.i ? 'border-sky-400 ring-1 ring-sky-400' : 'border-slate-700 opacity-80 hover:opacity-100'" class="shrink-0 border rounded overflow-hidden bg-black cursor-pointer">
+                    <img v-if="f.url" :src="f.url" alt="" loading="lazy" class="block h-14 w-auto">
+                    <span v-else class="block h-14 w-20 text-[10px] text-slate-500 flex items-center justify-center">–</span>
+                  </button>
+                </div>
+              </div>
+              <div class="grid grid-cols-1 lg:grid-cols-3 xl:grid-cols-1 gap-3 min-w-0">
                 <div class="hb-well p-3 space-y-2">
                   <div class="font-bold text-slate-200">{{ t('ed_dim_rotate_crop') }}</div>
                   <div class="flex items-center gap-2">
@@ -5184,6 +5348,8 @@ Core UI Architecture:
                       <option :value="3">{{ t('ed_anam_custom') }}</option>
                     </select>
                   </div>
+                  <!-- upozornění u volby Anamorfní (2.16.0-dev.7: dřív nad celou záložkou – odsouvalo náhled dolů) -->
+                  <div v-if="edAnamWarn" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg" data-ed-anam-warn>⚠ {{ t('ed_anam_warn') }}</div>
                   <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.OptimalSize" @change="edChanged('width')" class="accent-sky-500"> {{ t('ed_dim_optimal') }}</label>
                   <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="ed.task.AllowUpscaling" @change="edChanged('width')" class="accent-sky-500"> {{ t('ed_dim_upscale') }}</label>
                   <div class="flex items-center gap-2">
@@ -5232,6 +5398,7 @@ Core UI Architecture:
                   <div class="text-slate-400">{{ t('ed_dim_source') }}: <span class="font-mono text-slate-200">{{ (edSti.Resolution || {}).Width }}×{{ (edSti.Resolution || {}).Height }}</span></div>
                   <div class="text-slate-400">{{ t('ed_dim_output') }}: <span class="font-mono text-slate-100 font-bold">{{ edSizeText(ed.task.Width, ed.task.Height, ed.task.PixelAspectX, ed.task.PixelAspectY) }}</span></div>
                 </div>
+              </div>
               </div>
             </div>
 
@@ -5367,7 +5534,7 @@ Core UI Architecture:
                 </div>
                 <div v-if="edIsCq" class="flex items-center gap-2">
                   <span class="font-mono text-slate-400 w-10">{{ edQuality.name }}</span>
-                  <input type="range" name="ed_rf_slider" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edQuality.step || 1" v-model.number="ed.task.Quality" @change="edChanged('')" class="flex-1 accent-sky-500">
+                  <input type="range" name="ed_rf_slider" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edRfSliderStep" v-model.number="ed.task.Quality" @change="edChanged('')" class="flex-1 accent-sky-500" data-ed-rf-slider>
                   <input type="number" name="ed_rf" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edQuality.step || 1" v-model.number="ed.task.Quality" @change="edChanged('')" class="hb-field font-mono w-20">
                 </div>
                 <div v-else class="flex items-center gap-2">
@@ -5601,7 +5768,7 @@ Core UI Architecture:
             <button v-if="ed.mode === 'draft'" type="button" @click="edDiscardDraft()" :title="edIsVariant ? t('ed_discard_variant_tip') : t('ed_discard_tip')"
                     :class="ed.confirm === 'discard' ? 'bg-rose-600 text-white border-rose-400 hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-rose-300'"
                     class="border font-bold px-3 py-2 rounded-lg cursor-pointer" data-ed-discard>{{ ed.confirm === 'discard' ? t('confirm_click_again') : (edIsVariant ? t('ed_discard_variant_btn') : t('ed_discard_btn')) }}</button>
-            <button type="button" @click="edClose()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ ed.mode === 'job' ? t('ed_cancel_btn') : t('prep_close_btn') }}</button>
+            <button type="button" @click="edClose()" class="bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ ed.mode === 'draft' ? t('prep_close_btn') : t('ed_cancel_btn') }}</button>
             <button v-if="ed.mode === 'draft'" type="button" @click="edQueue(true)" :disabled="!edCanQueue" :title="t('ed_queue_next_tip')"
                     :class="ed.confirm === 'queue_next' ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400 hb-sync-pulse' : 'bg-slate-800 hover:bg-slate-700 text-sky-200 border-sky-700'"
                     class="border font-black px-3.5 py-2 rounded-lg cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-queue-next>
@@ -5611,6 +5778,11 @@ Core UI Architecture:
                     :class="ed.confirm === 'queue' ? 'bg-amber-600 hover:bg-amber-500 hb-sync-pulse' : 'bg-sky-600 hover:bg-sky-500'"
                     class="text-white font-black px-4 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-queue>
               <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ ed.confirm === 'queue' ? t('ed_queue_anyway') : t('ed_queue_btn') }}</span>
+            </button>
+            <button v-else-if="ed.mode === 'copy'" type="button" @click="edQueueCopy()" :disabled="!edCanQueueCopy"
+                    :class="ed.confirm === 'queue' ? 'bg-amber-600 hover:bg-amber-500 hb-sync-pulse' : 'bg-sky-600 hover:bg-sky-500'"
+                    class="text-white font-black px-4 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-copy-queue>
+              <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ ed.confirm === 'queue' ? t('ed_queue_anyway') : t('ed_copy_queue_btn') }}</span>
             </button>
             <button v-else type="button" @click="edSaveJob()" :disabled="ed.saving || ed.busy || ed.lockLost"
                     class="bg-emerald-600 hover:bg-emerald-500 text-white font-black px-4 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed" data-ed-save>
@@ -5957,7 +6129,8 @@ Core UI Architecture:
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-900">
-                <tr v-for="tt in prepTlRows" :key="'tl' + tt.key" :class="[tt.on ? 'bg-emerald-950/25' : '', tt.hidden ? 'opacity-60' : '']" :data-prep-tl-row="tt.key">
+                <template v-for="tt in prepTlRows" :key="'tl' + tt.key">
+                <tr :class="[tt.on ? 'bg-emerald-950/25' : '', tt.hidden ? 'opacity-60' : '']" :data-prep-tl-row="tt.key">
                   <td class="px-2 py-1.5 align-top">
                     <input type="checkbox" :checked="tt.on" @change="prepTlToggle(tt)" :disabled="prepDetail.busy || !tt.hb" :aria-label="t('prep_tl_check_aria', tt.hb || tt.key)" class="accent-emerald-500 mt-0.5 cursor-pointer" data-prep-tl-check>
                   </td>
@@ -5965,6 +6138,7 @@ Core UI Architecture:
                     <span class="text-white font-bold">{{ tt.hb || '–' }}</span>
                     <span v-if="tt.mpls" class="text-slate-500"> · {{ tt.mpls }}</span>
                     <div class="text-slate-500">{{ t('prep_chapters_n', tt.chapters || 0) }}<template v-if="tt.items > 1"> · {{ t('prep_tl_items', tt.items) }}</template></div>
+                    <button type="button" @click="prepTlThumbToggle(tt)" :aria-expanded="Boolean(prepDetail.exp[tt.key])" class="font-sans text-sky-300 hover:text-sky-100 font-bold cursor-pointer mt-0.5" data-prep-tl-thumbs-btn>{{ prepDetail.exp[tt.key] ? '▾' : '▸' }} {{ t('prep_tl_thumbs') }}</button>
                   </td>
                   <td class="px-2 py-1.5 align-top text-right font-mono text-slate-200 whitespace-nowrap">{{ prepFmtDur(tt.duration) }}<div v-if="tt.size" class="text-slate-500">{{ prepFmtSize(tt.size) }}</div></td>
                   <td class="px-2 py-1.5 align-top min-w-[12rem]">
@@ -6009,6 +6183,25 @@ Core UI Architecture:
                     <div v-if="tt.draft && tt.draft.out" class="text-[10px] font-mono text-slate-500 break-all mt-0.5" :title="tt.draft.dir">{{ (tt.draft.dir ? tt.draft.dir + '/' : '') + tt.draft.out }}</div>
                   </td>
                 </tr>
+                <!-- náhledy titulu (2.16.0-dev.7): 3 snímky až po rozbalení -->
+                <tr v-if="prepDetail.exp[tt.key]" :class="[tt.on ? 'bg-emerald-950/25' : '', tt.hidden ? 'opacity-60' : '']" class="!border-t-0" :data-prep-tl-thumbs="tt.key">
+                  <td></td>
+                  <td colspan="5" class="px-2 pb-2.5 pt-0">
+                    <div v-if="(prepDetail.thumbs[tt.key] || {}).state === 'ready'" class="flex flex-wrap gap-2">
+                      <figure v-for="(f, k) in prepDetail.thumbs[tt.key].frames" :key="'tth' + tt.key + '_' + k" class="m-0">
+                        <img v-if="f.url" :src="f.url" :alt="t('prep_tl_thumb_alt', tt.hb || tt.key, k + 1)" loading="lazy" class="block h-16 sm:h-24 w-auto rounded border border-slate-700 bg-black" data-prep-tl-thumb>
+                        <div v-else class="h-16 sm:h-24 w-28 sm:w-40 rounded border border-slate-800 bg-slate-950 text-slate-500 flex items-center justify-center">{{ t('frames_missing') }}</div>
+                        <figcaption class="text-[10px] text-slate-500 font-mono mt-0.5">{{ prepFmtDur(f.pos) }}</figcaption>
+                      </figure>
+                    </div>
+                    <div v-else-if="['error', 'none'].includes((prepDetail.thumbs[tt.key] || {}).state)" class="flex flex-wrap items-center gap-2">
+                      <span class="text-amber-300">⚠ {{ framesErrText(prepDetail.thumbs[tt.key].err) }}</span>
+                      <button v-if="prepDetail.thumbs[tt.key].state === 'error'" type="button" @click="prepTlThumbsLoad(tt.key, true)" class="text-sky-300 hover:text-sky-100 font-bold cursor-pointer" data-prep-tl-thumbs-retry>{{ t('frames_retry') }}</button>
+                    </div>
+                    <div v-else class="text-sky-300" data-prep-tl-thumbs-pending>{{ t('frames_preparing') }} – {{ framesSvcText((prepDetail.thumbs[tt.key] || {}).svc) }}</div>
+                  </td>
+                </tr>
+                </template>
               </tbody>
             </table>
           </div>
@@ -6042,7 +6235,7 @@ Core UI Architecture:
                   class="bg-amber-600 hover:bg-amber-500 text-white font-black px-3.5 py-2 rounded-lg shadow cursor-pointer flex items-center gap-1.5">
             <span class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span><span>{{ t('prep_act_edit') }}</span>
           </button>
-          <button v-else-if="prepDetail.src.status === 'ready' && (prepDetail.src.state || {}).k === 'done'" type="button" @click="prepDetailAgain(prepDetail.src)"
+          <button v-else-if="prepDetail.src.status === 'ready' && ['done', 'queued'].includes((prepDetail.src.state || {}).k)" type="button" @click="prepDetailAgain(prepDetail.src)" :title="t('prep_act_again_tip')"
                   class="bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold px-3.5 py-2 rounded-lg cursor-pointer">{{ t('prep_act_again') }}</button>
         </div>
       </template>

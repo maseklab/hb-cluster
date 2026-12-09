@@ -3005,6 +3005,10 @@ def forget_orphans():
 # Úprava čekající úlohy (Fronta → Upravit)
 # ==============================================================================
 EDITABLE_JOB_STATUSES = ("WAITING", "PAUSED")
+# Dokončené → Upravit jako novou (2.16.0-dev.7): editor nad kopií hotové / chybové / zrušené úlohy; původní úloha
+# se nemění (nezamyká se), „Do fronty“ přidá novou úlohu s novým číslem
+COPY_JOB_STATUSES = ("COMPLETED", "ERROR", "CANCELLED")
+_copy_sessions = {}                       # token → {"job": číslo původní úlohy, "until": čas}
 
 
 def is_locked(job_id: int) -> bool:
@@ -3077,10 +3081,115 @@ def job_open(job_id: int, force: bool = False, assign_lock=None) -> dict:
         raise
 
 
-def _check_token(job_id: int, token: str) -> bool:
+def _check_token(job_id: int, token: str, copy_mode: bool = False) -> bool:
     with _lock:
+        if copy_mode:
+            s_ = _copy_sessions.get(str(token or ""))
+            return bool(s_ and s_["job"] == int(job_id) and s_["until"] >= time.time())
         lk = _edit_locks.get(int(job_id))
         return bool(lk and lk["token"] == token and lk["until"] >= time.time())
+
+
+def _copy_keep(token: str) -> dict:
+    with _lock:
+        s_ = _copy_sessions.get(str(token or ""))
+        if not s_:
+            return {"ok": False, "error": "lock_lost"}
+        s_["until"] = time.time() + LOCK_TTL_S
+    return {"ok": True}
+
+
+def _copy_checks(item: dict, preset_key: str, src_ok: bool, src_full: str) -> list:
+    """Kontroly před „Do fronty“ u kopie hotové úlohy: jako u nové úlohy, jen bez presetu nevadí (úloha má vlastní
+    nastavení) a zdroj musí být v Inputs Manageru."""
+    out = [c for c in checks(item, preset_key or "", source_abs=src_full if src_ok else "") if c["code"] != "no_preset"]
+    if not src_ok and not any(c["code"] == "source_missing" for c in out):
+        out.insert(0, {"code": "source_missing", "level": "error"})
+    return out
+
+
+def _job_src(item: dict) -> tuple:
+    full, _rel, ok = mc.resolve_input_path_smart(str(((item or {}).get("Task") or {}).get("Source") or ""),
+                                                 mc.get_manager_inputs_dir())
+    return full, bool(ok and full and os.path.exists(full))
+
+
+def _job_preset_key(item: dict) -> str:
+    pk = ((item.get("HBCluster") or {}).get("preset_key")) or find_preset_by_name(item.get("SelectedPresetKey") or "")
+    if pk and get_preset(pk)[0] is None:
+        pk = ""
+    return pk
+
+
+def job_copy_open(job_id: int) -> dict:
+    """Upravit jako novou: editor nad kopií hotové / chybové / zrušené úlohy (původní se nezamyká ani nemění)."""
+    j = _read_job(job_id)
+    if j is None:
+        return {"ok": False, "error": "not_found"}
+    if j.status not in COPY_JOB_STATUSES:
+        return {"ok": False, "error": "not_finished", "status": j.status}
+    item = copy.deepcopy(j.hb_json_payload or {})
+    if not isinstance(item.get("Task"), dict) or not isinstance(item.get("SourceTitleInfo"), dict):
+        return {"ok": False, "error": "unsupported_format"}
+    token = uuid.uuid4().hex
+    with _lock:
+        now = time.time()
+        for k in [k for k, v in _copy_sessions.items() if v["until"] < now]:
+            _copy_sessions.pop(k, None)
+        _copy_sessions[token] = {"job": j.id, "until": now + LOCK_TTL_S}
+    pk = _job_preset_key(item)
+    full, ok = _job_src(item)
+    extra = {"job": {"id": j.id, "status": j.status, "name": j.original_filename, "copy": True},
+             "titles": [], "srt_files": subtitle_files(full) if ok else [], "source_ok": ok,
+             "checks": _copy_checks(item, pk, ok, full)}
+    return model(item, pk, "copy", j.id, token, extra)
+
+
+def job_copy_close(token: str) -> dict:
+    with _lock:
+        _copy_sessions.pop(str(token or ""), None)
+    return {"ok": True}
+
+
+def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode: str = "", preset_key: str = "",
+                   rebuilt_item: dict = None, force: bool = False) -> dict:
+    """Do fronty z kopie hotové úlohy: nová úloha s novým číslem (stejnou cestou jako import z GUI), původní úloha
+    v Dokončených zůstane. Varování (stejný název, soubor už je v Outputs) projdou jen s force (druhé kliknutí)."""
+    if not _check_token(job_id, token, copy_mode=True):
+        return {"ok": False, "error": "lock_lost"}
+    with _queue_lock:
+        j = _read_job(job_id)
+        if j is None:
+            return {"ok": False, "error": "not_found"}
+        if j.status not in COPY_JOB_STATUSES:
+            return {"ok": False, "error": "not_finished", "status": j.status}
+        rebuilt = isinstance(rebuilt_item, dict) and isinstance(rebuilt_item.get("Task"), dict)
+        item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item if rebuilt else None), task, out_name,
+                            dts_mode, "", preset_key)
+        old_pk = _job_preset_key(copy.deepcopy(j.hb_json_payload or {}))
+        if preset_key and (rebuilt or preset_key != old_pk):
+            _set_preset_ref(item, preset_key, get_preset(preset_key)[1])
+        full, ok = _job_src(item)
+        ch = _copy_checks(item, preset_key, ok, full)
+        if any(c["level"] == "error" for c in ch) or (not force and any(c["level"] == "warn" for c in ch)):
+            return {"ok": False, "error": "checks", "checks": ch}
+        item["TaskId"] = str(uuid.uuid4())
+        h = hashlib.md5(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
+        added, _skipped = mc.import_queue_payloads_to_db([item])
+        db = SessionLocal()
+        try:
+            row = db.query(models.Job.id).filter(models.Job.job_hash == h).order_by(models.Job.id.desc()).first()
+            jid = int(row[0]) if row else None
+        finally:
+            db.close()
+    if jid is None:
+        return {"ok": False, "error": "import_failed"}
+    with _lock:
+        _copy_sessions.pop(str(token or ""), None)
+    prep.invalidate_job_index()
+    prep.ENGINE.bump()
+    mc.append_manager_log(mc.T("api_job_copied_web", jid, j.id, j.original_filename))
+    return {"ok": True, "added": added, "job_id": jid}
 
 
 def job_keep(job_id: int, token: str) -> dict:
@@ -3101,27 +3210,38 @@ def job_close(job_id: int, token: str) -> dict:
 
 
 def job_update(job_id: int, token: str, task: dict, out_name=None, dts_mode: str = "", changed: str = "",
-               preset_key: str = "", rebuilt_item: dict = None) -> dict:
-    """Náhled změn (přepočet rozměrů, příkaz) – nic se neukládá."""
-    if not _check_token(job_id, token):
+               preset_key: str = "", rebuilt_item: dict = None, copy_mode: bool = False) -> dict:
+    """Náhled změn (přepočet rozměrů, příkaz) – nic se neukládá. copy_mode: kopie hotové úlohy (Upravit jako novou)."""
+    if not _check_token(job_id, token, copy_mode):
         return {"ok": False, "error": "lock_lost"}
-    job_keep(job_id, token)
+    if copy_mode:
+        _copy_keep(token)
+    else:
+        job_keep(job_id, token)
     j = _read_job(job_id)
-    if j is None or j.status not in EDITABLE_JOB_STATUSES:
-        return {"ok": False, "error": "not_waiting"}
+    if j is None or j.status not in (COPY_JOB_STATUSES if copy_mode else EDITABLE_JOB_STATUSES):
+        return {"ok": False, "error": "not_finished" if copy_mode else "not_waiting"}
     item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item), task, out_name, dts_mode, changed, preset_key)
-    return model(item, preset_key, "job", j.id, token, {"job": {"id": j.id, "status": j.status}})
+    extra = {"job": {"id": j.id, "status": j.status}}
+    if copy_mode:
+        full, ok = _job_src(item)
+        extra.update(source_ok=ok, checks=_copy_checks(item, preset_key, ok, full))
+        extra["job"]["copy"] = True
+    return model(item, preset_key, "copy" if copy_mode else "job", j.id, token, extra)
 
 
-def job_rebuild(job_id: int, token: str, preset_key: str) -> dict:
-    """Jiný preset u čekající úlohy: nastavení se sestaví znovu z údajů o titulu ve frontě (SourceTitleInfo).
-    Nic se neukládá – prohlížeč si sestavenou položku (item) drží a pošle ji s uložením (rebuilt_item)."""
-    if not _check_token(job_id, token):
+def job_rebuild(job_id: int, token: str, preset_key: str, copy_mode: bool = False) -> dict:
+    """Jiný preset u čekající úlohy (i u kopie hotové úlohy): nastavení se sestaví znovu z údajů o titulu ve frontě
+    (SourceTitleInfo). Nic se neukládá – prohlížeč si sestavenou položku (item) drží a pošle ji s uložením (rebuilt_item)."""
+    if not _check_token(job_id, token, copy_mode):
         return {"ok": False, "error": "lock_lost"}
-    job_keep(job_id, token)
+    if copy_mode:
+        _copy_keep(token)
+    else:
+        job_keep(job_id, token)
     j = _read_job(job_id)
-    if j is None or j.status not in EDITABLE_JOB_STATUSES:
-        return {"ok": False, "error": "not_waiting"}
+    if j is None or j.status not in (COPY_JOB_STATUSES if copy_mode else EDITABLE_JOB_STATUSES):
+        return {"ok": False, "error": "not_finished" if copy_mode else "not_waiting"}
     item = copy.deepcopy(j.hb_json_payload or {})
     preset, meta = get_preset(preset_key)
     if preset is None:
@@ -3141,7 +3261,12 @@ def job_rebuild(job_id: int, token: str, preset_key: str) -> dict:
     item["Task"] = task
     item["SelectedPresetKey"] = meta["name"]
     _set_preset_ref(item, preset_key, meta)
-    return model(item, preset_key, "job", j.id, token, {"job": {"id": j.id, "status": j.status}})
+    extra = {"job": {"id": j.id, "status": j.status}}
+    if copy_mode:
+        full, ok = _job_src(item)
+        extra.update(source_ok=ok, checks=_copy_checks(item, preset_key, ok, full))
+        extra["job"]["copy"] = True
+    return model(item, preset_key, "copy" if copy_mode else "job", j.id, token, extra)
 
 
 def job_save(job_id: int, token: str, task: dict, out_name=None, dts_mode: str = "", preset_key: str = "",

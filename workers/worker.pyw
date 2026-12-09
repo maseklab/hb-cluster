@@ -4367,7 +4367,8 @@ class HandBrakeWorkerApp:
         return {"ok": bool(self.is_running and not self.update_in_progress and self.config.get("server_url")),
                 "busy": busy, "direct": direct, "hb": str((self.cached_diag or {}).get("hb_version") or ""),
                 "night": night, "cpus": wc.power_mode_cpus(eff, list(range(os.cpu_count() or 1)), self.hybrid_cpu, self.custom_cores),
-                "hb_bin": HANDBRAKE_CLI, "inputs": self.get_inputs_dir(), "version": CURRENT_VERSION}
+                "hb_bin": HANDBRAKE_CLI, "ffmpeg_bin": FFMPEG_CLI or "", "inputs": self.get_inputs_dir(),
+                "version": CURRENT_VERSION}
 
     def start_service_tasks(self):
         try:

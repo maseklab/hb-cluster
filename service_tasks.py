@@ -1,20 +1,24 @@
 # ==============================================================================
-# HB CLUSTER - SERVISNÍ ÚLOHY (service_tasks.py, 2.16.0-dev.6)
+# HB CLUSTER - SERVISNÍ ÚLOHY (service_tasks.py, 2.16.0-dev.6, náhledy 2.16.0-dev.7)
 # ==============================================================================
 """
-Servisní úlohy = krátké práce pro záložku Nové úlohy, které místo Manageru udělá worker. Zatím sken HandBrake:
+Servisní úlohy = krátké práce pro záložku Nové úlohy, které místo Manageru udělá worker:
   - "scan"     – HandBrakeCLI --scan celého zdroje nebo jednoho titulu (soubor, DVD, ISO),
-  - "bd_title" – titul Blu-ray s ověřením playlistu (při nesouladu worker sám přečísluje a naskenuje správný titul).
+  - "bd_title" – titul Blu-ray s ověřením playlistu (při nesouladu worker sám přečísluje a naskenuje správný titul),
+  - "frames"   – náhledy (2.16.0-dev.7, prep_frames.py): JPEG z vybraných míst titulu (worker_core.svc_frames).
 Manager čte strukturu disků sám (prep.py); sken (dekódování obrazu) dá workeru, a když úlohu do ~30 s nikdo
-nepřevezme, udělá ji sám stejně jako dřív (prep.run_hb_scan).
+nepřevezme, udělá ji sám stejně jako dřív (prep.run_hb_scan). Náhled převezme Manager už po 10 s (uživatel na něj
+čeká v seznamu titulů nebo v editoru) – a hned, když žádný worker, který náhledy umí, není.
 
 Pravidla (zadání 2.16.0, oddíl 5; rozhodnutí autora 9. 12. 2026):
 - Nastavení → Nové úlohy „Kde skenovat a dělat náhledy“ (AppState.prep_scan_where): auto (výchozí – volný worker,
   jinak Manager) / manager (jako dřív) / workers (Manager nikdy; zdroj čeká na volný worker).
 - Worker: verze ≥ 2.16.0-dev.6 a protokol 1 – starší worker se na servisní úlohy neptá, takže je nikdy nedostane;
+  worker posílá druhy úloh, které umí (dev.6 jen sken), a náhledy navíc chtějí verzi ≥ 2.16.0-dev.7 (KIND_MIN_VERSION);
   volba workeru „Pomáhat s přípravou úloh“ (WorkerPolicy.svc_help): busy = i během převodu (výchozí), idle = jen když
-  nepřevádí, off = ne; přímý přístup ke zdrojům (ne přes HTTP relay); stejná verze HandBrake jako Manager (jiná verze
-  může dát jiná čísla stop); nejvýš jedna servisní úloha najednou. Omezení rozlišení workeru se na ně nevztahuje.
+  nepřevádí, off = ne; přímý přístup ke zdrojům (ne přes HTTP relay); u skenu stejná verze HandBrake jako Manager (jiná
+  verze může dát jiná čísla stop) – náhledy dělá FFmpeg, ty verzi HandBrake nehlídají; nejvýš jedna servisní úloha
+  najednou. Omezení rozlišení workeru se na ně nevztahuje.
 - Pozastavený worker (vypnutý příjem úloh, pozastavený cluster, režim NIGHT mimo 22–6) jen s volbou
   „I při pozastavení“ (WorkerPolicy.svc_paused, výchozí vypnuto).
 - Pořadí: zdroj otevřený v detailu (posledních 20 s), pak zaškrtnuté tituly, pak zbytek dávky; jinak podle pořadí.
@@ -35,10 +39,14 @@ import manager_core as mc
 
 PROTO = 1                       # verze dohody Manager ↔ worker (worker posílá proto=1)
 MIN_VERSION = "2.16.0-dev.6"
-KINDS = ("scan", "bd_title")
+KINDS = ("scan", "bd_title", "frames")
+HB_KINDS = ("scan", "bd_title")                     # potřebují stejnou verzi HandBrake jako Manager
+KIND_MIN_VERSION = {"frames": "2.16.0-dev.7"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
 WHERE_MODES = ("auto", "manager", "workers")
 HELP_MODES = ("busy", "idle", "off")
 TAKE_S = 30.0                   # úlohu nikdo nevzal → Manager (jen „auto“)
+TAKE_S_KIND = {"frames": 10.0}  # náhled: uživatel čeká – Manager ho převezme dřív
+WAIT_MAX_KIND = {"frames": 180.0}   # „Jen workery“ a žádný worker náhled nevezme → po 3 min chyba (sken čeká dál)
 LEASE_S = 20.0                  # worker 20 s nehlásí průběh → úloha se vrátí
 POLL_FRESH_S = 15.0             # worker, který se ptal naposledy před víc než 15 s, se nepočítá
 FREE_FIRST_S = 6.0              # převádějící worker ustoupí volnému, který se ptal před méně než 6 s
@@ -94,8 +102,24 @@ def _prio(t, now) -> int:
     return int(t["prio"])
 
 
-def _worker_ok(name: str, info: dict, now: float, hb: str = None) -> bool:
-    """Může worker teď dostat servisní úlohu (bez ohledu na vyloučení u konkrétní úlohy)?"""
+def kind_ok(kind: str, info: dict) -> bool:
+    """Umí worker tenhle druh úlohy? (posílá ho v seznamu druhů a má na něj dost novou verzi)"""
+    if not kind:
+        return True
+    if kind not in (info.get("kinds") or ()):
+        return False
+    need = KIND_MIN_VERSION.get(kind)
+    if not need:
+        return True
+    try:
+        return mc._version_tuple(str(info.get("version") or "")) >= mc._version_tuple(need)
+    except Exception:
+        return False
+
+
+def _worker_ok(name: str, info: dict, now: float, hb: str = None, kind: str = None) -> bool:
+    """Může worker teď dostat servisní úlohu (bez ohledu na vyloučení u konkrétní úlohy)? hb = požadovaná verze
+    HandBrake (jen sken; prázdná = bez požadavku), kind = druh úlohy, který musí umět."""
     if not info or now - info["ts"] > POLL_FRESH_S:
         return False
     if not info.get("ver_ok") or info.get("proto") != PROTO:
@@ -106,7 +130,9 @@ def _worker_ok(name: str, info: dict, now: float, hb: str = None) -> bool:
         return False
     if info.get("busy") and info.get("help") != "busy":
         return False
-    if hb is not None and info.get("hb") != hb:
+    if hb and info.get("hb") != hb:
+        return False
+    if kind and not kind_ok(kind, info):
         return False
     try:
         if mc.worker_storage_unavailable(name):
@@ -116,12 +142,12 @@ def _worker_ok(name: str, info: dict, now: float, hb: str = None) -> bool:
     return True
 
 
-def _free_worker_waiting(now: float, hb: str, exclude=()) -> bool:
+def _free_worker_waiting(now: float, hb: str, exclude=(), kind: str = None) -> bool:
     """Ptal se před chvílí volný worker (nepřevádí, nic nedělá), který může úlohu vzít?"""
     for n, info in _polls.items():
         if n in exclude or n in _running:
             continue
-        if now - info["ts"] <= FREE_FIRST_S and not info.get("busy") and _worker_ok(n, info, now, hb):
+        if now - info["ts"] <= FREE_FIRST_S and not info.get("busy") and _worker_ok(n, info, now, hb, kind):
             return True
     return False
 
@@ -132,14 +158,14 @@ def capacity(hb: str) -> int:
         return 0
     now = time.monotonic()
     with _cv:
-        return sum(1 for n, info in _polls.items() if n not in _running and _worker_ok(n, info, now, hb))
+        return sum(1 for n, info in _polls.items() if n not in _running and _worker_ok(n, info, now, hb, "scan"))
 
 
-def available(hb: str, exclude=()) -> bool:
+def available(hb: str, exclude=(), kind: str = None) -> bool:
     """Je teď online aspoň jeden worker, který by úlohu mohl vzít (i když zrovna dělá jinou)?"""
     now = time.monotonic()
     with _cv:
-        return any(_worker_ok(n, info, now, hb) for n, info in _polls.items() if n not in exclude)
+        return any(_worker_ok(n, info, now, hb, kind) for n, info in _polls.items() if n not in exclude)
 
 
 def worker_view(name: str, hb: str = "") -> dict:
@@ -150,8 +176,9 @@ def worker_view(name: str, hb: str = "") -> dict:
     with _cv:
         info = _polls.get(name)
         run_id = _running.get(name, 0)
+        run_kind = (_tasks.get(run_id) or {}).get("kind", "") if run_id else ""
     if not info or now - info["ts"] > POLL_FRESH_S:
-        return {"ok": False, "why": "none", "task": 0}
+        return {"ok": False, "why": "none", "task": 0, "kind": ""}
     why = ""
     if not info.get("ver_ok") or info.get("proto") != PROTO:
         why = "none"
@@ -159,13 +186,15 @@ def worker_view(name: str, hb: str = "") -> dict:
         why = "off"
     elif not info.get("direct"):
         why = "relay"
-    elif hb and info.get("hb") != hb:
-        why = "hb"
     elif info.get("paused") and not info.get("help_paused"):
         why = "paused"
     elif info.get("busy") and info.get("help") != "busy":
         why = "busy"
-    return {"ok": not why, "why": why, "task": run_id}
+    elif hb and info.get("hb") != hb:
+        # jiná verze HandBrake: sken ne, náhledy (FFmpeg) ano – když je worker umí (2.16.0-dev.7)
+        return {"ok": kind_ok("frames", info), "why": "hb_frames" if kind_ok("frames", info) else "hb",
+                "task": run_id, "kind": run_kind}
+    return {"ok": not why, "why": why, "task": run_id, "kind": run_kind}
 
 
 def status() -> dict:
@@ -173,6 +202,7 @@ def status() -> dict:
     now = time.monotonic()
     with _cv:
         return {"where": where(), "waiting": sum(1 for t in _tasks.values() if t["state"] == "wait"),
+                "waiting_kinds": sorted({t["kind"] for t in _tasks.values() if t["state"] == "wait"}),
                 "running": {w: tid for w, tid in _running.items()},
                 "workers": sorted(n for n, i in _polls.items() if _worker_ok(n, i, now)),
                 "counts": dict(_counts)}
@@ -200,7 +230,12 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
     if kind not in KINDS:
         return _local()
     mode = where()
-    if mode == "manager" or not hb or (mode == "auto" and not available(hb)):
+    need_hb = kind in HB_KINDS
+    hb = (hb or "") if need_hb else ""          # náhledy: verze HandBrake nerozhoduje (dělá je FFmpeg)
+    take_s = TAKE_S_KIND.get(kind, TAKE_S)
+    wait_max = WAIT_MAX_KIND.get(kind)
+    # Manager hned: „Jen Manager“, neznámá verze HandBrake u skenu, nebo (Automaticky) žádný worker, který úlohu umí
+    if mode == "manager" or (need_hb and not hb) or (mode == "auto" and not available(hb, kind=kind)):
         return _local()
     now = time.monotonic()
     with _cv:
@@ -243,10 +278,11 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
                 if t["state"] == "wait":
                     if mode == "manager":
                         go_local = True
-                    elif mode == "auto" and (now - t["since"] > TAKE_S or t["tries"] >= MAX_TRIES or
-                                             not available(hb, exclude=t["excluded"])):
+                    elif mode == "auto" and (now - t["since"] > take_s or t["tries"] >= MAX_TRIES or
+                                             not available(hb, exclude=t["excluded"], kind=kind)):
                         go_local = True
-                    elif mode == "workers" and t["tries"] >= MAX_TRIES:
+                    elif mode == "workers" and (t["tries"] >= MAX_TRIES or
+                                                (wait_max is not None and now - t["created"] > wait_max)):
                         failed = True
                     if go_local or failed:
                         _tasks.pop(tid, None)
@@ -324,7 +360,8 @@ def poll(worker: str, version: str, proto: int, busy: bool, direct: bool, hb: st
     now = time.monotonic()
     help_mode = sanitize_help(help_mode)
     kinds = {k for k in (kinds or ()) if k in KINDS}
-    info = {"ts": now, "ver_ok": version_ok(version), "proto": int(proto or 0), "busy": bool(busy),
+    info = {"ts": now, "ver_ok": version_ok(version), "version": str(version or "")[:40], "proto": int(proto or 0),
+            "busy": bool(busy),
             "direct": bool(direct), "hb": str(hb or ""), "help": help_mode, "help_paused": bool(help_paused),
             "paused": bool((not enabled) or night or getattr(mc.AppState, "maintenance_mode", False)),
             "kinds": kinds}
@@ -338,7 +375,9 @@ def poll(worker: str, version: str, proto: int, busy: bool, direct: bool, hb: st
             return out
         best = None
         for t in _tasks.values():
-            if t["state"] != "wait" or worker in t["excluded"] or t["kind"] not in kinds or t["hb"] != info["hb"]:
+            if t["state"] != "wait" or worker in t["excluded"] or t["kind"] not in kinds:
+                continue
+            if (t["hb"] and t["hb"] != info["hb"]) or not kind_ok(t["kind"], info):
                 continue
             key = (_prio(t, now), t["created"], t["id"])
             if best is None or key < best[0]:
@@ -346,7 +385,7 @@ def poll(worker: str, version: str, proto: int, busy: bool, direct: bool, hb: st
         if best is None:
             return out
         t = best[1]
-        if info["busy"] and _free_worker_waiting(now, t["hb"], exclude=t["excluded"] | {worker}):
+        if info["busy"] and _free_worker_waiting(now, t["hb"], exclude=t["excluded"] | {worker}, kind=t["kind"]):
             return out                          # přednost má volný worker – ten se zeptá za chvíli
         t["state"] = "run"
         t["worker"] = worker

@@ -3190,7 +3190,8 @@ def svc_state() -> dict:
     return {"ok": bool(is_running and not _updating_or_restarting and MANAGER_URL), "busy": busy, "direct": direct,
             "hb": str(cached_diagnostics.get("hb_version") or ""), "night": night,
             "cpus": wc.power_mode_cpus(eff, INITIAL_ALLOWED_CPUS, hyb, current_custom_cores),
-            "hb_bin": HANDBRAKE_CLI, "inputs": get_linux_inputs_dir(), "version": CURRENT_VERSION}
+            "hb_bin": HANDBRAKE_CLI, "ffmpeg_bin": FFMPEG_CLI or "", "inputs": get_linux_inputs_dir(),
+            "version": CURRENT_VERSION}
 
 
 def start_service_tasks():

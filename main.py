@@ -38,6 +38,7 @@ import prep                  # záložka Nové úlohy – načtení zdrojů z In
 import job_editor as je      # Nové úlohy: presety, editor úlohy, do fronty, úprava čekající úlohy (2.16.0-dev.3)
 import prep_rules           # Nové úlohy: pravidla stop a šablony názvů výstupu (2.16.0-dev.4)
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
+import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
@@ -72,7 +73,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 GZIP_EXACT = {"/", "/app.js", "/locales.js", "/login", "/api/locales"}
 GZIP_PREFIX = ("/api/v2/", "/static/vendor/")
-GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/toolset/upload", "/api/v2/backups/")
+GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/toolset/upload", "/api/v2/backups/", "/api/v2/prep/frames/")
 
 
 def gzip_allowed(path: str) -> bool:
@@ -889,6 +890,10 @@ def startup_event():
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
     try:
+        prep_frames.start()                       # náhledy: složka mezipaměti, úklid nad limitem (2.16.0-dev.7)
+    except Exception as e:
+        mc.logger.warning(f"prep frames start failed: {e}")
+    try:
         prep.backfill_done()                      # převedené zdroje z dokončených úloh (stav „Převedeno“, 2.16.0-dev.4)
     except Exception as e:
         mc.logger.warning(f"prep done backfill failed: {e}")
@@ -950,6 +955,7 @@ def shutdown_event():
         pass
     try:
         prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
+        prep_frames.stop()                        # připravované náhledy (servisní úlohy, Manager) se ukončí
         prep.FOLDERS.stop()                       # uložit spočítané velikosti složek (výběr zdrojů)
         je.stop()
     except Exception:
@@ -2117,6 +2123,70 @@ def api_v2_prep_settings(data: PrepSettingsData):
 
 
 # ------------------------------------------------------------------------------
+# Nové úlohy (2.16.0-dev.7): náhledy – 3 snímky u titulu v seznamu titulů, 10 snímků v editoru, Původní / Po převodu
+# ve skutečném rozlišení (prep_frames.py). Snímky dělá servisní úloha „frames“ (worker), jinak Manager.
+# ------------------------------------------------------------------------------
+class PrepFramesData(BaseModel):
+    sid: Optional[int] = None                 # seznam titulů: zdroj + klíč titulu
+    key: Optional[str] = None
+    draft: Optional[int] = None               # editor: rozpracovaná úloha …
+    job: Optional[int] = None                 # … nebo čekající úloha ve Frontě
+    retry: bool = False
+
+
+class PrepFramesViewData(BaseModel):
+    draft: Optional[int] = None
+    job: Optional[int] = None
+    i: int = 0
+    view: str = "source"
+    geo: Optional[dict] = None
+
+
+def _frames_spec(data) -> tuple:
+    if data.draft is not None:
+        return prep_frames.spec_for_draft(int(data.draft)), "editor"
+    if data.job is not None:
+        return prep_frames.spec_for_job(int(data.job)), "editor"
+    if data.sid is not None and data.key:
+        return prep_frames.spec_for_title(int(data.sid), str(data.key)[:40]), "list"
+    return {"error": "not_found"}, "list"         # bez zdroje i úlohy není z čeho náhled udělat
+
+
+@fastapi_app.post("/api/v2/prep/frames")
+def api_v2_prep_frames(data: PrepFramesData):
+    """Náhledy titulu (seznam titulů: sid + key) nebo úlohy v editoru (draft / job). Stav ready / pending / error /
+    none; web se ptá znovu, dokud se připravují."""
+    spec, fset = _frames_spec(data)
+    return prep_frames.request(spec, fset, retry=bool(data.retry))
+
+
+@fastapi_app.post("/api/v2/prep/frames/view")
+def api_v2_prep_frames_view(data: PrepFramesViewData):
+    """Snímek editoru ve skutečném rozlišení: zdroj (source) nebo výsledek převodu podle úlohy (result)."""
+    spec, _ = _frames_spec(PrepFramesData(draft=data.draft, job=data.job))
+    return prep_frames.view(spec, int(data.i), str(data.view or "")[:10], data.geo if isinstance(data.geo, dict) else {})
+
+
+@fastapi_app.get("/api/v2/prep/frames/usage")
+def api_v2_prep_frames_usage():
+    return prep_frames.usage(force=True)
+
+
+@fastapi_app.post("/api/v2/prep/frames/clear")
+def api_v2_prep_frames_clear():
+    """Vymazat náhledy (Nastavení → Nové úlohy, dvě kliknutí) – jen mezipaměť náhledů."""
+    return prep_frames.clear()
+
+
+@fastapi_app.get("/api/v2/prep/frames/{key}/{name}")
+def api_v2_prep_frames_file(key: str, name: str):
+    p = prep_frames.file_path(key, name)
+    if not p:
+        return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=604800, immutable"})
+
+
+# ------------------------------------------------------------------------------
 # Nové úlohy (2.16.0-dev.3): presety, editor úlohy, do fronty, úprava čekající úlohy (job_editor.py)
 # ------------------------------------------------------------------------------
 class EdOpenData(BaseModel):
@@ -2344,6 +2414,41 @@ def api_v2_job_edit_save(job_id: int, data: EdTaskData):
 @fastapi_app.post("/api/v2/jobs/{job_id}/edit/close")
 def api_v2_job_edit_close(job_id: int, data: EdTaskData):
     return je.job_close(job_id, data.token or "")
+
+
+# Dokončené → Upravit jako novou (2.16.0-dev.7): editor nad kopií hotové / chybové / zrušené úlohy, „Do fronty“ přidá
+# novou úlohu s novým číslem; původní úloha se nemění
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/open")
+def api_v2_job_copy_open(job_id: int):
+    res = je.job_copy_open(job_id)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/update")
+def api_v2_job_copy_update(job_id: int, data: EdTaskData):
+    if data.rebuild and data.preset_key:
+        res = je.job_rebuild(job_id, data.token or "", data.preset_key, copy_mode=True)
+    else:
+        res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                            data.changed or "", data.preset_key or "", data.rebuilt_item, copy_mode=True)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/queue")
+def api_v2_job_copy_queue(job_id: int, data: EdTaskData):
+    res = je.job_copy_queue(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                            data.preset_key or "", data.rebuilt_item, bool(data.force))
+    return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") in ("checks", "lock_lost", "not_finished") else 400)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/keep")
+def api_v2_job_copy_keep(job_id: int, data: EdTaskData):
+    return je._copy_keep(data.token or "")
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/close")
+def api_v2_job_copy_close(job_id: int, data: EdTaskData):
+    return je.job_copy_close(data.token or "")
 
 
 # ==============================================================================
@@ -5106,6 +5211,7 @@ def _prep_settings_view() -> dict:
         "prep_scan_where": svc.where(),
         "prep_film_folder": str(getattr(mc.AppState, "prep_film_folder", "bonus") or "bonus"),
         "prep_folder_tpl": prep_rules.sanitize_folder_template(getattr(mc.AppState, "prep_folder_tpl", "")),
+        "prep_frames_cache_mb": prep_frames.cache_limit_mb(),
     }
 
 
@@ -5140,6 +5246,10 @@ def _apply_prep_settings(st: dict) -> bool:
         mc.AppState.prep_default_preset = dp
     if st.get("prep_scan_where") in svc.WHERE_MODES:
         mc.AppState.prep_scan_where = st["prep_scan_where"]
+    if st.get("prep_frames_cache_mb") is not None:
+        mc.AppState.prep_frames_cache_mb = mc.clamp_num(st["prep_frames_cache_mb"], prep_frames.CACHE_MB_MIN,
+                                                        prep_frames.CACHE_MB_MAX, prep_frames.CACHE_MB_DEFAULT, as_int=True)
+        prep_frames.prune_soon()
     f_before = (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""))
     if st.get("prep_film_folder") in ("bonus", "always"):
         mc.AppState.prep_film_folder = st["prep_film_folder"]

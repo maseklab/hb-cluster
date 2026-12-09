@@ -13,6 +13,7 @@ import copy
 import math
 import datetime
 import base64
+import bisect
 import socket
 import struct
 import shutil
@@ -10330,7 +10331,7 @@ def hb_child_pids() -> set:
 
 
 # ==============================================================================
-# SERVISNÍ ÚLOHY (2.16.0-dev.6) – sken HandBrake pro záložku Nové úlohy místo Manageru
+# SERVISNÍ ÚLOHY (2.16.0-dev.6) – sken HandBrake pro záložku Nové úlohy místo Manageru, od 2.16.0-dev.7 i náhledy
 # ==============================================================================
 # Worker se na úlohy ptá sám (GET /api/jobs/svc/next) zvláštním vláknem – starší worker tenhle dotaz nezná, takže
 # servisní úlohu nikdy nedostane. Manager rozhoduje, kdo úlohu dostane (volby workeru, volný / převádějící worker,
@@ -10340,7 +10341,7 @@ def hb_child_pids() -> set:
 # Kód je celý tady a ve worker.pyw / worker_linux.py: starší Windows worker si při aktualizaci stáhne jen pevné
 # soubory programu (OTA_FILES_WINDOWS) – nový modul by nová verze neměla.
 SVC_PROTO = 1
-SVC_KINDS = ("scan", "bd_title")
+SVC_KINDS = ("scan", "bd_title", "frames")   # 2.16.0-dev.7: + náhledy (frames)
 SVC_DIR_PREFIX = "svc_"
 SVC_SCAN_TIMEOUT_S = 1800
 SVC_PROGRESS_S = 5.0
@@ -10582,6 +10583,8 @@ def svc_task_args_ok(task: dict) -> bool:
         a = task.get("args") or {}
         if task.get("kind") not in SVC_KINDS or not svc_safe_rel(task.get("rel")):
             return False
+        if task.get("kind") == "frames":
+            return frames_args_ok(a)
         if not (0 <= int(a.get("title", 0)) <= SVC_MAX_ARGS_TITLE and 0 <= int(a.get("previews", 10)) <= 60):
             return False
         if task.get("kind") == "bd_title" and not (0 <= int(a.get("playlist", -1)) <= 99999):
@@ -10591,9 +10594,14 @@ def svc_task_args_ok(task: dict) -> bool:
         return False
 
 
-def svc_execute(task: dict, hb_bin: str, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None) -> dict:
-    """Provede servisní úlohu (bez komunikace s Managerem). Výsledek jde Manageru beze změny."""
+def svc_execute(task: dict, hb_bin: str, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None,
+                tools: dict = None, orig_src: str = "") -> dict:
+    """Provede servisní úlohu (bez komunikace s Managerem). Výsledek jde Manageru beze změny.
+    src = cesta pro HandBrakeCLI (na Linuxu případně zrcadlo Blu-ray), orig_src = zdroj sám (náhledy ho čtou přímo)."""
     a = task.get("args") or {}
+    if task.get("kind") == "frames":
+        return svc_frames(a, dict(tools or {}, hbcli=hb_bin), orig_src or src, work_dir, should_stop, on_frac, cpus,
+                          hb_src=src)
     if task.get("kind") == "bd_title":
         return svc_scan_bd_title(hb_bin, src, int(a.get("title") or 0), int(a.get("playlist", -1)),
                                  int(a.get("previews", 10)), int(a.get("list_previews", 2)), work_dir,
@@ -10602,12 +10610,984 @@ def svc_execute(task: dict, hb_bin: str, src: str, work_dir: str, should_stop=No
                        work_dir, should_stop, on_frac, cpus)
 
 
+# ==============================================================================
+# NÁHLEDY (2.16.0-dev.7) – snímky pro záložku Nové úlohy (seznam titulů disku a editor úlohy)
+# ==============================================================================
+# FFmpeg ze sady nástrojů nemá libbluray ani dvdnav, proto si polohu snímku najdeme sami: poloha v titulu → úsek
+# (playlist Blu-ray / buňky titulu DVD) → klip → klíčový snímek (mapa EP_map v popisu klipu .clpi, u DVD tabulka VOBU)
+# → bajty v souboru; u obrazu ISO navíc souborový systém UDF (1.02 až 2.60 vč. metadatového oddílu skutečných ISO
+# Blu-ray). Přečte se jen malý úsek se snímkem I (Blu-ray nejvýš 8 MB, DVD 2 MB) do dočasné složky a FFmpeg z úseků
+# udělá JPEG jedním během – převod HDR do běžných barev (filtr scale) se tak připravuje jen jednou za titul (FFmpeg 9.1
+# ho připravuje 1–2 s). Soubory (MKV, MP4…) čte FFmpeg přímo se skokem na polohu. Když vlastní čtení selže (neobvyklý
+# obraz, poškozený disk), snímky udělá HandBrakeCLI (pomaleji). Zdroj se jen čte – nic se do něj nezapisuje.
+# Formáty podle veřejných popisů (ECMA-167 / OSTA UDF, BD-ROM, DVD-Video) – žádný převzatý kód.
+# Celé je to tady (Windows worker si při aktualizaci stahuje jen pevné soubory – OTA_FILES_WINDOWS); Manager stejný
+# kód spouští v samostatném procesu (frames_local.py), když worker není.
+FRAMES_SECTOR = 2048
+FRAMES_T45 = 45000                    # časy v playlistech a popisech klipů Blu-ray (45 kHz)
+FRAMES_SETS = ("list", "editor", "full")
+FRAMES_MAX_N = 12                     # nejvýš snímků v jedné úloze
+FRAMES_MAX_W = 7680
+FRAMES_BD_CHUNK_MAX = 8 << 20         # úsek se snímkem I u Blu-ray (do dalšího klíčového snímku, nejvýš 8 MB)
+FRAMES_BD_CHUNK_MIN = 1 << 20
+FRAMES_BD_CHUNK_TAIL = 192 << 10
+FRAMES_DVD_CHUNK = 2 << 20
+FRAMES_SMALL_MAX = 8 << 20            # playlist, popis klipu, IFO, složka UDF – víc se nečte
+FRAMES_TIMEOUT_S = 240
+FRAMES_JPEG_MAX = 12 << 20
+FRAMES_QUALITY = {"list": 5, "editor": 4, "full": 2}
+
+
+class FramesError(Exception):
+    """Chyba náhledu s krátkým kódem pro Manager a web (frames_err_<kód>)."""
+
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+# ------------------------------------------------------------------------------ UDF (obraz ISO)
+def _udf_tag(b: bytes, off: int = 0):
+    """Značka popisovače UDF → (id, umístění) nebo None (krátké data nebo nesedí kontrolní součet)."""
+    if len(b) < off + 16:
+        return None
+    if (sum(b[off:off + 4]) + sum(b[off + 5:off + 16])) & 0xFF != b[off + 4]:
+        return None
+    return struct.unpack_from("<H", b, off)[0], struct.unpack_from("<I", b, off + 12)[0]
+
+
+def _udf_name(b: bytes) -> str:
+    """Název souboru v kódování OSTA CS0: 8 bitů (latin-1) nebo 16 bitů (UTF-16BE)."""
+    if not b:
+        return ""
+    if b[0] in (8, 254):
+        return b[1:].decode("latin-1", "replace")
+    if b[0] in (16, 255):
+        return b[1:len(b) - ((len(b) - 1) % 2)].decode("utf-16-be", "replace")
+    return ""
+
+
+class UdfImage:
+    """Souborový systém UDF v obrazu ISO – jen čtení. Oddíly: fyzický, „sparable“ (obraz bez přemapovaných sektorů)
+    a metadatový (UDF 2.50+, skutečná ISO Blu-ray). Virtuální oddíl (VAT, zapisovatelné disky) se nečte → FramesError."""
+
+    MAX_DIR = 4 << 20
+    MAX_EXTENTS = 200000
+
+    def __init__(self, path: str):
+        self.path = path
+        self.f = open(path, "rb")
+        try:
+            self._open()
+        except FramesError:
+            self.close()
+            raise
+        except (struct.error, IndexError, ValueError, OSError) as e:
+            self.close()
+            raise FramesError("udf", str(e)[:200])
+
+    def close(self):
+        try:
+            self.f.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    # ---------------------------------------------------------------- otevření
+    def _open(self):
+        self.size = os.fstat(self.f.fileno()).st_size
+        self.nsec = self.size // FRAMES_SECTOR
+        self.parts = {}
+        self.maps = []
+        avdp = None
+        for sec in (256, self.nsec - 1, self.nsec - 257):
+            if 0 < sec < self.nsec:
+                b = self._sect(sec)
+                t = _udf_tag(b)
+                if t and t[0] == 2:
+                    avdp = b
+                    break
+        if avdp is None:
+            raise FramesError("udf", "no anchor")
+        vds_len, vds_loc = struct.unpack_from("<II", avdp, 16)
+        lvd = None
+        for i in range(max(1, min(vds_len // FRAMES_SECTOR, 256))):
+            b = self._sect(vds_loc + i)
+            t = _udf_tag(b)
+            if not t:
+                continue
+            if t[0] == 5:                                          # Partition Descriptor
+                pnum = struct.unpack_from("<H", b, 22)[0]
+                start, length = struct.unpack_from("<II", b, 188)
+                self.parts[pnum] = (start, length)
+            elif t[0] == 6 and lvd is None:                        # Logical Volume Descriptor
+                lvd = b
+            elif t[0] == 8:                                        # Terminating Descriptor
+                break
+        if lvd is None or not self.parts:
+            raise FramesError("udf", "no volume")
+        if struct.unpack_from("<I", lvd, 212)[0] != FRAMES_SECTOR:
+            raise FramesError("udf", "block size")
+        p = 440
+        for _ in range(min(struct.unpack_from("<I", lvd, 268)[0], 16)):
+            mtype, mlen = lvd[p], lvd[p + 1]
+            if mlen < 6:
+                raise FramesError("udf", "partition map")
+            if mtype == 1:
+                self.maps.append({"kind": "phys", "pnum": struct.unpack_from("<H", lvd, p + 4)[0]})
+            elif mtype == 2:
+                ident = lvd[p + 5:p + 28].rstrip(b"\0").decode("latin-1", "replace")
+                pnum = struct.unpack_from("<H", lvd, p + 38)[0]
+                if ident == "*UDF Metadata Partition":
+                    loc, mirror = struct.unpack_from("<II", lvd, p + 40)
+                    self.maps.append({"kind": "meta", "pnum": pnum, "loc": loc, "mirror": mirror})
+                elif ident == "*UDF Sparable Partition":
+                    self.maps.append({"kind": "phys", "pnum": pnum})
+                else:
+                    self.maps.append({"kind": "unsupported", "ident": ident})
+            else:
+                self.maps.append({"kind": "unsupported", "ident": f"type {mtype}"})
+            p += mlen
+        for m in self.maps:
+            if m["kind"] == "meta":
+                m["ext"] = self._meta_extents(m)
+        _ln, fsd_lbn, fsd_ref = struct.unpack_from("<IIH", lvd, 248)
+        b = self._sect(self._sector_of(fsd_ref, fsd_lbn))
+        t = _udf_tag(b)
+        if not t or t[0] != 256:
+            raise FramesError("udf", "no file set")
+        _rl, rlbn, rref = struct.unpack_from("<IIH", b, 400)
+        self.root = (rref, rlbn)
+
+    def _sect(self, sec: int, n: int = 1) -> bytes:
+        self.f.seek(int(sec) * FRAMES_SECTOR)
+        return self.f.read(n * FRAMES_SECTOR)
+
+    def _phys(self, pnum: int, lbn: int) -> int:
+        part = self.parts.get(pnum)
+        if part is None:
+            raise FramesError("udf", "no partition")
+        return part[0] + int(lbn)
+
+    def _sector_of(self, ref: int, lbn: int) -> int:
+        if ref >= len(self.maps):
+            raise FramesError("udf", "partition reference")
+        m = self.maps[ref]
+        if m["kind"] == "phys":
+            return self._phys(m["pnum"], lbn)
+        if m["kind"] == "meta":
+            off = int(lbn)
+            for sec, nsec in m["ext"]:
+                if off < nsec:
+                    return sec + off
+                off -= nsec
+            raise FramesError("udf", "metadata range")
+        raise FramesError("udf_unsupported", m.get("ident", ""))
+
+    def _ad_sector(self, icb, ref, lbn, data: bool = False) -> int:
+        """Sektor obrazu pro popisovač extentu; krátký popisovač (bez odkazu oddílu) = oddíl záznamu souboru.
+        Data souboru (data=True) leží vždy ve fyzickém oddílu – i když popisovač ukazuje na metadatový oddíl (záznam
+        souboru v metadatovém oddílu s krátkým popisovačem); stejně to čte libudfread v HandBrake / libbluray."""
+        if ref is None:
+            if icb[0] == "phys":
+                return self._phys(icb[1], lbn)
+            ref = icb[1]
+        if data and 0 <= ref < len(self.maps) and self.maps[ref]["kind"] == "meta":
+            return self._phys(self.maps[ref]["pnum"], lbn)
+        return self._sector_of(ref, lbn)
+
+    def _meta_extents(self, m) -> list:
+        """Metadatový oddíl: jeho bloky popisuje metadatový soubor ve fyzickém oddílu (poškozený → zrcadlo)."""
+        for loc in (m["loc"], m["mirror"]):
+            try:
+                b = self._sect(self._phys(m["pnum"], loc))
+                t = _udf_tag(b)
+                if not t or t[0] not in (261, 266):
+                    continue
+                _size, exts = self._fe_extents(b, ("phys", m["pnum"]))
+                out = [(sec, (ln + FRAMES_SECTOR - 1) // FRAMES_SECTOR) for kind, sec, ln in exts if kind == 0]
+                if out:
+                    return out
+            except FramesError:
+                continue
+        raise FramesError("udf", "no metadata file")
+
+    def _fe_extents(self, b: bytes, icb, data: bool = False) -> tuple:
+        """File Entry / Extended File Entry → (velikost, [(druh, sektor obrazu, délka)]) nebo (velikost, [("embedded", data)]).
+        data=True: extenty dat souboru (ne složky) – viz _ad_sector."""
+        tid = struct.unpack_from("<H", b, 0)[0]
+        flags = struct.unpack_from("<H", b, 34)[0]
+        size = struct.unpack_from("<Q", b, 56)[0]
+        if tid == 261:
+            l_ea, l_ad = struct.unpack_from("<II", b, 168)
+            ad0 = 176 + l_ea
+        elif tid == 266:
+            l_ea, l_ad = struct.unpack_from("<II", b, 208)
+            ad0 = 216 + l_ea
+        else:
+            raise FramesError("udf", "file entry")
+        adt = flags & 7
+        if adt == 3:
+            return size, [("embedded", bytes(b[ad0:ad0 + l_ad]))]
+        if adt not in (0, 1, 2):
+            raise FramesError("udf", "allocation type")
+        step = (8, 16, 20)[adt]
+        out = []
+        hops = 0
+        while True:
+            p, end, nxt = ad0, min(ad0 + l_ad, len(b)), None
+            while p + step <= end:
+                raw = struct.unpack_from("<I", b, p)[0]
+                kind, ln = raw >> 30, raw & 0x3FFFFFFF
+                if adt == 0:
+                    lbn, ref = struct.unpack_from("<I", b, p + 4)[0], None
+                elif adt == 1:
+                    lbn, ref = struct.unpack_from("<IH", b, p + 4)
+                else:
+                    lbn, ref = struct.unpack_from("<IH", b, p + 12)
+                p += step
+                if ln == 0:
+                    break
+                if kind == 3:                                      # pokračování seznamu (Allocation Extent Descriptor)
+                    nxt = (ref, lbn)
+                    break
+                out.append((kind, self._ad_sector(icb, ref, lbn, data) if kind == 0 else 0, ln))
+                if len(out) > self.MAX_EXTENTS:
+                    raise FramesError("udf", "too many extents")
+            if nxt is None:
+                break
+            hops += 1
+            if hops > 4096:
+                raise FramesError("udf", "extent chain")
+            b = self._sect(self._ad_sector(icb, nxt[0], nxt[1]))
+            t = _udf_tag(b)
+            if not t or t[0] != 258:
+                raise FramesError("udf", "extent descriptor")
+            l_ad, ad0 = struct.unpack_from("<I", b, 20)[0], 24
+        return size, out
+
+    def _entry(self, ref: int, lbn: int, data: bool = False) -> tuple:
+        b = self._sect(self._sector_of(ref, lbn))
+        t = _udf_tag(b)
+        if not t or t[0] not in (261, 266):
+            raise FramesError("udf", "file entry")
+        return self._fe_extents(b, ("ref", ref), data)
+
+    def _read_ext(self, size: int, exts: list, limit: int) -> bytes:
+        if exts and exts[0][0] == "embedded":
+            return exts[0][1][:size]
+        out = bytearray()
+        want = min(size, limit)
+        for kind, sec, ln in exts:
+            if len(out) >= want:
+                break
+            take = min(ln, want - len(out))
+            if kind == 0:
+                self.f.seek(sec * FRAMES_SECTOR)
+                out += self.f.read(take)
+            else:
+                out += bytes(take)
+        return bytes(out[:want])
+
+    def listdir(self, ref_lbn) -> dict:
+        """Obsah složky: {název malými písmeny: (název, je složka, (odkaz oddílu, blok))}."""
+        size, exts = self._entry(*ref_lbn)
+        if size > self.MAX_DIR:
+            raise FramesError("udf", "directory too large")
+        data = self._read_ext(size, exts, self.MAX_DIR)
+        out = {}
+        p = 0
+        while p + 38 <= len(data):
+            t = _udf_tag(data, p)
+            if not t or t[0] != 257:
+                break
+            chars, l_fi = data[p + 18], data[p + 19]
+            lbn, ref = struct.unpack_from("<IH", data, p + 24)
+            l_iu = struct.unpack_from("<H", data, p + 36)[0]
+            name = _udf_name(data[p + 38 + l_iu:p + 38 + l_iu + l_fi])
+            if name and not chars & 0x0C:                         # bez „..“ a smazaných položek
+                out.setdefault(name.lower(), (name, bool(chars & 0x02), (ref, lbn)))
+            p += 4 * ((38 + l_iu + l_fi + 3) // 4)
+        return out
+
+    def _lookup(self, rel: str):
+        cur, is_dir = self.root, True
+        parts = [x for x in str(rel).replace("\\", "/").split("/") if x]
+        if len(parts) > 16:
+            return None
+        for part in parts:
+            if not is_dir:
+                return None
+            ent = self.listdir(cur).get(part.lower())
+            if ent is None:
+                return None
+            _name, is_dir, cur = ent
+        return cur, is_dir
+
+    def names(self, rel: str) -> list:
+        """Názvy v podsložce (pro hledání souborů s jiným zápisem písmen)."""
+        hit = self._lookup(rel)
+        if not hit or not hit[1]:
+            return []
+        return [v[0] for v in self.listdir(hit[0]).values()]
+
+    def find(self, rel: str):
+        """Soubor → (velikost, [(bajt v obrazu, délka)]) – navazující extenty spojené; nenalezen nebo s „dírou“ → None."""
+        hit = self._lookup(rel)
+        if not hit or hit[1]:
+            return None
+        size, exts = self._entry(*hit[0], data=True)
+        if exts and exts[0][0] == "embedded":
+            return size, [("embedded", exts[0][1])]
+        out = []
+        for kind, sec, ln in exts:
+            if kind != 0:
+                return None
+            if out and out[-1][0] + out[-1][1] == sec * FRAMES_SECTOR:
+                out[-1] = (out[-1][0], out[-1][1] + ln)
+            else:
+                out.append((sec * FRAMES_SECTOR, ln))
+        return size, out
+
+
+# ------------------------------------------------------------------------------ čtení disku: složka nebo ISO
+class _FramesFolder:
+    """Disk ve složce (velikost písmen v názvech nerozhoduje – „Picture of Beauty“ má .MPLS / .M2TS velkými)."""
+
+    def __init__(self, root: str):
+        self.root = root
+        self.read_bytes = 0
+
+    def _path(self, rel: str) -> str:
+        cur = self.root
+        for part in [x for x in str(rel).replace("\\", "/").split("/") if x]:
+            hit = os.path.join(cur, part)
+            if not os.path.exists(hit):
+                hit = ""
+                try:
+                    for e in os.scandir(cur):
+                        if e.name.lower() == part.lower():
+                            hit = e.path
+                            break
+                except OSError:
+                    return ""
+                if not hit:
+                    return ""
+            cur = hit
+        return cur
+
+    def size(self, rel: str) -> int:
+        p = self._path(rel)
+        try:
+            return os.path.getsize(p) if p and os.path.isfile(p) else -1
+        except OSError:
+            return -1
+
+    def names(self, rel: str) -> list:
+        p = self._path(rel)
+        try:
+            return [e.name for e in os.scandir(p)] if p and os.path.isdir(p) else []
+        except OSError:
+            return []
+
+    def read(self, rel: str, off: int = 0, length: int = FRAMES_SMALL_MAX) -> bytes:
+        p = self._path(rel)
+        if not p or not os.path.isfile(p):
+            return b""
+        with open(p, "rb") as f:
+            f.seek(int(off))
+            d = f.read(int(length))
+        self.read_bytes += len(d)
+        return d
+
+    def close(self):
+        pass
+
+
+class _FramesIso:
+    def __init__(self, iso: str):
+        self.u = UdfImage(iso)
+        self.read_bytes = 0
+        self._cache = {}
+
+    def _find(self, rel: str):
+        k = str(rel).lower()
+        if k not in self._cache:
+            self._cache[k] = self.u.find(rel)
+        return self._cache[k]
+
+    def size(self, rel: str) -> int:
+        hit = self._find(rel)
+        return int(hit[0]) if hit else -1
+
+    def names(self, rel: str) -> list:
+        return self.u.names(rel)
+
+    def read(self, rel: str, off: int = 0, length: int = FRAMES_SMALL_MAX) -> bytes:
+        hit = self._find(rel)
+        if not hit:
+            return b""
+        size, exts = hit
+        if exts and exts[0][0] == "embedded":
+            return exts[0][1][int(off):int(off) + int(length)]
+        out = bytearray()
+        want = max(0, min(int(length), size - int(off)))
+        pos = 0
+        for start, ln in exts:
+            if len(out) >= want:
+                break
+            a = int(off) + len(out)
+            if a < pos + ln:
+                take = min(want - len(out), pos + ln - a)
+                self.u.f.seek(start + (a - pos))
+                out += self.u.f.read(take)
+            pos += ln
+        self.read_bytes += len(out)
+        return bytes(out)
+
+    def close(self):
+        self.u.close()
+
+
+def frames_open_disc(path: str):
+    """Disk ve složce nebo v ISO → (čtečka, druh „bd“ / „dvd“). Kořen složky = složka s BDMV / VIDEO_TS i ty samy."""
+    if os.path.isfile(path):
+        r = _FramesIso(path)
+    else:
+        root = path
+        base = os.path.basename(os.path.normpath(path)).upper()
+        if base in ("BDMV", "VIDEO_TS"):
+            root = os.path.dirname(os.path.normpath(path))
+        r = _FramesFolder(root)
+    if r.size("BDMV/index.bdmv") >= 0:
+        return r, "bd"
+    if r.size("VIDEO_TS/VIDEO_TS.IFO") >= 0:
+        return r, "dvd"
+    r.close()
+    raise FramesError("no_disc")
+
+
+# ------------------------------------------------------------------------------ Blu-ray: playlist, mapa klíčových snímků
+def frames_mpls_items(data: bytes) -> list:
+    """Úseky playlistu (MPLS): [(klip, začátek, konec)] v 45 kHz; u víc úhlů první úhel (jako HandBrake bez --angle)."""
+    if not data or len(data) < 40 or data[:4] != b"MPLS":
+        return []
+    out = []
+    try:
+        pl = struct.unpack_from(">I", data, 8)[0]
+        n = struct.unpack_from(">H", data, pl + 6)[0]
+        p = pl + 10
+        for _ in range(min(n, 2000)):
+            ln = struct.unpack_from(">H", data, p)[0]
+            if ln < 18 or p + 2 + ln > len(data):
+                break
+            clip = data[p + 2:p + 7].decode("ascii", "replace")
+            t_in, t_out = struct.unpack_from(">II", data, p + 14)
+            if clip.isdigit() and t_out > t_in:
+                out.append((clip, t_in, t_out))
+            p += 2 + ln
+    except (struct.error, IndexError):
+        return out
+    return out
+
+
+def frames_clpi_ep_map(data: bytes) -> list:
+    """Klíčové snímky obrazové stopy klipu z mapy EP_map: [(čas 45 kHz, číslo zdrojového paketu)] podle času."""
+    if not data or len(data) < 28 or data[:4] != b"HDMV":
+        return []
+    try:
+        cpi = struct.unpack_from(">I", data, 16)[0]
+        if not cpi or cpi + 8 > len(data) or struct.unpack_from(">I", data, cpi)[0] == 0:
+            return []
+        ep = cpi + 6
+        best = None
+        for i in range(data[ep + 1]):
+            q = ep + 2 + 12 * i
+            pid = struct.unpack_from(">H", data, q)[0]
+            x = int.from_bytes(data[q + 2:q + 8], "big")
+            st_type, n_c, n_f = (x >> 34) & 0xF, (x >> 18) & 0xFFFF, x & 0x3FFFF
+            addr = struct.unpack_from(">I", data, q + 8)[0]
+            if st_type == 1 and best is None:                      # první obrazová stopa (hlavní obraz)
+                best = (pid, n_c, n_f, ep + addr)
+        if best is None:
+            return []
+        _pid, n_c, n_f, base = best
+        fine0 = base + struct.unpack_from(">I", data, base)[0]
+        coarse = []
+        for i in range(n_c):
+            a = struct.unpack_from(">I", data, base + 4 + 8 * i)[0]
+            coarse.append((a >> 14, a & 0x3FFF, struct.unpack_from(">I", data, base + 8 + 8 * i)[0]))
+        out = []
+        for ci, (ref, cpts, cspn) in enumerate(coarse):
+            last = coarse[ci + 1][0] if ci + 1 < len(coarse) else n_f
+            for j in range(ref, min(last, n_f)):
+                v = struct.unpack_from(">I", data, fine0 + 4 * j)[0]
+                out.append((((cpts & ~1) << 18) + (((v >> 17) & 0x7FF) << 8), (cspn & ~0x1FFFF) + (v & 0x1FFFF)))
+        out.sort()
+        return out
+    except (struct.error, IndexError):
+        return []
+
+
+def frames_clpi_packets(data: bytes) -> tuple:
+    """(počet paketů, začátek a délka klipu v 45 kHz) – pro odhad polohy, když klip nemá mapu klíčových snímků."""
+    try:
+        seq = struct.unpack_from(">I", data, 8)[0]
+        packets = struct.unpack_from(">I", data, 56)[0]
+        start = end = 0
+        if seq and seq + 6 <= len(data) and data[seq + 5]:
+            p = seq + 6
+            if p + 6 <= len(data) and data[p + 4]:
+                p += 6
+                start, end = struct.unpack_from(">II", data, p + 6)
+        return packets, start, max(0, end - start)
+    except (struct.error, IndexError):
+        return 0, 0, 0
+
+
+def _frames_ci(names, want: str) -> str:
+    for n in names or []:
+        if n.lower() == want.lower():
+            return n
+    return want
+
+
+def frames_bd_spots(reader, playlist: int, positions) -> tuple:
+    """Polohy v titulu Blu-ray (sekundy) → ([(soubor .m2ts, bajt, délka) nebo None], délka titulu v s)."""
+    pl_name = _frames_ci(reader.names("BDMV/PLAYLIST"), f"{int(playlist):05d}.mpls")
+    items = frames_mpls_items(reader.read(f"BDMV/PLAYLIST/{pl_name}"))
+    if not items:
+        raise FramesError("no_playlist", f"{int(playlist):05d}.mpls")
+    ci_names, st_names = reader.names("BDMV/CLIPINF"), reader.names("BDMV/STREAM")
+    cum, t = [], 0.0
+    for clip, t_in, t_out in items:
+        cum.append((t, clip, t_in, t_out))
+        t += (t_out - t_in) / FRAMES_T45
+    eps = {}
+    out = []
+    for pos in positions:
+        seg = cum[0]
+        for c in cum:
+            if c[0] <= float(pos):
+                seg = c
+        t0, clip, t_in, t_out = seg
+        ts = max(t_in, min(t_out - 1, int(t_in + (float(pos) - t0) * FRAMES_T45)))
+        if clip not in eps:
+            cdata = reader.read("BDMV/CLIPINF/" + _frames_ci(ci_names, f"{clip}.clpi"))
+            eps[clip] = (frames_clpi_ep_map(cdata), frames_clpi_packets(cdata))
+        ep, (packets, c_start, c_len) = eps[clip]
+        m2ts = "BDMV/STREAM/" + _frames_ci(st_names, f"{clip}.m2ts")
+        if ep:
+            k = 0
+            for i, (pts, _spn) in enumerate(ep):
+                if pts <= ts:
+                    k = i
+                else:
+                    break
+            a = ep[k][1] * 192
+            nxt = ep[k + 1][1] * 192 if k + 1 < len(ep) else a + FRAMES_BD_CHUNK_MAX
+            ln = max(FRAMES_BD_CHUNK_MIN, min(FRAMES_BD_CHUNK_MAX, nxt - a + FRAMES_BD_CHUNK_TAIL))
+        elif packets and c_len:                                    # bez mapy: odhad podle času, úsek 8 MB
+            frac = max(0.0, min(1.0, (ts - c_start) / c_len))
+            a = int(packets * frac) * 192
+            ln = FRAMES_BD_CHUNK_MAX
+        else:
+            out.append(None)
+            continue
+        out.append((m2ts, a, ln))
+    return out, t
+
+
+# ------------------------------------------------------------------------------ DVD: IFO, buňky, VOBU
+def _frames_bcd(x: int) -> int:
+    return (x >> 4) * 10 + (x & 0xF)
+
+
+def _frames_dvd_time(b: bytes, p: int) -> float:
+    fr = b[p + 3]
+    fps = 30000 / 1001 if (fr >> 6) == 3 else 25.0
+    return _frames_bcd(b[p]) * 3600 + _frames_bcd(b[p + 1]) * 60 + _frames_bcd(b[p + 2]) + _frames_bcd(fr & 0x3F) / fps
+
+
+def frames_dvd_title_cells(vmg: bytes, read_vts_ifo, title: int):
+    """Titul DVD (číslo jako v HandBrake = pořadí v tabulce titulů VIDEO_TS.IFO) → (VTS, [(první sektor, poslední
+    sektor, délka s)], IFO titulové sady). Sektory od začátku VTS_xx_1.VOB; u bloku úhlů jen první úhel."""
+    if not vmg or vmg[:12] != b"DVDVIDEO-VMG":
+        raise FramesError("no_title", "VIDEO_TS.IFO")
+    try:
+        tt = struct.unpack_from(">I", vmg, 0xC4)[0] * FRAMES_SECTOR
+        n = struct.unpack_from(">H", vmg, tt)[0]
+        if not 1 <= int(title) <= n:
+            raise FramesError("no_title", str(title))
+        e = tt + 8 + 12 * (int(title) - 1)
+        vts, ttn = vmg[e + 6], vmg[e + 7]
+        ifo = read_vts_ifo(vts)
+        if not ifo or ifo[:12] != b"DVDVIDEO-VTS":
+            raise FramesError("no_title", f"VTS_{vts:02d}_0.IFO")
+        ptt = struct.unpack_from(">I", ifo, 0xC8)[0] * FRAMES_SECTOR
+        pgci = struct.unpack_from(">I", ifo, 0xCC)[0] * FRAMES_SECTOR
+        if not 1 <= ttn <= struct.unpack_from(">H", ifo, ptt)[0]:
+            raise FramesError("no_title", f"TTN {ttn}")
+        off = struct.unpack_from(">I", ifo, ptt + 8 + 4 * (ttn - 1))[0]
+        pgcn = struct.unpack_from(">H", ifo, ptt + off)[0]
+        pgc = pgci + struct.unpack_from(">I", ifo, pgci + 8 + 8 * (pgcn - 1) + 4)[0]
+        n_cells = ifo[pgc + 3]
+        cpi = pgc + struct.unpack_from(">H", ifo, pgc + 0xE8)[0]
+        cells = []
+        for i in range(n_cells):
+            c = cpi + 24 * i
+            mode, btype = (ifo[c] >> 6) & 3, (ifo[c] >> 4) & 3
+            if btype == 1 and mode not in (0, 1):                  # blok úhlů: jen první úhel
+                continue
+            first, last = struct.unpack_from(">I", ifo, c + 8)[0], struct.unpack_from(">I", ifo, c + 0x14)[0]
+            if last >= first:
+                cells.append((first, last, _frames_dvd_time(ifo, c + 4)))
+    except (struct.error, IndexError):
+        raise FramesError("no_title", f"IFO {title}")
+    if not cells:
+        raise FramesError("no_title", f"{title}: no cells")
+    return vts, cells, ifo
+
+
+def frames_dvd_vobu_starts(ifo: bytes) -> list:
+    """Začátky VOBU (sektory od začátku VTS_xx_1.VOB) z tabulky VTS_VOBU_ADMAP – snímek pak začne skupinou snímků."""
+    try:
+        p = struct.unpack_from(">I", ifo, 0xE4)[0] * FRAMES_SECTOR
+        end = struct.unpack_from(">I", ifo, p)[0]
+        n = max(0, min((end + 1 - 4) // 4, (len(ifo) - p - 4) // 4, 2000000))
+        return list(struct.unpack_from(">%dI" % n, ifo, p + 4)) if n else []
+    except (struct.error, IndexError):
+        return []
+
+
+def frames_dvd_spots(reader, title: int, positions) -> tuple:
+    """Polohy v titulu DVD → ([(seznam částí [(VOB, bajt, délka)]) nebo None], délka titulu v s)."""
+    vt_names = reader.names("VIDEO_TS")
+    vmg = reader.read("VIDEO_TS/" + _frames_ci(vt_names, "VIDEO_TS.IFO"))
+    vts, cells, ifo = frames_dvd_title_cells(
+        vmg, lambda v: reader.read("VIDEO_TS/" + _frames_ci(vt_names, f"VTS_{v:02d}_0.IFO")), title)
+    vobu = frames_dvd_vobu_starts(ifo)
+    vobs = []
+    for k in range(1, 10):
+        nm = "VIDEO_TS/" + _frames_ci(vt_names, f"VTS_{vts:02d}_{k}.VOB")
+        sz = reader.size(nm)
+        if sz < 0:
+            break
+        vobs.append((nm, sz))
+    if not vobs:
+        raise FramesError("no_title", f"VTS_{vts:02d}_1.VOB")
+    dur = sum(c[2] for c in cells)
+    out = []
+    for pos in positions:
+        acc, sec = 0.0, cells[-1][0]
+        for first, last, d in cells:
+            if float(pos) < acc + d:
+                frac = max(0.0, min(1.0, (float(pos) - acc) / d)) if d > 0 else 0.0
+                sec = first + int(frac * (last - first))
+                break
+            acc += d
+        if vobu:
+            i = bisect.bisect_right(vobu, sec) - 1
+            if i >= 0:
+                sec = vobu[i]
+        off, left, parts = sec * FRAMES_SECTOR, FRAMES_DVD_CHUNK, []
+        for nm, sz in vobs:
+            if off >= sz:
+                off -= sz
+                continue
+            take = min(left, sz - off)
+            parts.append((nm, off, take))
+            left -= take
+            off = 0
+            if left <= 0:
+                break
+        out.append(parts or None)
+    return out, dur
+
+
+# ------------------------------------------------------------------------------ FFmpeg: snímky jedním během
+def frames_vf(fset: str, width: int, hdr: bool, interlaced: bool) -> str:
+    """Řetězec filtrů pro jeden snímek: prokládání pryč, čtvercové body (u „full“ ne – rozměr jako zdroj kvůli ořezu),
+    zmenšení (nikdy nezvětšit), HDR → běžné barvy filtrem scale (bez zscale), plný rozsah pro JPEG."""
+    v = []
+    if interlaced:
+        v.append("bwdif=mode=send_frame:deint=all")
+    if fset != "full":
+        v.append("scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1")
+        if width:
+            v.append(f"scale=w='min({int(width)},iw)':h=-2:flags=bicubic")
+    if hdr:
+        v.append("scale=out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709:out_range=pc")
+    else:
+        v.append("scale=out_color_matrix=bt709:out_range=pc")
+    v.append("format=yuvj420p")
+    return ",".join(v)
+
+
+def frames_ffmpeg_cmd(ffmpeg: str, inputs: list, out_pattern: str, vf: str, quality: int = 4) -> list:
+    """inputs = [{"path", "fmt" ("mpegts" / "mpeg" / None), "ss" (sekundy – soubor se skokem) nebo None}].
+    Všechny vstupy → první snímek každého → jeden řetězec filtrů (concat) → out_pattern (%02d = 01, 02 …)."""
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
+    for inp in inputs:
+        if inp.get("ss") is not None:                             # soubor: skok na klíčový snímek před polohou
+            cmd += ["-ss", f"{float(inp['ss']):.3f}", "-noaccurate_seek", "-probesize", "1000000",
+                    "-analyzeduration", "0", "-threads", "1"]
+        else:                                                      # úsek disku: dekódovat jen snímky I
+            cmd += ["-skip_frame", "nointra", "-threads", "2", "-probesize", "1000000", "-analyzeduration", "0"]
+        if inp.get("fmt"):
+            cmd += ["-f", inp["fmt"]]
+        cmd += ["-i", inp["path"]]
+    n = len(inputs)
+    parts = [f"[{i}:v:0]trim=end_frame=1,setpts=PTS-STARTPTS[s{i}]" for i in range(n)]
+    chain = "".join(f"[s{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0,setpts=N/(25*TB),{vf}[out]"
+    return cmd + ["-filter_complex", ";".join(parts + [chain]), "-map", "[out]", "-fps_mode", "passthrough",
+                  "-frames:v", str(n), "-q:v", str(int(quality)), "-y", out_pattern]
+
+
+def frames_run(cmd: list, should_stop=None, timeout: float = FRAMES_TIMEOUT_S, cpus=None, popen_kw=None) -> tuple:
+    """Spustí nástroj (vlastní skupina procesů, jádra jako převody) a čeká; zastavení / limit času ukončí celý strom.
+    → (rc, posledních pár řádků chyb)"""
+    kw = dict(popen_kw if popen_kw is not None else svc_popen_kwargs())
+    t0 = time.monotonic()
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **kw)
+    svc_apply_affinity(p.pid, cpus)
+    stopped = [False]
+    done = threading.Event()
+
+    def _watch():
+        n = 0
+        while not done.wait(0.3):
+            n += 1
+            if n in (2, 6):
+                svc_apply_affinity(p.pid, cpus)
+            if (should_stop is not None and should_stop()) or time.monotonic() - t0 > timeout:
+                stopped[0] = True
+                kill_process_tree(p, wait_s=2.0)
+                return
+    threading.Thread(target=_watch, name="frames-watch", daemon=True).start()
+    try:
+        err = p.communicate()[1] or b""
+    except Exception:
+        kill_process_tree(p, wait_s=2.0)
+        err = b""
+    finally:
+        done.set()
+    if stopped[0]:
+        return -9, "cancelled" if (should_stop is not None and should_stop()) else "timeout"
+    return p.returncode, err.decode("utf-8", "replace")[-600:]
+
+
+def _frames_jpeg_size(b: bytes) -> tuple:
+    """(šířka, výška) z hlavičky JPEG (značka SOF), jinak (0, 0)."""
+    i = 2
+    while i + 9 < len(b) and b[i] == 0xFF:
+        mk = b[i + 1]
+        if mk in (0xC0, 0xC1, 0xC2, 0xC3):
+            h, w = struct.unpack_from(">HH", b, i + 5)
+            return w, h
+        if mk in (0xD8, 0x01) or 0xD0 <= mk <= 0xD7:
+            i += 2
+            continue
+        i += 2 + struct.unpack_from(">H", b, i + 2)[0]
+    return 0, 0
+
+
+def _frames_collect(work_dir: str, prefix: str, n: int) -> list:
+    out = []
+    for i in range(n):
+        p = os.path.join(work_dir, f"{prefix}{i + 1:02d}.jpg")
+        try:
+            d = open(p, "rb").read() if os.path.isfile(p) else b""
+        except OSError:
+            d = b""
+        out.append(d if d[:2] == b"\xff\xd8" and len(d) <= FRAMES_JPEG_MAX else b"")
+    return out
+
+
+def frames_extract(ffmpeg: str, inputs: list, work_dir: str, fset: str, width: int, hdr: bool, interlaced: bool,
+                   should_stop=None, cpus=None, popen_kw=None, tag: str = "f") -> tuple:
+    """Snímky z vstupů jedním během FFmpeg; když jich vyjde méně (některý úsek se nepovedl), každý vstup zvlášť,
+    aby bylo jasné, který snímek chybí. → ([JPEG nebo b""], poslední chyba)"""
+    vf = frames_vf(fset, width, hdr, interlaced)
+    q = FRAMES_QUALITY.get(fset, 4)
+    live = [i for i, x in enumerate(inputs) if x]
+    res = [b""] * len(inputs)
+    if not live:
+        return res, "no_input"
+    rc, err = frames_run(frames_ffmpeg_cmd(ffmpeg, [inputs[i] for i in live], os.path.join(work_dir, f"{tag}_%02d.jpg"),
+                                           vf, q), should_stop, cpus=cpus, popen_kw=popen_kw)
+    if rc != 0 and hdr and ("out_transfer" in err or "out_primaries" in err):
+        # starší FFmpeg (záloha Manageru bez sady nástrojů) filtr scale bez převodu HDR nezná → snímky bez převodu
+        vf = frames_vf(fset, width, False, interlaced)
+        rc, err = frames_run(frames_ffmpeg_cmd(ffmpeg, [inputs[i] for i in live], os.path.join(work_dir, f"{tag}_%02d.jpg"),
+                                               vf, q), should_stop, cpus=cpus, popen_kw=popen_kw)
+    got = _frames_collect(work_dir, f"{tag}_", len(live))
+    if rc == 0 and all(got):
+        for i, d in zip(live, got):
+            res[i] = d
+        return res, ""
+    if err in ("cancelled", "timeout"):
+        return res, err
+    last = err
+    for i in live:                                                 # záloha: po jednom (převod HDR pak u každého)
+        if should_stop is not None and should_stop():
+            return res, "cancelled"
+        rc1, err1 = frames_run(frames_ffmpeg_cmd(ffmpeg, [inputs[i]], os.path.join(work_dir, f"{tag}{i}_%02d.jpg"), vf, q),
+                               should_stop, cpus=cpus, popen_kw=popen_kw)
+        d = _frames_collect(work_dir, f"{tag}{i}_", 1)[0]
+        res[i] = d
+        if not d:
+            last = err1 or last
+    return res, last
+
+
+def frames_hb_clip(hb: str, src: str, title: int, pos: float, out_mkv: str, should_stop=None, cpus=None,
+                   popen_kw=None) -> bool:
+    """Záloha: HandBrakeCLI převede ~0,2 s od polohy (x264, bez zvuku a ořezu, rozměr jako zdroj) do malého MKV.
+    Náhledy skenu aspoň 2 jako u ostatních skenů HandBrake ve workeru (2.16.0-dev.3)."""
+    cmd = [hb, "-i", src, "-t", str(int(title)), "--previews", "2:0", "--start-at", f"seconds:{max(0.0, float(pos)):.3f}",
+           "--stop-at", "seconds:0.2", "-e", "x264", "--encoder-preset", "ultrafast", "-q", "16", "-a", "none",
+           "-s", "none", "--crop", "0:0:0:0", "--auto-anamorphic", "-o", out_mkv]
+    rc, _err = frames_run(cmd, should_stop, timeout=FRAMES_TIMEOUT_S, cpus=cpus, popen_kw=popen_kw)
+    return rc == 0 and os.path.isfile(out_mkv) and os.path.getsize(out_mkv) > 0
+
+
+def frames_args_ok(a: dict) -> bool:
+    """Kontrola úlohy náhledů od Manageru (rozsahy, druh zdroje, počet a polohy snímků)."""
+    try:
+        if a.get("set") not in FRAMES_SETS or a.get("src_kind") not in ("file", "bd", "dvd", "iso", "iso_bd", "iso_dvd"):
+            return False
+        pos = a.get("positions")
+        if not isinstance(pos, list) or not 1 <= len(pos) <= FRAMES_MAX_N:
+            return False
+        if any(not (0 <= float(x) < 360000) for x in pos):
+            return False
+        if not 0 <= int(a.get("width", 0)) <= FRAMES_MAX_W:
+            return False
+        if not 0 <= int(a.get("title", 0)) <= 100000 or not -1 <= int(a.get("playlist", -1)) <= 99999:
+            return False
+        return True
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def svc_frames(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None,
+               popen_kw=None, hb_src: str = "") -> dict:
+    """Náhledy (servisní úloha „frames“): a = {"set", "src_kind", "positions" [s], "width", "hdr", "interlaced",
+    "title" (číslo titulu HandBrake), "playlist" (Blu-ray)}. → {"ok", "frames": [{"i", "pos", "jpg" (base64), "w",
+    "h"}], "method" ("read" / "hb" / "mixed"), "err", "detail", "ms", "read"}"""
+    t0 = time.monotonic()
+    res = {"ok": False, "frames": [], "method": "read", "err": "", "detail": "", "ms": 0, "read": 0}
+    os.makedirs(work_dir, exist_ok=True)
+    ffmpeg = str((tools or {}).get("ffmpeg") or "")
+    hb = str((tools or {}).get("hbcli") or "")
+    if not ffmpeg or not os.path.isfile(ffmpeg):
+        res["err"] = "ffmpeg_missing"
+        return res
+    fset = a.get("set") or "editor"
+    positions = [float(x) for x in (a.get("positions") or [])][:FRAMES_MAX_N]
+    width = 0 if fset == "full" else int(a.get("width") or 0)
+    hdr, inter = bool(a.get("hdr")), bool(a.get("interlaced"))
+    kind = str(a.get("src_kind") or "file")
+    inputs = [None] * len(positions)
+    reader = None
+    err, detail = "", ""
+    try:
+        if kind == "file":
+            if not os.path.isfile(src):
+                raise FramesError("no_source")
+            inputs = [{"path": src, "ss": p} for p in positions]
+        else:
+            reader, disc = frames_open_disc(src)
+            if disc == "bd":
+                spots, _dur = frames_bd_spots(reader, int(a.get("playlist", -1)), positions)
+                for i, sp in enumerate(spots):
+                    if sp is None:
+                        continue
+                    data = reader.read(sp[0], sp[1], sp[2])
+                    if len(data) < 188 * 16:
+                        continue
+                    p = os.path.join(work_dir, f"c{i:02d}.m2ts")
+                    with open(p, "wb") as f:
+                        f.write(data[:len(data) - len(data) % 192])
+                    inputs[i] = {"path": p, "fmt": "mpegts"}
+            else:
+                spots, _dur = frames_dvd_spots(reader, int(a.get("title") or 1), positions)
+                for i, parts in enumerate(spots):
+                    if not parts:
+                        continue
+                    p = os.path.join(work_dir, f"c{i:02d}.vob")
+                    with open(p, "wb") as f:
+                        for nm, off, ln in parts:
+                            f.write(reader.read(nm, off, ln))
+                    if os.path.getsize(p) >= 2048 * 4:
+                        inputs[i] = {"path": p, "fmt": "mpeg"}
+            res["read"] = int(reader.read_bytes)
+    except FramesError as e:
+        err, detail = e.code, e.detail
+    except OSError as e:
+        err, detail = "read", str(e)[:200]
+    finally:
+        if reader is not None:
+            reader.close()
+    if should_stop is not None and should_stop():
+        res.update(err="cancelled", ms=int((time.monotonic() - t0) * 1000))
+        return res
+    jpgs = [b""] * len(positions)
+    if any(inputs):
+        if on_frac:
+            on_frac(0.3)
+        jpgs, ferr = frames_extract(ffmpeg, inputs, work_dir, fset, width, hdr, inter, should_stop, cpus, popen_kw)
+        if ferr and not err:
+            err, detail = (ferr, "") if ferr in ("cancelled", "timeout") else ("ffmpeg", ferr[-300:])
+    missing = [i for i, d in enumerate(jpgs) if not d]
+    title = int(a.get("title") or 0)
+    if missing and err != "cancelled" and hb and os.path.isfile(hb) and (kind == "file" or title > 0):
+        hb_in = [None] * len(positions)                            # záloha HandBrakeCLI jen pro chybějící snímky
+        for i in missing:
+            if should_stop is not None and should_stop():
+                break
+            mkv = os.path.join(work_dir, f"hb{i:02d}.mkv")
+            if frames_hb_clip(hb, hb_src or src, title or 1, positions[i], mkv, should_stop, cpus, popen_kw):
+                hb_in[i] = {"path": mkv}
+        if any(hb_in):
+            got, herr = frames_extract(ffmpeg, hb_in, work_dir, fset, width, hdr, inter, should_stop, cpus, popen_kw, tag="h")
+            for i in missing:
+                if got[i]:
+                    jpgs[i] = got[i]
+            res["method"] = "hb" if len(missing) == len(positions) else "mixed"
+            if herr and not detail:
+                detail = herr[-300:]
+    if not all(jpgs) and should_stop is not None and should_stop():
+        err, detail = "cancelled", ""                              # zastaveno (i během zálohy HandBrakeCLI)
+    frames = []
+    for i, d in enumerate(jpgs):
+        w, h = _frames_jpeg_size(d) if d else (0, 0)
+        frames.append({"i": i, "pos": round(positions[i], 3), "jpg": base64.b64encode(d).decode("ascii") if d else "",
+                       "w": w, "h": h})
+    res["frames"] = frames
+    res["ok"] = any(f["jpg"] for f in frames)
+    res["err"] = "" if all(f["jpg"] for f in frames) else (err or "no_frames")
+    res["detail"] = detail
+    res["ms"] = int((time.monotonic() - t0) * 1000)
+    if on_frac:
+        on_frac(1.0)
+    return res
+
+
 class ServiceTaskRunner:
     """Vlákno servisních úloh workeru – společné pro Windows i Linux worker (2.16.0-dev.6).
 
     state_fn() → dict: "ok" (worker běží a není uprostřed aktualizace), "busy" (převádí / kopíruje / drží hotový film),
     "direct" (Inputs dostupné přímo, ne přes HTTP relay), "hb" (verze HandBrake), "night" (režim NIGHT mimo svůj čas),
-    "cpus" (jádra podle režimu výkonu), "hb_bin" (HandBrakeCLI), "inputs" (kořen Inputs), "version".
+    "cpus" (jádra podle režimu výkonu), "hb_bin" (HandBrakeCLI), "ffmpeg_bin" (FFmpeg – náhledy, 2.16.0-dev.7),
+    "inputs" (kořen Inputs), "version".
     source_view_fn(cesta, pracovní složka) → cesta pro HandBrakeCLI (Linux: zrcadlo Blu-ray s velkými písmeny).
     tools_acquire_fn(klíč) / tools_release_fn(klíč) – zamknou sadu nástrojů na dobu úlohy (jako převod)."""
 
@@ -10669,7 +11649,9 @@ class ServiceTaskRunner:
             return 5.0
         params = {"worker_name": self.worker_name_fn(), "version": st.get("version") or "", "proto": SVC_PROTO,
                   "busy": "1" if st.get("busy") else "0", "direct": "1" if st.get("direct") else "0",
-                  "hb": st.get("hb") or "", "night": "1" if st.get("night") else "0", "kinds": ",".join(SVC_KINDS)}
+                  "hb": st.get("hb") or "", "night": "1" if st.get("night") else "0",
+                  # náhledy jen s FFmpeg (sada nástrojů) – worker bez něj dostane jen skeny (2.16.0-dev.7)
+                  "kinds": ",".join(k for k in SVC_KINDS if k != "frames" or st.get("ffmpeg_bin"))}
         if self.pending_help is not None:
             params["help"] = self.pending_help
         if self.pending_help_paused is not None:
@@ -10776,7 +11758,11 @@ class ServiceTaskRunner:
                     view = self.source_view_fn(src, wdir) or src
                 except Exception:
                     view = src
-            data = svc_execute(task, hb_bin, view, wdir, _should_stop, _on_frac, st.get("cpus"))
+            tools_all = dict(tools or {})
+            if not tools_all.get("ffmpeg"):
+                tools_all["ffmpeg"] = st.get("ffmpeg_bin") or ""
+            data = svc_execute(task, hb_bin, view, wdir, _should_stop, _on_frac, st.get("cpus"), tools=tools_all,
+                               orig_src=src)
             hb_stop.set()
             if cancel[0]:
                 pass                                          # Manager úlohu zrušil / vrátil – nic neposílat
@@ -10788,7 +11774,8 @@ class ServiceTaskRunner:
                            timeout=30)
                 self.done_count += 1
                 sec = f"{time.monotonic() - t0:.1f}"
-                self.log_fn(T('w_svc_done', task.get("rel") or "?", sec.replace(".", ",") if WORKER_LANG == "cs" else sec))
+                self.log_fn(T('w_svc_frames_done' if task.get("kind") == "frames" else 'w_svc_done', task.get("rel") or "?",
+                              sec.replace(".", ",") if WORKER_LANG == "cs" else sec))
         except Exception as e:
             hb_stop.set()
             self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "error": str(e)[:200]})
