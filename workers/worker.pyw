@@ -8004,7 +8004,8 @@ class HandBrakeWorkerApp:
                                 d.get("ineffective_prefix", "[HIGHER_BITRATE]_"), d.get("ineffective_subfolder", "_HIGHER_BITRATE_THAN_SOURCE"),
                                 str(d.get("burn_in_mode") or "separate"),
                                 str(d.get("dts_hd_mode") or "keep_both"),
-                                d.get("encoding_tags") if isinstance(d.get("encoding_tags"), dict) else None
+                                d.get("encoding_tags") if isinstance(d.get("encoding_tags"), dict) else None,
+                                wc.job_out_dir(d, d["payload"])
                             ),
                             daemon=True
                         )
@@ -8087,8 +8088,9 @@ class HandBrakeWorkerApp:
         auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
         lpcm_passthru, smart_premux, ineffective_action="both",
         ineffective_prefix="[HIGHER_BITRATE]_", ineffective_subfolder="_HIGHER_BITRATE_THAN_SOURCE",
-        burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None
+        burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None, out_parts=None
     ):
+        out_parts = [x for x in (out_parts or []) if x]   # složka výstupu z Nových úloh (2.16.0-dev.5): film s bonusy
         jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
         hb_p = None
         t0 = time.time()
@@ -8241,13 +8243,17 @@ class HandBrakeWorkerApp:
                 use_local_write = True
                 st_p = j_tmp
 
-            orig_d = os.path.normpath(os.path.join(st_p, d_base))
+            orig_d = os.path.normpath(os.path.join(st_p, *out_parts, d_base))
             tmp_orig_d = orig_d + ".tmp"
             if not use_relay_mode:
                 o_refuse = wc.output_target_refusal(orig_d, orig_s, self.get_inputs_dir())
                 if o_refuse:
                     tmp_orig_d = ""                       # nic v cílové složce nemazat ani nevytvářet
                     raise RuntimeError(o_refuse)
+                if out_parts and not use_local_write:     # zápis rovnou do Outputs: složka filmu musí být před převodem
+                    os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+            if out_parts:
+                self.log(wc.T('w_id_out_dir', job_id, "/".join(out_parts)))
 
             base_orig_s = orig_s
             # Titulky ze souboru přidané v editoru Manageru: cesta na tomto workeru podle složky zdroje (2.16.0-dev.3)
@@ -8854,15 +8860,16 @@ class HandBrakeWorkerApp:
                 # Detekce neefektivní komprese (vyšší bitrate než zdroj)
                 is_ineff = (v_in > 0 and v_in != 2500 and v_out >= v_in)
                 f_dest_rep = None
-                relay_sub = ""
+                relay_sub = "/".join(out_parts)
                 if is_ineff and ineffective_action and ineffective_action != "none":
                     f_fn = d_base
                     if ineffective_action in ("prefix", "both") and ineffective_prefix and not f_fn.startswith(ineffective_prefix):
                         f_fn = f"{ineffective_prefix}{f_fn}"
-                    t_odir = st_p
+                    t_odir = os.path.join(st_p, *out_parts)
                     if ineffective_action in ("subfolder", "both") and ineffective_subfolder:
-                        relay_sub = ineffective_subfolder
-                        t_odir = os.path.join(st_p, ineffective_subfolder)
+                        # složka „ke kontrole“ v kořeni Outputs, uvnitř složka filmu (knihovna ji neuvidí, struktura zůstane)
+                        relay_sub = "/".join([ineffective_subfolder] + out_parts)
+                        t_odir = os.path.join(st_p, ineffective_subfolder, *out_parts)
                         if not use_relay_mode:
                             os.makedirs(t_odir, exist_ok=True)
                     d_base = f_fn
@@ -8966,9 +8973,10 @@ class HandBrakeWorkerApp:
                                 complete_pl["final_dest_path"] = rel_res["final_dest_path"]
                             self.log(wc.T('w_id_http_relay_upload', job_id))
                         else:
-                            if orig_d.startswith("\\\\") and not os.path.isdir(os.path.dirname(orig_d)):
+                            if orig_d.startswith("\\\\") and not os.path.isdir(st_p):
                                 self.ensure_smb_shares_connected()
                             self.log(wc.T('w_id_encoding_finished_moving', job_id))
+                            os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                             wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _check_cancel, _on_cpy_prog)
                             final_d = wc.place_output_file(tmp_orig_d, orig_d, job_id)
                             if final_d != orig_d:
@@ -9017,7 +9025,7 @@ class HandBrakeWorkerApp:
                             return
                         raise
                 else:
-                    if orig_d.startswith("\\\\") and not os.path.isdir(os.path.dirname(orig_d)):
+                    if orig_d.startswith("\\\\") and not os.path.isdir(st_p):
                         self.ensure_smb_shares_connected()
                     os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                     if os.path.abspath(w_dest) != os.path.abspath(orig_d):
@@ -9064,7 +9072,7 @@ class HandBrakeWorkerApp:
                             "orig_d": orig_d or os.path.join(self.get_outputs_dir() or j_tmp, os.path.basename(w_dest)),
                             "out_size_bytes": int(o_sz),
                             "use_relay_output": use_relay_mode,
-                            "relay_subfolder": "",
+                            "relay_subfolder": "/".join(out_parts),
                             "complete_payload": {
                                 "version": CURRENT_VERSION,
                                 "src_size_bytes": int(src_sz),

@@ -8,8 +8,8 @@
 2. Struktura (bez dekódování obrazu): Blu-ray z playlistů a popisů klipů (disc_structure.py), u ISO malé soubory
    vybere 7-Zip, soubory přečte ffprobe. DVD jde rovnou na sken HandBrake.
 3. Sken HandBrake (--scan --json) na Manageru se stejným počtem náhledů jako HandBrake GUI (ořez pak odpovídá GUI):
-   u souboru jeho titul, u Blu-ray kandidáti na hlavní film (číslo titulu se ověří podle playlistu ve výsledku skenu),
-   u DVD celý disk. Nejvýš 1–2 skeny najednou (Nastavení v záložce), s nižší prioritou procesu.
+   u souboru jeho titul, u Blu-ray jen hlavní film (2.16.0-dev.5; další tituly až po zaškrtnutí v seznamu titulů –
+   fronta skenů titulů na pozadí; číslo titulu se ověří podle playlistu ve výsledku skenu), u DVD celý disk. Nejvýš 1–2 skeny najednou (Nastavení v záložce), s nižší prioritou procesu.
 4. Mezipaměť v /data/prep/cache podle zdroje (cesta, velikost, čas změny, u složky disku otisk souborů) a verze
    HandBrake – znovu přidaný zdroj naskočí hned, vydrží i restart Manageru.
 
@@ -36,6 +36,7 @@ import models
 import manager_core as mc
 import bd_names  # noqa: E402  (workers/bd_names.py – zrcadlo Blu-ray s nesprávnými názvy souborů; cestu přidá manager_core)
 import disc_structure as ds
+import disc_titles as dt
 import media_names as mn
 from database import SessionLocal, DATA_DIR, set_tx_immediate
 
@@ -1012,6 +1013,26 @@ def _probe_main(pr: dict) -> dict:
     }
 
 
+def rules_langs() -> list:
+    """Jazyky pravidel stop (Nastavení → Nové úlohy) – podle nich se mezi shodnými playlisty vybere hlavní film."""
+    try:
+        import prep_rules as _pr
+        return list(_pr.sanitize_track_rules(getattr(mc.AppState, "prep_track_rules", {})).get("langs") or [])
+    except Exception:
+        return []
+
+
+def bd_scan_order(structure: dict) -> list:
+    """Pořadí skenu hlavního filmu Blu-ray (2.16.0-dev.5): hlavní film podle disc_titles.pick_main (mezi playlisty se
+    stejnými úseky ten s jazyky z pravidel stop), za ním ostatní kandidáti jako záloha, kdyby HandBrake titul nepřečetl."""
+    st = structure or {}
+    cands = bd_main_candidates(st)
+    main = dt.pick_main([t for t in st.get("titles") or [] if (t.get("video") or {}).get("codec")], rules_langs())
+    out = [main] if main else []
+    out += [c for c in cands if not main or c.get("mpls") != main.get("mpls")]
+    return out
+
+
 def bd_main_candidates(structure: dict, n: int = MAIN_CANDIDATES) -> list:
     """Kandidáti na hlavní film: nejdelší tituly (aspoň 70 % nejdelšího), každá jiná skladba úseků jen jednou;
     přednost má delší, při shodě víc kapitol a nižší číslo titulu (podobně jako výběr hlavního filmu v HandBrake)."""
@@ -1058,7 +1079,23 @@ def cache_save(key: str, data: dict):
     p = _cache_path(key)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     data = dict(data, format=CACHE_FORMAT, key=key)
-    mc.atomic_write_json(p, data, mode=0o640, indent=None)
+    with _cache_lock:
+        mc.atomic_write_json(p, data, mode=0o640, indent=None)
+
+
+_cache_lock = threading.RLock()
+
+
+def cache_update(key: str, fn):
+    """Načte poslední obsah mezipaměti, upraví ho fn(data) a uloží – pod zámkem, aby sken titulu na pozadí a sken
+    v editoru nepřepsaly výsledky toho druhého (2.16.0-dev.5). Vrátí uložená data (None = záznam chybí)."""
+    with _cache_lock:
+        data = cache_load(key)
+        if data is None:
+            return None
+        fn(data)
+        cache_save(key, data)
+        return data
 
 
 def cache_prune(max_bytes: int = CACHE_MAX_BYTES, max_files: int = CACHE_MAX_FILES) -> int:
@@ -1286,6 +1323,10 @@ class _Engine:
         self.last_presence_check = 0.0
         self._pending = {}        # id → struktura čekající na sken HandBrake (jen v paměti)
         self._scan_data = {}      # id → struktura právě skenovaného zdroje (pro detail během skenu)
+        # Sken zaškrtnutých titulů (2.16.0-dev.5): (id zdroje, číslo titulu, klíč titulu) – mají přednost před
+        # skenem dalších zdrojů dávky (uživatel na ně čeká v seznamu titulů); nejvýš jeden sken titulu na zdroj
+        self.title_q = deque()
+        self.title_pending = {}   # id → {klíč titulu}
 
     # -------------------------------------------------------------- spuštění
     def start(self):
@@ -1398,6 +1439,11 @@ class _Engine:
                     if i in ids:
                         q.remove(i)
                         hit.add(i)
+            for job in list(self.title_q):
+                if job[0] in ids:
+                    self.title_q.remove(job)
+            for i in ids:
+                self.title_pending.pop(i, None)
             for i, a in self.active.items():
                 if i in ids:
                     self.stop_ids.add(i)
@@ -1413,6 +1459,36 @@ class _Engine:
     def forget(self, ids):
         self.cancel(ids)
 
+    def request_titles(self, sid, items) -> int:
+        """Zařadí sken zaškrtnutých titulů zdroje (items = [(číslo titulu, klíč)]). Vrátí počet nově zařazených."""
+        n = 0
+        with self.lock:
+            pend = self.title_pending.setdefault(int(sid), set())
+            for hb, key in items or []:
+                if not hb or key in pend:
+                    continue
+                pend.add(key)
+                self.title_q.append((int(sid), int(hb), str(key)))
+                n += 1
+            if not pend:
+                self.title_pending.pop(int(sid), None)
+            self.cond.notify_all()
+        if n:
+            self.bump()
+        return n
+
+    def pending_titles(self, sid) -> set:
+        with self.lock:
+            return set(self.title_pending.get(int(sid)) or ())
+
+    def _done_title(self, sid, key):
+        with self.lock:
+            pend = self.title_pending.get(int(sid))
+            if pend is not None:
+                pend.discard(key)
+                if not pend:
+                    self.title_pending.pop(int(sid), None)
+
     def live(self) -> dict:
         with self.lock:
             out = {}
@@ -1420,7 +1496,7 @@ class _Engine:
                 out[i] = {"phase": a.get("phase"), "progress": dict(a.get("progress") or {}),
                           "elapsed": round(time.monotonic() - a.get("since", time.monotonic()), 1)}
             return {"active": out, "read_q": len(self.read_q), "scan_q": len(self.scan_q), "ver": self.ver,
-                    "parallel": prep_parallel(), "running": self.scans_running}
+                    "parallel": prep_parallel(), "running": self.scans_running, "title_q": len(self.title_q)}
 
     def _stopped(self, sid) -> bool:
         with self.lock:
@@ -1595,34 +1671,65 @@ class _Engine:
             self._set_status([sid], "cancelled", "")
 
     # -------------------------------------------------------------- 2. fáze: sken HandBrake
+    def _next_title_job(self):
+        """První sken titulu, jehož zdroj se zrovna nenačítá (pod zámkem)."""
+        for job in list(self.title_q):
+            if job[0] not in self.active:
+                self.title_q.remove(job)
+                return job
+        return None
+
     def _scanner_loop(self):
         while True:
+            tjob = None
             with self.lock:
-                while not self.stopping and (not self.scan_q or self.scans_running >= prep_parallel()):
+                while not self.stopping:
+                    if self.scans_running < prep_parallel():
+                        tjob = self._next_title_job()
+                        if tjob is not None or self.scan_q:
+                            break
                     self.cond.wait(5)
                 if self.stopping:
                     return
-                sid = self.scan_q.popleft()
-                job = self._pending.pop(sid, None)
-                if job is not None:
-                    self._scan_data[sid] = job
+                if tjob is not None:
+                    sid = tjob[0]
+                    job = None
+                    self.active[sid] = {"phase": "title", "proc": None, "progress": {"hb": tjob[1]}, "since": time.monotonic()}
+                else:
+                    sid = self.scan_q.popleft()
+                    job = self._pending.pop(sid, None)
+                    if job is not None:
+                        self._scan_data[sid] = job
+                    self.active[sid] = {"phase": "scanning", "proc": None, "progress": {}, "since": time.monotonic()}
                 self.scans_running += 1
-                self.active[sid] = {"phase": "scanning", "proc": None, "progress": {}, "since": time.monotonic()}
             try:
-                if job is None:                       # zdroj zařazený znovu po restartu – začít strukturou
+                if tjob is not None:
+                    self._scan_title_job(*tjob)
+                elif job is None:                     # zdroj zařazený znovu po restartu – začít strukturou
                     self.enqueue([sid], front=True)
                 else:
                     self._scan_one(sid, job)
             except Exception as e:
                 mc.logger.warning(f"prep: scan {sid}: {e}")
-                self._finish_error(sid, _err_text(e))
+                if tjob is None:
+                    self._finish_error(sid, _err_text(e))
             finally:
+                if tjob is not None:
+                    self._done_title(sid, tjob[2])
                 with self.lock:
                     self.scans_running -= 1
                     self.active.pop(sid, None)
                     self._scan_data.pop(sid, None)
                     self.stop_ids.discard(sid)
                     self.cond.notify_all()
+                if tjob is not None:
+                    self.bump()
+                    hook = ON_TITLES_SCANNED
+                    if hook is not None:
+                        try:
+                            hook(sid)
+                        except Exception:
+                            pass
 
     def _progress(self, sid, title, titles, prev, prevs, frac, step=0, steps=1):
         with self.lock:
@@ -1689,55 +1796,115 @@ class _Engine:
         mc.append_manager_log(mc.T("prep_log_ready", row.get("name") or row.get("rel") or "?", _fmt_s(timings.get("structure")),
                                    _fmt_s(timings.get("scan")), timings.get("scan_titles", 0)))
 
-    def _scan_bd(self, sid, abs_p, data, hbres, on_proc, stop) -> str:
+    def _renumber(self, sid, abs_p, data, hbres, on_proc, stop) -> bool:
+        """Čísla titulů HandBrake se liší od odhadu (jiné pořadí souborů na disku, jiná verze libbluray): rychlý sken
+        celého disku (2 náhledy) → skutečná čísla všech titulů. Už ověřené tituly ve skenu zůstávají (mají svoje číslo)."""
         st = data.get("structure") or {}
-        cands = bd_main_candidates(st)
-        if not cands:
+        r = run_hb_scan(abs_p, 0, HB_LIST_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
+        hbres.setdefault("runs", []).append({"t": 0, "ms": r["ms"], "rc": r["rc"], "list": True})
+        if not r["titles"]:
+            return False
+        by_pl = {int(t.get("Playlist", -1)): int(t.get("Index") or 0) for t in r["titles"]}
+        hbres["numbering"] = "handbrake"
+        for t in st.get("titles") or []:
+            t["hb"] = by_pl.get(t["num"])
+        st["numbering"] = "handbrake"
+        row = self._row(sid) or {}
+        mc.append_manager_log(mc.T("prep_log_numbering", row.get("name") or "?", 1))
+        return True
+
+    def _scan_bd_title(self, sid, abs_p, data, hbres, t, on_proc, stop, step=0, steps=1):
+        """Sken jednoho titulu Blu-ray s ověřením playlistu. Nesouhlasí-li číslo, jednou přečísluje podle skutečného
+        skenu disku a titul naskenuje pod správným číslem. → titul ze skenu (JSON) nebo None."""
+        for attempt in range(2):
+            n = t.get("hb")
+            if not n or stop():
+                return None
+            r = run_hb_scan(abs_p, int(n), HB_PREVIEWS, 0, on_proc,
+                            lambda a, b, cc, d, e, _s=step: self._progress(sid, a, b, cc, d, e, _s, steps), should_stop=stop)
+            hbres.setdefault("runs", []).append({"t": int(n), "ms": r["ms"], "rc": r["rc"]})
+            tj = r["titles"][0] if r["titles"] else None
+            if tj is not None and int(tj.get("Playlist", -1)) == int(t["num"]):
+                hbres.setdefault("titles", {})[str(int(n))] = tj
+                return tj
+            if attempt or hbres.get("numbering") == "handbrake" or stop():
+                return None
+            if not self._renumber(sid, abs_p, data, hbres, on_proc, stop):
+                return None
+        return None
+
+    def _scan_bd(self, sid, abs_p, data, hbres, on_proc, stop) -> str:
+        """Blu-ray při načtení: jen hlavní film (2.16.0-dev.5). Další tituly se skenují až po zaškrtnutí v seznamu
+        titulů (request_titles). Když HandBrake hlavní film nepřečte, zkusí se další kandidát."""
+        st = data.get("structure") or {}
+        order = bd_scan_order(st)
+        if not order:
             return "no_video_title"
-        steps = len(cands)
-        bad = []
-        for i, c in enumerate(cands):
+        hbres["numbering"] = "emulated"
+        steps = min(len(order), MAIN_CANDIDATES)
+        for i, c in enumerate(order[:MAIN_CANDIDATES]):
             if stop():
                 return "cancelled"
-            r = run_hb_scan(abs_p, c["hb"], HB_PREVIEWS, 0, on_proc,
-                            lambda a, b, cc, d, e, _i=i: self._progress(sid, a, b, cc, d, e, _i, steps), should_stop=stop)
-            hbres["runs"].append({"t": c["hb"], "ms": r["ms"], "rc": r["rc"]})
-            t = r["titles"][0] if r["titles"] else None
-            if t is not None and int(t.get("Playlist", -1)) == c["num"]:
-                hbres["titles"][str(c["hb"])] = t
-            else:
-                bad.append(c)
-        hbres["numbering"] = "emulated"
-        if bad and not stop():
-            # Čísla titulů HandBrake se liší od odhadu (jiné pořadí souborů na disku, jiná verze libbluray):
-            # rychlý sken celého disku → skutečná čísla, pak znovu jen kandidáti, kteří nesouhlasili.
-            r = run_hb_scan(abs_p, 0, HB_LIST_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
-            hbres["runs"].append({"t": 0, "ms": r["ms"], "rc": r["rc"], "list": True})
-            by_pl = {int(t.get("Playlist", -1)): int(t.get("Index") or 0) for t in r["titles"]}
-            hbres["numbering"] = "handbrake"
-            remap = {}
-            for t in st.get("titles") or []:
-                new = by_pl.get(t["num"])
-                remap[t["mpls"]] = new
-                t["hb"] = new
-            st["numbering"] = "handbrake"
-            row = self._row(sid) or {}
-            mc.append_manager_log(mc.T("prep_log_numbering", row.get("name") or "?", len(bad)))
-            for c in bad:
-                n = remap.get(c["mpls"])
-                if not n or stop():
-                    continue
-                r2 = run_hb_scan(abs_p, n, HB_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
-                hbres["runs"].append({"t": n, "ms": r2["ms"], "rc": r2["rc"]})
-                t = r2["titles"][0] if r2["titles"] else None
-                if t is not None and int(t.get("Playlist", -1)) == c["num"]:
-                    hbres["titles"][str(n)] = t
-        first = next((c for c in cands if str(c.get("hb")) in hbres["titles"]), None)
-        if first is not None:
-            hbres["main"] = int(first["hb"])
-        elif cands:
+            if self._scan_bd_title(sid, abs_p, data, hbres, c, on_proc, stop, i, steps) is not None:
+                hbres["main"] = int(c["hb"])
+                break
+        else:
             hbres["main"] = None
-        return "" if hbres["titles"] else "scan_failed"
+        return "" if hbres.get("titles") else "scan_failed"
+
+    def _scan_title_job(self, sid, hb, key):
+        """Sken zaškrtnutého titulu na pozadí (2.16.0-dev.5): výsledek se přidá do mezipaměti zdroje, předvyplnění pak
+        z něj založí úlohu. Zdroj musí být načtený (ready)."""
+        db = SessionLocal()
+        try:
+            r = db.query(models.PrepSource).filter(models.PrepSource.id == int(sid)).first()
+            row = {"rel": r.rel_path, "status": r.status, "key": r.cache_key or "", "name": r.name} if r is not None else None
+        finally:
+            db.close()
+        if row is None or row["status"] != "ready" or not row["key"]:
+            return
+        data = cache_load(row["key"])
+        if not data:
+            return
+        try:
+            abs_p = resolve_rel(row["rel"])
+        except ValueError:
+            return
+        stop = lambda: self._stopped(sid)  # noqa: E731
+        on_proc = lambda p: self._set_proc(sid, p)  # noqa: E731
+        hbres = dict(data.get("hb") or {})
+        hbres["titles"] = dict(hbres.get("titles") or {})
+        hbres["runs"] = list(hbres.get("runs") or [])
+        st = data.get("structure") or {}
+        if st.get("disc") == "bd":
+            t = next((x for x in st.get("titles") or [] if dt.title_key(x) == key), None)
+            if t is None:
+                return
+            if str(t.get("hb")) in hbres["titles"]:
+                return
+            tj = self._scan_bd_title(sid, abs_p, data, hbres, t, on_proc, stop)
+        else:
+            if str(int(hb)) in hbres["titles"]:
+                return
+            res = run_hb_scan(abs_p, int(hb), HB_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
+            hbres["runs"].append({"t": int(hb), "ms": res["ms"], "rc": res["rc"]})
+            tj = res["titles"][0] if res["titles"] else None
+            if tj is not None:
+                hbres["titles"][str(int(hb))] = tj
+        renum = hbres.get("numbering") == "handbrake" and (data.get("hb") or {}).get("numbering") != "handbrake"
+
+        def merge(d):
+            h = d.setdefault("hb", {})
+            h.setdefault("titles", {}).update(hbres["titles"])
+            h["runs"] = (hbres.get("runs") or [])[-200:]
+            if renum:
+                h["numbering"] = "handbrake"
+                d["structure"] = st
+        saved = cache_update(row["key"], merge)
+        if saved is not None and renum:
+            self._set_status([sid], "ready", "", info=json.dumps(build_info(saved), ensure_ascii=False))
+        if tj is None and not stop():
+            mc.append_manager_log(mc.T("prep_log_title_failed", row["name"] or "?", hb))
 
     def _finish_error(self, sid, msg, info=None, timings=None):
         fields = {}
@@ -1978,7 +2145,7 @@ def film_of(rel: str, name: str, kind: str) -> dict:
 # Stav práce u zdroje (2.16.0-dev.4) – počítá se jen tady (seznam, detail, filtr na webu).
 # Pořadí důležitosti: Nenalezeno, Načítá se, Chyba načtení, Ve frontě, Převedeno, Zkontrolovat / Připraveno.
 # Nová úloha (rozpracovaná) u převedeného zdroje ukáže svůj stav s poznámkou „převedeno dříve“.
-HARD_REVIEW = ("no_preset", "prefill_failed")
+HARD_REVIEW = ("no_preset", "prefill_failed", "cuts", "no_titles")
 
 
 def draft_view(d: dict, marks: dict) -> dict:
@@ -1995,11 +2162,34 @@ def draft_view(d: dict, marks: dict) -> dict:
             "preset_why": notes.get("default") or {}, "out": sm.get("out", ""), "res": sm.get("res", ""),
             "tracks": sm.get("tracks") or {"audio": [], "subs": []}, "manual": bool(notes.get("manual")),
             "no_audio_first": bool(sm.get("no_audio_first")), "lang": sm.get("lang", ""),
-            "updated": d.get("updated") or ""}
+            "updated": d.get("updated") or "", "reviewed": bool(notes.get("reviewed")),
+            # titul disku (2.16.0-dev.5): klíč, edice verze filmu, bonus (druh, název), složka výstupu
+            "key": notes.get("key") or "", "edition": notes.get("edition") or "",
+            "extra": notes.get("extra") or None, "dir": sm.get("dir", "")}
 
 
-def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "") -> dict:
+def title_reasons(tsel: dict, drafts: list) -> list:
+    """Důvody ke kontrole ze seznamu titulů disku (2.16.0-dev.5): víc verzí filmu, dokud uživatel volbu nepotvrdí
+    (vážný důvod); disk možná obsahuje díly, disk vypadá jako bonusový k filmu ve stejné složce (mírné – pominou,
+    když je hlavní úloha zkontrolovaná, bonusový disk zmizí přiřazením)."""
+    sm = (tsel or {}).get("sum") or {}
+    out = []
+    if len(sm.get("versions") or []) >= 2 and not tsel.get("cuts_ok") and not tsel.get("bonus_of"):
+        out.append({"code": "cuts", "n": len(sm["versions"])})
+    reviewed = any(d.get("reviewed") for d in drafts if d.get("variant") == "main")
+    if sm.get("episodes") and not reviewed:
+        out.append({"code": "episodes"})
+    if sm.get("suggest") and not tsel.get("bonus_of") and not reviewed:
+        out.append({"code": "bonus_disc", "film": sm["suggest"]})
+    return out
+
+
+def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "", tsel: dict = None) -> dict:
+    """Stav práce u zdroje. tsel = výběr titulů disku (prep_sources.titles_sel, 2.16.0-dev.5): zaškrtnutý titul
+    čekající na sken = Načítá se, nic zaškrtnutého = Zkontrolovat (nevybrán žádný titul), víc verzí filmu a díly."""
     marks = marks or {}
+    tsel = tsel or {}
+    tsm = tsel.get("sum") or {}
     st = {"k": "", "reasons": [], "manual": any(d.get("manual") for d in drafts), "done_at": marks.get("done_at"),
           "done_job": marks.get("done_job"), "done_name": marks.get("done_name") or "", "queued_ids": marks.get("q") or [],
           "failed_ids": marks.get("f") or [], "done_before": False}
@@ -2012,14 +2202,25 @@ def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "") 
     elif marks.get("queued"):
         st["k"] = "queued"
         st["done_before"] = bool(marks.get("done"))
+        st["drafts_left"] = len(drafts)            # rozpracované úlohy navíc (bonus zaškrtnutý později, verze) – poznámka
     elif drafts:
-        st["k"] = "review" if any(d["k"] == "review" for d in drafts) else "ready"
+        tr = title_reasons(tsel, drafts)
+        hard_t = [r for r in tr if r["code"] in HARD_REVIEW]
+        st["k"] = "review" if hard_t or any(d["k"] == "review" for d in drafts) or tr else "ready"
+        for r in tr:
+            st["reasons"].append(r)
         for d in drafts:
             if d["k"] == "review":
                 st["reasons"] += [r for r in d["reasons"] if r not in st["reasons"]]
         st["done_before"] = bool(marks.get("done"))
     elif marks.get("done"):
         st["k"] = "done"
+    elif tsm.get("pending"):
+        st["k"] = "loading"                       # zaškrtnutý titul se načítá (sken HandBrake na pozadí)
+        st["titles"] = True
+    elif tsel.get("init") and int(tsm.get("on") or 0) == 0 and not prefill_err:
+        st["k"] = "review"
+        st["reasons"] = [{"code": "no_titles"}]
     elif prefill_err:
         st["k"] = "review"
         st["reasons"] = [{"code": "prefill_failed", "detail": prefill_err}]
@@ -2029,8 +2230,19 @@ def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "") 
     return st
 
 
+def titles_sel_of(r) -> dict:
+    try:
+        d = json.loads(getattr(r, "titles_sel", "") or "{}")
+    except (ValueError, TypeError):
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
 # Předvyplnění, které se nepovedlo (zdroj → kód chyby) – nastavuje job_editor; bez záznamu = zatím neproběhlo
 PREFILL_ERRORS = {}
+# Po skenu zaškrtnutého titulu (2.16.0-dev.5): hook(id zdroje) – job_editor sem dá spuštění předvyplnění
+# (prep ho nemůže importovat)
+ON_TITLES_SCANNED = None
 
 
 def _drafts_by_source(db, sids=None) -> dict:
@@ -2068,7 +2280,14 @@ def _row_view(r, index, live, drafts=None) -> dict:
          "film": film_of(r.rel_path, r.name, r.kind)}
     dv = [draft_view(d, marks) for d in (drafts or [])]
     v["jobs"] = dv
-    v["state"] = source_state(r.status, marks, dv, PREFILL_ERRORS.get(r.id, ""))
+    tsel = titles_sel_of(r)
+    v["state"] = source_state(r.status, marks, dv, PREFILL_ERRORS.get(r.id, ""), tsel)
+    tsm = tsel.get("sum") or {}
+    if tsel.get("init"):                             # tituly disku (2.16.0-dev.5) – souhrn pro řádek tabulky
+        v["tsum"] = {"n": int(tsm.get("n") or 0), "on": int(tsm.get("on") or 0), "extras_on": int(tsm.get("extras_on") or 0),
+                     "versions": len(tsm.get("versions") or []), "episodes": bool(tsm.get("episodes")),
+                     "pending": len(tsm.get("pending") or []), "bonus_of": tsel.get("bonus_of"),
+                     "cuts_ok": bool(tsel.get("cuts_ok"))}
     lv = live.get(r.id)
     if lv:
         v["live"] = lv

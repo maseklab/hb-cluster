@@ -2955,6 +2955,58 @@ def place_output_file(tmp_path: str, dest_path: str, job_id, own: bool = False) 
     raise RuntimeError(f"Could not atomically place output file without overwrite: {dest_path}")
 
 
+# ------------------------------------------------------------------------------
+# SLOŽKA VÝSTUPU Z NOVÝCH ÚLOH (2.16.0-dev.5): film s bonusy se zapisuje do své složky, bonusy do podsložek podle
+# cílové knihovny („Název (Rok)/Featurettes“). Manager posílá relativní cestu (out_dir, nejvýš 2 úrovně); worker ji
+# znovu zkontroluje – nic mimo Outputs, názvy bezpečné i pro Windows. Úloha bez out_dir = výstup do Outputs jako dřív.
+# ------------------------------------------------------------------------------
+OUT_DIR_MAX_DEPTH = 2
+_WIN_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+
+def safe_out_dir_part(s: str) -> str:
+    """Jedna část složky výstupu: zakázané znaky pryč, bez teček a mezer na konci (Windows), rezervované názvy
+    (CON, NUL, COM1 …) s podtržítkem, nejvýš 120 znaků. Prázdný výsledek = neplatná část."""
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(s or "")).strip()
+    s = s[:120].rstrip(". ").strip()
+    if not s or s in (".", ".."):
+        return ""
+    if s.split(".")[0].upper() in _WIN_RESERVED_NAMES:
+        s = s + "_"
+    return s
+
+
+def job_output_subdir(raw) -> list:
+    """Relativní složka výstupu úlohy → části cesty. Prázdná, neplatná (absolutní cesta, „..“, víc než 2 úrovně)
+    = [] → výstup do Outputs jako u úloh bez složky."""
+    if not raw or not isinstance(raw, str):
+        return []
+    txt = raw.replace("\\", "/")
+    if txt.startswith("/") or re.match(r"^[A-Za-z]:", txt):
+        return []
+    parts = []
+    for x in txt.split("/"):
+        if x.strip() in ("", "."):
+            continue
+        if x.strip() == "..":
+            return []
+        p = safe_out_dir_part(x)
+        if not p:
+            return []
+        parts.append(p)
+    return parts if len(parts) <= OUT_DIR_MAX_DEPTH else []
+
+
+def job_out_dir(job_resp, payload) -> list:
+    """Složka výstupu úlohy: z odpovědi Manageru (out_dir), jinak z úlohy (HBCluster.out_dir)."""
+    raw = job_resp.get("out_dir") if isinstance(job_resp, dict) else None
+    if raw is None:
+        it = payload[0] if isinstance(payload, list) and payload and isinstance(payload[0], dict) else payload
+        hbo = it.get("HBCluster") if isinstance(it, dict) else None
+        raw = hbo.get("out_dir") if isinstance(hbo, dict) else None
+    return job_output_subdir(raw)
+
+
 def _norm_real(p: str) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(p)))
 

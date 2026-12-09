@@ -7,7 +7,8 @@
 Pravidla stop (Nastavení → Nové úlohy) se uplatní po výběru stop podle presetu (job_builder = přesně jako HandBrake
 GUI) a nahradí jazyky presetu společným seznamem:
 - jazyky v nastaveném pořadí (výchozí čeština, angličtina, nezjištěný jazyk – pořadí autora z jeho front);
-  v jazyce pořadí zdroje, ostatní jazyky vynechat / ponechat za nimi;
+  v jazyce od nejvyšší kvality (2.16.0-dev.5: bezztrátové TrueHD, DTS-HD MA … nahoře, pak DTS, E-AC3, AC3 podle
+  datového toku), nebo jako zdroj (HandBrake); ostatní jazyky vynechat / ponechat za nimi;
 - komentáře (podle názvu stopy „Commentary“, „Komentář“ …) vynechat / ponechat na konci jazyka – Blu-ray stopy názvy
   nemají, tam komentář poznat nejde;
 - záložní AC3: když film nemá žádnou stopu AC3, přidá se jedna AC3 (448 nebo 640 kb/s, 5.1 – u stereo zdroje stereo)
@@ -17,7 +18,8 @@ Vestavěné presety HandBrake ve výchozím stavu vybírají stopy přesně jako
 
 Šablony názvů: značky {title} {year} {edition} {resolution} {codec} {hdr} {source} {folder}; část v <…> zmizí, když je
 některá značka v ní prázdná. Profily Plex, Jellyfin, Emby, Kodi, Vlastní; „Vypnuto“ = název podle zdroje.
-Výstup je vždy jen název souboru (workery zapisují do Outputs bez podsložek)."""
+Výstup je název souboru; film s bonusy dostane složku filmu a bonusy podsložky podle cílové knihovny (2.16.0-dev.5,
+extras_folder, film_folder) – názvy složek i souborů platné i na Windows (safe_part)."""
 
 import copy
 import re
@@ -34,6 +36,7 @@ DEFAULT_TRACK_RULES = {
     "commentary": "drop",         # komentáře: drop / keep
     "ac3": "448",                 # záložní AC3: off / 448 / 640
     "sub_order": True,            # titulky v jazyce: vynucené → plné → SDH → ostatní
+    "audio_order": "quality",     # zvuk v jazyce: quality = od nejvyšší kvality (2.16.0-dev.5), source = jako zdroj
 }
 COMMENTARY_RE = re.compile(r"comment|koment|kommentar|commentaire|commento|audio.?descri|popis.?pro.?nevid|"
                            r"descriptive|director.?s.?track", re.I)
@@ -62,6 +65,8 @@ def sanitize_track_rules(d) -> dict:
         out["ac3"] = str(d["ac3"])
     if "sub_order" in d:
         out["sub_order"] = bool(d["sub_order"])
+    if d.get("audio_order") in ("quality", "source"):
+        out["audio_order"] = d["audio_order"]
     return out
 
 
@@ -104,6 +109,41 @@ def _group_by_lang(items, lang_of, order):
     return sorted(items, key=lambda it: (pos.get(lang_of(it), len(order)), 0))
 
 
+# Pořadí zvuku v jazyce „od nejvyšší kvality“ (2.16.0-dev.5, pořadí autora): bezztrátové nahoře (TrueHD – i Atmos,
+# DTS-HD MA, LPCM, FLAC), pak ztrátové podle rodiny (DTS, E-AC3, AC3, ostatní) a v ní od vyššího datového toku
+# a víc kanálů. Jádro AC3 stopy TrueHD je obyčejná AC3 – zařadí se mezi AC3 podle datového toku.
+_LOSSLESS = ((hc.AC_FFTRUEHD, 0), (hc.AC_DCA_HD, 1), (hc.AC_LPCM, 2), (hc.AC_FFFLAC, 3))
+_LOSSY = ((hc.AC_DCA, 0), (hc.AC_FFEAC3, 1), (hc.AC_AC3, 2))
+
+
+def audio_quality_key(st: dict) -> tuple:
+    """Klíč řazení zvukové stopy zdroje (ScannedTrack / AudioTracks ze SourceTitleInfo): menší = výš."""
+    c = _codec(st)
+    ch = hc.layout_channels((st or {}).get("ChannelLayout")) or 0
+    br = int((st or {}).get("Bitrate") or 0)
+    desc = str((st or {}).get("Description") or "").lower()
+    for bit, rank in _LOSSLESS:
+        if c & bit:
+            if bit == hc.AC_DCA_HD and "hra" in desc:       # DTS-HD HRA je ztrátové (vyšší tok než DTS)
+                return (1, 0, -br, -ch)
+            return (0, rank, -ch, -br)
+    for bit, rank in _LOSSY:
+        if c & bit:
+            return (1, rank, -br, -ch)
+    return (1, 9, -br, -ch)
+
+
+def order_audio_by_quality(tracks: list, langs: list) -> list:
+    """AudioTracks úlohy: v rámci jazyka od nejvyšší kvality (pořadí jazyků zůstává). Stabilní (shoda = pořadí zdroje)."""
+    pos = {lc: i for i, lc in enumerate(langs or [])}
+    idx = {id(t): i for i, t in enumerate(tracks)}
+    first_lang = {}
+    for i, t in enumerate(tracks):
+        first_lang.setdefault(_lang_of(t.get("ScannedTrack")), i)
+    return sorted(tracks, key=lambda t: (pos.get(_lang_of(t.get("ScannedTrack")), len(pos) + first_lang.get(_lang_of(t.get("ScannedTrack")), 0)),
+                                         audio_quality_key(t.get("ScannedTrack") or {}), idx[id(t)]))
+
+
 def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
     """Upraví AudioTracks a SubtitleTracks úlohy podle pravidel. Vrátí zprávu
     {"langs": [...], "missing_first": bool, "no_audio_first": bool, "commentary": n, "ac3_added": bool}."""
@@ -125,6 +165,8 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
     audio = jb.select_audio(sti, v2) if langs_a else []
     if not langs_a:
         audio = []
+    if rules.get("audio_order") == "quality" and audio:
+        audio = order_audio_by_quality(audio, langs_a)
     comm, keep = [], []
     for tr in audio:
         nm = str((tr.get("ScannedTrack") or {}).get("Name") or "")
@@ -319,23 +361,80 @@ def clean_file_stem(s: str) -> str:
     return s[:180]
 
 
-def render_name(naming: dict, fields: dict, fallback: str, version: str = "") -> str:
+def render_name(naming: dict, fields: dict, fallback: str, version: str = "", edition: str = "") -> str:
     """Název výstupu (bez přípony). naming = Nastavení (profile, template); fallback = název podle zdroje (Vypnuto,
-    nebo chybí název filmu); version = např. „1080p“ u odvozené verze."""
+    nebo chybí název filmu); version = např. „1080p“ u odvozené verze; edition = edice zvolené verze filmu
+    (2.16.0-dev.5, víc střihů na disku) – do značky {edition}, a když ji šablona nemá, za název „ - edice“."""
     nm = sanitize_naming(naming)
     prof = NAMING_PROFILES[nm["profile"]]
     tpl = nm["template"] if nm["profile"] == "custom" else prof["template"]
+    ed = clean_file_stem(edition) if edition else ""
+    used_ed = False
     if tpl and str(fields.get("title") or "").strip():
         f = dict(fields)
+        if ed:
+            f["edition"] = ed
+            used_ed = "{edition" in tpl
         if not f.get("year"):
             # rok chybí: „Název ()“ nedává smysl – kolem roku se odstraní i závorky
             tpl = re.sub(r"\s*\(\{year\}\)", "", tpl)
         base = clean_file_stem(_fill(tpl, {k: ("" if v is None else str(v)) for k, v in f.items()}))
     else:
         base = clean_file_stem(fallback)
+    if ed and not used_ed:
+        base = clean_file_stem(base + " - " + ed)
     if version:
         base = clean_file_stem(base + prof["version"].replace("{version}", version))
     return base or "output"
+
+
+# ------------------------------------------------------------------------------ složka filmu s bonusy (2.16.0-dev.5)
+# Film bez bonusů jde do Outputs jako dosud (jen soubor). Film s bonusy dostane složku „Název (Rok)“ a bonusy podsložky
+# podle cílové knihovny: Plex (a Vypnuto / Vlastní) Behind The Scenes … Other; Jellyfin a Emby stejné druhy malými
+# písmeny, neurčený druh do „extras“ (Emby složku „other“ nezná); Kodi 21 jen jednu složku Extras.
+EXTRA_KIND_KEYS = ("behindthescenes", "deleted", "featurettes", "interviews", "scenes", "shorts", "trailers", "other")
+_PLEX_EXTRAS = {"behindthescenes": "Behind The Scenes", "deleted": "Deleted Scenes", "featurettes": "Featurettes",
+                "interviews": "Interviews", "scenes": "Scenes", "shorts": "Shorts", "trailers": "Trailers",
+                "other": "Other"}
+_LOWER_EXTRAS = {k: v.lower() for k, v in _PLEX_EXTRAS.items()}
+_LOWER_EXTRAS["other"] = "extras"
+
+
+def extras_folder(profile: str, kind: str) -> str:
+    """Název podsložky bonusu podle cílové knihovny (profil názvů v Nastavení)."""
+    k = kind if kind in EXTRA_KIND_KEYS else "other"
+    if profile == "kodi":
+        return "Extras"
+    if profile in ("jellyfin", "emby"):
+        return _LOWER_EXTRAS[k]
+    return _PLEX_EXTRAS[k]
+
+
+_WIN_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+
+
+def safe_part(s, n: int = 120) -> str:
+    """Jedna část cesty (složka nebo název souboru bez přípony) platná i na Windows: bez zakázaných znaků a lomítek,
+    bez teček a mezer na konci, ne rezervované názvy (CON, NUL, COM1 …), nejvýš n znaků."""
+    s = _BAD_CHARS_RE.sub(" ", str(s or ""))
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    s = s[:n].strip(" .")
+    if s.split(".")[0].lower() in _WIN_RESERVED:
+        s = s + "_"
+    return s
+
+
+def join_rel(*parts) -> str:
+    """Relativní cesta ve výstupní složce (oddělovač /) z platných částí; prázdné části vynechá."""
+    out = [safe_part(p) for p in parts if str(p or "").strip()]
+    return "/".join(x for x in out if x)
+
+
+def film_folder(naming: dict, fields: dict, fallback: str) -> str:
+    """Složka filmu s bonusy: název filmu podle šablony bez edice a verze (Plex: „Název (Rok)“), u Vypnuto podle zdroje."""
+    f = dict(fields or {})
+    f["edition"] = ""
+    return safe_part(render_name(naming, f, fallback))
 
 
 def resolution_label(w: int, h: int) -> str:

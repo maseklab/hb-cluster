@@ -176,6 +176,9 @@ class PrepSource(Base):
     added_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
     missing_since = Column(Float, default=0.0)     # 2.16.0-dev.4: kdy zdroj zmizel z Inputs (automatický úklid seznamu)
+    # 2.16.0-dev.5: výběr titulů disku (zaškrtnuté tituly, druh a název bonusů, edice, Přehrát vše, potvrzená verze
+    # filmu, bonusový disk k filmu) a souhrn rozboru titulů pro tabulku – JSON (job_editor.sel_of)
+    titles_sel = Column(String, default="")
 
 
 class PrepDone(Base):

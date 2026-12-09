@@ -2014,7 +2014,61 @@ def api_v2_prep_source_detail(sid: int):
     d = prep.source_detail(sid)
     if d is None:
         return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+    try:
+        d["tlist"] = je.titles_view(sid)          # seznam titulů disku se zaškrtáváním (2.16.0-dev.5)
+    except Exception as e:
+        mc.logger.warning(f"prep titles view {sid}: {e}")
+        d["tlist"] = None
     return {"ok": True, "source": d}
+
+
+class PrepTitleData(BaseModel):
+    key: str
+    on: Optional[bool] = None
+    kind: Optional[str] = None
+    name: Optional[str] = None
+    edition: Optional[str] = None
+    pa: Optional[str] = None
+    confirm: bool = False
+
+
+class PrepVersionsData(BaseModel):
+    keys: List[str] = []
+    confirm: bool = False
+
+
+class PrepBonusOfData(BaseModel):
+    film_id: Optional[int] = None
+    confirm: bool = False
+
+
+def _titles_res(res):
+    if res.get("ok"):
+        return res
+    return JSONResponse(res, status_code=409 if res.get("error") == "confirm" else 400)
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}")
+def api_v2_prep_titles_set(sid: int, data: PrepTitleData):
+    """Seznam titulů disku (2.16.0-dev.5): zaškrtnout / odškrtnout titul (= úloha), druh a název bonusu, edice verze
+    filmu, Přehrát vše jako celek nebo po scénách. Odškrtnutí ručně upravené úlohy chce potvrzení (confirm)."""
+    return _titles_res(je.titles_set(sid, str(data.key or "")[:40], on=data.on,
+                                     kind=(str(data.kind)[:30] if data.kind is not None else None),
+                                     name=(str(data.name)[:200] if data.name is not None else None),
+                                     edition=(str(data.edition)[:120] if data.edition is not None else None),
+                                     pa=data.pa if data.pa in ("whole", "scenes") else None, confirm=bool(data.confirm)))
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/versions")
+def api_v2_prep_titles_versions(sid: int, data: PrepVersionsData):
+    """Na disku je víc verzí filmu: které převést (každá verze = úloha, edice podle šablony názvů)."""
+    return _titles_res(je.titles_versions(sid, [str(k)[:40] for k in (data.keys or [])][:50], confirm=bool(data.confirm)))
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/bonus_of")
+def api_v2_prep_titles_bonus_of(sid: int, data: PrepBonusOfData):
+    """Bonusový disk k filmu (film_id None = zrušit): tituly disku jsou bonusy filmu, ukládají se do jeho složky."""
+    return _titles_res(je.set_bonus_of(sid, data.film_id, confirm=bool(data.confirm)))
 
 
 @fastapi_app.post("/api/v2/prep/rescan")
@@ -2452,11 +2506,11 @@ async def relay_upload_output_file(
 
         out_root = mc.get_manager_outputs_dir()
         target_dir = out_root
-        if subfolder:
-            # Jediná úroveň podsložky; tečky na krajích pryč -> "..", "." ani "..\\" nevyjdou z Outputs.
-            safe_sub = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', subfolder.strip()).strip(" .")
-            if safe_sub:
-                target_dir = os.path.join(out_root, safe_sub)
+        sub_parts = mc.relay_subfolder_parts(subfolder)
+        if sub_parts:
+            # Podsložka nejvýš 3 úrovně („ke kontrole“ / složka filmu / podsložka bonusu, 2.16.0-dev.5); každá část
+            # bez lomítek a teček na krajích -> "..", "." ani "..\\" nevyjdou z Outputs.
+            target_dir = os.path.join(out_root, *sub_parts)
         if d_fn_l in ("", ".", ".."):
             d_fn_l = f"job_{job_id}.mkv"
         out_real = os.path.realpath(out_root)
@@ -2470,7 +2524,7 @@ async def relay_upload_output_file(
             mc.append_manager_log(mc.T("api_relay_target_in_inputs", job_id, want_p_l))
             raise HTTPException(status_code=409, detail="output_target_in_inputs")
 
-        mc.ensure_shared_dir(target_dir)   # podsložka „ke kontrole“ v Outputs: otevřená práva jako dřív
+        mc.ensure_shared_subdirs(out_root, sub_parts)   # podsložky v Outputs: každá nová úroveň otevřená jako dřív
         # Existující soubor v Outputs se nikdy nepřepíše → „Název [ID 1234].mkv“. Opakovaný pokus téže úlohy
         # (ztracená odpověď, nový pokus workeru) použije stejné jméno – je to její vlastní soubor.
         with _relay_final_lock:
@@ -2825,6 +2879,10 @@ def _get_next_job_locked(
             # Úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér ověřil testem (2.14).
             # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
             wait_list = [j for j in wait_all if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
+            # Úlohu se složkou výstupu (film s bonusy z Nových úloh, 2.16.0-dev.5) dostane jen worker, který složku umí;
+            # starší worker (čeká po neúspěšné aktualizaci) by výstup uložil do kořene Outputs.
+            if not je.worker_supports_out_dir(version):
+                wait_list = [j for j in wait_list if not je.job_has_out_dir(j.hb_json_payload)]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
             if mc.AppState.smart_premux and not can_premux:
                 wait_list = [j for j in wait_list if not mc.is_job_disc_or_iso(j)]
@@ -2922,6 +2980,8 @@ def _get_next_job_locked(
                     "ass_srt_mode": mc.AppState.ass_srt_mode,
                     "burn_in_mode": mc.AppState.burn_in_subs,
                     "dts_hd_mode": je.job_dts_mode(j_pl),     # Rozdělit / Sloučit u úlohy v editoru (2.16.0-dev.3)
+                    # složka výstupu ve složce Outputs (film s bonusy, 2.16.0-dev.5); starší worker klíč ignoruje
+                    "out_dir": je.job_out_dir(j_pl),
                     "auto_clean_empty_subs": mc.AppState.auto_clean_empty_subs,
                     "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                     "write_mkv_stats": mc.AppState.write_mkv_stats,
@@ -4913,12 +4973,17 @@ def _prep_settings_view() -> dict:
         "prep_add_1080p": str(getattr(mc.AppState, "prep_add_1080p", "never") or "never"),
         "prep_auto_clean": bool(getattr(mc.AppState, "prep_auto_clean", True)),
         "prep_auto_clean_days": int(getattr(mc.AppState, "prep_auto_clean_days", 7) or 7),
+        "prep_short_s": int(getattr(mc.AppState, "prep_short_s", 120) or 120),
+        "prep_bonus_preset": str(getattr(mc.AppState, "prep_bonus_preset", "digital") or "digital"),
+        "prep_bonus_check": str(getattr(mc.AppState, "prep_bonus_check", "off") or "off"),
     }
 
 
 def _apply_prep_settings(st: dict) -> bool:
     """Nastavení Nových úloh z webu (update_settings). Vrátí True, když se něco změnilo."""
     before = json.dumps(_prep_settings_view(), sort_keys=True)
+    t_before = (getattr(mc.AppState, "prep_short_s", 120), json.dumps(prep_rules.sanitize_track_rules(
+        getattr(mc.AppState, "prep_track_rules", {})).get("langs")), json.dumps(getattr(mc.AppState, "prep_naming", {}), sort_keys=True))
     if "prep_track_rules" in st:
         mc.AppState.prep_track_rules = prep_rules.sanitize_track_rules(st.get("prep_track_rules"))
     if "prep_naming" in st:
@@ -4931,10 +4996,23 @@ def _apply_prep_settings(st: dict) -> bool:
         mc.AppState.prep_auto_clean_days = mc.clamp_num(st["prep_auto_clean_days"], 1, 365, 7, as_int=True)
     if st.get("prep_scan_parallel") is not None:
         prep.set_parallel(st["prep_scan_parallel"])
+    if st.get("prep_short_s") is not None:
+        mc.AppState.prep_short_s = mc.clamp_num(st["prep_short_s"], 10, 1200, 120, as_int=True)
+    bp = st.get("prep_bonus_preset")
+    # jen tvar klíče: běží uvnitř zápisu Nastavení (dotaz do databáze by čekal na zámek téhož vlákna) – neexistující
+    # preset nahradí při sestavení úlohy Digital podle rozlišení (job_editor.bonus_preset_for)
+    if isinstance(bp, str) and len(bp) <= 200 and (bp in ("digital", "film") or re.match(r"^(hbc|hb|user):.+$", bp)):
+        mc.AppState.prep_bonus_preset = bp
+    if st.get("prep_bonus_check") in ("off", "all"):
+        mc.AppState.prep_bonus_check = st["prep_bonus_check"]
     dp = st.get("prep_default_preset")
     if isinstance(dp, str) and len(dp) <= 200 and re.match(r"^(auto|manual|(hbc|hb|user):.+)$", dp):
         mc.AppState.prep_default_preset = dp
     mc.sanitize_prep_settings()
+    t_after = (getattr(mc.AppState, "prep_short_s", 120), json.dumps(prep_rules.sanitize_track_rules(
+        getattr(mc.AppState, "prep_track_rules", {})).get("langs")), json.dumps(getattr(mc.AppState, "prep_naming", {}), sort_keys=True))
+    if t_after != t_before:
+        je.mark_all_dirty()          # tituly disku: krátké klipy, hlavní film podle jazyků, složky filmů (2.16.0-dev.5)
     return json.dumps(_prep_settings_view(), sort_keys=True) != before
 
 

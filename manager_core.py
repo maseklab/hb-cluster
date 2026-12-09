@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.5"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -302,6 +302,30 @@ def ensure_shared_dir(path_str: str) -> str:
     return path_str
 
 
+def ensure_shared_subdirs(root: str, parts) -> str:
+    """Podsložky v Outputs po úrovních (složka „ke kontrole“, složka filmu s bonusy, podsložka bonusu – 2.16.0-dev.5):
+    každá nově založená úroveň otevřená jako ensure_shared_dir (jinak by mezilehlé složky dostaly přísnou umask)."""
+    p = root
+    for x in parts or []:
+        p = os.path.join(p, x)
+        ensure_shared_dir(p)
+    return p
+
+
+RELAY_SUBFOLDER_MAX_DEPTH = 3
+
+
+def relay_subfolder_parts(subfolder: str) -> list:
+    """Podsložka výstupu z HTTP relay → bezpečné části cesty: zakázané znaky pryč, bez teček a mezer na krajích
+    (".." ani "." nevyjdou z Outputs), nejvýš 3 úrovně (víc = jen první tři). Starší workery posílají jednu úroveň."""
+    out = []
+    for x in str(subfolder or "").replace("\\", "/").split("/"):
+        p = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', x.strip()).strip(" .")
+        if p:
+            out.append(p[:120])
+    return out[:RELAY_SUBFOLDER_MAX_DEPTH]
+
+
 def enforce_open_permissions():
     # v2.11.2: /app je neměnný obraz (bez chmod) a soubory s citlivými údaji
     # (manager_config.json se SMB heslem, SQLite DB) už nedostávají 0o777.
@@ -433,6 +457,9 @@ class AppState:
     prep_add_1080p = "never"       # never / always – u 4K zdroje přidat verzi 1080p
     prep_auto_clean = True         # převedené zdroje, které zmizely z Inputs, odebrat ze seznamu po N dnech
     prep_auto_clean_days = 7
+    prep_short_s = 120             # tituly disku kratší než N s jsou „krátký klip“ a schovají se (2.16.0-dev.5, MakeMKV 120 s)
+    prep_bonus_preset = "digital"  # preset bonusů: digital (1080p / 4K Digital podle rozlišení), film (jako film), klíč presetu
+    prep_bonus_check = "off"       # bonusy na disku s filmem: off = nezaškrtnuté, all = zaškrtnout (kromě trailerů a skrytých)
     prep_series_presets = {}       # {klíč seriálu: {"*": preset, "1": preset …}} – preset pro seriál a série
 
 
@@ -778,6 +805,7 @@ DB_MIGRATION_COLS = [
     ("jobs", "range_duration_sec", "FLOAT DEFAULT -1"),
     ("jobs", "eta_feat", "VARCHAR"),
     ("prep_sources", "missing_since", "FLOAT DEFAULT 0"),   # 2.16.0-dev.4 (tabulka z 2.16.0-dev.1)
+    ("prep_sources", "titles_sel", "VARCHAR DEFAULT ''"),   # 2.16.0-dev.5 – výběr titulů disku a bonusový disk
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -1021,7 +1049,7 @@ CONFIG_KEYS = (
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
     "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
     "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
-    "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days"
+    "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check"
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
 CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets")
@@ -1056,6 +1084,13 @@ def sanitize_prep_settings():
         AppState.prep_add_1080p = "never"
     AppState.prep_auto_clean = bool(AppState.prep_auto_clean)
     AppState.prep_auto_clean_days = clamp_num(AppState.prep_auto_clean_days, 1, 365, 7, as_int=True)
+    AppState.prep_short_s = clamp_num(AppState.prep_short_s, 10, 1200, 120, as_int=True)
+    bp = str(AppState.prep_bonus_preset or "digital")
+    if bp not in ("digital", "film") and not re.match(r"^(hbc|hb|user):.{1,190}$", bp):
+        bp = "digital"
+    AppState.prep_bonus_preset = bp
+    if AppState.prep_bonus_check not in ("off", "all"):
+        AppState.prep_bonus_check = "off"
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
 config_file_lock = threading.Lock()
