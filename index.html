@@ -1849,6 +1849,16 @@ Core UI Architecture:
                 <div :class="allWorkersEnabled ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw-lg"><div :class="allWorkersEnabled ? 'translate-x-6' : 'translate-x-0'" class="hb-sw-lg-knob"></div></div>
                 <span class="font-bold" :class="allWorkersEnabled ? 'text-emerald-400' : 'text-amber-300'">{{ enabledWorkersCount }}/{{ state.workers.length }}</span>
               </button>
+              <!-- servisní úlohy (2.16.0-dev.6): Pomáhat s přípravou úloh pro všechny workery -->
+              <label class="block" :title="t('wrk_svc_tip')">
+                <span class="block font-semibold text-slate-200 mb-1">{{ t('wrk_svc_help') }}</span>
+                <select name="bulk_svc_help" :aria-label="t('aria_bulk_svc_help')" :value="allWorkersSvcHelp" @change="$event.target.value && bulkUpdateWorkers({ svc_help: $event.target.value }, 'OK')" class="w-full min-w-0 hb-field font-bold" data-bulk-svc-help>
+                  <option value="" disabled>{{ t('wrk_svc_help_mixed') }}</option>
+                  <option value="busy">{{ t('wrk_svc_help_busy') }}</option>
+                  <option value="idle">{{ t('wrk_svc_help_idle') }}</option>
+                  <option value="off">{{ t('wrk_svc_help_off') }}</option>
+                </select>
+              </label>
             </div>
 
             <div class="hb-well p-3.5 flex flex-col justify-between gap-2">
@@ -2031,6 +2041,21 @@ Core UI Architecture:
                   <div :class="w.prioritize_4k ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="w.prioritize_4k ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
                   <span class="font-semibold text-slate-200">{{ t('wrk_prio_4k_chk') }}</span>
                 </button>
+              </div>
+              <!-- servisní úlohy (2.16.0-dev.6): sken Nových úloh na tomto workeru -->
+              <div class="flex flex-wrap items-end gap-x-3 gap-y-2" data-wrk-svc>
+                <div class="w-48"><label class="block text-slate-400 mb-1 font-semibold cursor-help" :title="t('wrk_svc_tip')">{{ t('wrk_svc_help') }}</label>
+                  <select :name="'svc_' + w.worker_name" :aria-label="t('aria_svc_help_for', w.worker_name)" v-model="w.svc_help" @change="saveWorkerPolicy(w)" class="w-full hb-field" data-wrk-svc-help>
+                    <option value="busy">{{ t('wrk_svc_help_busy') }}</option>
+                    <option value="idle">{{ t('wrk_svc_help_idle') }}</option>
+                    <option value="off">{{ t('wrk_svc_help_off') }}</option>
+                  </select>
+                </div>
+                <button type="button" role="switch" :aria-checked="Boolean(w.svc_paused)" @click="w.svc_paused = !w.svc_paused; saveWorkerPolicy(w)" :disabled="w.svc_help === 'off'" :title="t('wrk_svc_paused_tip')" class="flex items-center gap-2 cursor-pointer h-[34px] disabled:opacity-40 disabled:cursor-not-allowed" data-wrk-svc-paused>
+                  <div :class="w.svc_paused ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="w.svc_paused ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
+                  <span class="font-semibold text-slate-200">{{ t('wrk_svc_paused') }}</span>
+                </button>
+                <span v-if="workerSvcText(w)" class="text-[11px] h-[34px] flex items-center" :class="(w.svc || {}).ok || (w.svc || {}).task ? 'text-emerald-300' : 'text-slate-400'" data-wrk-svc-state>{{ workerSvcText(w) }}</span>
               </div>
               <!-- CUSTOM: výběr jader rovnou tady (dřív v Nastavení workeru, vidět i bez CUSTOM) -->
               <div v-if="w.power_mode === 'CUSTOM'" class="border-t border-slate-800 pt-2.5 space-y-2">
@@ -2890,6 +2915,19 @@ Core UI Architecture:
               </select>
             </div>
 
+            <!-- kde skenovat (servisní úlohy, 2.16.0-dev.6) -->
+            <div class="flex flex-col sm:flex-row sm:items-center gap-2 justify-between" data-set-prep-where>
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('set_prep_where_title') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('set_prep_where_desc') }}</div>
+              </div>
+              <select name="set_prep_where" :aria-label="t('set_prep_where_title')" :value="state.settings.prep_scan_where || 'auto'" @change="setPrepSetting('prep_scan_where', $event.target.value)" class="hb-field font-bold sm:w-72" data-set-prep-where-sel>
+                <option value="auto">{{ t('set_prep_where_auto') }}</option>
+                <option value="manager">{{ t('set_prep_where_manager') }}</option>
+                <option value="workers">{{ t('set_prep_where_workers') }}</option>
+              </select>
+            </div>
+
             <!-- pravidla stop -->
             <div class="pt-4 border-t border-slate-800 space-y-3" data-set-prep-rules>
               <div>
@@ -3024,11 +3062,28 @@ Core UI Architecture:
                 <input type="text" name="set_prep_naming_template" :aria-label="t('set_prep_naming_tpl')" :value="prepNaming.template" @change="setPrepNaming('template', $event.target.value)" spellcheck="false" class="w-full hb-field font-mono" data-set-prep-naming-tpl>
                 <div class="text-[11px] text-slate-400 mt-1">{{ t('set_prep_naming_tokens') }}</div>
               </div>
+              <!-- složka filmu (2.16.0-dev.6, bod 8.36) -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1" data-set-prep-folder>
+                <label class="block">
+                  <span class="text-xs font-bold text-slate-200">{{ t('set_prep_folder_title') }}</span>
+                  <select name="set_prep_film_folder" :value="state.settings.prep_film_folder || 'bonus'" @change="setPrepFolder('prep_film_folder', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-folder-sel>
+                    <option value="bonus">{{ t('set_prep_folder_bonus') }}</option>
+                    <option value="always">{{ t('set_prep_folder_always') }}</option>
+                  </select>
+                  <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_folder_desc') }}</span>
+                </label>
+                <label class="block">
+                  <span class="text-xs font-bold text-slate-200">{{ t('set_prep_folder_tpl') }}</span>
+                  <input type="text" name="set_prep_folder_tpl" :value="state.settings.prep_folder_tpl || '{title} ({year})'" @change="setPrepFolder('prep_folder_tpl', $event.target.value)" spellcheck="false" class="w-full hb-field font-mono mt-1" data-set-prep-folder-tpl>
+                  <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_folder_tpl_desc') }}</span>
+                </label>
+              </div>
               <div class="hb-well p-2.5 space-y-1 text-[11px] font-mono" data-set-prep-naming-preview>
                 <div class="text-slate-500 font-sans font-bold">{{ t('set_prep_naming_preview') }}</div>
                 <div v-for="(x, i) in prepNamingPreview" :key="'nprev' + i" class="break-all">
-                  <span class="text-slate-500">{{ x.src }}</span> → <span class="text-emerald-300">{{ x.out }}</span>
+                  <span class="text-slate-500">{{ x.src }}</span> → <span v-if="x.folder && state.settings.prep_film_folder === 'always'" class="text-amber-300">{{ x.folder }}/</span><span class="text-emerald-300">{{ x.out }}</span>
                   <span class="text-slate-500"> · 1080p: </span><span class="text-sky-300">{{ x.out_1080p }}</span>
+                  <div v-if="x.folder && state.settings.prep_film_folder !== 'always'" class="text-slate-500 font-sans">{{ t('set_prep_folder_preview_bonus', x.folder) }}</div>
                 </div>
                 <div v-if="!prepNamingPreview.length" class="text-slate-500">…</div>
               </div>
@@ -5866,7 +5921,7 @@ Core UI Architecture:
           <div v-if="prepDetail.confirm && prepDetail.confirm.startsWith('bonus:')" class="text-[11px] font-bold text-amber-300">{{ t('prep_tl_confirm') }}</div>
           <div v-if="prepTlist.bonus_of && prepTlist.bonus_film_missing" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg">⚠ {{ t('prep_tl_bonus_missing') }}</div>
           <div v-else-if="prepTlist.bonus_of" class="text-[11px] text-violet-300">{{ t('prep_tl_bonus_of', prepTlFilmName(prepTlist.bonus_of), prepTlist.folder) }}</div>
-          <div v-else-if="prepTlist.has_bonuses" class="text-[11px] text-violet-300" data-prep-tl-folder>{{ t('prep_tl_folder', prepTlist.folder) }}</div>
+          <div v-else-if="prepTlist.has_bonuses || prepTlist.folder_on" class="text-[11px] text-violet-300" data-prep-tl-folder>{{ t('prep_tl_folder', prepTlist.folder) }}</div>
 
           <!-- víc verzí filmu -->
           <div v-if="prepTlist.versions.length >= 2 && !prepTlist.cuts_ok && !prepTlist.bonus_of" class="bg-amber-950/50 border border-amber-600/80 text-amber-100 px-3 py-2.5 rounded-lg space-y-2" data-prep-tl-versions>

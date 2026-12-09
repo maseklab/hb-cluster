@@ -113,6 +113,10 @@ class WorkerPolicy(Base):
     custom_cores = Column(String, default="")
     gpu_slots = Column(Integer, default=1)   # úlohy na grafice zároveň na každé grafice (2.14), 0 = grafiku nebere
     gpu_slots_dev = Column(String, nullable=True)   # 2.14: sloty po výrobcích grafiky, JSON {"nvidia": 1, "intel": 2}; chybí = gpu_slots
+    # Servisní úlohy (2.16.0-dev.6, sken Nových úloh na workeru): „Pomáhat s přípravou úloh“ busy = i během převodu
+    # (výchozí), idle = jen když nepřevádí, off = ne; svc_paused = i když má worker vypnutý příjem / NIGHT mimo 22–6
+    svc_help = Column(String, default="busy")
+    svc_paused = Column(Boolean, default=False)
 
 
 class WorkerInfo(Base):

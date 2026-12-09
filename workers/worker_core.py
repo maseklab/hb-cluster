@@ -3448,7 +3448,7 @@ def detect_cpu_topology(force_refresh: bool = False) -> dict:
 def apply_eco_affinity_to_process_tree(root_pid: int, enable_eco=False, initial_allowed_cpus: list = None, hybrid_info: dict = None, custom_cores: list = None):
     """
     Nastaví CPU afinitu a prioritu stromu procesů podle režimu:
-      - FULL (enable_eco=False nebo 'FULL'): 100% vláken, PRIORITA BELOW_NORMAL / nice 0.
+      - FULL (enable_eco=False nebo 'FULL'): 100% vláken, PRIORITA BELOW_NORMAL / nice 1 (od 2.16.0-dev.6, dřív 0).
       - ECO (enable_eco=True nebo 'ECO'): cores - 2 vláken, PRIORITA BELOW_NORMAL / nice 10 (BEZ Windows EcoQoS!).
       - NIGHT / HYBRID_ECO: pouze E-cores (pokud jsou dostupná, jinak polovina / cores-2 jader), priorita IDLE / nice 15.
       - CUSTOM: přesně vybraná vlákna z custom_cores, PRIORITA BELOW_NORMAL / nice 5.
@@ -3560,8 +3560,11 @@ def apply_eco_affinity_to_process_tree(root_pid: int, enable_eco=False, initial_
             target_cpus = set(base_cpus[:-2] if len(base_cpus) >= 4 else base_cpus)
             prio_val = 10
         else:
+            # FULL: nice 1 (2.16.0-dev.6) – servisní úloha (sken Nových úloh, nice 0) tak dostane krátce přednost; když
+            # na stroji nic jiného neběží, rychlost převodu se nezmění. Snížit převodu prioritu jen na dobu skenu nejde:
+            # kontejner Dockeru ji bez CAP_SYS_NICE nesmí vrátit zpět.
             target_cpus = set(base_cpus)
-            prio_val = 0
+            prio_val = 1
         for cpid in all_pids:
             try:
                 os.setpriority(os.PRIO_PROCESS, int(cpid), prio_val)
@@ -4102,7 +4105,7 @@ def cleanup_orphaned_job_temp_dirs(local_temp_dir: str, active_ids, held_ids, up
         now_t = time.time()
 
         for item in os.listdir(local_temp_dir):
-            if item == HB_TEMP_MARKER:
+            if item == HB_TEMP_MARKER or svc_dir_is_live(item):     # složka běžící servisní úlohy (2.16.0-dev.6)
                 continue
             ip = os.path.join(local_temp_dir, item)
             if item == SHARED_SOURCE_DIRNAME and os.path.isdir(ip) and not os.path.islink(ip):
@@ -10324,3 +10327,479 @@ def hb_child_pids() -> set:
         return {p.pid for p in psutil.Process(os.getpid()).children(recursive=True)}
     except Exception:
         return set()
+
+
+# ==============================================================================
+# SERVISNÍ ÚLOHY (2.16.0-dev.6) – sken HandBrake pro záložku Nové úlohy místo Manageru
+# ==============================================================================
+# Worker se na úlohy ptá sám (GET /api/jobs/svc/next) zvláštním vláknem – starší worker tenhle dotaz nezná, takže
+# servisní úlohu nikdy nedostane. Manager rozhoduje, kdo úlohu dostane (volby workeru, volný / převádějící worker,
+# verze HandBrake), worker hlásí průběh nejvýš po 5 s (jinak úlohu Manager po 20 s vrátí) a pošle výsledek.
+# Sken běží s vyšší prioritou než převody (Windows: normální proti „pod normálem“ / „nečinné“; Linux: nice 0 proti
+# 1–15) na stejných jádrech jako převody v aktuálním režimu výkonu. Převody se nikdy nepřeruší ani nepozastaví.
+# Kód je celý tady a ve worker.pyw / worker_linux.py: starší Windows worker si při aktualizaci stáhne jen pevné
+# soubory programu (OTA_FILES_WINDOWS) – nový modul by nová verze neměla.
+SVC_PROTO = 1
+SVC_KINDS = ("scan", "bd_title")
+SVC_DIR_PREFIX = "svc_"
+SVC_SCAN_TIMEOUT_S = 1800
+SVC_PROGRESS_S = 5.0
+SVC_MAX_ARGS_TITLE = 100000
+_svc_live_dirs = set()
+_svc_live_lock = threading.Lock()
+
+
+def svc_dir_is_live(name: str) -> bool:
+    """Složka běžící servisní úlohy v Temp – úklid Temp ji nesmí smazat."""
+    with _svc_live_lock:
+        return str(name or "") in _svc_live_dirs
+
+
+def svc_safe_rel(rel) -> str:
+    """Cesta zdroje vůči Inputs od Manageru: jen relativní, bez „..“, disků a řídicích znaků → části spojené „/“, jinak ""."""
+    s = str(rel or "").replace("\\", "/")
+    if not s or len(s) > 4000 or "\x00" in s or s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+        return ""
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." or any(ord(c) < 32 for c in p) for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def svc_resolve_source(inputs_root: str, rel: str) -> str:
+    """Zdroj servisní úlohy na tomto workeru (Inputs + relativní cesta). Neexistuje / vede ven → ""."""
+    r = svc_safe_rel(rel)
+    if not r or not inputs_root or not os.path.isdir(inputs_root):
+        return ""
+    root = os.path.normpath(inputs_root)
+    p = os.path.normpath(os.path.join(root, *r.split("/")))
+    try:
+        if os.path.commonpath([os.path.normcase(root), os.path.normcase(p)]) != os.path.normcase(root):
+            return ""
+    except ValueError:
+        return ""
+    return p if os.path.exists(p) else ""
+
+
+def power_mode_cpus(mode: str, base_cpus=None, hybrid_info: dict = None, custom_cores=None) -> list:
+    """Jádra, na kterých v daném režimu výkonu běží převody (apply_eco_affinity_to_process_tree) – servisní úloha
+    používá stejná, takže v ECO / NIGHT / vlastním výběru nechá uživateli stejná jádra volná jako převody."""
+    base = sorted(int(c) for c in (base_cpus or range(os.cpu_count() or 1)))
+    if not base:
+        return []
+    m = str(mode or "FULL").strip().upper()
+    hyb = hybrid_info if isinstance(hybrid_info, dict) else {}
+    e_cpus = [int(c) for c in (hyb.get("e_core_indices") or [])] if hyb.get("is_hybrid") else []
+    if m == "CUSTOM":
+        cust = [c for c in normalize_custom_cores(custom_cores, len(base) if base else (os.cpu_count() or 1)) if c in base]
+        return cust or base
+    if m in ("HYBRID_ECO", "NIGHT") and e_cpus:
+        return [c for c in e_cpus if c in base] or base
+    if m == "NIGHT":
+        n = max(1, len(base) // 2) if len(base) >= 4 else max(1, len(base) - 1)
+        return base[:n]
+    if m == "ECO":
+        return base[:-2] if len(base) >= 4 else base
+    return base
+
+
+def svc_popen_kwargs() -> dict:
+    """Spuštění skenu: vlastní skupina procesů (ukončí se celý strom), na Windows bez okna a s normální prioritou
+    (převody běží pod normálem / nečinně), na Linuxu nice 0 (převody 1–15). Jádra nastaví svc_apply_affinity."""
+    kw = {"stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000 | 0x00000020 | 0x00000200   # NO_WINDOW | NORMAL_PRIORITY | NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    return kw
+
+
+def svc_apply_affinity(pid: int, cpus=None):
+    """Jádra pro sken a jeho potomky (HandBrakeCLI zabalený staticx běží jako potomek spouštěče). Priorita se nemění."""
+    cs = sorted({int(c) for c in (cpus or [])})
+    if not pid or not cs:
+        return
+    if os.name == "nt":
+        try:
+            import psutil  # noqa: WPS433
+            psutil.Process(int(pid)).cpu_affinity(cs)
+        except Exception:
+            pass
+        return
+    if not hasattr(os, "sched_setaffinity"):
+        return
+    for cpid in get_process_tree_pids(int(pid)) or [int(pid)]:
+        try:
+            os.sched_setaffinity(int(cpid), set(cs))
+        except Exception:
+            pass
+        task_dir = f"/proc/{cpid}/task"
+        try:
+            for tid_s in os.listdir(task_dir):
+                if tid_s.isdigit():
+                    try:
+                        os.sched_setaffinity(int(tid_s), set(cs))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+
+def _svc_error_line(tail: str) -> str:
+    lines = [ln.strip() for ln in (tail or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if re.search(r"error|invalid|no title|not found|failed|unrecognized", ln, re.I):
+            return re.sub(r"^\[\d\d:\d\d:\d\d\]\s*", "", ln)[:300]
+    return (re.sub(r"^\[\d\d:\d\d:\d\d\]\s*", "", lines[-1])[:300]) if lines else ""
+
+
+def _svc_json_after(text: str, marker: str):
+    i = text.rfind(marker)
+    if i < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[i + len(marker):].lstrip())
+        return obj
+    except ValueError:
+        return None
+
+
+def svc_hb_scan(hb_bin: str, src: str, title: int, previews: int, min_duration: int, work_dir: str,
+                should_stop=None, on_frac=None, cpus=None, timeout: float = SVC_SCAN_TIMEOUT_S) -> dict:
+    """HandBrakeCLI --scan --json (stejný příkaz jako sken na Manageru, prep.run_hb_scan).
+    Vrátí {"ok", "titles", "main_feature", "rc", "err", "ms", "cancelled"}."""
+    res = {"ok": False, "titles": [], "main_feature": 0, "rc": -1, "err": "", "ms": 0, "cancelled": False}
+    if not hb_bin or not os.path.isfile(hb_bin):
+        res["err"] = "hb_missing"
+        return res
+    os.makedirs(work_dir, exist_ok=True)
+    cmd = [hb_bin, "-i", src, "--scan", "--json", "-t", str(int(title)), "--previews", f"{int(previews)}:0",
+           "--min-duration", str(int(min_duration))]
+    log_path = os.path.join(work_dir, f"scan-{int(time.time() * 1000)}.log")
+    t0 = time.monotonic()
+    out_chunks = []
+    stop_flag = [False]
+    with open(log_path, "wb") as lf:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf, **svc_popen_kwargs())
+    svc_apply_affinity(p.pid, cpus)
+    done = threading.Event()
+
+    def _watch():
+        n = 0
+        while not done.wait(0.5):
+            n += 1
+            if n in (1, 4):                                   # potomek spouštěče staticx vzniká až po startu
+                svc_apply_affinity(p.pid, cpus)
+            if (should_stop is not None and should_stop()) or time.monotonic() - t0 > timeout:
+                stop_flag[0] = True
+                kill_process_tree(p, wait_s=3.0)
+                return
+    threading.Thread(target=_watch, name="svc-scan-watch", daemon=True).start()
+    buf, depth = None, 0
+    try:
+        for raw in p.stdout:
+            line = raw.decode("utf-8", "replace")
+            out_chunks.append(line)
+            if buf is None and line.startswith("Progress:"):
+                buf = [line[len("Progress:"):]]
+                depth = line.count("{") - line.count("}")
+            elif buf is not None:
+                buf.append(line)
+                depth += line.count("{") - line.count("}")
+            else:
+                continue
+            if depth <= 0 and buf is not None:
+                txt = "".join(buf)
+                buf = None
+                if on_frac is not None:
+                    try:
+                        sc = (json.loads(txt) or {}).get("Scanning") or {}
+                        on_frac(float(sc.get("Progress") or 0.0))
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+        p.wait(timeout=30)
+    except Exception:
+        kill_process_tree(p, wait_s=2.0)
+    finally:
+        done.set()
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+    res["rc"] = p.returncode if p.returncode is not None else -1
+    res["ms"] = int((time.monotonic() - t0) * 1000)
+    tail = ""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            sz = f.tell()
+            f.seek(max(0, sz - 4000))
+            tail = f.read().decode("utf-8", "replace")
+        os.remove(log_path)
+    except OSError:
+        pass
+    ts = _svc_json_after("".join(out_chunks), "JSON Title Set:")
+    res["titles"] = (ts or {}).get("TitleList") or []
+    res["main_feature"] = int((ts or {}).get("MainFeature") or 0)
+    res["cancelled"] = bool(stop_flag[0])
+    res["ok"] = ts is not None and not stop_flag[0]
+    res["err"] = _svc_error_line(tail)
+    return res
+
+
+def svc_scan_bd_title(hb_bin: str, src: str, title: int, playlist: int, previews: int, list_previews: int,
+                      work_dir: str, should_stop=None, on_frac=None, cpus=None) -> dict:
+    """Titul Blu-ray s ověřením playlistu – stejné kroky jako prep._scan_bd_title na Manageru: sken titulu; když
+    HandBrake pod tím číslem vypíše jiný playlist, jednou přečísluje rychlým skenem celého disku a naskenuje titul
+    pod správným číslem. → {"title": JSON titulu nebo None, "hb": číslo, "numbering": {playlist: číslo} nebo None,
+    "runs": [...], "cancelled"}."""
+    runs = []
+    numbering = None
+    n = int(title or 0)
+    pl = int(playlist)
+    stopped = lambda: bool(should_stop is not None and should_stop())  # noqa: E731
+    for attempt in range(2):
+        if not n or stopped():
+            break
+        r = svc_hb_scan(hb_bin, src, n, previews, 0, work_dir, should_stop, on_frac, cpus)
+        runs.append({"t": n, "ms": r["ms"], "rc": r["rc"]})
+        tj = r["titles"][0] if r["titles"] else None
+        if tj is not None and int(tj.get("Playlist", -1)) == pl:
+            return {"title": tj, "hb": n, "numbering": numbering, "runs": runs, "cancelled": False}
+        if attempt or stopped() or r.get("cancelled"):
+            break
+        rl = svc_hb_scan(hb_bin, src, 0, list_previews, 0, work_dir, should_stop, on_frac, cpus)
+        runs.append({"t": 0, "ms": rl["ms"], "rc": rl["rc"], "list": True})
+        if not rl["titles"]:
+            break
+        numbering = {str(int(x.get("Playlist", -1))): int(x.get("Index") or 0) for x in rl["titles"]}
+        n = int(numbering.get(str(pl)) or 0)
+    return {"title": None, "hb": n, "numbering": numbering, "runs": runs, "cancelled": stopped()}
+
+
+def svc_task_args_ok(task: dict) -> bool:
+    try:
+        a = task.get("args") or {}
+        if task.get("kind") not in SVC_KINDS or not svc_safe_rel(task.get("rel")):
+            return False
+        if not (0 <= int(a.get("title", 0)) <= SVC_MAX_ARGS_TITLE and 0 <= int(a.get("previews", 10)) <= 60):
+            return False
+        if task.get("kind") == "bd_title" and not (0 <= int(a.get("playlist", -1)) <= 99999):
+            return False
+        return True
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def svc_execute(task: dict, hb_bin: str, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None) -> dict:
+    """Provede servisní úlohu (bez komunikace s Managerem). Výsledek jde Manageru beze změny."""
+    a = task.get("args") or {}
+    if task.get("kind") == "bd_title":
+        return svc_scan_bd_title(hb_bin, src, int(a.get("title") or 0), int(a.get("playlist", -1)),
+                                 int(a.get("previews", 10)), int(a.get("list_previews", 2)), work_dir,
+                                 should_stop, on_frac, cpus)
+    return svc_hb_scan(hb_bin, src, int(a.get("title", 0)), int(a.get("previews", 10)), int(a.get("min_duration", 0)),
+                       work_dir, should_stop, on_frac, cpus)
+
+
+class ServiceTaskRunner:
+    """Vlákno servisních úloh workeru – společné pro Windows i Linux worker (2.16.0-dev.6).
+
+    state_fn() → dict: "ok" (worker běží a není uprostřed aktualizace), "busy" (převádí / kopíruje / drží hotový film),
+    "direct" (Inputs dostupné přímo, ne přes HTTP relay), "hb" (verze HandBrake), "night" (režim NIGHT mimo svůj čas),
+    "cpus" (jádra podle režimu výkonu), "hb_bin" (HandBrakeCLI), "inputs" (kořen Inputs), "version".
+    source_view_fn(cesta, pracovní složka) → cesta pro HandBrakeCLI (Linux: zrcadlo Blu-ray s velkými písmeny).
+    tools_acquire_fn(klíč) / tools_release_fn(klíč) – zamknou sadu nástrojů na dobu úlohy (jako převod)."""
+
+    def __init__(self, server_url_fn, worker_name_fn, state_fn, temp_dir_fn, log_fn=None, source_view_fn=None,
+                 tools_acquire_fn=None, tools_release_fn=None, on_reply_fn=None, api_fn=None):
+        self.server_url_fn = server_url_fn
+        self.worker_name_fn = worker_name_fn
+        self.state_fn = state_fn
+        self.temp_dir_fn = temp_dir_fn
+        self.log_fn = log_fn or (lambda m: None)
+        self.source_view_fn = source_view_fn
+        self.tools_acquire_fn = tools_acquire_fn
+        self.tools_release_fn = tools_release_fn
+        self.on_reply_fn = on_reply_fn
+        self.api_fn = api_fn or http_request
+        self.running = False
+        self.current = None            # id právě běžící úlohy
+        self.help = "busy"             # volba workeru podle poslední odpovědi Manageru (pro okno Windows workeru)
+        self.help_paused = False
+        self.pending_help = None       # změna volby z okna workeru, dokud ji Manager nepotvrdí
+        self.pending_help_paused = None
+        self._thread = None
+        self._wake = threading.Event()
+        self._no_endpoint_until = 0.0
+        self.done_count = 0
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self.running = True
+        self._thread = threading.Thread(target=self._loop, name="hb-service-tasks", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self.running = False
+        self._wake.set()
+
+    def wake(self):
+        self._wake.set()
+
+    def _loop(self):
+        poll_s = 3.0
+        while self.running:
+            self._wake.wait(poll_s)
+            self._wake.clear()
+            if not self.running:
+                return
+            try:
+                poll_s = self._poll_once()
+            except Exception:
+                poll_s = 10.0
+
+    def _poll_once(self) -> float:
+        if time.time() < self._no_endpoint_until:
+            return 30.0
+        st = self.state_fn() or {}
+        srv = str(self.server_url_fn() or "").rstrip("/")
+        if not st.get("ok") or not srv:
+            return 5.0
+        params = {"worker_name": self.worker_name_fn(), "version": st.get("version") or "", "proto": SVC_PROTO,
+                  "busy": "1" if st.get("busy") else "0", "direct": "1" if st.get("direct") else "0",
+                  "hb": st.get("hb") or "", "night": "1" if st.get("night") else "0", "kinds": ",".join(SVC_KINDS)}
+        if self.pending_help is not None:
+            params["help"] = self.pending_help
+        if self.pending_help_paused is not None:
+            params["help_paused"] = "1" if self.pending_help_paused else "0"
+        r = self.api_fn("GET", f"{srv}/api/jobs/svc/next", params=params, timeout=10, retries=1)
+        if r.status_code == 404:
+            self._no_endpoint_until = time.time() + 600      # starší Manager servisní úlohy nezná
+            return 30.0
+        if r.status_code != 200:
+            return 10.0
+        d = r.json() or {}
+        if self.on_reply_fn is not None:
+            try:
+                self.on_reply_fn(d)
+            except Exception:
+                pass
+        h = str(d.get("help") or "busy")
+        hp = bool(d.get("help_paused"))
+        if self.pending_help is not None and h == self.pending_help:
+            self.pending_help = None
+        if self.pending_help_paused is not None and hp == self.pending_help_paused:
+            self.pending_help_paused = None
+        self.help, self.help_paused = h, hp
+        task = d.get("task")
+        if isinstance(task, dict) and task.get("id"):
+            self._run(task, st, srv)
+            return 0.2                                       # hned se zeptat na další
+        try:
+            return max(1.0, min(60.0, float(d.get("poll_s") or 3)))
+        except (TypeError, ValueError):
+            return 3.0
+
+    def _post(self, srv, path, payload, timeout=10):
+        try:
+            return self.api_fn("POST", f"{srv}{path}", json=payload, timeout=timeout, retries=2)
+        except Exception:
+            return None
+
+    def _run(self, task: dict, st: dict, srv: str):
+        tid = int(task.get("id"))
+        wname = self.worker_name_fn()
+        if not svc_task_args_ok(task):
+            self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "error": "bad_task"})
+            return
+        src = svc_resolve_source(st.get("inputs") or "", task.get("rel"))
+        if not src:
+            self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "error": "no_access"})
+            return
+        tkey = f"svc-{tid}"
+        tools = {}
+        if self.tools_acquire_fn is not None:
+            try:
+                tools = self.tools_acquire_fn(tkey) or {}
+            except Exception:
+                tools = {}
+        hb_bin = tools.get("hbcli") or st.get("hb_bin") or ""
+        dname = f"{SVC_DIR_PREFIX}{tid}"
+        wdir = os.path.join(self.temp_dir_fn(), dname)
+        with _svc_live_lock:
+            _svc_live_dirs.add(dname)
+        self.current = tid
+        frac = [0.0]
+        cancel = [False]
+        yielded = [False]
+        hb_stop = threading.Event()
+        yield_on_busy = bool(task.get("yield_on_busy"))
+
+        def _heartbeat():
+            while not hb_stop.wait(SVC_PROGRESS_S):
+                r = self._post(srv, f"/api/jobs/svc/{tid}/progress", {"worker_name": wname, "frac": round(frac[0], 3)}, timeout=5)
+                try:
+                    if r is not None and r.status_code == 200 and (r.json() or {}).get("cancel"):
+                        cancel[0] = True
+                except Exception:
+                    pass
+
+        def _should_stop():
+            if cancel[0]:
+                return True
+            if not self.running:
+                yielded[0] = True
+                return True
+            try:
+                stt = self.state_fn() or {}
+            except Exception:
+                stt = {}
+            # aktualizace / ukončení workeru, nebo (volba „jen když nepřevádí“) začal převod → úlohu vrátit
+            if not stt.get("ok", True) or (yield_on_busy and stt.get("busy")):
+                yielded[0] = True
+                return True
+            return False
+
+        def _on_frac(v):
+            frac[0] = v
+
+        hb_thr = threading.Thread(target=_heartbeat, name="svc-heartbeat", daemon=True)
+        hb_thr.start()
+        t0 = time.monotonic()
+        try:
+            os.makedirs(wdir, exist_ok=True)
+            view = src
+            if self.source_view_fn is not None:
+                try:
+                    view = self.source_view_fn(src, wdir) or src
+                except Exception:
+                    view = src
+            data = svc_execute(task, hb_bin, view, wdir, _should_stop, _on_frac, st.get("cpus"))
+            hb_stop.set()
+            if cancel[0]:
+                pass                                          # Manager úlohu zrušil / vrátil – nic neposílat
+            elif yielded[0]:
+                self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "returned": True,
+                                                                "error": "yield"})
+            else:
+                self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": True, "data": data},
+                           timeout=30)
+                self.done_count += 1
+                sec = f"{time.monotonic() - t0:.1f}"
+                self.log_fn(T('w_svc_done', task.get("rel") or "?", sec.replace(".", ",") if WORKER_LANG == "cs" else sec))
+        except Exception as e:
+            hb_stop.set()
+            self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "error": str(e)[:200]})
+        finally:
+            hb_stop.set()
+            self.current = None
+            if self.tools_release_fn is not None:
+                try:
+                    self.tools_release_fn(tkey)
+                except Exception:
+                    pass
+            shutil.rmtree(wdir, ignore_errors=True)          # jen naše složka v Temp (zrcadlo = odkazy, zdroj se nemění)
+            with _svc_live_lock:
+                _svc_live_dirs.discard(dname)

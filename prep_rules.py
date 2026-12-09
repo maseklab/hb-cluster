@@ -437,6 +437,36 @@ def film_folder(naming: dict, fields: dict, fallback: str) -> str:
     return safe_part(render_name(naming, f, fallback))
 
 
+# ------------------------------------------------------------------------------ název složky filmu (2.16.0-dev.6, bod 8.36)
+# Vlastní šablona složky, zvlášť od šablony názvu souboru: Nastavení → Nové úlohy „Název složky filmu“. Výchozí
+# „{title} ({year})“ (Plex, Jellyfin, Emby i Kodi čekají „Název (Rok)“). Značky {title} a {year}, volitelné části <…>;
+# bez rozpoznaného názvu filmu podle zdroje. Výhledově český název z databáze filmů (zadání oddíl 5 „Později“).
+FOLDER_TOKENS = ("title", "year")
+DEFAULT_FOLDER_TPL = "{title} ({year})"
+
+
+def sanitize_folder_template(t) -> str:
+    """Šablona názvu složky – musí obsahovat {title} (jinak by všechny filmy šly do jedné složky), nejvýš 200 znaků."""
+    t = re.sub(r"[\x00-\x1f]", "", str(t or "")).strip()
+    if not t or len(t) > 200 or "{title}" not in t:
+        return DEFAULT_FOLDER_TPL
+    return t
+
+
+def folder_name(tpl: str, fields: dict, fallback: str) -> str:
+    """Název složky filmu podle šablony složky (jedna část cesty platná i na Windows)."""
+    tpl = sanitize_folder_template(tpl)
+    f = {"title": str((fields or {}).get("title") or ""), "year": (fields or {}).get("year") or ""}
+    if not f["title"].strip():
+        return safe_part(clean_file_stem(fallback))
+    if not f["year"]:                         # bez roku i bez závorek kolem něj: „Název ({year})“, „Název [{year}]“
+        tpl = re.sub(r"\s*(?:\(\{year\}\)|\[\{year\}\]|\{year\})", "", tpl)
+    vals = {k: "" for k in TOKENS}
+    vals.update({k: ("" if v is None else str(v)) for k, v in f.items()})
+    out = re.sub(r"\{[a-z_]+\}", "", _fill(tpl, vals))
+    return safe_part(clean_file_stem(out)) or safe_part(clean_file_stem(fallback))
+
+
 def resolution_label(w: int, h: int) -> str:
     w, h = int(w or 0), int(h or 0)
     if w >= 3200 or h >= 1800:

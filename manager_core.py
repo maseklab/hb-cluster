@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.5"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -461,6 +461,12 @@ class AppState:
     prep_bonus_preset = "digital"  # preset bonusů: digital (1080p / 4K Digital podle rozlišení), film (jako film), klíč presetu
     prep_bonus_check = "off"       # bonusy na disku s filmem: off = nezaškrtnuté, all = zaškrtnout (kromě trailerů a skrytých)
     prep_series_presets = {}       # {klíč seriálu: {"*": preset, "1": preset …}} – preset pro seriál a série
+    # 2.16.0-dev.6: kde skenovat (servisní úlohy – service_tasks.py): auto = volný worker, jinak Manager / manager / workers
+    prep_scan_where = "auto"
+    # 2.16.0-dev.6 (bod 8.36): složka filmu – bonus = jen film s bonusy (jako dev.5) / always = každý film; název složky
+    # vlastní šablonou (zvlášť od šablony názvu souboru – výhledově český název z databáze filmů)
+    prep_film_folder = "bonus"
+    prep_folder_tpl = "{title} ({year})"
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -806,6 +812,8 @@ DB_MIGRATION_COLS = [
     ("jobs", "eta_feat", "VARCHAR"),
     ("prep_sources", "missing_since", "FLOAT DEFAULT 0"),   # 2.16.0-dev.4 (tabulka z 2.16.0-dev.1)
     ("prep_sources", "titles_sel", "VARCHAR DEFAULT ''"),   # 2.16.0-dev.5 – výběr titulů disku a bonusový disk
+    ("worker_policies", "svc_help", "VARCHAR DEFAULT 'busy'"),   # 2.16.0-dev.6 – servisní úlohy (Pomáhat s přípravou úloh)
+    ("worker_policies", "svc_paused", "BOOLEAN DEFAULT 0"),      # 2.16.0-dev.6 – i při pozastavení
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -1049,7 +1057,8 @@ CONFIG_KEYS = (
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
     "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
     "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
-    "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check"
+    "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check",
+    "prep_scan_where", "prep_film_folder", "prep_folder_tpl"
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
 CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets")
@@ -1091,6 +1100,11 @@ def sanitize_prep_settings():
     AppState.prep_bonus_preset = bp
     if AppState.prep_bonus_check not in ("off", "all"):
         AppState.prep_bonus_check = "off"
+    if AppState.prep_scan_where not in ("auto", "manager", "workers"):
+        AppState.prep_scan_where = "auto"
+    if AppState.prep_film_folder not in ("bonus", "always"):
+        AppState.prep_film_folder = "bonus"
+    AppState.prep_folder_tpl = _pr.sanitize_folder_template(AppState.prep_folder_tpl)
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
 config_file_lock = threading.Lock()
@@ -1195,6 +1209,8 @@ def save_manager_config(db_session=None):
                         "use_local_temp": bool(p.use_local_temp),
                         "gpu_slots": worker_gpu_slots(p),
                         "gpu_slots_dev": parse_gpu_slots_dev(getattr(p, "gpu_slots_dev", None)),
+                        "svc_help": worker_svc_help(p),
+                        "svc_paused": bool(getattr(p, "svc_paused", False)),
                     }
             AppState.worker_policies_backup = wp_snap
         except Exception:
@@ -5802,6 +5818,8 @@ def restore_worker_policies_from_backup(db_session):
                 custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
                 gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
                 gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
+                svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
+                svc_paused=bool(b_cfg.get("svc_paused", False)),
             )
             db_session.add(pol)
         else:
@@ -5810,6 +5828,20 @@ def restore_worker_policies_from_backup(db_session):
             if "custom_cores" in b_cfg and not getattr(pol, "custom_cores", ""):
                 pol.custom_cores = serialize_custom_cores_list(b_cfg.get("custom_cores"))
     db_session.flush()
+
+
+SVC_HELP_MODES = ("busy", "idle", "off")
+
+
+def sanitize_svc_help(v) -> str:
+    """Volba workeru „Pomáhat s přípravou úloh“ (2.16.0-dev.6): busy = i během převodu (výchozí), idle = jen když
+    nepřevádí, off = ne."""
+    v = str(v or "").strip().lower()
+    return v if v in SVC_HELP_MODES else "busy"
+
+
+def worker_svc_help(pol) -> str:
+    return sanitize_svc_help(getattr(pol, "svc_help", None) if pol is not None else None)
 
 
 def get_or_create_worker_policy(db_session, w_name: str):
@@ -5832,6 +5864,8 @@ def get_or_create_worker_policy(db_session, w_name: str):
             custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
             gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
             gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
+            svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
+            svc_paused=bool(b_cfg.get("svc_paused", False)),
         )
         try:
             db_session.add(pol)

@@ -677,6 +677,8 @@ def perform_graceful_shutdown():
         log(wc.T('w_received_sigterm_sigint_signal'))
     except Exception:
         pass
+    if svc_runner is not None:
+        svc_runner.stop()                    # běžící servisní sken se ukončí (Manager úlohu vrátí)
     with jobs_lock:
         snap = list(active_jobs.values())
     for jd in snap:
@@ -3171,6 +3173,39 @@ def write_ready_marker():
         pass
 
 
+# ------------------------------------------------------------------------------ servisní úlohy (2.16.0-dev.6)
+svc_runner = None
+
+
+def svc_state() -> dict:
+    """Stav workeru pro servisní úlohy (worker_core.ServiceTaskRunner): sken Nových úloh místo Manageru."""
+    with jobs_lock:
+        busy = bool(active_jobs)
+    with held_lock:
+        busy = busy or uploading_held_job_id is not None
+    hyb = wc.detect_cpu_topology()
+    eff = resolve_linux_power_mode(current_power_mode, hyb)
+    night = str(current_power_mode or "").upper() == "NIGHT" and eff != "FULL"
+    direct = bool(handshake_status.get("verified") and handshake_status.get("inputs_ok")) and not is_http_relay_active()
+    return {"ok": bool(is_running and not _updating_or_restarting and MANAGER_URL), "busy": busy, "direct": direct,
+            "hb": str(cached_diagnostics.get("hb_version") or ""), "night": night,
+            "cpus": wc.power_mode_cpus(eff, INITIAL_ALLOWED_CPUS, hyb, current_custom_cores),
+            "hb_bin": HANDBRAKE_CLI, "inputs": get_linux_inputs_dir(), "version": CURRENT_VERSION}
+
+
+def start_service_tasks():
+    global svc_runner
+    try:
+        svc_runner = wc.ServiceTaskRunner(
+            lambda: MANAGER_URL, lambda: WORKER_NAME, svc_state, lambda: LOCAL_TEMP_DIR, log_fn=log,
+            source_view_fn=hb_source_view,
+            tools_acquire_fn=lambda k: (TOOLS.acquire(k, _tool_globals), TOOLS.job_paths(k, _tool_globals))[1],
+            tools_release_fn=TOOLS.release, api_fn=api_request)
+        svc_runner.start()
+    except Exception as e:
+        log(f"[SVC] {e}")
+
+
 def worker_loop():
     global is_running, force_update_check, manager_reachable, last_udp_discovery_ts, update_blocked_until, update_block_reason
     global update_attempt_clear_at
@@ -3219,6 +3254,14 @@ def worker_loop():
             try:
                 rv = api_request("GET", f"{MANAGER_URL}/api/update/version", timeout=5)
                 if rv.status_code == 200:
+                    if not manager_reachable:
+                        # Spojení obnovené i během čekání na aktualizaci (bod 8.36) – dřív to zapsal jen dotaz na
+                        # další úlohu, který worker čekající na konec převodu nevolá, takže v logu „obnoveno“ chybělo;
+                        # totéž co po obnovení spojení dotazem na úlohu (překlady, ověření úložiště)
+                        manager_reachable = True
+                        wc.sync_locales_from_manager(MANAGER_URL)
+                        log(wc.T('w_connection_hb_cluster_manager', MANAGER_URL))
+                        perform_storage_handshake(force_log=False)
                     vd = rv.json()
                     if vd.get("ui_lang"):
                         sync_worker_lang(vd.get("ui_lang"))
@@ -3442,6 +3485,7 @@ if __name__ == "__main__":
     t_hb.start()
     t_up = threading.Thread(target=held_jobs_upload_loop, daemon=True)
     t_up.start()
+    start_service_tasks()
     try:
         worker_loop()
     finally:

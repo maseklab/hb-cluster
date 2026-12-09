@@ -3581,6 +3581,7 @@ class HandBrakeWorkerApp:
         threading.Thread(target=self.power_manager_loop, daemon=True).start()
         threading.Thread(target=self.held_jobs_upload_loop, daemon=True).start()
         threading.Thread(target=self.worker_loop, daemon=True).start()
+        self.start_service_tasks()
         self.gpu_probe.start()
         self.gpu_load.start()
 
@@ -4047,8 +4048,24 @@ class HandBrakeWorkerApp:
         self._cpu_core_buttons = {}
         self._build_custom_cpu_core_buttons()
 
+        # Servisní úlohy (2.16.0-dev.6): sken Nových úloh pro Manager – volba jde nastavit i z Manageru (karta workeru)
+        drawer_svc = ttk.Frame(self.settings_drawer, style="Card.TFrame")
+        drawer_svc.grid(row=8, column=0, columnspan=5, sticky=tk.EW, pady=(4, 2))
+        self.lbl_svc_help = ttk.Label(drawer_svc, text=wc.T('wrk_svc_help') + ":", style="Card.TLabel")
+        self.lbl_svc_help.pack(side=tk.LEFT, padx=(0, 10))
+        self.svc_help_var = tk.StringVar(value=str(self.config.get("svc_help") or "busy"))
+        self.rb_svc_busy = ttk.Radiobutton(drawer_svc, text=wc.T('wrk_svc_help_busy'), value="busy", variable=self.svc_help_var, command=self.on_svc_help_changed)
+        self.rb_svc_busy.pack(side=tk.LEFT, padx=(0, 14))
+        self.rb_svc_idle = ttk.Radiobutton(drawer_svc, text=wc.T('wrk_svc_help_idle'), value="idle", variable=self.svc_help_var, command=self.on_svc_help_changed)
+        self.rb_svc_idle.pack(side=tk.LEFT, padx=(0, 14))
+        self.rb_svc_off = ttk.Radiobutton(drawer_svc, text=wc.T('wrk_svc_help_off'), value="off", variable=self.svc_help_var, command=self.on_svc_help_changed)
+        self.rb_svc_off.pack(side=tk.LEFT, padx=(0, 8))
+        self.svc_paused_var = tk.BooleanVar(value=bool(self.config.get("svc_help_paused", False)))
+        self.chk_svc_paused = ttk.Checkbutton(drawer_svc, text=wc.T('wrk_svc_paused'), variable=self.svc_paused_var, command=self.on_svc_help_changed)
+        self.chk_svc_paused.pack(side=tk.LEFT, padx=(6, 0))
+
         drawer_footer = ttk.Frame(self.settings_drawer, style="Card.TFrame")
-        drawer_footer.grid(row=8, column=0, columnspan=5, sticky=tk.EW, pady=(4, 2))
+        drawer_footer.grid(row=9, column=0, columnspan=5, sticky=tk.EW, pady=(4, 2))
 
         self.lbl_shortcuts = ttk.Label(drawer_footer, text=wc.T('w_win_shortcuts_lbl'), style="Card.TLabel")
         self.lbl_shortcuts.pack(side=tk.LEFT, padx=(0, 8))
@@ -4300,6 +4317,68 @@ class HandBrakeWorkerApp:
         self.config["sleep_prevention_mode"] = mode
         self.save_tray_prefs()
         self.update_sleep_prevention_state()
+
+    # ------------------------------------------------------------------ servisní úlohy (2.16.0-dev.6)
+    def on_svc_help_changed(self):
+        """Změna volby „Pomáhat s přípravou úloh“ v okně: pošle se Manageru s dalším dotazem na servisní úlohu
+        (Manager je pro volbu zdroj pravdy – jde nastavit i z karty workeru)."""
+        h = str(self.svc_help_var.get() or "busy")
+        if h not in ("busy", "idle", "off"):
+            h = "busy"
+        hp = bool(self.svc_paused_var.get())
+        self.config["svc_help"] = h
+        self.config["svc_help_paused"] = hp
+        self.save_tray_prefs()
+        runner = getattr(self, "svc_runner", None)
+        if runner is not None:
+            runner.pending_help = h
+            runner.pending_help_paused = hp
+            runner.wake()
+
+    def on_svc_reply(self, d: dict):
+        """Odpověď Manageru na dotaz na servisní úlohu: worker je spojený a volby z Manageru se ukážou v okně."""
+        if not getattr(self, "is_online_state", False):
+            self.set_connection_status(True, mark_checked=True)
+        runner = getattr(self, "svc_runner", None)
+        if runner is None or runner.pending_help is not None or runner.pending_help_paused is not None:
+            return
+        h = str(d.get("help") or "busy")
+        hp = bool(d.get("help_paused"))
+        if h != self.config.get("svc_help") or hp != bool(self.config.get("svc_help_paused", False)):
+            self.config["svc_help"] = h
+            self.config["svc_help_paused"] = hp
+            self.save_tray_prefs()
+
+            def _ui():
+                if hasattr(self, "svc_help_var"):
+                    self.svc_help_var.set(h)
+                    self.svc_paused_var.set(hp)
+            self.run_in_main_thread(_ui)
+
+    def svc_state(self) -> dict:
+        """Stav workeru pro servisní úlohy (worker_core.ServiceTaskRunner)."""
+        with self.jobs_lock:
+            busy = bool(self.active_jobs)
+        busy = busy or self.uploading_held_job_id is not None
+        hs = getattr(self, "handshake_state", {}) or {}
+        eff = self.resolve_windows_power_mode()
+        night = str(self.power_mode or "").upper() == "NIGHT" and eff != "FULL"
+        direct = bool(hs.get("verified") and hs.get("inputs_ok")) and not self.is_http_relay_active()
+        return {"ok": bool(self.is_running and not self.update_in_progress and self.config.get("server_url")),
+                "busy": busy, "direct": direct, "hb": str((self.cached_diag or {}).get("hb_version") or ""),
+                "night": night, "cpus": wc.power_mode_cpus(eff, list(range(os.cpu_count() or 1)), self.hybrid_cpu, self.custom_cores),
+                "hb_bin": HANDBRAKE_CLI, "inputs": self.get_inputs_dir(), "version": CURRENT_VERSION}
+
+    def start_service_tasks(self):
+        try:
+            self.svc_runner = wc.ServiceTaskRunner(
+                lambda: self.config.get("server_url", ""), lambda: self.config.get("worker_name", ""), self.svc_state,
+                lambda: LOCAL_TEMP_DIR, log_fn=self.log,
+                tools_acquire_fn=lambda k: (TOOLS.acquire(k, _tool_globals), TOOLS.job_paths(k, _tool_globals))[1],
+                tools_release_fn=TOOLS.release, on_reply_fn=self.on_svc_reply, api_fn=api_request)
+            self.svc_runner.start()
+        except Exception as e:
+            self.log(f"[SVC] {e}")
 
     def _format_cpu_topology_badge(self) -> str:
         hyb = self.hybrid_cpu or {}
@@ -4782,6 +4861,12 @@ class HandBrakeWorkerApp:
                 self.rb_sleep_off.config(text=wc.T('w_sleep_off'))
                 if hasattr(self, "chk_wake_check"):
                     self.chk_wake_check.config(text=wc.T('w_wake_check'))
+            if hasattr(self, "lbl_svc_help"):
+                self.lbl_svc_help.config(text=wc.T('wrk_svc_help') + ":")
+                self.rb_svc_busy.config(text=wc.T('wrk_svc_help_busy'))
+                self.rb_svc_idle.config(text=wc.T('wrk_svc_help_idle'))
+                self.rb_svc_off.config(text=wc.T('wrk_svc_help_off'))
+                self.chk_svc_paused.config(text=wc.T('wrk_svc_paused'))
             if hasattr(self, "lbl_custom_cpu"):
                 self.lbl_custom_cpu.config(text=wc.T('w_custom_cpu_lbl'))
             if hasattr(self, "btn_cpu_p_only"):
@@ -6960,6 +7045,9 @@ class HandBrakeWorkerApp:
             return
 
         self.is_running = False
+        runner = getattr(self, "svc_runner", None)
+        if runner is not None:
+            runner.stop()           # běžící servisní sken se ukončí dřív, než odinstalace vypne Job Object (2.16.0-dev.6)
         set_keep_awake(False)
         with self.jobs_lock:
             for _, jd in self.active_jobs.items():
@@ -7342,6 +7430,7 @@ class HandBrakeWorkerApp:
                         global_log_buffer.requeue(new_logs)
                 continue
 
+            prog_ok = None                    # bod 8.36: stav spojení i z hlášení průběhu převodu
             for idx_s, (jid, jd) in enumerate(snap):
                 try:
                     r = api_request(
@@ -7379,6 +7468,7 @@ class HandBrakeWorkerApp:
                     if idx_s == 0:
                         logs_sent = True
                     if r.status_code == 200:
+                        prog_ok = True
                         rd = r.json()
                         if rd.get("pending_windows_settings"):
                             self.apply_remote_windows_settings(rd.get("pending_windows_settings"))
@@ -7440,9 +7530,21 @@ class HandBrakeWorkerApp:
                                     wc.kill_process_tree(jd["process"], wait_s=2.0)
                                 except Exception:
                                     pass
+                    elif prog_ok is None:
+                        prog_ok = False
                 except Exception as e:
+                    if prog_ok is None:
+                        prog_ok = False
                     if idx_s == 0 and not logs_sent and global_log_buffer and wc.request_not_delivered(e):
                         global_log_buffer.requeue(new_logs)
+            if prog_ok:
+                self._prog_fail_n = 0
+                self.set_connection_status(True, mark_checked=True)
+            elif prog_ok is False:
+                # několik nepovedených hlášení po sobě (~15 s) = Odpojeno; jedno nepovedené nic nemění
+                self._prog_fail_n = int(getattr(self, "_prog_fail_n", 0) or 0) + 1
+                if self._prog_fail_n >= 3:
+                    self.set_connection_status(False, mark_checked=True)
 
     def flush_logs_now(self, timeout_s: float = 3.0):
         """Před ukončením kvůli aktualizaci odešle zbylé řádky logu hned (audit 2.14.0, nález 8) – jinak by se řádky
@@ -7788,6 +7890,14 @@ class HandBrakeWorkerApp:
                     try:
                         rv = api_request("GET", f"{self.config['server_url']}/api/update/version", timeout=5)
                         if rv.status_code == 200:
+                            # Bod 8.36: spojení i z kontroly verze – worker, který čeká s aktualizací na konec převodu,
+                            # se na další úlohu neptá, a okno pak hodiny ukazovalo „Odpojeno“
+                            if not self.manager_reachable:
+                                self.manager_reachable = True
+                                wc.sync_locales_from_manager(self.config.get("server_url"))
+                                self.log(wc.T('w_connection_hb_cluster_manager', self.config['server_url']))
+                                threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
+                            self.set_connection_status(True, mark_checked=True)
                             vd = rv.json()
                             if vd.get("ui_lang"):
                                 self.sync_worker_lang(vd.get("ui_lang"))

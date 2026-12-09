@@ -37,6 +37,7 @@ import security as sec       # volitelné přihlášení do webu (Nastavení →
 import prep                  # záložka Nové úlohy – načtení zdrojů z Inputs a sken HandBrake (2.16, BETA)
 import job_editor as je      # Nové úlohy: presety, editor úlohy, do fronty, úprava čekající úlohy (2.16.0-dev.3)
 import prep_rules           # Nové úlohy: pravidla stop a šablony názvů výstupu (2.16.0-dev.4)
+import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
@@ -816,6 +817,8 @@ class V2WorkerPolicyRequest(BaseModel):
     is_enabled: Optional[bool] = None
     gpu_slots: Optional[int] = None
     gpu_slots_dev: Optional[Dict[str, int]] = None   # 2.14: sloty po výrobcích grafiky {"nvidia": 1, "intel": 2}
+    svc_help: Optional[str] = None                   # 2.16.0-dev.6: Pomáhat s přípravou úloh (busy / idle / off)
+    svc_paused: Optional[bool] = None                # 2.16.0-dev.6: i při pozastavení
 
 
 class V2WorkerWindowsSettingsRequest(BaseModel):
@@ -2011,6 +2014,7 @@ def api_v2_prep_sources(since: int = 0):
 
 @fastapi_app.get("/api/v2/prep/sources/{sid}")
 def api_v2_prep_source_detail(sid: int):
+    svc.note_view(sid)                            # otevřený detail má přednost u servisních úloh (2.16.0-dev.6)
     d = prep.source_detail(sid)
     if d is None:
         return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
@@ -2271,12 +2275,13 @@ def api_v2_prep_bulk(data: PrepBulkData):
 
 class PrepNamingData(BaseModel):
     naming: Dict = {}
+    folder_tpl: Optional[str] = None
 
 
 @fastapi_app.post("/api/v2/prep/naming_preview")
 def api_v2_prep_naming_preview(data: PrepNamingData):
-    """Živý náhled šablony názvů výstupu (Nastavení → Nové úlohy, 2.16.0-dev.4)."""
-    return {"ok": True, "items": je.naming_preview(data.naming or {})}
+    """Živý náhled šablony názvů výstupu a názvu složky filmu (Nastavení → Nové úlohy, 2.16.0-dev.4 / dev.6)."""
+    return {"ok": True, "items": je.naming_preview(data.naming or {}, data.folder_tpl)}
 
 
 class PrepSeriesData(BaseModel):
@@ -3012,6 +3017,105 @@ def _get_next_job_locked(
     except Exception as e:
         mc.logger.error(f"Error in get_next_job: {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+
+
+# ------------------------------------------------------------------------------
+# SERVISNÍ ÚLOHY (2.16.0-dev.6) – sken Nových úloh na workerech (service_tasks.py)
+# Worker ≥ 2.16.0-dev.6 se ptá zvláštním vláknem (i s vypnutým příjmem úloh – volba „I při pozastavení“); starší
+# worker tyhle adresy nezná, takže servisní úlohu nikdy nedostane. Schvalování workerů platí (cesta /api/jobs/…).
+# ------------------------------------------------------------------------------
+SVC_RESULT_MAX = 32 * 1024 * 1024        # sken celého DVD je ~1 MB, titul Blu-ray ~0,2 MB
+
+
+def _svc_card_view(w_name: str, hb: str, version: str) -> dict:
+    """Stav servisních úloh pro kartu workeru. Worker 2.16.0-dev.6 a novější, který se zatím nezeptal (start,
+    aktualizace), není „starší verze“ – karta pak nic neukazuje."""
+    v = svc.worker_view(w_name, hb)
+    if v.get("why") == "none" and svc.version_ok(version):
+        v["why"] = ""
+    return v
+
+
+def _svc_flag(v) -> bool:
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _svc_worker(request: Request, worker_name: str) -> str:
+    """Worker mluví jen za sebe: s klíčem workeru platí jméno svázané s klíčem."""
+    bound = getattr(request.state, "worker_bound_name", "") or ""
+    return mc.sanitize_display_name(bound or worker_name, "")[:80]
+
+
+class SvcProgressData(BaseModel):
+    worker_name: str = ""
+    frac: Optional[float] = None
+
+
+@fastapi_app.get("/api/jobs/svc/next")
+def api_svc_next(request: Request, worker_name: str = "", version: str = "", proto: int = 0, busy: str = "0",
+                 direct: str = "0", hb: str = "", night: str = "0", kinds: str = "", help: Optional[str] = None,
+                 help_paused: Optional[str] = None):
+    w = _svc_worker(request, worker_name)
+    if not w:
+        raise HTTPException(status_code=400, detail="worker_name")
+    chg = help is not None or help_paused is not None
+    try:
+        with db_scope(commit=chg, immediate=chg) as db:
+            pol = mc.get_or_create_worker_policy(db, w)
+            changed = False
+            if help is not None and mc.sanitize_svc_help(help) != mc.worker_svc_help(pol):
+                pol.svc_help = mc.sanitize_svc_help(help)          # změna v okně Windows workeru
+                changed = True
+            if help_paused is not None and _svc_flag(help_paused) != bool(pol.svc_paused):
+                pol.svc_paused = _svc_flag(help_paused)
+                changed = True
+            if changed:
+                db.flush()
+                mc.save_manager_config(db)
+                mc.append_manager_log(mc.T("svc_log_setting", w, mc.T("wrk_svc_help_" + mc.worker_svc_help(pol)),
+                                           mc.T("svc_yes" if pol.svc_paused else "svc_no")))
+            help_mode, help_p, enabled = mc.worker_svc_help(pol), bool(pol.svc_paused), bool(pol.is_enabled)
+    except HTTPException:
+        raise
+    except Exception as e:
+        mc.logger.error(f"Service task poll failed ({w}): {e}")
+        raise HTTPException(status_code=503, detail="database_busy")
+    mc.active_workers[w] = time.time()
+    return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night),
+                    [k for k in str(kinds or "").split(",") if k][:10], help_mode, help_p, enabled)
+
+
+@fastapi_app.post("/api/jobs/svc/{tid}/progress")
+def api_svc_progress(tid: int, data: SvcProgressData, request: Request):
+    w = _svc_worker(request, data.worker_name)
+    if not w:
+        raise HTTPException(status_code=400, detail="worker_name")
+    mc.active_workers[w] = time.time()
+    return svc.progress(w, tid, data.frac)
+
+
+@fastapi_app.post("/api/jobs/svc/{tid}/result")
+async def api_svc_result(tid: int, request: Request):
+    try:
+        cl = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        cl = 0
+    if cl > SVC_RESULT_MAX:
+        raise HTTPException(status_code=413, detail="too_large")
+    raw = await request.body()
+    if len(raw) > SVC_RESULT_MAX:
+        raise HTTPException(status_code=413, detail="too_large")
+    try:
+        body = json.loads(raw.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="bad_json")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="bad_json")
+    w = _svc_worker(request, str(body.get("worker_name") or ""))
+    if not w:
+        raise HTTPException(status_code=400, detail="worker_name")
+    data = body.get("data") if isinstance(body.get("data"), dict) else None
+    return svc.result(w, tid, bool(body.get("ok")), data, str(body.get("error") or "")[:300], bool(body.get("returned")))
 
 
 # ------------------------------------------------------------------------------
@@ -3829,6 +3933,7 @@ def api_v2_get_state(request: Request):
             mc.logger.error(f"Error estimating queue times: {e}")
 
         w_list = []
+        svc_hb = prep.hb_version_nowait()
         for w_name in all_names:
             l_seen = mc.active_workers.get(w_name, 0)
             on_flag = (now_t - l_seen) <= 45 if l_seen else False
@@ -3869,6 +3974,9 @@ def api_v2_get_state(request: Request):
                 "power_mode": (getattr(pol, "power_mode", mc.AppState.default_power_mode) if pol else mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
                 "custom_cores": mc.parse_custom_cores_list(getattr(pol, "custom_cores", "")) if pol else [],
                 "prioritize_4k": bool(pol.prioritize_4k) if pol else mc.AppState.default_prioritize_4k,
+                "svc_help": mc.worker_svc_help(pol),
+                "svc_paused": bool(getattr(pol, "svc_paused", False)) if pol else False,
+                "svc": _svc_card_view(w_name, svc_hb, disp["version"]),
                 "use_local_temp": u_loc,
                 "premux_capable": pm_ok,
                 "version": disp["version"],
@@ -4595,6 +4703,10 @@ def api_v2_bulk_update_worker_policy(req: V2WorkerPolicyRequest):
                     pol.is_enabled = bool(req.is_enabled)
                     if pol.is_enabled:
                         mc.clear_worker_intake_off_reason(w_name)
+                if req.svc_help is not None:
+                    pol.svc_help = mc.sanitize_svc_help(req.svc_help)
+                if req.svc_paused is not None:
+                    pol.svc_paused = bool(req.svc_paused)
                 if _reconcile_4k_slots(pol, old_state):
                     n_fixed += 1
                 aff += 1
@@ -4659,6 +4771,10 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
             if req.is_enabled is True:
                 mc.AppState.maintenance_mode = False
                 mc.clear_worker_intake_off_reason(worker_name)
+            if req.svc_help is not None:
+                pol.svc_help = mc.sanitize_svc_help(req.svc_help)
+            if req.svc_paused is not None:
+                pol.svc_paused = bool(req.svc_paused)
             note = _reconcile_4k_slots(pol, old_state)
             db.flush()
             pm_ok = mc.enforce_premux_local_disk_guard(db)
@@ -4666,7 +4782,8 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
             return {"ok": True, "smart_premux": mc.AppState.smart_premux, "premux_allowed": pm_ok, "note": note,
                     "policy": {"max_slots": int(pol.max_slots or 0), "capability": pol.capability or "all",
                                "allow_4k": mc.worker_allows_4k(pol), "prioritize_4k": bool(pol.prioritize_4k),
-                               "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol)}}
+                               "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol),
+                               "svc_help": mc.worker_svc_help(pol), "svc_paused": bool(pol.svc_paused)}}
     except HTTPException:
         raise
     except Exception as e:
@@ -4963,6 +5080,16 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
     }
 
 
+def _resync_film_folders_later():
+    time.sleep(1.0)
+    try:
+        n = je.resync_film_folders()
+        if n:
+            mc.append_manager_log(mc.T("prep_log_folders_resync", n))
+    except Exception as e:
+        mc.logger.warning(f"prep: film folder resync failed: {e}")
+
+
 def _prep_settings_view() -> dict:
     """Nastavení Nových úloh pro web (Nastavení → Nové úlohy, 2.16.0-dev.4)."""
     return {
@@ -4976,6 +5103,9 @@ def _prep_settings_view() -> dict:
         "prep_short_s": int(getattr(mc.AppState, "prep_short_s", 120) or 120),
         "prep_bonus_preset": str(getattr(mc.AppState, "prep_bonus_preset", "digital") or "digital"),
         "prep_bonus_check": str(getattr(mc.AppState, "prep_bonus_check", "off") or "off"),
+        "prep_scan_where": svc.where(),
+        "prep_film_folder": str(getattr(mc.AppState, "prep_film_folder", "bonus") or "bonus"),
+        "prep_folder_tpl": prep_rules.sanitize_folder_template(getattr(mc.AppState, "prep_folder_tpl", "")),
     }
 
 
@@ -5008,7 +5138,18 @@ def _apply_prep_settings(st: dict) -> bool:
     dp = st.get("prep_default_preset")
     if isinstance(dp, str) and len(dp) <= 200 and re.match(r"^(auto|manual|(hbc|hb|user):.+)$", dp):
         mc.AppState.prep_default_preset = dp
+    if st.get("prep_scan_where") in svc.WHERE_MODES:
+        mc.AppState.prep_scan_where = st["prep_scan_where"]
+    f_before = (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""))
+    if st.get("prep_film_folder") in ("bonus", "always"):
+        mc.AppState.prep_film_folder = st["prep_film_folder"]
+    if isinstance(st.get("prep_folder_tpl"), str):
+        mc.AppState.prep_folder_tpl = prep_rules.sanitize_folder_template(st["prep_folder_tpl"])
     mc.sanitize_prep_settings()
+    if (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", "")) != f_before:
+        # Složky filmů jen u rozpracovaných úloh (2.16.0-dev.6) – až po zápisu Nastavení, v jiném vlákně (zápis do
+        # databáze uvnitř zápisu Nastavení by čekal na zámek téhož vlákna, viz záznam dev.5)
+        threading.Thread(target=_resync_film_folders_later, name="prep-folder-resync", daemon=True).start()
     t_after = (getattr(mc.AppState, "prep_short_s", 120), json.dumps(prep_rules.sanitize_track_rules(
         getattr(mc.AppState, "prep_track_rules", {})).get("langs")), json.dumps(getattr(mc.AppState, "prep_naming", {}), sort_keys=True))
     if t_after != t_before:

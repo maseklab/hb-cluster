@@ -1764,7 +1764,7 @@ def _prefill_one(row) -> bool:
         return False
     ent = (sel.get("t") or {}).get(key) or {}
     tinfo = {"key": key, "edition": str(ent.get("edition") or ""),
-             "out_dir": film_folder_name(row) if has_bonuses(row.id) else ""}
+             "out_dir": film_folder_name(row) if wants_film_folder(row, row.id) else ""}
     item, pk, dflt, rules_on = _build_draft_item(row, data, t_no, "", tinfo=tinfo)
     meta = get_preset(pk)[1] if pk else None
     want_1080 = (getattr(mc.AppState, "prep_add_1080p", "never") == "always" and pk
@@ -2069,14 +2069,27 @@ def _tinfo_keep(ti: dict) -> dict:
 
 
 def film_folder_name(film_row) -> str:
-    """Složka filmu s bonusy podle šablony názvů (Plex: „Název (Rok)“); u Vypnuto podle zdroje."""
+    """Složka filmu podle šablony názvu složky z Nastavení (2.16.0-dev.6, výchozí „Název (Rok)“ – zvlášť od šablony
+    názvu souboru); díl seriálu a film bez rozpoznaného názvu podle zdroje."""
     film = prep.film_of(film_row.rel_path, film_row.name, film_row.kind)
-    naming = _naming_now()
     if film.get("ep_label"):
-        naming = dict(naming, profile="off")
-    fields = {k: "" for k in pr.TOKENS}
-    fields.update({"title": str(film.get("title") or ""), "year": film.get("year") or ""})
-    return pr.film_folder(naming, fields, _source_stem(film_row)) or "Film"
+        return pr.safe_part(pr.clean_file_stem(_source_stem(film_row))) or "Film"
+    fields = {"title": str(film.get("title") or ""), "year": film.get("year") or ""}
+    return pr.folder_name(getattr(mc.AppState, "prep_folder_tpl", pr.DEFAULT_FOLDER_TPL), fields,
+                          _source_stem(film_row)) or "Film"
+
+
+def wants_film_folder(film_row, film_sid) -> bool:
+    """Dostane film vlastní složku? Film s bonusy vždy (knihovny hledají bonusy ve složce filmu); s volbou
+    Nastavení → Nové úlohy „Složka filmu: každý film“ i film bez bonusů (2.16.0-dev.6, bod 8.36). Díly seriálu ne."""
+    if has_bonuses(film_sid):
+        return True
+    if str(getattr(mc.AppState, "prep_film_folder", "bonus")) != "always" or film_row is None:
+        return False
+    try:
+        return not prep.film_of(film_row.rel_path, film_row.name, film_row.kind).get("ep_label")
+    except Exception:
+        return False
 
 
 def _bonus_disc_ids(film_sid: int) -> list:
@@ -2126,14 +2139,15 @@ def _set_out_dir(item: dict, od: str) -> bool:
     return True
 
 
-def _sync_out_dirs(film_sid: int) -> int:
-    """Složky výstupu filmu a jeho bonusů podle toho, jestli film bonusy má: rozpracované úlohy filmu, bonusů a jeho
-    bonusových disků; čekající úlohy filmu ve frontě (Čeká / Pozastaveno, ne otevřené v editoru) se přesměrují taky
-    (podmíněný zápis – úlohu, kterou si mezitím vzal worker, nechá být). Vrátí počet změněných úloh."""
+def _sync_out_dirs(film_sid: int, queued: bool = True) -> int:
+    """Složky výstupu filmu a jeho bonusů podle toho, jestli film bonusy má (nebo Nastavení chce složku pro každý
+    film): rozpracované úlohy filmu, bonusů a jeho bonusových disků; čekající úlohy filmu ve frontě (Čeká / Pozastaveno,
+    ne otevřené v editoru) se přesměrují taky (podmíněný zápis – úlohu, kterou si mezitím vzal worker, nechá být).
+    queued=False (změna Nastavení, 2.16.0-dev.6) = jen rozpracované úlohy. Vrátí počet změněných úloh."""
     film = _row_by_id(film_sid)
     if film is None:
         return 0
-    want = has_bonuses(film_sid)
+    want = wants_film_folder(film, film_sid)
     folder = film_folder_name(film) if want else ""
     sids = [int(film_sid)] + _bonus_disc_ids(film_sid)
     n = 0
@@ -2168,7 +2182,7 @@ def _sync_out_dirs(film_sid: int) -> int:
                         sm.pop("dir", None)
                     d2.notes = json.dumps(nn, ensure_ascii=False)
                     n += 1
-        elif d.status == "queued" and d.job_id and not is_locked(d.job_id):
+        elif queued and d.status == "queued" and d.job_id and not is_locked(d.job_id):
             with _tx() as db2:
                 j = db2.query(models.Job).filter(models.Job.id == int(d.job_id)).first()
                 if j is None or j.status not in EDITABLE_JOB_STATUSES:     # mezitím ji worker vzal → nechat být
@@ -2183,6 +2197,27 @@ def _sync_out_dirs(film_sid: int) -> int:
     if n:
         prep.invalidate_job_index()
         prep.ENGINE.bump()
+    return n
+
+
+def resync_film_folders() -> int:
+    """Změna Nastavení „Složka filmu“ nebo šablony názvu složky (2.16.0-dev.6): složky se přepočítají jen
+    u rozpracovaných úloh – úlohy ve frontě a soubory v Outputs zůstanou, jak jsou. Vrátí počet změněných úloh."""
+    db = SessionLocal()
+    try:
+        sids = {int(x[0]) for x in db.query(models.PrepItem.source_id).filter(models.PrepItem.status == "draft").all()}
+        rows = db.query(models.PrepSource.id, models.PrepSource.titles_sel).filter(models.PrepSource.id.in_(list(sids))).all() if sids else []
+    finally:
+        db.close()
+    films = set()
+    for i, raw in rows:
+        films.add(int(_sel_parse(raw).get("bonus_of") or i))
+    n = 0
+    for fs in sorted(films):
+        try:
+            n += _sync_out_dirs(fs, queued=False)
+        except Exception as e:
+            mc.logger.warning(f"prep: film folder resync {fs}: {e}")
     return n
 
 
@@ -2263,7 +2298,7 @@ def _title_tinfo(row, cls: dict, sel: dict, key: str, role: str, hb) -> dict:
         tinfo["film_pk"] = _film_preset_key(fsid)
     else:
         tinfo["edition"] = str(ent["edition"] if "edition" in ent else default_edition(cls, sel, key))
-        tinfo["out_dir"] = film_folder_name(film or row) if has_bonuses(fsid) else ""
+        tinfo["out_dir"] = film_folder_name(film or row) if wants_film_folder(film or row, fsid) else ""
     return tinfo
 
 
@@ -2716,6 +2751,7 @@ def titles_view(sid: int) -> dict:
         })
     base.update({"titles": out[:2000], "main": cls.get("main") or "", "versions": list(cls.get("versions") or []),
                  "episodes": bool(cls.get("episodes")), "has_bonuses": has_bonuses(fsid),
+                 "folder_on": wants_film_folder(film or row, fsid),
                  "folder": film_folder_name(film or row)})
     return base
 
@@ -3213,10 +3249,11 @@ _NAMING_SAMPLES = (("Spring.2019.2160p.UHD.BluRay.REMUX.HDR.HEVC-HBC", "bd", 384
                    ("Charge.2022.1080p.WEB-DL.DDP5.1.H.264-HBC.mkv", "file", 1920, 1080, ""))
 
 
-def naming_preview(naming: dict) -> list:
-    """Živý náhled pojmenování (Nastavení → Nové úlohy): několik filmů ze seznamu (nebo ukázky) → název výstupu
-    a název verze 1080p podle zvolené cílové knihovny / šablony."""
+def naming_preview(naming: dict, folder_tpl: str = None) -> list:
+    """Živý náhled pojmenování (Nastavení → Nové úlohy): několik filmů ze seznamu (nebo ukázky) → název výstupu,
+    název verze 1080p podle zvolené cílové knihovny / šablony a název složky filmu (2.16.0-dev.6)."""
     nm = pr.sanitize_naming(naming)
+    ftpl = folder_tpl if isinstance(folder_tpl, str) and folder_tpl.strip() else getattr(mc.AppState, "prep_folder_tpl", "")
     samples = []
     db = SessionLocal()
     try:
@@ -3247,7 +3284,9 @@ def naming_preview(naming: dict) -> list:
         stem = os.path.splitext(name)[0] if kind in ("file", "iso", "iso_bd", "iso_dvd") else name
         ext = ".mkv"
         out.append({"src": name, "out": pr.render_name(nm, fields, safe_out_name(stem)) + ext,
-                    "out_1080p": pr.render_name(nm, fields, safe_out_name(stem), version="1080p") + ext})
+                    "out_1080p": pr.render_name(nm, fields, safe_out_name(stem), version="1080p") + ext,
+                    "folder": pr.folder_name(ftpl, {"title": fields.get("title"), "year": fields.get("year")},
+                                             safe_out_name(stem))})
     return out
 
 

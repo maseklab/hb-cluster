@@ -381,7 +381,7 @@ createApp({
           onboarding_done: false,
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
           auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, write_encoding_tags: true, prep_interlace_auto: true, lpcm_passthru: true,
-          prep_scan_parallel: 1, prep_default_preset: 'auto', prep_add_1080p: 'never', prep_auto_clean: true, prep_auto_clean_days: 7,
+          prep_scan_parallel: 1, prep_scan_where: 'auto', prep_film_folder: 'bonus', prep_folder_tpl: '{title} ({year})', prep_default_preset: 'auto', prep_add_1080p: 'never', prep_auto_clean: true, prep_auto_clean_days: 7,
           prep_track_rules: { scope: 'hbc_user', langs: ['ces', 'eng', 'und'], others: 'drop', commentary: 'drop', ac3: '448', sub_order: true },
           prep_naming: { profile: 'off', template: '{title} ({year})< - {edition}>' },
           gpu_hw_decode: true, qsv_low_power: true,
@@ -1190,6 +1190,13 @@ createApp({
     enabledWorkersCount() { return (this.state.workers || []).filter(w => w.is_enabled).length; },
     localTempWorkersCount() { return (this.state.workers || []).filter(w => w.use_local_temp).length; },
     prio4kWorkersCount() { return (this.state.workers || []).filter(w => w.prioritize_4k).length; },
+    // Servisní úlohy (2.16.0-dev.6): společná volba všech workerů, nebo '' (každý jinak)
+    allWorkersSvcHelp() {
+      const l = this.state.workers || [];
+      if (!l.length) return 'busy';
+      const v = l[0].svc_help || 'busy';
+      return l.every(w => (w.svc_help || 'busy') === v) ? v : '';
+    },
     allWorkersEnabled() { const l = this.state.workers || []; return l.length > 0 && this.enabledWorkersCount === l.length; },
     allWorkersLocalTemp() { const l = this.state.workers || []; return l.length > 0 && this.localTempWorkersCount === l.length; },
     allWorkersPrio4k() { const l = this.state.workers || []; return l.length > 0 && this.prio4kWorkersCount === l.length; },
@@ -4282,6 +4289,10 @@ createApp({
       if (!lv) return '';
       const p = lv.progress || {};
       const el = this.prepFmtSec(lv.elapsed || 0);
+      // servisní úlohy (2.16.0-dev.6): sken dělá worker / zdroj čeká na volný worker
+      const sv = lv.svc || {};
+      if (sv.state === 'wait') return `${this.t('prep_svc_wait')} · ${el}`;
+      if (sv.state === 'worker') return `${this.t('prep_svc_worker', sv.worker || '?')} · ${el}`;
       if (lv.phase === 'scanning' && p.previews) {
         const step = p.steps > 1 ? `${p.step}/${p.steps} · ` : '';
         return `${step}${this.t('prep_scan_progress', p.title || 1, p.titles || 1, p.preview || 0, p.previews)} · ${el}`;
@@ -4775,8 +4786,16 @@ createApp({
       this.prepNamingPreviewLoad();
     },
     async prepNamingPreviewLoad() {
-      const d = await this.prepPost('/api/v2/prep/naming_preview', { naming: this.prepNaming });
+      const d = await this.prepPost('/api/v2/prep/naming_preview', { naming: this.prepNaming,
+        folder_tpl: (this.state.settings && this.state.settings.prep_folder_tpl) || '' });
       this.prepNamingPreview = (d && d.items) || [];
+    },
+    async setPrepFolder(key, val) {
+      // složka filmu a šablona jejího názvu (2.16.0-dev.6) – náhled názvů ukáže i složku
+      if (!this.state.settings) return;
+      this.state.settings[key] = val;
+      await this.saveGlobalSettings();
+      this.prepNamingPreviewLoad();
     },
     // ---------------------------------------------------------------- tituly disku (2.16.0-dev.5)
     prepTlByKey(k) { return ((this.prepTlist && this.prepTlist.titles) || []).find(x => x.key === k) || {}; },
@@ -6838,6 +6857,13 @@ createApp({
       this.expandedCustomCpu[w.worker_name] = true;
       await this.saveWorkerPolicy(w);
     },
+    workerSvcText(w) {
+      const sv = (w && w.svc) || {};
+      if (!w || !w.is_online) return '';
+      if (sv.task) return this.t('wrk_svc_now');
+      if (sv.ok) return this.t('wrk_svc_ready');
+      return sv.why ? this.t('wrk_svc_why_' + sv.why) : '';
+    },
     async saveWorkerPolicy(w, extra = null) {
       const defSlots = this.defaultSlotsForCap(w.capability);
       w.max_slots = Math.max(1, Math.min(16, parseInt(w.max_slots || defSlots, 10) || defSlots));
@@ -6860,6 +6886,8 @@ createApp({
           custom_cores: Array.isArray(w.custom_cores) ? w.custom_cores : undefined,
           prioritize_4k: w.prioritize_4k,
           use_local_temp: w.use_local_temp,
+          svc_help: w.svc_help || 'busy',
+          svc_paused: Boolean(w.svc_paused),
           gpu_slots: (w.gpu_slots === undefined || w.gpu_slots === null || w.gpu_slots === '') ? undefined : Math.max(0, Math.min(4, parseInt(w.gpu_slots, 10) || 0)),
           is_enabled: w.is_enabled,
           ...(extra || {})
