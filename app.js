@@ -117,6 +117,7 @@ function brandLogoBox(key) {
 
 // Volitelná loga výrobců na kartě workeru (štítky Procesor / Grafika): 'brand-intel', 'brand-amd', 'brand-nvidia', 'brand-arm'.
 // Vložte cestu SVG o rozměru 24×24 s fill="currentColor" stroke="none" (stejně jako 'windows'); bez nich štítek ukáže jen název.
+const ED_SORT = {};          // 2.16.0-dev.8: Sortable pro pořadí stop v editoru (mimo reaktivní data)
 const SVG_ICONS = {
   'pencil': '<path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0115.75 21H5.25A2.25 2.25 0 013 18.75V8.25A2.25 2.25 0 015.25 6H10"/>',
   'list': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>',
@@ -153,6 +154,8 @@ const SVG_ICONS = {
   'trash': '<path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"/>',
   'chevron-up': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5"/>',
   'chevron-down': '<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5"/>',
+  'check': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5"/>',
+  'chevron-right': '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5"/>',
   'chevron-double-up': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l7.5-7.5 7.5 7.5m-15 6l7.5-7.5 7.5 7.5"/>',
   'chevron-double-down': '<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 5.25l-7.5 7.5-7.5-7.5m15 6l-7.5 7.5-7.5-7.5"/>',
   'bolt': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/>',
@@ -219,7 +222,9 @@ createApp({
       // úlohy filmů a díly seriálů, potvrzení úklidu a odebrání jednoho řádku, hledání v presetech
       prepFilter: 'all',
       prepQ: '',                     // Nové úlohy: hledání textem (2.16.0-dev.7) – jen v paměti stránky
-      prepSort: 'new',
+      prepSortKey: 'added',          // 2.16.0-dev.8: řazení = klíč + směr (záhlaví sloupců i výběr Řadit)
+      prepSortDir: 'desc',
+      edDtsHot: false,               // 2.16.0-dev.8: najetí na Sloučit zvýrazní dvojice DTS-HD MA + jádro
       prepHelpOpen: false,
       prepConfirmClean: false,
       prepConfirmRow: 0,
@@ -364,12 +369,12 @@ createApp({
         { act: 'to_bottom', ico: 'chevron-double-down', tipKey: 'mv_to_bottom' }
       ],
       bulkBarBtns: [
-        { act: 'to_top', ico: 'chevron-double-up', labelKey: 'mv_to_top', cls: 'bg-slate-800 hover:bg-slate-700 border border-slate-600' },
-        { act: 'to_bottom', ico: 'chevron-double-down', labelKey: 'mv_to_bottom', cls: 'bg-slate-800 hover:bg-slate-700 border border-slate-600' },
-        { act: 'pause', ico: 'pause', labelKey: 'bulk_pause', cls: 'bg-indigo-700 hover:bg-indigo-600' },
-        { act: 'resume', ico: 'refresh', labelKey: 'bulk_resume', cls: 'bg-emerald-700 hover:bg-emerald-600' },
-        { act: 'cancel', ico: 'stop-sign', labelKey: 'bulk_stop', confirmKey: 'bulk_stop_confirm', destructive: true, cls: 'bg-amber-600 hover:bg-amber-500' },
-        { act: 'delete', ico: 'trash', labelKey: 'bulk_delete', confirmKey: 'bulk_delete_confirm', destructive: true, cls: 'bg-rose-600 hover:bg-rose-500' }
+        { act: 'to_top', ico: 'chevron-double-up', labelKey: 'mv_to_top', cls: 'hb-btn-sec' },
+        { act: 'to_bottom', ico: 'chevron-double-down', labelKey: 'mv_to_bottom', cls: 'hb-btn-sec' },
+        { act: 'pause', ico: 'pause', labelKey: 'bulk_pause', cls: 'hb-btn-sec' },
+        { act: 'resume', ico: 'refresh', labelKey: 'bulk_resume', cls: 'hb-btn-sec' },
+        { act: 'cancel', ico: 'stop-sign', labelKey: 'bulk_stop', confirmKey: 'bulk_stop_confirm', destructive: true, cls: 'hb-btn-warn' },
+        { act: 'delete', ico: 'trash', labelKey: 'bulk_delete', confirmKey: 'bulk_delete_confirm', destructive: true, cls: 'hb-btn-danger' }
       ],
       state: {
         manager_version: '',
@@ -773,23 +778,45 @@ createApp({
     },
     // Řádky tabulky: film (a pod ním jeho úlohy), nebo skupina seriálu po sériích. Pořadí podle „Řadit“; seriál drží
     // pohromadě (díly podle série a dílu), skupina stojí na místě svého prvního dílu.
+    prepCols() {
+      return [
+        { k: 'film', label: this.t('prep_col_film'), sort: 'name', cls: '' },
+        { k: 'pic', label: this.t('prep_col_picture'), sort: 'res', cls: '' },
+        { k: 'aud', label: this.t('prep_col_audio_out'), sort: '', cls: '' },
+        { k: 'sub', label: this.t('prep_col_subs_out'), sort: '', cls: '' },
+        { k: 'preset', label: this.t('prep_col_preset'), sort: 'preset', cls: '' },
+        { k: 'out', label: this.t('prep_col_output'), sort: 'out', cls: '' },
+        { k: 'st', label: this.t('prep_col_status'), sort: 'state', cls: '' }
+      ];
+    },
+    prepSortOpts() {
+      return ['added', 'name', 'year', 'size', 'res', 'preset', 'out', 'state'].map(k => ({ k, label: this.t('prep_sortk_' + k) }));
+    },
     prepView() {
       const items = this.prepFilteredItems.slice();
-      const key = this.prepSort || 'new';
+      const key = this.prepSortKey || 'added';
+      const dir = this.prepSortDir === 'asc' ? 1 : -1;
       const film = r => r.film || {};
       const ttl = r => String(film(r).title || r.name || '').toLowerCase();
       const added = r => Date.parse(r.added_at || '') || 0;
       const stOrder = { review: 0, ready: 1, loading: 2, error: 3, queued: 4, done: 5, missing: 6 };
       const byName = (a, b) => ttl(a).localeCompare(ttl(b), undefined, { numeric: true, sensitivity: 'base' }) || (a.id - b.id);
-      const sorters = {
-        new: (a, b) => (added(b) - added(a)) || (b.id - a.id),
-        old: (a, b) => (added(a) - added(b)) || (a.id - b.id),
-        name: byName,
-        year: (a, b) => ((Number(film(b).year) || 0) - (Number(film(a).year) || 0)) || byName(a, b),
-        size: (a, b) => (Number(b.size || 0) - Number(a.size || 0)) || byName(a, b),
-        state: (a, b) => ((stOrder[a.state?.k] ?? 9) - (stOrder[b.state?.k] ?? 9)) || byName(a, b)
+      const main = r => (r.info && r.info.main) || {};
+      const job0 = r => (r.jobs || [])[0] || {};
+      const txt = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+      // vzestupné porovnání podle klíče; směr se násobí, při shodě vždy název A–Z (stabilní pořadí)
+      const asc = {
+        added: (a, b) => (added(a) - added(b)) || (a.id - b.id),
+        name: (a, b) => txt(ttl(a), ttl(b)),
+        year: (a, b) => (Number(film(a).year) || 0) - (Number(film(b).year) || 0),
+        size: (a, b) => Number(a.size || 0) - Number(b.size || 0),
+        res: (a, b) => ((main(a).width || 0) * (main(a).height || 0) - (main(b).width || 0) * (main(b).height || 0)) || ((main(a).duration || 0) - (main(b).duration || 0)),
+        preset: (a, b) => txt(job0(a).preset, job0(b).preset),
+        out: (a, b) => txt(job0(a).out || a.name, job0(b).out || b.name),
+        state: (a, b) => (stOrder[a.state?.k] ?? 9) - (stOrder[b.state?.k] ?? 9)
       };
-      items.sort(sorters[key] || sorters.new);
+      const cmp = asc[key] || asc.added;
+      items.sort((a, b) => (dir * cmp(a, b)) || byName(a, b));
       const out = [];
       const groups = {};
       for (const r of items) {
@@ -832,6 +859,44 @@ createApp({
       }
       if (this.edInterlaced && !Number(this.ed.task?.DeinterlaceFilter)) out.filters = 'warn';
       if (this.edAnamWarn) out.dimensions = 'warn';
+      return out;
+    },
+    // dvojice s barvou (i po sloučení – stejná barva před i po); dráhy závorek jen když nejsou sloučené
+    edDtsPairsAll() {
+      const PAL = ['#a78bfa', '#38bdf8', '#f472b6', '#2dd4bf', '#facc15', '#fb923c'];
+      return ((this.ed.m?.dts?.pairs) || []).filter(p => p.full != null)
+        .map(p => ({ a: Math.min(p.index, p.full), b: Math.max(p.index, p.full), core: p.index, full: p.full }))
+        .sort((x, y) => (x.a - y.a) || (y.b - x.b))
+        .map((p, k) => ({ ...p, k, color: PAL[k % PAL.length] }));
+    },
+    edDtsLanes() {
+      if (this.ed.dtsMode === 'merge') return [];
+      const ps = this.edDtsPairsAll;
+      const laneEnd = [];
+      return ps.map(p => {
+        let lane = laneEnd.findIndex(e => e < p.a);           // volná dráha = předchozí závorka v ní už skončila
+        if (lane < 0) { lane = laneEnd.length; laneEnd.push(p.b); } else laneEnd[lane] = p.b;
+        return { ...p, lane };
+      });
+    },
+    edDtsGutW() { const n = this.edDtsLanes.reduce((m, p) => Math.max(m, p.lane + 1), 0); return (0.9 + Math.max(0, n - 1) * 1.15 + 1.6) + 'em'; },
+    edVideoShort() {
+      const t = this.ed.task || {};
+      return ((t.VideoEncoder && t.VideoEncoder.DisplayName) || '') + ' · ' + (this.edIsCq ? (this.edQuality.name + ' ' + t.Quality) : (t.VideoBitrate + ' kb/s'));
+    },
+    // Souhrn: zvuk jako štítky „ces · DTS-HD MA 7.1 → kopie“ (sloučené jádro se nepočítá)
+    edSumAudio() {
+      const out = [];
+      (this.ed.task.AudioTracks || []).forEach((a, i) => {
+        if (this.edAudioHidden(i)) return;
+        const s = this.edAudioSrcTrack(a);
+        const m = String(s.Description || '').match(/\(([^,()]+?)(?:,\s*([\d.]+)\s*ch)?(?:,|\))/) || [];
+        const src = [s.LanguageCode || 'und', m[1] || '', m[2] || ''].filter(Boolean).join(' ');
+        const pass = this.edAudioIsPass(a);
+        const merged = Boolean(this.edDtsFullOf(i) && this.ed.dtsMode === 'merge');
+        const dst = pass ? this.t('prep_audio_copy') : (((a.Encoder && a.Encoder.DisplayName) || '') + (a.Bitrate ? ' ' + a.Bitrate : ''));
+        out.push({ k: 'a' + i, n: this.edAudioNo(i), text: src + (merged ? ' + Core' : '') + ' → ' + dst, merged });
+      });
       return out;
     },
     edActiveFilters() {
@@ -1318,9 +1383,11 @@ createApp({
     effectiveWorkersView() {
       if (this.workersPlacementMode === 'hidden') return 'hidden';
       if (this.workersPlacementMode === 'compact' || this.windowWidth < 1024) return 'compact';
-      if (this.workersPlacementMode === 'sidebar') return this.windowWidth >= 1280 ? 'sidebar' : 'compact';
+      // 2.16.0-dev.8: panel jen do volného okraje vedle obsahu (1640 px + 2 × (16 rem + 20 px) ≈ 2 240 px) – obsah se nezúží
+      const sideFits = this.windowWidth >= 2240;
+      if (this.workersPlacementMode === 'sidebar') return sideFits ? 'sidebar' : 'compact';
       if (this.headerOverflowing) {
-        return this.windowWidth >= 1280 ? 'sidebar' : 'compact';
+        return sideFits ? 'sidebar' : 'compact';
       }
       return 'bubbles';
     },
@@ -4582,16 +4649,24 @@ createApp({
       this.prepFilter = k;
       try { localStorage.setItem('hb_prep_filter', k); } catch (e) { /* jen pohodlí */ }
     },
-    prepSetSort(k) {
-      this.prepSort = k;
-      try { localStorage.setItem('hb_prep_sort', k); } catch (e) { /* jen pohodlí */ }
+    // Řazení kliknutím na záhlaví (2.16.0-dev.8): stejný sloupec = obrátit směr, jiný = jeho výchozí směr
+    prepSortBy(k, fromSelect) {
+      const defDir = { added: 'desc', name: 'asc', year: 'desc', size: 'desc', res: 'desc', preset: 'asc', out: 'asc', state: 'asc' };
+      if (!fromSelect && this.prepSortKey === k) this.prepSortDir = this.prepSortDir === 'asc' ? 'desc' : 'asc';
+      else { this.prepSortKey = k; this.prepSortDir = defDir[k] || 'asc'; }
+      try { localStorage.setItem('hb_prep_sort', this.prepSortKey + ':' + this.prepSortDir); } catch (e) { /* jen pohodlí */ }
     },
+    prepAriaSort(k) { return this.prepSortKey === k ? (this.prepSortDir === 'asc' ? 'ascending' : 'descending') : 'none'; },
+    prepBreakName(s) { return String(s || '').replace(/([._\-])/g, '$1\u200b'); },
     prepLoadPrefs() {
       try {
         const f = localStorage.getItem('hb_prep_filter');
         if (f) this.prepFilter = f;
         const s = localStorage.getItem('hb_prep_sort');
-        if (s) this.prepSort = s;
+        // starší uložené hodnoty (new / old / name / year / size / state) → klíč a směr
+        const old = { new: ['added', 'desc'], old: ['added', 'asc'], name: ['name', 'asc'], year: ['year', 'desc'], size: ['size', 'desc'], state: ['state', 'asc'] };
+        const kd = s ? (s.includes(':') ? s.split(':') : old[s]) : null;
+        if (kd) { this.prepSortKey = kd[0]; this.prepSortDir = kd[1] === 'asc' ? 'asc' : 'desc'; }
       } catch (e) { /* jen pohodlí */ }
     },
     prepState(row) {
@@ -5679,12 +5754,25 @@ createApp({
     edTrackRemove(list, i) { list.splice(i, 1); this.edChanged(''); },
     edTrackMove(list, i, d) {
       let j = i + d;
+      const audio = Boolean(this.ed.task && list === this.ed.task.AudioTracks);
       // zvuk: sloučené jádro DTS (skrytý řádek) se přeskočí
-      if (this.ed.task && list === this.ed.task.AudioTracks) while (j >= 0 && j < list.length && this.edAudioHidden(j)) j += d;
+      if (audio) while (j >= 0 && j < list.length && this.edAudioHidden(j)) j += d;
       if (j < 0 || j >= list.length) return;
+      const order = [...list.keys()];
+      order.splice(j, 0, order.splice(i, 1)[0]);
       const x = list.splice(i, 1)[0];
       list.splice(j, 0, x);
+      if (audio) this.edRemapDts(order);
       this.edChanged('');
+    },
+    // 2.16.0-dev.8: po přesunu zvukových stop (šipky, přetažení) přečíslovat dvojice DTS hned – závorky a štítky
+    // „jádro stopy N“ sedí ještě před odpovědí Manageru (ta je pak spočítá znovu). order[nová poloha] = původní index.
+    edRemapDts(order) {
+      const d = this.ed.m && this.ed.m.dts;
+      if (!d || !Array.isArray(d.pairs)) return;
+      const pos = {};
+      order.forEach((o, n) => { pos[o] = n; });
+      d.pairs = d.pairs.map(p => ({ ...p, index: pos[p.index] ?? p.index, full: p.full == null ? p.full : (pos[p.full] ?? p.full) }));
     },
     edAudioSrcLabel(a) {
       if (!a) return '';
@@ -5705,6 +5793,88 @@ createApp({
       this.edChanged('');
     },
     edDtsPairOf(i) { return ((this.ed.m?.dts?.pairs) || []).find(p => p.index === i) || null; },
+    // Závorka „+“ mezi DTS-HD MA a jeho jádrem (2.16.0-dev.8): každá dvojice ve vlastní dráze vlevo od čísla stopy
+    // Každá dvojice svou barvou, dráhy vedle sebe s větším odstupem, dráha se použije znovu, kde
+    // se závorky nepřekrývají; kde vodorovná čára jiné dvojice kříží svislou, je svislá přerušená (nejsou spojené)
+    edDtsGut(i) {
+      const L = this.edDtsLanes;
+      const out = [];
+      for (const p of L) {
+        const x = (0.9 + p.lane * 1.15) + 'em';
+        const c = p.color;
+        const through = i > p.a && i < p.b;
+        const crossed = through && L.some(q => q !== p && q.lane < p.lane && (q.a === i || q.b === i));
+        if (i === p.a) out.push({ k: 'va' + p.k, cls: 'hb-dts-v', style: { left: x, top: '50%', bottom: 0, background: c } });
+        if (i === p.b) out.push({ k: 'vb' + p.k, cls: 'hb-dts-v', style: { left: x, top: 0, height: '50%', background: c } });
+        if (through && !crossed) out.push({ k: 'vm' + p.k, cls: 'hb-dts-v', style: { left: x, top: 0, bottom: 0, background: c } });
+        if (through && crossed) {
+          out.push({ k: 'vt' + p.k, cls: 'hb-dts-v', style: { left: x, top: 0, height: 'calc(50% - 0.55em)', background: c } });
+          out.push({ k: 'vu' + p.k, cls: 'hb-dts-v', style: { left: x, top: 'calc(50% + 0.55em)', bottom: 0, background: c } });
+        }
+        if (i === p.a || i === p.b) out.push({ k: 'h' + p.k + '_' + i, cls: 'hb-dts-h', style: { left: x, right: '0.15em', top: 'calc(50% - 1px)', background: c } });
+        const kb = Math.floor((p.a + p.b + 1) / 2);          // „+“ na hranici řádků u středu závorky (nikdy na křížení)
+        if (i === kb - 1) out.push({ k: 'p' + p.k, cls: 'hb-dts-plus', t: '+', style: { left: x, top: '100%', borderColor: c, color: c } });
+      }
+      return out;
+    },
+    edDtsColorOf(i) { const p = this.edDtsPairsAll.find(x => x.full === i || x.core === i); return p ? p.color : ''; },
+    edDtsChipStyle(i) {
+      const c = this.edDtsColorOf(i);
+      return c ? { color: c, borderColor: c, background: c + '22' } : {};
+    },
+    edDtsRowCls(i) {
+      if (!this.edDtsHot) return '';
+      return this.edDtsLanes.some(p => p.a === i || p.b === i) ? 'hb-dts-row-hot' : '';
+    },
+    // Pořadí stop přetažením (2.16.0-dev.8): Sortable jen přesune řádek, Vue ho vrátí a pořadí změní v datech
+    edAudSortRef(el) { this.edTrkSortInit(el, 'audio'); },
+    edSubSortRef(el) { this.edTrkSortInit(el, 'subs'); },
+    edTrkSortInit(el, kind) {
+      const prev = ED_SORT[kind];
+      if (prev && prev.el === el) return;
+      if (prev) { try { prev.s.destroy(); } catch (e) { /* nic */ } delete ED_SORT[kind]; }
+      if (!el || typeof Sortable === 'undefined') return;
+      let next = null;
+      const s = new Sortable(el, {
+        handle: '.hb-trk-handle', draggable: 'tr[data-i]', animation: 150, ghostClass: 'sortable-ghost', dragClass: 'sortable-drag',
+        onStart: (evt) => { next = evt.item.nextSibling; },
+        onEnd: (evt) => {
+          const order = [...el.querySelectorAll('tr[data-i]')].map(tr => Number(tr.dataset.i));
+          el.insertBefore(evt.item, next);
+          if (evt.oldIndex !== evt.newIndex) this.edTrkApplyOrder(kind, order);
+        }
+      });
+      ED_SORT[kind] = { el, s };
+    },
+    edTrkApplyOrder(kind, order) {
+      const list = kind === 'audio' ? this.ed.task.AudioTracks : this.ed.task.SubtitleTracks;
+      const seen = new Set();
+      const idx = [];
+      const push = (k) => { seen.add(k); idx.push(k); };
+      for (const i of order) {
+        if (seen.has(i) || i < 0 || i >= list.length) continue;
+        if (kind === 'audio' && this.edAudioHidden(i)) continue;       // sloučené jádro jde se svou DTS-HD MA
+        push(i);
+        if (kind === 'audio') {
+          for (let k = 0; k < list.length; k++) {
+            if (!seen.has(k) && this.edAudioHidden(k) && (this.edDtsPairOf(k) || {}).full === i) push(k);
+          }
+        }
+      }
+      for (let k = 0; k < list.length; k++) if (!seen.has(k)) push(k);
+      if (idx.every((k, n) => k === n)) return;
+      const out = idx.map(k => list[k]);
+      list.splice(0, list.length, ...out);
+      if (kind === 'audio') this.edRemapDts(idx);
+      this.edChanged('');
+    },
+    edSubShort(s) {
+      const st = (s && s.SourceTrack) || {};
+      if (st.IsFakeForeignAudioScanTrack) return this.t('ed_sub_fas');
+      const base = s.IsSrtSubtitle ? ((s.SrtPath || '').split(/[\\/]/).pop()) : (st.LanguageCode || st.Language || 'und');
+      const nm = s.Name || st.Name || '';
+      return base + (nm ? ' · ' + nm : '') + (s.Forced ? ' · ' + this.t('ed_sub_forced') : '') + (s.Burned ? ' · ' + this.t('ed_sub_burn') : '');
+    },
     // 2.16.0-dev.5: DTS-HD MA a jeho jádro jako jeden řádek „DTS-HD MA + Core“ (Rozdělit / Sloučit platí pro celou úlohu)
     edDtsFullOf(i) { return ((this.ed.m?.dts?.pairs) || []).find(p => p.full === i) || null; },
     edAudioHidden(i) { const p = this.edDtsPairOf(i); return Boolean(p && p.full != null && this.ed.dtsMode === 'merge'); },

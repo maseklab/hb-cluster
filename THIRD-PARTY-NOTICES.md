@@ -55,6 +55,7 @@ Their own dependencies are installed by `pip` from PyPI (or `apt` from Debian) u
 | [Tailwind CSS](https://tailwindcss.com/) (build-time, generated CSS) | MIT |
 | [Simple Icons](https://simpleicons.org/) (Intel, AMD, NVIDIA, Arm hardware badges) | CC0-1.0 (trademarks belong to their respective owners) |
 | [Heroicons](https://heroicons.com/) and [Tabler Icons](https://tabler.io/icons) (icons in the web interface) | MIT |
+| [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) (fonts of the web interface, from [Fontsource](https://fontsource.org/), bundled in the Manager with their license files in `static/vendor/fonts/`) | SIL Open Font License 1.1 |
 
 ## Build-time only
 

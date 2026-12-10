@@ -876,6 +876,7 @@ def dts_info(task: dict, sti: dict, drop: list, mode: str, duration_s: float) ->
     dává jádro před DTS-HD MA), jinak první DTS-HD MA stejného jazyka."""
     tracks = task.get("AudioTracks") or []
     src = {int(a.get("TrackNumber") or 0): a for a in (sti or {}).get("AudioTracks") or []}
+    disc = (sti or {}).get("Type") == jb.BD_TYPE
 
     def _tn(i):
         return int(((tracks[i].get("ScannedTrack") or {}).get("TrackNumber")) or 0)
@@ -896,8 +897,11 @@ def dts_info(task: dict, sti: dict, drop: list, mode: str, duration_s: float) ->
         save += int(br / 8 * float(duration_s or 0))
         cands = [j for j in range(len(tracks)) if j != i and j not in used and _is_hd(j)]
         full = next((j for j in cands if _tn(j) == _tn(i)), None)
-        if full is None:
-            full = next((j for j in cands if _tn(j) == _tn(i) + 1 and _lang(j) == _lang(i)), None)
+        # sousední stopa zdroje: Blu-ray – HandBrake dává jádro před DTS-HD MA (o jedna dál), soubor (MKV) – jádro bývá
+        # hned za svou DTS-HD MA (o jedna dřív); u souboru by „o jedna dál“ chytlo DTS-HD MA další dvojice
+        for off in ((1, -1) if disc else (-1, 1)):
+            if full is None:
+                full = next((j for j in cands if _tn(j) == _tn(i) + off and _lang(j) == _lang(i)), None)
         if full is None:
             full = next((j for j in cands if _lang(j) == _lang(i)), None)
         if full is not None:

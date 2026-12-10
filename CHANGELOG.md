@@ -20,6 +20,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Search in New jobs:** words from the film title and year, the file or folder name or the output name, with case and diacritics ignored; *Esc* clears the search.
 - **Edit as a new job:** finished, failed and cancelled jobs in *Completed* open in the job editor as a copy, and *Add to queue as new job* adds a new job with a new number while the original stays in *Completed* unchanged; a finished file is never overwritten. A source that is already in the queue has *Convert again* in New jobs for another job from the same source (for example with a different RF).
 - **Presets (beta):** the HB Cluster presets (4K and 1080p *Analog* and *Digital*, *4K Purist*), the built-in HandBrake presets and your own presets imported from HandBrake (checked by HandBrakeCLI right away) or saved from the editor; rename, delete and export them back to HandBrake. *Default preset for films* picks the preset by resolution and the year in the name, or a fixed one, or lets you choose.
+- **Sorting by column in New jobs:** click a column header (Film, Picture, Preset, Output, Status) to sort and click it again to reverse the order; *Sort* shows the same and also sorts by date added, year and size. Series stay together with their episodes in order, and the order is remembered.
+- **Track order by dragging:** audio and subtitle tracks in the job editor can be dragged by their handle; a merged DTS core moves with its DTS-HD MA.
 - **Encoding details in the output MKV:** global tags `ENCODING_PRESET`, `ENCODING_PRESET_VER`, `ENCODING_PARAMS` (encoder, RF or bitrate, preset, tune, resolution…), `ENCODING_SOFTWARE` (HandBrake version) and `ENCODING_DATE`, readable with ffprobe and kept by a later remux with mkvmerge or FFmpeg. Only technical values – never a name, computer or worker. On by default, with its own switch in Settings → Video Processing (the *Recommended* and *Exactly like HandBrake* profiles leave it as it is).
 
 ### Changed
@@ -27,6 +29,12 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Job editor:** a larger window on large screens with text that grows with the window, and *Dimensions* shows the preview next to the settings.
 - **RF in steps of 0.5** like the HandBrake GUI – the RF slider in the editor and the RF choice for several films; any decimal value can still be typed.
 - **Select all in New jobs** selects only the rows shown by the filter and the search.
+- **One look across the web interface:** the same buttons, labels, fields, tables and windows on every tab and on phones, with consistent spacing and sizes. The Inter and JetBrains Mono fonts come with the Manager, so no internet is needed.
+- **DTS-HD MA and its core in the editor:** *Merge* and *Split* sit next to the track, every pair has its own color and bracket, hovering *Merge* highlights the pairs and all rows have the same height.
+- **Summary in the job editor:** *What you get* shows the output file, picture size, preset, video, audio and subtitles at a glance with *Edit ›* links to each tab, next to a large preview.
+- **Workers side panel** only uses the free space beside the content (windows from about 2240 px wide), so the content no longer moves or gets narrower; smaller windows show the compact badge instead. The side panel and the Settings menu stay in view when the page scrolls.
+- **Tab bar:** the middle group (Workers, Monitoring, Live Logs) sits in the middle between the first group and *Settings*, and nothing moves when *Settings* opens or is hovered.
+- **Completed:** the column headers sort the list, and the worker column is wider so worker names fit.
 
 ### Fixed
 - **Blu-ray title numbers:** before encoding a Blu-ray, the worker checks that its HandBrake has the job's playlist under the job's title number; when HandBrake numbers the titles differently, or lists the job's playlist only as an identical copy of another playlist, the title with the same content is used, otherwise the job stops with a clear error instead of encoding a different title.
@@ -39,6 +47,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Windows worker window while waiting for an update:** a worker that keeps encoding after a Manager update no longer shows *Disconnected* until the encode ends.
 - **Square buttons** (for example *Job details* in Completed) no longer show the first letter of their label next to the icon when they have keyboard focus.
 - **Bulk worker controls:** the *CPU Power Mode (All)* card no longer overflows on narrower windows.
+- **DTS cores in MKV files with several DTS-HD MA tracks** are paired with their own DTS-HD MA in the editor; before, the core of one track could be shown with the next DTS-HD MA.
 
 ## [2.15.0] - 2026-12-07
 ### Added

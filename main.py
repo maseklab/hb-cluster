@@ -22,6 +22,7 @@ import datetime
 import threading
 import urllib.parse
 import ipaddress
+import mimetypes
 from typing import Optional, List, Dict, Union
 import anyio
 from sqlalchemy import or_
@@ -62,7 +63,9 @@ fastapi_app = FastAPI(
     lifespan=_app_lifespan,
 )
 
-# /static/* = loga a ikony (hbc-gradient.svg, hbm-gradient.svg, hbm.ico, hbw.ico, favicon.ico)
+# /static/* = loga a ikony (hbc-gradient.svg, hbm-gradient.svg, hbm.ico, hbw.ico, favicon.ico), knihovny a písmo webu
+# (static/vendor). Písmo .woff2 (2.16.0-dev.8): Python 3.11 v obrazu Debianu typ nezná – bez toho by šlo jako text/plain.
+mimetypes.add_type("font/woff2", ".woff2")
 if os.path.isdir(mc.STATIC_DIR):
     fastapi_app.mount("/static", StaticFiles(directory=mc.STATIC_DIR), name="static")
 
@@ -73,7 +76,8 @@ from starlette.middleware.gzip import GZipMiddleware
 
 GZIP_EXACT = {"/", "/app.js", "/locales.js", "/login", "/api/locales"}
 GZIP_PREFIX = ("/api/v2/", "/static/vendor/")
-GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/toolset/upload", "/api/v2/backups/", "/api/v2/prep/frames/")
+GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/toolset/upload", "/api/v2/backups/", "/api/v2/prep/frames/",
+                    "/static/vendor/fonts/")   # písmo .woff2 je už komprimované (2.16.0-dev.8)
 
 
 def gzip_allowed(path: str) -> bool:
