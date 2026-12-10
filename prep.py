@@ -47,7 +47,8 @@ TMP_DIR = os.path.join(PREP_DIR, "tmp")
 MIRROR_DIR = os.path.join(PREP_DIR, "mirror")   # zrcadla Blu-ray s nesprávnými názvy souborů (workers/bd_names.py)
 CACHE_FORMAT = 2                    # zvýšit, když se změní obsah mezipaměti (struktura, sken); 2 = dev.2 (tituly
                                     # Blu-ray přesně jako libbluray 1.4 – stopy STN, kapitoly, zvuk z vybraného úseku)
-INFO_FORMAT = 2                     # zvýšit, když se změní souhrn pro tabulku (build_info) – stačí přepočítat z mezipaměti
+INFO_FORMAT = 3                     # zvýšit, když se změní souhrn pro tabulku (build_info) – stačí přepočítat z mezipaměti;
+                                    # 3 = 2.16.0-dev.10 (HDR: Dolby Vision se základem, HDR10+ i u souborů – hdr_fields)
 FOLDERS_FILE = os.path.join(PREP_DIR, "folders.json")
 FOLDER_FORMAT = 1
 FOLDER_STALE_S = 300                # údaje o složce starší než 5 min se ukážou hned a přepočítají na pozadí
@@ -834,7 +835,27 @@ def ffprobe_file(path: str, on_proc=None) -> dict:
         d = {}
     if not d.get("streams"):
         raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"ffprobe rc={rc}")
-    return summarize_ffprobe(d)
+    return summarize_ffprobe(d, hdr10plus=_ffprobe_hdr10plus(fp, path, d, on_proc))
+
+
+HDR10PLUS_PROBE_TIMEOUT_S = 30
+
+
+def _ffprobe_hdr10plus(fp: str, path: str, d: dict, on_proc=None) -> bool:
+    """HDR10+ v souboru (2.16.0-dev.10, bod 8.40): ffprobe ho ukáže jen v datech snímku (stopa nic nenese), proto
+    u obrazu PQ přečte první snímek. Nepovedené čtení = bez HDR10+ (štítek HDR10, sken HandBrake pak řekne své)."""
+    vids = [s for s in d.get("streams") or [] if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
+    if not vids or str(vids[0].get("color_transfer") or "") != "smpte2084":
+        return False
+    try:
+        rc, out, _err = ds._run([fp, "-v", "error", "-print_format", "json", "-select_streams", "v:0", "-read_intervals", "%+#1",
+                                 "-show_frames", "-show_entries", "frame=side_data_list", "-i", path],
+                                HDR10PLUS_PROBE_TIMEOUT_S, on_proc)
+        fr = (json.loads(out.decode("utf-8", "replace") or "{}").get("frames") or [])
+    except Exception:
+        return False
+    sd = [str(x.get("side_data_type") or "") for x in ((fr[0] if fr else {}).get("side_data_list") or [])]
+    return any("HDR10+" in x or "2094-40" in x for x in sd)
 
 
 def _num(v, default=0.0):
@@ -852,19 +873,16 @@ def _rate(s) -> float:
         return _num(s)
 
 
-def summarize_ffprobe(d: dict) -> dict:
+def summarize_ffprobe(d: dict, hdr10plus: bool = False) -> dict:
     fmt = d.get("format") or {}
     vids = [s for s in d.get("streams") or [] if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")]
     v = vids[0] if vids else {}
-    hdr = ""
     trc = str(v.get("color_transfer") or "")
-    sd = [str(x.get("side_data_type") or "") for x in (v.get("side_data_list") or [])]
-    if any("DOVI" in x or "Dolby Vision" in x for x in sd):
-        hdr = "DV"
-    elif trc == "smpte2084":
-        hdr = "HDR10"
-    elif trc == "arib-std-b67":
-        hdr = "HLG"
+    dovi = next((x for x in (v.get("side_data_list") or [])
+                 if "DOVI" in str(x.get("side_data_type") or "") or "Dolby Vision" in str(x.get("side_data_type") or "")), None)
+    hf = hdr_fields(dv=dovi is not None, dv_profile=_int((dovi or {}).get("dv_profile")),
+                    dv_compat=_int((dovi or {}).get("dv_bl_signal_compatibility_id"), -1),
+                    transfer={"smpte2084": "pq", "arib-std-b67": "hlg"}.get(trc, ""), hdr10plus=hdr10plus)
     audio, subs = [], []
     for s in d.get("streams") or []:
         tags = s.get("tags") or {}
@@ -885,10 +903,10 @@ def summarize_ffprobe(d: dict) -> dict:
         "duration": round(_num(fmt.get("duration")), 3),
         "bitrate": int(_num(fmt.get("bit_rate"))),
         "chapters": len(d.get("chapters") or []),
-        "video": {"codec": str(v.get("codec_name") or ""), "width": int(v.get("width") or 0), "height": int(v.get("height") or 0),
-                  "fps": _rate(v.get("avg_frame_rate") or v.get("r_frame_rate") or 0), "hdr": hdr,
-                  "pix_fmt": str(v.get("pix_fmt") or ""), "field_order": str(v.get("field_order") or ""),
-                  "bitrate": _stream_bitrate(v)},
+        "video": dict({"codec": str(v.get("codec_name") or ""), "width": int(v.get("width") or 0), "height": int(v.get("height") or 0),
+                       "fps": _rate(v.get("avg_frame_rate") or v.get("r_frame_rate") or 0),
+                       "pix_fmt": str(v.get("pix_fmt") or ""), "field_order": str(v.get("field_order") or ""),
+                       "bitrate": _stream_bitrate(v)}, **hf),
         "audio": audio[:48],
         "subs": subs[:96],
     }
@@ -914,6 +932,47 @@ def _channels_label(n: int, layout: str = "") -> str:
     return {1: "1.0", 2: "2.0", 3: "2.1", 6: "5.1", 7: "6.1", 8: "7.1"}.get(n, str(n) if n else "")
 
 
+# ------------------------------------------------------------------------------ HDR a Dolby Vision (2.16.0-dev.10, bod 8.40)
+# Základ Dolby Vision pro televize bez Dolby Vision podle dv_bl_signal_compatibility_id (1 HDR10, 6 HDR10 z UHD Blu-ray,
+# 2 SDR, 4 HLG; 0 = žádný – profil 5 a 10.0: obraz v barvách IPT, bez RPU se ukáže špatně).
+DV_BASES = {1: "HDR10", 6: "HDR10", 2: "SDR", 4: "HLG"}
+HDR_KEYS = ("hdr", "hdr_label", "hdr_base", "hdr_warn", "dv_name", "hdr10plus")
+
+
+def hdr_fields(dv: bool = False, dv_profile: int = 0, dv_compat: int = -1, transfer: str = "", hdr10plus: bool = False) -> dict:
+    """Údaje HDR zdroje pro tabulku, detail a názvy:
+    hdr – jeden štítek jako do 2.16.0-dev.9 (DV, HDR10+, HDR10, HLG; značka {hdr} v šabloně názvu),
+    hdr_label – co ukázat: u Dolby Vision i základ, který přehraje televize bez Dolby Vision („DV · HDR10“, „DV · HDR10+“),
+    hdr_base – ten základ, hdr_warn – „dv_no_base“ u Dolby Vision bez základu (profil 5), dv_name – profil („8.1“, „7“, „5“),
+    hdr10plus – dynamická metadata HDR10+ (i vedle Dolby Vision)."""
+    dv = bool(dv or dv_profile)
+    out = {"hdr": "", "hdr_label": "", "hdr_base": "", "hdr_warn": "", "dv_name": "", "hdr10plus": bool(hdr10plus)}
+    if dv:
+        base = DV_BASES.get(dv_compat, "")
+        if not base and dv_profile == 7:
+            base = "HDR10"                         # profil 7 (UHD Blu-ray): základní vrstva je vždy HDR10
+        if base == "HDR10" and hdr10plus:
+            base = "HDR10+"
+        out.update(hdr="DV", hdr_base=base, hdr_label="DV · " + base if base else "DV")
+        if dv_profile == 5 or dv_compat == 0:
+            out["hdr_warn"] = "dv_no_base"
+        if dv_profile in (8, 10) and dv_compat >= 0:
+            out["dv_name"] = f"{dv_profile}.{dv_compat}"
+        elif dv_profile:
+            out["dv_name"] = str(dv_profile)
+    elif hdr10plus:
+        out.update(hdr="HDR10+", hdr_label="HDR10+")
+    elif transfer == "pq":
+        out.update(hdr="HDR10", hdr_label="HDR10")
+    elif transfer == "hlg":
+        out.update(hdr="HLG", hdr_label="HLG")
+    return out
+
+
+def _hdr_of(m: dict) -> dict:
+    return {k: m[k] for k in HDR_KEYS if k in (m or {})}
+
+
 # ------------------------------------------------------------------------------ souhrn pro tabulku
 COMMENTARY_RE = re.compile(r"comment|koment", re.I)
 SUB_SOURCE_LABELS = {"UTF-8": "SRT", "VOBSUB": "VobSub", "CC608": "CC", "CC708": "CC"}
@@ -937,13 +996,11 @@ def hb_title_summary(t: dict) -> dict:
     col = t.get("Color") or {}
     fr = t.get("FrameRate") or {}
     dur = t.get("Duration") or {}
-    hdr = ""
-    if t.get("DolbyVisionConfigurationRecord"):
-        hdr = "DV"
-    elif int(col.get("Transfer") or 0) == HDR_TRANSFER_PQ:
-        hdr = "HDR10"
-    elif int(col.get("Transfer") or 0) == HDR_TRANSFER_HLG:
-        hdr = "HLG"
+    dvr = t.get("DolbyVisionConfigurationRecord") or {}
+    tr = int(col.get("Transfer") or 0)
+    hf = hdr_fields(dv=bool(dvr), dv_profile=_int(dvr.get("DVProfile")), dv_compat=_int(dvr.get("BLSignalCompatibilityId"), -1),
+                    transfer="pq" if tr == HDR_TRANSFER_PQ else ("hlg" if tr == HDR_TRANSFER_HLG else ""),
+                    hdr10plus=bool(t.get("HDR10+")))
     w, h = int(geo.get("Width") or 0), int(geo.get("Height") or 0)
     audio = []
     for a in t.get("AudioList") or []:
@@ -970,7 +1027,7 @@ def hb_title_summary(t: dict) -> dict:
         "duration": round(int(dur.get("Ticks") or 0) / 90000.0, 3),
         "chapters": len(t.get("ChapterList") or []),
         "width": w, "height": h, "res": _res_label(w, h), "fps": fps,
-        "codec": str(t.get("VideoCodec") or ""), "hdr": hdr, "bit_depth": int(col.get("BitDepth") or 0),
+        "codec": str(t.get("VideoCodec") or ""), **hf, "bit_depth": int(col.get("BitDepth") or 0),
         "interlaced": bool(t.get("InterlaceDetected")),
         "crop": [int(x) for x in (t.get("Crop") or [0, 0, 0, 0])][:4],
         "par": [int((geo.get("PAR") or {}).get("Num") or 1), int((geo.get("PAR") or {}).get("Den") or 1)],
@@ -983,10 +1040,12 @@ def _struct_title_main(t: dict) -> dict:
     v = t.get("video") or {}
     h = int(v.get("height") or 0)
     w = {2160: 3840, 1080: 1920, 720: 1280, 576: 720, 480: 720}.get(h, 0)
-    hdr = {"hdr10": "HDR10", "hdr10plus": "HDR10+", "dv": "DV"}.get(v.get("hdr", ""), "")
+    vh = str(v.get("hdr", "") or "")
+    hf = hdr_fields(dv=vh == "dv", dv_profile=7 if vh == "dv" else 0, transfer="pq" if vh in ("hdr10", "hdr10plus") else "",
+                    hdr10plus=vh == "hdr10plus" or bool(v.get("hdr10plus")))
     return {
         "hb": t.get("hb"), "mpls": t.get("mpls", ""), "duration": t.get("duration", 0.0), "chapters": t.get("chapters", 0),
-        "width": w, "height": h, "res": _res_label(w, h), "fps": v.get("fps", 0.0), "codec": v.get("codec", ""), "hdr": hdr,
+        "width": w, "height": h, "res": _res_label(w, h), "fps": v.get("fps", 0.0), "codec": v.get("codec", ""), **hf,
         "interlaced": str(v.get("format", "")).endswith("i"), "crop": None,
         "audio": [{"lang": a["lang"], "codec": _bd_codec_label(a["codec"]), "ch": a.get("ch", "")} for a in t.get("audio") or []],
         "subs": [{"lang": s["lang"], "codec": "PGS" if s.get("codec") == "pgs" else s.get("codec", "")} for s in t.get("subs") or []],
@@ -1008,7 +1067,7 @@ def _probe_main(pr: dict) -> dict:
     return {
         "hb": 1, "mpls": "", "duration": pr.get("duration", 0.0), "chapters": pr.get("chapters", 0),
         "width": w, "height": h, "res": _res_label(w, h), "fps": v.get("fps", 0.0), "codec": v.get("codec", ""),
-        "hdr": v.get("hdr", ""), "interlaced": v.get("field_order", "") in ("tt", "bb", "tb", "bt"), "crop": None,
+        "hdr": v.get("hdr", ""), **_hdr_of(v), "interlaced": v.get("field_order", "") in ("tt", "bb", "tb", "bt"), "crop": None,
         "audio": [{"lang": a["lang"], "codec": a["codec"], "ch": a["ch"], "name": a.get("name", ""), "commentary": a.get("commentary", False)}
                   for a in pr.get("audio") or []],
         "subs": [{"lang": s["lang"], "codec": s["codec"], "name": s.get("name", ""), "forced": s.get("forced", False)}
@@ -2529,7 +2588,7 @@ def source_detail(sid: int) -> dict:
     if not titles and scanned:                       # DVD a soubory: tituly ze skenu HandBrake
         for k, s in sorted(scanned.items(), key=lambda kv: int(kv[0])):
             titles.append({"hb": s["hb"], "mpls": s["mpls"], "duration": s["duration"], "chapters": s["chapters"],
-                           "video": {"codec": s["codec"], "height": s["height"], "hdr": s["hdr"]},
+                           "video": {"codec": s["codec"], "height": s["height"], "hdr": s["hdr"], "hdr_label": s.get("hdr_label", "")},
                            "audio": s["audio"], "subs": s["subs"], "scanned": True})
     view["detail_titles"] = titles[:2000]
     view["filtered"] = (st.get("filtered") or [])[:500]

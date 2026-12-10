@@ -532,8 +532,10 @@ def _title_view(pl: dict, hb_index: int, sizes: dict, clpi: dict) -> dict:
         "angles": max((it.get("angles", 1) for it in items), default=1),
         "segments": [[it["clip"], it["in"], it["out"]] for it in items[:400]],
         "size": size,
-        "video": {"codec": v.get("codec", ""), "format": v.get("format", ""), "height": VIDEO_HEIGHT.get(v.get("format", ""), 0),
-                  "fps": v.get("fps", 0.0), "hdr": hdr},
+        "video": dict({"codec": v.get("codec", ""), "format": v.get("format", ""), "height": VIDEO_HEIGHT.get(v.get("format", ""), 0),
+                       "fps": v.get("fps", 0.0), "hdr": hdr},
+                      # Dolby Vision s HDR10+ (2.16.0-dev.10): štítek „DV · HDR10+“; jinak beze změny tvaru údajů
+                      **({"hdr10plus": True} if hdr == "dv" and v.get("hdr10plus") else {})),
         "audio": audio,
         "subs": subs,
     }

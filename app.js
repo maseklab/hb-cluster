@@ -939,7 +939,7 @@ createApp({
       const t = this.ed.task || {};
       return ((t.VideoEncoder && t.VideoEncoder.DisplayName) || '') + ' · ' + (this.edIsCq ? (this.edQuality.name + ' ' + t.Quality) : (t.VideoBitrate + ' kb/s'));
     },
-    // Souhrn: zvuk jako štítky „ces · DTS-HD MA 7.1 → kopie“ (sloučené jádro se nepočítá)
+    // Souhrn: zvuk jako štítky „ces · DTS-HD MA 7.1 → passthru“ (sloučené jádro se nepočítá)
     edSumAudio() {
       const out = [];
       (this.ed.task.AudioTracks || []).forEach((a, i) => {
@@ -4615,7 +4615,7 @@ createApp({
       if (m.width && m.height) parts.push(`${m.width}×${m.height}`);
       else if (m.res) parts.push(m.res);
       if (m.fps) parts.push(`${Number(m.fps).toFixed(3).replace(/\.?0+$/, '')} fps`);
-      if (m.hdr) parts.push(m.hdr);
+      if (m.hdr_label || m.hdr) parts.push((m.hdr_label || m.hdr) + (m.hdr_warn === 'dv_no_base' ? ' (' + this.t('prep_hdr_nobase') + ')' : ''));
       if (m.bit_depth) parts.push(`${m.bit_depth}bit`);
       if (m.par && (m.par[0] !== m.par[1])) parts.push(`PAR ${m.par[0]}:${m.par[1]}`);
       if (m.interlaced) parts.push(this.t('prep_warn_interlaced'));
@@ -4627,8 +4627,23 @@ createApp({
     prepTitleVideo(tt) {
       const v = tt?.video || {};
       const res = v.height ? (v.height >= 2000 ? '4K' : `${v.height}${v.format && String(v.format).endsWith('i') ? 'i' : 'p'}`) : '';
-      const hdr = { hdr10: 'HDR10', hdr10plus: 'HDR10+', dv: 'DV' }[v.hdr] || v.hdr || '';
+      const hdr = v.hdr_label || { hdr10: 'HDR10', hdr10plus: 'HDR10+', dv: v.hdr10plus ? 'DV · HDR10+' : 'DV · HDR10' }[v.hdr] || v.hdr || '';
       return [this.prepCodec(v.codec), res, hdr].filter(Boolean).join(' ');
+    },
+    // HDR ve sloupci Obraz (2.16.0-dev.10, bod 8.40): Dolby Vision i se základem pro televize bez Dolby Vision („DV · HDR10“),
+    // u DV bez základu HDR10 (profil 5 – časté u WEB-DL) upozornění; souhrn z dřívějška bez nových údajů = jen štítek hdr
+    prepHdrChips(m) {
+      if (!m || !(m.hdr_label || m.hdr)) return [];
+      const out = [{ k: 'hdr', label: m.hdr_label || m.hdr, cls: 'hb-chip-violet', tip: this.prepHdrTip(m) }];
+      if (m.hdr_warn === 'dv_no_base') out.push({ k: 'warn', label: this.t('prep_hdr_nobase'), cls: 'hb-chip-amber', tip: this.t('prep_hdr_nobase_tip') });
+      return out;
+    },
+    prepHdrTip(m) {
+      if (!m) return '';
+      if (m.dv_name && m.hdr_base) return this.t('prep_hdr_dv_tip', m.dv_name, m.hdr_base);
+      if (m.hdr_warn === 'dv_no_base') return this.t('prep_hdr_nobase_tip');
+      if ((m.hdr_label || m.hdr) === 'HDR10+') return this.t('prep_hdr_10p_tip');
+      return '';
     },
     prepLangList(list) {
       const l = (list || []).map(x => x.lang || 'und');
@@ -4822,14 +4837,20 @@ createApp({
       if (r === 'bonus' || r === 'bonus_film' || r === 'bonus_setting') return { text: this.t('prep_preset_why_' + r), warn: false };
       return { text: '', warn: false };
     },
-    // Zvuk a titulky ve výsledku úlohy jako štítky (2.16.0-dev.9): štítek na stopu, výsledek („→ kopie“, „→ AC3 448 5.1“)
-    // slabší barvou; upozornění „chybí zvuk“ zvlášť nad štítky
+    // Zvuk a titulky ve výsledku úlohy jako štítky (2.16.0-dev.9): štítek na stopu, výsledek („→ passthru“ – výraz HandBrake,
+    // od 2.16.0-dev.10; „→ AC3 448 5.1“) slabší barvou; upozornění „chybí zvuk“ zvlášť nad štítky
     prepAudioWarn(j) {
       return (j && j.no_audio_first && j.lang) ? this.t('prep_audio_no_lang', this.prepLangFull(j.lang)) : '';
     },
+    // Kanály stopy výsledku jako u štítků zdroje a ve výsledku („2.0“, „5.1“): HandBrake hlásí rozložení slovy (stereo,
+    // mono, quad …) – kratší popis se do štítku vejde i s „→ passthru“ (2.16.0-dev.10)
+    prepChLabel(ch) {
+      const s = String(ch || '').replace(/\(.*\)$/, '').trim().toLowerCase();
+      return { mono: '1.0', stereo: '2.0', downmix: '2.0', quad: '4.0', hexagonal: '6.0', octagonal: '8.0' }[s] || s;
+    },
     prepAudioOutChips(j) {
       return (((j || {}).tracks || {}).audio || []).map((a, i) => {
-        const src = [a.lang, a.src, (a.ch || '').replace(/\(side\)/, '')].filter(Boolean).join(' ');
+        const src = [a.lang, a.src, this.prepChLabel(a.ch)].filter(Boolean).join(' ');
         const res = a.copy ? this.t('prep_audio_copy') : [a.enc, a.br ? a.br : '', a.mix === 'stereo' ? '2.0' : (a.mix === '5point1' ? '5.1' : '')].filter(Boolean).join(' ');
         return { k: 'a' + i, src, res, tip: `${src} → ${res}` };
       });

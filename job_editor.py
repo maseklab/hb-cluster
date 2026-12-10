@@ -1967,7 +1967,7 @@ def source_titles(data: dict) -> list:
         out.append({"hb": int(k), "mpls": "", "duration": sm["duration"], "chapters": sm["chapters"],
                     "audio": [{"lang": a["lang"], "codec": a["codec"], "ch": a.get("ch", "")} for a in sm["audio"]],
                     "subs": [{"lang": x["lang"], "codec": x["codec"]} for x in sm["subs"]],
-                    "video": {"codec": sm["codec"], "height": sm["height"], "hdr": sm["hdr"],
+                    "video": {"codec": sm["codec"], "height": sm["height"], "hdr": sm["hdr"], "hdr_label": sm.get("hdr_label", ""),
                               "format": ("%di" if sm.get("interlaced") else "%dp") % int(sm["height"] or 0)}})
     return out
 

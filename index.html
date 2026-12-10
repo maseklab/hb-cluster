@@ -102,6 +102,20 @@ Core UI Architecture:
     .hb-pill-violet { background: rgba(76, 29, 149, 0.35); border-color: #5b21b6; color: #ddd6fe; }
     .hb-pill-slate { background: #0f172a; border-color: #334155; color: #cbd5e1; }
     .hb-pill.is-on { background: #0284c7; border-color: #7dd3fc; color: #fff; box-shadow: 0 0 0 2px rgba(125, 211, 252, 0.45); }
+    /* Nové úlohy – hlavička (2.16.0-dev.10): na počítači štítky stavů v řádku (obal display: contents); do 639 px mřížka
+       3 × 2 dlaždic s názvem nad počtem a všechny ovládací prvky hlavičky stejně vysoké (40 px – na dotyk) */
+    .hb-prep-states { display: contents; }
+    @media (max-width: 639px) {
+      .hb-prep-states { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.375rem; width: 100%; }
+      .hb-prep-states .hb-pill { height: auto; min-height: 2.75rem; flex-direction: column; justify-content: center; gap: 0.05rem;
+                                 padding: 0.3rem 0.25rem; white-space: normal; text-align: center; line-height: 1.15; min-width: 0; }
+      .hb-prep-states .hb-pill-sep { display: none; }
+      .hb-prep-states .hb-pill-l { font-size: 0.6875rem; font-weight: 600; overflow-wrap: anywhere; }
+      .hb-prep-states .hb-pill-n { font-size: 0.9375rem; font-weight: 800; font-variant-numeric: tabular-nums; }
+      .hb-prep-ctl .hb-btn { height: 2.5rem; font-size: 0.75rem; padding: 0 0.85rem; }
+      .hb-prep-ctl .hb-btn-ico { width: 2.5rem; padding: 0; }
+      .hb-prep-ctl .hb-field { height: 2.5rem; }
+    }
     .hb-menu-item { display: flex; align-items: center; gap: 0.5rem; width: 100%; padding: 0.5rem 0.75rem; border-radius: 0.5rem; text-align: left; font-size: 0.75rem; font-weight: 600; color: #e2e8f0; cursor: pointer; transition: background-color .15s, color .15s; }
     .hb-menu-item:hover:not(.is-armed):not(.is-armed-warn) { background: #1e293b; }
     .hb-menu-item-warn { color: #fcd34d; }
@@ -146,13 +160,14 @@ Core UI Architecture:
     .hb-btn-act { width: var(--prep-act-w, auto); justify-content: flex-start; }
     .hb-act-ruler { position: absolute; left: -10000px; top: 0; visibility: hidden; pointer-events: none; display: flex; flex-direction: column; align-items: flex-start; }
     .hb-act-ruler > .hb-btn { width: auto; }
-    /* Stopa ve výsledku úlohy i ve zdroji (2.16.0-dev.9): technický štítek na stopu, „→ kopie“ slabší barvou, příznaky titulků
-       žlutě; dlouhý popis zdroje se zkrátí (celý text v popisku), výsledek zůstane vidět */
+    /* Stopa ve výsledku úlohy i ve zdroji (2.16.0-dev.9): technický štítek na stopu, „→ passthru“ slabší barvou; příznaky titulků
+       (vynucené, SDH, vypálené) od 2.16.0-dev.10 stejnou slabší barvou – žlutá je v HB stylu barva upozornění (bod 8.40);
+       dlouhý popis zdroje se zkrátí (celý text v popisku), výsledek zůstane vidět */
     .hb-tag-trk { gap: 0.3rem; max-width: 100%; }
     .hb-tag-trk > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .hb-tag-main { color: #e2e8f0; min-width: 0; }
     .hb-tag-sub { color: #64748b; flex-shrink: 0; }
-    .hb-tag-flag { color: #fcd34d; flex-shrink: 0; }
+    .hb-tag-flag { color: #64748b; flex-shrink: 0; }
     .hb-tag-dim { opacity: 0.7; }
     .hb-tbl-fixed { table-layout: fixed; min-width: 1150px; }
     .hb-tbl-fixed > thead > tr > th { white-space: normal; }
@@ -1379,32 +1394,41 @@ Core UI Architecture:
           <span v-for="b in prepActRuler" :key="'ar' + b.k" class="hb-btn hb-btn-s hb-btn-sec"><span class="ico-box" v-html="ico(b.ico, 'w-3.5 h-3.5')"></span><span>{{ b.label }}</span></span>
         </div>
         <div class="hb-card p-3.5 sm:p-4 w-full space-y-2.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2 min-w-0 flex-wrap">
+          <!-- hlavička (2.16.0-dev.10): na počítači název vlevo, tlačítka vpravo jako dřív; na mobilu (do 639 px) 1. řádek
+               název + ⓘ (jak seznam funguje) + ⚙, 2. řádek Přidat zdroje přes zbytek šířky + Presety – skupina tlačítek je
+               tam display: contents a pořadí dává order -->
+          <div class="hb-prep-ctl flex flex-wrap items-center justify-between gap-2" data-prep-head>
+            <div class="flex items-center gap-2 min-w-0 flex-wrap flex-1 sm:flex-none order-1">
               <span class="ico-box text-sky-400" v-html="ico('film', 'w-5 h-5')"></span>
               <h2 class="hb-title">{{ t('prep_title') }}</h2>
               <span :title="t('prep_beta_tip')" class="hb-chip hb-chip-amber">BETA</span>
               <span v-if="prepActiveCount" class="text-xs text-sky-300 font-mono">{{ t('prep_engine_status', prepActiveCount) }}</span>
             </div>
-            <div class="flex items-center gap-2 flex-wrap">
-              <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" class="hb-btn hb-btn-warn hb-btn-s">
+            <button type="button" @click="prepHelpOpen = !prepHelpOpen" :title="t('prep_help_show')" :aria-label="t('prep_help_show')"
+                    :aria-expanded="prepHelpOpen ? 'true' : 'false'" :class="prepHelpOpen ? 'is-on' : ''"
+                    class="sm:hidden order-2 hb-btn hb-btn-sec hb-btn-s hb-btn-ico text-slate-300" data-prep-help-ico>
+              <span class="ico-box" v-html="ico('info', 'w-4 h-4')"></span>
+            </button>
+            <div class="contents sm:flex sm:items-center sm:gap-2 sm:flex-wrap sm:order-3" data-prep-head-btns>
+              <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" class="hb-btn hb-btn-warn hb-btn-s order-7 sm:order-none">
                 <span class="ico-box" v-html="ico('stop-sign', 'w-4 h-4')"></span><span>{{ t('prep_cancel_all_btn') }}</span>
               </button>
-              <button type="button" @click="ppOpen()" class="hb-btn hb-btn-sec hb-btn-s" data-pp-open>
+              <button type="button" @click="ppOpen()" class="hb-btn hb-btn-sec hb-btn-s order-6 sm:order-none" data-pp-open>
                 <span class="ico-box" v-html="ico('sliders', 'w-4 h-4')"></span><span>{{ t('pp_btn') }}</span>
               </button>
-              <button type="button" @click="prepOpenSettings()" :title="t('prep_settings_tip')" :aria-label="t('prep_settings_tip')" class="hb-btn-sq text-slate-300" data-prep-settings>
+              <button type="button" @click="prepOpenSettings()" :title="t('prep_settings_tip')" :aria-label="t('prep_settings_tip')" class="hb-btn hb-btn-sec hb-btn-s hb-btn-ico text-slate-300 order-3 sm:order-none" data-prep-settings>
                 <span class="ico-box" v-html="ico('cog', 'w-4 h-4')"></span>
               </button>
-              <button type="button" @click="prepOpenPicker()" class="hb-btn hb-btn-pri hb-btn-s">
+              <span class="basis-full h-0 order-4 sm:hidden" aria-hidden="true"></span>
+              <button type="button" @click="prepOpenPicker()" class="hb-btn hb-btn-pri hb-btn-s order-5 flex-1 sm:flex-none sm:order-none" data-prep-add>
                 <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ t('prep_add_btn') }}</span>
               </button>
             </div>
           </div>
-          <!-- krátké vysvětlení: pracovní seznam, ne zrcadlo Inputs (na mobilu jen odkaz) -->
-          <div class="text-xs text-slate-300 leading-relaxed">
-            <span class="hidden sm:inline">{{ t('prep_intro') }}</span>
-            <button type="button" @click="prepHelpOpen = !prepHelpOpen" class="hb-link sm:ml-1" data-prep-help-toggle>{{ prepHelpOpen ? t('prep_help_hide') : t('prep_help_show') }}</button>
+          <!-- krátké vysvětlení: pracovní seznam, ne zrcadlo Inputs (na mobilu místo něj ⓘ v hlavičce, text v nápovědě) -->
+          <div class="hidden sm:block text-xs text-slate-300 leading-relaxed">
+            <span>{{ t('prep_intro') }}</span>
+            <button type="button" @click="prepHelpOpen = !prepHelpOpen" class="hb-link ml-1" data-prep-help-toggle>{{ prepHelpOpen ? t('prep_help_hide') : t('prep_help_show') }}</button>
           </div>
           <div v-if="prepHelpOpen" class="space-y-2" data-prep-help>
             <div class="sm:hidden text-xs text-slate-300 leading-relaxed">{{ t('prep_intro') }}</div>
@@ -1419,11 +1443,14 @@ Core UI Architecture:
           <div v-if="prep.loaded && prepHbWarn" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 text-xs px-3 py-2 rounded-lg">{{ prepHbWarn }}</div>
 
           <!-- filtr podle stavu práce (stejný vzhled jako STAV ve Frontě), řazení, úklid -->
-          <div v-if="prep.items.length" class="flex flex-wrap items-center gap-1.5 pt-0.5" data-prep-chips>
-            <span class="text-xs font-bold text-slate-400 mr-1 uppercase tracking-wide">{{ t('prep_state_lbl') }}:</span>
-            <button v-for="c in prepChips" :key="'ch' + c.k" type="button" @click="prepSetFilter(c.k)" :data-prep-chip="c.k"
-                    :class="['hb-pill-' + c.cls, prepFilter === c.k ? 'is-on' : '']"
-                    class="hb-pill">{{ c.label }}: {{ c.n }}</button>
+          <div v-if="prep.items.length" class="hb-prep-ctl flex flex-wrap items-center gap-1.5 pt-0.5" data-prep-chips>
+            <span class="text-xs font-bold text-slate-400 mr-1 uppercase tracking-wide w-full sm:w-auto">{{ t('prep_state_lbl') }}<span class="hidden sm:inline">:</span></span>
+            <!-- na mobilu mřížka 3 × 2 dlaždic (název nad počtem), na počítači display: contents = štítky v řádku jako dřív -->
+            <div class="hb-prep-states" data-prep-states>
+              <button v-for="c in prepChips" :key="'ch' + c.k" type="button" @click="prepSetFilter(c.k)" :data-prep-chip="c.k"
+                      :class="['hb-pill-' + c.cls, prepFilter === c.k ? 'is-on' : '']"
+                      class="hb-pill"><span class="hb-pill-l">{{ c.label }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ c.n }}</span></button>
+            </div>
             <div class="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:ml-auto">
               <!-- hledání textem (2.16.0-dev.7): film, soubor / složka, výstup; Esc vymaže -->
               <div class="relative w-full sm:w-60" data-prep-search>
@@ -1434,9 +1461,9 @@ Core UI Architecture:
                   <span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span>
                 </button>
               </div>
-              <label class="flex items-center gap-1.5 text-xs text-slate-400">
+              <label class="flex items-center gap-1.5 text-xs text-slate-400 w-full sm:w-auto">
                 <span class="font-bold uppercase tracking-wide">{{ t('prep_sort_lbl') }}:</span>
-                <select name="prep_sort" :aria-label="t('prep_sort_lbl')" :value="prepSortKey" @change="prepSortBy($event.target.value, true)" class="hb-field font-bold" data-prep-sort>
+                <select name="prep_sort" :aria-label="t('prep_sort_lbl')" :value="prepSortKey" @change="prepSortBy($event.target.value, true)" class="hb-field font-bold flex-1 min-w-0 sm:flex-none" data-prep-sort>
                   <option v-for="o in prepSortOpts" :key="'so' + o.k" :value="o.k">{{ o.label }}</option>
                 </select>
                 <button type="button" @click="prepSortBy(prepSortKey)" :title="t(prepSortDir === 'asc' ? 'prep_sort_asc' : 'prep_sort_desc')" :aria-label="t(prepSortDir === 'asc' ? 'prep_sort_asc' : 'prep_sort_desc')" class="hb-btn hb-btn-sec hb-btn-ico" data-prep-sort-dir>
@@ -1445,7 +1472,7 @@ Core UI Architecture:
               </label>
               <button v-if="prepCleanCount" type="button" @click="prepCleanList()" :title="t('prep_clean_tip')" data-prep-clean
                       :class="prepConfirmClean ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-sec'"
-                      class="hb-btn hb-btn-s whitespace-nowrap">
+                      class="hb-btn hb-btn-s whitespace-nowrap w-full sm:w-auto">
                 <span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span><span>{{ prepConfirmClean ? t('confirm_click_again') : t('prep_clean_btn', prepCleanCount) }}</span>
               </button>
             </div>
@@ -1552,7 +1579,7 @@ Core UI Architecture:
                         <div class="flex flex-wrap items-center gap-1">
                           <span class="font-mono font-bold text-slate-100">{{ prepFmtDur(prepMain(row).duration) }}</span>
                           <span v-if="prepMain(row).res" class="hb-chip hb-chip-indigo">{{ prepMain(row).res }}</span>
-                          <span v-if="prepMain(row).hdr" class="hb-chip hb-chip-violet">{{ prepMain(row).hdr }}</span>
+                          <span v-for="h in prepHdrChips(prepMain(row))" :key="h.k" :title="h.tip" :class="h.cls" class="hb-chip" data-prep-hdr>{{ h.label }}</span>
                           <span v-if="prepMain(row).interlaced" :title="t('prep_warn_interlaced_tip')" class="hb-chip hb-chip-amber">{{ t('prep_warn_interlaced') }}</span>
                         </div>
                         <div v-if="row.info && row.info.disc && row.info.disc !== 'file'" class="text-[11px] text-slate-500 mt-0.5" :title="prepTitlesTip(row)">{{ t('prep_disc_titles', prepMain(row).hb || '?', row.info.titles_long || row.info.titles || 0) }}</div>
@@ -1722,8 +1749,8 @@ Core UI Architecture:
                 <span :class="prepKindCls(row)" class="font-bold px-1.5 py-0.5 rounded border">{{ prepKindLabel(row) }}</span>
                 <template v-if="prepMain(row)">
                   <span class="font-mono font-bold text-slate-200">{{ prepFmtDur(prepMain(row).duration) }}</span>
-                  <span v-if="prepMain(row).res" class="bg-indigo-950/70 border border-indigo-600/70 text-indigo-200 font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).res }}</span>
-                  <span v-if="prepMain(row).hdr" class="bg-violet-950/70 border border-violet-500/70 text-violet-200 font-bold px-1.5 py-0.5 rounded">{{ prepMain(row).hdr }}</span>
+                  <span v-if="prepMain(row).res" class="hb-chip hb-chip-indigo">{{ prepMain(row).res }}</span>
+                  <span v-for="h in prepHdrChips(prepMain(row))" :key="'m' + h.k" :title="h.tip" :class="h.cls" class="hb-chip" data-prep-card-hdr>{{ h.label }}</span>
                 </template>
                 <span v-if="row.size" class="text-slate-500 font-mono">{{ prepFmtSize(row.size) }}</span>
               </div>

@@ -11,8 +11,9 @@ GUI) a nahradí jazyky presetu společným seznamem:
   datového toku), nebo jako zdroj (HandBrake); ostatní jazyky vynechat / ponechat za nimi;
 - komentáře (podle názvu stopy „Commentary“, „Komentář“ …) vynechat / ponechat na konci jazyka – Blu-ray stopy názvy
   nemají, tam komentář poznat nejde;
-- záložní AC3: když film nemá žádnou stopu AC3, přidá se jedna AC3 (448 nebo 640 kb/s, 5.1 – u stereo zdroje stereo)
-  z hlavní stopy; stopa AC3 ze zdroje (i 640 kb/s) se jen zkopíruje;
+- záložní AC3: když film nemá žádnou stopu AC3, E-AC3 ani AAC (2.16.0-dev.10 – ty přehraje skoro každá televize,
+  přehrávač i Plex / Jellyfin; dřív stačila jen AC3), přidá se jedna AC3 (448 nebo 640 kb/s, 5.1 – u stereo zdroje
+  stereo) z hlavní stopy; stopa AC3 ze zdroje (i 640 kb/s) se jen zkopíruje;
 - titulky: v jazyce vynucené → plné → SDH → ostatní (podle názvu stopy; titulky PGS na Blu-ray názvy nemají).
 Vestavěné presety HandBrake ve výchozím stavu vybírají stopy přesně jako HandBrake (rozsah pravidel jde změnit).
 
@@ -84,9 +85,21 @@ def _codec(track: dict) -> int:
     return int((track or {}).get("Codec") or 0)
 
 
-def _is_ac3_out(tr: dict) -> bool:
-    sn = str((tr.get("Encoder") or {}).get("ShortName") or "")
-    return sn in ("ac3", "copy:ac3")
+# Zvuk, který přehraje skoro každá televize, přehrávač i Plex / Jellyfin bez převodu (2.16.0-dev.10, bod 8.40): AC3,
+# E-AC3 a AAC. S takovou stopou ve výsledku se záložní AC3 nepřidává – převod ztrátového zvuku na další ztrátový nic
+# nepřidá, jen horší kvalitu a místo (AC3 448 kb/s ≈ 400 MB na dvouhodinový film).
+_WIDE_AUDIO = hc.AC_AC3 | hc.AC_FFEAC3 | hc.AC_FFAAC | hc.AC_CA_AAC | hc.AC_CA_HAAC | hc.AC_FDK_AAC | hc.AC_FDK_HAAC
+
+
+def _plays_everywhere(tr: dict) -> bool:
+    """Stopa výsledku je AC3, E-AC3 nebo AAC – kopie i převod (Auto Passthru podle kodeku zdroje)."""
+    enc = tr.get("Encoder") or {}
+    e = hc.audio_encoder(enc.get("ShortName")) or {}
+    if e.get("IsAutoPassthru"):
+        cid = _codec(tr.get("ScannedTrack"))
+    else:
+        cid = int(e.get("Id") or enc.get("Id") or 0) & ~hc.AC_PASS
+    return bool(cid & _WIDE_AUDIO)
 
 
 def _lang_of(track: dict) -> str:
@@ -185,8 +198,9 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
         audio = merged + rest
     else:
         audio = keep
-    # záložní AC3 pro celý film (autor: jedna stopa AC3 na film, 448 kb/s; AC3 ze zdroje stačí)
-    if rules["ac3"] != "off" and audio and not any(_is_ac3_out(t) for t in audio):
+    # záložní AC3 pro celý film (autor: jedna stopa AC3 na film, 448 kb/s; AC3 ze zdroje stačí – od 2.16.0-dev.10 i E-AC3
+    # nebo AAC, bod 8.40)
+    if rules["ac3"] != "off" and audio and not any(_plays_everywhere(t) for t in audio):
         main = audio[0].get("ScannedTrack") or {}
         enc = hc.audio_encoder("ac3")
         if enc and (v["container"]["mux"] & int(enc.get("CompatibleContainers") or 0)):
