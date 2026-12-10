@@ -295,10 +295,112 @@ def is_4k_sti(sti: dict) -> bool:
     return int(res.get("Width") or 0) > 1920 or int(res.get("Height") or 0) > 1088
 
 
-def preset_1080p_for(preset_key: str) -> str:
-    """Preset verze 1080p k presetu 4K filmu: 4K Analog → 1080p Analog, 4K Digital → 1080p Digital, 4K Purist →
-    1080p Analog; jiný preset → "" (použije se týž preset s omezením na 1920 × 1080)."""
-    return _HBC_1080.get(str(preset_key or ""), "")
+def preset_1080p_for(preset_key: str, table=None, kind: str = "") -> str:
+    """Preset verze 1080p k presetu 4K filmu. 2.16.0-dev.9: podle tabulky „Který preset kdy“ – preset z řádku 4K
+    (druh obrazu z výchozího presetu filmu, jinak první shodný sloupec) → týž sloupec řádku 1080p, když tam není
+    Vybrat ručně; jinak jako dřív 4K Analog → 1080p Analog, 4K Digital → 1080p Digital, 4K Purist → 1080p Analog;
+    jiný preset → "" (použije se týž preset s omezením na 1920 × 1080)."""
+    k = str(preset_key or "")
+    if table is not None and k:
+        t = preset_table(table)
+        kinds = ([kind] if kind in PRESET_KINDS else []) + [x for x in PRESET_KINDS if x != kind]
+        for kd in kinds:
+            if t["4k"][kd] == k and t["1080p"][kd] != "manual":
+                return t["1080p"][kd]
+    return _HBC_1080.get(k, "")
+
+
+# ------------------------------------------------------------------------------ výchozí preset filmu (2.16.0-dev.9)
+# Tabulka „Který preset kdy“ (Nastavení → Nové úlohy, autor 10. 12. 2026): rozlišení zdroje × druh obrazu → preset
+# nebo „manual“ (Vybrat ručně). Druh obrazu se dnes určuje podle roku v názvu (hranice nastavitelné); tabulka na tom,
+# jak se druh určí, nezávisí – po analýze zrna se jen přidá další zdroj rozhodnutí a rok zůstane jako záloha.
+# Uloží se jen buňky, které se liší od výchozích ({} = výchozí – nová výchozí hodnota v další verzi se pak projeví).
+PRESET_RES = ("4k", "1080p", "sd")
+PRESET_KINDS = ("analog", "digital", "unknown")
+DEFAULT_PRESET_TABLE = {
+    "4k": {"analog": "hbc:4K Analog", "digital": "hbc:4K Digital", "unknown": "manual"},
+    "1080p": {"analog": "hbc:1080p Analog", "digital": "hbc:1080p Digital", "unknown": "manual"},
+    "sd": {"analog": "hbc:SD Analog", "digital": "hbc:SD Digital", "unknown": "manual"},
+}
+DEFAULT_YEAR_RULES = {"analog_until": 2001, "verify_until": 2012}
+YEAR_RULE_MIN, YEAR_RULE_MAX = 1900, 2100
+_PRESET_CELL_RE = re.compile(r"^(hbc|hb|user):.{1,190}$")
+
+
+def _preset_cell(v) -> str:
+    v = str(v or "").strip() if isinstance(v, str) else ""
+    return v if (v == "manual" or _PRESET_CELL_RE.match(v)) else ""
+
+
+def preset_table(d) -> dict:
+    """Celá tabulka (každá buňka vyplněná): uložené buňky přes výchozí."""
+    d = d if isinstance(d, dict) else {}
+    out = {}
+    for r in PRESET_RES:
+        row = d.get(r) if isinstance(d.get(r), dict) else {}
+        out[r] = {k: (_preset_cell(row.get(k)) or DEFAULT_PRESET_TABLE[r][k]) for k in PRESET_KINDS}
+    return out
+
+
+def preset_table_store(d) -> dict:
+    """Co uložit do manager_config.json: jen buňky, které se liší od výchozích (všechny výchozí = {})."""
+    full = preset_table(d)
+    out = {}
+    for r in PRESET_RES:
+        for k in PRESET_KINDS:
+            if full[r][k] != DEFAULT_PRESET_TABLE[r][k]:
+                out.setdefault(r, {})[k] = full[r][k]
+    return out
+
+
+def _year_val(v, default: int) -> int:
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return default
+    return max(YEAR_RULE_MIN, min(YEAR_RULE_MAX, n))
+
+
+def year_rules(d) -> dict:
+    """Hranice roků (celé): Analog do roku analog_until, Analog s upozorněním „ověřit“ do verify_until, potom Digital.
+    verify_until nikdy menší než analog_until (stejné = bez přechodného období)."""
+    d = d if isinstance(d, dict) else {}
+    a = _year_val(d.get("analog_until"), DEFAULT_YEAR_RULES["analog_until"])
+    v = _year_val(d.get("verify_until"), DEFAULT_YEAR_RULES["verify_until"])
+    return {"analog_until": a, "verify_until": max(a, v)}
+
+
+def year_rules_store(d) -> dict:
+    r = year_rules(d)
+    return {} if r == DEFAULT_YEAR_RULES else r
+
+
+def kind_by_year(year, rules=None) -> tuple:
+    """Druh obrazu podle roku v názvu → ("analog" / "digital" / "unknown", ověřit)."""
+    try:
+        y = int(year or 0)
+    except (TypeError, ValueError):
+        y = 0
+    if not y:
+        return "unknown", False
+    r = year_rules(rules)
+    if y <= r["analog_until"]:
+        return "analog", False
+    if y <= r["verify_until"]:
+        return "analog", True
+    return "digital", False
+
+
+def res_class(sti: dict) -> str:
+    """Řádek tabulky podle zdroje: DVD a obraz pod 700 řádků → sd, nad 1920 × 1080 → 4k, jinak 1080p (720p i 1080p).
+    Stejné hranice jako výchozí preset do 2.16.0-dev.8."""
+    sti = sti or {}
+    res = sti.get("Resolution") or {}
+    w, h = int(res.get("Width") or 0), int(res.get("Height") or 0)
+    typ = sti.get("Type")
+    if int(typ if typ is not None else 3) == jb.DVD_TYPE or h < 700:
+        return "sd"
+    return "4k" if (w > 1920 or h > 1080) else "1080p"
 
 
 def limit_task_to_1080p(task: dict, sti: dict):

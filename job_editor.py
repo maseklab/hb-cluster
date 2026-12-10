@@ -511,8 +511,18 @@ def delete_preset(key: str) -> dict:
         if row is None:
             return {"ok": False, "error": "not_found"}
         db.delete(row)
-    if getattr(mc.AppState, "prep_default_preset", "") == key:      # výchozí preset pro filmy byl tento → podle roku
+    changed = False
+    if getattr(mc.AppState, "prep_default_preset", "") == key:      # výchozí preset pro filmy byl tento → podle tabulky
         mc.AppState.prep_default_preset = "auto"
+        changed = True
+    # tabulka „Který preset kdy“ (2.16.0-dev.9): buňka se smazaným presetem se vrátí na výchozí hodnotu
+    tbl = pr.preset_table_store(getattr(mc.AppState, "prep_preset_table", {}))
+    tbl2 = {r: {k: v for k, v in row.items() if v != key} for r, row in tbl.items()}
+    tbl2 = {r: row for r, row in tbl2.items() if row}
+    if tbl2 != tbl:
+        mc.AppState.prep_preset_table = tbl2
+        changed = True
+    if changed:
         mc.save_manager_config()
     return {"ok": True}
 
@@ -577,10 +587,24 @@ def year_from_name(name: str):
     return yrs[-1] if yrs else None
 
 
+def preset_table_now() -> dict:
+    """Tabulka „Který preset kdy“ z Nastavení (každá buňka vyplněná, 2.16.0-dev.9)."""
+    return pr.preset_table(getattr(mc.AppState, "prep_preset_table", {}))
+
+
+def _kind_of(notes: dict) -> str:
+    """Druh obrazu (analog / digital / unknown) z výchozího presetu v poznámkách úlohy – verze 1080p ho má po filmu."""
+    d = (notes or {}).get("default") if isinstance(notes, dict) else None
+    k = str((d or {}).get("kind") or "") if isinstance(d, dict) else ""
+    return k if k in pr.PRESET_KINDS else ""
+
+
 def default_preset_for(sti: dict, names) -> dict:
-    """{"key", "reason", "verify"}: podle Nastavení – konkrétní preset, vybrat ručně, nebo podle roku a rozlišení:
-    4K zdroj → 4K, jinak 1080p; rok do 2001 Analog, 2002–2012 Analog + „ověřit“, od 2013 Digital; bez roku, DVD a SD
-    → vybrat ručně."""
+    """{"key", "reason", "verify", …}: podle Nastavení – konkrétní preset, vybrat ručně, nebo podle tabulky „Který
+    preset kdy“ (2.16.0-dev.9): řádek podle rozlišení zdroje (4K / 1080p / SD a DVD), sloupec podle druhu obrazu –
+    dnes podle roku v názvu (hranice v Nastavení; výchozí do 2001 Analog, 2002–2012 Analog + „ověřit“, od 2013
+    Digital), bez roku sloupec „nejde určit“. Buňka Vybrat ručně (nebo smazaný preset) → bez presetu.
+    Navíc res (řádek), kind (sloupec) a by (odkud je druh: "year" / "") – pro verzi 1080p a pozdější analýzu zrna."""
     setting = str(getattr(mc.AppState, "prep_default_preset", "auto") or "auto")
     if setting == "manual":
         return {"key": "", "reason": "manual", "verify": False}
@@ -588,20 +612,21 @@ def default_preset_for(sti: dict, names) -> dict:
         d, _ = get_preset(setting)
         if d is not None:
             return {"key": setting, "reason": "setting", "verify": False}
-    res = sti.get("Resolution") or {}
-    w, h = int(res.get("Width") or 0), int(res.get("Height") or 0)
-    if int(sti.get("Type") if sti.get("Type") is not None else 3) == jb.DVD_TYPE or h < 700:
-        return {"key": "", "reason": "sd", "verify": False}
+    res_c = pr.res_class(sti)
     year = None
     for n in names or []:
         year = year_from_name(n) or year
         if year:
             break
-    if not year:
-        return {"key": "", "reason": "no_year", "verify": False}
-    res_s = "4K" if (w > 1920 or h > 1080) else "1080p"
-    prof = "Analog" if year <= 2012 else "Digital"
-    return {"key": f"hbc:{res_s} {prof}", "reason": "year", "year": year, "verify": 2002 <= year <= 2012}
+    kind, verify = pr.kind_by_year(year, getattr(mc.AppState, "prep_year_rules", {}))
+    info = {"res": res_c, "kind": kind, "by": "year" if year else ""}
+    key = preset_table_now()[res_c][kind]
+    if key != "manual" and get_preset(key)[0] is not None:
+        if year:
+            return {"key": key, "reason": "year", "year": year, "verify": verify, **info}
+        return {"key": key, "reason": "table", "verify": False, **info}
+    reason = "no_year" if not year else ("sd" if res_c == "sd" else "table_manual")
+    return {"key": "", "reason": reason, "verify": False, **info}
 
 
 # ==============================================================================
@@ -1220,12 +1245,16 @@ def bonus_preset_for(sti: dict, film_pk: str = "") -> tuple:
         return film_pk, {"key": film_pk, "reason": "bonus_film", "verify": False}
     if mode not in ("digital", "film") and get_preset(mode)[0] is not None:
         return mode, {"key": mode, "reason": "bonus_setting", "verify": False}
-    pk = "hbc:4K Digital" if pr.is_4k_sti(sti) else "hbc:1080p Digital"
+    # Digital podle rozlišení = sloupec Digital tabulky „Který preset kdy“ (2.16.0-dev.9; bonus DVD tak dostane SD
+    # Digital s anamorfními rozměry); Vybrat ručně nebo smazaný preset → jako dřív 4K / 1080p Digital
+    pk = preset_table_now()[pr.res_class(sti)]["digital"]
+    if pk == "manual" or get_preset(pk)[0] is None:
+        pk = "hbc:4K Digital" if pr.is_4k_sti(sti) else "hbc:1080p Digital"
     return pk, {"key": pk, "reason": "bonus", "verify": False}
 
 
 def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: str = "", variant: str = "main",
-                      base_task: dict = None, tinfo: dict = None) -> tuple:
+                      base_task: dict = None, tinfo: dict = None, base_kind: str = "") -> tuple:
     """Úloha ze zdroje jako HandBrake GUI + pravidla stop + název podle šablony.
     tinfo (2.16.0-dev.5) = {"key", "edition", "extra": {"kind", "name"}, "out_dir", "film_row", "film_pk"} – titul
     disku: edice verze filmu, bonus (název souboru a výchozí preset bonusu), složka filmu s bonusy.
@@ -1248,13 +1277,14 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     dflt = None
     limit_1080 = False
     if variant == "1080p" and preset_key:
-        mapped = pr.preset_1080p_for(preset_key)
+        # 4K Analog → 1080p Analog, 4K Digital → 1080p Digital, 4K Purist → 1080p Analog; 2.16.0-dev.9 podle tabulky
+        # „Který preset kdy“ (řádek 4K → týž sloupec řádku 1080p, base_kind = druh obrazu z výchozího presetu filmu)
+        mapped = pr.preset_1080p_for(preset_key, preset_table_now(), base_kind)
         if mapped:
-            preset_key = mapped               # 4K Analog → 1080p Analog, 4K Digital → 1080p Digital, 4K Purist → 1080p Analog
-        else:
-            p0 = get_preset(preset_key)[0] or {}
-            h0 = int(p0.get("PictureHeight") or 0)
-            limit_1080 = not (0 < h0 <= 1080)  # jiný preset: týž preset s omezením na 1920 × 1080
+            preset_key = mapped
+        p0 = get_preset(preset_key)[0] or {}
+        h0 = int(p0.get("PictureHeight") or 0)
+        limit_1080 = not (0 < h0 <= 1080)      # preset bez omezení na 1080p: týž preset s omezením na 1920 × 1080
     if not preset_key:
         if variant == "extra":
             preset_key, dflt = bonus_preset_for(sti, str(tinfo.get("film_pk") or ""))
@@ -1363,7 +1393,7 @@ def draft_open(source_id: int, title=None, preset_key: str = "", new: bool = Fal
     base_task = _base_task_of(row.id, tinfo.get("key") or "") if variant == "1080p" else None
     try:
         item, pk, dflt, rules_on = _build_draft_item(row, data, t_no, preset_key, variant=variant, base_task=base_task,
-                                                     tinfo=tinfo)
+                                                     tinfo=tinfo, base_kind=_kind_of(prev0 if d is not None else {}))
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     meta = get_preset(pk)[1] if pk else None
@@ -1441,7 +1471,8 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
     base_task = _base_task_of(row.id, prev.get("key") or "") if variant == "1080p" else None
     try:
         item, pk2, _, rules_on = _build_draft_item(row, data, t_no, pk, keep_name if preset_key is None else "",
-                                                   variant=variant, base_task=base_task, tinfo=tinfo)
+                                                   variant=variant, base_task=base_task, tinfo=tinfo,
+                                                   base_kind=_kind_of(prev))
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     if pk and not pk2:
@@ -1820,7 +1851,7 @@ def add_1080p_version(source_id: int, base_key: str = None) -> dict:
         tinfo = _tinfo_from(row, bn, mitem)
         try:
             item, pk, _, rules_on = _build_draft_item(row, data, int(base.title or 1), base.preset_key or "", variant="1080p",
-                                                      base_task=mitem.get("Task") or {}, tinfo=tinfo)
+                                                      base_task=mitem.get("Task") or {}, tinfo=tinfo, base_kind=_kind_of(bn))
         except ValueError as e:
             err = str(e)
             continue
@@ -2873,7 +2904,7 @@ def _rules_again(d) -> bool:
                                                     out_name=_out_name_of(old_item)[0],
                                                     variant=variant,
                                                     base_task=_base_task_of(row.id, prev.get("key") or "") if variant == "1080p" else None,
-                                                    tinfo=_tinfo_from(row, prev, old_item))
+                                                    tinfo=_tinfo_from(row, prev, old_item), base_kind=_kind_of(prev))
     except ValueError:
         return False
     item = json.loads(d0.payload or "{}")

@@ -66,6 +66,15 @@ const HB_ENC_DEVICE_ORDER = ['cpu', 'gpu', 'nvidia', 'intel', 'amd', 'mf', 'appl
 const HB_ENC_DEVICE_LABELS = { cpu: 'CPU', nvidia: 'NVIDIA', intel: 'Intel', amd: 'AMD', mf: 'MediaFoundation', apple: 'Apple' };
 // Nové úlohy (2.16, BETA): stavy zdroje, kdy se ještě načítá (prep.py ACTIVE_STATUSES)
 const PREP_ACTIVE = ['waiting', 'reading', 'scan_wait', 'scanning'];
+// Tabulka „Který preset kdy“ (2.16.0-dev.9) – stejné výchozí hodnoty jako prep_rules.DEFAULT_PRESET_TABLE / DEFAULT_YEAR_RULES
+const PREP_TABLE_RES = ['4k', '1080p', 'sd'];
+const PREP_TABLE_KINDS = ['analog', 'digital', 'unknown'];
+const PREP_TABLE_DEFAULT = {
+  '4k': { analog: 'hbc:4K Analog', digital: 'hbc:4K Digital', unknown: 'manual' },
+  '1080p': { analog: 'hbc:1080p Analog', digital: 'hbc:1080p Digital', unknown: 'manual' },
+  sd: { analog: 'hbc:SD Analog', digital: 'hbc:SD Digital', unknown: 'manual' }
+};
+const PREP_YEARS_DEFAULT = { analog_until: 2001, verify_until: 2012 };
 // Nové úlohy (2.16.0-dev.4): jazyky pro pravidla stop (ISO 639-2/T jako HandBrake; und = nezjištěný) a jejich názvy
 const PREP_LANG_CODES = ['ces', 'slk', 'eng', 'deu', 'fra', 'spa', 'ita', 'por', 'pol', 'hun', 'rus', 'ukr', 'nld', 'swe', 'dan', 'nor', 'fin', 'jpn', 'kor', 'zho', 'und'];
 const PREP_LANG_NAMES = {
@@ -228,6 +237,11 @@ createApp({
       prepHelpOpen: false,
       prepConfirmClean: false,
       prepConfirmRow: 0,
+      prepActW: 0,                 // šířka tlačítek ve sloupci akcí Nových úloh (2.16.0-dev.9, prepMeasureAct)
+      setDraft: {},                // rozepsané hodnoty polí s okamžitým uložením (2.16.0-dev.9, setDraftVal)
+      prepTableResetArmed: false,  // Nastavení → tabulka „Který preset kdy“: Obnovit výchozí (dvojí potvrzení)
+      prepTableRes: PREP_TABLE_RES,
+      prepTableKinds: PREP_TABLE_KINDS,
       prepOpenJobs: {},
       prepOpenSeries: {},
       prepBulkBusy: '',
@@ -791,6 +805,47 @@ createApp({
     },
     prepSortOpts() {
       return ['added', 'name', 'year', 'size', 'res', 'preset', 'out', 'state'].map(k => ({ k, label: this.t('prep_sortk_' + k) }));
+    },
+    // Sloupec akcí Nových úloh (2.16.0-dev.9): všechna tlačítka, která se tam můžou objevit (i potvrzení Odebrat a počet
+    // úloh se dvěma číslicemi) – nejširší v jazyce webu určí šířku všech, takže se sloupec při změně stavů nehne
+    prepActRuler() {
+      return [
+        { k: 'q', ico: 'plus', label: this.t('prep_act_queue') },
+        { k: 'qn', ico: 'plus', label: this.t('prep_act_queue_n', 88) },
+        { k: 'e', ico: 'pencil', label: this.t('prep_act_edit') },
+        { k: 'j', ico: 'chevron-right', label: this.t('prep_act_jobs') },
+        { k: 'iq', ico: 'list', label: this.t('prep_act_in_queue') },
+        { k: 'ag', ico: 'copy', label: this.t('prep_act_again') },
+        { k: 'rm', ico: 'x', label: this.t('prep_act_remove') },
+        { k: 'rmc', ico: 'x', label: this.t('prep_act_remove_confirm') },
+        { k: 'rs', ico: 'refresh', label: this.t('prep_rescan_btn') },
+        { k: 'ep', ico: 'chevron-right', label: this.t('prep_series_episodes') }
+      ];
+    },
+    prepActStyle() { return this.prepActW ? { '--prep-act-w': this.prepActW + 'px' } : {}; },
+    // Nastavení → Nové úlohy → tabulka „Který preset kdy“ a hranice roků (2.16.0-dev.9); Manager posílá celou tabulku
+    prepTable() {
+      const d = ((this.state && this.state.settings) || {}).prep_preset_table || {};
+      const out = {};
+      for (const r of PREP_TABLE_RES) {
+        out[r] = {};
+        for (const k of PREP_TABLE_KINDS) {
+          const v = d[r] && typeof d[r][k] === 'string' && d[r][k] ? d[r][k] : PREP_TABLE_DEFAULT[r][k];
+          out[r][k] = v;
+        }
+      }
+      return out;
+    },
+    prepTableIsDefault() {
+      const t = this.prepTable, y = this.prepYears;
+      return PREP_TABLE_RES.every(r => PREP_TABLE_KINDS.every(k => t[r][k] === PREP_TABLE_DEFAULT[r][k]))
+        && y.analog_until === PREP_YEARS_DEFAULT.analog_until && y.verify_until === PREP_YEARS_DEFAULT.verify_until;
+    },
+    prepYears() {
+      const y = ((this.state && this.state.settings) || {}).prep_year_rules || {};
+      const a = Number(y.analog_until) || PREP_YEARS_DEFAULT.analog_until;
+      const v = Number(y.verify_until) || PREP_YEARS_DEFAULT.verify_until;
+      return { analog_until: a, verify_until: Math.max(a, v) };
     },
     prepView() {
       const items = this.prepFilteredItems.slice();
@@ -2116,6 +2171,9 @@ createApp({
       const n = this.normalizeWorkerName(nv);
       if (n !== nv) this.addWorkerModal.workerName = n;
     },
+    // šířka tlačítek akcí Nových úloh (2.16.0-dev.9): po otevření záložky a po změně jazyka znovu změřit
+    activeTab(nv) { if (nv === 'prep') this.prepMeasureActSoon(); },
+    uiLang() { if (this.activeTab === 'prep') this.prepMeasureActSoon(); },
     canDragReorder(val) {
       if (this.sortableInstance) {
         this.sortableInstance.option('disabled', !val);
@@ -4504,9 +4562,10 @@ createApp({
       return out;
     },
     prepSubChips(row) {
+      // titulky zdroje (převedený film): jazyk + příznak vynucené jako u výsledku úlohy (2.16.0-dev.9; dřív hvězdička)
       const s = (this.prepMain(row)?.subs || []);
-      const out = s.slice(0, 6).map(x => ({ label: this.prepLangName(x.lang) + (x.forced ? '*' : ''), tip: [x.codec, x.name, x.forced ? this.t('prep_forced') : ''].filter(Boolean).join(' · ') }));
-      if (s.length > 6) out.push({ label: '+' + (s.length - 6), tip: s.slice(6).map(x => x.lang).join(', ') });
+      const out = s.slice(0, 6).map(x => ({ label: this.prepLangName(x.lang), flags: x.forced ? this.t('prep_sub_forced') : '', tip: [x.codec, x.name, x.forced ? this.t('prep_forced') : ''].filter(Boolean).join(' · ') }));
+      if (s.length > 6) out.push({ label: '+' + (s.length - 6), flags: '', tip: s.slice(6).map(x => x.lang).join(', ') });
       return out;
     },
     prepMarks(row) {
@@ -4756,32 +4815,92 @@ createApp({
       }
       const r = w.reason || '';
       if (r === 'year') return { text: this.t(w.verify ? 'prep_preset_why_year_verify' : 'prep_preset_why_year', w.year || ''), warn: Boolean(w.verify) };
+      if (r === 'table') return { text: this.t('prep_preset_why_table'), warn: false };     // bez roku – preset z tabulky (2.16.0-dev.9)
       if (r === 'series') return { text: this.t('prep_preset_why_series'), warn: false };
       if (r === 'setting') return { text: this.t('prep_preset_why_setting'), warn: false };
       if (r === 'chosen') return { text: this.t('prep_preset_why_chosen'), warn: false };
       if (r === 'bonus' || r === 'bonus_film' || r === 'bonus_setting') return { text: this.t('prep_preset_why_' + r), warn: false };
       return { text: '', warn: false };
     },
-    prepAudioOut(j) {
-      // sloupec Zvuk ve výsledku: „ces TrueHD 7.1 → kopie“, „eng AAC 2.0 → AC3 448“
-      const out = (((j || {}).tracks || {}).audio || []).map((a, i) => {
-        const src = [a.src, (a.ch || '').replace(/\(side\)/, '')].filter(Boolean).join(' ');
-        const res = a.copy ? this.t('prep_audio_copy') : [a.enc, a.br ? a.br : '', a.mix === 'stereo' ? '2.0' : (a.mix === '5point1' ? '5.1' : '')].filter(Boolean).join(' ');
-        return { k: 'a' + i, text: `${a.lang} ${src} → ${res}`, warn: false };
-      });
-      if (j && j.no_audio_first && j.lang) out.unshift({ k: 'nl', text: this.t('prep_audio_no_lang', this.prepLangFull(j.lang)), warn: true });
-      return out;
+    // Zvuk a titulky ve výsledku úlohy jako štítky (2.16.0-dev.9): štítek na stopu, výsledek („→ kopie“, „→ AC3 448 5.1“)
+    // slabší barvou; upozornění „chybí zvuk“ zvlášť nad štítky
+    prepAudioWarn(j) {
+      return (j && j.no_audio_first && j.lang) ? this.t('prep_audio_no_lang', this.prepLangFull(j.lang)) : '';
     },
-    prepSubsOut(j) {
-      const subs = (((j || {}).tracks || {}).subs || []);
-      if (!subs.length) return '—';
-      return subs.map(s => {
-        if (s.lang === 'fas') return this.t('prep_sub_fas');
-        const fl = [s.forced ? this.t('prep_sub_forced') : '', s.sdh ? 'SDH' : '', s.burn ? this.t('prep_sub_burn') : ''].filter(Boolean).join(' ');
-        return s.lang + (fl ? ' ' + fl : '');
-      }).join(', ');
+    prepAudioOutChips(j) {
+      return (((j || {}).tracks || {}).audio || []).map((a, i) => {
+        const src = [a.lang, a.src, (a.ch || '').replace(/\(side\)/, '')].filter(Boolean).join(' ');
+        const res = a.copy ? this.t('prep_audio_copy') : [a.enc, a.br ? a.br : '', a.mix === 'stereo' ? '2.0' : (a.mix === '5point1' ? '5.1' : '')].filter(Boolean).join(' ');
+        return { k: 'a' + i, src, res, tip: `${src} → ${res}` };
+      });
+    },
+    prepSubsOutChips(j) {
+      // titulky: štítek jazyka s příznaky (vynucené, SDH, vypálené); hledání cizí řeči jako vlastní štítek
+      return (((j || {}).tracks || {}).subs || []).map((x, i) => {
+        if (x.lang === 'fas') return { k: 's' + i, lang: this.t('prep_sub_fas'), flags: '', tip: this.t('prep_sub_fas') };
+        const flags = [x.forced ? this.t('prep_sub_forced') : '', x.sdh ? 'SDH' : '', x.burn ? this.t('prep_sub_burn') : ''].filter(Boolean).join(' · ');
+        return { k: 's' + i, lang: x.lang || 'und', flags, tip: [x.lang || 'und', flags].filter(Boolean).join(' · ') };
+      });
     },
     prepRowDim(row) { return ['done', 'missing'].includes((row.state || {}).k); },
+    prepMeasureAct() {
+      // nejširší tlačítko z pravítka (skryté, stejné třídy jako ve sloupci) → --prep-act-w na záložce Nové úlohy
+      const box = document.querySelector('[data-prep-act-ruler]');
+      if (!box) return;
+      let w = 0;
+      for (const el of box.children) w = Math.max(w, el.getBoundingClientRect().width);
+      if (w > 0) this.prepActW = Math.ceil(w);
+    },
+    prepMeasureActSoon() {
+      this.$nextTick(() => {
+        this.prepMeasureAct();
+        if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => this.prepMeasureAct()).catch(() => {});
+      });
+    },
+    prepTableMissing(key) {
+      // preset v buňce tabulky, který už v seznamu presetů není (smazaný, nebo vestavěný z jiné verze HandBrake)
+      const k = String(key || '');
+      if (!k || k === 'manual' || !this.presets.loaded) return false;
+      return !(this.presets.items || []).some(p => p.key === k);
+    },
+    setPrepTableCell(r, k, v) {
+      if (!PREP_TABLE_RES.includes(r) || !PREP_TABLE_KINDS.includes(k)) return;
+      const t = JSON.parse(JSON.stringify(this.prepTable));
+      t[r][k] = String(v || 'manual');
+      this.setPrepSetting('prep_preset_table', t);
+    },
+    // Pole s okamžitým uložením při opuštění (:value + @change – Nastavení → Nové úlohy, tituly disku, sloty grafiky):
+    // rozepsaná hodnota se drží tady, dokud pole neopustíte. Bez toho ji vrátilo každé obnovení stránky
+    // (dotaz na stav po 2 s, první znak v Nastavení) – Vue u :value při překreslení vždy vrací uloženou hodnotu.
+    setDraftVal(key, cur) { return Object.prototype.hasOwnProperty.call(this.setDraft, key) ? this.setDraft[key] : cur; },
+    setDraftInput(key, ev) { this.setDraft = { ...this.setDraft, [key]: ev.target.value }; },
+    setDraftDone(key) {
+      if (!Object.prototype.hasOwnProperty.call(this.setDraft, key)) return;
+      const d = { ...this.setDraft };
+      delete d[key];
+      this.setDraft = d;
+    },
+    setPrepYears(key, v) {
+      const n = Math.min(2100, Math.max(1900, Math.round(Number(v)) || PREP_YEARS_DEFAULT[key] || 2001));
+      const y = { ...this.prepYears, [key]: n };
+      if (key === 'analog_until' && y.verify_until < n) y.verify_until = n;    // přechodné období nikdy záporné
+      if (key === 'verify_until' && n < y.analog_until) y.verify_until = y.analog_until;
+      this.setPrepSetting('prep_year_rules', y);
+    },
+    prepTableReset() {
+      // Obnovit výchozí tabulku i hranice roků – dvojí potvrzení (přepíše vlastní nastavení)
+      if (!this.prepTableResetArmed) {
+        this.prepTableResetArmed = true;
+        clearTimeout(this._prepTableResetTimer);
+        this._prepTableResetTimer = setTimeout(() => { this.prepTableResetArmed = false; }, 4000);
+        return;
+      }
+      this.prepTableResetArmed = false;
+      if (!this.state.settings) return;
+      this.state.settings.prep_preset_table = JSON.parse(JSON.stringify(PREP_TABLE_DEFAULT));
+      this.state.settings.prep_year_rules = { ...PREP_YEARS_DEFAULT };
+      this.saveGlobalSettings();
+    },
     prepCleanList() {
       // Uklidit převedené a nenalezené: dvojí potvrzení, maže jen řádky seznamu (soubory v Inputs se nemění)
       if (!this.prepConfirmClean) {

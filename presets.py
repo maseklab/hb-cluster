@@ -4,7 +4,7 @@
 """
 Presety v záložce Nové úlohy. Tři druhy (klíč presetu = druh:název / číslo):
 
-  hbc:<název>  presety HB Clusteru – sada x265 autora (4K / 1080p Analog / Digital a 4K Purist). Jsou v kódu,
+  hbc:<název>  presety HB Clusteru – sada x265 autora (4K / 1080p / SD Analog / Digital a 4K Purist). Jsou v kódu,
                nejdou přepsat ani smazat (jde z nich udělat vlastní). Popis bere web z locales (cs / en).
   hb:<název>   vestavěné presety HandBrake. Manager je bere za běhu ze svého HandBrakeCLI (--preset-list,
                --preset-export) a ukládá do mezipaměti podle verze – do repozitáře se z HandBrake nic nekopíruje.
@@ -43,6 +43,10 @@ HBC_FOLDER = "HB Cluster"
 #   - titulky ve všech presetech v pořadí čeština, angličtina, neurčený jazyk (u 4K bylo und, ces, eng),
 #   - ořez automaticky (hodnoty ořezu v presetu se nepoužijí – GUI je u filmu počítá znovu),
 #   - 4K Purist (8. 12. 10:33): RF 17, slower, psy-rd 2.0, psy-rdoq 1.5, ostatní jako 4K Analog.
+#   - SD Analog / SD Digital (2.16.0-dev.9, autor 10. 12.): DVD a zdroje pod 700 řádků – jako 1080p, ale RF o 2 nižší
+#     (17 / 18 – obraz se na televizi zvětšuje 2–4×) a anamorfní rozměry Automaticky (s Žádné by 16:9 PAL DVD
+#     720 × 576 vyšlo 720 × 404). Nejvýš 1920 × 1080 jako 1080p – zdroj „pod 700 řádků“ může být i 1280 × 536
+#     a nesmí se zmenšit. Prokládané DVD řeší Nastavení „Prokládaný zdroj: zapnout odstranění prokládání rovnou“.
 # ------------------------------------------------------------------------------
 _HBC_BASE = {
     "AlignAVStart": False, "AudioAutomaticNamingBehavior": "unnamed",
@@ -85,12 +89,17 @@ _HBC_DEFS = [
     ("1080p Analog", "preset_desc_hbc_1080p_analog", {"VideoQualitySlider": 19, "VideoOptionExtra": _ANALOG_X265,
                                                       "PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "off"}),
     ("1080p Digital", "preset_desc_hbc_1080p_digital", {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "off"}),
+    ("SD Analog", "preset_desc_hbc_sd_analog", {"VideoQualitySlider": 17, "VideoOptionExtra": _ANALOG_X265,
+                                                "PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "auto"}),
+    ("SD Digital", "preset_desc_hbc_sd_digital", {"VideoQualitySlider": 18, "PictureWidth": 1920, "PictureHeight": 1080,
+                                                  "PicturePAR": "auto"}),
     ("4K Purist", "preset_desc_hbc_4k_purist", {"VideoQualitySlider": 17, "VideoPreset": "slower",
                                                 "VideoOptionExtra": _PURIST_X265}),
 ]
 # Generace presetů HB Clusteru – zapisuje se do výsledného MKV (tag ENCODING_PRESET_VER). Při změně parametrů
 # presetu zvýšit o 1 (t43 hlídá otisk parametrů každé generace).
-HBC_GEN = {"4K Analog": 1, "4K Digital": 1, "1080p Analog": 1, "1080p Digital": 1, "4K Purist": 1}
+HBC_GEN = {"4K Analog": 1, "4K Digital": 1, "1080p Analog": 1, "1080p Digital": 1, "SD Analog": 1, "SD Digital": 1,
+           "4K Purist": 1}
 # Popisy pro export a pro případ, že web locales nemá (česky / anglicky)
 HBC_DESC = {
     "preset_desc_hbc_4k_analog": (
@@ -108,6 +117,16 @@ HBC_DESC = {
     "preset_desc_hbc_1080p_digital": (
         "Čistý obraz a moderní filmy. Pro filmy natočené digitálně a animované filmy.",
         "Clean picture and modern films. For films shot digitally and animated films."),
+    "preset_desc_hbc_sd_analog": (
+        "Filmové zrno v nízkém rozlišení. Pro DVD a další SD zdroje natočené na film: nižší RF (obraz se na televizi "
+        "zvětšuje) a anamorfní rozměry zůstanou jako ve zdroji.",
+        "Film grain in low resolution. For DVDs and other SD sources shot on film: lower RF (the picture gets upscaled "
+        "on the TV) and anamorphic dimensions kept as in the source."),
+    "preset_desc_hbc_sd_digital": (
+        "Čisté DVD a SD. Pro DVD a další SD zdroje natočené digitálně a animované: nižší RF a anamorfní rozměry "
+        "zůstanou jako ve zdroji.",
+        "Clean DVD and SD. For DVDs and other SD sources shot digitally and animated films: lower RF and anamorphic "
+        "dimensions kept as in the source."),
     "preset_desc_hbc_4k_purist": (
         "Nekompromisní srdcovky. Nejvyšší kvalita pro nejoblíbenější filmy – větší soubor a mnohem delší převod.",
         "Uncompromising favourites. Top quality for your most beloved films – bigger files and much longer encodes."),

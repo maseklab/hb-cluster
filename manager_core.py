@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.8"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.9"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -450,6 +450,10 @@ class AppState:
     # "manual" = vybrat ručně, jinak klíč presetu (hbc:… / user:… / hb:…); prokládaný zdroj → filtr rovnou zapnout
     prep_default_preset = "auto"
     prep_interlace_auto = True     # 2.16.0-dev.4: výchozí zapnuto (součást profilu „Doporučeno“)
+    # 2.16.0-dev.9: „auto“ = tabulka „Který preset kdy“ (rozlišení × druh obrazu, prep_rules.DEFAULT_PRESET_TABLE) a hranice
+    # roků pro druh obrazu (prep_rules.DEFAULT_YEAR_RULES); ukládají se jen hodnoty jiné než výchozí ({} = výchozí)
+    prep_preset_table = {}
+    prep_year_rules = {}
     # Nové úlohy – dávka (2.16.0-dev.4): pravidla stop, pojmenování výstupu, verze 1080p u 4K, úklid seznamu a presety
     # seriálů (slovníky se ukládají v manager_config.json; ověřuje je prep_rules / sanitize_prep_settings)
     prep_track_rules = {}          # {} = výchozí pravidla (prep_rules.DEFAULT_TRACK_RULES)
@@ -1063,7 +1067,7 @@ CONFIG_KEYS = (
     "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb"
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
-CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets")
+CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets", "prep_preset_table", "prep_year_rules")
 
 
 def sanitize_series_presets(d) -> dict:
@@ -1091,6 +1095,8 @@ def sanitize_prep_settings():
     AppState.prep_track_rules = _pr.sanitize_track_rules(AppState.prep_track_rules)
     AppState.prep_naming = _pr.sanitize_naming(AppState.prep_naming)
     AppState.prep_series_presets = sanitize_series_presets(AppState.prep_series_presets)
+    AppState.prep_preset_table = _pr.preset_table_store(AppState.prep_preset_table)
+    AppState.prep_year_rules = _pr.year_rules_store(AppState.prep_year_rules)
     if AppState.prep_add_1080p not in ("never", "always"):
         AppState.prep_add_1080p = "never"
     AppState.prep_auto_clean = bool(AppState.prep_auto_clean)

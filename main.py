@@ -5204,6 +5204,9 @@ def _prep_settings_view() -> dict:
     return {
         "prep_scan_parallel": int(getattr(mc.AppState, "prep_scan_parallel", 1) or 1),
         "prep_default_preset": str(getattr(mc.AppState, "prep_default_preset", "auto") or "auto"),
+        # 2.16.0-dev.9: tabulka „Který preset kdy“ (každá buňka vyplněná) a hranice roků pro druh obrazu
+        "prep_preset_table": prep_rules.preset_table(getattr(mc.AppState, "prep_preset_table", {})),
+        "prep_year_rules": prep_rules.year_rules(getattr(mc.AppState, "prep_year_rules", {})),
         "prep_track_rules": prep_rules.sanitize_track_rules(getattr(mc.AppState, "prep_track_rules", {})),
         "prep_naming": prep_rules.sanitize_naming(getattr(mc.AppState, "prep_naming", {})),
         "prep_add_1080p": str(getattr(mc.AppState, "prep_add_1080p", "never") or "never"),
@@ -5248,6 +5251,12 @@ def _apply_prep_settings(st: dict) -> bool:
     dp = st.get("prep_default_preset")
     if isinstance(dp, str) and len(dp) <= 200 and re.match(r"^(auto|manual|(hbc|hb|user):.+)$", dp):
         mc.AppState.prep_default_preset = dp
+    # Tabulka „Který preset kdy“ a hranice roků (2.16.0-dev.9): jen tvar klíčů (bez dotazu do databáze, viz výše) –
+    # smazaný nebo neexistující preset v buňce znamená při sestavení úlohy Vybrat ručně
+    if isinstance(st.get("prep_preset_table"), dict):
+        mc.AppState.prep_preset_table = prep_rules.preset_table_store(st["prep_preset_table"])
+    if isinstance(st.get("prep_year_rules"), dict):
+        mc.AppState.prep_year_rules = prep_rules.year_rules_store(st["prep_year_rules"])
     if st.get("prep_scan_where") in svc.WHERE_MODES:
         mc.AppState.prep_scan_where = st["prep_scan_where"]
     if st.get("prep_frames_cache_mb") is not None:
