@@ -2374,7 +2374,8 @@ def draft_view(d: dict, marks: dict) -> dict:
             "updated": d.get("updated") or "", "reviewed": bool(notes.get("reviewed")),
             # titul disku (2.16.0-dev.5): klíč, edice verze filmu, bonus (druh, název), složka výstupu
             "key": notes.get("key") or "", "edition": notes.get("edition") or "",
-            "extra": notes.get("extra") or None, "dir": sm.get("dir", "")}
+            "extra": notes.get("extra") or None, "dir": sm.get("dir", ""),
+            "episode": notes.get("episode") or None}                       # díl seriálu na disku (2.16.0-dev.11)
 
 
 def title_reasons(tsel: dict, drafts: list) -> list:
@@ -2386,7 +2387,7 @@ def title_reasons(tsel: dict, drafts: list) -> list:
     if len(sm.get("versions") or []) >= 2 and not tsel.get("cuts_ok") and not tsel.get("bonus_of"):
         out.append({"code": "cuts", "n": len(sm["versions"])})
     reviewed = any(d.get("reviewed") for d in drafts if d.get("variant") == "main")
-    if sm.get("episodes") and not reviewed:
+    if sm.get("episodes") and not reviewed and not sm.get("series"):     # seriál na disku: díly už jsou úlohy (dev.11)
         out.append({"code": "episodes"})
     if sm.get("suggest") and not tsel.get("bonus_of") and not reviewed:
         out.append({"code": "bonus_disc", "film": sm["suggest"]})
@@ -2467,8 +2468,12 @@ def _drafts_by_source(db, sids=None) -> dict:
             nt = {}
         out.setdefault(int(sid), []).append({"id": int(did), "title": title, "preset_key": pk or "", "notes": nt,
                                              "updated": upd.isoformat() + "Z" if upd else ""})
-    for lst in out.values():                      # hlavní úloha první, odvozené verze za ní
-        lst.sort(key=lambda d: (0 if (d["notes"].get("variant") or "main") == "main" else 1, d["id"]))
+    def _order(d):                                # hlavní úloha první, díly seriálu podle čísla, odvozené verze za ní
+        v = d["notes"].get("variant") or "main"
+        ep = d["notes"].get("episode") or {}
+        return (0 if v == "main" else 1 if v == "episode" else 2, int(ep.get("e") or 0) if v == "episode" else 0, d["id"])
+    for lst in out.values():
+        lst.sort(key=_order)
     return out
 
 
@@ -2496,7 +2501,7 @@ def _row_view(r, index, live, drafts=None) -> dict:
         v["tsum"] = {"n": int(tsm.get("n") or 0), "on": int(tsm.get("on") or 0), "extras_on": int(tsm.get("extras_on") or 0),
                      "versions": len(tsm.get("versions") or []), "episodes": bool(tsm.get("episodes")),
                      "pending": len(tsm.get("pending") or []), "bonus_of": tsel.get("bonus_of"),
-                     "cuts_ok": bool(tsel.get("cuts_ok"))}
+                     "cuts_ok": bool(tsel.get("cuts_ok")), "series": tsm.get("series") or None}
     lv = live.get(r.id)
     if lv:
         v["live"] = lv

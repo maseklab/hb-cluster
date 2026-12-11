@@ -1479,8 +1479,8 @@ Core UI Architecture:
           </div>
 
           <!-- lišta výběru: hromadné úpravy (B2) -->
-          <div v-if="prepSel.length" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/70 rounded-xl px-3 py-2 text-xs" data-prep-bulk>
-            <span class="font-bold text-sky-100 mr-1">{{ t('prep_sel_count', prepSel.length) }}</span>
+          <div v-if="prepSelAny" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/70 rounded-xl px-3 py-2 text-xs" data-prep-bulk>
+            <span class="font-bold text-sky-100 mr-1" data-prep-sel-count>{{ prepSel.length ? t('prep_sel_count', prepSel.length) + ' · ' : '' }}{{ t('prep_sel_jobs_n', prepSelJobIds.length) }}</span>
             <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
               <option value="">{{ t('prep_bulk_preset') }}…</option>
               <optgroup v-for="g in edPresetGroups" :key="'bg' + g.label" :label="g.label">
@@ -1492,21 +1492,21 @@ Core UI Architecture:
               <option v-for="q in prepRfOptions" :key="'rf' + q" :value="q">RF {{ q }}</option>
             </select>
             <button type="button" @click="prepBulk('rules')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_rules_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-rules>{{ t('prep_bulk_rules') }}</button>
-            <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_1080p_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-1080p>+ {{ t('prep_bulk_1080p') }}</button>
-            <button type="button" @click="prepBulk('rename')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_rename_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-rename>{{ t('prep_bulk_rename') }}</button>
+            <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :title="t('prep_bulk_1080p_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-1080p>+ {{ t('prep_bulk_1080p') }}</button>
+            <button type="button" @click="prepBulk('rename')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :title="t('prep_bulk_rename_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-rename>{{ t('prep_bulk_rename') }}</button>
             <span class="w-px h-5 bg-slate-700 mx-0.5 hidden sm:block"></span>
-            <button type="button" @click="prepRescan(prepSel)" :title="t('prep_rescan_tip')" class="hb-btn hb-btn-sec hb-btn-s">
+            <button type="button" @click="prepRescan(prepSel)" :disabled="!prepSel.length" :title="t('prep_rescan_tip')" class="hb-btn hb-btn-sec hb-btn-s">
               <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('prep_rescan_btn') }}</span>
             </button>
             <button v-if="prepSelBusy" type="button" @click="prepCancel(false)" class="hb-btn hb-btn-sec hb-btn-s">{{ t('prep_cancel_btn') }}</button>
-            <button type="button" @click="prepRemove()" :title="t('prep_remove_tip')"
+            <button type="button" @click="prepRemove()" :disabled="!prepSel.length" :title="t('prep_remove_tip')"
                     :class="prepConfirm === 'remove' ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'"
                     class="hb-btn hb-btn-s">
               <span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span><span>{{ prepConfirm === 'remove' ? t('confirm_click_again') : t('prep_remove_btn') }}</span>
             </button>
             <button type="button" @click="prepQueueDrafts(prepSelDrafts)" :disabled="!prepSelDrafts.length || Boolean(prepBulkBusy)" :title="t('prep_bulk_queue_tip')"
                     class="hb-btn hb-btn-pri hb-btn-s sm:ml-auto" data-prep-bulk-queue>{{ t('prep_bulk_queue', prepSelDrafts.length) }}</button>
-            <button type="button" @click="prepSel = []" :aria-label="t('prep_sel_clear')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
+            <button type="button" @click="prepSelClear()" :aria-label="t('prep_sel_clear')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
           </div>
         </div>
 
@@ -1582,7 +1582,7 @@ Core UI Architecture:
                           <span v-for="h in prepHdrChips(prepMain(row))" :key="h.k" :title="h.tip" :class="h.cls" class="hb-chip" data-prep-hdr>{{ h.label }}</span>
                           <span v-if="prepMain(row).interlaced" :title="t('prep_warn_interlaced_tip')" class="hb-chip hb-chip-amber">{{ t('prep_warn_interlaced') }}</span>
                         </div>
-                        <div v-if="row.info && row.info.disc && row.info.disc !== 'file'" class="text-[11px] text-slate-500 mt-0.5" :title="prepTitlesTip(row)">{{ t('prep_disc_titles', prepMain(row).hb || '?', row.info.titles_long || row.info.titles || 0) }}</div>
+                        <div v-if="row.info && row.info.disc && row.info.disc !== 'file'" class="text-[11px] text-slate-500 mt-0.5" :title="prepTitlesTip(row)">{{ row.tsum && row.tsum.series ? t('prep_disc_titles_ser', row.info.titles_long || row.info.titles || 0) : t('prep_disc_titles', prepMain(row).hb || '?', row.info.titles_long || row.info.titles || 0) }}</div>
                       </template>
                       <span v-else class="text-slate-600">—</span>
                     </td>
@@ -1601,8 +1601,13 @@ Core UI Architecture:
                         <span v-else class="text-slate-600">—</span>
                       </td>
                       <td>
-                        <span v-if="row.jobs[0].preset_key" class="hb-chip hb-chip-violet" data-prep-preset>{{ row.jobs[0].preset }}</span>
-                        <span v-else class="hb-chip hb-chip-amber">{{ t('prep_preset_pick') }}</span>
+<select :name="'pps' + row.jobs[0].draft" :aria-label="t('prep_preset_choose')" :value="row.jobs[0].preset_key || ''" @change="prepJobPreset(row.jobs[0], $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="row.jobs[0].preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] " data-prep-preset-sel>
+                          <option v-if="!row.jobs[0].preset_key" value="">{{ t('prep_preset_pick') }}</option>
+                          <optgroup v-for="g in prepPresetMenu(row.jobs[0])" :key="'pm' + row.jobs[0].draft + g.label" :label="g.label">
+                            <option v-for="p in g.items" :key="'pmo' + row.jobs[0].draft + p.key" :value="p.key">{{ p.name }}</option>
+                          </optgroup>
+                          <option v-if="!prepPresetAll[row.jobs[0].draft]" value="__more">{{ t('prep_preset_more') }}</option>
+                        </select>
                         <div v-if="row.jobs[0].preset_key && prepPresetWhy(row.jobs[0]).text" :class="prepPresetWhy(row.jobs[0]).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(row.jobs[0]).text }}</div>
                       </td>
                       <td class="font-mono text-[11px] text-slate-200 hb-fname" :title="row.jobs[0].out" data-prep-out>{{ prepBreakName(row.jobs[0].out) }}</td>
@@ -1665,8 +1670,8 @@ Core UI Architecture:
                   </tr>
                   <!-- úlohy filmu (víc úloh: hlavní úloha, verze 1080p …) -->
                   <template v-if="(row.jobs || []).length > 1 && prepJobsOpen(row)">
-                    <tr v-for="j in row.jobs" :key="'j' + j.draft" class="align-top bg-slate-950/30" :data-prep-subjob="j.draft">
-                      <td class="p-2 pl-3"></td>
+                    <tr v-for="j in row.jobs" :key="'j' + j.draft" :class="prepJobChecked(row, j) ? 'bg-sky-950/30' : 'bg-slate-950/30'" class="align-top" :data-prep-subjob="j.draft">
+                      <td class="p-2 pl-3" @click.stop><input type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer mt-0.5" data-prep-job-check></td>
                       <td class="p-2 pl-6 border-l-2 border-sky-800/70">
                         <div class="font-bold text-slate-200 text-[12px]">{{ prepJobLabel(row, j) }}</div>
                         <div v-if="j.variant === '1080p'" class="text-[11px] text-slate-500">{{ t('prep_job_1080p_sub') }}</div>
@@ -1685,8 +1690,13 @@ Core UI Architecture:
                         <span v-else class="text-slate-600">—</span>
                       </td>
                       <td class="p-2 whitespace-nowrap">
-                        <span v-if="j.preset_key" class="hb-chip hb-chip-slate">{{ j.preset }}</span>
-                        <span v-else class="hb-chip hb-chip-amber">{{ t('prep_preset_pick') }}</span>
+                        <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] " data-prep-preset-sel>
+                          <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
+                          <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
+                            <option v-for="p in g.items" :key="'pmo' + j.draft + p.key" :value="p.key">{{ p.name }}</option>
+                          </optgroup>
+                          <option v-if="!prepPresetAll[j.draft]" value="__more">{{ t('prep_preset_more') }}</option>
+                        </select>
                         <div v-if="j.preset_key && prepPresetWhy(j).text" :class="prepPresetWhy(j).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(j).text }}</div>
                       </td>
                       <td class="p-2 font-mono text-[11px] text-slate-200 hb-fname" :title="j.out">{{ prepBreakName(j.out) }}</td>
@@ -1754,8 +1764,19 @@ Core UI Architecture:
                 </template>
                 <span v-if="row.size" class="text-slate-500 font-mono">{{ prepFmtSize(row.size) }}</span>
               </div>
+              <div v-if="row.tsum && row.tsum.series" class="text-[11px] text-teal-300" data-prep-card-series>{{ t('prep_ser_row', row.tsum.series.season, row.tsum.series.n || 0) }}</div>
               <div v-for="j in (row.jobs || [])" :key="'mj' + j.draft" class="text-[11px] text-slate-300 border-l-2 border-sky-800/70 pl-2 space-y-1" :data-prep-card-job="j.draft">
-                <div class="min-w-0"><span class="font-bold text-slate-100">{{ j.preset_key ? j.preset : t('prep_preset_pick') }}</span> · <span class="font-mono hb-fname">{{ prepBreakName(j.out) }}</span></div>
+                <div class="flex flex-wrap items-center gap-1.5 min-w-0" @click.stop>
+                  <input v-if="(row.jobs || []).length > 1" type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer" data-prep-card-job-check>
+                  <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] flex-1 min-w-0" data-prep-preset-sel>
+                          <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
+                          <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
+                            <option v-for="p in g.items" :key="'pmo' + j.draft + p.key" :value="p.key">{{ p.name }}</option>
+                          </optgroup>
+                          <option v-if="!prepPresetAll[j.draft]" value="__more">{{ t('prep_preset_more') }}</option>
+                        </select>
+                </div>
+                <div class="font-mono hb-fname text-slate-300">{{ prepBreakName(j.out) }}</div>
                 <div v-if="(row.jobs || []).length > 1" class="text-slate-500">{{ prepJobLabel(row, j) }} – {{ prepJobState(j).label }}</div>
                 <div v-if="prepAudioWarn(j)" class="text-amber-300 font-bold"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3 h-3')"></span>{{ prepAudioWarn(j) }}</div>
                 <div v-if="prepAudioOutChips(j).length" class="flex flex-wrap items-center gap-1" data-prep-card-audio>
@@ -3440,6 +3461,14 @@ Core UI Architecture:
                     </optgroup>
                   </select>
                   <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_bpreset_desc') }}</span>
+                </label>
+                <label class="block">
+                  <span class="text-xs font-bold text-slate-200">{{ t('set_prep_ser_extras') }}</span>
+                  <select name="set_prep_series_extras" :value="state.settings.prep_series_extras || 'folder'" @change="setPrepSetting('prep_series_extras', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-ser-extras>
+                    <option value="folder">{{ t('set_prep_ser_extras_folder') }}</option>
+                    <option value="season0">{{ t('set_prep_ser_extras_season0') }}</option>
+                  </select>
+                  <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_ser_extras_desc') }}</span>
                 </label>
               </div>
             </div>
@@ -6377,6 +6406,7 @@ Core UI Architecture:
               <div v-if="ppDesc(p)" class="text-[11px] text-slate-400 mt-0.5 leading-snug">{{ ppDesc(p) }}</div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" @click="ppToggleFav(p.key)" :title="ppIsFav(p.key) ? t('pp_fav_del') : t('pp_fav_add')" :aria-label="ppIsFav(p.key) ? t('pp_fav_del') : t('pp_fav_add')" :aria-pressed="ppIsFav(p.key)" :class="ppIsFav(p.key) ? 'text-amber-300' : 'text-slate-500'" class="hb-btn-sq" data-pp-fav><span class="ico-box" v-html="ico('star', ppIsFav(p.key) ? 'w-4 h-4 fill-current' : 'w-4 h-4')"></span></button>
               <button type="button" @click="ppExport([p.key])" :title="t('pp_export_one')" :aria-label="t('pp_export_one')" class="hb-btn-sq text-sky-300"><span class="ico-box" v-html="ico('download', 'w-4 h-4')"></span></button>
               <template v-if="p.kind === 'user'">
                 <button v-if="pp.renameKey === p.key" type="button" @click="ppRename()" class="hb-btn hb-btn-pri hb-btn-s">{{ t('pp_rename_do') }}</button>
@@ -6574,7 +6604,7 @@ Core UI Architecture:
           <div class="text-[11px] text-slate-400">{{ t('prep_tl_legend', prepTlist.short_s) }}</div>
 
           <!-- bonusový disk k filmu -->
-          <div class="hb-well p-2.5 flex flex-col sm:flex-row sm:items-center gap-2" data-prep-tl-bonusdisc>
+          <div v-if="!(prepTlist.series && prepTlist.series.on)" class="hb-well p-2.5 flex flex-col sm:flex-row sm:items-center gap-2" data-prep-tl-bonusdisc>
             <label class="font-bold text-slate-300 shrink-0" for="prep_tl_bonus_of">{{ t('prep_tl_bonus_disc') }}</label>
             <select id="prep_tl_bonus_of" name="prep_tl_bonus_of" :value="prepTlist.bonus_of || ''" @change="prepTlBonusOf($event.target.value)" :disabled="prepDetail.busy" class="hb-field font-bold w-full sm:flex-1 min-w-0">
               <option value="">{{ t('prep_tl_bonus_none') }}</option>
@@ -6585,10 +6615,10 @@ Core UI Architecture:
           <div v-if="prepDetail.confirm && prepDetail.confirm.startsWith('bonus:')" class="text-[11px] font-bold text-amber-300">{{ t('prep_tl_confirm') }}</div>
           <div v-if="prepTlist.bonus_of && prepTlist.bonus_film_missing" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ t('prep_tl_bonus_missing') }}</div>
           <div v-else-if="prepTlist.bonus_of" class="text-[11px] text-violet-300">{{ t('prep_tl_bonus_of', prepTlFilmName(prepTlist.bonus_of), prepTlist.folder) }}</div>
-          <div v-else-if="prepTlist.has_bonuses || prepTlist.folder_on" class="text-[11px] text-violet-300" data-prep-tl-folder>{{ t('prep_tl_folder', prepTlist.folder) }}</div>
+          <div v-else-if="(prepTlist.has_bonuses || prepTlist.folder_on) && !(prepTlist.series && prepTlist.series.on)" class="text-[11px] text-violet-300" data-prep-tl-folder>{{ t('prep_tl_folder', prepTlist.folder) }}</div>
 
           <!-- víc verzí filmu -->
-          <div v-if="prepTlist.versions.length >= 2 && !prepTlist.cuts_ok && !prepTlist.bonus_of" class="bg-amber-950/50 border border-amber-600/80 text-amber-100 px-3 py-2.5 rounded-lg space-y-2" data-prep-tl-versions>
+          <div v-if="prepTlist.versions.length >= 2 && !prepTlist.cuts_ok && !prepTlist.bonus_of && !(prepTlist.series && prepTlist.series.on)" class="bg-amber-950/50 border border-amber-600/80 text-amber-100 px-3 py-2.5 rounded-lg space-y-2" data-prep-tl-versions>
             <div class="font-bold">{{ t('prep_tl_versions_q', prepTlist.versions.length) }}</div>
             <div class="text-[11px] text-amber-200/80">{{ t('prep_tl_versions_tip') }}</div>
             <div class="space-y-1">
@@ -6606,7 +6636,49 @@ Core UI Architecture:
               <span v-if="prepDetail.confirm === 'versions'" class="text-[11px] font-bold text-amber-300">{{ t('prep_tl_confirm') }}</span>
             </div>
           </div>
-          <div v-if="prepTlist.episodes" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg" data-prep-tl-episodes><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ t('prep_tl_episodes') }}</div>
+          <!-- seriál na disku (2.16.0-dev.11): Film / Seriál, údaje seriálu a Preset dílů -->
+          <div v-if="prepTlist.series && !prepTlist.bonus_of" class="hb-well p-2.5 space-y-2" data-prep-tl-series>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-bold text-slate-300">{{ t('prep_ser_kind') }}</span>
+              <div class="hb-seg" role="group" :aria-label="t('prep_ser_kind')">
+                <button type="button" @click="prepTlist.series.on && prepSerSet({ on: false }, 'series')" :class="prepTlist.series.on ? '' : 'is-on'" :aria-pressed="!prepTlist.series.on" :disabled="prepDetail.busy" data-prep-ser-film>{{ t('prep_ser_film') }}</button>
+                <button type="button" @click="prepTlist.series.on || prepSerSet({ on: true }, 'series')" :class="prepTlist.series.on ? 'is-on' : ''" :aria-pressed="prepTlist.series.on" :disabled="prepDetail.busy" data-prep-ser-on>{{ t('prep_ser_series') }}</button>
+              </div>
+              <span v-if="prepDetail.confirm === 'series'" class="text-[11px] font-bold text-amber-300" data-prep-ser-confirm>{{ t('prep_ser_confirm') }}</span>
+              <span v-else-if="prepTlist.series.on && prepTlist.series.auto" class="text-[11px] text-slate-400">{{ t('prep_ser_auto') }}</span>
+            </div>
+            <div v-if="!prepTlist.series.on && prepTlist.series.detected" class="text-amber-200" data-prep-tl-episodes><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ t('prep_tl_episodes') }}</div>
+            <template v-if="prepTlist.series.on">
+              <div class="grid grid-cols-2 sm:grid-cols-8 gap-2 items-end" data-prep-ser-fields>
+                <label class="col-span-2 sm:col-span-3 block">
+                  <span class="text-[11px] font-bold text-slate-400">{{ t('prep_ser_show') }}</span>
+                  <input type="text" name="prep_ser_show" maxlength="120" :value="setDraftVal('ser_show', prepTlist.series.show)" @input="setDraftInput('ser_show', $event)" @change="prepSerSet({ show: $event.target.value }); setDraftDone('ser_show')" @blur="setDraftDone('ser_show')" data-instant-save="1" :disabled="prepDetail.busy" class="hb-field w-full mt-0.5" data-prep-ser-show>
+                </label>
+                <label class="block">
+                  <span class="text-[11px] font-bold text-slate-400">{{ t('prep_ser_year') }}</span>
+                  <input type="number" name="prep_ser_year" min="1900" max="2100" :value="setDraftVal('ser_year', prepTlist.series.year || '')" @input="setDraftInput('ser_year', $event)" @change="prepSerSet({ year: $event.target.value }); setDraftDone('ser_year')" @blur="setDraftDone('ser_year')" data-instant-save="1" :disabled="prepDetail.busy" class="hb-field w-full mt-0.5" data-prep-ser-year>
+                </label>
+                <label class="block">
+                  <span class="text-[11px] font-bold text-slate-400">{{ t('prep_ser_season') }}</span>
+                  <input type="number" name="prep_ser_season" min="0" max="99" :value="setDraftVal('ser_season', prepTlist.series.season)" @input="setDraftInput('ser_season', $event)" @change="prepSerSet({ season: $event.target.value }); setDraftDone('ser_season')" @blur="setDraftDone('ser_season')" data-instant-save="1" :disabled="prepDetail.busy" class="hb-field w-full mt-0.5" data-prep-ser-season>
+                </label>
+                <label class="block" :title="t('prep_ser_first_tip')">
+                  <span class="text-[11px] font-bold text-slate-400">{{ t('prep_ser_first') }}</span>
+                  <input type="number" name="prep_ser_first" min="1" max="999" :value="setDraftVal('ser_first', prepTlist.series.first)" @input="setDraftInput('ser_first', $event)" @change="prepSerSet({ first: $event.target.value }); setDraftDone('ser_first')" @blur="setDraftDone('ser_first')" data-instant-save="1" :disabled="prepDetail.busy" class="hb-field w-full mt-0.5" data-prep-ser-first>
+                </label>
+                <label class="col-span-2 sm:col-span-2 block">
+                  <span class="text-[11px] font-bold text-slate-400">{{ t('prep_ser_preset') }}</span>
+                  <select name="prep_ser_preset" :value="prepTlist.series.preset || ''" @change="prepSerSet({ preset: $event.target.value })" :disabled="prepDetail.busy" class="hb-field w-full mt-0.5 font-bold" data-prep-ser-preset>
+                    <option value="">{{ t('prep_ser_preset_auto') }}</option>
+                    <optgroup v-for="g in edPresetGroups" :key="'spg' + g.label" :label="g.label">
+                      <option v-for="p in g.items" :key="'spp' + p.key" :value="p.key">{{ p.name }}</option>
+                    </optgroup>
+                  </select>
+                </label>
+              </div>
+              <div class="text-[11px] text-violet-300 break-all" data-prep-ser-where>{{ t('prep_ser_where', prepTlist.series.dir, prepTlist.series.extras_dir) }}</div>
+            </template>
+          </div>
 
           <div class="hb-well overflow-x-auto">
             <table class="w-full text-[11px]">
@@ -6639,7 +6711,7 @@ Core UI Architecture:
                     <div v-if="tt.is_pa" class="text-slate-500 mt-0.5">{{ t('prep_tl_of', (tt.of || []).join(', ')) }}</div>
                     <div v-else-if="tt.label === 'dup'" class="text-slate-500 mt-0.5">{{ t('prep_tl_dup_of', (tt.of || []).join(', ')) }}</div>
                     <div v-if="(tt.in_playall || []).length" class="text-slate-500 mt-0.5">{{ t('prep_tl_in_playall') }}</div>
-                    <div v-if="tt.is_pa && tt.role === 'extra'" class="flex items-center gap-3 mt-1" data-prep-tl-pa>
+                    <div v-if="tt.is_pa && tt.role === 'extra' && !(prepTlist.series && prepTlist.series.on && tt.key === prepTlist.main)" class="flex items-center gap-3 mt-1" data-prep-tl-pa>
                       <label class="flex items-center gap-1 cursor-pointer"><input type="radio" :name="'pa' + tt.key" :checked="tt.pa !== 'scenes'" @change="prepTlSet(tt, { pa: 'whole' })" :disabled="prepDetail.busy" class="accent-sky-500"> {{ t('prep_tl_pa_whole') }}</label>
                       <label class="flex items-center gap-1 cursor-pointer"><input type="radio" :name="'pa' + tt.key" :checked="tt.pa === 'scenes'" @change="prepTlSet(tt, { pa: 'scenes' })" :disabled="prepDetail.busy" class="accent-sky-500"> {{ t('prep_tl_pa_scenes') }}</label>
                     </div>
@@ -6657,6 +6729,12 @@ Core UI Architecture:
                         </select>
                         <input type="text" :name="'tln' + tt.key" :aria-label="t('prep_tl_name')" :value="setDraftVal('tln:' + tt.key, prepTlName(tt))" @input="setDraftInput('tln:' + tt.key, $event)" :placeholder="tt.name_default" @change="prepTlSet(tt, { name: $event.target.value }); setDraftDone('tln:' + tt.key)" @blur="setDraftDone('tln:' + tt.key)" :disabled="prepDetail.busy" class="hb-field w-36" data-prep-tl-name>
                       </div>
+                    </template>
+                    <template v-else-if="tt.on && tt.role === 'episode'">
+                      <label class="inline-flex items-center gap-1 font-mono">
+                        <span class="text-slate-400">S{{ String(prepTlist.series.season).padStart(2, '0') }}E</span>
+                        <input type="number" :name="'tlep' + tt.key" min="1" max="999" :aria-label="t('prep_tl_ep_aria')" :value="setDraftVal('tlep:' + tt.key, tt.ep)" @input="setDraftInput('tlep:' + tt.key, $event)" @change="prepSerSet({ ep_key: tt.key, ep_no: $event.target.value }); setDraftDone('tlep:' + tt.key)" @blur="setDraftDone('tlep:' + tt.key)" data-instant-save="1" :disabled="prepDetail.busy" class="hb-field w-16" data-prep-tl-ep>
+                      </label>
                     </template>
                     <template v-else-if="tt.on && tt.role === 'cut'">
                       <input type="text" :name="'tle' + tt.key" :aria-label="t('prep_tl_edition')" :value="setDraftVal('tle:' + tt.key, tt.edition)" @input="setDraftInput('tle:' + tt.key, $event)" :placeholder="t('prep_tl_edition_ph')" @change="prepTlSet(tt, { edition: $event.target.value }); setDraftDone('tle:' + tt.key)" @blur="setDraftDone('tle:' + tt.key)" :disabled="prepDetail.busy" class="hb-field w-40" data-prep-tl-edition>

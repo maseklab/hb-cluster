@@ -163,6 +163,7 @@ const SVG_ICONS = {
   'trash': '<path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"/>',
   'chevron-up': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5"/>',
   'chevron-down': '<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5"/>',
+  star: '<path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.5a.56.56 0 0 1 1.04 0l2.12 5.11a.56.56 0 0 0 .48.35l5.52.44c.5.04.7.66.32.99l-4.2 3.6a.56.56 0 0 0-.18.56l1.28 5.39a.56.56 0 0 1-.84.61l-4.73-2.89a.56.56 0 0 0-.59 0l-4.73 2.89a.56.56 0 0 1-.84-.61l1.28-5.39a.56.56 0 0 0-.18-.56l-4.2-3.6a.56.56 0 0 1 .32-.99l5.52-.44a.56.56 0 0 0 .48-.35l2.12-5.11z"/>',
   'check': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5"/>',
   'chevron-right': '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5"/>',
   'chevron-double-up': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l7.5-7.5 7.5 7.5m-15 6l7.5-7.5 7.5 7.5"/>',
@@ -225,6 +226,8 @@ createApp({
       // Nové úlohy (2.16, BETA): zdroje z Inputs načtené Managerem (prep.py), výběr zdrojů a detail
       prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {}, drafts: {} },
       prepSel: [],
+      prepSelJobs: [],          // vybrané jednotlivé úlohy (2.16.0-dev.11): bonusy, díly seriálu …
+      prepPresetAll: {},        // řádky, kde výběr presetu ukazuje všechny presety („Další presety…“)
       prepConfirm: '',
       prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '', q: '', sort: 'new' },
       // Nové úlohy (2.16.0-dev.4): filtr podle stavu práce a řazení (prohlížeč si je pamatuje), vysvětlení, rozbalené
@@ -895,16 +898,21 @@ createApp({
     },
     // Rozpracované úlohy vybraných zdrojů v pořadí tabulky (Do fronty, počet na tlačítku)
     prepSelDrafts() {
-      const sel = new Set(this.prepSel);
+      return this.prepSelJobRows.filter(j => j.k === 'ready').map(j => j.draft);
+    },
+    // Vybrané úlohy (2.16.0-dev.11): zaškrtnutý zdroj = všechny jeho úlohy, k tomu jednotlivě zaškrtnuté úlohy
+    prepSelJobRows() {
+      const sel = new Set(this.prepSel), jobs = new Set(this.prepSelJobs);
       const out = [];
       for (const e of this.prepView) {
         for (const r of (e.type === 'series' ? e.rows : [e.row])) {
-          if (!sel.has(r.id)) continue;
-          for (const j of r.jobs || []) if (j.k === 'ready') out.push(j.draft);
+          for (const j of r.jobs || []) if (sel.has(r.id) || jobs.has(j.draft)) out.push(j);
         }
       }
       return out;
     },
+    prepSelJobIds() { return this.prepSelJobRows.map(j => j.draft); },
+    prepSelAny() { return this.prepSel.length > 0 || this.prepSelJobs.length > 0; },
     // Editor: na kterých záložkách se úloha liší od presetu nebo je co zkontrolovat
     edTabFlags() {
       const out = {};
@@ -4171,6 +4179,9 @@ createApp({
           this.prep.limits = d.limits || {};
           const ids = new Set(this.prep.items.map(x => x.id));
           this.prepSel = this.prepSel.filter(i => ids.has(i));
+          const dids = new Set(this.prep.items.flatMap(x => (x.jobs || []).map(j => j.draft)));
+          this.prepSelJobs = this.prepSelJobs.filter(d => dids.has(d));
+          if (!this.presets.loaded && !this._prepPresetsAsked) { this._prepPresetsAsked = true; this.presetsLoad(); }
           if (this.prepDetail.open && this.prepDetail.id) this.prepLoadDetail(this.prepDetail.id);
         }
         this.prep.loaded = true;
@@ -4798,6 +4809,8 @@ createApp({
       return r ? this.prepFilmTitle(r) : ('#' + id);
     },
     prepFilmTitle(row) {
+      const ser = row.tsum && row.tsum.series;
+      if (ser) return ser.year ? `${ser.show} (${ser.year})` : ser.show;
       const f = row.film || {};
       const t = f.title || row.name || '';
       if (f.ep_label) return t + ' ' + f.ep_label;
@@ -4806,12 +4819,15 @@ createApp({
     prepFilmSub(row) {
       // druh a velikost; datový tok má v řádku vlastní prvek (data-prep-bitrate, tip s podrobnostmi)
       const parts = [this.prepKindLabel(row)];
+      const ser = row.tsum && row.tsum.series;
+      if (ser) parts.unshift(this.t('prep_ser_row', ser.season, ser.n || 0));
       if (row.size) parts.push(this.prepFmtSize(row.size));
       return parts.join(' · ');
     },
     prepMainJob(row) { return ((row && row.jobs) || [])[0] || null; },
     prepJobLabel(row, j) {
       if (j.variant === '1080p') return this.t('prep_job_1080p');
+      if (j.variant === 'episode') { const ep = j.episode || {}; return this.t('prep_job_episode', this.prepEpCode(ep.s, ep.e), j.title || '?'); }
       if (j.variant === 'extra') {
         const x = j.extra || {};
         return this.t('prep_job_extra', x.name || String(j.out || '').replace(/\.[^.]+$/, ''), this.t('prep_tl_kind_' + (x.kind || 'other')));
@@ -5000,11 +5016,15 @@ createApp({
       this.prepFetch(true);
     },
     async prepBulk(action, value) {
-      // hromadné úpravy vybraných řádků (preset, RF, pravidla stop znovu, verze 1080p, název podle šablony)
-      if (!this.prepSel.length || this.prepBulkBusy) return;
+      // hromadné úpravy vybraných řádků (preset, RF, pravidla stop znovu, verze 1080p, název podle šablony); preset, RF
+      // a pravidla stop jdou na vybrané úlohy (zaškrtnutý zdroj = všechny jeho úlohy, 2.16.0-dev.11)
+      const onJobs = ['preset', 'rf', 'rules', 'reviewed'].includes(action);
+      if ((onJobs ? !this.prepSelJobIds.length : !this.prepSel.length) || this.prepBulkBusy) return;
       this.prepBulkBusy = action;
       try {
-        const d = await this.prepPost('/api/v2/prep/bulk', { action, ids: this.prepSel.slice(), value: value == null ? null : value });
+        const body = onJobs ? { action, draft_ids: this.prepSelJobIds.slice(), value: value == null ? null : value }
+          : { action, ids: this.prepSel.slice(), value: value == null ? null : value };
+        const d = await this.prepPost('/api/v2/prep/bulk', body);
         if (d) {
           const sk = (d.skipped || []).length;
           this.toast(this.t('toast_prep_bulk_' + action, d.done || 0) + (sk ? ' ' + this.t('toast_prep_bulk_skipped', sk) : ''), sk && !d.done ? 'warn' : 'success');
@@ -5031,6 +5051,69 @@ createApp({
       }
     },
     prepQueueRow(row) { this.prepQueueDrafts((row.jobs || []).filter(j => j.k === 'ready').map(j => j.draft)); },
+    prepSelClear() { this.prepSel = []; this.prepSelJobs = []; },
+    prepJobChecked(row, j) { return this.prepSel.includes(row.id) || this.prepSelJobs.includes(j.draft); },
+    prepToggleJob(row, j, on) {
+      if (!on && this.prepSel.includes(row.id)) {
+        // zdroj byl vybraný celý: odškrtnutím jedné úlohy zůstanou vybrané ostatní úlohy zdroje
+        this.prepSel = this.prepSel.filter(i => i !== row.id);
+        const rest = (row.jobs || []).map(x => x.draft).filter(d => d !== j.draft);
+        this.prepSelJobs = [...new Set([...this.prepSelJobs, ...rest])];
+        return;
+      }
+      this.prepSelJobs = on ? [...new Set([...this.prepSelJobs, j.draft])] : this.prepSelJobs.filter(d => d !== j.draft);
+    },
+    // Výběr presetu přímo ve sloupci Preset (2.16.0-dev.11): oblíbené, presety HB Clusteru, presety z tabulky „Který
+    // preset kdy“ a současný preset; „Další presety…“ ukáže v tom řádku všechny
+    prepPresetMenu(j) {
+      if (this.prepPresetAll[j.draft]) return this.edPresetGroups;
+      const items = this.presets.items || [];
+      const byKey = Object.fromEntries(items.map(p => [p.key, p]));
+      const seen = new Set(), groups = [];
+      const grp = (label, keys) => {
+        const it = [];
+        for (const k of keys) if (byKey[k] && !seen.has(k)) { seen.add(k); it.push(byKey[k]); }
+        if (it.length) groups.push({ label, items: it });
+      };
+      grp(this.t('prep_preset_grp_fav'), Object.keys((this.state.settings && this.state.settings.prep_preset_favs) || {}));
+      grp('HB Cluster', items.filter(p => p.kind === 'hbc').map(p => p.key));
+      const tbl = this.prepTable || {};
+      grp(this.t('prep_preset_grp_table'), Object.values(tbl).flatMap(r => Object.values(r || {})).filter(k => k && k !== 'manual'));
+      if (j.preset_key) grp(this.t('prep_preset_grp_cur'), [j.preset_key]);
+      return groups;
+    },
+    async prepJobPreset(j, ev) {
+      const v = ev && ev.target ? ev.target.value : '';
+      if (v === '__more') {
+        this.prepPresetAll = { ...this.prepPresetAll, [j.draft]: true };
+        if (ev && ev.target) ev.target.value = j.preset_key || '';
+        return;
+      }
+      if (!v || v === j.preset_key || this.prepBulkBusy) { if (ev && ev.target) ev.target.value = j.preset_key || ''; return; }
+      this.prepBulkBusy = 'preset';
+      try {
+        const d = await this.prepPost('/api/v2/prep/bulk', { action: 'preset', draft_ids: [j.draft], value: v });
+        if (d) this.toast(this.t('toast_prep_bulk_preset', d.done || 0), d.done ? 'success' : 'warn');
+      } finally {
+        this.prepBulkBusy = '';
+        this.prepFetch(true);
+      }
+    },
+    ppIsFav(key) { return Boolean(((this.state.settings && this.state.settings.prep_preset_favs) || {})[key]); },
+    ppToggleFav(key) {
+      const f = { ...((this.state.settings && this.state.settings.prep_preset_favs) || {}) };
+      if (f[key]) delete f[key]; else f[key] = 1;
+      this.setPrepSetting('prep_preset_favs', f);
+    },
+    prepEpCode(s, e) { return 'S' + String(Number(s) || 0).padStart(2, '0') + 'E' + String(Number(e) || 0).padStart(2, '0'); },
+    // Seriál na disku (2.16.0-dev.11): přepnout Film / Seriál, název, rok, série, první díl, číslo dílu, Preset dílů
+    prepSerSet(body, confirmKey) {
+      const src = this.prepDetail.src;
+      if (!src) return;
+      this.prepTlPost('/api/v2/prep/titles/' + src.id + '/series', body, confirmKey || '').then(d => {
+        if (!d && this.prepDetail.src) this.prepDetail.src = { ...this.prepDetail.src };
+      });
+    },
     prepBulkPreset(ev) {
       const v = ev && ev.target ? ev.target.value : '';
       if (ev && ev.target) ev.target.value = '';
@@ -5109,6 +5192,12 @@ createApp({
     },
     prepTlLabel(tt) {
       if (!tt || !tt.label) return '';
+      const ser = this.prepTlist && this.prepTlist.series;
+      if (ser && ser.on) {
+        if (tt.role === 'episode') return this.t('prep_tl_lab_episode', this.prepEpCode(ser.season, tt.ep));
+        if (tt.is_pa) return this.t('prep_tl_lab_playall');
+        if (['main', 'cut', 'lang', 'part'].includes(tt.label)) return this.t('prep_tl_lab_extra');
+      }
       if (this.prepTlist && this.prepTlist.bonus_of) {
         // bonusový disk: hlavní film na něm není – štítek bonus, Přehrát vše a skryté zůstanou
         if (tt.is_pa) return this.t('prep_tl_lab_playall');
@@ -5117,6 +5206,9 @@ createApp({
       return this.t('prep_tl_lab_' + tt.label);
     },
     prepTlLabelCls(tt) {
+      const ser = this.prepTlist && this.prepTlist.series;
+      if (ser && ser.on && tt && tt.role === 'episode') return 'border-teal-500/70 text-teal-200 bg-teal-950/40';
+      if (ser && ser.on && tt && tt.is_pa) return 'border-sky-600/70 text-sky-200 bg-sky-950/40';
       const m = { main: 'border-amber-500/70 text-amber-200 bg-amber-950/40', cut: 'border-violet-500/70 text-violet-200 bg-violet-950/40',
         lang: 'border-violet-500/70 text-violet-200 bg-violet-950/40', playall: 'border-sky-600/70 text-sky-200 bg-sky-950/40',
         trailer: 'border-slate-600 text-slate-300 bg-slate-900', extra: 'border-emerald-600/70 text-emerald-200 bg-emerald-950/30' };
@@ -5131,7 +5223,7 @@ createApp({
     },
     prepTlDiff(tt) {
       const d = (tt && tt.diff) || {};
-      if (!d.type || d.type === 'main' || (this.prepTlist && this.prepTlist.bonus_of)) return '';
+      if (!d.type || d.type === 'main' || (this.prepTlist && (this.prepTlist.bonus_of || (this.prepTlist.series && this.prepTlist.series.on)))) return '';
       if (d.type === 'part' && tt.label === 'part') return '';           // štítek „Část filmu“ už to říká
       if (d.type === 'other') return tt.label === 'extra' || tt.label === 'trailer' || tt.label === 'short' || tt.label === 'playall' ? '' : this.t('prep_tl_diff_other');
       return this.t('prep_tl_diff_' + d.type, this.prepTlDelta(d.delta));

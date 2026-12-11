@@ -2085,6 +2085,29 @@ def api_v2_prep_titles_bonus_of(sid: int, data: PrepBonusOfData):
     return _titles_res(je.set_bonus_of(sid, data.film_id, confirm=bool(data.confirm)))
 
 
+class PrepSeriesData(BaseModel):
+    on: Optional[bool] = None
+    show: Optional[str] = None
+    year: Optional[Union[str, int]] = None
+    season: Optional[Union[str, int]] = None
+    first: Optional[Union[str, int]] = None
+    ep_key: Optional[str] = None
+    ep_no: Optional[Union[str, int]] = None
+    preset: Optional[str] = None
+    confirm: bool = False
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/series")
+def api_v2_prep_titles_series(sid: int, data: PrepSeriesData):
+    """Seriál na disku (2.16.0-dev.11): přepnout Film / Seriál (rozpracované úlohy zdroje se zahodí – ručně upravené
+    s potvrzením), název seriálu, rok, série, první díl, číslo dílu a Preset dílů."""
+    def cut(v, n):
+        return None if v is None else str(v)[:n]
+    return _titles_res(je.series_set(sid, on=data.on, show=cut(data.show, 200), year=cut(data.year, 8),
+                                     season=cut(data.season, 4), first=cut(data.first, 5), ep_key=cut(data.ep_key, 40),
+                                     ep_no=cut(data.ep_no, 5), preset=cut(data.preset, 220), confirm=bool(data.confirm)))
+
+
 @fastapi_app.post("/api/v2/prep/rescan")
 def api_v2_prep_rescan(data: PrepIdsData):
     return prep.rescan((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
@@ -5219,6 +5242,8 @@ def _prep_settings_view() -> dict:
         "prep_film_folder": str(getattr(mc.AppState, "prep_film_folder", "bonus") or "bonus"),
         "prep_folder_tpl": prep_rules.sanitize_folder_template(getattr(mc.AppState, "prep_folder_tpl", "")),
         "prep_frames_cache_mb": prep_frames.cache_limit_mb(),
+        "prep_series_extras": str(getattr(mc.AppState, "prep_series_extras", "folder") or "folder"),
+        "prep_preset_favs": mc.sanitize_preset_favs(getattr(mc.AppState, "prep_preset_favs", {})),
     }
 
 
@@ -5263,13 +5288,19 @@ def _apply_prep_settings(st: dict) -> bool:
         mc.AppState.prep_frames_cache_mb = mc.clamp_num(st["prep_frames_cache_mb"], prep_frames.CACHE_MB_MIN,
                                                         prep_frames.CACHE_MB_MAX, prep_frames.CACHE_MB_DEFAULT, as_int=True)
         prep_frames.prune_soon()
-    f_before = (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""))
+    if isinstance(st.get("prep_preset_favs"), dict):
+        mc.AppState.prep_preset_favs = mc.sanitize_preset_favs(st["prep_preset_favs"])
+    f_before = (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""),
+                getattr(mc.AppState, "prep_series_extras", "folder"))
+    if st.get("prep_series_extras") in ("folder", "season0"):
+        mc.AppState.prep_series_extras = st["prep_series_extras"]
     if st.get("prep_film_folder") in ("bonus", "always"):
         mc.AppState.prep_film_folder = st["prep_film_folder"]
     if isinstance(st.get("prep_folder_tpl"), str):
         mc.AppState.prep_folder_tpl = prep_rules.sanitize_folder_template(st["prep_folder_tpl"])
     mc.sanitize_prep_settings()
-    if (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", "")) != f_before:
+    if (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""),
+            getattr(mc.AppState, "prep_series_extras", "folder")) != f_before:
         # Složky filmů jen u rozpracovaných úloh (2.16.0-dev.6) – až po zápisu Nastavení, v jiném vlákně (zápis do
         # databáze uvnitř zápisu Nastavení by čekal na zámek téhož vlákna, viz záznam dev.5)
         threading.Thread(target=_resync_film_folders_later, name="prep-folder-resync", daemon=True).start()

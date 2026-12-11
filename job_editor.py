@@ -1086,7 +1086,8 @@ def _set_preset_ref(item: dict, preset_key: str, meta: dict = None):
 # (main / 1080p), manual (upraveno ručně), reviewed (uživatel úlohu prošel v editoru), sum (přehled pro tabulku),
 # rules (zpráva pravidel stop).
 _draft_lock = threading.RLock()
-DRAFT_VARIANTS = ("main", "1080p", "cut", "extra")   # cut = další verze filmu, extra = bonus (2.16.0-dev.5)
+DRAFT_VARIANTS = ("main", "1080p", "cut", "extra", "episode")   # cut = další verze filmu, extra = bonus (2.16.0-dev.5),
+                                                              # episode = díl seriálu na disku (2.16.0-dev.11)
 DISPLAY_PRESET = "hbc:1080p Digital"      # „vybrat ručně“: úloha se zobrazí s tímto presetem, do fronty nepůjde
 AUTOFILL_EVERY_S = 15.0
 _autofill = {"started": False, "event": threading.Event(), "stop": False}
@@ -1161,7 +1162,7 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
     """Poznámky rozpracované úlohy: co zkontrolovat a přehled pro tabulku (počítá se při každém uložení).
     tinfo = titul disku (2.16.0-dev.5): klíč titulu, edice verze filmu, bonus (druh, název); None = jako dosud."""
     prev = prev or {}
-    tinfo = tinfo if tinfo is not None else {k: prev.get(k) for k in ("key", "edition", "extra") if prev.get(k)}
+    tinfo = tinfo if tinfo is not None else {k: prev.get(k) for k in ("key", "edition", "extra", "episode") if prev.get(k)}
     t = item.get("Task") or {}
     sti = item.get("SourceTitleInfo") or {}
     d = dflt if dflt is not None else prev.get("default")
@@ -1187,7 +1188,7 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
            "manual": bool(prev.get("manual")) if manual is None else bool(manual),
            "reviewed": bool(prev.get("reviewed")) if reviewed is None else bool(reviewed),
            "rules_on": bool(rules_on), "sum": sm}
-    for k in ("key", "edition", "extra"):
+    for k in ("key", "edition", "extra", "episode"):
         if tinfo.get(k):
             out[k] = tinfo[k]
     od = str((item.get("HBCluster") or {}).get("out_dir") or "")
@@ -1233,9 +1234,30 @@ def audio_core_map(data: dict, title: int, sti: dict) -> dict:
 
 
 def _title_interlaced(data: dict, title: int) -> bool:
-    """Prokládaný obraz podle struktury disku (1080i, 480i, 576i) – doporučení odstranit prokládání u bonusů."""
+    """Prokládaný obraz podle struktury disku (1080i, 480i, 576i)."""
     t = _struct_title(data, title)
     return bool(t and str((t.get("video") or {}).get("format") or "").endswith("i"))
+
+
+def _file_interlaced(row) -> bool:
+    """Soubor s prokládaným obrazem podle ffprobe (field_order tt / bb / tb / bt) ze souhrnu zdroje (2.16.0-dev.11)."""
+    if getattr(row, "kind", "") != "file":
+        return False
+    return bool((_row_info(row).get("main") or {}).get("interlaced"))
+
+
+def _episode_preset(row, sti: dict, ep: dict) -> tuple:
+    """Preset dílu seriálu na disku (2.16.0-dev.11): Preset dílů zvolený u disku, jinak preset seriálu / série
+    (Nové úlohy → seriál, i ze souborů), jinak výchozí podle tabulky „Který preset kdy“ (rok seriálu, je-li)."""
+    pk = str(((sel_of(row).get("series")) or {}).get("preset") or "")
+    if pk and get_preset(pk)[0] is not None:
+        return pk, {"key": pk, "reason": "series", "verify": False, "season": ep.get("s")}
+    sp = series_preset_for({"show": ep.get("show") or "", "season": ep.get("s")})
+    if sp and get_preset(sp)[0] is not None:
+        return sp, {"key": sp, "reason": "series", "verify": False, "season": ep.get("s")}
+    names = ["%s (%s)" % (ep.get("show") or "", ep["year"])] if ep.get("year") else []
+    d = default_preset_for(sti, names + [row.name, row.rel_path])
+    return d["key"], d
 
 
 def bonus_preset_for(sti: dict, film_pk: str = "") -> tuple:
@@ -1272,8 +1294,10 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     core = audio_core_map(data, title, sti)
     if core:
         sti["HBC"]["AudioCore"] = core
-    if variant == "extra" and _title_interlaced(data, title):
-        sti["HBC"]["InterlaceDetected"] = True          # bonus 1080i / 480i: doporučit (nebo zapnout) odstranění prokládání
+    if _title_interlaced(data, title) or _file_interlaced(row):
+        # prokládaný obraz podle struktury disku (1080i, 576i, 480i) nebo souboru (ffprobe), i když ho HandBrake
+        # v náhledech nenašel (2.16.0-dev.11; dřív jen u bonusů) → zapnout (nebo jen doporučit) odstranění prokládání
+        sti["HBC"]["InterlaceDetected"] = True
     dflt = None
     limit_1080 = False
     if variant == "1080p" and preset_key:
@@ -1288,6 +1312,8 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     if not preset_key:
         if variant == "extra":
             preset_key, dflt = bonus_preset_for(sti, str(tinfo.get("film_pk") or ""))
+        elif variant == "episode":
+            preset_key, dflt = _episode_preset(row, sti, tinfo.get("episode") or {})
         else:
             film = prep.film_of(row.rel_path, row.name, row.kind)
             sp = series_preset_for(film)
@@ -1315,8 +1341,11 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
         task["AudioTracks"] = copy.deepcopy(base_task.get("AudioTracks") or [])
         task["SubtitleTracks"] = copy.deepcopy(base_task.get("SubtitleTracks") or [])
     if not out_name:
-        if variant == "extra":
-            out_name = pr.safe_part(((tinfo.get("extra") or {}).get("name")) or default_extra_name(title)) or "Bonus"
+        if tinfo.get("out_name"):              # díl seriálu, bonus seriálu jako speciál (2.16.0-dev.11)
+            out_name = pr.safe_part(tinfo["out_name"], 180) or "output"
+        elif variant == "extra":
+            out_name = pr.safe_part(((tinfo.get("extra") or {}).get("stem")) or ((tinfo.get("extra") or {}).get("name"))
+                                    or default_extra_name(title)) or "Bonus"
         else:
             out_name = _out_stem(row, sti, task, preset, preset_key, variant, str(tinfo.get("edition") or ""),
                                  tinfo.get("film_row"))
@@ -1646,7 +1675,7 @@ def draft_delete(draft_id: int) -> dict:
         if d is not None and d.status == "draft":
             sid, variant = d.source_id, (_notes(d).get("variant") or "main")
             db.delete(d)
-    if sid is not None and variant in ("cut", "extra"):
+    if sid is not None and variant in ("cut", "extra", "episode"):
         mark_dirty([sid])                    # zaškrtnutý titul (další verze, bonus) dostane úlohu s výchozími hodnotami
     prep.ENGINE.bump()
     trigger_autofill()
@@ -1795,6 +1824,8 @@ def _prefill_one(row) -> bool:
     t_no = _main_title(data)
     key = title_key_of(data, t_no)
     cls = classify_source(row, data)
+    if series_on(sel, row, cls):                # seriál na disku: díly zakládá seznam titulů (2.16.0-dev.11)
+        return False
     if key and key in cls["titles"] and not is_on(cls, sel, key):
         return False
     ent = (sel.get("t") or {}).get(key) or {}
@@ -2015,6 +2046,8 @@ def title_role(cls: dict, key: str, sel: dict) -> str:
     Na bonusovém disku je bonus všechno."""
     if sel.get("bonus_of"):
         return "extra"
+    if series_on(sel):                         # seriál na disku (2.16.0-dev.11): díly a bonusy
+        return "episode" if key in series_episodes(cls) else "extra"
     if key == cls.get("main"):
         return "main"
     lab = ((cls.get("titles") or {}).get(key) or {}).get("label")
@@ -2025,6 +2058,8 @@ def is_on(cls: dict, sel: dict, key: str) -> bool:
     e = (sel.get("t") or {}).get(key) or {}
     if "on" in e:
         return bool(e["on"])
+    if series_on(sel):
+        return key in series_episodes(cls)
     return key == cls.get("main") and not sel.get("bonus_of")
 
 
@@ -2073,8 +2108,9 @@ def film_row_of(row):
 
 
 def _main_off(sel: dict) -> bool:
-    """Hlavní film se nezakládá: bonusový disk, nebo hlavní film odškrtnutý v seznamu titulů (bez čtení mezipaměti)."""
-    if sel.get("bonus_of"):
+    """Hlavní film se nezakládá: bonusový disk, seriál na disku (2.16.0-dev.11), nebo hlavní film odškrtnutý v seznamu
+    titulů (bez čtení mezipaměti)."""
+    if sel.get("bonus_of") or (sel.get("series") or {}).get("on"):
         return True
     mk = ((sel.get("sum") or {}).get("main")) or ""
     return bool(mk) and ((sel.get("t") or {}).get(mk) or {}).get("on") is False
@@ -2089,7 +2125,9 @@ def film_sid_of(row) -> int:
 
 
 def _tinfo_from(row, notes: dict, item: dict) -> dict:
-    ti = {k: notes.get(k) for k in ("key", "edition", "extra") if notes.get(k)}
+    ti = {k: notes.get(k) for k in ("key", "edition", "extra", "episode") if notes.get(k)}
+    if ti.get("episode"):
+        ti["out_name"] = episode_stem(ti["episode"])
     od = str(((item or {}).get("HBCluster") or {}).get("out_dir") or "")
     if od:
         ti["out_dir"] = od
@@ -2100,7 +2138,7 @@ def _tinfo_from(row, notes: dict, item: dict) -> dict:
 
 
 def _tinfo_keep(ti: dict) -> dict:
-    return {k: ti[k] for k in ("key", "edition", "extra") if (ti or {}).get(k)}
+    return {k: ti[k] for k in ("key", "edition", "extra", "episode") if (ti or {}).get(k)}
 
 
 def film_folder_name(film_row) -> str:
@@ -2182,6 +2220,8 @@ def _sync_out_dirs(film_sid: int, queued: bool = True) -> int:
     film = _row_by_id(film_sid)
     if film is None:
         return 0
+    if series_on(sel_of(film)):
+        return _series_resync(film)
     want = wants_film_folder(film, film_sid)
     folder = film_folder_name(film) if want else ""
     sids = [int(film_sid)] + _bonus_disc_ids(film_sid)
@@ -2256,11 +2296,13 @@ def resync_film_folders() -> int:
     return n
 
 
-def _sel_init(cls: dict, sel: dict, existing: set, bonus: bool):
+def _sel_init(cls: dict, sel: dict, existing: set, bonus: bool, series: bool = False):
     """První výběr titulů: hlavní film (bez záznamu = zaškrtnutý), úlohy z dřívějška (i „Úloha z titulu“ z dev.4)
     zaškrtnuté; bonusy podle Nastavení (výchozí nezaškrtnuté) a na bonusovém disku všechny kromě trailerů, krátkých
     klipů, duplicit a částí filmu – u Přehrát vše výchozí celek (scény nezaškrtnuté)."""
     t = sel.setdefault("t", {})
+    if series and not bonus and "series" not in sel:
+        sel["series"] = {"on": True, "auto": True}    # seriál na disku rozpoznaný sám (2.16.0-dev.11) – jde vrátit
     for k in existing:
         if k:
             t.setdefault(k, {})["on"] = True
@@ -2309,7 +2351,7 @@ def _film_preset_key(film_sid: int) -> str:
     db = SessionLocal()
     try:
         for d in db.query(models.PrepItem).filter(models.PrepItem.source_id == int(film_sid)).order_by(models.PrepItem.id).all():
-            if (_notes(d).get("variant") or "main") == "main" and d.preset_key:
+            if (_notes(d).get("variant") or "main") in ("main", "episode") and d.preset_key:
                 return d.preset_key
     finally:
         db.close()
@@ -2324,11 +2366,21 @@ def _title_tinfo(row, cls: dict, sel: dict, key: str, role: str, hb) -> dict:
     tinfo = {"key": key}
     if film is not None:
         tinfo["film_row"] = film
-    if role == "extra":
+    if role == "episode":
+        cfg = series_cfg(row, sel)
+        nums = series_numbers(cfg, series_episodes(cls))
+        ep = {"s": int(cfg["season"]), "e": int(nums.get(key) or cfg["first"]), "show": cfg["show"], "year": cfg.get("year")}
+        tinfo["episode"] = ep
+        tinfo["out_dir"] = episode_dir(ep)
+        tinfo["out_name"] = episode_stem(ep)
+    elif role == "extra":
         kind = ent.get("kind") if ent.get("kind") in pr.EXTRA_KIND_KEYS else default_kind(cls, key)
-        od = _extra_dir(film or row, kind)
+        cfg = series_cfg(row, sel) if series_on(sel) else None
+        od = series_extra_dir(cfg, kind) if cfg else _extra_dir(film or row, kind)
         name = pr.safe_part(ent.get("name") or default_extra_name(hb)) or default_extra_name(hb)
         tinfo["extra"] = {"kind": kind, "name": _unique_extra_name(fsid, od, name)}
+        if cfg and series_specials():
+            tinfo["extra"]["stem"] = special_stem(cfg, special_no(cls, key), tinfo["extra"]["name"])
         tinfo["out_dir"] = od
         tinfo["film_pk"] = _film_preset_key(fsid)
     else:
@@ -2395,16 +2447,30 @@ def reconcile_titles(row, data: dict = None) -> int:
     sent_keys = {_item_key(d, hb_to_key) for d in film_items if d.status == "queued" and d.job_id in alive}
     first = not sel.get("init")
     if first:
-        _sel_init(cls, sel, draft_keys | (sent_keys if sel.get("bonus_of") else set()), bool(sel.get("bonus_of")))
+        _sel_init(cls, sel, draft_keys | (sent_keys if sel.get("bonus_of") else set()), bool(sel.get("bonus_of")),
+                  series=series_detected(row, cls) and not any((_notes(d).get("variant") or "main") == "main" and _notes(d).get("manual")
+                                                              for d in film_items if d.status == "draft"))
+        if (sel.get("series") or {}).get("on"):
+            # seriál rozpoznaný při prvním rozboru: hlavní úloha filmu (založená dřív) pryč, díly založí seznam titulů
+            _drop_drafts([d for d in film_items if d.status == "draft" and (_notes(d).get("variant") or "main") == "main"], True)
+            items, alive = _source_items(row.id)
+            film_items = [d for d in items if (_notes(d).get("variant") or "main") != "1080p"]
+            draft_keys = {_item_key(d, hb_to_key) for d in film_items if d.status == "draft"}
     on = [k for k in cls["titles"] if is_on(cls, sel, k)]
+    ser = None
+    if series_on(sel):
+        cfg = series_cfg(row, sel)
+        ser = {"show": cfg["show"], "year": cfg.get("year"), "season": cfg["season"],
+               "n": sum(1 for k in on if k in set(series_episodes(cls)))}
     summ = {"main": cls.get("main") or "", "versions": list(cls.get("versions") or []), "episodes": bool(cls.get("episodes")),
+            "series": ser,
             "n": len(cls["titles"]), "hidden": sum(1 for e in cls["titles"].values() if e.get("hidden")), "on": len(on),
             "extras_on": sum(1 for k in on if title_role(cls, k, sel) == "extra"),
             "pending": sorted(k for k in on if title_role(cls, k, sel) != "main" and k not in draft_keys and k not in sent_keys)}
     # možná bonusový disk k filmu (název Bonus / Extras / DISC2 … u filmu ve stejné složce) – jen návrh, zjistí se jednou
     old_sug = (sel.get("sum") or {}).get("suggest")
-    if sel.get("bonus_of"):
-        pass
+    if sel.get("bonus_of") or ser:
+        summ["suggest"] = None if ser else old_sug
     elif first or "suggest" not in (sel.get("sum") or {}):
         summ["suggest"] = _film_candidates(row)[1]
     else:
@@ -2418,6 +2484,8 @@ def reconcile_titles(row, data: dict = None) -> int:
                     cur = t2.setdefault(k, {})
                     if "on" in e and "on" not in cur:
                         cur["on"] = e["on"]
+                if "series" in _sel and "series" not in s2:
+                    s2["series"] = _sel["series"]
                 s2["init"] = True
             s2["sum"] = _summ
         _sel_write(row.id, fn)
@@ -2441,7 +2509,7 @@ def reconcile_titles(row, data: dict = None) -> int:
             mc.logger.warning(f"prep title {row.id}/{k}: {e}")
     if want:
         prep.ENGINE.request_titles(row.id, want)
-    if n or (summ["extras_on"] > 0) != (old_extras > 0):
+    if n or (summ["extras_on"] > 0) != (old_extras > 0) or ser:
         _sync_out_dirs(film_sid_of(row))
     return n
 
@@ -2496,6 +2564,18 @@ def _rename_drafts(drafts, row, cls, sel, new_name: str = None):
     Bez nového názvu zůstane bonusu název, který úloha má (i upravený v editoru)."""
     film = film_row_of(row)
     fsid = int(film.id) if film is not None else int(row.id)
+    if series_on(sel):
+        for d in drafts:
+            nt = _notes(d)
+            if (nt.get("variant") or "main") == "extra" and new_name:
+                with _tx() as db:
+                    d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
+                    if d2 is not None and d2.status == "draft":
+                        n2 = _notes(d2)
+                        n2.setdefault("extra", {})["name"] = pr.safe_part(new_name) or default_extra_name(d.title)
+                        d2.notes = json.dumps(n2, ensure_ascii=False)
+        _series_resync(row, rename_extras=True)
+        return
     for d in drafts:
         nt = _notes(d)
         v = nt.get("variant") or "main"
@@ -2743,7 +2823,7 @@ def titles_view(sid: int) -> dict:
     base = {"titles": [], "main": "", "versions": [], "episodes": False, "cuts_ok": bool(sel.get("cuts_ok")),
             "bonus_of": sel.get("bonus_of"), "films": films, "suggest": suggest, "short_s": _short_s(),
             "kinds": list(pr.EXTRA_KIND_KEYS), "profile": _naming_now()["profile"],
-            "bonus_film_missing": bool(sel.get("bonus_of")) and film_row_of(row) is None}
+            "bonus_film_missing": bool(sel.get("bonus_of")) and film_row_of(row) is None, "series": None}
     if not titles or not hbres.get("titles"):
         return base
     cls = classify_source(row, data)
@@ -2753,6 +2833,16 @@ def titles_view(sid: int) -> dict:
     pend = prep.ENGINE.pending_titles(row.id)
     film = film_row_of(row)
     fsid = int(film.id) if film is not None else int(row.id)
+    ser_on = series_on(sel)
+    cfg = series_cfg(row, sel)
+    eps = series_episodes(cls)
+    nums = series_numbers(cfg, eps) if ser_on else {}
+    sep = {"show": cfg["show"], "year": cfg.get("year"), "s": cfg["season"]}
+    base["series"] = {"on": ser_on, "auto": bool((sel.get("series") or {}).get("auto")),
+                      "detected": series_detected(row, cls) and not sel.get("bonus_of"),
+                      "show": cfg["show"], "year": cfg.get("year"), "season": cfg["season"], "first": cfg["first"],
+                      "preset": cfg.get("preset") or "", "eps": eps, "specials": series_specials(),
+                      "folder": series_folder(sep), "dir": episode_dir(sep), "extras_dir": series_extra_dir(cfg, "other")}
     out = []
     for t in titles:
         k = dt.title_key(t)
@@ -2783,12 +2873,307 @@ def titles_view(sid: int) -> dict:
             "edition": ent.get("edition") or "", "pa": ent.get("pa") or "whole",
             "scanned": hb is not None and str(int(hb)) in (hbres.get("titles") or {}), "pending": k in pend,
             "draft": dv, "sent": [{"job": int(d.job_id), "status": alive.get(int(d.job_id))} for d in sent][:5],
+            "ep": nums.get(k), "ep_set": k in (cfg.get("ep") or {}),
         })
     base.update({"titles": out[:2000], "main": cls.get("main") or "", "versions": list(cls.get("versions") or []),
                  "episodes": bool(cls.get("episodes")), "has_bonuses": has_bonuses(fsid),
                  "folder_on": wants_film_folder(film or row, fsid),
                  "folder": film_folder_name(film or row)})
     return base
+
+
+# ------------------------------------------------------------------------------ seriál na disku (2.16.0-dev.11, bod 8.42)
+# Disk se seriálem: díly = tituly (části „Přehrát vše“ z podobně dlouhých titulů v pořadí na disku, jinak tituly aspoň
+# 15 min kromě Přehrát vše, duplicit a trailerů); každý díl = úloha „Název (Rok) - S01E02“ ve složce
+# „Název (Rok)/Season 01“ (šablona názvu složky z Nastavení), bonusy do složky seriálu (podsložky podle knihovny), nebo
+# jako speciály do „Season 00“ (Nastavení → Nové úlohy). Seriál se zapne sám u nově načteného disku (díly ve struktuře,
+# série v názvu); ručně jde přepnout kdykoli – rozpracované úlohy zdroje se zahodí (ručně upravené s potvrzením).
+SERIES_SEASON_MAX = 99
+SERIES_EP_MAX = 999
+_SEASON_TAIL_RE = re.compile(
+    r"[\s._-]+(?:s\d{1,2}(?:[\s._-]*(?:d|disc|disk)\d{1,2})?|(?:season|series|staffel|saison|s[ée]rie|řada|temporada)"
+    r"[\s._-]*\d{1,2}|(?:disc|disk|dvd|bd)[\s._-]*\d{1,2}|complete(?:[\s._-]*series)?)(?=$|[\s._-]).*$", re.I)
+
+
+def series_detected(row, cls: dict) -> bool:
+    """Vypadá disk jako seriál? Přehrát vše z podobně dlouhých dílů ve struktuře disku, nebo série v názvu disku či
+    jeho složky (S01, Season 2, Staffel 1 …). Soubor ne – seriály ze souborů řeší skupina dílů v tabulce."""
+    if getattr(row, "kind", "") == "file":
+        return False
+    if (cls or {}).get("episodes"):
+        return True
+    try:
+        names = [row.name, os.path.basename(os.path.dirname(str(row.rel_path or "")))]
+        return any(any(int(x) > 0 for x in (mn.seasons_of_name(n) or [])) for n in names if n)
+    except Exception:
+        return False
+
+
+def series_on(sel: dict, row=None, cls: dict = None) -> bool:
+    """Je zdroj seriál? Volba uživatele (nebo zapnutí při prvním rozboru); u ještě nerozebraného zdroje rozpoznání."""
+    s = (sel or {}).get("series") or {}
+    if "on" in s:
+        return bool(s["on"])
+    if (sel or {}).get("bonus_of") or (sel or {}).get("init") or row is None or cls is None:
+        return False
+    return series_detected(row, cls)
+
+
+def series_defaults(row) -> dict:
+    film = prep.film_of(row.rel_path, row.name, row.kind)
+    base = str(film.get("title") or "").strip() or _source_stem(row)
+    show = _SEASON_TAIL_RE.sub("", base).strip(" .-_") or base
+    season = 1
+    for n in (row.name, os.path.basename(os.path.dirname(str(row.rel_path or "")))):
+        se = [int(x) for x in (mn.seasons_of_name(n) or []) if int(x) > 0] if n else []
+        if se:
+            season = se[0]
+            break
+    return {"show": show[:120], "year": film.get("year"), "season": season, "first": 1}
+
+
+def series_cfg(row, sel: dict = None) -> dict:
+    """Údaje seriálu zdroje: výchozí podle názvu + úpravy uživatele (titles_sel.series)."""
+    sel = sel if sel is not None else sel_of(row)
+    s = sel.get("series") or {}
+    out = series_defaults(row)
+    for k in ("show", "year", "season", "first"):
+        if s.get(k) not in (None, ""):
+            out[k] = s[k]
+    out["ep"] = dict(s.get("ep") or {})
+    out["preset"] = str(s.get("preset") or "")
+    return out
+
+
+def series_episodes(cls: dict) -> list:
+    """Klíče titulů – dílů v pořadí: části Přehrát vše z dílů (pořadí na disku), jinak tituly aspoň 15 min kromě
+    Přehrát vše, duplicit, trailerů a krátkých klipů podle čísla titulu (bez titulu delšího než 1,6× medián – DVD
+    s Přehrát vše, které struktura nepozná)."""
+    titles = (cls or {}).get("titles") or {}
+    by = (cls or {}).get("by_key") or {}
+    hb_to_key = {int(t["hb"]): k for k, t in by.items() if t.get("hb") is not None}
+    me = titles.get((cls or {}).get("main") or "") or {}
+    if (cls or {}).get("episodes") and me.get("of"):
+        return [hb_to_key[int(x)] for x in me["of"] if int(x) in hb_to_key]
+    cand = []
+    for k, e in titles.items():
+        if e.get("hidden") or _is_playall(e) or e.get("label") in ("trailer", "short", "dup"):
+            continue
+        dur = float((by.get(k) or {}).get("duration") or 0)
+        if dur >= dt.LIMITS["episode_min_s"]:
+            cand.append((k, dur))
+    if len(cand) >= 3:
+        dd = sorted(d for _, d in cand)
+        med = dd[len(dd) // 2]
+        cand = [(k, d) for k, d in cand if d <= dt.LIMITS["episode_ratio"] * med]
+    return [k for k, _ in sorted(cand, key=lambda x: int((by.get(x[0]) or {}).get("hb") or 0))]
+
+
+def series_numbers(cfg: dict, eps: list) -> dict:
+    """Číslo dílu podle pořadí (od „První díl“); číslo zadané u dílu má přednost."""
+    first = int(cfg.get("first") or 1)
+    ov = cfg.get("ep") or {}
+    out = {}
+    for i, k in enumerate(eps):
+        n = ov.get(k)
+        out[k] = int(n) if str(n or "").isdigit() and int(n) > 0 else first + i
+    return out
+
+
+def series_folder(ep: dict) -> str:
+    """Složka seriálu podle šablony názvu složky z Nastavení (výchozí „Název (Rok)“, bez roku jen název)."""
+    show = str(ep.get("show") or "").strip() or "Serial"
+    return pr.folder_name(getattr(mc.AppState, "prep_folder_tpl", pr.DEFAULT_FOLDER_TPL),
+                          {"title": show, "year": ep.get("year") or ""}, show) or "Serial"
+
+
+def episode_dir(ep: dict) -> str:
+    return pr.join_rel(series_folder(ep), "Season %02d" % int(ep.get("s") or 0))
+
+
+def episode_stem(ep: dict) -> str:
+    """Název dílu „Název (Rok) - S01E02“ (Plex, Jellyfin, Emby i Kodi)."""
+    return pr.safe_part("%s - S%02dE%02d" % (series_folder(ep), int(ep.get("s") or 0), int(ep.get("e") or 0)), 180) or "Episode"
+
+
+def series_specials() -> bool:
+    return str(getattr(mc.AppState, "prep_series_extras", "folder")) == "season0"
+
+
+def series_extra_dir(cfg: dict, kind: str) -> str:
+    """Bonus seriálu: složka seriálu a podsložka podle knihovny, nebo „Season 00“ (speciály, Nastavení)."""
+    ep = {"show": cfg.get("show"), "year": cfg.get("year")}
+    if series_specials():
+        return pr.join_rel(series_folder(ep), "Season 00")
+    return pr.join_rel(series_folder(ep), pr.extras_folder(_naming_now()["profile"], kind))
+
+
+def special_no(cls: dict, key: str) -> int:
+    """Číslo speciálu (S00Exx) = pořadí titulu mezi bonusy disku (bez dílů a skrytých) podle čísla titulu – nemění se
+    zaškrtáváním dalších bonusů."""
+    eps = set(series_episodes(cls))
+    by = cls.get("by_key") or {}
+    keys = sorted((k for k, e in (cls.get("titles") or {}).items() if k not in eps and not e.get("hidden")),
+                  key=lambda k: int((by.get(k) or {}).get("hb") or 0))
+    return keys.index(key) + 1 if key in keys else len(keys) + 1
+
+
+def special_stem(cfg: dict, no: int, name: str) -> str:
+    ep = {"show": cfg.get("show"), "year": cfg.get("year")}
+    return pr.safe_part("%s - S00E%02d - %s" % (series_folder(ep), int(no), name or "Bonus"), 180) or "Bonus"
+
+
+def _series_resync(row, rename_extras: bool = False) -> int:
+    """Seriál na disku: čísla, názvy a složky rozpracovaných dílů a bonusů podle údajů seriálu (název, rok, série,
+    první díl, čísla dílů) a Nastavení (šablona složky, bonusy jako speciály). Úlohy ve frontě zůstanou. → počet změn."""
+    data = (prep.cache_load(row.cache_key) or {}) if row.cache_key else {}
+    if not (data.get("hb") or {}).get("titles"):
+        return 0
+    cls = classify_source(row, data)
+    sel = sel_of(row)
+    cfg = series_cfg(row, sel)
+    nums = series_numbers(cfg, series_episodes(cls))
+    items, _alive = _source_items(row.id)
+    n = 0
+    for d in items:
+        if d.status != "draft":
+            continue
+        nt = _notes(d)
+        v = nt.get("variant") or "main"
+        key = nt.get("key") or ""
+        if v == "episode":
+            ep = {"s": int(cfg["season"]), "e": int(nums.get(key) or (nt.get("episode") or {}).get("e") or cfg["first"]),
+                  "show": cfg["show"], "year": cfg.get("year")}
+            od, stem, upd = episode_dir(ep), episode_stem(ep), {"episode": ep}
+        elif v == "extra":
+            x = dict(nt.get("extra") or {})
+            kind = x.get("kind") if x.get("kind") in pr.EXTRA_KIND_KEYS else "other"
+            od = series_extra_dir(cfg, kind)
+            if series_specials():
+                x["stem"] = special_stem(cfg, special_no(cls, key), x.get("name") or default_extra_name(d.title))
+            else:
+                x.pop("stem", None)
+            stem, upd = (x.get("stem") or x.get("name") or default_extra_name(d.title)), {"extra": x}
+        else:
+            continue
+        with _tx() as db:
+            d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
+            if d2 is None or d2.status != "draft":
+                continue
+            item = json.loads(d2.payload or "{}")
+            t = item.get("Task") or {}
+            ext = os.path.splitext(str(t.get("Destination") or ""))[1] or ".mkv"
+            ch = _set_out_dir(item, od)
+            dest = _dest_path(od, safe_out_name(stem) + ext)
+            n2 = _notes(d2)
+            if dest != t.get("Destination") or ch or any(n2.get(k) != v2 for k, v2 in upd.items()):
+                t["Destination"] = dest
+                n2.update(upd)
+                sm = n2.setdefault("sum", {})
+                sm["out"] = _out_name_of(item)[0] + _out_name_of(item)[1]
+                sm["dir"] = od
+                d2.payload, d2.out_name, d2.updated_at = json.dumps(item, ensure_ascii=False), _out_name_of(item)[0], _now()
+                d2.notes = json.dumps(n2, ensure_ascii=False)
+                n += 1
+    if n:
+        prep.invalidate_job_index()
+        prep.ENGINE.bump()
+    return n
+
+
+def series_set(sid: int, on=None, show=None, year=None, season=None, first=None, ep_key=None, ep_no=None, preset=None,
+               confirm: bool = False) -> dict:
+    """Seriál na disku (detail zdroje): přepnout Film / Seriál, název seriálu, rok, série, první díl, číslo dílu
+    a Preset dílů. Přepnutí zahodí rozpracované úlohy zdroje (ručně upravené jen s potvrzením – confirm)."""
+    row, data, cls = _load_titles_ctx(sid)
+    if row is None:
+        return {"ok": False, "error": "not_found"}
+    if cls is None:
+        return {"ok": False, "error": "not_ready"}
+    sel = sel_of(row)
+    if sel.get("bonus_of"):
+        return {"ok": False, "error": "bonus_disc"}
+    if on is not None and bool(on) != series_on(sel, row, cls):
+        items, _alive = _source_items(row.id)
+        err = _drop_drafts([d for d in items if d.status == "draft"], confirm)
+        if err:
+            return err
+
+        def fn(s2, _on=bool(on)):
+            s = dict(s2.get("series") or {})
+            s["on"] = _on
+            s.pop("auto", None)
+            s2["series"] = s
+            s2["init"] = True
+            for e in (s2.get("t") or {}).values():      # zaškrtnutí podle druhu disku (názvy a druhy bonusů zůstanou)
+                e.pop("on", None)
+        _sel_write(row.id, fn)
+        prep.PREFILL_ERRORS.pop(row.id, None)
+    vals = {}
+    if show is not None:
+        vals["show"] = pr.safe_part(pr.clean_file_stem(show), 120)
+    if year is not None:
+        y = str(year).strip()
+        vals["year"] = int(y) if y.isdigit() and 1900 <= int(y) <= 2100 else None
+    if season is not None and str(season).strip().isdigit():
+        vals["season"] = max(0, min(SERIES_SEASON_MAX, int(season)))
+    if first is not None and str(first).strip().isdigit():
+        vals["first"] = max(1, min(SERIES_EP_MAX, int(first)))
+    if vals or ep_key is not None:
+        def fn2(s2, _vals=vals):
+            s = dict(s2.get("series") or {})
+            for k, v in _vals.items():
+                if v in (None, ""):
+                    s.pop(k, None)
+                else:
+                    s[k] = v
+            if ep_key is not None:
+                epm = dict(s.get("ep") or {})
+                k = str(ep_key).lower()[:40]
+                if str(ep_no or "").strip().isdigit() and 0 < int(ep_no) <= SERIES_EP_MAX:
+                    epm[k] = int(ep_no)
+                else:
+                    epm.pop(k, None)
+                s["ep"] = epm
+            s2["series"] = s
+        _sel_write(row.id, fn2)
+    if preset is not None:
+        pk = str(preset or "")
+        if pk and get_preset(pk)[0] is None:
+            return {"ok": False, "error": "preset_not_found"}
+
+        def fn3(s2, _pk=pk):
+            s = dict(s2.get("series") or {})
+            if _pk:
+                s["preset"] = _pk
+            else:
+                s.pop("preset", None)
+            s2["series"] = s
+        _sel_write(row.id, fn3)
+        if pk:
+            cfg = series_cfg(_row_by_id(row.id))
+            set_series_preset(cfg["show"], cfg["season"], pk, apply=False)    # další disky téhož seriálu
+            items, _alive = _source_items(row.id)
+            for d in items:
+                if d.status == "draft" and (_notes(d).get("variant") or "") == "episode":
+                    draft_rebuild(d.id, preset_key=pk, reviewed=True,
+                                  why={"key": pk, "reason": "series", "verify": False, "season": cfg["season"]})
+    row2 = _row_by_id(row.id)
+    reconcile_titles(row2, data)
+    _sync_out_dirs(film_sid_of(row2))
+    prep.ENGINE.bump()
+    trigger_autofill()
+    return {"ok": True, "view": titles_view(row.id)}
+
+
+def _drafts_by_ids(ids) -> list:
+    db = SessionLocal()
+    try:
+        out = db.query(models.PrepItem).filter(models.PrepItem.id.in_(list(ids)), models.PrepItem.status == "draft").all()
+        db.expunge_all()
+        return out
+    finally:
+        db.close()
 
 
 # ------------------------------------------------------------------------------ hromadné úpravy (B2) a seriály (B5)
@@ -2830,6 +3215,15 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
             ds_ = by_src.get(sid) or []
             films = [d for d in ds_ if (_notes(d).get("variant") or "main") != "extra"]
             by_src[sid] = films or ds_
+    # vybrané jednotlivé úlohy (2.16.0-dev.11): i bonusy a díly seriálu, i bez vybraného zdroje
+    dids = [int(i) for i in (draft_ids or []) if str(i).isdigit()][:2000]
+    if dids and action in ("preset", "rf", "rules", "reviewed"):
+        for d in _drafts_by_ids(dids):
+            lst = by_src.setdefault(int(d.source_id), [])
+            if all(x.id != d.id for x in lst):
+                lst.append(d)
+            if int(d.source_id) not in sids:
+                sids.append(int(d.source_id))
     if action == "preset":
         pk = str(value or "")
         if pk and get_preset(pk)[0] is None:
@@ -2929,8 +3323,11 @@ def _rename_by_template(d) -> bool:
     item = json.loads(d0.payload or "{}")
     nt = _notes(d0)
     variant = nt.get("variant") or "main"
-    if variant == "extra":                     # bonus má název zvolený v seznamu titulů (2.16.0-dev.5)
-        stem = pr.safe_part(((nt.get("extra") or {}).get("name")) or default_extra_name(d0.title)) or "Bonus"
+    if variant == "episode":                   # díl seriálu na disku (2.16.0-dev.11)
+        stem = episode_stem(nt.get("episode") or {})
+    elif variant == "extra":                   # bonus má název zvolený v seznamu titulů (2.16.0-dev.5)
+        stem = pr.safe_part(((nt.get("extra") or {}).get("stem")) or ((nt.get("extra") or {}).get("name"))
+                            or default_extra_name(d0.title)) or "Bonus"
     else:
         preset = get_preset(d0.preset_key)[0] if d0.preset_key else (get_preset(DISPLAY_PRESET)[0] or {})
         stem = _out_stem(row, item.get("SourceTitleInfo") or {}, item.get("Task") or {}, preset or {}, d0.preset_key or "",

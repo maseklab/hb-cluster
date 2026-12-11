@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.10"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.11"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -473,6 +473,10 @@ class AppState:
     prep_folder_tpl = "{title} ({year})"
     # 2.16.0-dev.7: náhledy (prep_frames.py) – limit mezipaměti v MB; nad ním se mažou nejdéle nepoužité náhledy
     prep_frames_cache_mb = 500
+    # 2.16.0-dev.11: bonusy seriálu na disku – folder = složka seriálu a podsložky podle knihovny (jako u filmu),
+    # season0 = speciály „Season 00“ (S00Exx); oblíbené presety pro výběr ve sloupci Preset ({klíč presetu: 1})
+    prep_series_extras = "folder"
+    prep_preset_favs = {}
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -1064,10 +1068,11 @@ CONFIG_KEYS = (
     "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
     "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
     "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check",
-    "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb"
+    "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb", "prep_series_extras"
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
-CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets", "prep_preset_table", "prep_year_rules")
+CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets", "prep_preset_table", "prep_year_rules",
+                    "prep_preset_favs")
 
 
 def sanitize_series_presets(d) -> dict:
@@ -1114,6 +1119,20 @@ def sanitize_prep_settings():
         AppState.prep_film_folder = "bonus"
     AppState.prep_folder_tpl = _pr.sanitize_folder_template(AppState.prep_folder_tpl)
     AppState.prep_frames_cache_mb = clamp_num(AppState.prep_frames_cache_mb, 100, 20000, 500, as_int=True)
+    if AppState.prep_series_extras not in ("folder", "season0"):
+        AppState.prep_series_extras = "folder"
+    AppState.prep_preset_favs = sanitize_preset_favs(AppState.prep_preset_favs)
+
+
+def sanitize_preset_favs(d) -> dict:
+    """Oblíbené presety (2.16.0-dev.11): {klíč presetu: 1}, nejvýš 300, klíče jako u výchozího presetu."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:300]:
+        if v and isinstance(k, str) and len(k) <= 200 and re.match(r"^(hbc|hb|user):.{1,190}$", k):
+            out[k] = 1
+    return out
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
 config_file_lock = threading.Lock()
