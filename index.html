@@ -102,6 +102,15 @@ Core UI Architecture:
     .hb-pill-violet { background: rgba(76, 29, 149, 0.35); border-color: #5b21b6; color: #ddd6fe; }
     .hb-pill-slate { background: #0f172a; border-color: #334155; color: #cbd5e1; }
     .hb-pill.is-on { background: #0284c7; border-color: #7dd3fc; color: #fff; box-shadow: 0 0 0 2px rgba(125, 211, 252, 0.45); }
+    /* Horní panel záložky (2.16.0-dev.12, bod 8.44): stejné odsazení ve všech záložkách (jako panel Workery) a čitelnější
+       ovládání – filtry stavu, tlačítka a pole ve velikosti M (32 px, písmo 13 px), popisek STAV 12 px */
+    .hb-tab-head { padding: 1.25rem; }
+    @media (max-width: 639px) { .hb-tab-head { padding: 0.875rem; } }
+    .hb-tab-head .hb-pill { height: 2rem; padding: 0 0.75rem; font-size: 0.8125rem; border-radius: 0.5rem; }
+    .hb-tab-head .hb-btn, .hb-tab-head .hb-btn-s { height: 2rem; padding: 0 0.75rem; font-size: 0.8125rem; border-radius: 0.5rem; gap: 0.375rem; }
+    .hb-tab-head .hb-btn.hb-btn-ico { width: 2rem; padding: 0; }
+    .hb-tab-head .hb-field { height: 2rem; font-size: 0.8125rem; }
+    .hb-tab-head .hb-eyebrow { font-size: 0.75rem; }
     /* Nové úlohy – hlavička (2.16.0-dev.10): na počítači štítky stavů v řádku (obal display: contents); do 639 px mřížka
        3 × 2 dlaždic s názvem nad počtem a všechny ovládací prvky hlavičky stejně vysoké (40 px – na dotyk) */
     .hb-prep-states { display: contents; }
@@ -769,7 +778,7 @@ Core UI Architecture:
 
       <!-- 1. & 3. SJEDNOCENÝ POHLED ÚLOH (FRONTA, GLOBÁLNÍ HLEDÁNÍ 🔍 & DOKONČENÉ) -->
       <section v-if="activeTab === 'queue' || activeTab === 'search' || activeTab === 'history'" class="space-y-3.5 w-full">
-        <div ref="queueToolbarCard" class="hb-card p-3.5 sm:p-4 w-full">
+        <div ref="queueToolbarCard" class="hb-card hb-tab-head w-full">
           <!-- HORNÍ LIŠTA ZÁLOŽKY FRONTA -->
           <div v-if="activeTab === 'queue'" class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
             <div class="flex items-center gap-1.5 flex-wrap">
@@ -839,7 +848,7 @@ Core UI Architecture:
           <div v-else-if="activeTab === 'history'" class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
             <div class="flex items-center gap-1.5 flex-wrap">
               <span class="hb-eyebrow mr-1">{{ t('status_lbl') }}</span>
-              <span class="bg-emerald-950/40 text-emerald-300 border border-emerald-600 text-xs font-bold px-2.5 py-1 rounded-lg">{{ t('completed_lbl') }}: {{ sortedHistory.length }} / {{ historyList.length }}</span>
+              <span class="hb-pill hb-pill-emerald cursor-default">{{ t('completed_lbl') }}: {{ sortedHistory.length }} / {{ historyList.length }}</span>
             </div>
             <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap sm:ml-auto">
               <button v-if="selectedHistoryIds.length > 0" @click="requeueSelectedHistory" class="hb-btn hb-btn-pri hb-btn-s"><span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span>{{ t('hist_requeue_sel') }} ({{ selectedHistoryIds.length }})</button>
@@ -1036,7 +1045,7 @@ Core UI Architecture:
 
                 <div class="flex-1 min-w-0 space-y-1">
                   <div @click="copyPath(job.source_path, 'Path')" :title="job.source_path" class="text-sm sm:text-base font-bold text-white hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
-                  <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-300 hover:text-white cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-400">↳</span><span class="truncate">{{ job.dest_filename }}</span></div>
+                  <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-300 hover:text-white cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-400 shrink-0"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span></span><span class="truncate">{{ job.dest_filename }}</span></div>
 
                   <div v-if="job.status === 'WAITING_DISK'" class="text-xs font-mono text-amber-300 font-bold flex items-center gap-1.5 pt-0.5">
                     <span class="ico-box" v-html="ico('alert', 'w-4 h-4')"></span>
@@ -1157,7 +1166,7 @@ Core UI Architecture:
 
                   <div class="flex-1 min-w-0 space-y-1">
                     <div @click="copyPath(job.source_path, 'Path')" :title="job.source_path" class="text-sm sm:text-base font-bold text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
-                    <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500">↳</span><span class="truncate">{{ job.dest_filename }}</span></div>
+                    <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500 shrink-0"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span></span><span class="truncate">{{ job.dest_filename }}</span></div>
                     <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
                       <span :class="job.res_out === '4K' ? 'hb-chip-teal' : 'hb-chip-indigo'" class="hb-chip">{{ job.res_in }} → {{ job.res_out }}</span>
                       <button v-if="jobEncDevice(job)" type="button" @click="toggleEncFilter(jobEncDevice(job))" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? '' : '!text-slate-100 !border-slate-400'" class="hb-chip hb-chip-slate cursor-pointer hover:brightness-125"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ encDevLabel(jobEncDevice(job)) }}</span></button>
@@ -1323,7 +1332,7 @@ Core UI Architecture:
                             <span v-if="h.subs_status && h.subs_status !== 'OK'" class="hb-chip hb-chip-slate">{{ translateSubsStatus(h) }}</span>
                           </template>
                         </div>
-                        <div v-if="h.is_ineffective" @click="copyPath(h.dest_path, 'Dest')" class="text-[11px] font-mono text-amber-300 hover:underline cursor-pointer truncate">↳ {{ h.dest_path }}</div>
+                        <div v-if="h.is_ineffective" @click="copyPath(h.dest_path, 'Dest')" class="text-[11px] font-mono text-amber-300 hover:underline cursor-pointer truncate"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span> {{ h.dest_path }}</div>
                       </div>
 
                       <div class="hidden 2xl:block w-28 shrink-0 text-center whitespace-nowrap">
@@ -1393,7 +1402,7 @@ Core UI Architecture:
         <div class="hb-act-ruler" aria-hidden="true" data-prep-act-ruler>
           <span v-for="b in prepActRuler" :key="'ar' + b.k" class="hb-btn hb-btn-s hb-btn-sec"><span class="ico-box" v-html="ico(b.ico, 'w-3.5 h-3.5')"></span><span>{{ b.label }}</span></span>
         </div>
-        <div class="hb-card p-3.5 sm:p-4 w-full space-y-2.5">
+        <div class="hb-card hb-tab-head w-full space-y-2.5 !mt-0">
           <!-- hlavička (2.16.0-dev.10): na počítači název vlevo, tlačítka vpravo jako dřív; na mobilu (do 639 px) 1. řádek
                název + ⓘ (jak seznam funguje) + ⚙, 2. řádek Přidat zdroje přes zbytek šířky + Presety – skupina tlačítek je
                tam display: contents a pořadí dává order -->
@@ -1406,8 +1415,8 @@ Core UI Architecture:
             </div>
             <button type="button" @click="prepHelpOpen = !prepHelpOpen" :title="t('prep_help_show')" :aria-label="t('prep_help_show')"
                     :aria-expanded="prepHelpOpen ? 'true' : 'false'" :class="prepHelpOpen ? 'is-on' : ''"
-                    class="sm:hidden order-2 hb-btn hb-btn-sec hb-btn-s hb-btn-ico text-slate-300" data-prep-help-ico>
-              <span class="ico-box" v-html="ico('info', 'w-4 h-4')"></span>
+                    class="order-2 sm:mr-auto hb-btn hb-btn-sec hb-btn-s hb-btn-ico text-slate-300" data-prep-help-ico>
+              <span class="ico-box" v-html="ico('question', 'w-4 h-4')"></span>
             </button>
             <div class="contents sm:flex sm:items-center sm:gap-2 sm:flex-wrap sm:order-3" data-prep-head-btns>
               <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" class="hb-btn hb-btn-warn hb-btn-s order-7 sm:order-none">
@@ -1426,12 +1435,17 @@ Core UI Architecture:
             </div>
           </div>
           <!-- krátké vysvětlení: pracovní seznam, ne zrcadlo Inputs (na mobilu místo něj ⓘ v hlavičce, text v nápovědě) -->
-          <div class="hidden sm:block text-xs text-slate-300 leading-relaxed">
-            <span>{{ t('prep_intro') }}</span>
-            <button type="button" @click="prepHelpOpen = !prepHelpOpen" class="hb-link ml-1" data-prep-help-toggle>{{ prepHelpOpen ? t('prep_help_hide') : t('prep_help_show') }}</button>
+          <!-- úvod jen dokud ho uživatel neodklikne „Rozumím“ (2.16.0-dev.12, bod 8.44), pak nápověda pod ikonou ? -->
+          <div v-if="!prepIntroOk" class="hidden sm:flex items-start gap-3 hb-well px-3 py-2.5" data-prep-intro>
+            <span class="ico-box text-sky-400 shrink-0 mt-0.5" v-html="ico('info', 'w-4 h-4')"></span>
+            <div class="flex-1 min-w-0 text-xs text-slate-300 leading-relaxed">
+              <span>{{ t('prep_intro') }}</span>
+              <button type="button" @click="prepHelpOpen = !prepHelpOpen" class="hb-link ml-1" data-prep-help-toggle>{{ prepHelpOpen ? t('prep_help_hide') : t('prep_help_show') }}</button>
+            </div>
+            <button type="button" @click="prepIntroDone()" class="hb-btn hb-btn-sec hb-btn-s shrink-0" data-prep-intro-ok>{{ t('prep_intro_ok') }}</button>
           </div>
           <div v-if="prepHelpOpen" class="space-y-2" data-prep-help>
-            <div class="sm:hidden text-xs text-slate-300 leading-relaxed">{{ t('prep_intro') }}</div>
+            <div :class="prepIntroOk ? '' : 'sm:hidden'" class="text-xs text-slate-300 leading-relaxed">{{ t('prep_intro') }}</div>
             <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2 text-[11px] text-slate-300">
               <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">1. {{ t('prep_help1_t') }}</div>{{ t('prep_help1') }}</div>
               <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">2. {{ t('prep_help2_t') }}</div>{{ t('prep_help2') }}</div>
@@ -1613,7 +1627,7 @@ Core UI Architecture:
                       <td class="font-mono text-[11px] text-slate-200 hb-fname" :title="row.jobs[0].out" data-prep-out>{{ prepBreakName(row.jobs[0].out) }}</td>
                     </template>
                     <template v-else-if="(row.jobs || []).length > 1">
-                      <td class="p-2 text-[11px] text-slate-500" colspan="4">↳ {{ t('prep_jobs_below') }}</td>
+                      <td class="p-2 text-[11px] text-slate-500" colspan="4"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span> {{ t('prep_jobs_below') }}</td>
                     </template>
                     <template v-else>
                       <td>
@@ -2158,7 +2172,7 @@ Core UI Architecture:
             <div class="text-[11px] text-slate-400 font-mono">{{ b.ip }} · {{ t('wk_bound_last_seen') }} {{ formatEpoch(b.last_seen) }}</div>
           </div>
         </div>
-        <div class="hb-card p-5 space-y-4 border-sky-700/80 shadow-lg">
+        <div class="hb-card hb-tab-head space-y-4 border-sky-700/80 shadow-lg">
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
             <div data-hb-pop="start" class="flex items-center gap-2.5 flex-wrap">
               <span class="w-3 h-3 rounded-full bg-sky-400"></span>
@@ -2754,7 +2768,7 @@ Core UI Architecture:
       <!-- 6. ZÁLOŽKA: LOGY -->
       <section v-if="activeTab === 'logs'" class="space-y-3 w-full">
         <!-- LIŠTA: hledání, filtry, akce -->
-        <div class="hb-card p-3.5 sm:p-4 space-y-3">
+        <div class="hb-card hb-tab-head space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-3 flex-wrap">
               <div class="relative">
@@ -2834,7 +2848,7 @@ Core UI Architecture:
         <!-- MOBIL (pod md): rozcestník – buď seznam sekcí, nebo jedna sekce s „‹ Nastavení“ (rozhodnutí autora 2026-11-18, varianta A) -->
         <aside v-show="!isMobileSettings || mobileSetList" class="w-full lg:w-72 shrink-0 space-y-4 lg:sticky lg:top-4">
           <h2 class="md:hidden text-lg font-bold text-white px-1">{{ t('tab_settings') }}</h2>
-          <nav class="hb-set-nav hb-card p-2 space-y-1" :aria-label="t('aria_settings_sections')">
+          <nav class="hb-set-nav hb-card p-2 space-y-1 md:!mt-0" :aria-label="t('aria_settings_sections')">
             <button type="button" v-for="nav in settingsNavItems" :key="'setnav-' + nav.id"
                     @click="setSettingsSection(nav.id)"
                     :class="state.settingsSection === nav.id ? 'bg-sky-600/20 text-sky-300 border-sky-500/60 shadow' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white border-transparent'"
@@ -6372,7 +6386,7 @@ Core UI Architecture:
           <div v-if="pp.result" class="space-y-0.5 text-[11px]" data-pp-result>
             <div v-if="pp.result.added.length" class="text-emerald-300">✓ {{ t('pp_res_added', pp.result.added.join(', ')) }}</div>
             <div v-if="pp.result.replaced.length" class="text-sky-300">↻ {{ t('pp_res_replaced', pp.result.replaced.join(', ')) }}</div>
-            <div v-for="rn in (pp.result.renamed || [])" :key="'rn' + rn.to" class="text-slate-300">↳ {{ t('pp_res_renamed_' + rn.why, rn.from, rn.to) }}</div>
+            <div v-for="rn in (pp.result.renamed || [])" :key="'rn' + rn.to" class="text-slate-300"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span> {{ t('pp_res_renamed_' + rn.why, rn.from, rn.to) }}</div>
             <div v-for="sk in pp.result.skipped" :key="'sk' + sk.name" class="text-slate-400">– {{ t('pp_res_skipped_' + sk.why, sk.name) }}</div>
             <div v-for="er in pp.result.errors" :key="'er' + er.name" class="text-rose-300"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('x', 'w-3.5 h-3.5')"></span>{{ t('pp_res_error', er.name, edErrText(er.why)) }}<span v-if="er.detail" class="block font-mono text-rose-400/80 break-all">{{ er.detail }}</span></div>
             <div v-for="wr in pp.result.warnings" :key="'wr' + wr.name" class="text-amber-300"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ t('pp_res_warning', wr.name, (wr.items || []).map(ppWarnText).join('; ')) }}</div>

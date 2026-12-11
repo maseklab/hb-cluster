@@ -163,6 +163,8 @@ const SVG_ICONS = {
   'trash': '<path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0"/>',
   'chevron-up': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5"/>',
   'chevron-down': '<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5"/>',
+  corner: '<path stroke-linecap="round" stroke-linejoin="round" d="M15 10l5 5-5 5M4 4v7a4 4 0 004 4h12"/>',
+  question: '<path stroke-linecap="round" stroke-linejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9 5.25h.008v.008H12v-.008z"/>',
   star: '<path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.5a.56.56 0 0 1 1.04 0l2.12 5.11a.56.56 0 0 0 .48.35l5.52.44c.5.04.7.66.32.99l-4.2 3.6a.56.56 0 0 0-.18.56l1.28 5.39a.56.56 0 0 1-.84.61l-4.73-2.89a.56.56 0 0 0-.59 0l-4.73 2.89a.56.56 0 0 1-.84-.61l1.28-5.39a.56.56 0 0 0-.18-.56l-4.2-3.6a.56.56 0 0 1 .32-.99l5.52-.44a.56.56 0 0 0 .48-.35l2.12-5.11z"/>',
   'check': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 12.75l6 6 9-13.5"/>',
   'chevron-right': '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5"/>',
@@ -226,7 +228,8 @@ createApp({
       // Nové úlohy (2.16, BETA): zdroje z Inputs načtené Managerem (prep.py), výběr zdrojů a detail
       prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {}, drafts: {} },
       prepSel: [],
-      prepSelJobs: [],          // vybrané jednotlivé úlohy (2.16.0-dev.11): bonusy, díly seriálu …
+      prepSelJobs: [],
+      prepIntroOk: (() => { try { return localStorage.getItem('hb_prep_intro_ok') === '1'; } catch (e) { return false; } })(),          // vybrané jednotlivé úlohy (2.16.0-dev.11): bonusy, díly seriálu …
       prepPresetAll: {},        // řádky, kde výběr presetu ukazuje všechny presety („Další presety…“)
       prepConfirm: '',
       prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '', q: '', sort: 'new' },
@@ -5052,6 +5055,12 @@ createApp({
     },
     prepQueueRow(row) { this.prepQueueDrafts((row.jobs || []).filter(j => j.k === 'ready').map(j => j.draft)); },
     prepSelClear() { this.prepSel = []; this.prepSelJobs = []; },
+    prepIntroDone() {
+      // úvod Nových úloh už nezobrazovat (paměť prohlížeče); nápověda zůstane pod ikonou ?
+      this.prepIntroOk = true;
+      this.prepHelpOpen = false;
+      try { localStorage.setItem('hb_prep_intro_ok', '1'); } catch (e) { /* bez paměti prohlížeče zůstane úvod vidět */ }
+    },
     prepJobChecked(row, j) { return this.prepSel.includes(row.id) || this.prepSelJobs.includes(j.draft); },
     prepToggleJob(row, j, on) {
       if (!on && this.prepSel.includes(row.id)) {
