@@ -110,21 +110,28 @@ Core UI Architecture:
     .hb-tab-head .hb-btn, .hb-tab-head .hb-btn-s { height: 2rem; padding: 0 0.75rem; font-size: 0.8125rem; border-radius: 0.5rem; gap: 0.375rem; }
     .hb-tab-head .hb-btn.hb-btn-ico { width: 2rem; padding: 0; }
     .hb-tab-head .hb-field { height: 2rem; font-size: 0.8125rem; }
+    /* pole vedle ikonových tlačítek (lišta výběru, patička detailu) stejně vysoká jako tlačítka (2.16.0-dev.13) */
+    [data-sel-dock] .hb-field, .hb-modal-foot .hb-field { height: 2rem; font-size: 0.8125rem; padding-top: 0; padding-bottom: 0; }
     .hb-tab-head .hb-eyebrow { font-size: 0.75rem; }
     /* Nové úlohy – hlavička (2.16.0-dev.10): na počítači štítky stavů v řádku (obal display: contents); do 639 px mřížka
        3 × 2 dlaždic s názvem nad počtem a všechny ovládací prvky hlavičky stejně vysoké (40 px – na dotyk) */
-    .hb-prep-states { display: contents; }
+    .hb-prep-states, .hb-states { display: contents; }
     @media (max-width: 639px) {
-      .hb-prep-states { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.375rem; width: 100%; }
-      .hb-prep-states .hb-pill { height: auto; min-height: 2.75rem; flex-direction: column; justify-content: center; gap: 0.05rem;
+      /* 2.16.0-dev.13: stejné dlaždice stavů ve všech záložkách (Fronta, Nové úlohy, Workery, Živé logy) */
+      .hb-prep-states, .hb-states { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.375rem; width: 100%; }
+      .hb-prep-states .hb-pill, .hb-states .hb-pill { height: auto; min-height: 2.75rem; flex-direction: column; justify-content: center; gap: 0.05rem;
                                  padding: 0.3rem 0.25rem; white-space: normal; text-align: center; line-height: 1.15; min-width: 0; }
-      .hb-prep-states .hb-pill-sep { display: none; }
-      .hb-prep-states .hb-pill-l { font-size: 0.6875rem; font-weight: 600; overflow-wrap: anywhere; }
-      .hb-prep-states .hb-pill-n { font-size: 0.9375rem; font-weight: 800; font-variant-numeric: tabular-nums; }
+      .hb-prep-states .hb-pill-sep, .hb-states .hb-pill-sep { display: none; }
+      .hb-prep-states .hb-pill-l, .hb-states .hb-pill-l { font-size: 0.6875rem; font-weight: 600; overflow-wrap: anywhere; }
+      .hb-prep-states .hb-pill-n, .hb-states .hb-pill-n { font-size: 0.9375rem; font-weight: 800; font-variant-numeric: tabular-nums; }
+      .hb-states .hb-pill .ico-box { display: none; }
       .hb-prep-ctl .hb-btn { height: 2.5rem; font-size: 0.75rem; padding: 0 0.85rem; }
       .hb-prep-ctl .hb-btn-ico { width: 2.5rem; padding: 0; }
       .hb-prep-ctl .hb-field { height: 2.5rem; }
     }
+    /* řádek seznamu, který se dá kliknout (výsledky globálního hledání v Přípravě, 2.16.0-dev.13) */
+    .hb-row-btn { width: 100%; text-align: left; cursor: pointer; transition: background-color 0.15s; }
+    .hb-row-btn:hover, .hb-row-btn:focus-visible { background-color: rgba(30, 41, 59, 0.4); }
     .hb-menu-item { display: flex; align-items: center; gap: 0.5rem; width: 100%; padding: 0.5rem 0.75rem; border-radius: 0.5rem; text-align: left; font-size: 0.75rem; font-weight: 600; color: #e2e8f0; cursor: pointer; transition: background-color .15s, color .15s; }
     .hb-menu-item:hover:not(.is-armed):not(.is-armed-warn) { background: #1e293b; }
     .hb-menu-item-warn { color: #fcd34d; }
@@ -163,12 +170,27 @@ Core UI Architecture:
     .hb-tbl > tbody > tr > td { padding: 0.5rem 0.75rem; vertical-align: top; border-top: 1px solid rgba(30, 41, 59, 0.8); }
     .hb-tbl > tbody > tr:first-child > td { border-top: 0; }
     .hb-tbl .hb-col-act { position: sticky; right: 0; text-align: right; white-space: nowrap; }
-    /* Sloupec akcí Nových úloh (2.16.0-dev.9): tlačítka s ikonou, všechna stejně široká – šířka nejširšího tlačítka, které
-       se ve sloupci může objevit v jazyce webu (pravítko .hb-act-ruler, app.js prepMeasureAct → --prep-act-w) */
+    /* Sloupec akcí (2.16.0-dev.13): ikonová tlačítka 32 px s popiskem jako ve Frontě – sloupec má pevnou šířku */
     .hb-tbl .hb-col-act { padding-left: 0.5rem; }
-    .hb-btn-act { width: var(--prep-act-w, auto); justify-content: flex-start; }
-    .hb-act-ruler { position: absolute; left: -10000px; top: 0; visibility: hidden; pointer-events: none; display: flex; flex-direction: column; align-items: flex-start; }
-    .hb-act-ruler > .hb-btn { width: auto; }
+    /* Strom úloh zdroje (2.16.0-dev.13, bod 8.45): úlohy filmu a díly seriálu odsazené pod zdrojem a spojené čarou jako
+       v prohlížeči souborů. Šipka rozbalení (.hb-tree-caret, 20 px) stojí ve sloupci Film vlevo; řádky bez šipky mají stejné
+       místo prázdné (.hb-tree-slot), takže názvy jsou pod sebou. Čára vede ze středu šipky (12 px buňka + 10 px) dolů
+       k větvím; poslední větev končí obloukem └. Druhá úroveň (úlohy dílu seriálu) o 30 px dál. */
+    .hb-tree-caret, .hb-tree-slot { width: 1.25rem; height: 1.25rem; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; }
+    .hb-tree-caret { border-radius: 0.375rem; color: #94a3b8; cursor: pointer; transition: background-color .15s, color .15s; }
+    .hb-tree-caret:hover { background: #1e293b; color: #f1f5f9; }
+    .hb-tree-open, .hb-tree-cell { position: relative; }
+    .hb-tree-open::before { content: ''; position: absolute; left: 1.375rem; top: 1.85rem; bottom: -1px; border-left: 1.5px solid #3e4c66; }
+    .hb-tbl > tbody > tr > td.hb-tree-cell { padding-left: 2.85rem; }
+    .hb-tree-cell::before { content: ''; position: absolute; left: 1.375rem; top: -1px; bottom: -1px; border-left: 1.5px solid #3e4c66; }
+    .hb-tree-cell.is-last::before { bottom: auto; height: calc(1.15rem + 1px); }
+    .hb-tree-cell::after { content: ''; position: absolute; left: 1.375rem; top: 1.15rem; width: 1.1rem; border-top: 1.5px solid #3e4c66; }
+    .hb-tree-cell .hb-tree-slot { display: none; }      /* ve větvi začíná název hned za čarou */
+    .hb-tbl > tbody > tr > td.hb-tree-cell.hb-tree-l2 { padding-left: 4.75rem; }
+    .hb-tree-l2::before, .hb-tree-l2::after { left: 3.25rem; }
+    .hb-card-branch { margin-left: 1.25rem; position: relative; }
+    .hb-card-branch::before { content: ''; position: absolute; left: -0.8rem; top: -0.5rem; bottom: 50%; width: 0.7rem; border-left: 1.5px solid #3e4c66; border-bottom: 1.5px solid #3e4c66; border-bottom-left-radius: 0.375rem; }
+    .hb-tree-through { background-image: linear-gradient(#3e4c66, #3e4c66); background-size: 1.5px 100%; background-position: 1.375rem 0; background-repeat: no-repeat; }
     /* Stopa ve výsledku úlohy i ve zdroji (2.16.0-dev.9): technický štítek na stopu, „→ passthru“ slabší barvou; příznaky titulků
        (vynucené, SDH, vypálené) od 2.16.0-dev.10 stejnou slabší barvou – žlutá je v HB stylu barva upozornění (bod 8.40);
        dlouhý popis zdroje se zkrátí (celý text v popisku), výsledek zůstane vidět */
@@ -259,11 +281,46 @@ Core UI Architecture:
     .hb-side-rail-l .hb-side { margin-left: auto; margin-right: 20px; }
     /* Hlavička okna s křížkem zůstane při posouvání nahoře (okna s p-5) */
     .hb-modal-head { position: sticky; top: -1.25rem; z-index: 10; background: #0f172a; margin-top: -1.25rem; padding-top: 1.25rem; }
-    .hb-btn-sq { display: inline-flex; align-items: center; justify-content: center; width: 2.15rem; height: 2.15rem; border-radius: 0.5rem; border: 1px solid #334155; background: #0f172a; transition: all 0.15s; cursor: pointer; }
-    .hb-btn-sq:hover:not(:disabled):not(.is-locked) { background: #1e293b; border-color: #475569; transform: translateY(-1px); }
+    /* Patička okna s akcemi zůstane při posouvání dole (2.16.0-dev.13: detail zdroje v Přípravě – akce vždy po ruce) */
+    .hb-modal-foot { position: sticky; bottom: -1.25rem; z-index: 10; background: #0f172a; margin-bottom: -1.25rem; padding-bottom: 1.25rem; }
+    @media (max-width: 639px) { .hb-modal-foot { bottom: -1rem; margin-bottom: -1rem; padding-bottom: 1rem; } }
+    /* IKONOVÉ TLAČÍTKO (2.16.0-dev.13, bod 8.45): jediný druh tlačítka jen s ikonou v celém webu – čtverec 32 px
+       (dotyk 44 px), ikona 18 px (dotyk 20 px) přesně uprostřed: žádná mezera ani okraj pro schovaný popisek, ten se
+       ukazuje jako popisek T / L (app.js, initHbPop). Barvy: výchozí šedé, .hb-sq-pri hlavní akce (modře plné),
+       .hb-sq-danger / .hb-sq-warn, .is-on zapnutý přepínač nebo otevřený panel, .is-armed první klik dvojího potvrzení;
+       počet v rohu .hb-sq-badge (filtry, vybrané, k úklidu). */
+    .hb-btn-sq { display: inline-flex; align-items: center; justify-content: center; position: relative; flex-shrink: 0; gap: 0; padding: 0;
+                 width: 2rem; height: 2rem; border-radius: 0.5rem; border: 1px solid #334155; background: #0f172a; color: #cbd5e1;
+                 transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s; cursor: pointer; }
+    .hb-btn-sq > .ico-box > svg, .hb-btn-stop > .ico-box > svg { width: 1.125rem; height: 1.125rem; }
+    .hb-btn-sq:hover:not(:disabled):not(.is-locked) { background: #1e293b; border-color: #475569; }
     .hb-btn-sq:disabled, .hb-btn-sq.is-locked { opacity: 0.35; cursor: not-allowed; }
-    .hb-btn-stop { display: inline-flex; align-items: center; justify-content: center; width: 2.15rem; height: 2.15rem; border-radius: 0.5rem; border: 1px solid #881337; background: rgba(136, 19, 55, 0.28); color: #fb7185; transition: all 0.15s; cursor: pointer; }
-    .hb-btn-stop:hover:not(:disabled) { background: #be123c; border-color: #f43f5e; color: #ffffff; transform: translateY(-1px); }
+    .hb-btn-sq.is-on { border-color: #0ea5e9; color: #7dd3fc; background: rgba(14, 165, 233, 0.14); }
+    .hb-btn-sq.hb-sq-pri { background: #0284c7; border-color: #0ea5e9; color: #ffffff; }
+    .hb-btn-sq.hb-sq-pri:hover:not(:disabled) { background: #0ea5e9; border-color: #38bdf8; }
+    .hb-btn-sq.hb-sq-danger { border-color: rgba(225, 29, 72, 0.55); color: #fb7185; }
+    .hb-btn-sq.hb-sq-danger:hover:not(:disabled):not(.is-locked) { background: rgba(136, 19, 55, 0.35); border-color: #e11d48; }
+    .hb-btn-sq.hb-sq-warn { border-color: rgba(217, 119, 6, 0.6); color: #fbbf24; }
+    .hb-btn-sq.hb-sq-warn:hover:not(:disabled) { background: rgba(120, 53, 15, 0.4); border-color: #f59e0b; }
+    .hb-btn-sq.is-armed, .hb-btn-sq.is-armed:hover:not(:disabled) { background: #be123c; border-color: #fb7185; color: #ffffff; }
+    .hb-sq-badge { position: absolute; top: -0.45rem; right: -0.45rem; min-width: 1.1rem; height: 1.1rem; padding: 0 0.28rem; border-radius: 9999px;
+                   background: #38bdf8; color: #020617; font-size: 10px; font-weight: 800; line-height: 1.1rem; text-align: center;
+                   font-variant-numeric: tabular-nums; pointer-events: none; box-shadow: 0 0 0 2px #0f172a; }
+    .hb-sq-badge.is-warn { background: #fbbf24; }
+    html.hb-pop-on [data-hb-pop] .group:hover > .hb-sq-badge { opacity: 0; }
+    .hb-sq-dot { position: absolute; top: -0.2rem; right: -0.2rem; width: 0.6rem; height: 0.6rem; border-radius: 9999px; background: #fbbf24; box-shadow: 0 0 0 2px #0f172a; pointer-events: none; }
+    .hb-sq-badge.is-danger { background: #fb7185; }
+    .hb-btn-stop { display: inline-flex; align-items: center; justify-content: center; position: relative; flex-shrink: 0; width: 2rem; height: 2rem; border-radius: 0.5rem; border: 1px solid #881337; background: rgba(136, 19, 55, 0.28); color: #fb7185; transition: background-color .15s, border-color .15s, color .15s; cursor: pointer; }
+    .hb-btn-stop:hover:not(:disabled) { background: #be123c; border-color: #f43f5e; color: #ffffff; }
+    /* oddělovač skupin v liště (hledání a filtry | akce) */
+    .hb-tb-sep { width: 1px; height: 1.25rem; background: #334155; flex-shrink: 0; }
+    /* mobil: lišty a plovoucí lišta výběru – tlačítka 40 px a bez oddělovačů, aby se vešla do jednoho řádku (390 px) */
+    @media (max-width: 639px) { .hb-tab-head .hb-tb-sep, [data-sel-dock] .hb-tb-sep { display: none; } }
+    .hb-tab-head [data-hb-pop="end"].ml-auto { justify-content: flex-end; }
+    @media (pointer: coarse) and (max-width: 639px) {
+      .hb-tab-head .hb-btn-sq, [data-sel-dock] .hb-btn-sq, .hb-modal-foot .hb-btn-sq { width: 2.5rem; height: 2.5rem; }
+      [data-sel-dock] .hb-field, .hb-modal-foot .hb-field { height: 2.5rem; }
+    }
     .ico-box { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
     .ico-box > svg { display: block; }
     .hb-field { background: #090d16; border: 1px solid #334155; border-radius: 0.5rem; padding: 0.375rem 0.65rem; font-size: 0.75rem; color: #f8fafc; outline: none; }
@@ -441,7 +498,8 @@ Core UI Architecture:
       header a.hb-pop-skip:hover, header a.hb-pop-skip:focus-visible { padding: 0.375rem !important; background: transparent !important; color: #94a3b8 !important; box-shadow: none !important; font-weight: inherit !important; }
     }
     @media (pointer: coarse) {
-      .hb-btn-sq { width: 2.75rem; height: 2.75rem; }
+      .hb-btn-sq, .hb-btn-stop { width: 2.75rem; height: 2.75rem; }
+      .hb-btn-sq > .ico-box > svg, .hb-btn-stop > .ico-box > svg { width: 1.25rem; height: 1.25rem; }
       .hb-field, .hb-field-lg { min-height: 2.5rem; }
     }
     @keyframes hbPulseUpdBlue {
@@ -723,7 +781,7 @@ Core UI Architecture:
   <!-- HLAVNÍ OBSAH -->
   <div class="flex-1 w-full relative flex flex-col">
   <div class="flex-1 max-w-[1640px] w-full mx-auto px-2.5 sm:px-5 pt-4 pb-24 md:pb-4 flex flex-col items-start">
-    <main class="flex-1 min-w-0 max-w-[1600px] w-full">
+    <main :class="selDockTab ? 'pb-28' : ''" class="flex-1 min-w-0 max-w-[1600px] w-full">
 
       <div v-if="state.output_storage?.is_low_space || totalWaitingDiskCount > 0" class="mb-4 bg-gradient-to-r from-amber-950/90 via-slate-900 to-rose-950/80 border-2 border-amber-400 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
         <div class="space-y-0.5">
@@ -779,50 +837,34 @@ Core UI Architecture:
       <!-- 1. & 3. SJEDNOCENÝ POHLED ÚLOH (FRONTA, GLOBÁLNÍ HLEDÁNÍ 🔍 & DOKONČENÉ) -->
       <section v-if="activeTab === 'queue' || activeTab === 'search' || activeTab === 'history'" class="space-y-3.5 w-full">
         <div ref="queueToolbarCard" class="hb-card hb-tab-head w-full">
-          <!-- HORNÍ LIŠTA ZÁLOŽKY FRONTA -->
+          <!-- HORNÍ LIŠTA ZÁLOŽKY FRONTA (2.16.0-dev.13, bod 8.45): vlevo STAV, vpravo ikonová tlačítka s popiskem –
+               hledání a filtry | chybné znovu, Nové úlohy, přidat .json (hlavní akce), další akce; na mobilu stavy jako dlaždice -->
           <div v-if="activeTab === 'queue'" class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
-            <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="hb-eyebrow mr-1">{{ t('status_lbl') }}</span>
-              <button @click="filterStatus = 'ALL'; queuePage = 1" :class="filterStatus === 'ALL' ? 'is-on' : ''" class="hb-pill hb-pill-slate">{{ hasActiveFilters ? (t('filtered_lbl') + ': ' + filteredQueue.length + '/' + totalQueueCount) : (t('total_lbl') + ': ' + totalQueueCount) }}</button>
-              <button @click="toggleStatusFilter('ACTIVE')" :class="filterStatus === 'ACTIVE' ? 'is-on' : ''" class="hb-pill hb-pill-emerald">{{ t('running_lbl') }}: {{ totalActiveCount }}</button>
-              <button v-if="totalWaitingDiskCount > 0" @click="toggleStatusFilter('WAITING_DISK')" :class="filterStatus === 'WAITING_DISK' ? 'is-on' : ''" class="hb-pill hb-pill-amber hb-sync-pulse">{{ t('waiting_disk_lbl') }}: {{ totalWaitingDiskCount }}</button>
-              <button @click="toggleStatusFilter('WAITING')" :class="filterStatus === 'WAITING' ? 'is-on' : ''" class="hb-pill hb-pill-sky inline-flex items-center gap-1"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>{{ t('waiting_lbl') }}: {{ totalWaitingCount }}</button>
-              <button v-if="totalPausedCount > 0" @click="toggleStatusFilter('PAUSED')" :class="filterStatus === 'PAUSED' ? 'is-on' : ''" class="hb-pill hb-pill-amber">{{ t('paused_lbl') }}: {{ totalPausedCount }}</button>
-              <button v-if="errorCount > 0" @click="toggleStatusFilter('ERROR')" :class="filterStatus === 'ERROR' ? 'is-on' : ''" class="hb-pill hb-pill-rose">{{ t('errors_lbl') }}: {{ errorCount }}</button>
-              <button type="button" @click="toggleQueueFilters()" :aria-label="t('filter_queue_tip')"
-                      :class="(queueFiltersExpanded || queuePanelFilterCount > 0) ? 'is-on' : ''"
-                      class="hb-btn hb-btn-sec hb-btn-s ml-1">
-                <span class="ico-box" v-html="ico('search', 'w-3.5 h-3.5')"></span>
-                <span>{{ t('filter_queue_btn') }}</span>
-                <span v-if="queuePanelFilterCount > 0" class="bg-sky-400 text-slate-950 text-[10px] font-black px-1.5 py-px rounded-full leading-tight">{{ queuePanelFilterCount }}</span>
-              </button>
+            <div class="flex items-center gap-1.5 flex-wrap min-w-0 w-full sm:w-auto">
+              <span class="hb-eyebrow mr-1 w-full sm:w-auto">{{ t('status_lbl').replace(/:$/, '') }}<span class="hidden sm:inline">:</span></span>
+              <div class="hb-states" data-queue-states>
+                <button @click="filterStatus = 'ALL'; queuePage = 1" :class="filterStatus === 'ALL' ? 'is-on' : ''" class="hb-pill hb-pill-slate"><span class="hb-pill-l">{{ hasActiveFilters ? t('filtered_lbl') : t('total_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ hasActiveFilters ? (filteredQueue.length + '/' + totalQueueCount) : totalQueueCount }}</span></button>
+                <button @click="toggleStatusFilter('ACTIVE')" :class="filterStatus === 'ACTIVE' ? 'is-on' : ''" class="hb-pill hb-pill-emerald"><span class="hb-pill-l">{{ t('running_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ totalActiveCount }}</span></button>
+                <button v-if="totalWaitingDiskCount > 0" @click="toggleStatusFilter('WAITING_DISK')" :class="filterStatus === 'WAITING_DISK' ? 'is-on' : ''" class="hb-pill hb-pill-amber hb-sync-pulse"><span class="hb-pill-l">{{ t('waiting_disk_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ totalWaitingDiskCount }}</span></button>
+                <button @click="toggleStatusFilter('WAITING')" :class="filterStatus === 'WAITING' ? 'is-on' : ''" class="hb-pill hb-pill-sky"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span><span class="hb-pill-l">{{ t('waiting_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ totalWaitingCount }}</span></button>
+                <button v-if="totalPausedCount > 0" @click="toggleStatusFilter('PAUSED')" :class="filterStatus === 'PAUSED' ? 'is-on' : ''" class="hb-pill hb-pill-amber"><span class="hb-pill-l">{{ t('paused_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ totalPausedCount }}</span></button>
+                <button v-if="errorCount > 0" @click="toggleStatusFilter('ERROR')" :class="filterStatus === 'ERROR' ? 'is-on' : ''" class="hb-pill hb-pill-rose"><span class="hb-pill-l">{{ t('errors_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ errorCount }}</span></button>
+              </div>
             </div>
-            <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap sm:ml-auto">
-              <div v-if="showQueueEta && totalQueueEtaSec > 0" class="text-xs font-mono text-slate-400 flex items-center gap-1.5 mr-1">
+            <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap ml-auto">
+              <div v-if="showQueueEta && totalQueueEtaSec > 0" class="text-xs font-mono text-slate-400 flex items-center gap-1.5 mr-1 w-full sm:w-auto justify-end">
                 <span class="ico-box text-amber-400" v-html="ico('clock', 'w-4 h-4')"></span><span>{{ t('queue_eta_lbl') }} <strong class="text-amber-400">{{ formatSecondsHM(totalQueueEtaSec) }}</strong></span>
               </div>
-              <button type="button" @click="switchTab('prep')" :aria-label="t('queue_prep_btn')"
-                      class="hb-btn hb-btn-sec group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('film', 'w-5 h-5')"></span>
-                <span class="hb-btn-expand font-sans">{{ t('queue_prep_btn') }}</span>
+              <button type="button" @click="toggleQueueFilters()" :aria-label="t('filter_queue_tip')" :aria-expanded="queueFiltersExpanded ? 'true' : 'false'"
+                      :class="(queueFiltersExpanded || queuePanelFilterCount > 0) ? 'is-on' : ''" class="group hb-btn-sq" data-queue-filter-btn>
+                <span class="ico-box" v-html="ico('search')"></span>
+                <span v-if="queuePanelFilterCount > 0" class="hb-sq-badge">{{ queuePanelFilterCount }}</span>
+                <span class="hb-btn-expand">{{ t('filter_queue_tip') }}</span>
               </button>
-              <label :aria-label="t('queue_add_btn')" :class="pulseAddBtn ? 'hb-add-pulse' : ''"
-                     class="group border rounded-xl h-9 min-w-[2.25rem] px-2.5 text-xs font-bold flex items-center justify-center cursor-pointer transition shadow bg-slate-900/90 hover:bg-slate-800 text-sky-300 border-slate-700 hover:border-sky-500">
-                <span class="ico-box" v-html="ico('plus', 'w-5 h-5')"></span>
-                <span class="hb-btn-expand font-sans">{{ t('queue_add_btn') }}</span>
-                <input type="file" name="queue_top_import_file" :aria-label="t('aria_import_queue')" accept=".json" multiple @change="uploadQueueFile" class="hidden">
-              </label>
-              <button v-if="errorCount > 0" @click="clusterAction('requeue_errors')" class="hb-btn hb-btn-pri hb-btn-s">
-                <span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span>{{ t('requeue_errors') }} ({{ errorCount }})</span>
-              </button>
-              <div v-if="enablePagination" class="flex items-center gap-1.5">
-                <span class="text-xs text-slate-400">{{ t('per_page_lbl') }}</span>
-                <select name="queue_per_page" :aria-label="t('aria_items_per_page')" v-model.number="perPage" @change="onQueuePerPageChange()" class="hb-field font-bold"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option><option :value="250">250</option><option :value="10000">{{ t('all_opt') }}</option></select>
-              </div>
               <div class="relative">
                 <button type="button" @click.stop="moreActionsOpen = !moreActionsOpen; confirmingMenuAction = ''" :aria-label="t('more_actions_btn')"
-                        :class="moreActionsOpen ? 'border-sky-500 text-sky-300' : 'text-slate-300'" class="group hb-btn-sq">
-                  <span class="ico-box" v-html="ico('dots', 'w-5 h-5')"></span>
+                        :aria-expanded="moreActionsOpen ? 'true' : 'false'" :class="moreActionsOpen ? 'is-on' : ''" class="group hb-btn-sq" data-more-actions>
+                  <span class="ico-box" v-html="ico('dots')"></span>
                   <span class="hb-btn-expand">{{ t('more_actions_btn') }}</span>
                 </button>
                 <div v-if="moreActionsOpen" class="fixed inset-0 z-30" @click="closeMoreActions()"></div>
@@ -841,26 +883,42 @@ Core UI Architecture:
                   </template>
                 </div>
               </div>
+              <span class="hb-tb-sep" aria-hidden="true"></span>
+              <button v-if="errorCount > 0" type="button" @click="clusterAction('requeue_errors')" :aria-label="t('requeue_errors')" class="group hb-btn-sq text-emerald-300" data-queue-requeue-errors>
+                <span class="ico-box" v-html="ico('refresh')"></span>
+                <span class="hb-sq-badge is-danger">{{ errorCount }}</span>
+                <span class="hb-btn-expand">{{ t('requeue_errors') }} ({{ errorCount }})</span>
+              </button>
+              <button type="button" @click="switchTab('prep')" :aria-label="t('queue_prep_btn')" class="group hb-btn-sq" data-queue-prep>
+                <span class="ico-box" v-html="ico('film')"></span>
+                <span class="hb-btn-expand">{{ t('queue_prep_btn') }}</span>
+              </button>
+              <label :aria-label="t('queue_add_btn')" :class="pulseAddBtn ? 'hb-add-pulse' : ''" class="group hb-btn-sq hb-sq-pri" data-queue-add>
+                <span class="ico-box" v-html="ico('plus')"></span>
+                <span class="hb-btn-expand">{{ t('queue_add_btn') }}</span>
+                <input type="file" name="queue_top_import_file" :aria-label="t('aria_import_queue')" accept=".json" multiple @change="uploadQueueFile" class="hidden">
+              </label>
             </div>
           </div>
 
-          <!-- HORNÍ LIŠTA ZÁLOŽKY DOKONČENÉ -->
+          <!-- HORNÍ LIŠTA ZÁLOŽKY DOKONČENÉ (2.16.0-dev.13, bod 8.45): hledání a filtry pod ikonou lupy jako ve Frontě; akce
+               s vybranými úlohami v plovoucí liště dole; počet na stránku u listování -->
           <div v-else-if="activeTab === 'history'" class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
             <div class="flex items-center gap-1.5 flex-wrap">
               <span class="hb-eyebrow mr-1">{{ t('status_lbl') }}</span>
-              <span class="hb-pill hb-pill-emerald cursor-default">{{ t('completed_lbl') }}: {{ sortedHistory.length }} / {{ historyList.length }}</span>
+              <span class="hb-pill hb-pill-emerald cursor-default"><span class="hb-pill-l">{{ t('completed_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ sortedHistory.length }} / {{ historyList.length }}</span></span>
             </div>
-            <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap sm:ml-auto">
-              <button v-if="selectedHistoryIds.length > 0" @click="requeueSelectedHistory" class="hb-btn hb-btn-pri hb-btn-s"><span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span>{{ t('hist_requeue_sel') }} ({{ selectedHistoryIds.length }})</button>
-              <button v-if="selectedHistoryIds.length > 0" type="button" @click="triggerDeleteSelectedHistory()" :class="confirmingHistoryDelSel ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'" class="hb-btn hb-btn-s"><span class="ico-box" v-html="ico('trash', 'w-4 h-4')"></span>{{ confirmingHistoryDelSel ? t('hist_del_sel_confirm') : t('hist_del_sel') }} ({{ selectedHistoryIds.length }})</button>
-              <div class="flex items-center gap-1.5">
-                <span class="text-xs text-slate-400">{{ t('per_page_lbl') }}</span>
-                <select name="history_per_page" :aria-label="t('aria_completed_per_page')" v-model.number="historyPerPage" @change="onHistoryPerPageChange()" class="hb-field font-bold"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option><option :value="250">250</option><option :value="10000">{{ t('all_opt') }}</option></select>
-              </div>
+            <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap ml-auto">
+              <button type="button" @click="toggleHistorySearch()" :aria-label="t('hist_search_tip')" :aria-expanded="isSearchPanelOpen ? 'true' : 'false'"
+                      :class="isSearchPanelOpen ? 'is-on' : ''" class="group hb-btn-sq" data-history-filter-btn>
+                <span class="ico-box" v-html="ico('search')"></span>
+                <span v-if="historyFilterCount > 0" class="hb-sq-badge">{{ historyFilterCount }}</span>
+                <span class="hb-btn-expand">{{ t('hist_search_tip') }}</span>
+              </button>
               <div class="relative">
                 <button type="button" @click.stop="moreActionsOpen = !moreActionsOpen; confirmingMenuAction = ''" :aria-label="t('more_actions_btn')"
-                        :class="moreActionsOpen ? 'border-sky-500 text-sky-300' : 'text-slate-300'" class="group hb-btn-sq">
-                  <span class="ico-box" v-html="ico('dots', 'w-5 h-5')"></span>
+                        :aria-expanded="moreActionsOpen ? 'true' : 'false'" :class="moreActionsOpen ? 'is-on' : ''" class="group hb-btn-sq" data-more-actions>
+                  <span class="ico-box" v-html="ico('dots')"></span>
                   <span class="hb-btn-expand">{{ t('more_actions_btn') }}</span>
                 </button>
                 <div v-if="moreActionsOpen" class="fixed inset-0 z-30" @click="closeMoreActions()"></div>
@@ -886,23 +944,21 @@ Core UI Architecture:
           <div v-else-if="activeTab === 'search'" class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
             <div class="flex items-center gap-1.5 flex-wrap">
               <span class="hb-eyebrow mr-1">{{ t('status_lbl') }}</span>
-              <span class="bg-sky-950/40 text-sky-300 border border-sky-600 text-xs font-bold px-2.5 py-1 rounded-lg">{{ t('total_lbl') }}: {{ filteredQueue.length + sortedHistory.length }}</span>
-              <span class="bg-emerald-950/40 text-emerald-300 border border-emerald-600 text-xs font-bold px-2.5 py-1 rounded-lg">{{ t('running_lbl') }}: {{ searchQueueRunningCount }}</span>
-              <span class="bg-sky-950/40 text-sky-300 border border-sky-600 text-xs font-bold px-2.5 py-1 rounded-lg inline-flex items-center gap-1"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>{{ t('waiting_lbl') }}: {{ searchQueueWaitingCount }}</span>
-              <span class="bg-emerald-950/40 text-emerald-300 border border-emerald-600 text-xs font-bold px-2.5 py-1 rounded-lg">{{ t('completed_lbl') }}: {{ sortedHistory.length }}</span>
+              <div class="hb-states" data-search-states>
+                <span class="hb-pill hb-pill-sky cursor-default"><span class="hb-pill-l">{{ t('total_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ filteredQueue.length + sortedHistory.length }}</span></span>
+                <span class="hb-pill hb-pill-emerald cursor-default"><span class="hb-pill-l">{{ t('running_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ searchQueueRunningCount }}</span></span>
+                <span class="hb-pill hb-pill-sky cursor-default"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span><span class="hb-pill-l">{{ t('waiting_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ searchQueueWaitingCount }}</span></span>
+                <span class="hb-pill hb-pill-emerald cursor-default"><span class="hb-pill-l">{{ t('completed_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ sortedHistory.length }}</span></span>
+              </div>
             </div>
             <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap sm:ml-auto">
               <div v-if="showQueueEta && totalQueueEtaSec > 0" class="text-xs font-mono text-slate-400 flex items-center gap-1.5 mr-1">
                 <span class="ico-box text-amber-400" v-html="ico('clock', 'w-4 h-4')"></span><span>{{ t('queue_eta_lbl') }} <strong class="text-amber-400">{{ formatSecondsHM(totalQueueEtaSec) }}</strong></span>
               </div>
-              <div class="flex items-center gap-1.5">
-                <span class="text-xs text-slate-400">{{ t('per_page_lbl') }}</span>
-                <select name="search_per_page" :aria-label="t('aria_items_per_page')" v-model.number="historyPerPage" @change="onHistoryPerPageChange()" class="hb-field font-bold"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option><option :value="250">250</option><option :value="10000">{{ t('all_opt') }}</option></select>
-              </div>
               <div class="relative">
                 <button type="button" @click.stop="moreActionsOpen = !moreActionsOpen; confirmingMenuAction = ''" :aria-label="t('more_actions_btn')"
-                        :class="moreActionsOpen ? 'border-sky-500 text-sky-300' : 'text-slate-300'" class="group hb-btn-sq">
-                  <span class="ico-box" v-html="ico('dots', 'w-5 h-5')"></span>
+                        :aria-expanded="moreActionsOpen ? 'true' : 'false'" :class="moreActionsOpen ? 'is-on' : ''" class="group hb-btn-sq" data-more-actions>
+                  <span class="ico-box" v-html="ico('dots')"></span>
                   <span class="hb-btn-expand">{{ t('more_actions_btn') }}</span>
                 </button>
                 <div v-if="moreActionsOpen" class="fixed inset-0 z-30" @click="closeMoreActions()"></div>
@@ -933,14 +989,14 @@ Core UI Architecture:
                   <span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span>
                 </button>
               </div>
-              <button v-if="activeTab !== 'queue'" type="button" :tabindex="isSearchPanelOpen ? 0 : -1" @click="moreFiltersOpen = !moreFiltersOpen"
-                      :class="(moreFiltersOpen || moreFiltersCount > 0) ? 'is-on' : ''"
-                      class="hb-btn hb-btn-sec hb-btn-s shrink-0">
-                <span class="ico-box" v-html="ico('sliders', 'w-3.5 h-3.5')"></span>
-                <span>{{ t('more_filters_btn') }}</span>
-                <span v-if="moreFiltersCount > 0" class="bg-sky-400 text-slate-950 text-[10px] font-black px-1.5 rounded-full leading-tight">{{ moreFiltersCount }}</span>
-                <span class="ico-box" v-html="ico(moreFiltersOpen ? 'chevron-up' : 'chevron-down', 'w-3.5 h-3.5')"></span>
-              </button>
+              <span v-if="activeTab !== 'queue'" data-hb-pop="end" class="inline-flex shrink-0">
+                <button type="button" :tabindex="isSearchPanelOpen ? 0 : -1" @click="moreFiltersOpen = !moreFiltersOpen" :aria-label="t('more_filters_btn')" :aria-expanded="moreFiltersOpen ? 'true' : 'false'"
+                        :class="(moreFiltersOpen || moreFiltersCount > 0) ? 'is-on' : ''" class="group hb-btn-sq" data-more-filters>
+                  <span class="ico-box" v-html="ico('funnel')"></span>
+                  <span v-if="moreFiltersCount > 0" class="hb-sq-badge">{{ moreFiltersCount }}</span>
+                  <span class="hb-btn-expand">{{ t('more_filters_btn') }}</span>
+                </button>
+              </span>
               <template v-if="activeTab === 'queue' || moreFiltersOpen">
               <select name="unified_preset_filter" :aria-label="t('aria_filter_preset')" :tabindex="isSearchPanelOpen ? 0 : -1"
                       v-model="filterPreset" @change="resetFilterPages()" class="hb-field font-bold max-w-[165px]">
@@ -996,7 +1052,7 @@ Core UI Architecture:
 
           <!-- PRUH AKTIVNÍCH FILTRŮ: vidět i při sbaleném panelu, každý filtr jde zrušit křížkem -->
           <div v-if="activeFilterChips.length > 0" class="mt-3 pt-2.5 border-t border-sky-900/60 flex flex-wrap items-center gap-1.5 text-xs">
-            <span class="ico-box text-sky-400" v-html="ico('sliders', 'w-4 h-4')"></span>
+            <span class="ico-box text-sky-400" v-html="ico('funnel', 'w-4 h-4')"></span>
             <span class="font-bold text-sky-300 uppercase tracking-wider mr-0.5">{{ t('filter_active_lbl') }}</span>
             <button v-for="ch in activeFilterChips" :key="'afc-' + ch.key" type="button" @click="clearFilterChip(ch.key)" :aria-label="t('clear_filters')"
                     class="hb-pill is-on max-w-[260px]">
@@ -1007,6 +1063,31 @@ Core UI Architecture:
           </div>
         </div>
 
+
+        <!-- VÝSLEDKY PŘÍPRAVY (globální hledání 🔍, 2.16.0-dev.13): zdroje, jejichž název, rok, soubor nebo výstup úlohy
+             odpovídá hledanému textu; klik otevře detail zdroje, tlačítko přepne do Přípravy se stejným hledáním -->
+        <template v-if="activeTab === 'search' && searchPrepItems.length">
+          <div class="flex flex-wrap items-center justify-between gap-2 px-1" data-search-prep>
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-full bg-violet-400"></span>
+              <span class="hb-title text-violet-300">{{ t('search_prep_section_title') }} ({{ searchPrepItems.length }})</span>
+            </div>
+            <button type="button" @click="searchOpenPrep()" class="hb-btn hb-btn-sec hb-btn-s" data-search-open-prep>{{ t('search_open_prep_tab') }} →</button>
+          </div>
+          <div class="hb-card p-0 overflow-hidden divide-y divide-slate-800/80" data-search-prep-list>
+            <button v-for="row in searchPrepItems.slice(0, 50)" :key="'sp' + row.id" type="button" @click="prepOpenDetail(row)"
+                    class="hb-row-btn px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1" :data-search-prep-row="row.id">
+              <span class="min-w-0 flex-1">
+                <span class="block font-bold text-slate-50 text-[13px] truncate">{{ prepFilmTitle(row) }}</span>
+                <span class="block text-[11px] text-slate-500 font-mono truncate">{{ row.rel || row.name }}</span>
+              </span>
+              <span :class="prepKindCls(row)" class="hb-chip shrink-0">{{ prepKindLabel(row) }}</span>
+              <span v-if="prepMain(row) && prepMain(row).res" class="hb-chip hb-chip-indigo shrink-0">{{ prepMain(row).res }}</span>
+              <span :class="prepState(row).cls" class="hb-chip shrink-0">{{ prepState(row).label }}</span>
+              <span class="ico-box text-slate-500 shrink-0" v-html="ico('chevron-right', 'w-4 h-4')"></span>
+            </button>
+          </div>
+        </template>
 
         <!-- VÝSLEDKY FRONTY (KDYŽ JE ZAŠKRTNUTO HLEDAT VE FRONTĚ) -->
         <template v-if="searchInQueue">
@@ -1229,12 +1310,19 @@ Core UI Architecture:
         </div>
         <div v-if="stateLoaded && activeTab !== 'queue' && filteredQueue.length === 0" class="text-center py-6 text-slate-400 italic hb-card text-xs">{{ t('empty_queue_msg') }}</div>
 
-        <div v-if="activeTab === 'queue' && enablePagination && totalPages > 1" class="flex items-center justify-center gap-3 pt-4">
-          <button type="button" @click="queuePage = 1" :disabled="queuePage <= 1" :aria-label="t('aria_page_first')" class="hb-btn-sq text-white">«</button>
-          <button type="button" @click="queuePage--" :disabled="queuePage <= 1" :aria-label="t('aria_page_prev')" class="hb-btn-sq text-white">‹</button>
-          <span class="text-sm font-bold text-slate-300 px-2">{{ queuePage }} / {{ totalPages }}</span>
-          <button type="button" @click="queuePage++" :disabled="queuePage >= totalPages" :aria-label="t('aria_page_next')" class="hb-btn-sq text-white">›</button>
-          <button type="button" @click="queuePage = totalPages" :disabled="queuePage >= totalPages" :aria-label="t('aria_page_last')" class="hb-btn-sq text-white">»</button>
+        <!-- stránky a Na stránku (2.16.0-dev.13: výběr počtu na stránku přesunutý z horní lišty sem, k listování) -->
+        <div v-if="activeTab === 'queue' && enablePagination && (totalPages > 1 || filteredQueue.length > 25)" class="flex flex-wrap items-center justify-center gap-3 pt-4" data-queue-pager>
+          <template v-if="totalPages > 1">
+            <button type="button" @click="queuePage = 1" :disabled="queuePage <= 1" :aria-label="t('aria_page_first')" class="hb-btn-sq text-white">«</button>
+            <button type="button" @click="queuePage--" :disabled="queuePage <= 1" :aria-label="t('aria_page_prev')" class="hb-btn-sq text-white">‹</button>
+            <span class="text-sm font-bold text-slate-300 px-2">{{ queuePage }} / {{ totalPages }}</span>
+            <button type="button" @click="queuePage++" :disabled="queuePage >= totalPages" :aria-label="t('aria_page_next')" class="hb-btn-sq text-white">›</button>
+            <button type="button" @click="queuePage = totalPages" :disabled="queuePage >= totalPages" :aria-label="t('aria_page_last')" class="hb-btn-sq text-white">»</button>
+          </template>
+          <label class="flex items-center gap-1.5 text-xs text-slate-400 sm:ml-3">
+            <span>{{ t('per_page_lbl') }}</span>
+            <select name="queue_per_page" :aria-label="t('aria_items_per_page')" v-model.number="perPage" @change="onQueuePerPageChange()" class="hb-field font-bold"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option><option :value="250">250</option><option :value="10000">{{ t('all_opt') }}</option></select>
+          </label>
         </div>
         </template>
 
@@ -1382,12 +1470,19 @@ Core UI Architecture:
               </div>
             </div>
 
-            <div v-if="historyTotalPages > 1" class="flex items-center justify-center gap-3 pt-2">
-              <button type="button" @click="historyPage = 1" :disabled="historyPage <= 1" :aria-label="t('aria_page_first')" class="hb-btn-sq text-white">«</button>
-              <button type="button" @click="historyPage--" :disabled="historyPage <= 1" :aria-label="t('aria_page_prev')" class="hb-btn-sq text-white">‹</button>
-              <span class="text-sm font-bold text-slate-300 px-2">{{ historyPage }} / {{ historyTotalPages }}</span>
-              <button type="button" @click="historyPage++" :disabled="historyPage >= historyTotalPages" :aria-label="t('aria_page_next')" class="hb-btn-sq text-white">›</button>
-              <button type="button" @click="historyPage = historyTotalPages" :disabled="historyPage >= historyTotalPages" :aria-label="t('aria_page_last')" class="hb-btn-sq text-white">»</button>
+            <!-- stránky a Na stránku (2.16.0-dev.13: výběr počtu na stránku přesunutý z horní lišty sem, k listování) -->
+            <div v-if="historyTotalPages > 1 || sortedHistory.length > 25" class="flex flex-wrap items-center justify-center gap-3 pt-2" data-history-pager>
+              <template v-if="historyTotalPages > 1">
+                <button type="button" @click="historyPage = 1" :disabled="historyPage <= 1" :aria-label="t('aria_page_first')" class="hb-btn-sq text-white">«</button>
+                <button type="button" @click="historyPage--" :disabled="historyPage <= 1" :aria-label="t('aria_page_prev')" class="hb-btn-sq text-white">‹</button>
+                <span class="text-sm font-bold text-slate-300 px-2">{{ historyPage }} / {{ historyTotalPages }}</span>
+                <button type="button" @click="historyPage++" :disabled="historyPage >= historyTotalPages" :aria-label="t('aria_page_next')" class="hb-btn-sq text-white">›</button>
+                <button type="button" @click="historyPage = historyTotalPages" :disabled="historyPage >= historyTotalPages" :aria-label="t('aria_page_last')" class="hb-btn-sq text-white">»</button>
+              </template>
+              <label class="flex items-center gap-1.5 text-xs text-slate-400 sm:ml-3">
+                <span>{{ t('per_page_lbl') }}</span>
+                <select name="history_per_page" :aria-label="t('aria_completed_per_page')" v-model.number="historyPerPage" @change="onHistoryPerPageChange()" class="hb-field font-bold"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option><option :value="250">250</option><option :value="10000">{{ t('all_opt') }}</option></select>
+              </label>
             </div>
           </div>
         </template>
@@ -1396,47 +1491,80 @@ Core UI Architecture:
       <!-- 2. ZÁLOŽKA: MONITORING -->
       <!-- ZÁLOŽKA NOVÉ ÚLOHY (2.16, BETA): pracovní seznam zdrojů z Inputs (prep.py) – stav práce u každého zdroje
            (počítá Manager), filtr a řazení, hromadné úpravy, úlohy filmu pod ním, seriály po sériích (2.16.0-dev.4) -->
-      <section v-if="activeTab === 'prep'" class="space-y-3 w-full relative" :style="prepActStyle" data-prep-tab>
-        <!-- pravítko šířky tlačítek akcí (2.16.0-dev.9): všechna tlačítka, která se ve sloupci akcí můžou objevit (v jazyce
-             webu) – nejširší určí šířku všech, takže se sloupec při změně stavů nehne -->
-        <div class="hb-act-ruler" aria-hidden="true" data-prep-act-ruler>
-          <span v-for="b in prepActRuler" :key="'ar' + b.k" class="hb-btn hb-btn-s hb-btn-sec"><span class="ico-box" v-html="ico(b.ico, 'w-3.5 h-3.5')"></span><span>{{ b.label }}</span></span>
-        </div>
-        <div class="hb-card hb-tab-head w-full space-y-2.5 !mt-0">
-          <!-- hlavička (2.16.0-dev.10): na počítači název vlevo, tlačítka vpravo jako dřív; na mobilu (do 639 px) 1. řádek
-               název + ⓘ (jak seznam funguje) + ⚙, 2. řádek Přidat zdroje přes zbytek šířky + Presety – skupina tlačítek je
-               tam display: contents a pořadí dává order -->
-          <div class="hb-prep-ctl flex flex-wrap items-center justify-between gap-2" data-prep-head>
-            <div class="flex items-center gap-2 min-w-0 flex-wrap flex-1 sm:flex-none order-1">
-              <span class="ico-box text-sky-400" v-html="ico('film', 'w-5 h-5')"></span>
-              <h2 class="hb-title">{{ t('prep_title') }}</h2>
-              <span :title="t('prep_beta_tip')" class="hb-chip hb-chip-amber">BETA</span>
-              <span v-if="prepActiveCount" class="text-xs text-sky-300 font-mono">{{ t('prep_engine_status', prepActiveCount) }}</span>
+      <section v-if="activeTab === 'prep'" class="space-y-3 w-full relative" data-prep-tab>
+        <div class="hb-card hb-tab-head w-full space-y-2.5 !mt-0" data-prep-headcard>
+          <!-- horní lišta (2.16.0-dev.13, bod 8.45): bez nadpisu – název ukazuje záložka (jako ve Frontě, Dokončených …);
+               vlevo STAV, vpravo ikonová tlačítka s popiskem: hledat, řadit, uklidit | zastavit načítání, nápověda, presety,
+               nastavení, přidat zdroje (hlavní akce). Hromadné úpravy vybraných jsou v plovoucí liště dole. -->
+          <div class="hb-prep-ctl flex flex-wrap items-center justify-between gap-2 min-h-[32px]" data-prep-head>
+            <div v-if="prep.items.length" class="flex flex-wrap items-center gap-1.5 min-w-0 w-full sm:w-auto" data-prep-chips>
+              <span class="hb-eyebrow mr-1 w-full sm:w-auto">{{ t('status_lbl').replace(/:$/, '') }}<span class="hidden sm:inline">:</span></span>
+              <!-- na mobilu mřížka 3 × 2 dlaždic (název nad počtem), na počítači display: contents = štítky v řádku -->
+            <div class="hb-prep-states" data-prep-states>
+              <button v-for="c in prepChips" :key="'ch' + c.k" type="button" @click="prepSetFilter(c.k)" :data-prep-chip="c.k"
+                      :class="['hb-pill-' + c.cls, prepFilter === c.k ? 'is-on' : '']"
+                      class="hb-pill"><span class="hb-pill-l">{{ c.label }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ c.n }}</span></button>
             </div>
-            <button type="button" @click="prepHelpOpen = !prepHelpOpen" :title="t('prep_help_show')" :aria-label="t('prep_help_show')"
-                    :aria-expanded="prepHelpOpen ? 'true' : 'false'" :class="prepHelpOpen ? 'is-on' : ''"
-                    class="order-2 sm:mr-auto hb-btn hb-btn-sec hb-btn-s hb-btn-ico text-slate-300" data-prep-help-ico>
-              <span class="ico-box" v-html="ico('question', 'w-4 h-4')"></span>
-            </button>
-            <div class="contents sm:flex sm:items-center sm:gap-2 sm:flex-wrap sm:order-3" data-prep-head-btns>
-              <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" class="hb-btn hb-btn-warn hb-btn-s order-7 sm:order-none">
-                <span class="ico-box" v-html="ico('stop-sign', 'w-4 h-4')"></span><span>{{ t('prep_cancel_all_btn') }}</span>
+              <span v-if="prepActiveCount" class="text-xs text-sky-300 font-mono ml-1">{{ t('prep_engine_status', prepActiveCount) }}</span>
+            </div>
+            <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap ml-auto" data-prep-head-btns>
+              <template v-if="prep.items.length">
+                <button type="button" @click="prepToggleSearch()" :aria-label="t('prep_search_aria')" :aria-expanded="prepSearchShown ? 'true' : 'false'"
+                        :class="prepSearchShown ? 'is-on' : ''" class="group hb-btn-sq" data-prep-search-btn>
+                  <span class="ico-box" v-html="ico('search')"></span>
+                  <span v-if="prepQ.trim()" class="hb-sq-badge">1</span>
+                  <span class="hb-btn-expand">{{ t('prep_search_aria') }}</span>
+                </button>
+                <div class="relative">
+                  <button type="button" @click.stop="prepSortOpen = !prepSortOpen" :aria-label="t('prep_sort_btn', prepSortLabel)" :aria-expanded="prepSortOpen ? 'true' : 'false'"
+                          :class="prepSortOpen ? 'is-on' : ''" class="group hb-btn-sq" data-prep-sort-btn>
+                    <span class="ico-box" v-html="ico('sort')"></span>
+                    <span class="hb-btn-expand">{{ t('prep_sort_btn', prepSortLabel) }}</span>
+                  </button>
+                  <div v-if="prepSortOpen" class="fixed inset-0 z-30" @click="prepSortOpen = false"></div>
+                  <div v-if="prepSortOpen" class="absolute right-0 top-full mt-1.5 max-sm:fixed max-sm:inset-x-3 max-sm:top-auto max-sm:bottom-24 max-sm:mt-0 z-40 min-w-[220px] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-1.5 flex flex-col gap-0.5" data-prep-sort-menu>
+                    <div class="px-3 pt-1 pb-1.5 text-[11px] text-slate-400">{{ t('prep_sort_menu_tip') }}</div>
+                    <button v-for="o in prepSortOpts" :key="'so' + o.k" type="button" @click="prepSortPick(o.k)" :class="prepSortKey === o.k ? 'text-sky-300' : ''" class="hb-menu-item" :data-prep-sort-opt="o.k">
+                      <span :class="prepSortKey === o.k ? '' : 'invisible'" class="ico-box" v-html="ico(prepSortDir === 'asc' ? 'arrow-up-thin' : 'arrow-down-thin', 'w-4 h-4')"></span>
+                      <span class="flex-1">{{ o.label }}</span>
+                      <span v-if="prepSortKey === o.k" class="text-[10px] font-bold text-slate-400">{{ t(prepSortDir === 'asc' ? 'prep_sort_dir_asc' : 'prep_sort_dir_desc') }}</span>
+                    </button>
+                  </div>
+                </div>
+                <button v-if="prepCleanCount" type="button" @click="prepCleanList()" :aria-label="t('prep_clean_btn', prepCleanCount)" data-prep-clean
+                        :class="prepConfirmClean ? 'is-armed hb-sync-pulse' : ''" class="group hb-btn-sq">
+                  <span class="ico-box" v-html="ico('broom')"></span>
+                  <span class="hb-sq-badge is-warn">{{ prepCleanCount }}</span>
+                  <span :class="prepConfirmClean ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirmClean ? t('prep_clean_confirm', prepCleanCount) : t('prep_clean_btn', prepCleanCount) }}</span>
+                </button>
+                <span class="hb-tb-sep" aria-hidden="true"></span>
+              </template>
+              <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" :aria-label="t('prep_cancel_all_btn')" class="group hb-btn-sq hb-sq-warn" data-prep-cancel-all>
+                <span class="ico-box" v-html="ico('stop-sign')"></span>
+                <span class="hb-btn-expand">{{ t('prep_cancel_all_btn') }}</span>
               </button>
-              <button type="button" @click="ppOpen()" class="hb-btn hb-btn-sec hb-btn-s order-6 sm:order-none" data-pp-open>
-                <span class="ico-box" v-html="ico('sliders', 'w-4 h-4')"></span><span>{{ t('pp_btn') }}</span>
+              <button type="button" @click="prepHelpOpen = !prepHelpOpen" :aria-label="t('prep_help_show')" :aria-expanded="prepHelpOpen ? 'true' : 'false'"
+                      :class="prepHelpOpen ? 'is-on' : ''" class="group hb-btn-sq" data-prep-help-ico>
+                <span class="ico-box" v-html="ico('help')"></span>
+                <span class="hb-btn-expand">{{ prepHelpOpen ? t('prep_help_hide_tip') : t('prep_help_show') }}</span>
               </button>
-              <button type="button" @click="prepOpenSettings()" :title="t('prep_settings_tip')" :aria-label="t('prep_settings_tip')" class="hb-btn hb-btn-sec hb-btn-s hb-btn-ico text-slate-300 order-3 sm:order-none" data-prep-settings>
-                <span class="ico-box" v-html="ico('cog', 'w-4 h-4')"></span>
+              <button type="button" @click="ppOpen()" :aria-label="t('pp_btn')" class="group hb-btn-sq" data-pp-open>
+                <span class="ico-box" v-html="ico('stack')"></span>
+                <span class="hb-btn-expand">{{ t('pp_btn') }}</span>
               </button>
-              <span class="basis-full h-0 order-4 sm:hidden" aria-hidden="true"></span>
-              <button type="button" @click="prepOpenPicker()" class="hb-btn hb-btn-pri hb-btn-s order-5 flex-1 sm:flex-none sm:order-none" data-prep-add>
-                <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ t('prep_add_btn') }}</span>
+              <button type="button" @click="prepOpenSettings()" :aria-label="t('prep_settings_tip')" class="group hb-btn-sq" data-prep-settings>
+                <span class="ico-box" v-html="ico('cog')"></span>
+                <span class="hb-btn-expand">{{ t('prep_settings_tip') }}</span>
+              </button>
+              <button type="button" @click="prepOpenPicker()" :aria-label="t('prep_add_btn')" class="group hb-btn-sq hb-sq-pri" data-prep-add>
+                <span class="ico-box" v-html="ico('plus')"></span>
+                <span class="hb-btn-expand">{{ t('prep_add_btn') }}</span>
               </button>
             </div>
           </div>
           <!-- krátké vysvětlení: pracovní seznam, ne zrcadlo Inputs (na mobilu místo něj ⓘ v hlavičce, text v nápovědě) -->
           <!-- úvod jen dokud ho uživatel neodklikne „Rozumím“ (2.16.0-dev.12, bod 8.44), pak nápověda pod ikonou ? -->
-          <div v-if="!prepIntroOk" class="hidden sm:flex items-start gap-3 hb-well px-3 py-2.5" data-prep-intro>
+          <div v-if="!prepIntroOk" class="flex items-start gap-3 hb-well px-3 py-2.5" data-prep-intro>
             <span class="ico-box text-sky-400 shrink-0 mt-0.5" v-html="ico('info', 'w-4 h-4')"></span>
             <div class="flex-1 min-w-0 text-xs text-slate-300 leading-relaxed">
               <span>{{ t('prep_intro') }}</span>
@@ -1445,7 +1573,7 @@ Core UI Architecture:
             <button type="button" @click="prepIntroDone()" class="hb-btn hb-btn-sec hb-btn-s shrink-0" data-prep-intro-ok>{{ t('prep_intro_ok') }}</button>
           </div>
           <div v-if="prepHelpOpen" class="space-y-2" data-prep-help>
-            <div :class="prepIntroOk ? '' : 'sm:hidden'" class="text-xs text-slate-300 leading-relaxed">{{ t('prep_intro') }}</div>
+            <div v-if="prepIntroOk" class="text-xs text-slate-300 leading-relaxed">{{ t('prep_intro') }}</div>
             <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2 text-[11px] text-slate-300">
               <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">1. {{ t('prep_help1_t') }}</div>{{ t('prep_help1') }}</div>
               <div class="hb-well p-2.5"><div class="font-bold text-slate-100 mb-0.5">2. {{ t('prep_help2_t') }}</div>{{ t('prep_help2') }}</div>
@@ -1456,71 +1584,17 @@ Core UI Architecture:
           <div v-if="prep.loaded && !prep.inputsOk" class="bg-rose-950/60 border border-rose-600 text-rose-200 text-xs font-bold px-3 py-2 rounded-lg">{{ t('prep_inputs_missing') }}</div>
           <div v-if="prep.loaded && prepHbWarn" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 text-xs px-3 py-2 rounded-lg">{{ prepHbWarn }}</div>
 
-          <!-- filtr podle stavu práce (stejný vzhled jako STAV ve Frontě), řazení, úklid -->
-          <div v-if="prep.items.length" class="hb-prep-ctl flex flex-wrap items-center gap-1.5 pt-0.5" data-prep-chips>
-            <span class="text-xs font-bold text-slate-400 mr-1 uppercase tracking-wide w-full sm:w-auto">{{ t('prep_state_lbl') }}<span class="hidden sm:inline">:</span></span>
-            <!-- na mobilu mřížka 3 × 2 dlaždic (název nad počtem), na počítači display: contents = štítky v řádku jako dřív -->
-            <div class="hb-prep-states" data-prep-states>
-              <button v-for="c in prepChips" :key="'ch' + c.k" type="button" @click="prepSetFilter(c.k)" :data-prep-chip="c.k"
-                      :class="['hb-pill-' + c.cls, prepFilter === c.k ? 'is-on' : '']"
-                      class="hb-pill"><span class="hb-pill-l">{{ c.label }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ c.n }}</span></button>
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:ml-auto">
+          <!-- hledání (2.16.0-dev.13): pod ikonou lupy jako ve Frontě a Dokončených; s textem zůstane otevřené -->
+          <div v-if="prep.items.length && prepSearchShown" class="flex items-center gap-2" data-prep-search-row>
               <!-- hledání textem (2.16.0-dev.7): film, soubor / složka, výstup; Esc vymaže -->
-              <div class="relative w-full sm:w-60" data-prep-search>
+              <div class="relative flex-1 min-w-0" data-prep-search>
                 <span class="ico-box text-sky-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" v-html="ico('search', 'w-3.5 h-3.5')"></span>
                 <input type="text" name="prep_search" v-model="prepQ" @keydown.esc="prepQ = ''" :placeholder="t('prep_search_ph')" :aria-label="t('prep_search_aria')"
-                       autocomplete="off" spellcheck="false" class="w-full hb-field pl-8 pr-7" data-prep-search-input>
+                       autocomplete="off" spellcheck="false" class="w-full hb-field pl-8 pr-7" ref="prepSearchInput" data-prep-search-input>
                 <button v-if="prepQ" type="button" @click="prepQ = ''" :aria-label="t('prep_search_clear')" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-0.5 cursor-pointer" data-prep-search-clear>
                   <span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span>
                 </button>
               </div>
-              <label class="flex items-center gap-1.5 text-xs text-slate-400 w-full sm:w-auto">
-                <span class="font-bold uppercase tracking-wide">{{ t('prep_sort_lbl') }}:</span>
-                <select name="prep_sort" :aria-label="t('prep_sort_lbl')" :value="prepSortKey" @change="prepSortBy($event.target.value, true)" class="hb-field font-bold flex-1 min-w-0 sm:flex-none" data-prep-sort>
-                  <option v-for="o in prepSortOpts" :key="'so' + o.k" :value="o.k">{{ o.label }}</option>
-                </select>
-                <button type="button" @click="prepSortBy(prepSortKey)" :title="t(prepSortDir === 'asc' ? 'prep_sort_asc' : 'prep_sort_desc')" :aria-label="t(prepSortDir === 'asc' ? 'prep_sort_asc' : 'prep_sort_desc')" class="hb-btn hb-btn-sec hb-btn-ico" data-prep-sort-dir>
-                  <span class="ico-box" v-html="ico(prepSortDir === 'asc' ? 'arrow-up-thin' : 'arrow-down-thin', 'w-3.5 h-3.5')"></span>
-                </button>
-              </label>
-              <button v-if="prepCleanCount" type="button" @click="prepCleanList()" :title="t('prep_clean_tip')" data-prep-clean
-                      :class="prepConfirmClean ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-sec'"
-                      class="hb-btn hb-btn-s whitespace-nowrap w-full sm:w-auto">
-                <span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span><span>{{ prepConfirmClean ? t('confirm_click_again') : t('prep_clean_btn', prepCleanCount) }}</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- lišta výběru: hromadné úpravy (B2) -->
-          <div v-if="prepSelAny" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/70 rounded-xl px-3 py-2 text-xs" data-prep-bulk>
-            <span class="font-bold text-sky-100 mr-1" data-prep-sel-count>{{ prepSel.length ? t('prep_sel_count', prepSel.length) + ' · ' : '' }}{{ t('prep_sel_jobs_n', prepSelJobIds.length) }}</span>
-            <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
-              <option value="">{{ t('prep_bulk_preset') }}…</option>
-              <optgroup v-for="g in edPresetGroups" :key="'bg' + g.label" :label="g.label">
-                <option v-for="p in g.items" :key="'bp' + p.key" :value="p.key">{{ p.name }}</option>
-              </optgroup>
-            </select>
-            <select name="prep_bulk_rf" :aria-label="t('prep_bulk_rf')" @change="prepBulkRf($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-bulk-rf>
-              <option value="">RF…</option>
-              <option v-for="q in prepRfOptions" :key="'rf' + q" :value="q">RF {{ q }}</option>
-            </select>
-            <button type="button" @click="prepBulk('rules')" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_rules_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-rules>{{ t('prep_bulk_rules') }}</button>
-            <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :title="t('prep_bulk_1080p_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-1080p>+ {{ t('prep_bulk_1080p') }}</button>
-            <button type="button" @click="prepBulk('rename')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :title="t('prep_bulk_rename_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-prep-bulk-rename>{{ t('prep_bulk_rename') }}</button>
-            <span class="w-px h-5 bg-slate-700 mx-0.5 hidden sm:block"></span>
-            <button type="button" @click="prepRescan(prepSel)" :disabled="!prepSel.length" :title="t('prep_rescan_tip')" class="hb-btn hb-btn-sec hb-btn-s">
-              <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('prep_rescan_btn') }}</span>
-            </button>
-            <button v-if="prepSelBusy" type="button" @click="prepCancel(false)" class="hb-btn hb-btn-sec hb-btn-s">{{ t('prep_cancel_btn') }}</button>
-            <button type="button" @click="prepRemove()" :disabled="!prepSel.length" :title="t('prep_remove_tip')"
-                    :class="prepConfirm === 'remove' ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'"
-                    class="hb-btn hb-btn-s">
-              <span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span><span>{{ prepConfirm === 'remove' ? t('confirm_click_again') : t('prep_remove_btn') }}</span>
-            </button>
-            <button type="button" @click="prepQueueDrafts(prepSelDrafts)" :disabled="!prepSelDrafts.length || Boolean(prepBulkBusy)" :title="t('prep_bulk_queue_tip')"
-                    class="hb-btn hb-btn-pri hb-btn-s sm:ml-auto" data-prep-bulk-queue>{{ t('prep_bulk_queue', prepSelDrafts.length) }}</button>
-            <button type="button" @click="prepSelClear()" :aria-label="t('prep_sel_clear')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
           </div>
         </div>
 
@@ -1539,10 +1613,12 @@ Core UI Architecture:
           <button type="button" @click="prepResetFilters()" class="hb-link" data-prep-filter-reset>{{ t('prep_filter_reset') }}</button>
         </div>
 
-        <!-- tabulka (počítač): film, pod ním jeho úlohy; seriál jako skupina po sériích -->
+        <!-- tabulka (počítač, 2.16.0-dev.13, bod 8.45): zdroj a pod ním jeho úlohy jako strom v prohlížeči souborů – úlohy
+             odsazené se spojovací čarou, rozbalení šipkou vlevo od názvu (místo pro šipku mají všechny řádky, názvy jsou pod
+             sebou); seriál jako skupina po sériích; akce jako ikonová tlačítka s popiskem (jako ve Frontě) -->
         <div v-if="prepView.length && !isMobileSettings" class="hb-card p-0 overflow-x-auto">
           <table class="hb-tbl hb-tbl-fixed" data-prep-table>
-            <colgroup><col style="width:2.4%"><col style="width:17.6%"><col style="width:8.8%"><col style="width:14%"><col style="width:9%"><col style="width:10%"><col style="width:11.8%"><col style="width:13%"><col style="width:max(11%, calc(var(--prep-act-w, 8.5rem) + 1.25rem))"></colgroup>
+            <colgroup><col style="width:2.4%"><col style="width:20.5%"><col style="width:10%"><col style="width:14.5%"><col style="width:8.4%"><col style="width:11.4%"><col style="width:14.6%"><col style="width:11.2%"><col style="width:7%"></colgroup>
             <thead>
               <tr>
                 <th class="w-8"><input type="checkbox" :checked="prepAllSelected" @change="prepToggleAll($event.target.checked)" :aria-label="t('aria_prep_select_all')" class="accent-sky-500 cursor-pointer"></th>
@@ -1557,14 +1633,21 @@ Core UI Architecture:
             </thead>
             <tbody>
               <template v-for="e in prepView" :key="e.key">
-                <!-- seriál: hlavička série -->
+                <!-- seriál: hlavička série (šipka rozbalí díly) -->
                 <tr v-if="e.type === 'series'" class="bg-teal-950/20 align-top" :data-prep-series="e.show + '|' + (e.season == null ? '' : e.season)">
-                  <td class="p-2 pl-3"><input type="checkbox" :checked="prepSeriesSel(e)" @change="prepSeriesToggleSel(e, $event.target.checked)" :aria-label="e.show" class="accent-sky-500 cursor-pointer mt-0.5"></td>
-                  <td class="p-2" colspan="4">
-                    <div class="font-bold text-slate-50 text-[13px]">{{ e.show }}<template v-if="e.season != null"> · {{ t('prep_series_season', e.season) }}</template></div>
-                    <div class="text-[11px] text-slate-400">{{ t('prep_series_eps', e.rows.length) }}</div>
+                  <td><input type="checkbox" :checked="prepSeriesSel(e)" @change="prepSeriesToggleSel(e, $event.target.checked)" :aria-label="e.show" class="accent-sky-500 cursor-pointer mt-0.5"></td>
+                  <td colspan="4" :class="prepOpenSeries[e.key] ? 'hb-tree-open' : ''">
+                    <div class="flex items-start gap-1.5 min-w-0">
+                      <button type="button" @click="prepToggleSeries(e)" :aria-expanded="Boolean(prepOpenSeries[e.key])" :aria-label="t('prep_series_episodes')" :title="t('prep_series_episodes')" class="hb-tree-caret" data-prep-series-toggle>
+                        <span class="ico-box" v-html="ico(prepOpenSeries[e.key] ? 'chevron-down' : 'chevron-right', 'w-4 h-4')"></span>
+                      </button>
+                      <div class="min-w-0">
+                        <div class="font-bold text-slate-50 text-[13px]">{{ e.show }}<template v-if="e.season != null"> · {{ t('prep_series_season', e.season) }}</template></div>
+                        <div class="text-[11px] text-slate-400">{{ t('prep_series_eps', e.rows.length) }}</div>
+                      </div>
+                    </div>
                   </td>
-                  <td class="p-2" colspan="2">
+                  <td colspan="2">
                     <select name="prep_series_preset" :aria-label="t('prep_series_preset')" :value="prepSeriesPresetKey(e)" @change="prepSeriesPresetChange(e, $event, false)" class="hb-field font-bold max-w-[12rem]" data-prep-series-preset>
                       <option value="">{{ t('prep_series_preset') }}</option>
                       <optgroup v-for="g in edPresetGroups" :key="'sg' + g.label" :label="g.label">
@@ -1573,20 +1656,27 @@ Core UI Architecture:
                     </select>
                     <div class="text-[11px] text-slate-500 mt-1">{{ e.season != null ? t('prep_series_preset_tip') : t('prep_series_preset_tip_show') }}</div>
                   </td>
-                  <td class="p-2"><span :class="prepSeriesSummary(e).cls" class="text-[11px] font-bold px-2 py-0.5 rounded border whitespace-nowrap">{{ prepSeriesSummary(e).label }}</span></td>
-                  <td class="hb-col-act">
-                    <button type="button" @click="prepToggleSeries(e)" :aria-expanded="Boolean(prepOpenSeries[e.key])" class="hb-btn hb-btn-sec hb-btn-s hb-btn-act" data-prep-series-toggle><span class="ico-box" v-html="ico(prepOpenSeries[e.key] ? 'chevron-down' : 'chevron-right', 'w-3.5 h-3.5')"></span><span>{{ t('prep_series_episodes') }}</span></button>
-                  </td>
+                  <td><span :class="prepSeriesSummary(e).cls" class="hb-chip">{{ prepSeriesSummary(e).label }}</span></td>
+                  <td class="hb-col-act"></td>
                 </tr>
-                <!-- film (nebo díl rozbalené série) -->
-                <template v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'r' + row.id">
+                <!-- film (nebo díl rozbalené série – pod hlavičkou série jako větev stromu) -->
+                <template v-for="(row, ri) in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'r' + row.id">
                   <tr :data-prep-row="row.id" @click="prepOpenDetail(row)"
                       :class="[prepSel.includes(row.id) ? 'bg-sky-950/30' : '', prepRowDim(row) ? 'opacity-70' : '']" class="hover:bg-slate-800/40 cursor-pointer align-top">
                     <td @click.stop><input type="checkbox" :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer mt-0.5"></td>
-                    <td :class="e.type === 'series' ? '!pl-6' : ''">
-                      <div class="font-bold text-slate-50 text-[13px] truncate" :title="row.rel" data-prep-film>{{ prepFilmTitle(row) }}</div>
-                      <div class="text-[11px] text-slate-500 font-mono truncate" :title="row.rel">{{ row.name }}</div>
-                      <div class="text-[11px] text-slate-400 truncate mt-0.5">{{ prepFilmSub(row) }}<template v-if="prepBitrateText(row)"> · <span :title="prepBitrateTip(row)" data-prep-bitrate>{{ prepBitrateText(row) }}</span></template><template v-if="(row.jobs || []).length > 1"> · {{ t('prep_jobs_n', row.jobs.length) }}</template></div>
+                    <td :class="prepTreeCls(e, ri, row)">
+                      <div class="flex items-start gap-1.5 min-w-0">
+                        <button v-if="(row.jobs || []).length > 1 && prepState(row).k !== 'queued'" type="button" @click.stop="prepToggleJobs(row)" :aria-expanded="prepJobsOpen(row)"
+                                :aria-label="t('prep_act_jobs_tip')" :title="t('prep_act_jobs_tip')" class="hb-tree-caret" data-prep-jobs-toggle>
+                          <span class="ico-box" v-html="ico(prepJobsOpen(row) ? 'chevron-down' : 'chevron-right', 'w-4 h-4')"></span>
+                        </button>
+                        <span v-else class="hb-tree-slot" aria-hidden="true"></span>
+                        <div class="min-w-0 flex-1">
+                          <div class="font-bold text-slate-50 text-[13px] truncate" :title="row.rel" data-prep-film>{{ prepFilmTitle(row) }}</div>
+                          <div class="text-[11px] text-slate-500 font-mono truncate" :title="row.rel">{{ row.name }}</div>
+                          <div class="text-[11px] text-slate-400 truncate mt-0.5">{{ prepFilmSub(row) }}<template v-if="prepBitrateText(row)"> · <span :title="prepBitrateTip(row)" data-prep-bitrate>{{ prepBitrateText(row) }}</span></template><template v-if="(row.jobs || []).length > 1"> · {{ t('prep_jobs_n', row.jobs.length) }}</template></div>
+                        </div>
+                      </div>
                     </td>
                     <td>
                       <template v-if="prepMain(row)">
@@ -1594,13 +1684,14 @@ Core UI Architecture:
                           <span class="font-mono font-bold text-slate-100">{{ prepFmtDur(prepMain(row).duration) }}</span>
                           <span v-if="prepMain(row).res" class="hb-chip hb-chip-indigo">{{ prepMain(row).res }}</span>
                           <span v-for="h in prepHdrChips(prepMain(row))" :key="h.k" :title="h.tip" :class="h.cls" class="hb-chip" data-prep-hdr>{{ h.label }}</span>
-                          <span v-if="prepMain(row).interlaced" :title="t('prep_warn_interlaced_tip')" class="hb-chip hb-chip-amber">{{ t('prep_warn_interlaced') }}</span>
+                          <span v-if="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null)" :title="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).tip"
+                                :class="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).cls" class="hb-chip" data-prep-deint>{{ prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).label }}</span>
                         </div>
                         <div v-if="row.info && row.info.disc && row.info.disc !== 'file'" class="text-[11px] text-slate-500 mt-0.5" :title="prepTitlesTip(row)">{{ row.tsum && row.tsum.series ? t('prep_disc_titles_ser', row.info.titles_long || row.info.titles || 0) : t('prep_disc_titles', prepMain(row).hb || '?', row.info.titles_long || row.info.titles || 0) }}</div>
                       </template>
                       <span v-else class="text-slate-600">—</span>
                     </td>
-                    <!-- jediná úloha: výsledek přímo v řádku; víc úloh: pod filmem; bez úlohy: stopy zdroje šedě -->
+                    <!-- jediná úloha: výsledek přímo v řádku; víc úloh: pod zdrojem jako strom; bez úlohy: stopy zdroje šedě -->
                     <template v-if="(row.jobs || []).length === 1">
                       <td>
                         <div v-if="prepAudioWarn(row.jobs[0])" class="text-[11px] text-amber-300 font-bold mb-1" data-prep-audio-warn><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3 h-3')"></span>{{ prepAudioWarn(row.jobs[0]) }}</div>
@@ -1615,7 +1706,7 @@ Core UI Architecture:
                         <span v-else class="text-slate-600">—</span>
                       </td>
                       <td>
-<select :name="'pps' + row.jobs[0].draft" :aria-label="t('prep_preset_choose')" :value="row.jobs[0].preset_key || ''" @change="prepJobPreset(row.jobs[0], $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="row.jobs[0].preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] " data-prep-preset-sel>
+                        <select :name="'pps' + row.jobs[0].draft" :aria-label="t('prep_preset_choose')" :value="row.jobs[0].preset_key || ''" @change="prepJobPreset(row.jobs[0], $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="row.jobs[0].preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
                           <option v-if="!row.jobs[0].preset_key" value="">{{ t('prep_preset_pick') }}</option>
                           <optgroup v-for="g in prepPresetMenu(row.jobs[0])" :key="'pm' + row.jobs[0].draft + g.label" :label="g.label">
                             <option v-for="p in g.items" :key="'pmo' + row.jobs[0].draft + p.key" :value="p.key">{{ p.name }}</option>
@@ -1627,7 +1718,9 @@ Core UI Architecture:
                       <td class="font-mono text-[11px] text-slate-200 hb-fname" :title="row.jobs[0].out" data-prep-out>{{ prepBreakName(row.jobs[0].out) }}</td>
                     </template>
                     <template v-else-if="(row.jobs || []).length > 1">
-                      <td class="p-2 text-[11px] text-slate-500" colspan="4"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span> {{ t('prep_jobs_below') }}</td>
+                      <td class="text-[11px] text-slate-500" colspan="4">
+                        <button v-if="!prepJobsOpen(row) && prepState(row).k !== 'queued'" type="button" @click.stop="prepToggleJobs(row)" class="hb-link" data-prep-jobs-show>{{ t('prep_jobs_show', row.jobs.length) }}</button>
+                      </td>
                     </template>
                     <template v-else>
                       <td>
@@ -1640,7 +1733,7 @@ Core UI Architecture:
                           <span v-for="(x, i) in prepSubChips(row)" :key="'s' + i" :title="x.tip" class="hb-tag hb-tag-trk hb-tag-dim"><span class="hb-tag-main">{{ x.label }}</span><span v-if="x.flags" class="hb-tag-flag">{{ x.flags }}</span></span>
                         </div>
                       </td>
-                      <td class="p-2 text-slate-600">—</td>
+                      <td class="text-slate-600">—</td>
                       <td class="font-mono text-[11px] text-slate-400 hb-fname" :title="row.state && row.state.done_name">{{ prepBreakName((row.state && row.state.k === 'done' && row.state.done_name) || '—') }}</td>
                     </template>
                     <td>
@@ -1653,58 +1746,61 @@ Core UI Architecture:
                       <div v-for="w in prepWarnings(row)" :key="w.k" :title="w.tip" class="text-[11px] text-amber-300 mt-1"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ w.label }}</div>
                     </td>
                     <td class="hb-col-act" @click.stop>
-                      <div class="inline-flex flex-col items-end gap-1.5">
-                        <button v-if="prepState(row).k === 'ready' && (row.jobs || []).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" class="hb-btn hb-btn-s hb-btn-pri hb-btn-act" data-prep-queue>
-                          <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ (row.jobs || []).length > 1 ? t('prep_act_queue_n', (row.jobs || []).filter(j => j.k === 'ready').length) : t('prep_act_queue') }}</span>
+                      <div data-hb-pop="end" class="inline-flex items-center justify-end gap-1.5">
+                        <button v-if="prepState(row).k === 'ready' && (row.jobs || []).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri" data-prep-queue>
+                          <span class="ico-box" v-html="ico('queue-add')"></span>
+                          <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ (row.jobs || []).filter(j => j.k === 'ready').length }}</span>
+                          <span class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
                         </button>
-                        <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length === 1" type="button" @click="edOpenDraft(row, { draft: row.jobs[0].draft })"
-                                :class="prepState(row).k === 'review' ? 'hb-btn-warn' : 'hb-btn-sec'"
-                                class="hb-btn hb-btn-s hb-btn-act" data-prep-job>
-                          <span class="ico-box" v-html="ico('pencil', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_edit') }}</span>
+                        <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length === 1" type="button" @click="edOpenDraft(row, { draft: row.jobs[0].draft })" :aria-label="t('prep_act_edit')"
+                                :class="prepState(row).k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq" data-prep-job>
+                          <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
                         </button>
-                        <button v-if="(row.jobs || []).length > 1 && prepState(row).k !== 'queued'" type="button" @click="prepToggleJobs(row)" :aria-expanded="prepJobsOpen(row)" :title="t('prep_act_jobs_tip')" class="hb-btn hb-btn-sec hb-btn-s hb-btn-act" data-prep-jobs-toggle>
-                          <span class="ico-box" v-html="ico(prepJobsOpen(row) ? 'chevron-down' : 'chevron-right', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_jobs') }}</span>
+                        <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" :aria-label="t('prep_act_in_queue')" class="group hb-btn-sq" data-prep-goqueue>
+                          <span class="ico-box" v-html="ico('list')"></span><span class="hb-btn-expand">{{ t('prep_act_in_queue') }}</span>
                         </button>
-                        <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" class="hb-btn hb-btn-s hb-btn-sec hb-btn-act" data-prep-goqueue>
-                          <span class="ico-box" v-html="ico('list', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_in_queue') }}</span>
+                        <button v-if="['done', 'queued'].includes(prepState(row).k)" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" :aria-label="t('prep_act_again')" class="group hb-btn-sq" data-prep-again>
+                          <span class="ico-box" v-html="ico('copy')"></span><span class="hb-btn-expand">{{ t('prep_act_again') }}</span>
                         </button>
-                        <button v-if="['done', 'queued'].includes(prepState(row).k)" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" :title="t('prep_act_again_tip')" class="hb-btn hb-btn-sec hb-btn-s hb-btn-act" data-prep-again>
-                          <span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_again') }}</span>
+                        <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)" :aria-label="t('prep_act_remove')"
+                                :class="prepConfirmRow === row.id ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-prep-remove-one>
+                          <span class="ico-box" v-html="ico('trash')"></span>
+                          <span :class="prepConfirmRow === row.id ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirmRow === row.id ? t('prep_act_remove_confirm') : t('prep_act_remove') }}</span>
                         </button>
-                        <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)"
-                                :class="prepConfirmRow === row.id ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-sec'"
-                                class="hb-btn hb-btn-s hb-btn-act" data-prep-remove-one>
-                          <span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span><span>{{ prepConfirmRow === row.id ? t('prep_act_remove_confirm') : t('prep_act_remove') }}</span>
-                        </button>
-                        <button v-if="prepState(row).k === 'error'" type="button" @click="prepRescan([row.id])" class="hb-btn hb-btn-s hb-btn-sec hb-btn-act" data-prep-rescan-one>
-                          <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('prep_rescan_btn') }}</span>
+                        <button v-if="prepState(row).k === 'error'" type="button" @click="prepRescan([row.id])" :aria-label="t('prep_rescan_btn')" class="group hb-btn-sq" data-prep-rescan-one>
+                          <span class="ico-box" v-html="ico('refresh')"></span><span class="hb-btn-expand">{{ t('prep_rescan_btn') }}</span>
                         </button>
                       </div>
                     </td>
                   </tr>
-                  <!-- úlohy filmu (víc úloh: hlavní úloha, verze 1080p …) -->
+                  <!-- úlohy zdroje (hlavní úloha, verze 1080p, bonusy, díly …) – větve stromu pod zdrojem -->
                   <template v-if="(row.jobs || []).length > 1 && prepJobsOpen(row)">
-                    <tr v-for="j in row.jobs" :key="'j' + j.draft" :class="prepJobChecked(row, j) ? 'bg-sky-950/30' : 'bg-slate-950/30'" class="align-top" :data-prep-subjob="j.draft">
-                      <td class="p-2 pl-3" @click.stop><input type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer mt-0.5" data-prep-job-check></td>
-                      <td class="p-2 pl-6 border-l-2 border-sky-800/70">
+                    <tr v-for="(j, ji) in row.jobs" :key="'j' + j.draft" :class="prepJobChecked(row, j) ? 'bg-sky-950/30' : 'bg-slate-950/30'" class="align-top" :data-prep-subjob="j.draft">
+                      <td @click.stop><input type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer mt-0.5" data-prep-job-check></td>
+                      <td :class="prepTreeJobCls(e, ri, ji, row)">
                         <div class="font-bold text-slate-200 text-[12px]">{{ prepJobLabel(row, j) }}</div>
                         <div v-if="j.variant === '1080p'" class="text-[11px] text-slate-500">{{ t('prep_job_1080p_sub') }}</div>
                       </td>
-                      <td class="p-2"><span v-if="j.res" class="hb-chip hb-chip-indigo">{{ j.res }}</span></td>
-                      <td class="p-2">
+                      <td>
+                        <div class="flex flex-wrap items-center gap-1">
+                          <span v-if="j.res" class="hb-chip hb-chip-indigo">{{ j.res }}</span>
+                          <span v-if="prepDeintChip(row, j)" :title="prepDeintChip(row, j).tip" :class="prepDeintChip(row, j).cls" class="hb-chip" data-prep-deint>{{ prepDeintChip(row, j).label }}</span>
+                        </div>
+                      </td>
+                      <td>
                         <div v-if="prepAudioWarn(j)" class="text-[11px] text-amber-300 font-bold mb-1"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3 h-3')"></span>{{ prepAudioWarn(j) }}</div>
                         <div class="flex flex-wrap gap-1">
                           <span v-for="a in prepAudioOutChips(j)" :key="a.k" :title="a.tip" class="hb-tag hb-tag-trk"><span class="hb-tag-main">{{ a.src }}</span><span class="hb-tag-sub">→ {{ a.res }}</span></span>
                         </div>
                       </td>
-                      <td class="p-2">
+                      <td>
                         <div v-if="prepSubsOutChips(j).length" class="flex flex-wrap gap-1">
                           <span v-for="x in prepSubsOutChips(j)" :key="x.k" :title="x.tip" class="hb-tag hb-tag-trk"><span class="hb-tag-main">{{ x.lang }}</span><span v-if="x.flags" class="hb-tag-flag">{{ x.flags }}</span></span>
                         </div>
                         <span v-else class="text-slate-600">—</span>
                       </td>
-                      <td class="p-2 whitespace-nowrap">
-                        <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] " data-prep-preset-sel>
+                      <td>
+                        <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
                           <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
                           <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
                             <option v-for="p in g.items" :key="'pmo' + j.draft + p.key" :value="p.key">{{ p.name }}</option>
@@ -1713,19 +1809,19 @@ Core UI Architecture:
                         </select>
                         <div v-if="j.preset_key && prepPresetWhy(j).text" :class="prepPresetWhy(j).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(j).text }}</div>
                       </td>
-                      <td class="p-2 font-mono text-[11px] text-slate-200 hb-fname" :title="j.out">{{ prepBreakName(j.out) }}</td>
-                      <td class="p-2">
-                        <span :class="prepJobState(j).cls" class="text-[11px] font-bold px-2 py-0.5 rounded border whitespace-nowrap">{{ prepJobState(j).label }}</span>
+                      <td class="font-mono text-[11px] text-slate-200 hb-fname" :title="j.out">{{ prepBreakName(j.out) }}</td>
+                      <td>
+                        <span :class="prepJobState(j).cls" class="hb-chip">{{ prepJobState(j).label }}</span>
                         <div v-for="r in j.reasons" :key="'jr' + r.code" class="text-[11px] text-amber-300 mt-1">{{ prepReasonText(r) }}</div>
                         <div v-if="j.manual" class="text-[11px] text-sky-300/80 mt-1">{{ t('prep_state_manual') }}</div>
                       </td>
                       <td class="hb-col-act">
-                        <div class="inline-flex flex-col items-end gap-1.5">
-                          <button v-if="j.k === 'ready'" type="button" @click="prepQueueDrafts([j.draft])" :disabled="Boolean(prepBulkBusy)" class="hb-btn hb-btn-pri hb-btn-s hb-btn-act" data-prep-subjob-queue>
-                            <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_queue') }}</span>
+                        <div data-hb-pop="end" class="inline-flex items-center justify-end gap-1.5">
+                          <button v-if="j.k === 'ready'" type="button" @click="prepQueueDrafts([j.draft])" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_act_queue')" class="group hb-btn-sq hb-sq-pri" data-prep-subjob-queue>
+                            <span class="ico-box" v-html="ico('queue-add')"></span><span class="hb-btn-expand">{{ t('prep_act_queue') }}</span>
                           </button>
-                          <button type="button" @click="edOpenDraft(row, { draft: j.draft })" :class="j.k === 'review' ? 'hb-btn-warn' : 'hb-btn-sec'" class="hb-btn hb-btn-s hb-btn-act" data-prep-subjob-edit>
-                            <span class="ico-box" v-html="ico('pencil', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_edit') }}</span>
+                          <button type="button" @click="edOpenDraft(row, { draft: j.draft })" :aria-label="t('prep_act_edit')" :class="j.k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq" data-prep-subjob-edit>
+                            <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
                           </button>
                         </div>
                       </td>
@@ -1743,11 +1839,14 @@ Core UI Architecture:
             <div v-if="e.type === 'series'" class="hb-card p-3 space-y-1.5 border-teal-800/70" :data-prep-series="e.show + '|' + (e.season == null ? '' : e.season)">
               <div class="flex items-start gap-2">
                 <input type="checkbox" :checked="prepSeriesSel(e)" @change="prepSeriesToggleSel(e, $event.target.checked)" :aria-label="e.show" class="mt-1 accent-sky-500 cursor-pointer">
-                <div class="min-w-0 flex-1">
+                <button type="button" @click="prepToggleSeries(e)" :aria-expanded="Boolean(prepOpenSeries[e.key])" :aria-label="t('prep_series_episodes')" class="hb-tree-caret mt-0.5" data-prep-series-toggle-m>
+                  <span class="ico-box" v-html="ico(prepOpenSeries[e.key] ? 'chevron-down' : 'chevron-right', 'w-4 h-4')"></span>
+                </button>
+                <div class="min-w-0 flex-1" @click="prepToggleSeries(e)">
                   <div class="font-bold text-slate-50 text-sm truncate">{{ e.show }}<template v-if="e.season != null"> · {{ t('prep_series_season', e.season) }}</template></div>
                   <div class="text-[11px] text-slate-400">{{ t('prep_series_eps', e.rows.length) }}</div>
                 </div>
-                <span :class="prepSeriesSummary(e).cls" class="text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0">{{ prepSeriesSummary(e).label }}</span>
+                <span :class="prepSeriesSummary(e).cls" class="hb-chip shrink-0">{{ prepSeriesSummary(e).label }}</span>
               </div>
               <div class="flex items-center gap-2">
                 <select name="prep_series_preset_m" :aria-label="t('prep_series_preset')" :value="prepSeriesPresetKey(e)" @change="prepSeriesPresetChange(e, $event, false)" class="hb-field font-bold flex-1 min-w-0">
@@ -1756,25 +1855,25 @@ Core UI Architecture:
                     <option v-for="p in g.items" :key="'msp' + p.key" :value="p.key">{{ p.name }}</option>
                   </optgroup>
                 </select>
-                <button type="button" @click="prepToggleSeries(e)" :aria-expanded="Boolean(prepOpenSeries[e.key])" class="hb-btn hb-btn-sec hb-btn-s hb-btn-act shrink-0"><span class="ico-box" v-html="ico(prepOpenSeries[e.key] ? 'chevron-down' : 'chevron-right', 'w-3.5 h-3.5')"></span><span>{{ t('prep_series_episodes') }}</span></button>
               </div>
             </div>
             <div v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'pm' + row.id" @click="prepOpenDetail(row)" :data-prep-card="row.id"
-                 :class="[prepSel.includes(row.id) ? 'border-sky-600' : '', prepRowDim(row) ? 'opacity-70' : '', e.type === 'series' ? 'ml-3' : '']" class="hb-card p-3 space-y-1.5 cursor-pointer">
+                 :class="[prepSel.includes(row.id) ? 'border-sky-600' : '', prepRowDim(row) ? 'opacity-70' : '', e.type === 'series' ? 'hb-card-branch' : '']" class="hb-card p-3 space-y-1.5 cursor-pointer">
               <div class="flex items-start gap-2">
                 <input type="checkbox" @click.stop :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
                 <div class="min-w-0 flex-1">
                   <div class="font-bold text-slate-50 text-sm truncate">{{ prepFilmTitle(row) }}</div>
                   <div class="text-[11px] text-slate-500 font-mono truncate">{{ row.name }}</div>
                 </div>
-                <span :class="prepState(row).cls" class="text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0">{{ prepState(row).label }}</span>
+                <span :class="prepState(row).cls" class="hb-chip shrink-0">{{ prepState(row).label }}</span>
               </div>
               <div class="flex flex-wrap items-center gap-1 text-[11px]">
-                <span :class="prepKindCls(row)" class="font-bold px-1.5 py-0.5 rounded border">{{ prepKindLabel(row) }}</span>
+                <span :class="prepKindCls(row)" class="hb-chip">{{ prepKindLabel(row) }}</span>
                 <template v-if="prepMain(row)">
                   <span class="font-mono font-bold text-slate-200">{{ prepFmtDur(prepMain(row).duration) }}</span>
                   <span v-if="prepMain(row).res" class="hb-chip hb-chip-indigo">{{ prepMain(row).res }}</span>
                   <span v-for="h in prepHdrChips(prepMain(row))" :key="'m' + h.k" :title="h.tip" :class="h.cls" class="hb-chip" data-prep-card-hdr>{{ h.label }}</span>
+                  <span v-if="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null)" :class="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).cls" class="hb-chip" data-prep-card-deint>{{ prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).label }}</span>
                 </template>
                 <span v-if="row.size" class="text-slate-500 font-mono">{{ prepFmtSize(row.size) }}</span>
               </div>
@@ -1791,7 +1890,7 @@ Core UI Architecture:
                         </select>
                 </div>
                 <div class="font-mono hb-fname text-slate-300">{{ prepBreakName(j.out) }}</div>
-                <div v-if="(row.jobs || []).length > 1" class="text-slate-500">{{ prepJobLabel(row, j) }} – {{ prepJobState(j).label }}</div>
+                <div v-if="(row.jobs || []).length > 1" class="flex flex-wrap items-center gap-1.5 text-slate-400"><span>{{ prepJobLabel(row, j) }}</span><span :class="prepJobState(j).cls" class="hb-chip">{{ prepJobState(j).label }}</span><span v-if="(row.jobs || []).length > 1 && prepDeintChip(row, j)" :class="prepDeintChip(row, j).cls" class="hb-chip">{{ prepDeintChip(row, j).label }}</span></div>
                 <div v-if="prepAudioWarn(j)" class="text-amber-300 font-bold"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3 h-3')"></span>{{ prepAudioWarn(j) }}</div>
                 <div v-if="prepAudioOutChips(j).length" class="flex flex-wrap items-center gap-1" data-prep-card-audio>
                   <span class="text-[10px] text-slate-500 font-bold mr-0.5">{{ t('ed_tab_audio') }}</span>
@@ -1814,26 +1913,29 @@ Core UI Architecture:
               </template>
               <div v-if="prepLive(row)" class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
               <div v-for="ln in prepStateLines(row)" :key="'ml' + ln.k" :class="ln.cls" class="text-[11px] break-words hb-clamp2" :title="ln.text">{{ ln.text }}</div>
-              <div class="flex flex-wrap items-center gap-2 pt-1" @click.stop data-prep-card-acts>
-                <button v-if="prepState(row).k === 'ready'" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" class="hb-btn hb-btn-pri hb-btn-s hb-btn-act">
-                  <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ (row.jobs || []).length > 1 ? t('prep_act_queue_n', (row.jobs || []).filter(j => j.k === 'ready').length) : t('prep_act_queue') }}</span>
+              <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-2 pt-1" @click.stop data-prep-card-acts>
+                <button v-if="prepState(row).k === 'ready'" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri">
+                  <span class="ico-box" v-html="ico('queue-add')"></span>
+                  <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ (row.jobs || []).filter(j => j.k === 'ready').length }}</span>
+                  <span class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
                 </button>
-                <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length" type="button" @click="edOpenDraft(row, { draft: row.jobs[0].draft })"
-                        :class="prepState(row).k === 'review' ? 'hb-btn-warn' : 'hb-btn-sec'" class="hb-btn hb-btn-s hb-btn-act">
-                  <span class="ico-box" v-html="ico('pencil', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_edit') }}</span>
+                <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length" type="button" @click="edOpenDraft(row, { draft: row.jobs[0].draft })" :aria-label="t('prep_act_edit')"
+                        :class="prepState(row).k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq">
+                  <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
                 </button>
-                <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" class="hb-btn hb-btn-sec hb-btn-s hb-btn-act">
-                  <span class="ico-box" v-html="ico('list', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_in_queue') }}</span>
+                <button v-if="prepState(row).k === 'queued'" type="button" @click="prepGoQueue(row)" :aria-label="t('prep_act_in_queue')" class="group hb-btn-sq">
+                  <span class="ico-box" v-html="ico('list')"></span><span class="hb-btn-expand">{{ t('prep_act_in_queue') }}</span>
                 </button>
-                <button v-if="['done', 'queued'].includes(prepState(row).k)" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" :title="t('prep_act_again_tip')" class="hb-btn hb-btn-sec hb-btn-s hb-btn-act">
-                  <span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span><span>{{ t('prep_act_again') }}</span>
+                <button v-if="['done', 'queued'].includes(prepState(row).k)" type="button" @click="prepAgain(row)" :disabled="row.status !== 'ready'" :aria-label="t('prep_act_again')" class="group hb-btn-sq">
+                  <span class="ico-box" v-html="ico('copy')"></span><span class="hb-btn-expand">{{ t('prep_act_again') }}</span>
                 </button>
-                <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)"
-                        :class="prepConfirmRow === row.id ? 'hb-btn-danger is-armed' : 'hb-btn-sec'" class="hb-btn hb-btn-s hb-btn-act">
-                  <span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span><span>{{ prepConfirmRow === row.id ? t('prep_act_remove_confirm') : t('prep_act_remove') }}</span>
+                <button v-if="prepState(row).k === 'missing'" type="button" @click="prepRemoveOne(row)" :aria-label="t('prep_act_remove')"
+                        :class="prepConfirmRow === row.id ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq">
+                  <span class="ico-box" v-html="ico('trash')"></span>
+                  <span :class="prepConfirmRow === row.id ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirmRow === row.id ? t('prep_act_remove_confirm') : t('prep_act_remove') }}</span>
                 </button>
-                <button v-if="prepState(row).k === 'error'" type="button" @click="prepRescan([row.id])" class="hb-btn hb-btn-sec hb-btn-s hb-btn-act">
-                  <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('prep_rescan_btn') }}</span>
+                <button v-if="prepState(row).k === 'error'" type="button" @click="prepRescan([row.id])" :aria-label="t('prep_rescan_btn')" class="group hb-btn-sq">
+                  <span class="ico-box" v-html="ico('refresh')"></span><span class="hb-btn-expand">{{ t('prep_rescan_btn') }}</span>
                 </button>
               </div>
             </div>
@@ -2099,11 +2201,9 @@ Core UI Architecture:
                   </select>
                   <button type="button" @click="requestDeleteSelectedWorkerStats()" :disabled="!statsWorkersList.length"
                           :aria-label="t('set_del_wrk_stats_btn')"
-                          :class="confirmingDeleteWorkerStats ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger hb-btn-ico'"
-                          class="hb-btn group shrink-0">
-                    <span v-if="confirmingDeleteWorkerStats">Del?</span>
-                    <span v-else class="ico-box" v-html="ico('trash', 'w-5 h-5')"></span>
-                    <span :class="confirmingDeleteWorkerStats ? 'is-active' : ''" class="hb-btn-expand hb-pop-only">{{ confirmingDeleteWorkerStats ? t('set_del_wrk_stats_confirm_tip', selectedStatsWorker) : t('set_del_wrk_stats_btn') }}</span>
+                          :class="confirmingDeleteWorkerStats ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq">
+                    <span class="ico-box" v-html="ico('trash')"></span>
+                    <span :class="confirmingDeleteWorkerStats ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingDeleteWorkerStats ? t('set_del_wrk_stats_confirm_tip', selectedStatsWorker) : t('set_del_wrk_stats_btn') }}</span>
                   </button>
                 </div>
               </div>
@@ -2172,34 +2272,39 @@ Core UI Architecture:
             <div class="text-[11px] text-slate-400 font-mono">{{ b.ip }} · {{ t('wk_bound_last_seen') }} {{ formatEpoch(b.last_seen) }}</div>
           </div>
         </div>
-        <div class="hb-card hb-tab-head space-y-4 border-sky-700/80 shadow-lg">
-          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
-            <div data-hb-pop="start" class="flex items-center gap-2.5 flex-wrap">
-              <span class="w-3 h-3 rounded-full bg-sky-400"></span>
-              <h2 class="hb-title">{{ t('wrk_bulk_title') }} ({{ (state.workers || []).length }})</h2>
-              <!-- PŘIDAT WORKER: stejné „+“ jako ve Frontě; bez workerů při příchodu na záložku chvíli pulzuje -->
-              <button type="button" @click="openAddWorkerModal()" :aria-label="t('add_wrk_btn')" :class="pulseAddWorkerBtn ? 'hb-add-pulse' : ''"
-                      class="hb-btn hb-btn-sec group min-w-[2rem] px-2">
-                <span class="ico-box" v-html="ico('plus', 'w-5 h-5')"></span>
-                <span class="hb-btn-expand font-sans">{{ t('add_wrk_btn') }}</span>
-              </button>
+        <div class="hb-card hb-tab-head space-y-3" data-workers-head>
+          <!-- horní lišta (2.16.0-dev.13, bod 8.45): jako v ostatních záložkách – bez nadpisu (počet ukazuje záložka), vlevo STAV
+               (příjem úloh, výstup na lokální disk), vpravo ikonová tlačítka s popiskem: hromadné akce, zastavit vše | přidat
+               worker (hlavní akce; bez workerů při příchodu na záložku chvíli pulzuje) -->
+          <div class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
+            <div v-if="state.workers && state.workers.length > 0" class="flex items-center gap-1.5 flex-wrap min-w-0 w-full sm:w-auto">
+              <span class="hb-eyebrow mr-1 w-full sm:w-auto">{{ t('status_lbl').replace(/:$/, '') }}<span class="hidden sm:inline">:</span></span>
+              <div class="hb-states" data-workers-states>
+                <span :title="t('wrk_intake_allowed')" class="hb-pill hb-pill-emerald cursor-default"><span class="hb-pill-l">{{ t('wrk_intake_short') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ enabledWorkersCount }}/{{ state.workers.length }}</span></span>
+                <span :title="t('wrk_local_disk')" class="hb-pill hb-pill-sky cursor-default"><span class="hb-pill-l">{{ t('wrk_local_disk_short') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ localTempWorkersCount }}/{{ state.workers.length }}</span></span>
+              </div>
             </div>
-            <div v-if="state.workers && state.workers.length > 0" data-hb-pop="end" class="flex items-center gap-2.5 flex-wrap text-xs sm:text-sm font-mono">
-              <span class="hb-well px-3 py-1.5 text-slate-300">{{ t('wrk_intake_allowed') }} <strong class="text-emerald-400">{{ enabledWorkersCount }}/{{ state.workers.length }}</strong></span>
-              <span class="hb-well px-3 py-1.5 text-slate-300">{{ t('wrk_local_disk') }} <strong class="text-sky-400">{{ localTempWorkersCount }}/{{ state.workers.length }}</strong></span>
-              <button type="button" @click="bulkExpanded = !bulkExpanded" :aria-expanded="bulkExpanded ? 'true' : 'false'"
-                      class="hb-well px-3 py-1.5 text-sky-300 hover:text-sky-200 font-sans font-bold inline-flex items-center gap-1.5 cursor-pointer">
-                <span>{{ t('wrk_bulk_actions_btn') }}</span>
-                <span class="ico-box" v-html="ico(bulkExpanded ? 'chevron-up' : 'chevron-down', 'w-4 h-4')"></span>
-              </button>
-              <button @click="triggerStopAllWorkers()" :class="confirmingStopAll ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'" class="hb-btn group">
-                <span class="ico-box" v-html="ico('stop-sign', 'w-5 h-5')"></span>
-                <span :class="confirmingStopAll ? 'is-confirm' : ''" class="bulk-stop-expand font-sans font-black text-xs sm:text-sm">{{ confirmingStopAll ? t('wrk_stop_all_confirm') : t('wrk_stop_all_hover') }}</span>
+            <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap ml-auto">
+              <template v-if="state.workers && state.workers.length > 0">
+                <button type="button" @click="bulkExpanded = !bulkExpanded" :aria-label="t('wrk_bulk_actions_btn')" :aria-expanded="bulkExpanded ? 'true' : 'false'"
+                        :class="bulkExpanded ? 'is-on' : ''" class="group hb-btn-sq" data-workers-bulk-btn>
+                  <span class="ico-box" v-html="ico('sliders')"></span>
+                  <span class="hb-btn-expand">{{ t('wrk_bulk_actions_btn') }}</span>
+                </button>
+                <button type="button" @click="triggerStopAllWorkers()" :aria-label="t('wrk_stop_all_hover')" :class="confirmingStopAll ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-workers-stop-all>
+                  <span class="ico-box" v-html="ico('stop-sign')"></span>
+                  <span :class="confirmingStopAll ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingStopAll ? t('wrk_stop_all_confirm') : t('wrk_stop_all_hover') }}</span>
+                </button>
+                <span class="hb-tb-sep" aria-hidden="true"></span>
+              </template>
+              <button type="button" @click="openAddWorkerModal()" :aria-label="t('add_wrk_btn')" :class="pulseAddWorkerBtn ? 'hb-add-pulse' : ''" class="group hb-btn-sq hb-sq-pri" data-workers-add>
+                <span class="ico-box" v-html="ico('plus')"></span>
+                <span class="hb-btn-expand">{{ t('add_wrk_btn') }}</span>
               </button>
             </div>
           </div>
 
-          <div v-if="state.workers && state.workers.length > 0 && bulkExpanded" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs sm:text-sm">
+          <div v-if="state.workers && state.workers.length > 0 && bulkExpanded" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs sm:text-sm pt-3 border-t border-slate-800">
             <div class="hb-well p-3.5 flex flex-col justify-between gap-2.5">
               <div class="font-bold text-slate-100">{{ t('wrk_intake_allowed') }}</div>
               <button type="button" role="switch" :aria-checked="Boolean(allWorkersEnabled)" @click="bulkUpdateWorkers({ is_enabled: !allWorkersEnabled }, 'OK')" class="flex items-center gap-3 cursor-pointer py-1">
@@ -2281,7 +2386,7 @@ Core UI Architecture:
               </div>
 
               <!-- 4. OSTATNÍ ŠTÍTKY (ONLINE, VERZE, SLOTY, ATD.) -->
-              <span :class="w.is_online ? 'bg-emerald-950 text-emerald-300 border-emerald-800' : (workerStatusInfo(w).sleeping ? 'bg-indigo-950 text-indigo-200 border-indigo-700' : 'bg-rose-950 text-rose-300 border-rose-800')" :title="!w.is_online && workerStatusInfo(w).sleeping ? t('st_reason_sleeping_tip') : ''" class="border text-xs font-bold px-2.5 py-0.5 rounded-full inline-flex items-center gap-1"><span v-if="!w.is_online && workerStatusInfo(w).sleeping" class="ico-box" v-html="ico('moon', 'w-3.5 h-3.5')"></span>{{ w.is_online ? 'Online' : (workerStatusInfo(w).sleeping ? t('st_reason_sleeping') : 'Offline') }}</span>
+              <span :class="w.is_online ? 'hb-chip-emerald' : (workerStatusInfo(w).sleeping ? 'hb-chip-indigo' : 'hb-chip-rose')" :title="!w.is_online && workerStatusInfo(w).sleeping ? t('st_reason_sleeping_tip') : ''" class="hb-chip"><span v-if="!w.is_online && workerStatusInfo(w).sleeping" class="ico-box" v-html="ico('moon', 'w-3.5 h-3.5')"></span>{{ w.is_online ? 'Online' : (workerStatusInfo(w).sleeping ? t('st_reason_sleeping') : 'Offline') }}</span>
               <span v-if="workerCooldownMin(w) > 0" :title="w.cooldown_reason || t('wrk_cooldown_tip')" class="hb-chip hb-chip-amber cursor-help">{{ t('wrk_cooldown_badge', workerCooldownMin(w)) }}</span>
               <span v-if="!w.is_enabled && w.intake_off_reason" :title="w.intake_off_reason" class="hb-chip hb-chip-rose cursor-help">{{ t('wrk_intake_off_auto') }}</span>
               <span v-if="workerBoundElsewhere(w)" :title="t('wk_bound_desc')" class="hb-chip hb-chip-amber cursor-help">{{ t('wk_bound_badge') }}</span>
@@ -2290,8 +2395,8 @@ Core UI Architecture:
               <span v-if="workerChannelMismatch(w)" :title="t('wrk_channel_tip', workerOta(w).channel, state.ghcr_images?.channel || state.github_updater?.channel)" class="hb-chip hb-chip-amber cursor-help">{{ t('wrk_channel_badge') }}</span>
               <span v-if="(!w.is_enabled || state.maintenance_mode) && w.active_jobs_count > 0" class="bg-amber-400 text-slate-950 text-xs font-black px-2.5 py-0.5 rounded hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>{{ t('wrk_draining_badge') }} ({{ w.active_jobs_count }}×)</span>
               <span v-else-if="w.active_jobs_count > 0" class="hb-chip hb-chip-emerald font-mono">{{ t('wrk_active_badge') }}: {{ w.active_jobs_count }}×</span>
-              <span :title="t('wrk_cpu_slots_badge_tip', w.used_slots ?? 0, w.max_slots)" :class="(w.used_slots ?? 0) > 0 ? 'border-emerald-700 text-emerald-200' : 'border-slate-700 text-slate-300'" class="bg-slate-900 border text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help inline-flex items-center gap-1"><span class="ico-box" v-html="ico('cpu', 'w-4 h-4')"></span>{{ w.used_slots ?? 0 }}/{{ w.max_slots }}</span>
-              <span v-if="workerHasGpu(w)" :title="gpuUsedTip(w)" :class="gpuUsedTotal(w) > 0 ? 'border-emerald-700 text-emerald-200' : 'border-slate-700 text-slate-300'" class="bg-slate-900 border text-xs font-mono font-bold px-2 py-0.5 rounded cursor-help inline-flex items-center gap-1"><span class="ico-box" v-html="ico('gpu', 'w-4 h-4')"></span>{{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }}</span>
+              <span :title="t('wrk_cpu_slots_badge_tip', w.used_slots ?? 0, w.max_slots)" :class="(w.used_slots ?? 0) > 0 ? 'hb-chip-emerald' : 'hb-chip-slate'" class="hb-chip font-mono cursor-help"><span class="ico-box" v-html="ico('cpu', 'w-4 h-4')"></span>{{ w.used_slots ?? 0 }}/{{ w.max_slots }}</span>
+              <span v-if="workerHasGpu(w)" :title="gpuUsedTip(w)" :class="gpuUsedTotal(w) > 0 ? 'hb-chip-emerald' : 'hb-chip-slate'" class="hb-chip font-mono cursor-help"><span class="ico-box" v-html="ico('gpu', 'w-4 h-4')"></span>{{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }}</span>
               <span v-if="w.held_disk_jobs_count > 0" class="hb-chip hb-chip-amber font-mono hb-sync-pulse">{{ t('wrk_held_disk_badge') }}: {{ w.held_disk_jobs_count }}×</span>
               <span v-if="workerPendingBinaries(w).length > 0" class="hb-chip hb-chip-sky font-mono hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('download', 'w-3.5 h-3.5')"></span>{{ w.active_jobs_count > 0 ? t('wrk_pending_sync_badge') : 'Sync' }}: {{ workerPendingBinaries(w).join(', ') }}</span>
 
@@ -2300,49 +2405,42 @@ Core UI Architecture:
             <!-- PRAVÁ ČÁST: AKČNÍ TLAČÍTKA – TEXT SE VYSUNE PŘES SOUSEDY (data-hb-pop) -->
             <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap">
               <!-- NASTAVENÍ WORKERU (KOLEČKO PRO VŠECHNY: ROZLIŠENÍ, STAGING, DISK, JÁDRA CPU, U WINDOWS I INTEGRACE) -->
-              <button type="button" @click="toggleWorkerSettingsPanel(w)" :aria-label="t('wrk_settings_btn')"
-                      :class="expandedWorkerSettings[w.worker_name] ? 'is-on' : ''"
-                      class="hb-btn hb-btn-sec group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('cog', 'w-5 h-5')"></span>
-                <span v-if="w.windows_settings?.pending_sync" class="w-2 h-2 rounded-full bg-amber-400 hb-sync-pulse ml-1.5 -mr-0.5"></span>
-                <span class="hb-btn-expand font-sans">
-                  {{ t('wrk_settings_btn') }}
-                </span>
+              <button type="button" @click="toggleWorkerSettingsPanel(w)" :aria-label="t('wrk_settings_btn')" :aria-expanded="expandedWorkerSettings[w.worker_name] ? 'true' : 'false'"
+                      :class="expandedWorkerSettings[w.worker_name] ? 'is-on' : ''" class="group hb-btn-sq" data-wrk-settings>
+                <span class="ico-box" v-html="ico('cog')"></span>
+                <span v-if="w.windows_settings?.pending_sync" class="hb-sq-dot hb-sync-pulse" :title="t('wrk_settings_pending_tip')"></span>
+                <span class="hb-btn-expand">{{ t('wrk_settings_btn') }}</span>
               </button>
 
               <!-- LOGY (DOC IKONA + HOVER EXPAND) -->
-              <button @click="openWorkerLogs(w.worker_name)"
-                      class="hb-btn hb-btn-sec group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('doc', 'w-5 h-5')"></span>
-                <span class="hb-btn-expand font-sans">{{ t('wrk_view_log_btn') }}</span>
+              <button type="button" @click="openWorkerLogs(w.worker_name)" :aria-label="t('wrk_view_log_btn')" class="group hb-btn-sq" data-wrk-log>
+                <span class="ico-box" v-html="ico('doc')"></span>
+                <span class="hb-btn-expand">{{ t('wrk_view_log_btn') }}</span>
               </button>
 
               <!-- AKTUALIZOVAT TEĎ (O4: mimo čekání po neúspěchu; pracující worker nejdřív dokončí převody) -->
               <button v-if="needsWorkerUpdate(w) && w.is_online" type="button" @click="triggerWorkerUpdateNow(w)" :aria-label="t('wrk_update_now_tip')" :title="t('wrk_update_now_tip')"
-                      :class="confirmingWorkerUpdate[w.worker_name] ? 'hb-btn-pri is-on hb-sync-pulse' : 'hb-btn-sec'"
-                      class="hb-btn group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('refresh', 'w-5 h-5')"></span>
-                <span :class="confirmingWorkerUpdate[w.worker_name] ? 'is-active' : ''" class="hb-btn-expand font-sans">
+                      :class="confirmingWorkerUpdate[w.worker_name] ? 'hb-sq-pri hb-sync-pulse' : 'text-violet-300'" class="group hb-btn-sq" data-wrk-update-now>
+                <span class="ico-box" v-html="ico('refresh')"></span>
+                <span :class="confirmingWorkerUpdate[w.worker_name] ? 'is-active' : ''" class="hb-btn-expand">
                   {{ confirmingWorkerUpdate[w.worker_name] ? t('wrk_update_now_confirm') : t('wrk_update_now_btn') }}
                 </span>
               </button>
 
               <!-- STOP (STOP-SIGN IKONA + HOVER EXPAND + CONFIRM) -->
-              <button @click="triggerStopWorker(w)" :aria-label="t('wrk_stop_tip')"
-                      :class="confirmingWorkerStop[w.worker_name] ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'"
-                      class="hb-btn group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('stop-sign', 'w-5 h-5')"></span>
-                <span :class="confirmingWorkerStop[w.worker_name] ? 'is-active' : ''" class="hb-btn-expand font-sans">
+              <button type="button" @click="triggerStopWorker(w)" :aria-label="t('wrk_stop_tip')"
+                      :class="confirmingWorkerStop[w.worker_name] ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-wrk-stop>
+                <span class="ico-box" v-html="ico('stop-sign')"></span>
+                <span :class="confirmingWorkerStop[w.worker_name] ? 'is-active' : ''" class="hb-btn-expand">
                   {{ confirmingWorkerStop[w.worker_name] ? t('wrk_stop_confirm') : t('wrk_stop_btn') }}
                 </span>
               </button>
 
               <!-- TRASH / ODEBRAT (TRASH IKONA + HOVER EXPAND + LOCKED STATE) -->
-              <button @click="triggerRemoveWorker(w)"
-                      :class="(w.active_jobs_count > 0 || w.held_disk_jobs_count > 0) ? 'hb-btn-sec opacity-40 cursor-not-allowed' : (confirmingWorkerDelete[w.worker_name] ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger')"
-                      class="hb-btn group min-w-[2rem] px-2">
-                <span class="ico-box" v-html="ico('trash', 'w-5 h-5')"></span>
-                <span :class="confirmingWorkerDelete[w.worker_name] ? 'is-active' : ''" class="hb-btn-expand font-sans">
+              <button type="button" @click="triggerRemoveWorker(w)" :aria-label="t('wrk_delete_btn')"
+                      :class="(w.active_jobs_count > 0 || w.held_disk_jobs_count > 0) ? 'is-locked' : (confirmingWorkerDelete[w.worker_name] ? 'is-armed hb-sync-pulse' : 'hb-sq-danger')" class="group hb-btn-sq" data-wrk-delete>
+                <span class="ico-box" v-html="ico('trash')"></span>
+                <span :class="confirmingWorkerDelete[w.worker_name] ? 'is-active' : ''" class="hb-btn-expand">
                   {{ (w.active_jobs_count > 0 || w.held_disk_jobs_count > 0) ? t('wrk_busy_btn') : (confirmingWorkerDelete[w.worker_name] ? t('wrk_delete_confirm') : t('wrk_delete_btn')) }}
                 </span>
               </button>
@@ -2444,16 +2542,18 @@ Core UI Architecture:
                 </div>
                 <div class="flex items-center gap-2">
                   <span v-if="w.gpu.ts" class="text-slate-500 text-[11px]">{{ t('wrk_gpu_tested', formatEpoch(w.gpu.ts)) }}</span>
-                  <button type="button" @click="triggerGpuRetest(w)" :disabled="!w.is_online || (workerGpuStatus(w) && workerGpuStatus(w).busy)" :title="t('wrk_gpu_retest_tip')"
-                          :class="(!w.is_online || (workerGpuStatus(w) && workerGpuStatus(w).busy)) ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed' : 'bg-slate-800 hover:bg-slate-700 border-slate-600 hover:border-sky-500 text-slate-200 cursor-pointer'"
-                          class="hb-btn hb-btn-sec hb-btn-s">
-                    <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('wrk_gpu_retest_btn') }}
-                  </button>
+                  <span data-hb-pop="end" class="inline-flex">
+                    <button type="button" @click="triggerGpuRetest(w)" :disabled="!w.is_online || (workerGpuStatus(w) && workerGpuStatus(w).busy)" :aria-label="t('wrk_gpu_retest_btn')" :title="t('wrk_gpu_retest_tip')"
+                            class="group hb-btn-sq" data-wrk-gpu-retest>
+                      <span class="ico-box" v-html="ico('refresh')"></span>
+                      <span class="hb-btn-expand">{{ t('wrk_gpu_retest_btn') }}</span>
+                    </button>
+                  </span>
                 </div>
               </div>
               <div v-for="g in workerGpuGroups(w)" :key="'gpu-' + g.key" class="border-t border-slate-800/80 pt-2.5 space-y-1.5">
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-                  <span :class="brandIco(g.key) ? 'w-24' : 'w-14'" class="shrink-0"><span :title="encDevLabel(g.key)" class="border border-slate-600 text-slate-200 text-[11px] font-bold px-1.5 h-[22px] rounded inline-flex items-center gap-1"><span v-if="brandIco(g.key)" class="ico-box" v-html="brandIco(g.key)"></span><span v-if="!brandIsWordmark(g.key)">{{ encDevLabel(g.key) }}</span></span></span>
+                  <span :class="brandIco(g.key) ? 'w-24' : 'w-14'" class="shrink-0"><span :title="gpuModelShort(g) ? encDevLabel(g.key) + ' ' + gpuModelShort(g) : encDevLabel(g.key)" class="border border-slate-600 text-slate-200 text-[11px] font-bold px-1.5 h-[22px] rounded inline-flex items-center gap-1" data-gpu-vendor><span v-if="brandIco(g.key)" class="ico-box" v-html="brandIco(g.key)"></span><span v-if="!brandIsWordmark(g.key)">{{ encDevLabel(g.key) }}</span></span></span>
                   <span class="font-semibold text-slate-200 min-w-0" :title="g.tip || ''">{{ gpuModelShort(g) }}</span>
                   <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="hb-chip hb-chip-amber cursor-help shrink-0">{{ t('wrk_gpu_no_access') }}</span>
                   <!-- DEKÓDUJE PROCESOR (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování / dekódování na grafice tu selhalo -->
@@ -2768,58 +2868,65 @@ Core UI Architecture:
       <!-- 6. ZÁLOŽKA: LOGY -->
       <section v-if="activeTab === 'logs'" class="space-y-3 w-full">
         <!-- LIŠTA: hledání, filtry, akce -->
-        <div class="hb-card hb-tab-head space-y-3">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-center gap-3 flex-wrap">
-              <div class="relative">
-                <span class="ico-box absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500" v-html="ico('search', 'w-4 h-4')"></span>
-                <input name="logs_search" :aria-label="t('aria_filter_logs')" v-model="logsSearchQuery" type="text" :placeholder="t('logs_search_ph')" class="w-56 sm:w-72 hb-field pl-9 pr-6">
-                <button v-if="logsSearchQuery" @click="logsSearchQuery = ''" class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer" :aria-label="t('queue_clear_filter_btn')"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
+        <div class="hb-card hb-tab-head space-y-3" data-logs-head>
+          <!-- horní lišta (2.16.0-dev.13, bod 8.45): jako v ostatních záložkách – vlevo ZDROJE (Manager a workery v libovolné
+               kombinaci), vpravo ikonová tlačítka s popiskem: hledat, jen chyby, skrýt průběh, posun dolů | obnovit, stáhnout,
+               vyčistit (dvojí potvrzení); hledání pod lupou, s textem zůstane otevřené -->
+          <div class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0 w-full sm:w-auto">
+              <span class="hb-eyebrow mr-1 w-full sm:w-auto">{{ t('logs_sources_lbl').replace(/:$/, '') }}<span class="hidden sm:inline">:</span></span>
+              <div class="hb-states" data-logs-sources>
+                <button type="button" @click="setLogSources([])" :class="logSources.length === 0 ? 'is-on' : ''" class="hb-pill hb-pill-slate"><span class="hb-pill-l">{{ t('logs_all_sources') }}</span></button>
+                <button v-for="src in logSourceNames" :key="'ls-' + src" type="button" @click="toggleLogSource(src)"
+                        :class="isLogSourceOn(src) && logSources.length > 0 ? '!text-white' : ''"
+                        :style="isLogSourceOn(src) && logSources.length > 0 ? { backgroundColor: logSourceColor(src), borderColor: logSourceColor(src) } : { borderColor: logSourceColor(src) }"
+                        class="hb-pill hb-pill-slate">
+                  <span class="w-2 h-2 rounded-full shrink-0" :style="{ backgroundColor: logSourceColor(src) }"></span><span class="hb-pill-l">{{ src === 'MANAGER' ? 'HB Manager' : src }}</span>
+                </button>
               </div>
-              <label class="flex items-center gap-1.5 text-xs font-semibold text-slate-300 cursor-pointer select-none">
-                <input type="checkbox" name="logs_only_errors" v-model="logsOnlyErrors" class="accent-sky-500 w-4 h-4">
-                <span>{{ t('logs_only_errors') }}</span>
-              </label>
-              <label class="flex items-center gap-1.5 text-xs font-semibold text-slate-300 cursor-pointer select-none">
-                <input type="checkbox" name="logs_hide_progress" v-model="logsHideProgress" class="accent-sky-500 w-4 h-4">
-                <span>{{ t('logs_hide_progress') }}</span>
-              </label>
-              <button type="button" role="switch" :aria-checked="Boolean(logsAutoScroll)" @click="logsAutoScroll = !logsAutoScroll; logsAutoScroll && scrollLogsToBottom()" class="flex items-center gap-2 cursor-pointer text-xs">
-                <div :class="logsAutoScroll ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="logsAutoScroll ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
-                <span class="font-bold text-slate-200">{{ t('logs_autoscroll') }}</span>
-              </button>
             </div>
-            <div data-hb-pop="end" class="flex items-center gap-2">
-              <button type="button" @click="fetchLogs()" :aria-label="t('logs_refresh_btn')"
-                      class="hb-btn hb-btn-sec group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('refresh', 'w-5 h-5')"></span>
-                <span class="hb-btn-expand font-sans">{{ t('logs_refresh_btn') }}</span>
+            <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap ml-auto">
+              <button type="button" @click="logsToggleSearch()" :aria-label="t('aria_filter_logs')" :aria-expanded="logsSearchShown ? 'true' : 'false'"
+                      :class="logsSearchShown ? 'is-on' : ''" class="group hb-btn-sq" data-logs-search-btn>
+                <span class="ico-box" v-html="ico('search')"></span>
+                <span v-if="(logsSearchQuery || '').trim()" class="hb-sq-badge">1</span>
+                <span class="hb-btn-expand">{{ t('aria_filter_logs') }}</span>
               </button>
-              <button type="button" @click="downloadLogs()" :aria-label="t('logs_download_btn')"
-                      class="hb-btn hb-btn-sec group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('download', 'w-5 h-5')"></span>
-                <span class="hb-btn-expand font-sans">{{ t('logs_download_btn') }}</span>
+              <button type="button" role="switch" :aria-checked="Boolean(logsOnlyErrors)" @click="logsOnlyErrors = !logsOnlyErrors" :aria-label="t('logs_only_errors')"
+                      :class="logsOnlyErrors ? 'is-on' : ''" class="group hb-btn-sq" data-logs-only-errors>
+                <span class="ico-box" v-html="ico('alert')"></span>
+                <span class="hb-btn-expand">{{ t('logs_only_errors') }}</span>
+              </button>
+              <button type="button" role="switch" :aria-checked="Boolean(logsHideProgress)" @click="logsHideProgress = !logsHideProgress" :aria-label="t('logs_hide_progress')"
+                      :class="logsHideProgress ? 'is-on' : ''" class="group hb-btn-sq" data-logs-hide-progress>
+                <span class="ico-box" v-html="ico('percent')"></span>
+                <span class="hb-btn-expand">{{ t('logs_hide_progress') }}</span>
+              </button>
+              <button type="button" role="switch" :aria-checked="Boolean(logsAutoScroll)" @click="logsAutoScroll = !logsAutoScroll; logsAutoScroll && scrollLogsToBottom()" :aria-label="t('logs_autoscroll')"
+                      :class="logsAutoScroll ? 'is-on' : ''" class="group hb-btn-sq" data-logs-autoscroll>
+                <span class="ico-box" v-html="ico('chevron-double-down')"></span>
+                <span class="hb-btn-expand">{{ t('logs_autoscroll') }}: {{ logsAutoScroll ? t('tb_on') : t('tb_off') }}</span>
+              </button>
+              <span class="hb-tb-sep" aria-hidden="true"></span>
+              <button type="button" @click="fetchLogs()" :aria-label="t('logs_refresh_btn')" class="group hb-btn-sq" data-logs-refresh>
+                <span class="ico-box" v-html="ico('refresh')"></span>
+                <span class="hb-btn-expand">{{ t('logs_refresh_btn') }}</span>
+              </button>
+              <button type="button" @click="downloadLogs()" :aria-label="t('logs_download_btn')" class="group hb-btn-sq" data-logs-download>
+                <span class="ico-box" v-html="ico('download')"></span>
+                <span class="hb-btn-expand">{{ t('logs_download_btn') }}</span>
               </button>
               <button type="button" @click="triggerClearLogs()" :aria-label="t('logs_clear_all_btn')"
-                      :class="confirmingClearLogs ? 'hb-btn-danger is-armed' : 'hb-btn-danger'"
-                      class="hb-btn group min-w-[2.25rem]">
-                <span class="ico-box" v-html="ico('trash', 'w-5 h-5')"></span>
-                <span :class="confirmingClearLogs ? 'is-active' : ''" class="hb-btn-expand font-sans">{{ confirmingClearLogs ? t('logs_clear_confirm') : t('logs_clear_all_btn') }}</span>
+                      :class="confirmingClearLogs ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-logs-clear>
+                <span class="ico-box" v-html="ico('trash')"></span>
+                <span :class="confirmingClearLogs ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingClearLogs ? t('logs_clear_confirm') : t('logs_clear_all_btn') }}</span>
               </button>
             </div>
           </div>
-          <!-- ZDROJE: Manager + workery v libovolné kombinaci -->
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="text-[11px] font-black uppercase tracking-wider text-slate-400 mr-1">{{ t('logs_sources_lbl') }}</span>
-            <button type="button" @click="setLogSources([])"
-                    :class="logSources.length === 0 ? 'is-on' : ''"
-                    class="hb-pill hb-pill-slate">{{ t('logs_all_sources') }}</button>
-            <button v-for="src in logSourceNames" :key="'ls-' + src" type="button" @click="toggleLogSource(src)"
-                    :class="isLogSourceOn(src) && logSources.length > 0 ? '!text-white' : ''"
-                    :style="isLogSourceOn(src) && logSources.length > 0 ? { backgroundColor: logSourceColor(src), borderColor: logSourceColor(src) } : { borderColor: logSourceColor(src) }"
-                    class="hb-pill hb-pill-slate">
-              <span class="w-2 h-2 rounded-full" :style="{ backgroundColor: logSourceColor(src) }"></span>{{ src === 'MANAGER' ? 'HB Manager' : src }}
-            </button>
+          <div v-if="logsSearchShown" class="relative" data-logs-search-row>
+            <span class="ico-box absolute left-2.5 top-1/2 -translate-y-1/2 text-sky-400 pointer-events-none" v-html="ico('search', 'w-3.5 h-3.5')"></span>
+            <input name="logs_search" ref="logsSearchInput" :aria-label="t('aria_filter_logs')" v-model="logsSearchQuery" @keydown.esc="logsSearchQuery = ''" type="text" :placeholder="t('logs_search_ph')" class="w-full hb-field pl-8 pr-7">
+            <button v-if="logsSearchQuery" type="button" @click="logsSearchQuery = ''" class="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-0.5 cursor-pointer" :aria-label="t('queue_clear_filter_btn')"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
           </div>
         </div>
 
@@ -4259,17 +4366,77 @@ Core UI Architecture:
     </div>
   </div>
 
-  <!-- PLOVOUCÍ SPODNÍ DOKOVACÍ PANEL -->
-  <div v-if="selectedIds.length > 0 && (activeTab === 'queue' || activeTab === 'search')" v-cloak class="fixed bottom-20 md:bottom-4 left-1/2 -translate-x-1/2 z-50 w-[94%] max-w-5xl bg-slate-950/95 backdrop-blur-md border-2 border-sky-500 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-2xl">
-    <div class="flex items-center gap-3">
-      <span class="text-xs sm:text-sm font-black text-white bg-sky-600 px-3 py-1 rounded-lg">{{ t('bulk_selected_lbl') }} {{ selectedIds.length }}</span>
-      <button type="button" @click="selectAllVisibleWaiting" class="hb-link text-xs">{{ t('bulk_select_all') }}</button>
-      <button type="button" @click="selectedIds = []; confirmingBulkAction = ''" class="text-xs text-slate-300 hover:text-white font-semibold cursor-pointer">{{ t('bulk_clear_sel') }}</button>
+  <!-- PLOVOUCÍ SPODNÍ LIŠTA VÝBĚRU (2.16.0-dev.13, bod 8.45): jedna pro Frontu, Hledání, Dokončené i Nové úlohy – počet
+       vybraných a zrušení výběru vlevo, akce jako ikonová tlačítka s popiskem nad sebou vpravo (dvojí potvrzení u Zastavit,
+       Smazat a Odebrat); stránka má pod sebou místo, aby lišta nezakryla poslední řádek -->
+  <div v-if="selDockTab" v-cloak data-sel-dock :data-sel-dock-tab="selDockTab"
+       class="fixed bottom-20 md:bottom-4 left-1/2 -translate-x-1/2 z-50 w-[94%] max-w-5xl bg-slate-950/95 backdrop-blur-md border-2 border-sky-500 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-2xl">
+    <div class="flex items-center gap-3 flex-wrap">
+      <span class="text-xs sm:text-sm font-black text-white bg-sky-600 px-3 py-1 rounded-lg" data-sel-dock-count :data-prep-sel-count="selDockTab === 'prep' ? '' : null">{{ selDockCountText }}</span>
+      <button v-if="selDockTab === 'queue'" type="button" @click="selectAllVisibleWaiting" class="hb-link text-xs">{{ t('bulk_select_all') }}</button>
+      <button type="button" @click="selDockClear()" class="text-xs text-slate-300 hover:text-white font-semibold cursor-pointer" data-sel-dock-clear>{{ t('bulk_clear_sel') }}</button>
     </div>
-    <div class="flex items-center gap-2 flex-wrap">
-      <button v-for="bb in bulkBarBtns" :key="bb.act" type="button" @click="triggerBulkAction(bb.act)" :class="confirmingBulkAction === bb.act ? 'hb-btn-danger is-armed hb-sync-pulse' : bb.cls" class="hb-btn hb-btn-s">
-        <span class="ico-box" v-html="ico(bb.ico, 'w-4 h-4')"></span><span>{{ (confirmingBulkAction === bb.act && bb.confirmKey) ? t(bb.confirmKey) : t(bb.labelKey) }}</span>
-      </button>
+    <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap">
+      <!-- Fronta a Hledání -->
+      <template v-if="selDockTab === 'queue'">
+        <button v-for="bb in bulkBarBtns" :key="bb.act" type="button" @click="triggerBulkAction(bb.act)" :aria-label="t(bb.labelKey)" :data-bulk-act="bb.act"
+                :class="confirmingBulkAction === bb.act ? 'is-armed hb-sync-pulse' : (bb.act === 'cancel' ? 'hb-sq-warn' : (bb.act === 'delete' ? 'hb-sq-danger' : ''))" class="group hb-btn-sq">
+          <span class="ico-box" v-html="ico(bb.ico)"></span>
+          <span :class="confirmingBulkAction === bb.act ? 'is-active' : ''" class="hb-btn-expand">{{ (confirmingBulkAction === bb.act && bb.confirmKey) ? t(bb.confirmKey) : t(bb.labelKey) }}</span>
+        </button>
+      </template>
+      <!-- Dokončené -->
+      <template v-else-if="selDockTab === 'history'">
+        <button type="button" @click="requeueSelectedHistory" :aria-label="t('hist_requeue_sel')" class="group hb-btn-sq text-emerald-300" data-hist-requeue-sel>
+          <span class="ico-box" v-html="ico('refresh')"></span>
+          <span class="hb-btn-expand">{{ t('hist_requeue_sel') }} ({{ selectedHistoryIds.length }})</span>
+        </button>
+        <button type="button" @click="triggerDeleteSelectedHistory()" :aria-label="t('hist_del_sel')" :class="confirmingHistoryDelSel ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-hist-del-sel>
+          <span class="ico-box" v-html="ico('trash')"></span>
+          <span :class="confirmingHistoryDelSel ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingHistoryDelSel ? t('hist_del_sel_confirm') : t('hist_del_sel') }} ({{ selectedHistoryIds.length }})</span>
+        </button>
+      </template>
+      <!-- Nové úlohy: preset, RF a pravidla stop na vybrané úlohy; verze 1080p, název, načtení a odebrání na vybrané zdroje -->
+      <div v-else-if="selDockTab === 'prep'" class="flex flex-wrap items-center gap-2" data-prep-bulk>
+        <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
+          <option value="">{{ t('prep_bulk_preset') }}…</option>
+          <optgroup v-for="g in edPresetGroups" :key="'bg' + g.label" :label="g.label">
+            <option v-for="p in g.items" :key="'bp' + p.key" :value="p.key">{{ p.name }}</option>
+          </optgroup>
+        </select>
+        <select name="prep_bulk_rf" :aria-label="t('prep_bulk_rf')" @change="prepBulkRf($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-bulk-rf>
+          <option value="">RF…</option>
+          <option v-for="q in prepRfOptions" :key="'rf' + q" :value="q">RF {{ q }}</option>
+        </select>
+        <button type="button" @click="prepBulk('rules')" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_rules')" class="group hb-btn-sq" data-prep-bulk-rules>
+          <span class="ico-box" v-html="ico('rules')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rules') }}</span>
+        </button>
+        <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :aria-label="t('prep_bulk_1080p')" class="group hb-btn-sq" data-prep-bulk-1080p>
+          <span class="ico-box" v-html="ico('res-down')"></span><span class="hb-btn-expand">+ {{ t('prep_bulk_1080p') }}</span>
+        </button>
+        <button type="button" @click="prepBulk('rename')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :aria-label="t('prep_bulk_rename')" class="group hb-btn-sq" data-prep-bulk-rename>
+          <span class="ico-box" v-html="ico('text')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rename') }}</span>
+        </button>
+        <span class="hb-tb-sep" aria-hidden="true"></span>
+        <button type="button" @click="prepRescan(prepSel)" :disabled="!prepSel.length" :aria-label="t('prep_rescan_btn')" class="group hb-btn-sq" data-prep-bulk-rescan>
+          <span class="ico-box" v-html="ico('refresh')"></span><span class="hb-btn-expand">{{ t('prep_rescan_btn') }}</span>
+        </button>
+        <button v-if="prepSelBusy" type="button" @click="prepCancel(false)" :aria-label="t('prep_cancel_btn')" class="group hb-btn-sq hb-sq-warn">
+          <span class="ico-box" v-html="ico('stop-sign')"></span><span class="hb-btn-expand">{{ t('prep_cancel_btn') }}</span>
+        </button>
+        <button type="button" @click="prepRemove()" :disabled="!prepSel.length" :aria-label="t('prep_remove_btn')"
+                :class="prepConfirm === 'remove' ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-prep-bulk-remove>
+          <span class="ico-box" v-html="ico('trash')"></span>
+          <span :class="prepConfirm === 'remove' ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirm === 'remove' ? t('confirm_click_again') : t('prep_remove_btn') }}</span>
+        </button>
+        <span class="hb-tb-sep" aria-hidden="true"></span>
+        <button type="button" @click="prepQueueDrafts(prepSelDrafts)" :disabled="!prepSelDrafts.length || Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_queue', prepSelDrafts.length)"
+                class="group hb-btn-sq hb-sq-pri" data-prep-bulk-queue>
+          <span class="ico-box" v-html="ico('queue-add')"></span>
+          <span v-if="prepSelDrafts.length" class="hb-sq-badge">{{ prepSelDrafts.length }}</span>
+          <span class="hb-btn-expand">{{ t('prep_bulk_queue', prepSelDrafts.length) }}</span>
+        </button>
+      </div>
     </div>
   </div>
 
@@ -6570,7 +6737,7 @@ Core UI Architecture:
       <template v-else>
         <!-- stav práce -->
         <div class="flex flex-wrap items-center gap-2" data-prep-detail-state>
-          <span :class="prepState(prepDetail.src).cls" class="text-[11px] font-bold px-2 py-0.5 rounded border">{{ prepState(prepDetail.src).label }}</span>
+          <span :class="prepState(prepDetail.src).cls" class="hb-chip">{{ prepState(prepDetail.src).label }}</span>
           <span v-for="ln in prepStateLines(prepDetail.src)" :key="'dl' + ln.k" :class="ln.cls">{{ ln.text }}</span>
           <button v-for="jid in ((prepDetail.src.state || {}).queued_ids || [])" :key="'dj' + jid" type="button" @click="prepDetailGoQueue(prepDetail.src)"
                   class="hb-link">{{ t('prep_open_job', jid) }}</button>
@@ -6690,7 +6857,13 @@ Core UI Architecture:
                   </select>
                 </label>
               </div>
-              <div class="text-[11px] text-violet-300 break-all" data-prep-ser-where>{{ t('prep_ser_where', prepTlist.series.dir, prepTlist.series.extras_dir) }}</div>
+              <!-- kam díly a bonusy půjdou (2.16.0-dev.13): dvě cesty pod sebou se složkou, ne jedna věta -->
+              <div class="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1 text-[11px]" data-prep-ser-where>
+                <span class="text-slate-400">{{ t('prep_ser_where_eps') }}</span>
+                <span class="inline-flex items-center gap-1.5 font-mono text-violet-200 break-all min-w-0"><span class="ico-box text-violet-400 shrink-0" v-html="ico('folder', 'w-3.5 h-3.5')"></span>{{ prepTlist.series.dir }}/</span>
+                <span class="text-slate-400">{{ t('prep_ser_where_extras') }}</span>
+                <span class="inline-flex items-center gap-1.5 font-mono text-violet-200 break-all min-w-0"><span class="ico-box text-violet-400 shrink-0" v-html="ico('folder', 'w-3.5 h-3.5')"></span>{{ prepTlist.series.extras_dir }}/</span>
+              </div>
             </template>
           </div>
 
@@ -6810,17 +6983,54 @@ Core UI Architecture:
           </div>
         </details>
 
-        <div class="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-800">
-          <button type="button" @click="prepRescan([prepDetail.src.id])" :title="t('prep_rescan_tip')" class="hb-btn hb-btn-sec mr-auto">
-            <span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span>{{ t('prep_rescan_btn') }}</span>
-          </button>
-          <button type="button" @click="prepDetail.open = false" class="hb-btn hb-btn-sec">{{ t('prep_close_btn') }}</button>
-          <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).length" type="button" @click="prepDetailEdit(prepDetail.src)"
-                  class="hb-btn hb-btn-warn">
-            <span class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span><span>{{ t('prep_act_edit') }}</span>
-          </button>
-          <button v-else-if="prepDetail.src.status === 'ready' && ['done', 'queued'].includes((prepDetail.src.state || {}).k)" type="button" @click="prepDetailAgain(prepDetail.src)" :title="t('prep_act_again_tip')"
-                  class="hb-btn hb-btn-sec">{{ t('prep_act_again') }}</button>
+        <!-- akce zdroje (2.16.0-dev.13, bod 8.45): stejné jako v liště výběru – preset a RF všech úloh, pravidla stop znovu,
+             verze 1080p, název podle šablony, načíst znovu a odebrat ze seznamu; vpravo Zavřít, Do fronty a Upravit -->
+        <div class="hb-modal-foot flex flex-wrap items-center gap-2 pt-3 border-t border-slate-800" data-prep-detail-acts>
+          <div data-hb-pop="start" class="flex flex-wrap items-center gap-2 mr-auto">
+            <template v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).length">
+              <select name="prep_detail_preset" :aria-label="t('prep_detail_preset_all')" @change="prepBulkPreset($event, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-detail-preset>
+                <option value="">{{ t('prep_bulk_preset') }}…</option>
+                <optgroup v-for="g in edPresetGroups" :key="'dg' + g.label" :label="g.label">
+                  <option v-for="p in g.items" :key="'dp' + p.key" :value="p.key">{{ p.name }}</option>
+                </optgroup>
+              </select>
+              <select name="prep_detail_rf" :aria-label="t('prep_bulk_rf')" @change="prepBulkRf($event, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-detail-rf>
+                <option value="">RF…</option>
+                <option v-for="q in prepRfOptions" :key="'drf' + q" :value="q">RF {{ q }}</option>
+              </select>
+              <button type="button" @click="prepBulk('rules', null, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_rules')" class="group hb-btn-sq" data-prep-detail-rules>
+                <span class="ico-box" v-html="ico('rules')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rules') }}</span>
+              </button>
+              <button type="button" @click="prepBulk('add1080', null, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_1080p')" class="group hb-btn-sq" data-prep-detail-1080p>
+                <span class="ico-box" v-html="ico('res-down')"></span><span class="hb-btn-expand">+ {{ t('prep_bulk_1080p') }}</span>
+              </button>
+              <button type="button" @click="prepBulk('rename', null, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_rename')" class="group hb-btn-sq" data-prep-detail-rename>
+                <span class="ico-box" v-html="ico('text')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rename') }}</span>
+              </button>
+              <span class="hb-tb-sep" aria-hidden="true"></span>
+            </template>
+            <button type="button" @click="prepRescan([prepDetail.src.id])" :aria-label="t('prep_rescan_btn')" class="group hb-btn-sq" data-prep-detail-rescan>
+              <span class="ico-box" v-html="ico('refresh')"></span><span class="hb-btn-expand">{{ t('prep_rescan_btn') }}</span>
+            </button>
+            <button type="button" @click="prepDetailRemove(prepDetail.src)" :aria-label="t('prep_remove_btn')"
+                    :class="prepConfirmRow === prepDetail.src.id ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-prep-detail-remove>
+              <span class="ico-box" v-html="ico('trash')"></span>
+              <span :class="prepConfirmRow === prepDetail.src.id ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirmRow === prepDetail.src.id ? t('confirm_click_again') : t('prep_remove_btn') }}</span>
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 ml-auto">
+            <button type="button" @click="prepDetail.open = false" class="hb-btn hb-btn-sec">{{ t('prep_close_btn') }}</button>
+            <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).some(j => j.k === 'ready')" type="button" @click="prepDetailQueue(prepDetail.src)" :disabled="Boolean(prepBulkBusy)"
+                    class="hb-btn hb-btn-pri" data-prep-detail-queue>
+              <span class="ico-box" v-html="ico('queue-add', 'w-4 h-4')"></span><span>{{ prepQueueRowLabel(prepDetail.src) }}</span>
+            </button>
+            <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).length" type="button" @click="prepDetailEdit(prepDetail.src)"
+                    class="hb-btn hb-btn-warn">
+              <span class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span><span>{{ t('prep_act_edit') }}</span>
+            </button>
+            <button v-else-if="prepDetail.src.status === 'ready' && ['done', 'queued'].includes((prepDetail.src.state || {}).k)" type="button" @click="prepDetailAgain(prepDetail.src)" :title="t('prep_act_again_tip')"
+                    class="hb-btn hb-btn-sec">{{ t('prep_act_again') }}</button>
+          </div>
         </div>
       </template>
     </div>

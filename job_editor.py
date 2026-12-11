@@ -1184,6 +1184,12 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
     sm = {"preset_name": (meta or {}).get("name") or "", "out": stem + ext,
           "res": pr.resolution_label(ow or res.get("Width"), oh or res.get("Height")), "tracks": pr.tracks_summary(t),
           "no_audio_first": bool(rules_on and first and first != "und" and not has_a), "lang": first if rules_on else ""}
+    # prokládání (2.16.0-dev.13, bod 8.45): seznam Nových úloh ukáže, že úloha prokládání odstraní (nebo že ho nechává)
+    interlaced = bool((sti.get("HBC") or {}).get("InterlaceDetected"))
+    di = t.get("DeinterlaceFilter", 0)
+    if interlaced or di:
+        sm["interlaced"] = interlaced
+        sm["deint"] = {jb.DEINT_YADIF: "yadif", jb.DEINT_DECOMB: "decomb", jb.DEINT_BWDIF: "bwdif"}.get(di, "") if di else ""
     out = {"default": d, "review": review, "variant": variant if variant in DRAFT_VARIANTS else "main",
            "manual": bool(prev.get("manual")) if manual is None else bool(manual),
            "reviewed": bool(prev.get("reviewed")) if reviewed is None else bool(reviewed),

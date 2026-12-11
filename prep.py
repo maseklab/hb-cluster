@@ -2375,7 +2375,9 @@ def draft_view(d: dict, marks: dict) -> dict:
             # titul disku (2.16.0-dev.5): klíč, edice verze filmu, bonus (druh, název), složka výstupu
             "key": notes.get("key") or "", "edition": notes.get("edition") or "",
             "extra": notes.get("extra") or None, "dir": sm.get("dir", ""),
-            "episode": notes.get("episode") or None}                       # díl seriálu na disku (2.16.0-dev.11)
+            "episode": notes.get("episode") or None,                       # díl seriálu na disku (2.16.0-dev.11)
+            # prokládání (2.16.0-dev.13): None = úloha z doby před dev.13 (neví se), "" = bez odstranění, jinak filtr
+            "interlaced": sm.get("interlaced"), "deint": sm.get("deint")}
 
 
 def title_reasons(tsel: dict, drafts: list) -> list:

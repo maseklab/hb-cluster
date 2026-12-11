@@ -186,6 +186,19 @@ const SVG_ICONS = {
   'plus': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/>',
   'x': '<path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>',
   'sliders': '<path stroke-linecap="round" stroke-linejoin="round" d="M10.5 6h9.75M10.5 6a1.5 1.5 0 11-3 0m3 0a1.5 1.5 0 10-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 01-3 0m3 0a1.5 1.5 0 00-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 01-3 0m3 0a1.5 1.5 0 00-3 0m-9.75 0h9.75"/>',
+  // 2.16.0-dev.13 (bod 8.45): trychtýř = filtry, stoh = presety, šipky = řazení, otazník v kruhu = nápověda, koště (násada, kopule, rozšířené štětiny; podle náčrtu autora) = úklid
+  // seznamu, seznam s plusem = do fronty, menší obraz ve větším = verze 1080p, T = název podle šablony, % = řádky průběhu,
+  // seznam se šipkou v kruhu = pravidla stop znovu (Heroicons MIT: funnel, rectangle-stack, arrows-up-down, question-mark-circle; ostatní vlastní)
+  'funnel': '<path d="M12 3c2.755 0 5.455.232 8.083.678.533.09.917.556.917 1.096v1.044a2.25 2.25 0 01-.659 1.591l-5.432 5.432a2.25 2.25 0 00-.659 1.591v2.927a2.25 2.25 0 01-1.244 2.013L9.75 21v-6.568a2.25 2.25 0 00-.659-1.591L3.659 7.409A2.25 2.25 0 013 5.818V4.774c0-.54.384-1.006.917-1.096A48.32 48.32 0 0112 3z"/>',
+  'stack': '<path d="M6 6.878V6a2.25 2.25 0 012.25-2.25h7.5A2.25 2.25 0 0118 6v.878m-12 0c.235-.083.487-.128.75-.128h10.5c.263 0 .515.045.75.128m-12 0A2.25 2.25 0 004.5 9v.878m13.5-3A2.25 2.25 0 0119.5 9v.878m0 0a2.246 2.246 0 00-.75-.128H5.25c-.263 0-.515.045-.75.128m15 0A2.25 2.25 0 0121 12v6a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 18v-6c0-.98.626-1.813 1.5-2.122"/>',
+  'sort': '<path d="M3 7.5L7.5 3m0 0L12 7.5M7.5 3v13.5m13.5 0L16.5 21m0 0L12 16.5m4.5 4.5V7.5"/>',
+  'help': '<path d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9 5.25h.008v.008H12v-.008z"/>',
+  'broom': '<g transform="translate(0.0 0.62)"><path d="M12 2v6.25"/><path d="M10.75 8.25h2.5v1.75h-2.5z"/><path d="M7.75 14c0-2.35 1.9-4 4.25-4s4.25 1.65 4.25 4"/><path d="M7.75 14c-.35 2.6-1.4 4.9-2.75 6.75h14c-1.35-1.85-2.4-4.15-2.75-6.75z"/><path d="M9.4 17.9v2.85M12 17.4v3.35M14.6 17.9v2.85"/></g>',
+  'queue-add': '<g transform="translate(-0.38 -1.13)"><path d="M3.75 6.75h10.5M3.75 12h10.5M3.75 17.25h6.75M18 13.5v6m-3-3h6"/></g>',
+  'res-down': '<path d="M3.75 4.5h16.5a.75.75 0 01.75.75v13.5a.75.75 0 01-.75.75H3.75a.75.75 0 01-.75-.75V5.25a.75.75 0 01.75-.75z"/><path d="M3 12h8.25a.75.75 0 01.75.75v6.75"/><path d="M18 7.5l-4.5 4.5"/><path d="M13.5 8.25V12h3.75"/>',
+  'text': '<path d="M4.5 7.5V4.5h15v3M12 4.5v15m-3 0h6"/>',
+  'percent': '<path d="M18.75 5.25l-13.5 13.5"/><path d="M9 6.75a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0zM19.5 17.25a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0z"/>',
+  'rules': '<path d="M3.75 6.75h9M3.75 12h6M3.75 17.25h9"/><path d="M20.25 12a3.75 3.75 0 11-1.1-2.65M20.25 7.5v2.25H18"/>',
   'folder': '<path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 014.5 9.75h15A2.25 2.25 0 0121.75 12v.75m-8.69-6.44l-2.12-2.12a1.5 1.5 0 00-1.061-.44H4.5A2.25 2.25 0 002.25 6v12a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9a2.25 2.25 0 00-2.25-2.25h-5.379a1.5 1.5 0 01-1.06-.44z"/>',
   'wrench': '<path stroke-linecap="round" stroke-linejoin="round" d="M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z"/>',
   'server': '<rect x="2" y="3" width="20" height="8" rx="2" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="13" width="20" height="8" rx="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="6" y1="7" x2="6.01" y2="7" stroke-width="2.5" stroke-linecap="round"/><line x1="6" y1="17" x2="6.01" y2="17" stroke-width="2.5" stroke-linecap="round"/>',
@@ -228,8 +241,8 @@ createApp({
       // Nové úlohy (2.16, BETA): zdroje z Inputs načtené Managerem (prep.py), výběr zdrojů a detail
       prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {}, drafts: {} },
       prepSel: [],
-      prepSelJobs: [],
-      prepIntroOk: (() => { try { return localStorage.getItem('hb_prep_intro_ok') === '1'; } catch (e) { return false; } })(),          // vybrané jednotlivé úlohy (2.16.0-dev.11): bonusy, díly seriálu …
+      prepSelJobs: [],          // vybrané jednotlivé úlohy (2.16.0-dev.11): bonusy, díly seriálu …
+      prepIntroOk: (() => { try { return localStorage.getItem('hb_prep_intro_ok') === '1'; } catch (e) { return false; } })(),   // úvod Přípravy do „Rozumím“ (dev.12)
       prepPresetAll: {},        // řádky, kde výběr presetu ukazuje všechny presety („Další presety…“)
       prepConfirm: '',
       prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '', q: '', sort: 'new' },
@@ -241,9 +254,10 @@ createApp({
       prepSortDir: 'desc',
       edDtsHot: false,               // 2.16.0-dev.8: najetí na Sloučit zvýrazní dvojice DTS-HD MA + jádro
       prepHelpOpen: false,
+      prepSearchOpen: false,         // hledání v Nových úlohách pod ikonou lupy (2.16.0-dev.13)
+      prepSortOpen: false,           // nabídka Řadit v liště Nových úloh (2.16.0-dev.13)
       prepConfirmClean: false,
       prepConfirmRow: 0,
-      prepActW: 0,                 // šířka tlačítek ve sloupci akcí Nových úloh (2.16.0-dev.9, prepMeasureAct)
       setDraft: {},                // rozepsané hodnoty polí s okamžitým uložením (2.16.0-dev.9, setDraftVal)
       prepTableResetArmed: false,  // Nastavení → tabulka „Který preset kdy“: Obnovit výchozí (dvojí potvrzení)
       prepTableRes: PREP_TABLE_RES,
@@ -276,6 +290,7 @@ createApp({
       searchQuery: '',
       queueFiltersExpanded: false,
       moreFiltersOpen: false,        // Dokončené / Hledání: výběry Preset / Worker / Verze a štítky filtrů
+      historySearchOpen: false,      // Dokončené: hledání a filtry pod ikonou lupy jako ve Frontě (2.16.0-dev.13)
       moreActionsOpen: false,        // nabídka ⋯ v liště (duplicity, mazání historie)
       mobileMoreOpen: false,         // mobil: nabídka „Více“ ve spodní liště
       tipsSeen: [],                  // jednorázové tipy, které uživatel už zavřel (ui_pref tips_seen)
@@ -283,6 +298,7 @@ createApp({
       queuePerPagePref: 50,          // Fronta: úloh na stránku při zapnutém stránkování (ui_pref queue_per_page)
       searchInQueue: true,
       searchInCompleted: false,
+      searchInPrep: true,            // globální hledání: i Příprava (2.16.0-dev.13)
       highlightedWorker: '',
       _highlightWorkerTimer: null,
       settingsSnapshot: null,
@@ -380,6 +396,7 @@ createApp({
       confirmingClearLogs: false,
       logsAutoScroll: true,
       logsSearchQuery: '',
+      logsSearchOpen: false,         // Živé logy: hledání pod ikonou lupy (2.16.0-dev.13)
       logsOnlyErrors: false,
       logsHideProgress: false,
       moveButtons: [
@@ -658,8 +675,9 @@ createApp({
 
       return [
         [
-          { id: 'queue', label: this.t('tab_queue'), icon: 'list', badgeText: qLen > 0 ? String(qLen) : '', badgeCls: 'bg-sky-600 text-white' },
+          // pořadí práce (2.16.0-dev.13, autor 11. 12.): Příprava → Fronta → Dokončené
           { id: 'prep', label: this.t('tab_prep'), icon: 'film', badgeText: this.prepActiveCount > 0 ? String(this.prepActiveCount) : '', badgeCls: 'bg-sky-600 text-white hb-sync-pulse', beta: true },
+          { id: 'queue', label: this.t('tab_queue'), icon: 'list', badgeText: qLen > 0 ? String(qLen) : '', badgeCls: 'bg-sky-600 text-white' },
           { id: 'history', label: this.t('tab_history'), icon: 'clock', badgeText: compLen > 0 ? String(compLen) : '', badgeCls: 'bg-slate-700 text-slate-200' }
         ],
         [
@@ -812,23 +830,6 @@ createApp({
     prepSortOpts() {
       return ['added', 'name', 'year', 'size', 'res', 'preset', 'out', 'state'].map(k => ({ k, label: this.t('prep_sortk_' + k) }));
     },
-    // Sloupec akcí Nových úloh (2.16.0-dev.9): všechna tlačítka, která se tam můžou objevit (i potvrzení Odebrat a počet
-    // úloh se dvěma číslicemi) – nejširší v jazyce webu určí šířku všech, takže se sloupec při změně stavů nehne
-    prepActRuler() {
-      return [
-        { k: 'q', ico: 'plus', label: this.t('prep_act_queue') },
-        { k: 'qn', ico: 'plus', label: this.t('prep_act_queue_n', 88) },
-        { k: 'e', ico: 'pencil', label: this.t('prep_act_edit') },
-        { k: 'j', ico: 'chevron-right', label: this.t('prep_act_jobs') },
-        { k: 'iq', ico: 'list', label: this.t('prep_act_in_queue') },
-        { k: 'ag', ico: 'copy', label: this.t('prep_act_again') },
-        { k: 'rm', ico: 'x', label: this.t('prep_act_remove') },
-        { k: 'rmc', ico: 'x', label: this.t('prep_act_remove_confirm') },
-        { k: 'rs', ico: 'refresh', label: this.t('prep_rescan_btn') },
-        { k: 'ep', ico: 'chevron-right', label: this.t('prep_series_episodes') }
-      ];
-    },
-    prepActStyle() { return this.prepActW ? { '--prep-act-w': this.prepActW + 'px' } : {}; },
     // Nastavení → Nové úlohy → tabulka „Který preset kdy“ a hranice roků (2.16.0-dev.9); Manager posílá celou tabulku
     prepTable() {
       const d = ((this.state && this.state.settings) || {}).prep_preset_table || {};
@@ -1157,16 +1158,48 @@ createApp({
     },
     isMobileSettings() { return this.windowWidth < 768; },   // stejná hranice jako spodní lišta (md)
     mobileBottomItems() {
+      // 2.16.0-dev.13 (autor 11. 12.): dole jako na počítači Příprava → Fronta → Dokončené, pak Workery; Monitoring v nabídce Více
       const all = this.navTabGroups.flat();
-      return ['queue', 'history', 'workers', 'monitoring'].map(id => all.find(x => x.id === id)).filter(Boolean);
+      return ['prep', 'queue', 'history', 'workers'].map(id => all.find(x => x.id === id)).filter(Boolean);
     },
     mobileMoreItems() {
       const all = this.navTabGroups.flat();
       return [{ id: 'search', label: this.t('mobile_search_lbl'), icon: 'search', badgeText: '', badgeCls: '' }]
-        .concat(['prep', 'logs', 'settings'].map(id => all.find(x => x.id === id)).filter(Boolean));
+        .concat(['monitoring', 'logs', 'settings'].map(id => all.find(x => x.id === id)).filter(Boolean));
     },
     isSearchPanelOpen() {
-      return this.activeTab === 'search' || this.activeTab === 'history' || this.queueFiltersExpanded;
+      // 2.16.0-dev.13: v Dokončených jako ve Frontě – pod ikonou lupy; s hledaným textem nebo filtrem zůstane otevřené
+      if (this.activeTab === 'history') return this.historySearchOpen || this.historyFilterCount > 0;
+      return this.activeTab === 'search' || this.queueFiltersExpanded;
+    },
+    historyFilterCount() { return ((this.searchQuery || '').trim() ? 1 : 0) + this.moreFiltersCount; },
+    // plovoucí lišta výběru (2.16.0-dev.13): jedna pro Frontu, Hledání, Dokončené i Nové úlohy
+    selDockTab() {
+      if ((this.activeTab === 'queue' || this.activeTab === 'search') && this.selectedIds.length) return 'queue';
+      if (this.activeTab === 'history' && this.selectedHistoryIds.length) return 'history';
+      if (this.activeTab === 'prep' && this.prepSelAny) return 'prep';
+      return '';
+    },
+    selDockCountText() {
+      if (this.selDockTab === 'queue') return this.t('bulk_selected_lbl') + ' ' + this.selectedIds.length;
+      if (this.selDockTab === 'history') return this.t('bulk_selected_lbl') + ' ' + this.selectedHistoryIds.length;
+      if (this.selDockTab === 'prep') return (this.prepSel.length ? this.t('prep_sel_count', this.prepSel.length) + ' · ' : '') + this.t('prep_sel_jobs_n', this.prepSelJobIds.length);
+      return '';
+    },
+    prepSearchShown() { return this.prepSearchOpen || !!(this.prepQ || '').trim(); },
+    // Globální hledání 🔍 (2.16.0-dev.13): i zdroje v Přípravě – stejná slova jako v hledání Přípravy (název, rok, soubor,
+    // výstup úlohy, bez diakritiky); bez hledaného textu nic (seznam Přípravy má vlastní záložku)
+    searchPrepItems() {
+      if (this.activeTab !== 'search' || !this.searchInPrep) return [];
+      const q = this.prepNorm(this.searchQuery);
+      const w = q ? q.split(/\s+/).filter(Boolean) : [];
+      if (!w.length) return [];
+      return (this.prep.items || []).filter(r => { const h = this.prepHay(r); return w.every(x => h.includes(x)); });
+    },
+    logsSearchShown() { return this.logsSearchOpen || !!(this.logsSearchQuery || '').trim(); },
+    prepSortLabel() {
+      const o = this.prepSortOpts.find(x => x.k === this.prepSortKey);
+      return (o ? o.label : this.prepSortKey) + ' ' + (this.prepSortDir === 'asc' ? '↑' : '↓');
     },
     searchableJobsPool() {
       const out = [];
@@ -2182,9 +2215,6 @@ createApp({
       const n = this.normalizeWorkerName(nv);
       if (n !== nv) this.addWorkerModal.workerName = n;
     },
-    // šířka tlačítek akcí Nových úloh (2.16.0-dev.9): po otevření záložky a po změně jazyka znovu změřit
-    activeTab(nv) { if (nv === 'prep') this.prepMeasureActSoon(); },
-    uiLang() { if (this.activeTab === 'prep') this.prepMeasureActSoon(); },
     canDragReorder(val) {
       if (this.sortableInstance) {
         this.sortableInstance.option('disabled', !val);
@@ -2634,6 +2664,7 @@ createApp({
         if (this.delWorkerModal?.open) { ev.preventDefault(); this.delWorkerModal.open = false; return; }
         if (this.inspectModal?.open) { ev.preventDefault(); this.inspectModal.open = false; return; }
         if (this.moreActionsOpen) { ev.preventDefault(); this.closeMoreActions(); return; }
+        if (this.prepSortOpen) { ev.preventDefault(); this.prepSortOpen = false; return; }
         if (this.mobileMoreOpen) { ev.preventDefault(); this.mobileMoreOpen = false; return; }
         if (this.isSearchPanelOpen && ae === this.$refs.unifiedSearchInput) {
           if ((this.searchQuery || '').trim()) {
@@ -3922,6 +3953,33 @@ createApp({
       this.clusterAction(act);
     },
     closeMoreActions() { this.moreActionsOpen = false; this.confirmingMenuAction = ''; },
+    toggleHistorySearch() {
+      // Dokončené (2.16.0-dev.13): hledání a filtry pod ikonou lupy; s hledaným textem nebo filtrem se nezavře
+      if (this.historySearchOpen && this.historyFilterCount > 0) { this.focusUnifiedSearch(); return; }
+      this.historySearchOpen = !this.historySearchOpen;
+      if (this.historySearchOpen) this.focusUnifiedSearch();
+    },
+    selDockClear() {
+      if (this.selDockTab === 'queue') { this.selectedIds = []; this.confirmingBulkAction = ''; }
+      else if (this.selDockTab === 'history') { this.selectedHistoryIds = []; this.confirmingHistoryDelSel = false; }
+      else if (this.selDockTab === 'prep') this.prepSelClear();
+    },
+    prepToggleSearch() {
+      // Nové úlohy (2.16.0-dev.13): hledání pod ikonou lupy; s textem zůstane otevřené (klik ho jen zaměří)
+      if (this.prepSearchShown && (this.prepQ || '').trim()) { this.$nextTick(() => this.$refs.prepSearchInput?.focus()); return; }
+      this.prepSearchOpen = !this.prepSearchOpen;
+      if (this.prepSearchOpen) this.$nextTick(() => this.$refs.prepSearchInput?.focus());
+    },
+    logsToggleSearch() {
+      if (this.logsSearchShown && (this.logsSearchQuery || '').trim()) { this.$nextTick(() => this.$refs.logsSearchInput?.focus()); return; }
+      this.logsSearchOpen = !this.logsSearchOpen;
+      if (this.logsSearchOpen) this.$nextTick(() => this.$refs.logsSearchInput?.focus());
+    },
+    prepSortPick(k) {
+      // nabídka Řadit: jiný klíč = jeho výchozí směr, znovu stejný klíč = opačný směr (jako klik na záhlaví)
+      this.prepSortBy(k, k !== this.prepSortKey);
+      this.prepSortOpen = false;
+    },
     onQueuePerPageChange() { this.queuePage = 1; this.queuePerPagePref = this.perPage; this.saveUiPref('queue_per_page', this.perPage); },
     onHistoryPerPageChange() { this.historyPage = 1; this.saveUiPref('history_per_page', this.historyPerPage); },
     toggleStatusFilter(st) { this.filterStatus = (this.filterStatus === st) ? 'ALL' : st; this.queuePage = 1; },
@@ -4426,6 +4484,12 @@ createApp({
       const parts = [f.title, f.year, f.show, f.ep_label, r.name, r.rel, ...(r.jobs || []).map(j => j.out)];
       return this.prepNorm(parts.filter(x => x != null && x !== '').join(' '));
     },
+    searchOpenPrep() {
+      // z globálního hledání do Přípravy se stejným hledaným textem
+      this.prepQ = (this.searchQuery || '').trim();
+      this.prepSearchOpen = !!this.prepQ;
+      this.switchTab('prep');
+    },
     prepResetFilters() {
       this.prepQ = '';
       this.prepSetFilter('all');
@@ -4883,19 +4947,35 @@ createApp({
       });
     },
     prepRowDim(row) { return ['done', 'missing'].includes((row.state || {}).k); },
-    prepMeasureAct() {
-      // nejširší tlačítko z pravítka (skryté, stejné třídy jako ve sloupci) → --prep-act-w na záložce Nové úlohy
-      const box = document.querySelector('[data-prep-act-ruler]');
-      if (!box) return;
-      let w = 0;
-      for (const el of box.children) w = Math.max(w, el.getBoundingClientRect().width);
-      if (w > 0) this.prepActW = Math.ceil(w);
+    // Strom Nových úloh (2.16.0-dev.13, bod 8.45): třídy buňky Film – díl seriálu jako větev pod hlavičkou série
+    // (poslední díl └), rozbalený zdroj s víc úlohami vede čáru dolů k úlohám
+    prepTreeCls(e, ri, row) {
+      const open = (row.jobs || []).length > 1 && this.prepJobsOpen(row) && this.prepState(row).k !== 'queued';
+      if (e.type !== 'series') return open ? 'hb-tree-open' : '';
+      return ['hb-tree-cell', ri === e.rows.length - 1 ? 'is-last' : ''];
     },
-    prepMeasureActSoon() {
-      this.$nextTick(() => {
-        this.prepMeasureAct();
-        if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => this.prepMeasureAct()).catch(() => {});
-      });
+    prepTreeJobCls(e, ri, ji, row) {
+      const last = ji === (row.jobs || []).length - 1;
+      if (e.type !== 'series') return ['hb-tree-cell', last ? 'is-last' : ''];
+      // úlohy dílu seriálu: druhá úroveň; čára série vede dál, pokud pod dílem jsou další díly
+      return ['hb-tree-cell', 'hb-tree-l2', last ? 'is-last' : '', ri < e.rows.length - 1 ? 'hb-tree-through' : ''];
+    },
+    // Prokládání v seznamu (2.16.0-dev.13): úloha prokládání odstraní (filtr), nebo ho nechává; u úlohy z doby před dev.13
+    // a u zdroje s víc úlohami jen „Prokládaný“ jako dřív
+    prepDeintChip(row, j) {
+      const m = this.prepMain(row) || {};
+      const inter = Boolean(m.interlaced || (j && j.interlaced));
+      if (j && j.deint) {
+        const f = { decomb: 'Decomb', yadif: 'Yadif', bwdif: 'Bwdif' }[j.deint] || j.deint;
+        return { label: this.t('prep_deint_on'), cls: 'hb-chip-sky', tip: this.t('prep_deint_on_tip', f) };
+      }
+      if (j && j.deint === '' && inter) return { label: this.t('prep_deint_off'), cls: 'hb-chip-amber', tip: this.t('prep_deint_off_tip') };
+      if (inter) return { label: this.t('prep_warn_interlaced'), cls: 'hb-chip-amber', tip: this.t('prep_warn_interlaced_tip') };
+      return null;
+    },
+    prepQueueRowLabel(row) {
+      const n = (row.jobs || []).filter(j => j.k === 'ready').length;
+      return (row.jobs || []).length > 1 ? this.t('prep_act_queue_n', n) : this.t('prep_act_queue');
     },
     prepTableMissing(key) {
       // preset v buňce tabulky, který už v seznamu presetů není (smazaný, nebo vestavěný z jiné verze HandBrake)
@@ -5018,15 +5098,18 @@ createApp({
       if (d) this.toast(this.t(whole ? 'toast_prep_series_show' : 'toast_prep_series_season', d.applied || 0), 'success');
       this.prepFetch(true);
     },
-    async prepBulk(action, value) {
+    async prepBulk(action, value, scope) {
       // hromadné úpravy vybraných řádků (preset, RF, pravidla stop znovu, verze 1080p, název podle šablony); preset, RF
-      // a pravidla stop jdou na vybrané úlohy (zaškrtnutý zdroj = všechny jeho úlohy, 2.16.0-dev.11)
+      // a pravidla stop jdou na vybrané úlohy (zaškrtnutý zdroj = všechny jeho úlohy, 2.16.0-dev.11).
+      // scope (2.16.0-dev.13): { ids, drafts } – stejné akce z detailu jednoho zdroje bez výběru v tabulce
       const onJobs = ['preset', 'rf', 'rules', 'reviewed'].includes(action);
-      if ((onJobs ? !this.prepSelJobIds.length : !this.prepSel.length) || this.prepBulkBusy) return;
+      const ids = scope ? scope.ids : this.prepSel;
+      const drafts = scope ? scope.drafts : this.prepSelJobIds;
+      if ((onJobs ? !drafts.length : !ids.length) || this.prepBulkBusy) return;
       this.prepBulkBusy = action;
       try {
-        const body = onJobs ? { action, draft_ids: this.prepSelJobIds.slice(), value: value == null ? null : value }
-          : { action, ids: this.prepSel.slice(), value: value == null ? null : value };
+        const body = onJobs ? { action, draft_ids: drafts.slice(), value: value == null ? null : value }
+          : { action, ids: ids.slice(), value: value == null ? null : value };
         const d = await this.prepPost('/api/v2/prep/bulk', body);
         if (d) {
           const sk = (d.skipped || []).length;
@@ -5123,15 +5206,24 @@ createApp({
         if (!d && this.prepDetail.src) this.prepDetail.src = { ...this.prepDetail.src };
       });
     },
-    prepBulkPreset(ev) {
+    prepBulkPreset(ev, scope) {
       const v = ev && ev.target ? ev.target.value : '';
       if (ev && ev.target) ev.target.value = '';
-      if (v) this.prepBulk('preset', v);
+      if (v) this.prepBulk('preset', v, scope);
     },
-    prepBulkRf(ev) {
+    prepBulkRf(ev, scope) {
       const v = ev && ev.target ? ev.target.value : '';
       if (ev && ev.target) ev.target.value = '';
-      if (v !== '') this.prepBulk('rf', Number(v));
+      if (v !== '') this.prepBulk('rf', Number(v), scope);
+    },
+    // Detail zdroje (2.16.0-dev.13, bod 8.45): stejné akce jako lišta výběru – na tento zdroj a všechny jeho úlohy
+    prepDetailScope(src) { return { ids: src ? [src.id] : [], drafts: ((src && src.jobs) || []).map(j => j.draft) }; },
+    prepDetailQueue(src) { this.prepQueueDrafts(((src && src.jobs) || []).filter(j => j.k === 'ready').map(j => j.draft)); },
+    prepDetailRemove(src) {
+      if (!src) return;
+      if (this.prepConfirmRow !== src.id) { this.prepRemoveOne(src); return; }
+      this.prepRemoveOne(src);
+      this.prepDetail.open = false;
     },
     prepSeriesPresetChange(g, ev, whole) {
       const v = ev && ev.target ? ev.target.value : '';
@@ -6368,6 +6460,7 @@ createApp({
       if (t === 'search') {
         this.searchInQueue = true;
         this.searchInCompleted = true;
+        if (!this.prep.loaded) this.prepFetch(true);
         this.resetFilterPages();
         if (this.historyList.length === 0) {
           this.fetchHistory().then(() => this.$nextTick(() => this.pruneUnavailableFilters()));
@@ -7554,7 +7647,8 @@ createApp({
       const wPx = Math.max(hPx, Math.round(hPx * vw / vh));
       const name = HB_ENC_DEVICE_LABELS[v] || (v === 'arm' ? 'Arm' : String(vendor || ''));
       const vb = [b.x - pad, b.y - pad, vw, vh].map(n => +n.toFixed(2)).join(' ');
-      return `<svg role="img" aria-label="${name}" style="height:${hPx}px;width:${wPx}px" fill="none" stroke="currentColor" stroke-width="2" viewBox="${vb}">${SVG_ICONS[k]}</svg>`;
+      // <title> v SVG (2.16.0-dev.13): popisek ukáže i najetí přímo na logo (u NVIDIA se dřív neukazoval, bod 8.45)
+      return `<svg role="img" aria-label="${name}" style="height:${hPx}px;width:${wPx}px" fill="none" stroke="currentColor" stroke-width="2" viewBox="${vb}"><title>${name}</title>${SVG_ICONS[k]}</svg>`;
     },
     // Logo je nápis (Intel, AMD, Arm) → štítek ukáže jen logo; u značky (NVIDIA) zůstane i název
     brandIsWordmark(vendor) {
