@@ -154,6 +154,8 @@ Core UI Architecture:
     /* 2.16.0-dev.14 (R14): značka původu doplňku HB Clusteru nebo stopy – ⚙ Nastavení (tlumeně), preset (fialově), ručně (modře) */
     .hb-orig { display: inline-flex; align-items: center; gap: 0.2rem; height: 1.125rem; padding: 0 0.4rem 0 0.3rem; border-radius: 999px; border: 1px solid; font-size: 0.625rem; font-weight: 700; line-height: 1; white-space: nowrap; cursor: help; vertical-align: middle; }
     .hb-orig .ico-box { width: 0.75rem; height: 0.75rem; }
+    /* Souhrn „Co vznikne“: štítky stop a doplňků se na úzkém displeji zalomí místo přetečení do strany */
+    [data-ed-summary] .hb-sum-row .hb-chip { height: auto; min-height: 1.75em; white-space: normal; max-width: 100%; padding-top: 0.125rem; padding-bottom: 0.125rem; }
     .hb-orig-settings { background: #0b1220; border-color: #334155; color: #94a3b8; }
     .hb-orig-preset { background: rgba(76, 29, 149, 0.35); border-color: #6d28d9; color: #c4b5fd; }
     .hb-orig-manual { background: rgba(8, 47, 73, 0.6); border-color: #0284c7; color: #7dd3fc; }
@@ -346,6 +348,9 @@ Core UI Architecture:
        Dvě třídy (.hb-card.hb-ed), protože Tailwind se načítá až za těmito styly a jeho .text-xs by jinak vyhrál. */
     .hb-card.hb-ed { font-size: clamp(12px, calc(5.6px + 0.45vw), 15.5px); line-height: 1.45; }
     .hb-ed .hb-field { font-size: 1em; }
+    /* 2.16.0-dev.14: pole v tabulkách stop stejně vysoká – výběr s písmem JetBrains Mono (vzorkování, datový tok) byl o 2 px
+       vyšší než ostatní, takže řádek převáděné stopy (záložní AC3) byl vyšší než řádky passthru */
+    .hb-ed td select.hb-field, .hb-ed td input.hb-field { height: 2.5em; }
     .hb-ed .text-xs { font-size: 1em; line-height: 1.45; }
     .hb-ed .text-\[11px\] { font-size: 0.917em; line-height: 1.4; }
     .hb-ed .text-\[10px\] { font-size: 0.834em; line-height: 1.35; }

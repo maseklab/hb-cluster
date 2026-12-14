@@ -452,9 +452,12 @@ def result(worker: str, tid: int, ok: bool, data: dict = None, error: str = "", 
         if not ok or not isinstance(data, dict):
             err = str(error or "?")
             if err == "no_access" and not returned:
-                # worker nedosáhl na zdroj v Inputs (např. špatná cesta Inputs) – do logu jedna věta za worker,
-                # ne za každou úlohu; po NOACC_LIMIT neúspěších po sobě servisní úlohy na chvíli nedostane (P31)
+                # worker nedosáhl na zdroj v Inputs (např. špatná cesta Inputs) – do logu první neúspěch s důvodem
+                # a pak jedna věta o pauze, ne řádek za každou úlohu; po NOACC_LIMIT neúspěších po sobě servisní
+                # úlohy na chvíli nedostane (P31)
                 _noacc[worker] = _noacc.get(worker, 0) + 1
+                if _noacc[worker] == 1:
+                    mc.append_manager_log(mc.T("svc_log_failed", worker, _label(t), err[:200]))
                 if _noacc[worker] >= NOACC_LIMIT and _blocked.get(worker, 0) <= time.monotonic():
                     _blocked[worker] = time.monotonic() + NOACC_BLOCK_S
                     mc.append_manager_log(mc.T("svc_log_noaccess", worker, int(NOACC_BLOCK_S // 60)))

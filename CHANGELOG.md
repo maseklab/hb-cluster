@@ -72,7 +72,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Stereo sources** get a stereo AC3 at a stereo bitrate; before, the preset's 5.1 at 448 kb/s was shown and the result was stereo at 448 kb/s.
 - **Audio order "highest quality first"** puts Blu-ray LPCM, PCM, 24-bit FLAC and ALAC with the lossless tracks; before, Blu-ray LPCM ended up after AC3.
 - **Pre-Mux of an ISO** whose main playlist contains a very small clip (for example a one-second clip of 30 kB) no longer gives up and reads the ISO directly: the clips are checked by their exact size, a missing clip is extracted again, the 7-Zip result is logged and the progress follows 7-Zip instead of jumping to 99.5 %.
-- **Prepare scans on Windows workers** whose Inputs is the root of a network share (`\\server\share`) no longer fail with "no access"; a worker that cannot reach the sources gets no scans for 10 minutes, its card says why and the log has one line.
+- **Prepare scans on Windows workers** whose Inputs is the root of a network share (`\\server\share`) no longer fail with "no access"; a worker that cannot reach the sources gets no scans for 10 minutes, its card says why and the log shows the reason once instead of a line per scan.
 - **Live logs:** deleting the log of one worker can no longer freeze the whole Manager log when the log file cannot be written (for example a full disk).
 
 ## [2.15.0] - 2026-12-07
