@@ -142,10 +142,11 @@ def _safe_text(s, n) -> str:
 
 
 def safe_out_name(name: str) -> str:
-    """Název výstupního souboru bez přípony: bez znaků, které Windows ani NAS nepřijmou."""
+    """Název výstupního souboru bez přípony: bez znaků, které Windows ani NAS nepřijmou, ne rezervovaný název
+    Windows (S7, 2.16.0-dev.16: „CON“ → „CON_“)."""
     n = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", str(name or ""))
     n = re.sub(r"\s+", " ", n).strip().strip(".")
-    return n[:OUT_NAME_MAX] or "output"
+    return pr.fix_win_reserved(n[:OUT_NAME_MAX]) or "output"
 
 
 def _hb_lists() -> dict:
@@ -356,7 +357,11 @@ def import_presets(raw: bytes, replace: bool = False) -> dict:
         return {"ok": False, "error": "hb_missing"}
     skipped, custom = [], []
     for folder, p in items:
-        if int(p.get("Type", 1) or 0) == 0:
+        try:
+            p_type = int(p.get("Type", 1) or 0)
+        except (TypeError, ValueError):                  # S7 (AUD-4.4): nečíselný typ = vlastní preset
+            p_type = 1
+        if p_type == 0:
             skipped.append({"name": p.get("PresetName"), "why": "builtin"})
             continue
         custom.append((folder, p))
@@ -377,7 +382,11 @@ def import_presets(raw: bytes, replace: bool = False) -> dict:
             if p.get("PresetName") not in listed:
                 errors.append({"name": name, "why": "hb_rejected", "detail": err_txt[:300]})
                 continue
-            data = copy.deepcopy(upgraded.get(p.get("PresetName")) or p)
+            up = upgraded.get(p.get("PresetName"))
+            if isinstance(up, str):                        # starší preset se nepodařilo převést (S7, AUD-4.2)
+                errors.append({"name": name, "why": up})
+                continue
+            data = copy.deepcopy(up or p)
             if name in hbc and _same_as_hbc(data, hbc[name]["data"]):
                 skipped.append({"name": name, "why": "hbc"})      # vlastní preset HB Clusteru vrácený z HandBrake
                 continue
@@ -452,8 +461,12 @@ def save_preset(name: str, task: dict, base_key: str = "", replace_key: str = ""
     db = SessionLocal()
     try:
         row = None
-        if replace_key.startswith("user:"):
-            row = db.query(models.Preset).filter(models.Preset.id == int(replace_key.split(":", 1)[1])).first()
+        if str(replace_key or "").startswith("user:"):
+            try:
+                rid = int(replace_key.split(":", 1)[1])
+            except ValueError:                           # S7 (AUD-4.4): neplatný klíč → chyba 400, ne 500
+                return {"ok": False, "error": "not_found"}
+            row = db.query(models.Preset).filter(models.Preset.id == rid).first()
         if row is None:
             if _name_taken(db, nm):
                 return {"ok": False, "error": "name_exists"}
@@ -523,8 +536,41 @@ def delete_preset(key: str) -> dict:
     if tbl2 != tbl:
         mc.AppState.prep_preset_table = tbl2
         changed = True
+    # S7 (2.16.0-dev.16, AUD-4.3): i ostatní odkazy – preset bonusů, presety seriálů a sérií, oblíbené, Preset dílů
+    # u disku a rozpracované úlohy (ty dostanou „bez presetu“ a čekají na výběr). Dřív odkaz zůstal: editor ukazoval
+    # prázdný výběr, kontrola úlohu pustila a pravidla tiše použila jiný preset.
+    if getattr(mc.AppState, "prep_bonus_preset", "") == key:
+        mc.AppState.prep_bonus_preset = "digital"
+        changed = True
+    sp = dict(getattr(mc.AppState, "prep_series_presets", {}) or {})
+    sp2 = {k: {sk: pk for sk, pk in (v or {}).items() if pk != key} for k, v in sp.items()}
+    sp2 = {k: v for k, v in sp2.items() if v}
+    if sp2 != sp:
+        mc.AppState.prep_series_presets = sp2
+        changed = True
+    favs = dict(getattr(mc.AppState, "prep_preset_favs", {}) or {})
+    if key in favs:
+        favs.pop(key, None)
+        mc.AppState.prep_preset_favs = favs
+        changed = True
     if changed:
         mc.save_manager_config()
+    n_refs = 0
+    with _tx() as db:
+        n_refs += db.query(models.PrepItem).filter(models.PrepItem.status == "draft", models.PrepItem.preset_key == key).update(
+            {models.PrepItem.preset_key: ""}, synchronize_session=False)
+        for src in db.query(models.PrepSource).filter(models.PrepSource.titles_sel.like('%' + key + '%')).all():
+            try:
+                sel = json.loads(src.titles_sel or "{}")
+            except ValueError:
+                continue
+            ser = sel.get("series") if isinstance(sel, dict) else None
+            if isinstance(ser, dict) and ser.get("preset") == key:
+                ser.pop("preset", None)
+                src.titles_sel = json.dumps(sel, ensure_ascii=False)
+                n_refs += 1
+    if n_refs:
+        prep.ENGINE.bump()
     return {"ok": True}
 
 
@@ -636,15 +682,17 @@ def default_preset_for(sti: dict, names) -> dict:
 def _int(v, d=0):
     try:
         return int(float(v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):     # S7 (AUD-4.7): „1e309“ / nekonečno → výchozí hodnota, ne 500
         return d
 
 
 def _num(v, d=0.0):
     try:
         f = float(v)
+        if f != f or f in (float("inf"), float("-inf")):
+            return d
         return int(f) if f.is_integer() else f
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return d
 
 
@@ -656,6 +704,15 @@ def _short(o, field="ShortName"):
     if isinstance(o, dict):
         return str(o.get(field) or o.get("Key") or o.get("ShortName") or "")
     return str(o or "")
+
+
+def _clamp_crop_pair(a: int, b: int, limit: int) -> tuple:
+    """Ořez dvou protilehlých stran tak, aby dohromady nepřesáhly limit (zbytek obrazu aspoň 32 px)."""
+    a, b, limit = max(0, int(a)), max(0, int(b)), max(0, int(limit))
+    if a + b <= limit:
+        return a, b
+    a = min(a, limit)
+    return a, max(0, min(b, limit - a))
 
 
 def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt_root: str = "") -> dict:
@@ -703,6 +760,24 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
                  sti.get("LooseCropDimensions") if cm == jb.CROP_LOOSE else {}) or {}
         for k in ("Top", "Bottom", "Left", "Right"):
             t["Cropping"][k] = max(0, _int(src_c.get(k)))
+    # S7 (2.16.0-dev.16, AUD-4.7): ořez nejvýš tak, aby zůstalo aspoň 32 px obrazu (jako HandBrake), poměr pixelů
+    # (PAR) jen kladný a šířka zobrazení jako číslo – dřív nesmyslný ořez nebo PAR dal neplatný příkaz HandBrakeCLI
+    # nebo chybu 500 (nečíselná šířka zobrazení)
+    res_ = sti.get("Resolution") or {}
+    sw_, sh_ = _int(res_.get("Width")), _int(res_.get("Height"))
+    if _int(t.get("Rotation")) in (90, 270):
+        sw_, sh_ = sh_, sw_
+    cr_ = t["Cropping"]
+    if sh_ > 64:
+        cr_["Top"], cr_["Bottom"] = _clamp_crop_pair(cr_["Top"], cr_["Bottom"], sh_ - 32)
+    if sw_ > 64:
+        cr_["Left"], cr_["Right"] = _clamp_crop_pair(cr_["Left"], cr_["Right"], sw_ - 32)
+    for k in ("PixelAspectX", "PixelAspectY"):
+        if k in t:
+            t[k] = min(max(_int(t[k]), 1), 65535)
+    if "DisplayWidth" in t:
+        dw_ = _num(t.get("DisplayWidth"), 0)
+        t["DisplayWidth"] = max(0, min(int(dw_ or 0), 65535))
     pdo = t.get("Padding") or {}
     t["Padding"] = jb.padding_obj(pdo.get("Y"), pdo.get("Bottom"), pdo.get("X"), pdo.get("Right"), pdo.get("Color"),
                                   _int(pdo.get("Mode")))
@@ -3842,15 +3917,50 @@ def _read_job(job_id):
         db.close()
 
 
-def _job_base_item(payload: dict, rebuilt_item: dict = None) -> dict:
-    """Položka úlohy ve frontě; po volbě jiného presetu (rebuilt_item z job_rebuild, zatím neuložená) nastavení
-    z nového presetu – zdroj, titul a údaje o titulu zůstávají z úlohy."""
-    item = copy.deepcopy(payload or {})
-    if isinstance(rebuilt_item, dict) and isinstance(rebuilt_item.get("Task"), dict) and isinstance(item.get("Task"), dict):
-        item["Task"] = {**copy.deepcopy(rebuilt_item["Task"]), "Source": item["Task"].get("Source"),
-                        "Title": item["Task"].get("Title")}
-        item["SelectedPresetKey"] = rebuilt_item.get("SelectedPresetKey") or item.get("SelectedPresetKey")
+def _is_rebuilt(rebuilt_item) -> bool:
+    return isinstance(rebuilt_item, dict) and isinstance(rebuilt_item.get("Task"), dict)
+
+
+def _job_base_item(j, rebuilt: bool = False, preset_key: str = "", out_name=None) -> dict:
+    """Položka úlohy ve frontě; po volbě jiného presetu (job_rebuild, zatím neuložená) nastavení z nového presetu –
+    zdroj, titul a údaje o titulu zůstávají z úlohy.
+    S7 (2.16.0-dev.16, AUD-4.1): položku po změně presetu sestaví znovu Manager (stejně jako job_rebuild) – prohlížeč
+    posílá rebuilt_item jen jako znamení „preset se změnil“. Dřív se celá úloha z prohlížeče brala jako důvěryhodný
+    základ, takže šlo obejít seznam upravitelných polí i kontrolu cesty titulů ze souboru (libovolná cesta na workeru)."""
+    item = copy.deepcopy(j.hb_json_payload or {})
+    if rebuilt and preset_key and isinstance(item.get("Task"), dict):
+        rb, _meta = _rebuild_item(j, preset_key, out_name)
+        if rb is not None and isinstance(rb.get("Task"), dict):
+            item["Task"] = {**rb["Task"], "Source": item["Task"].get("Source"), "Title": item["Task"].get("Title")}
+            item["SelectedPresetKey"] = rb.get("SelectedPresetKey") or item.get("SelectedPresetKey")
     return item
+
+
+def _rebuild_item(j, preset_key: str, out_name=None):
+    """Úloha sestavená znovu z údajů o titulu ve frontě (SourceTitleInfo) a presetu. → (položka, meta) / (None, None)."""
+    item = copy.deepcopy(j.hb_json_payload or {})
+    preset, meta = get_preset(preset_key)
+    if preset is None:
+        return None, None
+    sti = item.get("SourceTitleInfo") or {}
+    old = item.get("Task") or {}
+    stem, _ = _out_name_of(item)
+    # ručně přepsaný název výstupu v okně editoru zůstane i po změně presetu (2.16.0-dev.15, AUD-4.6)
+    if out_name is not None and str(out_name).strip():
+        stem = safe_out_name(out_name)
+    cont = hc.container_from_fileformat(preset.get("FileFormat"))
+    old_dest = str(old.get("Destination") or "")
+    sep = "\\" if "\\" in old_dest else "/"
+    dest_dir = os.path.dirname(old_dest.replace("\\", "/")).replace("/", sep) if old_dest else ""
+    dest = (dest_dir + sep + stem + cont["ext"]) if dest_dir else os.path.join(mc.get_manager_outputs_dir(), stem + cont["ext"])
+    task = jb.build_task(sti, preset, source=old.get("Source") or "", destination=dest,
+                         encoder_lists=_encoder_lists_for(str(preset.get("VideoEncoder") or "")),
+                         interlace_auto=bool(getattr(mc.AppState, "prep_interlace_auto", False)), deint=deint_settings())
+    task["Title"], task["Angle"] = old.get("Title", task["Title"]), old.get("Angle", 1)
+    item["Task"] = task
+    item["SelectedPresetKey"] = meta["name"]
+    _set_preset_ref(item, preset_key, meta)
+    return item, meta
 
 
 def job_open(job_id: int, force: bool = False, assign_lock=None) -> dict:
@@ -3895,12 +4005,14 @@ def _check_token(job_id: int, token: str, copy_mode: bool = False) -> bool:
         return bool(lk and lk["token"] == token and lk["until"] >= time.time())
 
 
-def _copy_keep(token: str) -> dict:
+def _copy_keep(token: str, job_id=None) -> dict:
+    """Prodloužit kopii hotové úlohy v editoru. S7 (2.16.0-dev.16, AUD-4.5): jen platná (nevypršelá) kopie téže úlohy."""
     with _lock:
         s_ = _copy_sessions.get(str(token or ""))
-        if not s_:
+        now = time.time()
+        if not s_ or s_["until"] < now or (job_id is not None and s_["job"] != int(job_id)):
             return {"ok": False, "error": "lock_lost"}
-        s_["until"] = time.time() + LOCK_TTL_S
+        s_["until"] = now + LOCK_TTL_S
     return {"ok": True}
 
 
@@ -3980,16 +4092,19 @@ def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode:
                    rebuilt_item: dict = None, force: bool = False, addons: dict = None) -> dict:
     """Do fronty z kopie hotové úlohy: nová úloha s novým číslem (stejnou cestou jako import z GUI), původní úloha
     v Dokončených zůstane. Varování (stejný název, soubor už je v Outputs) projdou jen s force (druhé kliknutí)."""
-    if not _check_token(job_id, token, copy_mode=True):
-        return {"ok": False, "error": "lock_lost"}
     with _queue_lock:
+        # S7 (2.16.0-dev.16, AUD-4.5): token ověřit až pod zámkem a po zařazení ho tamtéž spotřebovat – dva souběžné
+        # požadavky dřív prošly kontrolou oba a ve frontě vznikla kopie dvakrát; druhý teď dostane „lock_lost“ (jako dřív
+        # požadavek po zařazení)
+        if not _check_token(job_id, token, copy_mode=True):
+            return {"ok": False, "error": "lock_lost"}
         j = _read_job(job_id)
         if j is None:
             return {"ok": False, "error": "not_found"}
         if j.status not in COPY_JOB_STATUSES:
             return {"ok": False, "error": "not_finished", "status": j.status}
-        rebuilt = isinstance(rebuilt_item, dict) and isinstance(rebuilt_item.get("Task"), dict)
-        item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item if rebuilt else None), task, out_name,
+        rebuilt = _is_rebuilt(rebuilt_item)
+        item = _apply_edits(_job_base_item(j, rebuilt, preset_key, out_name), task, out_name,
                             dts_mode, "", preset_key, addons)
         old_pk = _job_preset_key(copy.deepcopy(j.hb_json_payload or {}))
         if preset_key and (rebuilt or preset_key != old_pk):
@@ -4007,10 +4122,11 @@ def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode:
             jid = int(row[0]) if row else None
         finally:
             db.close()
+        if jid is not None:
+            with _lock:
+                _copy_sessions.pop(str(token or ""), None)
     if jid is None:
         return {"ok": False, "error": "import_failed"}
-    with _lock:
-        _copy_sessions.pop(str(token or ""), None)
     prep.invalidate_job_index()
     prep.ENGINE.bump()
     mc.append_manager_log(mc.T("api_job_copied_web", jid, j.id, j.original_filename))
@@ -4040,14 +4156,14 @@ def job_update(job_id: int, token: str, task: dict, out_name=None, dts_mode: str
     if not _check_token(job_id, token, copy_mode):
         return {"ok": False, "error": "lock_lost"}
     if copy_mode:
-        _copy_keep(token)
+        _copy_keep(token, job_id)
     else:
         job_keep(job_id, token)
     j = _read_job(job_id)
     if j is None or j.status not in (COPY_JOB_STATUSES if copy_mode else EDITABLE_JOB_STATUSES):
         return {"ok": False, "error": "not_finished" if copy_mode else "not_waiting"}
-    item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item), task, out_name, dts_mode, changed, preset_key,
-                        addons)
+    item = _apply_edits(_job_base_item(j, _is_rebuilt(rebuilt_item), preset_key, out_name), task, out_name, dts_mode,
+                        changed, preset_key, addons)
     return model(item, preset_key, "copy" if copy_mode else "job", j.id, token, _job_extra(j, item, preset_key, copy_mode))
 
 
@@ -4057,41 +4173,24 @@ def job_rebuild(job_id: int, token: str, preset_key: str, copy_mode: bool = Fals
     if not _check_token(job_id, token, copy_mode):
         return {"ok": False, "error": "lock_lost"}
     if copy_mode:
-        _copy_keep(token)
+        _copy_keep(token, job_id)
     else:
         job_keep(job_id, token)
     j = _read_job(job_id)
     if j is None or j.status not in (COPY_JOB_STATUSES if copy_mode else EDITABLE_JOB_STATUSES):
         return {"ok": False, "error": "not_finished" if copy_mode else "not_waiting"}
-    item = copy.deepcopy(j.hb_json_payload or {})
-    preset, meta = get_preset(preset_key)
-    if preset is None:
+    item, _meta = _rebuild_item(j, preset_key, out_name)
+    if item is None:
         return {"ok": False, "error": "preset_not_found"}
-    sti = item.get("SourceTitleInfo") or {}
-    old = item.get("Task") or {}
-    stem, _ = _out_name_of(item)
-    # ručně přepsaný název výstupu v okně editoru zůstane i po změně presetu (2.16.0-dev.15, AUD-4.6)
-    if out_name is not None and str(out_name).strip():
-        stem = safe_out_name(out_name)
-    cont = hc.container_from_fileformat(preset.get("FileFormat"))
-    old_dest = str(old.get("Destination") or "")
-    sep = "\\" if "\\" in old_dest else "/"
-    dest_dir = os.path.dirname(old_dest.replace("\\", "/")).replace("/", sep) if old_dest else ""
-    dest = (dest_dir + sep + stem + cont["ext"]) if dest_dir else os.path.join(mc.get_manager_outputs_dir(), stem + cont["ext"])
-    task = jb.build_task(sti, preset, source=old.get("Source") or "", destination=dest,
-                         encoder_lists=_encoder_lists_for(str(preset.get("VideoEncoder") or "")),
-                         interlace_auto=bool(getattr(mc.AppState, "prep_interlace_auto", False)), deint=deint_settings())
-    task["Title"], task["Angle"] = old.get("Title", task["Title"]), old.get("Angle", 1)
-    item["Task"] = task
-    item["SelectedPresetKey"] = meta["name"]
-    _set_preset_ref(item, preset_key, meta)
     return model(item, preset_key, "copy" if copy_mode else "job", j.id, token, _job_extra(j, item, preset_key, copy_mode))
 
 
 def job_save(job_id: int, token: str, task: dict, out_name=None, dts_mode: str = "", preset_key: str = "",
-             rebuilt_item: dict = None, addons: dict = None) -> dict:
+             rebuilt_item: dict = None, addons: dict = None, assign_lock=None) -> dict:
     """Uložit úpravu čekající úlohy: stejné číslo i místo ve frontě, přepočet údajů pro kartu úlohy.
-    Volat pod main.job_assignment_lock."""
+    S7 (2.16.0-dev.16, AUD-4.11): úloha se sestaví mimo zámek přidělení (main.job_assignment_lock) – sestavení může
+    spustit HandBrakeCLI (export vestavěného presetu, seznam kodérů) a dřív po tu dobu žádný worker nedostal úlohu;
+    pod zámkem se jen ověří stav a zapíše."""
     if not _check_token(job_id, token):
         return {"ok": False, "error": "lock_lost"}
     j = _read_job(job_id)
@@ -4099,8 +4198,8 @@ def job_save(job_id: int, token: str, task: dict, out_name=None, dts_mode: str =
         return {"ok": False, "error": "not_found"}
     if j.status not in EDITABLE_JOB_STATUSES:
         return {"ok": False, "error": "not_waiting", "status": j.status}
-    rebuilt = isinstance(rebuilt_item, dict) and isinstance(rebuilt_item.get("Task"), dict)
-    item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item if rebuilt else None), task, out_name, dts_mode,
+    rebuilt = _is_rebuilt(rebuilt_item)
+    item = _apply_edits(_job_base_item(j, rebuilt, preset_key, out_name), task, out_name, dts_mode,
                         "", preset_key, addons)
     old_pk = ((j.hb_json_payload or {}).get("HBCluster") or {}).get("preset_key") or \
         find_preset_by_name((j.hb_json_payload or {}).get("SelectedPresetKey") or "")
@@ -4108,6 +4207,14 @@ def job_save(job_id: int, token: str, task: dict, out_name=None, dts_mode: str =
         _set_preset_ref(item, preset_key, get_preset(preset_key)[1])
     new_hash = hashlib.md5(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
     dest = str(item["Task"].get("Destination") or "")
+    with (assign_lock if assign_lock is not None else nullcontext()):
+        if not _check_token(job_id, token):
+            return {"ok": False, "error": "lock_lost"}
+        return _job_save_write(j, job_id, item, new_hash, dest)
+
+
+def _job_save_write(j, job_id: int, item: dict, new_hash: str, dest: str) -> dict:
+    """Zápis upravené úlohy (pod zámkem přidělení): stav se ověří znovu v transakci."""
     with _tx() as db:
         j2 = db.query(models.Job).filter(models.Job.id == j.id).first()
         if j2 is None:

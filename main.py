@@ -147,15 +147,21 @@ def db_scope(commit: bool = False, immediate: Optional[bool] = None):
     try:
         yield db
         if commit:
-            for attempt in range(4):
-                try:
-                    db.commit()
-                    break
-                except OperationalError as oe:
-                    if _is_sqlite_lock_error(oe) and attempt < 3:
-                        time.sleep(0.05 * (2 ** attempt))
-                        continue
-                    raise
+            try:
+                db.commit()
+            except OperationalError as oe:
+                # S8 (2.16.0-dev.16, AUD-1.4): neúspěšný zápis nejde zopakovat – po chybě commitu SQLAlchemy vyžaduje
+                # rollback a změny sezení se tím zahodí (dřívější „4 pokusy“ skončily hned PendingRollbackError a HTTP
+                # 500). Zamčená databáze = čisté odvolání a 503 (worker i web to zkusí znovu), ne pád s 500.
+                # Zápisové sezení začíná BEGIN IMMEDIATE (zámek už při začátku, čekání až 30 s), takže je to vzácné.
+                if _is_sqlite_lock_error(oe):
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    mc.logger.warning(f"DB commit failed (database is locked): {oe}")
+                    raise HTTPException(status_code=503, detail="database_busy")
+                raise
     except HTTPException:
         try:
             db.rollback()
@@ -373,7 +379,10 @@ async def web_login_middleware(request: Request, call_next):
             except Exception:
                 pass
             request.state.is_worker_auth = True
-            request.state.worker_bound_name = WREG.bound_name_for(w_key) or w_name
+            # S2 (2.16.0-dev.16, AUD-1.3): bez schvalování platí jméno, pod kterým se worker právě ohlásil. Jméno svázané
+            # s klíčem z doby zapnutého schvalování (bound_name) by po přejmenování workeru blokovalo jeho politiku,
+            # pozastavení vlastních úloh z okna workeru i stahování přes relay (403) a servisní úlohy by šly pod staré jméno.
+            request.state.worker_bound_name = w_name
             if kind and len(w_key) >= 32:             # jen provoz workeru se skutečným klíčem (ne web, ne cizí pokusy)
                 try:
                     _note_worker_key(request.state.worker_bound_name, w_key, SEC.client_ip(request), w_ver)
@@ -389,6 +398,36 @@ async def web_login_middleware(request: Request, call_next):
         nxt = path + (("?" + request.url.query) if request.url.query else "")
         return RedirectResponse("/login?next=" + urllib.parse.quote(nxt, safe=""), status_code=302)
     return await call_next(request)
+
+
+# S2 (2.16.0-dev.16, AUD-1.2): se zapnutým schvalováním mluví ověřený worker jen za sebe. Middleware ověří klíč a jméno
+# v hlavičce, jméno v těle nebo v adrese požadavku (ping, jobs/next, hlášení úloh, relay) ale dřív nikdo nekontroloval –
+# schválený worker tak mohl poslat jméno jiného workeru (Linux worker dostal SMB heslo Windows workeru, vracel cizí
+# rozpracované úlohy do fronty, nahrál výsledek k cizí úloze). Bez schvalování se nic nekontroluje (beze změny, bez tokenů).
+_foreign_name_logged = OrderedDict()                 # (svázané jméno, cizí jméno) → čas posledního zápisu do logu
+_foreign_name_lock = threading.Lock()
+
+
+def _guard_worker_name(request: Request, *names) -> None:
+    """Jméno workeru z těla / adresy požadavku musí být jméno svázané s jeho klíčem (jen se zapnutým schvalováním)."""
+    if not (WREG.approval and getattr(request.state, "is_worker_auth", False)):
+        return
+    bound = str(getattr(request.state, "worker_bound_name", "") or "").strip()[:80]
+    for n in names:
+        n = str(n or "").strip()[:80]
+        if n and n != bound:
+            now = time.time()
+            k = (bound, n)
+            with _foreign_name_lock:
+                do_log = now - _foreign_name_logged.get(k, 0) > 600
+                if do_log:
+                    mc._lru_set(_foreign_name_logged, k, now, 200)
+            if do_log:
+                try:
+                    mc.append_manager_log(mc.T("sec_log_wk_foreign_name", bound or "?", n, request.url.path, SEC.client_ip(request)))
+                except Exception:
+                    pass
+            raise HTTPException(status_code=403, detail="worker_name_mismatch")
 
 
 def _set_session_cookie(resp, request: Request, token: str, remember: bool):
@@ -1086,7 +1125,8 @@ def inputs_sample_files(in_root: str, max_files: int = 12, max_dirs: int = 30, m
 
 
 @fastapi_app.post("/api/workers/handshake")
-def worker_storage_handshake(req: HandshakeRequest):
+def worker_storage_handshake(req: HandshakeRequest, request: Request):
+    _guard_worker_name(request, req.worker_name)
     in_root = mc.get_manager_inputs_dir()
     out_root = mc.get_manager_outputs_dir()
     w_safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", req.worker_name)
@@ -1135,7 +1175,9 @@ def worker_storage_handshake(req: HandshakeRequest):
 
     tok = req.token or (cur_tok["token"] if cur_tok else "")
     saw_wrk_out = False
-    for _ in range(3):
+    # S11 (2.16.0-dev.16): až 3 s (dřív 0,75 s) – Outputs Manageru může být síťová složka (NFS / SMB), která si obsah
+    # chvíli pamatuje; worker na odpověď čeká 8 s
+    for _ in range(12):
         try:
             if os.path.isfile(p_wrk_out):
                 with open(p_wrk_out, "r", encoding="utf-8") as f:
@@ -1455,6 +1497,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
 
 @fastapi_app.post("/api/workers/ping")
 def worker_ping(data: PingData, request: Request):
+    _guard_worker_name(request, data.worker_name)
     now_t = time.time()
     mc.active_workers[data.worker_name] = now_t
     _seen = client_ip_of(request)
@@ -1543,10 +1586,7 @@ def worker_ping(data: PingData, request: Request):
 
 @fastapi_app.get("/api/workers/{worker_name}/config")
 def get_worker_config(worker_name: str, request: Request):
-    if WREG.approval and getattr(request.state, "is_worker_auth", False):
-        bname = getattr(request.state, "worker_bound_name", "") or ""
-        if bname and bname != worker_name:
-            raise HTTPException(status_code=403, detail="worker_name_mismatch")
+    _guard_worker_name(request, worker_name)
     is_lin_w = mc.is_linux_worker(worker_name)
     with db_scope() as db:
         pol = mc.get_or_create_worker_policy(db, worker_name)
@@ -1589,7 +1629,10 @@ class WindowsPackageRequest(BaseModel):
     dl: str = ""
 
 
-WINDOWS_PACKAGE_TOOLS_WAIT_S = 150   # balíček Windows workeru s nástroji: nejdéle tak dlouho čekat na stažení Windows sady
+# Balíček Windows workeru s nástroji: nejdéle tak dlouho čekat na stažení Windows sady. S9 (2.16.0-dev.16, AUD-1.9):
+# web si sadu vyžádá předem (/api/v2/toolset/prepare) a balíček žádá až s hotovými nástroji – tady jen krátká pojistka
+# (dřív 150 s, proxy jako Cloudflare spojení po 100 s ukončí)
+WINDOWS_PACKAGE_TOOLS_WAIT_S = 20
 
 
 def _build_windows_package_response(
@@ -2429,9 +2472,9 @@ def api_v2_job_edit_update(job_id: int, data: EdTaskData):
 
 @fastapi_app.post("/api/v2/jobs/{job_id}/edit/save")
 def api_v2_job_edit_save(job_id: int, data: EdTaskData):
-    with job_assignment_lock:
-        res = je.job_save(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
-                          data.preset_key or "", data.rebuilt_item, addons=data.addons)
+    # S7 (2.16.0-dev.16, AUD-4.11): zámek přidělení drží job_save jen na ověření stavu a zápis (sestavení úlohy mimo něj)
+    res = je.job_save(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                      data.preset_key or "", data.rebuilt_item, addons=data.addons, assign_lock=job_assignment_lock)
     return res if res.get("ok") else JSONResponse(res, status_code=409)
 
 
@@ -2468,7 +2511,7 @@ def api_v2_job_copy_queue(job_id: int, data: EdTaskData):
 
 @fastapi_app.post("/api/v2/jobs/{job_id}/copy/keep")
 def api_v2_job_copy_keep(job_id: int, data: EdTaskData):
-    return je._copy_keep(data.token or "")
+    return je._copy_keep(data.token or "", job_id)
 
 
 @fastapi_app.post("/api/v2/jobs/{job_id}/copy/close")
@@ -2507,6 +2550,7 @@ def _verify_relay_source_owner(job, request: Request, worker_name: str):
 
 @fastapi_app.get("/api/jobs/{job_id}/relay_source_info")
 def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
+    _guard_worker_name(request, worker_name)
     with db_scope() as db:
         job = db.query(models.Job).filter(models.Job.id == job_id).first()
         if not job:
@@ -2558,6 +2602,7 @@ def _iter_large_file_16mb(filepath: str, job_id: int, worker_name: str = ""):
 
 @fastapi_app.get("/api/jobs/{job_id}/relay_download")
 def relay_download_source_file(job_id: int, request: Request, rel_path: Optional[str] = None, worker_name: str = ""):
+    _guard_worker_name(request, worker_name)
     with db_scope() as db:
         job = db.query(models.Job).filter(models.Job.id == job_id).first()
         if not job:
@@ -2611,6 +2656,7 @@ async def relay_upload_output_file(
     subfolder: str = "",
     expected_size: int = 0
 ):
+    _guard_worker_name(request, worker_name)
     now_t = time.time()
     if worker_name:
         mc.active_workers[worker_name] = now_t
@@ -2791,11 +2837,43 @@ def get_next_job(
     held: Optional[str] = None,
     storage_ok: Optional[str] = None
 ):
+    _guard_worker_name(request, worker_name)
     with job_assignment_lock:
         return _get_next_job_locked(
             worker_name, version, running, telemetry,
             power_mode_override, custom_cores_override, ui_lang_override, is_enabled_override, bool(update_blocked), held, storage_ok
         )
+
+
+def _poll_needs_write(worker_name: str, running, held, overrides) -> bool:
+    """S8 (2.16.0-dev.16, AUD-1.9b): bude dotaz workeru na úlohu něco zapisovat? Zápisová transakce (BEGIN IMMEDIATE)
+    drží zámek databáze, na který čekají ostatní zápisy (web, Příprava, hlášení průběhu). Běžný dotaz nečinného workeru
+    při prázdné frontě nic nezapisuje – pak stačí čtení. V pochybnostech zápisová transakce jako dřív."""
+    if any(o is not None and o != "" for o in overrides):
+        return True
+    try:
+        rep_run = {int(x) for x in json.loads(running)} if running else set()
+        rep_held = {int(x) for x in json.loads(held)} if held else set()
+    except Exception:
+        return True
+    if rep_held:
+        return True
+    try:
+        with db_scope() as db:
+            if db.query(models.Job.id).filter(models.Job.status == "WAITING").first() is not None:
+                return True                                # úlohu možná přidělí
+            if db.query(models.WorkerPolicy.worker_name).filter(models.WorkerPolicy.worker_name == worker_name).first() is None:
+                return True                                # nový worker – založí se mu politika
+            mine = db.query(models.Job.id, models.Job.status).filter(
+                models.Job.worker_name == worker_name,
+                models.Job.status.in_(list(mc.COMPUTE_ACTIVE_STATUSES) + ["WAITING_DISK"])).all()
+    except HTTPException:
+        return True
+    except Exception:
+        return True
+    if any(st == "WAITING_DISK" for _, st in mine):
+        return True
+    return {int(jid) for jid, _ in mine} != rep_run         # převzetí / vrácení rozběhnutých úloh
 
 
 def _get_next_job_locked(
@@ -2822,8 +2900,10 @@ def _get_next_job_locked(
         mc.AppState.ui_lang = ui_lang_override
         mc.save_manager_config()
 
+    need_write = _poll_needs_write(worker_name, running, held,
+                                   (power_mode_override, custom_cores_override, is_enabled_override))
     try:
-        with db_scope(immediate=True) as db:
+        with db_scope(immediate=need_write) as db:
             rep_run = []
             if running is not None:
                 try:
@@ -3013,14 +3093,24 @@ def _get_next_job_locked(
             # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
             wait_list = [j for j in wait_all if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
             # Úlohu se složkou výstupu (film s bonusy z Nových úloh, 2.16.0-dev.5) dostane jen worker, který složku umí;
-            # starší worker (čeká po neúspěšné aktualizaci) by výstup uložil do kořene Outputs.
-            if not je.worker_supports_out_dir(version):
-                wait_list = [j for j in wait_list if not je.job_has_out_dir(j.hb_json_payload)]
+            # starší worker (čeká po neúspěšné aktualizaci) by výstup uložil do kořene Outputs. Ruční LPCM 1:1 u stopy
+            # (copy:pcm) a „Převést bez Pre-Muxu“ umí worker od 2.16.0-dev.14.
+            # S8 (2.16.0-dev.16, AUD-1.9b): obsah úlohy (JSON fronty, odložený sloupec) se čte jen pro starší worker
+            # a jedním dotazem – dřív se při každém dotazu workeru načítal zvlášť pro každou čekající úlohu, a to uvnitř
+            # zápisové transakce pod zámkem přidělování
+            old_out = not je.worker_supports_out_dir(version)
+            old_pcm = not ad.worker_version_ok(version)
+            if (old_out or old_pcm) and wait_list:
+                pl_map = dict(db.query(models.Job.id, models.Job.hb_json_payload)
+                              .filter(models.Job.id.in_([j.id for j in wait_list])).all())
+                if old_out:
+                    wait_list = [j for j in wait_list if not je.job_has_out_dir(pl_map.get(j.id))]
+                if old_pcm:
+                    wait_list = [j for j in wait_list
+                                 if ad.worker_ok_for(pl_map.get(j.id), version, bool(getattr(j, "no_premux", False)))]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
             if not can_premux:
                 wait_list = [j for j in wait_list if not mc.job_needs_premux_worker(j)]
-            # Ruční LPCM 1:1 u stopy (copy:pcm) a „Převést bez Pre-Muxu“ umí worker od 2.16.0-dev.14 (2.16.0-dev.14)
-            wait_list = [j for j in wait_list if ad.worker_ok_for(j.hb_json_payload, version, bool(getattr(j, "no_premux", False)))]
 
             # Opakování po chybě (2.14): úloha, která tu selhala, jde přednostně na jiný worker – jen když ji nějaký
             # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (na stejném PC by neprošla).
@@ -3061,6 +3151,10 @@ def _get_next_job_locked(
                         chosen = j_cand
                         break
 
+            if chosen and not need_write:
+                # S8 (2.16.0-dev.16): čtecí dotaz (při kontrole byla fronta prázdná) úlohu nepřiděluje – úloha přibyla
+                # mezitím; worker ji dostane příštím dotazem (za pár sekund) v zápisové transakci
+                return idle_resp
             if chosen:
                 if not _claim_waiting_job(db, chosen.id):
                     db.rollback()
@@ -3343,7 +3437,8 @@ def _revoked_resp(job_id: int, worker: str, owner: str, reason: str = "", **extr
 
 
 @fastapi_app.post("/api/jobs/{job_id}/progress")
-def update_progress(job_id: int, data: ProgressData):
+def update_progress(job_id: int, data: ProgressData, request: Request):
+    _guard_worker_name(request, data.worker_name)
     now_t = time.time()
     w_clean = str(data.worker_name or "").strip()
     valid_w = bool(w_clean) and w_clean.lower() != "unknown"
@@ -3485,7 +3580,8 @@ def update_progress(job_id: int, data: ProgressData):
 
 
 @fastapi_app.post("/api/jobs/{job_id}/request_upload")
-def job_request_upload_slot(job_id: int, req: UploadSlotRequest):
+def job_request_upload_slot(job_id: int, req: UploadSlotRequest, request: Request):
+    _guard_worker_name(request, req.worker_name)
     mc.active_workers[req.worker_name] = time.time()
     slot_reserved = False
     try:
@@ -3544,7 +3640,8 @@ def job_request_upload_slot(job_id: int, req: UploadSlotRequest):
 
 
 @fastapi_app.post("/api/jobs/{job_id}/waiting_disk")
-def job_report_waiting_disk(job_id: int, req: WaitingDiskReport):
+def job_report_waiting_disk(job_id: int, req: WaitingDiskReport, request: Request):
+    _guard_worker_name(request, req.worker_name)
     mc.active_workers[req.worker_name] = time.time()
 
     obsolete = False
@@ -3654,6 +3751,7 @@ def job_copying(job_id: int, request: Request):
 
 @fastapi_app.post("/api/jobs/{job_id}/complete")
 def complete_job(request: Request, job_id: int, data: CompleteData = None):
+    _guard_worker_name(request, getattr(data, "worker_name", ""))
     c_name = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
@@ -3680,7 +3778,6 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
             setattr(job, "is_paused", False)
             job.progress = 100.0
             job.completed_at = datetime.datetime.utcnow()
-            prep.record_done(db, job)    # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4)
             job.error_code = None
             job.error_detail = None
             setattr(job, "disk_hold_reason", "")
@@ -3724,6 +3821,9 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     job.dest_path = data.final_dest_path
                 if data.devs is not None:
                     job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
+            # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4) – S6 (2.16.0-dev.16, AUD-1.8): až po
+            # zápisu skutečné cesty výsledku (worker mohl název upravit, např. „Název [ID 1234].mkv“ při kolizi)
+            prep.record_done(db, job)
             mc.populate_job_static_metadata(job, allow_disk_probe=False)
             # Dokončené ukazují odchylky tak, jak byly při převodu (ne proti pozdějšímu Nastavení)
             job.hbc_devs = ad.freeze_static(getattr(job, "hbc_devs", None), getattr(job, "hbc_meta", None))
@@ -3748,11 +3848,12 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
 
 
 @fastapi_app.post("/api/jobs/{job_id}/cancel")
-def worker_cancel_job(job_id: int, data: JobCancelRequest = None):
+def worker_cancel_job(job_id: int, request: Request, data: JobCancelRequest = None):
     """
     Worker odmítl úlohu hned po přidělení (např. nedostupné úložiště bez HTTP relay).
     Úloha se bez penalizace (attempt_count se nemění) vrátí na začátek fronty.
     """
+    _guard_worker_name(request, (data.worker_name if data else "") or "")
     w_req = mc.sanitize_display_name((data.worker_name if data else "") or "")
     reason = str((data.reason if data else "") or "")[:200]
     with db_scope(commit=True, immediate=True) as db:
@@ -3776,6 +3877,7 @@ def worker_cancel_job(job_id: int, data: JobCancelRequest = None):
 
 @fastapi_app.post("/api/jobs/{job_id}/error")
 def worker_reported_error(request: Request, job_id: int, data: ErrorData = None):
+    _guard_worker_name(request, getattr(data, "worker_name", ""))
     caller_w = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
@@ -3873,8 +3975,9 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
 
 
 @fastapi_app.get("/api/jobs/{job_id}/status")
-def get_job_status(job_id: int, worker_name: str = "", held_check: bool = False):
+def get_job_status(job_id: int, request: Request, worker_name: str = "", held_check: bool = False):
     """Čistě čtecí (read-only) kontrola stavu úlohy – nikdy nemění stav v databázi."""
+    _guard_worker_name(request, worker_name)
     now_t = time.time()
     if worker_name:
         mc.active_workers[worker_name] = now_t
@@ -3958,6 +4061,19 @@ def api_v2_toolset_switch():
     if not mc.toolsets.switch_to_newest():
         raise HTTPException(status_code=409, detail=mc.T("api_toolset_no_newer"))
     return _toolset_payload()
+
+
+class ToolsetPrepareData(BaseModel):
+    platform: str = "windows"
+
+
+@fastapi_app.post("/api/v2/toolset/prepare")
+def api_v2_toolset_prepare(data: ToolsetPrepareData):
+    """S9 (2.16.0-dev.16): nástroje platformy předem (balíček Windows workeru s nástroji) – vrací hned, stav sleduje web."""
+    plat = str(data.platform or "windows")
+    if plat not in mc.toolsets.PLATFORMS:
+        raise HTTPException(status_code=400, detail="bad_platform")
+    return {"ok": True, **mc.toolsets.prepare_platform(plat)}
 
 
 @fastapi_app.post("/api/v2/toolset/unpin")

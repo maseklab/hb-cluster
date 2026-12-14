@@ -93,7 +93,9 @@ def _build(src_dir: str, dst_dir: str, budget: list):
             budget[0] -= 1
             if budget[0] < 0:
                 raise OSError("too many entries")
-            is_dir = e.is_dir()
+            # S10 (2.16.0-dev.16, AUD-2.5f): odkaz na složku se nesleduje (zacyklený odkaz by procházel donekonečna) –
+            # do zrcadla jde jako odkaz
+            is_dir = e.is_dir(follow_symlinks=False)
             target = os.path.join(dst_dir, canonical_name(e.name, is_dir))
             if os.path.lexists(target):           # dva soubory lišící se jen velikostí písmen – první vyhrává
                 continue
@@ -121,17 +123,21 @@ def mirror_for(path: str, work_dir: str) -> str:
     tmp_out = os.path.join(tmp, os.path.basename(out))
     os.makedirs(tmp_out, exist_ok=True)
     budget = [MAX_ENTRIES]
-    with os.scandir(root) as it:
-        for e in it:
-            is_dir = e.is_dir()
-            name = canonical_name(e.name, is_dir) if e.name.lower() in ("bdmv", "certificate") else e.name
-            target = os.path.join(tmp_out, name)
-            if os.path.lexists(target):
-                continue
-            if is_dir and e.name.lower() in ("bdmv", "certificate"):
-                _build(e.path, target, budget)
-            else:
-                os.symlink(os.path.abspath(e.path), target)
+    try:
+        with os.scandir(root) as it:
+            for e in it:
+                is_dir = e.is_dir(follow_symlinks=False)
+                name = canonical_name(e.name, is_dir) if e.name.lower() in ("bdmv", "certificate") else e.name
+                target = os.path.join(tmp_out, name)
+                if os.path.lexists(target):
+                    continue
+                if is_dir and e.name.lower() in ("bdmv", "certificate"):
+                    _build(e.path, target, budget)
+                else:
+                    os.symlink(os.path.abspath(e.path), target)
+    except Exception:
+        _rmtree_links(tmp)        # S10 (AUD-2.5f): nedokončené zrcadlo (.part) nezůstane v Temp (jen odkazy – zdroj se nemaže)
+        raise
     _rmtree_links(base)
     os.replace(tmp, base)
     with open(done, "w") as f:

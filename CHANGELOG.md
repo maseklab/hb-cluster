@@ -68,6 +68,10 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Drag and drop in the Queue** also works with the *Waiting* filter and with a search that shows a continuous part of the queue; otherwise the queue says why it is off.
 - **RF slider in the editor** goes like in HandBrake – higher quality to the right, with labels at both ends; encoders without a quality setting no longer show RF 0–51.
 - **Two-click confirmation** also for deleting duplicates and for the Manager update in Settings and in the header.
+
+- **Worker approval:** with worker approval on, a worker acts only under its own name – a request in the name of another worker (its settings, jobs, uploads and downloads through the Manager) is refused and logged once as a *[SECURITY]* line. A worker renamed while approval was off stays approved under its new name when approval is turned on. Workers without approval work as before, with no tokens.
+- **Windows worker package with tools:** the web interface asks the Manager to prepare the Windows tools first and waits for them itself, so the download no longer waits up to 150 seconds in one request (a proxy such as Cloudflare closes it after 100 seconds).
+
 ### Removed
 - ***Browse* in Add worker → Linux:** it listed folders inside the Manager container, not on the computer of the new worker, so the generated docker-compose could point to folders that do not exist; type the paths on the worker's computer instead (an example is under the fields). The Manager no longer lists its own folders to the web interface.
 ### Fixed
@@ -101,6 +105,17 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Monitoring** shows the Manager storage as OK only when Inputs and Outputs work.
 - **Linux worker after a short Manager outage** switches to an address found on the network only when the Manager answers there; before, with the web port mapped to another number, it could save an address without the Manager and never come back.
 - **Texts:** Czech labels instead of English ones (*Stop?*, *Del?*, Manager tools, copied paths), *[SECURITY]* lines of the Manager log in the language of the Manager, current descriptions of the tool sets and *Monitoring* instead of *Statistics*.
+
+- **Outputs as *HTTP RELAY* for 5 minutes every 6 hours** on a Windows worker: right before checking access the worker cleaned old test files in Outputs, and Windows then kept the old folder listing for 10 seconds. The cleanup now runs after the check, and the worker waits up to 12 seconds for the Manager's test file when Outputs worked before.
+- **Uploads through the Manager:** the space reserved for an upload no longer expires after 3 minutes while the upload is still running, so a second large upload can no longer fill the disk.
+- **Linux worker updates:** a Docker socket error during an update no longer stops the worker, an update helper that could not start is removed, and the new container starts only when the old one has really stopped.
+- **Prepare:** *Load again* while a source is still loading is no longer lost; Blu-ray titles renumbered by HandBrake keep the right main film; a disc with two *Play all* titles (two languages) stays a TV series; a DVD title identical to the main film is a duplicate, not another cut; a one-time failure of `HandBrakeCLI --version` is retried after a minute (before, scans went to workers again only after a Manager restart); previews stop together with their tools and unfinished preview files are removed.
+- **Job editor and presets:** presets from an older HandBrake are converted one by one and the ones that could not be converted are reported (before, a preset could be saved under the name of another one); a deleted own preset is also removed from Settings, series, favourites and prepared jobs; damaged preset files and out-of-range crop, pixel aspect or numbers give a clear message instead of error 500; *Add to queue as new job* sent twice at the same moment adds one job; output names and folders reserved by Windows (`CON`, `NUL`, `COM1`…) get an underscore right after the name (`CON_.2024`).
+- **Database:** a locked database while saving returns *busy* instead of error 500, and idle workers asking for a job no longer lock the database for writing.
+- **Login page:** after too many attempts it counts down the real waiting time (1, 5 or 15 minutes) and disables the buttons, for passkeys too.
+- **Prepare with hundreds of sources and Live logs** react faster: the search filters 150 ms after the last key, sorting and the *Preset* menu are computed once, and the log is no longer processed again every 2 seconds.
+- **Tool sets:** a `tools.json` of another set attached to an uploaded archive is refused with an explanation, and an unverified archive uploaded again stays unverified.
+- **Builds on GitHub:** a GitHub cache error no longer fails an image build, pushing images, creating tags and starting builds retry after a short outage, an unfinished tool set draft no longer blocks the next tool set, a failed *Build* or *Tools* run re-runs its failed jobs once by itself, and the README of the Windows worker release has Windows line endings.
 
 ## [2.15.0] - 2026-12-07
 ### Added

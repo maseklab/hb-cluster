@@ -5976,17 +5976,9 @@ class HandBrakeWorkerApp:
 
             saw_out = False
             if m_out and out_dir and os.path.isdir(out_dir):
-                p_out = os.path.join(out_dir, m_out)
-                for _ in range(3):
-                    if os.path.isfile(p_out):
-                        try:
-                            with open(p_out, "r", encoding="utf-8") as f:
-                                if f.read().strip() == token:
-                                    saw_out = True
-                                    break
-                        except Exception:
-                            pass
-                    time.sleep(0.35)
+                # S11 (2.16.0-dev.16): až 12 s, když Outputs dosud fungovalo – Windows si obsah síťové složky pamatuje 10 s
+                # (dřív ~1 s → „HTTP RELAY“); při relay krátce
+                saw_out = wc.wait_probe_token(os.path.join(out_dir, m_out), token, wc.storage_probe_wait_s(self.handshake_state))
 
             if w_out and out_dir and os.path.isdir(out_dir):
                 try:
@@ -6002,6 +5994,10 @@ class HandBrakeWorkerApp:
                 json={"worker_name": w_name, "phase": "verify", "token": token, "worker_saw_mgr_in": saw_in, "worker_saw_mgr_out": saw_out},
                 timeout=8
             )
+            try:
+                wc.sweep_old_storage_probes(wc.sanitize_path(out_dir))   # úklid zapomenutých zkušebních souborů až po ověření (S11)
+            except Exception:
+                pass
             if r_ver.status_code == 200:
                 vd = r_ver.json()
                 in_ok = bool(vd.get("inputs_ok"))

@@ -920,6 +920,11 @@ class WorkerRegistry:
                         if r.get("name"):
                             r["bound_name"] = r["name"]
                         n += 1
+                    elif r.get("status") == "approved" and r.get("name") and r.get("bound_name") != r["name"]:
+                        # S2 (2.16.0-dev.16, AUD-1.3): worker přejmenovaný v době vypnutého schvalování – zapnutí schvaluje
+                        # stav, jaký Manager právě zná (jako u známých workerů), takže platí jeho dnešní jméno
+                        r["bound_name"] = r["name"]
+                        r.pop("prev_name", None)
                 self.log(_tr("sec_log_appr_on", n))
             else:
                 self.auto_until = 0.0

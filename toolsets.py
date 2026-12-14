@@ -1060,11 +1060,22 @@ def switch_to_newest():
         newest = _saved["github"].get("newest_meta")
         if not newest:
             return False
+        act = _saved.get("active")
+        if act and act.get("set") == newest.get("set") and _platforms_current(newest["set"]):
+            return False                      # aktivní sada je nejnovější – není na co přejít (web: 409)
         _rt["switch_to"] = newest["set"]
         _saved["pinned"] = False
         _rt["next_attempt_at"] = 0
     _save_quiet()
-    return tick(force=True)
+    # S9 (2.16.0-dev.16, AUD-1.9): běží-li zrovna jiné stahování, převezme požadavek další kolo (hlídací smyčka
+    # Manageru každou minutu) – přepnutí je uložené, takže to není chyba (dřív web hlásil 409, i když se přešlo)
+    tick(force=True)
+    return True
+
+
+def _platforms_current(tag) -> bool:
+    """Volat pod _lock: všechny potřebné platformy sady jsou nainstalované a v pořádku."""
+    return all(_platform_ok(p, tag) for p in needed_platforms())
 
 
 def unpin():
@@ -1086,7 +1097,8 @@ def reinstall():
             return False
         _rt["force"] = set(needed_platforms() & set(tgt["platforms"]))
         _rt["next_attempt_at"] = 0
-    return tick(force=True)
+    tick(force=True)                 # S9 (AUD-1.9): požadavek je uložený, i když zrovna běží jiné stahování
+    return True
 
 
 def retry():
@@ -1112,6 +1124,19 @@ def platform_ready(platform):
     with _lock:
         act = _saved.get("active")
         return bool(act and _platform_ok(platform, act["set"]))
+
+
+def prepare_platform(platform) -> dict:
+    """S9 (2.16.0-dev.16, AUD-1.9): web si nástroje platformy (balíček Windows workeru s nástroji) vyžádá předem
+    a stav sleduje sám – požadavek na balíček pak nečeká až 150 s (proxy jako Cloudflare spojení ukončí po 100 s).
+    → {"ready", "busy", "failed"}"""
+    want_platform(platform)
+    if not platform_ready(platform):
+        tick(force=True)
+    with _lock:
+        busy = bool(_rt["busy"])
+        failed = bool(_rt["error"]) and not busy
+    return {"ready": platform_ready(platform), "busy": busy, "failed": failed}
 
 
 def wait_for_platform(platform, timeout_s):
@@ -1204,10 +1229,17 @@ def install_uploaded(path, filename, tools_json_bytes=None):
         try:
             man, got = extract_archive(path, platform, staging, expect_files=None)
             tag = man["set"]
+            # S9 (2.16.0-dev.16, AUD-1.5): přiložený tools.json musí patřit k nahranému archivu – dřív se jiný tools.json
+            # tiše přeskočil a archiv prošel jako neověřený bez upozornění
+            if up_meta is not None and (up_meta.get("set") != tag or platform not in (up_meta.get("platforms") or {})):
+                raise ToolsetError(_t("ts_err_meta_other_set", str(up_meta.get("set") or "?"), tag,
+                                      PLATFORM_LABEL.get(platform, platform)))
             refs = []
             with _lock:
                 for m in (up_meta, load_embedded(), _saved["github"].get("newest_meta"), _saved.get("active")):
-                    if m and m.get("set") == tag and platform in (m.get("platforms") or {}):
+                    # S9 (AUD-1.5): popis odvozený z dřívějšího ručního nahrání (unverified) ověřením není – dřív druhé
+                    # nahrání téhož neověřeného archivu prošlo „proti sobě“ a sada se označila jako ověřená
+                    if m and not m.get("unverified") and m.get("set") == tag and platform in (m.get("platforms") or {}):
                         refs.append(m)
             arc_sha = sha256_file(path)
             ref = refs[0] if refs else None

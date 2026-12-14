@@ -379,7 +379,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: ${{ runner.temp }}/release
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # 2.16.0-dev.16 (AUD-6.1): koncept (draft) po spadlém zveřejnění se smaže – jinak by každý další běh ten den
+          # celou sadu postavil (2–3 h) a skončil na „already exists“. Zveřejněné vydání se nikdy nemaže.
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "$draft" = "true" ]; then
+            echo "::warning::removing the unpublished draft $TAG left by an earlier failed publish"
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          elif [ -n "$draft" ]; then
             echo "::error::release $TAG already exists"; exit 1
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
@@ -388,8 +394,10 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
           echo "### Published [$TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
 
-  # Selhání -> issue (GitHub pošle vlastníkovi repozitáře e-mail); další selhání přidají komentář do téhož issue,
-  # úspěšný běh ho zavře. Zrušený běh nic nehlásí.
+  # Selhání -> issue (GitHub pošle vlastníkovi repozitáře e-mail); další selhání přidají komentář do téhož issue.
+  # 2.16.0-dev.16 (AUD-6.2): issue zavře jen běh, který sadu opravdu zveřejnil; issue jen o selhání kontroly verzí
+  # („Tool set check failed“) zavře i úspěšná kontrola. Běh, který nic nestavěl, issue o selhání sestavení nechá
+  # otevřené (dřív ho zavřel hláškou „succeeded“). Zrušený běh nic nehlásí.
   report:
     name: Report (issue)
     needs: [check, build-linux, build-windows, test-linux, test-windows, sources, publish]
@@ -410,16 +418,34 @@ jobs:
         run: |
           failed=$(python3 -c 'import json,os; d=json.loads(os.environ["NEEDS"]); print(" ".join(k for k,v in d.items() if v.get("result")=="failure"))')
           cancelled=$(python3 -c 'import json,os; d=json.loads(os.environ["NEEDS"]); print(" ".join(k for k,v in d.items() if v.get("result")=="cancelled"))')
+          res() { python3 -c 'import json,os,sys; d=json.loads(os.environ["NEEDS"]); print((d.get(sys.argv[1]) or {}).get("result",""))' "$1"; }
+          published=$(res publish)
+          checked=$(res check)
           label="tools-build"
-          num=$(gh issue list --repo "$REPO" --label "$label" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)
+          t_check="Tool set check failed"
+          t_build="Tool set workflow failed"
+          num="" title=""
+          IFS=$'\t' read -r num title < <(gh issue list --repo "$REPO" --label "$label" --state open --json number,title \
+            --jq '.[0] | select(. != null) | [(.number | tostring), .title] | @tsv' 2>/dev/null || true) || true
           if [ -n "$failed" ]; then
             gh label create "$label" --repo "$REPO" --color B60205 --description "Tool set workflow failed" >/dev/null 2>&1 || true
             body="The tool set workflow failed ($EVENT): **$failed**. Run: $RUN_URL"
+            if [ "$failed" = "check" ]; then t_new="$t_check"; else t_new="$t_build"; fi
             if [ -n "$num" ]; then
               gh issue comment "$num" --repo "$REPO" --body "$body"
+              # selhání sestavení v issue o kontrole → název podle závažnějšího (úspěšná kontrola ho pak nezavře)
+              if [ "$t_new" = "$t_build" ] && [ "$title" != "$t_build" ]; then
+                gh issue edit "$num" --repo "$REPO" --title "$t_build" >/dev/null || true
+              fi
             else
-              gh issue create --repo "$REPO" --label "$label" --title "Tool set workflow failed" --body "@$OWNER $body"
+              gh issue create --repo "$REPO" --label "$label" --title "$t_new" --body "@$OWNER $body"
             fi
           elif [ -z "$cancelled" ] && [ -n "$num" ]; then
-            gh issue close "$num" --repo "$REPO" --comment "Run $RUN_URL succeeded - closing."
+            if [ "$published" = "success" ]; then
+              gh issue close "$num" --repo "$REPO" --comment "Run $RUN_URL published a new tool set - closing."
+            elif [ "$checked" = "success" ] && [ "$title" = "$t_check" ]; then
+              gh issue close "$num" --repo "$REPO" --comment "Run $RUN_URL: the version check works again - closing."
+            else
+              echo "::notice::issue #$num stays open - this run did not build or publish a tool set"
+            fi
           fi

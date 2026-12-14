@@ -192,7 +192,10 @@ def _find_playall(titles: list) -> dict:
             continue
         pos, parts = 0, []
         while pos < len(sp):
-            cands = [t for t in by_first.get(sp[pos], ()) if t is not p and _segs(t) == sp[pos:pos + len(_segs(t))]]
+            # S6 (2.16.0-dev.16, AUD-3.4): částí může být jen kratší titul – druhé Přehrát vše (jiný jazyk, stejné úseky)
+            # jako kandidát dřív hledání hned ukončilo a seriál se dvěma Přehrát vše se nepoznal
+            cands = [t for t in by_first.get(sp[pos], ()) if t is not p and len(_segs(t)) < len(sp)
+                     and _segs(t) == sp[pos:pos + len(_segs(t))]]
             if not cands:
                 break
             c = max(cands, key=lambda t: len(_segs(t)))
@@ -315,7 +318,9 @@ def classify_scanned(titles: list, main_hb: int, langs: list = None, short_s: fl
     if main is None:
         return res
     dur_m = float(main.get("duration") or 0)
-    sigs = {}
+    # S6 (2.16.0-dev.16, AUD-3.5): podpis hlavního filmu znát předem – kopie hlavního filmu s nižším číslem titulu
+    # (DVD: hlavní film je titul 2, titul 1 jeho kopie) byla dřív „jiná verze“ a zdroj hlásil více verzí filmu
+    sigs = {(round(dur_m), int(main.get("chapters") or 0), tuple(_lang_list(main.get("audio")))): int(main.get("hb") or 0)}
     for t in sorted(titles, key=lambda x: int(x.get("hb") or 0)):
         k = title_key(t)
         dur = float(t.get("duration") or 0)

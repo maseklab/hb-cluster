@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.15"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.16"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -263,9 +263,17 @@ def atomic_write_json(path_str: str, payload, mode: int = 0o600, indent=2):
 
 def _lru_set(cache: OrderedDict, key, val, maxlen: int):
     cache[key] = val
-    cache.move_to_end(key)
+    # S8 (2.16.0-dev.16, AUD-1.6): mezipaměti odhadů času plní souběžně víc vláken (Fronta z víc prohlížečů, dokončení
+    # úlohy) – položku mezitím mohlo vyhodit jiné vlákno; to není chyba (dřív KeyError a chyba odhadu)
+    try:
+        cache.move_to_end(key)
+    except KeyError:
+        pass
     while len(cache) > maxlen:
-        cache.popitem(last=False)
+        try:
+            cache.popitem(last=False)
+        except KeyError:
+            break
 
 
 # ==============================================================================
@@ -1673,6 +1681,15 @@ def perform_cluster_self_update(reason: str = "manual") -> dict:
 # ==============================================================================
 upload_reservation_lock = threading.Lock()
 active_upload_reservations = {}
+UPLOAD_RESERVATION_TTL_S = 180.0
+
+
+def _upload_reservation_stale(job_id, r: dict, now_t: float) -> bool:
+    """S3 (2.16.0-dev.16, AUD-1.7): rezervace místa pro výsledek platí, dokud úloha žije – nahrávání přes HTTP relay
+    i kopírování do sdílené složky obnovují job_heartbeats (každý blok dat / každé hlášení průběhu). Dřív rezervace
+    vypršela 180 s od přidělení i uprostřed nahrávání velkého 4K a Storage Guard pustil další nahrávání na plný disk.
+    Worker, který zmizel, rezervaci uvolní po 180 s bez známky života."""
+    return (now_t - max(float(r.get("ts") or 0), float(job_heartbeats.get(job_id, 0) or 0))) > UPLOAD_RESERVATION_TTL_S
 manual_upload_release_ids = set()
 held_sync_lock = threading.Lock()
 worker_reported_held_jobs = {}   # worker_name -> (ts, set[int])
@@ -1691,7 +1708,7 @@ def get_output_storage_telemetry() -> dict:
 
     now_t = time.time()
     with upload_reservation_lock:
-        for jid in [jid for jid, r in active_upload_reservations.items() if (now_t - r["ts"]) > 180.0]:
+        for jid in [jid for jid, r in active_upload_reservations.items() if _upload_reservation_stale(jid, r, now_t)]:
             active_upload_reservations.pop(jid, None)
         reserved_b = sum(r["bytes"] for r in active_upload_reservations.values())
         active_uploads_cnt = len(active_upload_reservations)
@@ -1718,7 +1735,7 @@ def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: i
 
     now_t = time.time()
     with upload_reservation_lock:
-        for jid in [jid for jid, r in active_upload_reservations.items() if (now_t - r["ts"]) > 180.0]:
+        for jid in [jid for jid, r in active_upload_reservations.items() if _upload_reservation_stale(jid, r, now_t)]:
             active_upload_reservations.pop(jid, None)
 
         manual_forced = force_override or (job_id in manual_upload_release_ids)
@@ -4881,6 +4898,7 @@ _eta_index = {"ver": -1, "wf": {}, "f": {}, "w": {}}
 _eta_pred_cache = OrderedDict()
 _eta_speed_cache = OrderedDict()    # rychlost pro (worker, kodér, předvolba, RF, filtry, …) – sdílí ji úlohy se stejným nastavením
 _eta_ratio_cache = {}
+_eta_ratio_lock = threading.Lock()   # S8 (2.16.0-dev.16, AUD-1.6)
 job_perf = OrderedDict()            # job_id -> průběžné měření převodu (čas, souběh, vytížení)
 encoding_now = {}                   # worker -> {job_id: (čas posledního hlášení, řada)}
 job_hb_tasks = OrderedDict()        # job_id -> {"n", "of", "kind"} – krok HandBrake běžící úlohy (2.15.0-dev.17), jen v paměti
@@ -5232,21 +5250,30 @@ def eta_predict_encode(w_name: str, enc: str, preset: str, rf, feat: dict, dur: 
 
 
 def _eta_worker_ratio(idx: dict, w_name: str) -> dict:
-    """Jak rychlý je worker proti ostatním (medián přes kodéry, které oba používali)."""
+    """Jak rychlý je worker proti ostatním (medián přes kodéry, které oba používali). S8 (2.16.0-dev.16, AUD-1.6):
+    výsledek se do mezipaměti uloží až hotový a pod zámkem – dřív jiné vlákno dostalo rozpracovaný (prázdný) slovník."""
     ck = (idx["ver"], w_name)
-    if ck in _eta_ratio_cache:
-        return _eta_ratio_cache[ck]
-    if len(_eta_ratio_cache) > 200:
-        _eta_ratio_cache.clear()
+    with _eta_ratio_lock:
+        hit = _eta_ratio_cache.get(ck)
+    if hit is not None:
+        return hit
+    out = _eta_worker_ratio_calc(idx, w_name)
+    with _eta_ratio_lock:
+        if len(_eta_ratio_cache) > 200:
+            _eta_ratio_cache.clear()
+        _eta_ratio_cache[ck] = out
+    return out
+
+
+def _eta_worker_ratio_calc(idx: dict, w_name: str) -> dict:
     out = {}
-    _eta_ratio_cache[ck] = out
     mine = {}
     for s in idx["w"].get(w_name, []):
         if not s["io"]:
             mine.setdefault(s["fam"], []).append(s["T"])
     if not mine:
         return out
-    for o_name, o_list in idx["w"].items():
+    for o_name, o_list in list(idx["w"].items()):
         if o_name == w_name:
             continue
         theirs = {}

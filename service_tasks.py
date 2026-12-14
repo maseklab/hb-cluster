@@ -260,6 +260,7 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
             failed = False
             w_now = None
             frac = None
+            lost_msg = ""
             # zastavení zjistit mimo zámek: should_stop bere zámek fronty Nových úloh (prep), který drží vlákno skenu,
             # když se ptá na volné workery (capacity) – pod zámkem by se zablokovaly navzájem
             stop_now = False
@@ -279,7 +280,7 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
                     _cancel_locked(t)
                     return {"cancelled": True, "ok": False, "titles": [], "rc": -1, "err": "cancelled", "ms": 0}
                 if t["state"] == "run" and now - t["seen"] > LEASE_S:      # worker přestal hlásit průběh → vrátit
-                    mc.append_manager_log(mc.T("svc_log_lost", t["worker"] or "?", _label(t)))
+                    lost_msg = mc.T("svc_log_lost", t["worker"] or "?", _label(t))   # do logu až mimo zámek (S10)
                     _requeue_locked(t, t["worker"])
                     _counts["returned"] += 1
                 mode = where()
@@ -297,6 +298,8 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
                 elif t["state"] == "run":
                     w_now = t["worker"]
                     frac = t["frac"]
+            if lost_msg:
+                mc.append_manager_log(lost_msg)
             if go_local:
                 return _local()
             if failed:
@@ -336,9 +339,10 @@ def _cancel_locked(t):
     _cv.notify_all()
 
 
-def _requeue_locked(t, worker):
+def _requeue_locked(t, worker, exclude: bool = True):
     if worker:
-        t["excluded"].add(worker)
+        if exclude:
+            t["excluded"].add(worker)
         if _running.get(worker) == t["id"]:
             _running.pop(worker, None)
     t["state"] = "wait"
@@ -438,6 +442,16 @@ def progress(worker: str, tid: int, frac=None) -> dict:
 def result(worker: str, tid: int, ok: bool, data: dict = None, error: str = "", returned: bool = False) -> dict:
     """Výsledek od workeru. ok=False (worker na zdroj nedosáhl, chybí nástroj, vrátil úlohu) → úloha se vrátí a ten
     worker ji už nedostane. ok=True = výsledek skenu (i prázdný – stejně jako u Manageru)."""
+    logs = []
+    try:
+        return _result_locked(worker, tid, ok, data, error, returned, logs)
+    finally:
+        # S10 (2.16.0-dev.16, AUD-3.12h): zápis do logu (soubor) až po uvolnění zámku servisních úloh
+        for m in logs:
+            mc.append_manager_log(m)
+
+
+def _result_locked(worker: str, tid: int, ok: bool, data, error: str, returned: bool, logs: list) -> dict:
     with _cv:
         if _running.get(worker) == int(tid):
             _running.pop(worker, None)
@@ -457,13 +471,15 @@ def result(worker: str, tid: int, ok: bool, data: dict = None, error: str = "", 
                 # úlohy na chvíli nedostane (P31)
                 _noacc[worker] = _noacc.get(worker, 0) + 1
                 if _noacc[worker] == 1:
-                    mc.append_manager_log(mc.T("svc_log_failed", worker, _label(t), err[:200]))
+                    logs.append(mc.T("svc_log_failed", worker, _label(t), err[:200]))
                 if _noacc[worker] >= NOACC_LIMIT and _blocked.get(worker, 0) <= time.monotonic():
                     _blocked[worker] = time.monotonic() + NOACC_BLOCK_S
-                    mc.append_manager_log(mc.T("svc_log_noaccess", worker, int(NOACC_BLOCK_S // 60)))
+                    logs.append(mc.T("svc_log_noaccess", worker, int(NOACC_BLOCK_S // 60)))
             elif not returned:
-                mc.append_manager_log(mc.T("svc_log_failed", worker, _label(t), err[:200]))
-            _requeue_locked(t, worker)
+                logs.append(mc.T("svc_log_failed", worker, _label(t), err[:200]))
+            # S5 (2.16.0-dev.16, AUD-3.2): worker, který úlohu vrátil (začal převádět, aktualizuje se), ji smí dostat
+            # znovu – dřív se vyřadil natrvalo a v režimu „Jen workery“ s jedním workerem sken čekal navždy
+            _requeue_locked(t, worker, exclude=not returned)
             if returned:
                 t["tries"] -= 1                 # vrácení kvůli převodu není chyba workeru
             return {"ok": True, "accepted": True}

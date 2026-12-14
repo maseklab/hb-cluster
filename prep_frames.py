@@ -44,12 +44,16 @@ MAX_THREADS = 6                       # náhledy připravované najednou (ostatn
 ERROR_HOLD_S = 45                     # nepovedený náhled se znovu nezkouší hned (opakuje se až tlačítkem / po chvíli)
 LOCAL_TIMEOUT_S = 300
 PRUNE_EVERY_S = 30
-KEY_RE = re.compile(r"^[0-9a-f]{32}$")
-NAME_RE = re.compile(r"^(?:\d{2}|r_[0-9a-f]{16})\.jpg$")
+# S10 (2.16.0-dev.16, AUD-3.12i): \Z místo $ – „$“ propustí znak nového řádku na konci (např. barva okrajů „black\n“
+# se dostala do filtru FFmpeg a náhled Po převodu selhal)
+KEY_RE = re.compile(r"^[0-9a-f]{32}\Z")
+NAME_RE = re.compile(r"^(?:\d{2}|r_[0-9a-f]{16})\.jpg\Z")
 HDR_TRANSFERS = (16, 18)              # PQ (HDR10, Dolby Vision s HDR10 základem), HLG
 
 _lock = threading.RLock()
 _jobs = {}                            # klíč → {"state": "pending" / "error", "since", "svc", "err", "detail"}
+_viewing = {}                         # klíč → počet rozpracovaných pohledů „Po převodu“ (S10: úklid je nesmaže)
+JOBS_ERROR_KEEP_S = 600               # S10 (AUD-3.12d): nepovedené náhledy si stav pamatují nejvýš 10 min
 _slots = threading.Semaphore(MAX_THREADS)
 _local = threading.Semaphore(1)
 _stopping = threading.Event()
@@ -130,7 +134,8 @@ def prune(limit_bytes: int = None) -> int:
     items.sort()
     removed = 0
     with _lock:
-        busy = set(_jobs)
+        _gc_jobs_locked()
+        busy = set(_jobs) | set(_viewing)
     for last, sz, path, name in items:
         if total <= limit * 0.8:
             break
@@ -141,6 +146,13 @@ def prune(limit_bytes: int = None) -> int:
         removed += 1
     _usage.update(ts=time.time(), bytes=total, count=len(items) - removed)
     return removed
+
+
+def _gc_jobs_locked():
+    """S10 (2.16.0-dev.16, AUD-3.12d): stavy nepovedených náhledů starší než 10 min pryč (dřív zůstávaly navždy)."""
+    now = time.monotonic()
+    for k in [k for k, j in _jobs.items() if j.get("state") == "error" and now - float(j.get("since") or 0) > JOBS_ERROR_KEEP_S]:
+        _jobs.pop(k, None)
 
 
 def prune_soon():
@@ -162,7 +174,7 @@ def clear() -> dict:
     """Vymazat náhledy (Nastavení → Nové úlohy, dvě kliknutí): celá mezipaměť náhledů, nic jiného."""
     n = 0
     with _lock:
-        busy = {k for k, j in _jobs.items() if j.get("state") == "pending"}
+        busy = {k for k, j in _jobs.items() if j.get("state") == "pending"} | set(_viewing)
         for k in [k for k, j in _jobs.items() if j.get("state") != "pending"]:
             _jobs.pop(k, None)
     for e in list(_key_dirs()):
@@ -199,9 +211,38 @@ def file_path(key: str, name: str) -> str:
     return p
 
 
+def _remove_stale_tmp():
+    """S10 (2.16.0-dev.16, AUD-3.12d): rozpracované složky a soubory (.tmp-…) po pádu nebo vypnutí Manageru pryč – jen
+    uvnitř mezipaměti náhledů (dřív zůstávaly navždy)."""
+    real_root = os.path.realpath(FRAMES_DIR)
+    try:
+        tops = [e for e in os.scandir(FRAMES_DIR) if e.is_dir(follow_symlinks=False) and re.match(r"^[0-9a-f]{2}\Z", e.name)]
+    except OSError:
+        return
+    for top in tops:
+        try:
+            ents = list(os.scandir(top.path))
+        except OSError:
+            continue
+        for e in ents:
+            try:
+                if ".tmp-" in e.name:
+                    if e.is_dir(follow_symlinks=False) and os.path.realpath(e.path).startswith(real_root + os.sep):
+                        shutil.rmtree(e.path, ignore_errors=True)
+                    elif e.is_file(follow_symlinks=False) or e.is_symlink():
+                        os.unlink(e.path)
+                elif e.is_dir(follow_symlinks=False) and KEY_RE.match(e.name):
+                    for f in os.scandir(e.path):
+                        if ".tmp-" in f.name and (f.is_file(follow_symlinks=False) or f.is_symlink()):
+                            os.unlink(f.path)
+            except OSError:
+                continue
+
+
 def start():
     os.makedirs(FRAMES_DIR, exist_ok=True)
     _stopping.clear()
+    _remove_stale_tmp()
     prune_soon()
 
 
@@ -394,6 +435,8 @@ def spec_for_draft(did: int) -> dict:
         item = json.loads(d.payload or "{}")
     except ValueError:
         return {"error": "not_found"}
+    if not isinstance(item, dict):                      # S10 (AUD-3.12e)
+        return {"error": "not_found"}
     kind = row.kind if row.kind in ("file", "bd", "dvd", "iso_bd", "iso_dvd") else "iso"
     return _spec_from_item(item, {"sid": int(row.id), "rel": row.rel_path, "abs": abs_p, "fp": row.cache_key or "",
                                   "name": row.name, "src_kind": kind})
@@ -434,7 +477,8 @@ def _meta(key: str):
     try:
         with open(os.path.join(_key_dir(key), "meta.json"), "r", encoding="utf-8") as f:
             m = json.load(f)
-        return m if m.get("format") == FRAMES_FORMAT and m.get("key") == key else None
+        # S10 (AUD-3.12e): poškozený meta.json jiného typu než slovník = žádný náhled (ne AttributeError)
+        return m if isinstance(m, dict) and m.get("format") == FRAMES_FORMAT and m.get("key") == key else None
     except (OSError, ValueError):
         return None
 
@@ -628,7 +672,7 @@ def _clamp_int(v, lo, hi, d=0) -> int:
         return d
 
 
-_COLOR_RE = re.compile(r"^(?:[a-zA-Z]{3,20}|0x[0-9a-fA-F]{6}|#[0-9a-fA-F]{6})$")
+_COLOR_RE = re.compile(r"^(?:[a-zA-Z]{3,20}|0x[0-9a-fA-F]{6}|#[0-9a-fA-F]{6})\Z")
 
 
 def result_geometry(geo: dict, src_w: int, src_h: int) -> dict:
@@ -724,17 +768,33 @@ def view(spec: dict, i: int, view_kind: str, geo: dict = None) -> dict:
         if not ff:
             return {"ok": True, "state": "error", "key": key, "err": "ffmpeg_missing"}
         tmp = out + f".tmp-{uuid.uuid4().hex[:6]}.jpg"
+        with _lock:
+            _viewing[key] = _viewing.get(key, 0) + 1          # S10 (AUD-3.12d): úklid složku mezitím nesmaže
+        p = None
         try:
-            r = subprocess.run(prep._nice_prefix() + [ff, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", src,
-                                                     "-vf", vf, "-frames:v", "1", "-update", "1", "-q:v", "2", "-y", tmp],
-                               capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
-            if r.returncode != 0 or not os.path.isfile(tmp):
+            # S10 (AUD-3.12d): vlastní skupina procesů – po vypršení času se ukončí i FFmpeg pod spouštěčem staticx
+            p = subprocess.Popen(prep._nice_prefix() + [ff, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", src,
+                                                       "-vf", vf, "-frames:v", "1", "-update", "1", "-q:v", "2", "-y", tmp],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                 start_new_session=True)
+            try:
+                _o, err_b = p.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                prep.kill_tree(p, grace=2.0)
+                return {"ok": True, "state": "error", "key": key, "err": "render_failed", "detail": "timeout"}
+            if p.returncode != 0 or not os.path.isfile(tmp):
                 return {"ok": True, "state": "error", "key": key, "err": "render_failed",
-                        "detail": (r.stderr or b"").decode("utf-8", "replace")[-200:]}
+                        "detail": (err_b or b"").decode("utf-8", "replace")[-200:]}
             os.replace(tmp, out)
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except OSError as e:
             return {"ok": True, "state": "error", "key": key, "err": "render_failed", "detail": str(e)[:200]}
         finally:
+            with _lock:
+                n_v = _viewing.get(key, 1) - 1
+                if n_v > 0:
+                    _viewing[key] = n_v
+                else:
+                    _viewing.pop(key, None)
             try:
                 os.remove(tmp)
             except OSError:

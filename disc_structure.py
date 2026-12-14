@@ -315,6 +315,8 @@ def parse_mpls(data: bytes, name: str = "", stn_cache: dict = None) -> dict:
             if (flags >> 4) & 1:
                 it["angles"] = max(1, b[q])
                 q += 2 + (it["angles"] - 1) * 10
+            # tabulka stop se čte i u úseku kratšího, než udává délka (z následujících bajtů) – stejně jako libbluray
+            # v HandBrake; 2.16.0-dev.16: ověřeno t42 A1 na skutečném disku (00162.mpls), proto bez úpravy z AUD-3.12c
             raw = bytes(b[q:q + 2 + _u16(b, q)])
             stn = cache.get(raw)
             if stn is None:
@@ -685,12 +687,27 @@ def bd_folder_fingerprint(root: str) -> str:
     return "\n".join(parts)
 
 
+def _within(root_real: str, p: str) -> bool:
+    """Leží cesta (po rozbalení odkazů) uvnitř složky disku? S10 (2.16.0-dev.16, AUD-3.12b)."""
+    try:
+        rp = os.path.realpath(p)
+        return os.path.commonpath([root_real, rp]) == root_real
+    except (OSError, ValueError):
+        return False
+
+
 def read_bd_folder(root: str) -> dict:
-    """Struktura složky Blu-ray (root = složka, ve které je BDMV)."""
-    bdmv = _find_ci(root, "BDMV")
+    """Struktura složky Blu-ray (root = složka, ve které je BDMV). S10 (2.16.0-dev.16, AUD-3.12b): složky a soubory
+    disku se čtou jen uvnitř složky disku – odkaz (symlink) složky BDMV / PLAYLIST / META ven ze zdroje se nečte."""
+    root_real = os.path.realpath(root)
+
+    def fci(folder, name):
+        p = _find_ci(folder, name) if folder else ""
+        return p if p and _within(root_real, p) else ""
+    bdmv = fci(root, "BDMV")
     if not bdmv:
         raise FileNotFoundError("BDMV")
-    pl_dir, ci_dir, st_dir = _find_ci(bdmv, "PLAYLIST"), _find_ci(bdmv, "CLIPINF"), _find_ci(bdmv, "STREAM")
+    pl_dir, ci_dir, st_dir = fci(bdmv, "PLAYLIST"), fci(bdmv, "CLIPINF"), fci(bdmv, "STREAM")
     mpls_files = []
     for e in _sorted_dir(pl_dir) if pl_dir else []:
         if e.name.startswith(".") or not e.is_file(follow_symlinks=False):
@@ -711,20 +728,20 @@ def read_bd_folder(root: str) -> dict:
             except OSError:
                 pass
     meta = {}
-    meta_dir = _find_ci(bdmv, "META")
-    dl = _find_ci(meta_dir, "DL") if meta_dir else ""
+    meta_dir = fci(bdmv, "META")
+    dl = fci(meta_dir, "DL") if meta_dir else ""
     for e in _sorted_dir(dl) if dl else []:
         if e.name.lower().endswith(".xml") and e.is_file(follow_symlinks=False):
             meta[e.name] = _read_small(e.path)
-    idx = _find_ci(bdmv, "index.bdmv")
+    idx = fci(bdmv, "index.bdmv")
 
     def backup(names):
-        bk = _find_ci(bdmv, "BACKUP")
-        bk_pl = _find_ci(bk, "PLAYLIST") if bk else ""
+        bk = fci(bdmv, "BACKUP")
+        bk_pl = fci(bk, "PLAYLIST") if bk else ""
         out = {}
         for n in names if bk_pl else []:
-            f = _find_ci(bk_pl, n)
-            if f and os.path.isfile(f):
+            f = fci(bk_pl, n)
+            if f and os.path.isfile(f) and not os.path.islink(f):
                 out[n] = _read_small(f)
         return out
     return bd_structure(mpls_files, clpi_files, sizes, _read_small(idx) if idx else b"", meta, backup)
@@ -802,8 +819,14 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
         up = it["path"].upper()
         if it.get("dir"):
             continue
+        # S10 (2.16.0-dev.16, AUD-3.12b): jen běžné cesty uvnitř obrazu – „..“, absolutní cesta ani zpětné lomítko ne
+        # (rozbalené soubory se čtou z dočasné složky a nesmí z ní vyjít)
+        parts_ = it["path"].split("/")
+        if it["path"].startswith("/") or "\\" in it["path"] or any(x in ("", ".", "..") for x in parts_):
+            continue
         if up.startswith("BDMV/PLAYLIST/") and up.count("/") == 2:
-            want.append(it["path"])
+            if it.get("size", 0) > MAX_SMALL_FILE:      # S10: obří „playlist“ se nevybaluje
+                continue
             mpls_order.append(it["path"])
         elif (up.startswith("BDMV/CLIPINF/") and up.endswith(".CLPI")) or up == "BDMV/INDEX.BDMV" or \
                 (up.startswith("BDMV/META/DL/") and up.endswith(".XML")):
@@ -812,15 +835,21 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
         elif up.startswith("BDMV/STREAM/") and up.endswith(".M2TS"):
             sizes[os.path.basename(it["path"])[:5]] = int(it.get("size") or 0)
     mpls_order = mpls_order[:MAX_PLAYLISTS]
+    # index, popisy klipů a názvy disku napřed, pak playlisty – ořez počtu dřív mohl vynechat index a CLIPINF
+    want = want[:6000 - len(mpls_order)] + mpls_order
     os.makedirs(tmp_dir, exist_ok=True)
+    tmp_real = os.path.realpath(tmp_dir)
     if want:
-        rc, out, err = _run([sz_bin, "x", "-y", "-bd", "-sccUTF-8", f"-o{tmp_dir}", iso, "--"] + want[:6000], timeout, proc_cb)
+        rc, out, err = _run([sz_bin, "x", "-y", "-bd", "-sccUTF-8", f"-o{tmp_dir}", iso, "--"] + want, timeout, proc_cb)
         if rc not in (0, 1):
             raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"7-Zip rc={rc}")
 
     def rd(rel):
         p = os.path.join(tmp_dir, *rel.split("/"))
-        return _read_small(p) if os.path.isfile(p) else b""
+        # jen obyčejný soubor uvnitř dočasné složky (ne odkaz vybalený z obrazu)
+        if os.path.islink(p) or not os.path.isfile(p) or not _within(tmp_real, p):
+            return b""
+        return _read_small(p)
 
     mpls_files = [(os.path.basename(p), rd(p)) for p in mpls_order]
     clpi = {}
@@ -837,7 +866,8 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
     backups = {}
     for it in listing:
         up = it["path"].upper()
-        if not it.get("dir") and up.startswith("BDMV/BACKUP/PLAYLIST/") and up.count("/") == 3:
+        if not it.get("dir") and up.startswith("BDMV/BACKUP/PLAYLIST/") and up.count("/") == 3 and \
+                ".." not in it["path"].split("/") and int(it.get("size") or 0) <= MAX_SMALL_FILE:
             backups.setdefault(os.path.basename(it["path"]), it["path"])
 
     def backup(names):

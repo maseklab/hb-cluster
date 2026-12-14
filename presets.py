@@ -34,6 +34,9 @@ MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_IMPORT_PRESETS = 500
 NAME_MAX = 80
 CLI_TIMEOUT_S = 60
+# S7 (2.16.0-dev.16, AUD-4.2): převod starších presetů (každý jedním spuštěním HandBrakeCLI) nejvýš tak dlouho celkem –
+# soubor se stovkami starších presetů dřív blokoval Manager desítky minut a prohlížeč skončil na vypršení času
+UPGRADE_BUDGET_S = 60.0
 
 HBC_FOLDER = "HB Cluster"
 
@@ -343,15 +346,23 @@ class ImportError_(Exception):
         self.detail = detail
 
 
-def walk_presets(lst, folder: str = "") -> list:
-    """[(složka, preset)] ze seznamu PresetList (složky do hloubky)."""
+WALK_MAX_DEPTH = 16
+
+
+def walk_presets(lst, folder: str = "", _depth: int = 0) -> list:
+    """[(složka, preset)] ze seznamu PresetList (složky do hloubky). S7 (2.16.0-dev.16, AUD-4.4): poškozený soubor
+    (složky zanořené do hloubky, ChildrenArray jako číslo, název jako objekt) se přeskočí – dřív Manager odpověděl
+    chybou 500 místo hlášení o poškozeném souboru."""
     out = []
-    for p in lst or []:
+    if not isinstance(lst, list) or _depth > WALK_MAX_DEPTH:
+        return out
+    for p in lst:
         if not isinstance(p, dict):
             continue
+        name = p.get("PresetName")
         if p.get("Folder"):
-            out.extend(walk_presets(p.get("ChildrenArray") or [], str(p.get("PresetName") or folder)))
-        elif p.get("PresetName"):
+            out.extend(walk_presets(p.get("ChildrenArray"), name if isinstance(name, str) and name else folder, _depth + 1))
+        elif isinstance(name, str) and name.strip():
             out.append((folder, p))
     return out
 
@@ -403,18 +414,31 @@ def cli_validate(hb: str, ver: dict, items: list, work_dir: str) -> tuple:
                 if re.search(r"(error|invalid|failed|unknown|could not)", ln, re.I) and "libnvidia" not in ln]
         major = int((ver or {}).get("VersionMajor") or 0)
         if major and major < PRESET_VERSION["VersionMajor"]:
-            for _, p in items:
+            # S7 (2.16.0-dev.16, AUD-4.2): každý preset do vlastního souboru a jen s úspěšným převodem (návratový kód
+            # 0 a stejný název) – dřív po neúspěšném převodu zůstal soubor předchozího presetu a uložil se pod cizím
+            # názvem. Nepřevedený preset → chyba u presetu (kód místo presetu), ne tichý import ve starém formátu.
+            t_end = time.monotonic() + UPGRADE_BUDGET_S
+            for i, (_, p) in enumerate(items):
                 n = p.get("PresetName")
                 if n not in listed:
                     continue
-                o = os.path.join(tmpd, "up.json")
+                left = t_end - time.monotonic()
+                if left <= 0:
+                    upgraded[n] = "upgrade_timeout"
+                    continue
+                o = os.path.join(tmpd, f"up-{i}.json")
                 rc2, _, _ = _run_cli([hb, "--preset-import-file", fp, "-Z", n, "--preset-export", n,
-                                      "--preset-export-file", o])
-                try:
-                    with open(o, "r", encoding="utf-8") as f:
-                        upgraded[n] = (json.load(f).get("PresetList") or [None])[0]
-                except (OSError, ValueError):
-                    pass
+                                      "--preset-export-file", o], timeout=max(5.0, min(CLI_TIMEOUT_S, left)))
+                got = None
+                if rc2 == 0:
+                    try:
+                        with open(o, "r", encoding="utf-8") as f:
+                            first = (json.load(f).get("PresetList") or [None])[0]
+                        if isinstance(first, dict) and first.get("PresetName") == n:
+                            got = first
+                    except (OSError, ValueError, AttributeError):
+                        got = None
+                upgraded[n] = got if got is not None else "upgrade_failed"
         return listed, " | ".join(errs[:3]), upgraded
     finally:
         try:

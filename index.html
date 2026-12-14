@@ -1652,7 +1652,7 @@ Core UI Architecture:
         </div>
         <div v-else-if="!prepView.length" class="hb-card p-6 text-center text-xs text-slate-400 space-y-2" data-prep-filter-empty>
           <div>{{ t('prep_filter_empty') }}</div>
-          <div v-if="prepQ.trim()" class="text-slate-500">{{ t('prep_search_none', prepQ.trim()) }}</div>
+          <div v-if="prepQLive.trim()" class="text-slate-500">{{ t('prep_search_none', prepQLive.trim()) }}</div>
           <button type="button" @click="prepResetFilters()" class="hb-link" data-prep-filter-reset>{{ t('prep_filter_reset') }}</button>
         </div>
 
@@ -1712,7 +1712,7 @@ Core UI Architecture:
                 <!-- film (nebo díl rozbalené série – pod hlavičkou série jako větev stromu) -->
                 <template v-for="(row, ri) in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'r' + row.id">
                   <tr :data-prep-row="row.id" @click="prepOpenDetail(row)"
-                      :class="[prepSel.includes(row.id) ? 'bg-sky-950/30' : '', prepRowDim(row) ? 'opacity-70' : '']" class="hover:bg-slate-800/40 cursor-pointer align-top">
+                      :class="[prepSelSet.has(row.id) ? 'bg-sky-950/30' : '', prepRowDim(row) ? 'opacity-70' : '']" class="hover:bg-slate-800/40 cursor-pointer align-top">
                     <td @click.stop><input type="checkbox" :value="row.id" v-model="prepSel" @change="prepRowCheck(row, $event)" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer mt-0.5"></td>
                     <td :class="prepTreeCls(e, ri, row)">
                       <div class="flex items-start gap-1.5 min-w-0">
@@ -1929,7 +1929,7 @@ Core UI Architecture:
               </div>
             </div>
             <div v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'pm' + row.id" @click="prepOpenDetail(row)" :data-prep-card="row.id"
-                 :class="[prepSel.includes(row.id) ? 'border-sky-600' : '', prepRowDim(row) ? 'opacity-70' : '', e.type === 'series' ? 'hb-card-branch' : '']" class="hb-card p-3 space-y-1.5 cursor-pointer">
+                 :class="[prepSelSet.has(row.id) ? 'border-sky-600' : '', prepRowDim(row) ? 'opacity-70' : '', e.type === 'series' ? 'hb-card-branch' : '']" class="hb-card p-3 space-y-1.5 cursor-pointer">
               <div class="flex items-start gap-2">
                 <input type="checkbox" @click.stop :value="row.id" v-model="prepSel" @change="prepRowCheck(row, $event)" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
                 <div class="min-w-0 flex-1">

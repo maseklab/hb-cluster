@@ -10,6 +10,7 @@ Modul workeru se do procesu Manageru nenačítá – běží jen tady (jako náh
 """
 import json
 import os
+import subprocess
 import sys
 
 
@@ -22,8 +23,11 @@ def main() -> int:
     if not wc.frames_args_ok(args):
         sys.stdout.write(json.dumps({"ok": False, "frames": [], "err": "bad_task"}))
         return 0
+    # S5 (2.16.0-dev.16, AUD-3.1): FFmpeg a HandBrakeCLI zůstanou ve skupině procesů tohoto procesu – Manager při
+    # vypršení času nebo zrušení ukončí celou skupinu (prep.kill_tree). Dřív si nástroje založily vlastní skupinu
+    # (svc_popen_kwargs) a po zabití frames_local běžely na Manageru dál.
     res = wc.svc_frames(args, req.get("tools") or {}, str(req.get("src") or ""), str(req.get("work_dir") or ""),
-                        hb_src=str(req.get("hb_src") or ""))
+                        hb_src=str(req.get("hb_src") or ""), popen_kw={"stdin": subprocess.DEVNULL})
     sys.stdout.write(json.dumps(res))
     return 0
 

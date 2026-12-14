@@ -75,6 +75,11 @@ const PREP_TABLE_DEFAULT = {
   sd: { analog: 'hbc:SD Analog', digital: 'hbc:SD Digital', unknown: 'manual' }
 };
 const PREP_YEARS_DEFAULT = { analog_until: 2001, verify_until: 2012 };
+// S10 (2.16.0-dev.16, REV-R2): Příprava se stovkami zdrojů – řazení jedním připraveným porovnávačem (stejné výsledky jako
+// localeCompare s týmiž volbami) a text pro hledání normalizovaný jen jednou pro stejný obsah (dřív při každém znaku)
+const PREP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const PREP_HAY_CACHE = new Map();
+const PREP_Q_DEBOUNCE_MS = 150;
 // Nové úlohy (2.16.0-dev.4): jazyky pro pravidla stop (ISO 639-2/T jako HandBrake; und = nezjištěný) a jejich názvy
 const PREP_LANG_CODES = ['ces', 'slk', 'eng', 'deu', 'fra', 'spa', 'ita', 'por', 'pol', 'hun', 'rus', 'ukr', 'nld', 'swe', 'dan', 'nor', 'fin', 'jpn', 'kor', 'zho', 'und'];
 const PREP_LANG_NAMES = {
@@ -255,6 +260,7 @@ createApp({
       // úlohy filmů a díly seriálů, potvrzení úklidu a odebrání jednoho řádku, hledání v presetech
       prepFilter: 'all',
       prepQ: '',                     // Nové úlohy: hledání textem (2.16.0-dev.7) – jen v paměti stránky
+      prepQLive: '',                 // hledaný text, podle kterého se filtruje (S10: 150 ms po posledním znaku, smazání hned)
       prepSortKey: 'added',          // 2.16.0-dev.8: řazení = klíč + směr (záhlaví sloupců i výběr Řadit)
       prepSortDir: 'desc',
       edDtsHot: false,               // 2.16.0-dev.8: najetí na Sloučit zvýrazní dvojice DTS-HD MA + jádro
@@ -770,7 +776,7 @@ createApp({
     // Hledání textem (2.16.0-dev.7): všechna slova musí být v názvu filmu, roku, seriálu a dílu, názvu souboru / složky,
     // cestě v Inputs nebo v názvu výstupu úlohy – bez ohledu na velká písmena a diakritiku. Počty u STAV jsou z nalezených.
     prepQWords() {
-      const q = this.prepNorm(this.prepQ);
+      const q = this.prepNorm(this.prepQLive);
       return q ? q.split(/\s+/).filter(Boolean) : [];
     },
     prepQItems() {
@@ -894,13 +900,23 @@ createApp({
       const key = this.prepSortKey || 'added';
       const dir = this.prepSortDir === 'asc' ? 1 : -1;
       const film = r => r.film || {};
-      const ttl = r => String(film(r).title || r.name || '').toLowerCase();
-      const added = r => Date.parse(r.added_at || '') || 0;
+      // S10 (REV-R2): název a čas přidání se pro každý zdroj spočítají při řazení jen jednou (dřív při každém porovnání)
+      const ttlC = new Map(), addC = new Map();
+      const ttl = r => {
+        let v = ttlC.get(r);
+        if (v === undefined) { v = String(film(r).title || r.name || '').toLowerCase(); ttlC.set(r, v); }
+        return v;
+      };
+      const added = r => {
+        let v = addC.get(r);
+        if (v === undefined) { v = Date.parse(r.added_at || '') || 0; addC.set(r, v); }
+        return v;
+      };
       const stOrder = { review: 0, ready: 1, loading: 2, error: 3, queued: 4, done: 5, missing: 6 };
-      const byName = (a, b) => ttl(a).localeCompare(ttl(b), undefined, { numeric: true, sensitivity: 'base' }) || (a.id - b.id);
+      const byName = (a, b) => PREP_COLLATOR.compare(ttl(a), ttl(b)) || (a.id - b.id);
       const main = r => (r.info && r.info.main) || {};
       const job0 = r => (r.jobs || [])[0] || {};
-      const txt = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+      const txt = (a, b) => PREP_COLLATOR.compare(String(a || ''), String(b || ''));
       // vzestupné porovnání podle klíče; směr se násobí, při shodě vždy název A–Z (stabilní pořadí)
       const asc = {
         added: (a, b) => (added(a) - added(b)) || (a.id - b.id),
@@ -955,6 +971,27 @@ createApp({
       return out;
     },
     prepSelJobIds() { return this.prepSelJobRows.map(j => j.draft); },
+    // S10 (2.16.0-dev.16, REV-R1): výběr jako množiny – zaškrtnutí v řádku bez procházení celého výběru (stovky zdrojů)
+    prepSelSet() { return new Set(this.prepSel); },
+    prepSelJobsSet() { return new Set(this.prepSelJobs); },
+    // Společné skupiny nabídky presetu ve sloupci Preset (oblíbené, HB Cluster, z tabulky „Který preset kdy“); skupinu
+    // „současný preset“ přidá prepPresetMenu podle úlohy (mezipaměť cur platí do příští změny presetů nebo Nastavení)
+    prepPresetMenuBase() {
+      const items = this.presets.items || [];
+      const byKey = Object.fromEntries(items.map(p => [p.key, p]));
+      const seen = new Set(), groups = [];
+      const grp = (label, keys) => {
+        const it = [];
+        for (const k of keys) if (byKey[k] && !seen.has(k)) { seen.add(k); it.push(byKey[k]); }
+        if (it.length) groups.push({ label, items: it });
+      };
+      grp(this.t('prep_preset_grp_fav'), Object.keys((this.state.settings && this.state.settings.prep_preset_favs) || {}));
+      grp('HB Cluster', items.filter(p => p.kind === 'hbc').map(p => p.key));
+      const tbl = this.prepTable || {};
+      grp(this.t('prep_preset_grp_table'), Object.values(tbl).flatMap(r => Object.values(r || {})).filter(k => k && k !== 'manual'));
+      this.t('prep_preset_grp_cur');          // závislost na jazyku i pro skupinu „současný preset“
+      return { byKey, seen, groups, cur: new Map() };
+    },
     // hodnoty pro lištu výběru (P8): u vybraných zdrojů film a verze, k tomu jednotlivě vybrané úlohy
     prepSelVals() {
       const sel = new Set(this.prepSel), jobs = new Set(this.prepSelJobs), out = [];
@@ -1379,13 +1416,11 @@ createApp({
       };
       // Časy v logu jsou v místním čase toho, kdo je zapsal (Manager v kontejneru bez TZ = UTC, Windows worker = čas PC).
       // Pro společnou časovou osu se přepočítají na čas tohoto prohlížeče (posuny hlásí Manager a workery, 2.14).
-      const offOf = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
-      const mgrOff = offOf(this.state?.tz_offset_min);
-      const wkOff = new Map();
-      for (const w of (this.state?.workers || [])) {
-        const o = offOf(w?.telemetry?.diag?.tz_off);
-        wkOff.set(w.worker_name, o !== null ? o : (w.is_windows === false ? 0 : null));
-      }
+      // S10 (2.16.0-dev.16, AUD-5.5c): posuny času z logTzKey (text) – stav se mění každé 2 s, ale přepočet celého logu
+      // (až 2000 řádků) jen když se změní posuny nebo samotný log (dřív dvakrát každé 2 s)
+      const tz = JSON.parse(this.logTzKey || '{"m":null,"w":[]}');
+      const mgrOff = tz.m;
+      const wkOff = new Map(tz.w);
       const pad2 = (n) => String(n).padStart(2, '0');
       const toEpoch = (date, time, src) => {
         const [y, mo, d] = date.split('-').map(Number);
@@ -1419,6 +1454,17 @@ createApp({
       const mgr = (this.logsData?.manager_logs || []).map((l) => parse(l, 'MANAGER'));
       const wrk = (this.logsData?.worker_logs || []).map((l) => parse(l, 'W'));
       return mgr.concat(wrk).map((e, i) => ({ ...e, ord: i })).sort((a, b) => (a.ep === b.ep ? a.ord - b.ord : a.ep - b.ep));
+    },
+    // Posuny času Manageru a workerů pro Živé logy jako text: computed allLogEntries se přepočítá jen při změně (Vue 3.4+
+    // nespouští závislé computed, když se hodnota nezměnila) – S10 (2.16.0-dev.16, AUD-5.5c)
+    logTzKey() {
+      const offOf = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+      const w = [];
+      for (const x of (this.state?.workers || [])) {
+        const o = offOf(x?.telemetry?.diag?.tz_off);
+        w.push([x.worker_name, o !== null ? o : (x.is_windows === false ? 0 : null)]);
+      }
+      return JSON.stringify({ m: offOf(this.state?.tz_offset_min), w });
     },
     // Shrnutí nástrojů a úložiště pro sbalený řádek v Monitoringu
     monToolsSummary() {
@@ -2326,6 +2372,16 @@ createApp({
     }
   },
   watch: {
+    // S10 (2.16.0-dev.16, REV-R2): hledání v Přípravě filtruje 150 ms po posledním znaku (při stovkách zdrojů se tabulka
+    // nepřekresluje po každém písmenu); smazání hledání platí hned
+    prepQ: {
+      flush: 'sync',
+      handler(v) {
+        clearTimeout(this._prepQTimer);
+        if (!String(v || '').trim()) { this.prepQLive = v || ''; return; }
+        this._prepQTimer = setTimeout(() => { this.prepQLive = this.prepQ; }, PREP_Q_DEBOUNCE_MS);
+      }
+    },
     'addWorkerModal.linWorkerName'(nv, ov) {
       // the suggested data folder follows the worker name (each worker needs its own /data); a typed folder stays
       const m = this.addWorkerModal;
@@ -4629,11 +4685,20 @@ createApp({
     prepHay(r) {
       const f = r.film || {};
       const parts = [f.title, f.year, f.show, f.ep_label, r.name, r.rel, ...(r.jobs || []).map(j => j.out)];
-      return this.prepNorm(parts.filter(x => x != null && x !== '').join(' '));
+      const raw = parts.filter(x => x != null && x !== '').join(' ');
+      // S10 (REV-R2): normalizace (NFD, bez diakritiky) jen jednou pro stejný text – i po obnovení seznamu z Manageru
+      let h = PREP_HAY_CACHE.get(raw);
+      if (h === undefined) {
+        if (PREP_HAY_CACHE.size >= 5000) PREP_HAY_CACHE.clear();
+        h = this.prepNorm(raw);
+        PREP_HAY_CACHE.set(raw, h);
+      }
+      return h;
     },
     searchOpenPrep() {
       // z globálního hledání do Přípravy se stejným hledaným textem
       this.prepQ = (this.searchQuery || '').trim();
+      this.prepQLive = this.prepQ;                    // přenesené hledání platí hned (bez čekání na psaní)
       this.prepSearchOpen = !!this.prepQ;
       this.switchTab('prep');
     },
@@ -4748,7 +4813,7 @@ createApp({
       const m = this.prepMain(row) || {};
       return String(m.res || '').toUpperCase() === '4K' || Number(m.height || 0) > 1100 || Number(m.width || 0) > 2600;
     },
-    prepSelAny4k() { return (this.prep.items || []).some(r => this.prepSel.includes(r.id) && this.prepIs4k(r)); },
+    prepSelAny4k() { const sel = this.prepSelSet; return (this.prep.items || []).some(r => sel.has(r.id) && this.prepIs4k(r)); },
     prepMainSub(row) {
       const m = this.prepMain(row);
       if (!m) return '';
@@ -5291,7 +5356,7 @@ createApp({
       return ['queued', 'review', 'ready', 'done', 'failed'].filter(k => c[k]).map(k => ({ k, n: c[k], label: this.t('prep_sum_' + k, c[k]), cls: cls[k] }));
     },
     prepToggleSeries(g) { this.prepOpenSeries = { ...this.prepOpenSeries, [g.key]: !this.prepOpenSeries[g.key] }; },
-    prepSeriesSel(g) { return g.rows.length > 0 && g.rows.every(r => this.prepSel.includes(r.id)); },
+    prepSeriesSel(g) { const sel = this.prepSelSet; return g.rows.length > 0 && g.rows.every(r => sel.has(r.id)); },
     prepSeriesToggleSel(g, on) {
       const ids = g.rows.map(r => r.id);
       this.prepSel = on ? [...new Set([...this.prepSel, ...ids])] : this.prepSel.filter(i => !ids.includes(i));
@@ -5439,7 +5504,7 @@ createApp({
       this.prepHelpOpen = false;
       try { localStorage.setItem('hb_prep_intro_ok', '1'); } catch (e) { /* bez paměti prohlížeče zůstane úvod vidět */ }
     },
-    prepJobChecked(row, j) { return this.prepSel.includes(row.id) || this.prepSelJobs.includes(j.draft); },
+    prepJobChecked(row, j) { return this.prepSelSet.has(row.id) || this.prepSelJobsSet.has(j.draft); },
     prepToggleJob(row, j, on) {
       if (!on && this.prepSel.includes(row.id)) {
         // zdroj byl vybraný celý: odškrtnutím jedné úlohy zůstanou vybrané ostatní úlohy zdroje
@@ -5454,20 +5519,18 @@ createApp({
     // preset kdy“ a současný preset; „Další presety…“ ukáže v tom řádku všechny
     prepPresetMenu(j) {
       if (this.prepPresetAll[j.draft]) return this.edPresetGroups;
-      const items = this.presets.items || [];
-      const byKey = Object.fromEntries(items.map(p => [p.key, p]));
-      const seen = new Set(), groups = [];
-      const grp = (label, keys) => {
-        const it = [];
-        for (const k of keys) if (byKey[k] && !seen.has(k)) { seen.add(k); it.push(byKey[k]); }
-        if (it.length) groups.push({ label, items: it });
-      };
-      grp(this.t('prep_preset_grp_fav'), Object.keys((this.state.settings && this.state.settings.prep_preset_favs) || {}));
-      grp('HB Cluster', items.filter(p => p.kind === 'hbc').map(p => p.key));
-      const tbl = this.prepTable || {};
-      grp(this.t('prep_preset_grp_table'), Object.values(tbl).flatMap(r => Object.values(r || {})).filter(k => k && k !== 'manual'));
-      if (j.preset_key) grp(this.t('prep_preset_grp_cur'), [j.preset_key]);
-      return groups;
+      // S10 (2.16.0-dev.16, REV-R1): společné skupiny se staví jednou (prepPresetMenuBase), pro řádek jen skupina
+      // „současný preset“ – dřív se pro každou úlohu při každém překreslení procházely všechny presety
+      const b = this.prepPresetMenuBase;
+      const pk = j.preset_key || '';
+      let g = b.cur.get(pk);
+      if (g === undefined) {
+        g = (pk && b.byKey[pk] && !b.seen.has(pk))
+          ? b.groups.concat([{ label: this.t('prep_preset_grp_cur'), items: [b.byKey[pk]] }])
+          : b.groups;
+        b.cur.set(pk, g);
+      }
+      return g;
     },
     async prepJobPreset(j, ev) {
       const v = ev && ev.target ? ev.target.value : '';
@@ -7672,7 +7735,15 @@ createApp({
         if (r.ok) {
           const before = this.visibleLogEntries.length;
           const lastKey = before ? this.visibleLogEntries[before - 1].raw : '';
-          this.logsData = await r.json();
+          const nd = await r.json();
+          // S10 (2.16.0-dev.16, AUD-5.5c): beze změny logu nic nepřepisovat (přepočet a překreslení až 2000 řádků)
+          const sig = (d) => {
+            const m = (d && d.manager_logs) || [], w = (d && d.worker_logs) || [];
+            return m.length + '|' + w.length + '|' + (m[m.length - 1] || '') + '|' + (w[w.length - 1] || '') + '|' + (m[0] || '') + '|' + (w[0] || '')
+              + '|' + ((d && d.workers_with_logs) || []).join(',');
+          };
+          if (sig(nd) === sig(this.logsData)) return;
+          this.logsData = nd;
           if (this.logsAutoScroll && !this.logsUserScrolled) {
             this.scrollLogsToBottom();
           } else {
@@ -8875,13 +8946,16 @@ createApp({
       };
       // S nástroji: když je Manager ještě nemá (žádný Windows worker v clusteru), stáhne Windows sadu teď (2.15)
       const needWinTools = payload.include_binaries && (this.state.toolset?.platforms?.windows?.state !== 'ok');
-      if (needWinTools) this.toast(this.t('toast_ts_pkg_fetching'));
+      if (needWinTools) {
+        this.toast(this.t('toast_ts_pkg_fetching'));
+        await this.toolsetPrepareWait('windows', 240000);
+      }
       try {
         const r = await this.apiFetch('/api/v2/workers/package/windows', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        }, payload.include_binaries ? 240000 : 20000);
+        }, payload.include_binaries ? 90000 : 20000);
         if (!r.ok) {
           this.toast(this.t('toast_mgr_unreachable'), 'error');
           return;
@@ -8904,6 +8978,23 @@ createApp({
       } catch (e) {
         this.toast(this.t('toast_mgr_unreachable'), 'error');
       }
+    },
+    // S9 (2.16.0-dev.16, AUD-1.9): nástroje platformy si Manager stáhne předem a web stav sleduje sám – požadavek na
+    // balíček pak nečeká minuty (proxy jako Cloudflare dlouhé spojení po 100 s ukončí)
+    async toolsetPrepareWait(platform, maxMs) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < maxMs) {
+        let d = null;
+        try {
+          const r = await this.apiFetch('/api/v2/toolset/prepare', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ platform })
+          }, 20000);
+          d = r.ok ? await r.json().catch(() => null) : null;
+        } catch (e) { d = null; }
+        if (d && (d.ready || d.failed)) return !!d.ready;
+        await new Promise(res => setTimeout(res, 3000));
+      }
+      return false;
     },
     downloadLinuxComposeFile() {
       if (!this.isValidWorkerName(this.addWorkerModal.linWorkerName)) {

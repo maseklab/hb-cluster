@@ -167,6 +167,14 @@ def job_has_manual_pcm(item) -> bool:
     return False
 
 
+def worker_version_ok(version: str) -> bool:
+    """Worker umí ruční LPCM 1:1 i „Převést bez Pre-Muxu“ (≥ 2.16.0-dev.14) – pak se obsah úlohy nemusí číst."""
+    try:
+        return mc._version_tuple(str(version or "")) >= mc._version_tuple(NO_PREMUX_MIN_WORKER)
+    except Exception:
+        return False
+
+
 def worker_ok_for(item, version: str, no_premux: bool = False) -> bool:
     """Dostane worker této verze úlohu? (ruční LPCM 1:1 u stopy, Převést bez Pre-Muxu → worker ≥ 2.16.0-dev.14)"""
     if not (no_premux or job_has_manual_pcm(item)):

@@ -93,6 +93,16 @@ def inputs_root() -> str:
     return mc.get_manager_inputs_dir()
 
 
+def _jdict(raw) -> dict:
+    """JSON → slovník; poškozený záznam nebo jiný typ (seznam, null) → {}. S10 (2.16.0-dev.16, AUD-3.12e): dřív
+    platný JSON jiného typu shodil čtení (AttributeError) místo bezpečné výchozí hodnoty."""
+    try:
+        d = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
 def _real(p: str) -> str:
     return os.path.realpath(p)
 
@@ -407,7 +417,7 @@ class _Folders:
             try:
                 with open(FOLDERS_FILE, "r", encoding="utf-8") as f:
                     d = json.load(f)
-                if d.get("format") == FOLDER_FORMAT and isinstance(d.get("items"), dict):
+                if isinstance(d, dict) and d.get("format") == FOLDER_FORMAT and isinstance(d.get("items"), dict):
                     self.cache = d["items"]
             except (OSError, ValueError):
                 pass
@@ -492,7 +502,9 @@ class _Folders:
             self.last_save = time.monotonic()
         try:
             os.makedirs(PREP_DIR, exist_ok=True)
-            tmp = FOLDERS_FILE + ".tmp"
+            # S10 (2.16.0-dev.16, AUD-3.12f): vlastní dočasný soubor pro každý zápis – vlákno složek a vypnutí Manageru
+            # mohou ukládat současně (dřív oba přes folders.json.tmp → poškozený soubor nebo FileNotFoundError)
+            tmp = f"{FOLDERS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(data)
             os.replace(tmp, FOLDERS_FILE)
@@ -622,6 +634,8 @@ def discover(rel_paths, recursive: bool = True, limit: int = MAX_ADD_SOURCES) ->
 
 # ------------------------------------------------------------------------------ nástroje
 _hb_version_cache = {}
+_hb_version_retry_at = {}         # klíč → kdy znovu zkusit HandBrakeCLI --version po neúspěchu (S5)
+HB_VERSION_RETRY_S = 60.0
 
 
 def hb_binary() -> str:
@@ -645,7 +659,7 @@ def hb_version(hb: str = "") -> str:
         key = (hb, st.st_mtime, st.st_size)
     except OSError:
         return ""
-    if key in _hb_version_cache:
+    if key in _hb_version_cache and (_hb_version_cache[key] or time.monotonic() < _hb_version_retry_at.get(key, 0)):
         return _hb_version_cache[key]
     ver = ""
     try:
@@ -657,6 +671,11 @@ def hb_version(hb: str = "") -> str:
         ver = ""
     _hb_version_cache.clear()
     _hb_version_cache[key] = ver
+    _hb_version_retry_at.clear()
+    if not ver:
+        # S5 (2.16.0-dev.16, AUD-3.9): jednorázová chyba / vypršený čas `--version` platí jen minutu – dřív prázdná verze
+        # zůstala v mezipaměti do restartu Manageru a skeny se už nikdy nesvěřily workerům
+        _hb_version_retry_at[key] = time.monotonic() + HB_VERSION_RETRY_S
     return ver
 
 
@@ -674,7 +693,7 @@ def hb_version_nowait() -> str:
         key = (hb, st.st_mtime, st.st_size)
     except OSError:
         return ""
-    if key in _hb_version_cache:
+    if key in _hb_version_cache and (_hb_version_cache[key] or time.monotonic() < _hb_version_retry_at.get(key, 0)):
         return _hb_version_cache[key]
     if _hb_version_bg.acquire(blocking=False):
         def run():
@@ -715,6 +734,10 @@ def kill_tree(p, grace: float = 5.0):
         else:
             p.kill()
     except OSError:
+        pass
+    try:
+        p.wait(timeout=5)            # S10 (2.16.0-dev.16, AUD-3.12g): sklidit proces po SIGKILL (žádný zombie, returncode)
+    except Exception:
         pass
 
 
@@ -833,6 +856,8 @@ def ffprobe_file(path: str, on_proc=None) -> dict:
     try:
         d = json.loads(out.decode("utf-8", "replace") or "{}")
     except ValueError:
+        d = {}
+    if not isinstance(d, dict):
         d = {}
     if not d.get("streams"):
         raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"ffprobe rc={rc}")
@@ -1097,6 +1122,37 @@ def bd_scan_order(structure: dict) -> list:
     return out
 
 
+def _rekey_scanned_titles(hbres: dict, by_pl: dict) -> None:
+    """S6 (2.16.0-dev.16, AUD-3.3): po přečíslování titulů Blu-ray (čísla HandBrake se lišila od odhadu nebo od jiného
+    systému) přeznačit i už naskenované tituly a hlavní film podle playlistu – dřív zůstaly pod starými čísly a titul
+    naskenovaný po přečíslování mohl pod stejným číslem přepsat hlavní film (tabulka pak ukazovala jiný hlavní titul).
+    Titul, jehož playlist nový sken nezná, zůstane pod svým číslem, pokud ho nezabere titul s novým číslem."""
+    old = hbres.get("titles") or {}
+    if not old or not by_pl:
+        return
+    new, keep = {}, {}
+    main_pl = None
+    main_old = hbres.get("main")
+    for k, tj in old.items():
+        pl = _int((tj or {}).get("Playlist"), -1) if isinstance(tj, dict) else -1
+        if main_old is not None and str(k) == str(main_old):
+            main_pl = pl
+        n = by_pl.get(pl)
+        if n:
+            tj2 = dict(tj)
+            tj2["Index"] = int(n)
+            new[str(int(n))] = tj2
+        else:
+            keep[str(k)] = tj
+    for k, tj in keep.items():
+        new.setdefault(k, tj)
+    hbres["titles"] = new
+    if main_old is not None:
+        n = by_pl.get(main_pl) if main_pl is not None else None
+        if n:
+            hbres["main"] = int(n)
+
+
 def bd_main_candidates(structure: dict, n: int = MAIN_CANDIDATES) -> list:
     """Kandidáti na hlavní film: nejdelší tituly (aspoň 70 % nejdelšího), každá jiná skladba úseků jen jednou;
     přednost má delší, při shodě víc kapitol a nižší číslo titulu (podobně jako výběr hlavního filmu v HandBrake)."""
@@ -1105,7 +1161,9 @@ def bd_main_candidates(structure: dict, n: int = MAIN_CANDIDATES) -> list:
         return []
     longest = max(t["duration"] for t in titles)
     pool = [t for t in titles if t["duration"] >= 0.7 * longest]
-    pool.sort(key=lambda t: (-round(t["duration"]), -t["chapters"], t["hb"]))
+    # S6 (2.16.0-dev.16, AUD-3.3): titul bez čísla HandBrake (playlist, který HandBrake při přečíslování vynechal) má
+    # číslo None – při shodě délky a kapitol by porovnání None s číslem shodilo načtení disku (TypeError)
+    pool.sort(key=lambda t: (-round(t["duration"]), -t["chapters"], t["hb"] if t.get("hb") is not None else 1 << 30))
     out, seen = [], set()
     for t in pool:
         sig = tuple(tuple(s) for s in t.get("segments") or [])
@@ -1128,7 +1186,7 @@ def cache_load(key: str):
     try:
         with open(p, "r", encoding="utf-8") as f:
             d = json.load(f)
-        if d.get("format") != CACHE_FORMAT or d.get("key") != key:
+        if not isinstance(d, dict) or d.get("format") != CACHE_FORMAT or d.get("key") != key:
             return None
         try:
             os.utime(p, None)              # naposledy použito – úklid maže nejdéle nepoužité
@@ -1273,11 +1331,20 @@ def job_source_index(force: bool = False) -> dict:
             entries[jid] = ([x for x in str(key or "").split("/") if x], "done", at, name or "")
         elif cur[1] == "done" and not cur[3]:
             entries[jid] = (cur[0], "done", cur[2] or at, name or "")
+    try:
+        root_parts = _path_parts(inputs_root())
+    except Exception:
+        root_parts = []
     for jid in sorted(entries):
         parts, kind, at, name = entries[jid]
         if not parts:
             continue
-        for i in range(len(parts)):
+        # S10 (2.16.0-dev.16, AUD-3.12a): cesta uvnitř Inputs Manageru (úlohy z Přípravy, převedené zdroje) = jen přesná
+        # relativní cesta – konce cesty jen u cest odjinud (fronta z HandBrake GUI s cestou Windows). Dřív i samotný
+        # název souboru: převedený /inputs/StaryFilm/movie.mkv označil jako převedený i nový /inputs/movie.mkv.
+        starts = [len(root_parts)] if (root_parts and len(parts) > len(root_parts)
+                                        and parts[:len(root_parts)] == root_parts) else range(len(parts))
+        for i in starts:
             key = "/".join(parts[i:])
             rec = m.get(key)
             if rec is None:
@@ -1393,6 +1460,8 @@ class _Engine:
         self.title_pending = {}   # id → {klíč titulu}
         # 2.16.0-dev.6: skeny na Manageru najednou (Skenů najednou) – ostatní souběžné skeny dělají workery
         self.local_running = 0
+        # S6 (2.16.0-dev.16, AUD-3.8): zdroje, které se mají načíst znovu, jakmile dojede jejich zastavené načítání
+        self._requeue = set()
 
     # -------------------------------------------------------------- spuštění
     def start(self):
@@ -1484,8 +1553,14 @@ class _Engine:
         ids = [int(i) for i in ids]
         with self.lock:
             for i in ids:
+                if i in self.active:
+                    # S6 (2.16.0-dev.16, AUD-3.8): zdroj se ještě načítá (zastavený HandBrake dojíždí) – zařadí se, až
+                    # doběhne (_take_requeue). Dřív se požadavek ztratil (a zastavení zrušilo) a „Načíst znovu“
+                    # nechalo zdroj natrvalo „Čeká“.
+                    self._requeue.add(i)
+                    continue
                 self.stop_ids.discard(i)
-                if i in self.read_q or i in self.scan_q or i in self.active:
+                if i in self.read_q or i in self.scan_q:
                     continue
                 if front:
                     self.read_q.appendleft(i)
@@ -1493,12 +1568,24 @@ class _Engine:
                     self.read_q.append(i)
             self.cond.notify_all()
 
+    def _take_requeue(self, sid) -> bool:
+        """Pod zámkem: zdroj, který doběhl a má se načíst znovu (S6) → na začátek fronty. True = zařazen."""
+        if sid not in self._requeue or self.stopping:
+            return False
+        self._requeue.discard(sid)
+        self.stop_ids.discard(sid)
+        if sid not in self.read_q and sid not in self.scan_q:
+            self.read_q.appendleft(sid)
+        self.cond.notify_all()
+        return True
+
     def cancel(self, ids=None) -> int:
         """Zastaví načítání vybraných zdrojů (None = všech). Vrátí počet zastavených."""
         with self.lock:
             if ids is None:
                 ids = set(self.read_q) | set(self.scan_q) | set(self.active)
             ids = {int(i) for i in ids}
+            self._requeue.difference_update(ids)
             hit = set()
             for q in (self.read_q, self.scan_q):
                 for i in list(q):
@@ -1599,16 +1686,22 @@ class _Engine:
                 mc.logger.warning(f"prep: read {sid}: {e}")
                 self._finish_error(sid, str(e))
             finally:
+                requeued = False
                 with self.lock:
                     a = self.active.get(sid)
                     if a and a.get("phase") == "reading":
                         self.active.pop(sid, None)
+                        requeued = self._take_requeue(sid)
                     self.cond.notify_all()
+                if requeued:
+                    self._set_status([sid], "waiting", "")
 
     def _presence_check(self):
         """Zdroj smazaný z Inputs → „Nenalezeno“; vrácený zpět → načíst znovu (obvykle z mezipaměti). Jen stat."""
         gone, back = [], []
-        if not os.path.isdir(inputs_root()):          # celé Inputs nedostupné (nepřipojený disk) – nic neměnit
+        # celé Inputs nedostupné – nic neměnit. S6 (2.16.0-dev.16, AUD-3.7): i prázdná složka (odpojený disk NASu nechá
+        # na Linuxu prázdný přípojný bod) – dřív se všechny zdroje označily „Nenalezeno“ a po připojení načetly znovu
+        if not _inputs_available():
             return
         db = SessionLocal()
         try:
@@ -1730,12 +1823,15 @@ class _Engine:
         with self.lock:
             self.active.pop(sid, None)
             stopped = self.stopping or sid in self.stop_ids
-            if not stopped:
+            requeued = self._take_requeue(sid)
+            if not stopped and not requeued:
                 self._pending[sid] = {"data": data, "key": key, "timings": timings, "abs": abs_p}
                 self.scan_q.append(sid)
             self.stop_ids.discard(sid)
             self.cond.notify_all()
-        if stopped:
+        if requeued:
+            self._set_status([sid], "waiting", "")
+        elif stopped:
             self._set_status([sid], "cancelled", "")
 
     # -------------------------------------------------------------- 2. fáze: sken HandBrake
@@ -1789,7 +1885,10 @@ class _Engine:
                     self.active.pop(sid, None)
                     self._scan_data.pop(sid, None)
                     self.stop_ids.discard(sid)
+                    requeued = self._take_requeue(sid)
                     self.cond.notify_all()
+                if requeued:
+                    self._set_status([sid], "waiting", "")
                 if tjob is not None:
                     self.bump()
                     hook = ON_TITLES_SCANNED
@@ -1839,8 +1938,10 @@ class _Engine:
                 return run_hb_scan(abs_p, title, previews, min_duration, on_proc, prog, should_stop=stop)
             finally:
                 self._local_done()
+        # S5 (2.16.0-dev.16, AUD-3.9): verzi HandBrake zjistit i za cenu čekání (vlákno skenu) – s hb_version_nowait()
+        # šel první sken po startu Manageru nebo po výměně sady nástrojů na Manager i v režimu „Jen workery“
         res = svc.run("scan", sid, rel, {"title": int(title), "previews": int(previews), "min_duration": int(min_duration)},
-                      prio, hb_version_nowait(), should_stop=stop,
+                      prio, hb_version(), should_stop=stop,
                       on_status=lambda st, w: self._svc_status(sid, st, w),
                       on_frac=lambda fr: prog(0, 0, 0, 0, fr) if prog else None, local_fn=local)
         return _svc_scan_result(res, abs_p)
@@ -1920,6 +2021,7 @@ class _Engine:
         hbres["_renum"] = True
         for t in st.get("titles") or []:
             t["hb"] = by_pl.get(t["num"])
+        _rekey_scanned_titles(hbres, by_pl)
         st["numbering"] = "handbrake"
         row = self._row(sid) or {}
         mc.append_manager_log(mc.T("prep_log_numbering", row.get("name") or "?", 1))
@@ -1942,7 +2044,7 @@ class _Engine:
                 self._local_done()
         args = {"title": int(t.get("hb") or 0), "playlist": int(t["num"]), "previews": HB_PREVIEWS,
                 "list_previews": HB_LIST_PREVIEWS}
-        res = svc.run("bd_title", sid, data.get("rel") or "", args, prio, hb_version_nowait(), should_stop=stop,
+        res = svc.run("bd_title", sid, data.get("rel") or "", args, prio, hb_version(), should_stop=stop,
                       on_status=lambda st, w: self._svc_status(sid, st, w),
                       on_frac=lambda fr: prog(0, 0, 0, 0, fr), local_fn=local)
         if not isinstance(res, dict) or res.get("cancelled"):
@@ -1972,6 +2074,7 @@ class _Engine:
             hbres["_renum"] = True
             for x in st.get("titles") or []:
                 x["hb"] = by_pl.get(x["num"])
+            _rekey_scanned_titles(hbres, by_pl)
             st["numbering"] = "handbrake"
             row = self._row(sid) or {}
             mc.append_manager_log(mc.T("prep_log_numbering", row.get("name") or "?", 1))
@@ -2073,7 +2176,13 @@ class _Engine:
 
         def merge(d):
             h = d.setdefault("hb", {})
-            h.setdefault("titles", {}).update(hbres["titles"])
+            if renum:
+                # S6 (2.16.0-dev.16, AUD-3.3): po přečíslování platí naskenované tituly i hlavní film pod novými čísly
+                h["titles"] = dict(hbres["titles"])
+                if hbres.get("main") is not None:
+                    h["main"] = hbres.get("main")
+            else:
+                h.setdefault("titles", {}).update(hbres["titles"])
             h["runs"] = (hbres.get("runs") or [])[-200:]
             if renum:
                 h["numbering"] = "handbrake"
@@ -2285,10 +2394,7 @@ def _add_bitrate(info: dict, data: dict):
 
 
 def _info_outdated(raw) -> bool:
-    try:
-        i = json.loads(raw) if raw else {}
-    except ValueError:
-        return True
+    i = _jdict(raw)
     return i.get("cf") != CACHE_FORMAT or i.get("if") != INFO_FORMAT
 
 
@@ -2533,10 +2639,7 @@ def _drafts_by_source(db, sids=None) -> dict:
         q = q.filter(models.PrepItem.source_id.in_(list(sids)))
     out = {}
     for did, sid, title, pk, notes, upd in q.order_by(models.PrepItem.id).all():
-        try:
-            nt = json.loads(notes) if notes else {}
-        except ValueError:
-            nt = {}
+        nt = _jdict(notes)
         out.setdefault(int(sid), []).append({"id": int(did), "title": title, "preset_key": pk or "", "notes": nt,
                                              "updated": upd.isoformat() + "Z" if upd else ""})
     def _order(d):                                # hlavní úloha první, díly seriálu podle čísla, odvozené verze za ní
@@ -2583,10 +2686,7 @@ def _sent_by_source(db, sids=None) -> dict:
             k = SENT_KIND[st_]
         else:
             continue                                  # zrušená nebo smazaná nepřevedená úloha
-        try:
-            nt = json.loads(notes) if notes else {}
-        except ValueError:
-            nt = {}
+        nt = _jdict(notes)
         sm = nt.get("sum") or {}
         at = (j[1] if j and j[1] else (done.get(jid) or (None,))[0])
         out.setdefault(int(sid), []).append({
@@ -2671,14 +2771,8 @@ def series_context(entries) -> dict:
 
 
 def _row_view(r, index, live, drafts=None, sent=None, sctx=None) -> dict:
-    try:
-        info = json.loads(r.info) if r.info else {}
-    except ValueError:
-        info = {}
-    try:
-        tm = json.loads(r.timings) if r.timings else {}
-    except ValueError:
-        tm = {}
+    info = _jdict(r.info)
+    tm = _jdict(r.timings)
     marks = job_marks_for(r.rel_path, index)
     v = {"id": r.id, "rel": r.rel_path, "name": r.name, "kind": r.kind, "size": int(r.size_bytes or 0), "status": r.status,
          "detail": r.detail or "", "info": info, "timings": tm, "marks": marks,
@@ -2793,8 +2887,10 @@ def source_detail(sid: int) -> dict:
         with ENGINE.lock:
             data = (ENGINE._pending.get(view["id"]) or ENGINE._scan_data.get(view["id"]) or {}).get("data")
     st = (data or {}).get("structure") or {}
-    hbres = (data or {}).get("hb") or {}
-    scanned = {k: hb_title_summary(t) for k, t in (hbres.get("titles") or {}).items()}
+    # S6 (2.16.0-dev.16, AUD-3.10): během skenu do slovníků zapisuje skener – kopie najednou (dict() / list() proběhnou
+    # bez přerušení) a pak se prochází kopie; dřív detail otevřený během skenu disku občas spadl s HTTP 500
+    hbres = dict((data or {}).get("hb") or {})
+    scanned = {k: hb_title_summary(t) for k, t in dict(hbres.get("titles") or {}).items()}
     titles = []
     for t in st.get("titles") or []:
         tv = {k: t[k] for k in ("hb", "mpls", "duration", "chapters", "items", "angles", "size") if k in t}
@@ -2813,7 +2909,7 @@ def source_detail(sid: int) -> dict:
     view["filtered"] = (st.get("filtered") or [])[:500]
     view["scanned"] = scanned
     view["probe"] = (data or {}).get("probe")
-    view["runs"] = hbres.get("runs") or []
+    view["runs"] = list(hbres.get("runs") or [])
     view["numbering"] = hbres.get("numbering") or st.get("numbering") or ""
     view["playlists_total"] = st.get("playlists_total", 0)
     return view

@@ -1,0 +1,45 @@
+name: Auto re-run
+
+# 2.16.0-dev.16: když běh Build nebo Tools skončí chybou, jednou se automaticky zopakují jen neúspěšné joby
+# (gh run rerun --failed) – chyby na straně GitHubu (výpadek GHCR, zápis mezipaměti, „internal error“ běžícího stroje)
+# se tak spraví bez zásahu. Skutečná chyba v kódu selže znovu a běh zůstane červený: opakuje se nejvýš jednou
+# (jen první pokus běhu, run_attempt 1).
+# Neopakuje se běh, za kterým už je na větvi novější commit – jeho opakování by zrušilo novější běh (souběh u dev)
+# a vydalo starší obraz :dev.
+# workflow_run GitHub spouští jen ze souboru ve výchozí větvi main – automatika začne platit po vydání do main.
+on:
+  workflow_run:
+    workflows: ["Build", "Tools"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: Re-run failed jobs once
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    permissions:
+      actions: write    # opakovat joby běhu
+      contents: read    # zjistit poslední commit větve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Re-run the failed jobs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          WF_NAME: ${{ github.event.workflow_run.name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # poslední commit větve (u běhu ze značky v* = commit značky, ten se nemění)
+          cur=$(gh api "repos/$REPO/commits/$HEAD_BRANCH" --jq .sha 2>/dev/null || true)
+          if [ -n "$cur" ] && [ "$cur" != "$HEAD_SHA" ]; then
+            echo "::notice::$WF_NAME run $RUN_ID is not re-run: $HEAD_BRANCH has a newer commit ($cur)"
+            exit 0
+          fi
+          sleep 60   # krátký výpadek na straně GitHubu mívá chvíli dohru
+          gh run rerun "$RUN_ID" --repo "$REPO" --failed
+          echo "### Re-ran the failed jobs of $WF_NAME [run $RUN_ID]($RUN_URL) ($HEAD_BRANCH)" >> "$GITHUB_STEP_SUMMARY"

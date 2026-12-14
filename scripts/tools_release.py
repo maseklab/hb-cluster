@@ -370,6 +370,26 @@ def workflow_runs(gh: GitHub, status: str) -> list:
     return [r for r in (res.get("workflow_runs") or []) if isinstance(r, dict)]
 
 
+ACTIVE_RUN_STATUSES = ("queued", "in_progress", "requested", "pending")
+
+
+def active_runs(gh: GitHub, branch: str, own_id=None) -> list:
+    """Jiné rozběhnuté běhy tohoto workflow na téže větvi (bez čekajících na schválení): [{id, url}].
+    2.16.0-dev.16 (AUD-6.4c): běh, který o vydání požádá, je při testu sady ještě „in_progress“, ne „waiting“ –
+    druhý běh spuštěný mezitím ho jako žádost nevidí a požádal by podruhé."""
+    out, seen = [], set()
+    for st in ACTIVE_RUN_STATUSES:
+        for r in workflow_runs(gh, st):
+            rid = r.get("id")
+            if rid in seen or (own_id and str(rid) == str(own_id)):
+                continue
+            if branch and r.get("head_branch") and r.get("head_branch") != branch:
+                continue
+            seen.add(rid)
+            out.append({"id": rid, "url": r.get("html_url") or ""})
+    return out
+
+
 def waiting_requests(gh: GitHub) -> list:
     """Běhy, které čekají na schválení: [{id, set, since, url}]."""
     runs = workflow_runs(gh, "waiting")
@@ -399,12 +419,13 @@ def rejected_sets(gh: GitHub, now: datetime.datetime) -> dict:
     return out
 
 
-def decide(now, current: str, newest, waiting: list, rejected: dict, force: bool, set_key) -> dict:
+def decide(now, current: str, newest, waiting: list, rejected: dict, force: bool, set_key, active=None) -> dict:
     """Rozhodnutí bez vedlejších účinků.
     current: sada v toolset.json větve ("" = žádná); newest: {"tag", "key", "published_at"} nebo None;
-    waiting: [{"id", "set", "since", "url"}]; rejected: {sada: info}; set_key: řadicí klíč názvu sady.
+    waiting: [{"id", "set", "since", "url"}]; rejected: {sada: info}; set_key: řadicí klíč názvu sady;
+    active: jiné rozběhnuté běhy tohoto workflow na téže větvi [{"id", "url"}] (2.16.0-dev.16).
     Vrací {release, set, reason, cancel: [(žádost, důvod)], remind: žádost|None, expired: žádost|None, keep: [žádosti]}."""
-    d = {"release": False, "set": "", "reason": "", "cancel": [], "remind": None, "expired": None, "keep": []}
+    d = {"release": False, "set": "", "reason": "", "cancel": [], "remind": None, "expired": None, "keep": [], "aged": []}
     ck = set_key(current) if current else None
     nk = newest["key"] if newest else None
     eligible, why = False, ""
@@ -448,8 +469,18 @@ def decide(now, current: str, newest, waiting: list, rejected: dict, force: bool
         if eligible and wk < nk:
             d["cancel"].append((w, f"superseded by {newest['tag']}"))
             continue
+        # 2.16.0-dev.16 (AUD-6.4c): i starší žádost, kterou novější sada (zatím) nenahradila, se po 29 dnech zruší –
+        # GitHub by ji po 30 dnech čekání nechal spadnout jako chybu workflow
+        waited = now - w["since"] if w.get("since") else datetime.timedelta(0)
+        if waited >= datetime.timedelta(days=EXPIRE_AFTER_DAYS):
+            d["cancel"].append((w, f"the request waited {EXPIRE_AFTER_DAYS} days"))
+            d["aged"].append(w)
+            continue
         d["keep"].append(w)
 
+    if eligible and active:
+        eligible, why = False, (f"another run of this workflow is in progress ({active[0]['url'] or active[0]['id']}) - "
+                                f"it decides about {newest['tag']}; this run requests nothing")
     if eligible and pending_same:
         eligible, why = False, f"{newest['tag']} already waits for approval: {pending_same['url']}"
     elif eligible and d["expired"]:
@@ -523,7 +554,8 @@ def cmd_plan(a, gh: GitHub = None, now: datetime.datetime = None, root=ROOT) -> 
     newest, skipped = newest_set(gh, ts)
     waiting = waiting_requests(gh)
     rejected = rejected_sets(gh, now)
-    d = decide(now, current, newest, waiting, rejected, a.force, ts.set_key)
+    active = active_runs(gh, os.environ.get("GITHUB_REF_NAME") or "", os.environ.get("GITHUB_RUN_ID") or None)
+    d = decide(now, current, newest, waiting, rejected, a.force, ts.set_key, active)
     protected, env_text = release_env_protected(gh)
     env_error = ""
     if d["release"] and not protected:
@@ -552,11 +584,14 @@ def cmd_plan(a, gh: GitHub = None, now: datetime.datetime = None, root=ROOT) -> 
         waiting_sets = {w["set"] for w in d["keep"]} | ({d["expired"]["set"]} if d["expired"] else set()) | \
                        ({d["set"]} if d["release"] else set())
         ck = ts.set_key(current) if current else None
+        aged = {w["set"] for w in d.get("aged") or []}
         for num, s in reminders:
             if s and s not in waiting_sets:
                 released = bool(ck and ts.set_key(s) and ts.set_key(s) <= ck)
-                close_issue(gh, num, f"No request for `{s}` waits for approval any more "
-                                     f"({'it is in a release' if released else 'a newer tool set is offered instead'}) - closing.")
+                why = ("it is in a release" if released else
+                       f"it was cancelled after {EXPIRE_AFTER_DAYS} days without approval" if s in aged else
+                       "a newer tool set is offered instead")
+                close_issue(gh, num, f"No request for `{s}` waits for approval any more ({why}) - closing.")
                 acted.append(f"closed reminder issue #{num}")
     else:
         acted = [f"(dry run) would cancel the request for {w['set']}: {why}" for w, why in d["cancel"]]

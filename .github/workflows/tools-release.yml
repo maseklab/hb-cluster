@@ -18,6 +18,9 @@ name: Tools release
 #     nejnovější sady, nic se nevydá, nic se neruší, žádné issue.
 # Čekající žádost: po 7 dnech issue s připomínkou (e-mail), po 29 dnech se zruší a s dalším během přijde nová
 # (GitHub by úlohu po 30 dnech čekání nechal spadnout). Zamítnutá sada se znovu nenabízí, novější ano.
+# Běží-li zároveň jiný běh tohoto workflow na téže větvi (např. ruční spuštění během testu denního běhu), plán o vydání
+# nežádá – rozhodne ten druhý (2.16.0-dev.16, AUD-6.4c; souběh na úrovni workflow by blokoval další běhy, dokud
+# žádost čeká na schválení).
 on:
   schedule:
     - cron: "41 7 * * *"
@@ -168,8 +171,19 @@ jobs:
           REPO: ${{ github.repository }}
           VER: ${{ steps.rel.outputs.version }}
         run: |
-          gh workflow run docker-publish.yml --repo "$REPO" --ref main
-          gh workflow run docker-publish.yml --repo "$REPO" --ref "v$VER"
+          # 2.16.0-dev.16 (AUD-6.4i): až 3 pokusy – commit a značka už jsou na main, bez Build by vydání zůstalo bez obrazů
+          start_build() {
+            for i in 1 2 3; do
+              if gh workflow run docker-publish.yml --repo "$REPO" --ref "$1"; then return 0; fi
+              if [ "$i" -lt 3 ]; then echo "::warning::starting Build for $1 failed (attempt $i of 3), retrying in 20 s"; sleep 20; fi
+            done
+            echo "::error::Build for $1 could not be started - start it by hand: Actions → Build → Run workflow ($1)"
+            return 1
+          }
+          ok=1
+          start_build main || ok=0
+          start_build "v$VER" || ok=0
+          if [ "$ok" != "1" ]; then exit 1; fi
           echo "### Released [v$VER]($GITHUB_SERVER_URL/$REPO/releases/tag/v$VER) - Build started for main and v$VER" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Close the reminder issue

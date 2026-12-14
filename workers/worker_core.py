@@ -852,6 +852,39 @@ def remove_file_with_retry(path: str, attempts: int = 3, delay_s: float = 0.3) -
     return False
 
 
+# S11 (2.16.0-dev.16): zkušební soubor Manageru se v Outputs hledá až 12 s. Klient SMB ve Windows si pamatuje obsah
+# síťové složky 10 s (DirectoryCacheLifetime) – když se složka těsně předtím vypisovala (úklid zkušebních souborů
+# jednou za 6 h), soubor, který Manager vytvořil o chvilku později, worker „neviděl“ a kontrola čekala jen ~1 s →
+# Windows worker každých 6 h na 5 min „Outputs = HTTP RELAY“. NFS na Linuxu si podobně drží obsah složky (acdirmin).
+STORAGE_PROBE_WAIT_S = 12.0
+STORAGE_PROBE_SHORT_WAIT_S = 2.0
+
+
+def storage_probe_wait_s(prev_state) -> float:
+    """S11 (2.16.0-dev.16): jak dlouho čekat na zkušební soubor Manageru v Outputs. Dlouho (12 s) jen při prvním ověření
+    a když Outputs naposledy fungovalo – chyba je pak nejspíš paměť síťové složky (Windows 10 s). Worker bez sdíleného
+    Outputs (HTTP RELAY) čeká krátce, jinak by každé ověření trvalo 12 s (Linux ho při relay opakuje po 20 s)."""
+    st = prev_state if isinstance(prev_state, dict) else {}
+    return STORAGE_PROBE_WAIT_S if (not st.get("verified") or st.get("outputs_ok")) else STORAGE_PROBE_SHORT_WAIT_S
+
+
+def wait_probe_token(path: str, token: str, timeout_s: float = STORAGE_PROBE_WAIT_S, step_s: float = 0.5) -> bool:
+    """Počká, až je zkušební soubor Manageru vidět a obsahuje token. Soubor se otevírá přímo (ne přes výpis složky)."""
+    if not path or not token:
+        return False
+    deadline = time.time() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                if f.read().strip() == token:
+                    return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(step_s)
+
+
 def sweep_old_storage_probes(out_d: str, now: float | None = None) -> int:
     """Removes forgotten write test files (also those of older versions: .hb_storage_test_<pid>_<time>.tmp) older
     than an hour. At most once every 6 hours per folder – Outputs on a NAS can hold many files."""
@@ -922,7 +955,7 @@ def check_worker_storage_accessible(inputs_dir: str, outputs_dir: str) -> dict:
                 except Exception as we:
                     res["reason"] = (res["reason"] + "; " if res["reason"] else "") + f"Outputs write error: {we}"
                     remove_file_with_retry(probe_p, attempts=1)
-                sweep_old_storage_probes(out_d)
+                # úklid starých zkušebních souborů (výpis Outputs) volá worker až po ověření s Managerem (S11)
             else:
                 res["reason"] = (res["reason"] + "; " if res["reason"] else "") + f"Outputs path is not an accessible directory: {out_d}"
         except Exception as e:
@@ -3083,7 +3116,8 @@ def place_output_file(tmp_path: str, dest_path: str, job_id, own: bool = False) 
 # znovu zkontroluje – nic mimo Outputs, názvy bezpečné i pro Windows. Úloha bez out_dir = výstup do Outputs jako dřív.
 # ------------------------------------------------------------------------------
 OUT_DIR_MAX_DEPTH = 2
-_WIN_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+_WIN_RESERVED_NAMES = ({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+                       | {"COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"})
 
 
 def safe_out_dir_part(s: str) -> str:
@@ -3093,8 +3127,11 @@ def safe_out_dir_part(s: str) -> str:
     s = s[:120].rstrip(". ").strip()
     if not s or s in (".", ".."):
         return ""
-    if s.split(".")[0].upper() in _WIN_RESERVED_NAMES:
-        s = s + "_"
+    # S7 (2.16.0-dev.16, AUD-2.2): Windows bere za název část před první tečkou bez mezer na konci („CON.2024“,
+    # „CON .2024“) – podtržítko hned za ni; dřív „CON.2024_“ a vytvoření složky na Windows / SMB selhalo
+    stem = s.split(".", 1)[0].rstrip(" ")
+    if stem.upper() in _WIN_RESERVED_NAMES:
+        s = s[:len(stem)] + "_" + s[len(stem):]
     return s
 
 
@@ -4070,6 +4107,7 @@ def flush_held_jobs_metadata(held_jobs: dict, held_lock, local_temp_dir: str):
 HB_TEMP_MARKER = ".hb_cluster_temp"
 HB_TEMP_SUBDIR = "HB_Temp"
 _JOB_DIR_RE = re.compile(r"^job_(\d+)(?:_sysbuild)?$")
+_SVC_DIR_RE = re.compile(r"^svc_\d+$")        # složka servisní úlohy (2.16.0-dev.6) – S10 (2.16.0-dev.16, AUD-2.5h)
 
 
 def is_marked_temp_dir(d: str) -> bool:
@@ -4099,7 +4137,7 @@ def _has_foreign_entries(d: str) -> bool:
         for item in os.listdir(d):
             if item in (HB_TEMP_MARKER, HB_TEMP_SUBDIR, SHARED_SOURCE_DIRNAME):
                 continue
-            if _JOB_DIR_RE.match(item) and os.path.isdir(os.path.join(d, item)):
+            if (_JOB_DIR_RE.match(item) or _SVC_DIR_RE.match(item)) and os.path.isdir(os.path.join(d, item)):
                 continue
             return True
     except Exception:
@@ -4252,7 +4290,9 @@ def cleanup_orphaned_job_temp_dirs(local_temp_dir: str, active_ids, held_ids, up
                         pass
                 should_delete = not keep
             else:
-                should_delete = marked
+                # S10 (AUD-2.5h): osiřelou složku servisní úlohy (svc_<číslo>, ne běžící) uklidit i ve složce bez značky –
+                # je naše podle názvu jako job_*; dřív po pádu workeru zůstala navždy
+                should_delete = marked or bool(_SVC_DIR_RE.match(item) and os.path.isdir(ip) and not os.path.islink(ip))
                 if should_delete and min_age_sec > 0.0:
                     try:
                         if (now_t - os.path.getmtime(ip)) < min_age_sec:
@@ -9555,10 +9595,20 @@ def probe_gpu_encoder(hb_bin: str, enc: str, sample: str, work_dir: str, ffprobe
         cmd += ["-x", "lowpower=1" if qsv_low_power else "lowpower=0"]
     t0 = time.time()
     try:
-        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=SubprocFlags(True),
-                           env=hb_subprocess_env())
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "why": f"timeout {int(timeout)} s"}
+        pp = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              creationflags=SubprocFlags(True), env=hb_subprocess_env())
+        try:
+            out_b, err_b = pp.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # S10 (2.16.0-dev.16, AUD-2.5g): ukončit celý strom – HandBrakeCLI zabalený staticx běží jako potomek
+            # spouštěče a po zabití jen spouštěče (subprocess.run) zůstal běžet na pozadí
+            kill_process_tree(pp, wait_s=3.0)
+            try:
+                pp.communicate(timeout=5)
+            except Exception:
+                pass
+            return {"ok": False, "why": f"timeout {int(timeout)} s"}
+        p = subprocess.CompletedProcess(cmd, pp.returncode, out_b, err_b)
     except Exception as e:
         return {"ok": False, "why": str(e)[:GPU_WHY_MAX]}
     log_txt = decode_console_output(p.stderr or b"") + "\n" + decode_console_output(p.stdout or b"")
@@ -10779,6 +10829,7 @@ def svc_hb_scan(hb_bin: str, src: str, title: int, previews: int, min_duration: 
     t0 = time.monotonic()
     out_chunks = []
     stop_flag = [False]
+    timed_out = [False]
     with open(log_path, "wb") as lf:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf, **svc_popen_kwargs())
     svc_apply_affinity(p.pid, cpus)
@@ -10792,6 +10843,8 @@ def svc_hb_scan(hb_bin: str, src: str, title: int, previews: int, min_duration: 
                 svc_apply_affinity(p.pid, cpus)
             if (should_stop is not None and should_stop()) or time.monotonic() - t0 > timeout:
                 stop_flag[0] = True
+                # S10 (2.16.0-dev.16, AUD-2.5i): vypršený čas je chyba skenu, ne zrušení uživatelem
+                timed_out[0] = not (should_stop is not None and should_stop())
                 kill_process_tree(p, wait_s=3.0)
                 return
     threading.Thread(target=_watch, name="svc-scan-watch", daemon=True).start()
@@ -10841,9 +10894,9 @@ def svc_hb_scan(hb_bin: str, src: str, title: int, previews: int, min_duration: 
     ts = _svc_json_after("".join(out_chunks), "JSON Title Set:")
     res["titles"] = (ts or {}).get("TitleList") or []
     res["main_feature"] = int((ts or {}).get("MainFeature") or 0)
-    res["cancelled"] = bool(stop_flag[0])
+    res["cancelled"] = bool(stop_flag[0]) and not timed_out[0]
     res["ok"] = ts is not None and not stop_flag[0]
-    res["err"] = _svc_error_line(tail)
+    res["err"] = "timeout" if timed_out[0] else _svc_error_line(tail)
     return res
 
 
@@ -10933,6 +10986,7 @@ FRAMES_BD_CHUNK_TAIL = 192 << 10
 FRAMES_DVD_CHUNK = 2 << 20
 FRAMES_SMALL_MAX = 8 << 20            # playlist, popis klipu, IFO, složka UDF – víc se nečte
 FRAMES_TIMEOUT_S = 240
+FRAMES_TOTAL_S = 420            # S10 (2.16.0-dev.16): celá úloha náhledů včetně zálohy přes HandBrakeCLI
 FRAMES_JPEG_MAX = 12 << 20
 FRAMES_QUALITY = {"list": 5, "editor": 4, "full": 2}
 
@@ -11172,11 +11226,16 @@ class UdfImage:
         return size, out
 
     def _entry(self, ref: int, lbn: int, data: bool = False) -> tuple:
-        b = self._sect(self._sector_of(ref, lbn))
-        t = _udf_tag(b)
-        if not t or t[0] not in (261, 266):
-            raise FramesError("udf", "file entry")
-        return self._fe_extents(b, ("ref", ref), data)
+        # S10 (2.16.0-dev.16, AUD-2.3): zkrácený / poškozený záznam souboru (struct.error) = chyba obrazu (FramesError),
+        # aby náhledy přešly na zálohu přes HandBrakeCLI – dřív výjimka shodila celou servisní úlohu
+        try:
+            b = self._sect(self._sector_of(ref, lbn))
+            t = _udf_tag(b)
+            if not t or t[0] not in (261, 266):
+                raise FramesError("udf", "file entry")
+            return self._fe_extents(b, ("ref", ref), data)
+        except (struct.error, IndexError, ValueError, OverflowError) as e:
+            raise FramesError("udf", str(e)[:200])
 
     def _read_ext(self, size: int, exts: list, limit: int) -> bytes:
         if exts and exts[0][0] == "embedded":
@@ -11202,17 +11261,20 @@ class UdfImage:
         data = self._read_ext(size, exts, self.MAX_DIR)
         out = {}
         p = 0
-        while p + 38 <= len(data):
-            t = _udf_tag(data, p)
-            if not t or t[0] != 257:
-                break
-            chars, l_fi = data[p + 18], data[p + 19]
-            lbn, ref = struct.unpack_from("<IH", data, p + 24)
-            l_iu = struct.unpack_from("<H", data, p + 36)[0]
-            name = _udf_name(data[p + 38 + l_iu:p + 38 + l_iu + l_fi])
-            if name and not chars & 0x0C:                         # bez „..“ a smazaných položek
-                out.setdefault(name.lower(), (name, bool(chars & 0x02), (ref, lbn)))
-            p += 4 * ((38 + l_iu + l_fi + 3) // 4)
+        try:
+            while p + 38 <= len(data):
+                t = _udf_tag(data, p)
+                if not t or t[0] != 257:
+                    break
+                chars, l_fi = data[p + 18], data[p + 19]
+                lbn, ref = struct.unpack_from("<IH", data, p + 24)
+                l_iu = struct.unpack_from("<H", data, p + 36)[0]
+                name = _udf_name(data[p + 38 + l_iu:p + 38 + l_iu + l_fi])
+                if name and not chars & 0x0C:                         # bez „..“ a smazaných položek
+                    out.setdefault(name.lower(), (name, bool(chars & 0x02), (ref, lbn)))
+                p += 4 * ((38 + l_iu + l_fi + 3) // 4)
+        except (struct.error, IndexError, ValueError) as e:      # S10 (AUD-2.3)
+            raise FramesError("udf", str(e)[:200])
         return out
 
     def _lookup(self, rel: str):
@@ -11364,10 +11426,14 @@ def frames_open_disc(path: str):
         if base in ("BDMV", "VIDEO_TS"):
             root = os.path.dirname(os.path.normpath(path))
         r = _FramesFolder(root)
-    if r.size("BDMV/index.bdmv") >= 0:
-        return r, "bd"
-    if r.size("VIDEO_TS/VIDEO_TS.IFO") >= 0:
-        return r, "dvd"
+    try:
+        if r.size("BDMV/index.bdmv") >= 0:
+            return r, "bd"
+        if r.size("VIDEO_TS/VIDEO_TS.IFO") >= 0:
+            return r, "dvd"
+    except Exception:
+        r.close()                     # S10 (2.16.0-dev.16, AUD-2.3): obraz ISO nezůstane otevřený při chybě čtení
+        raise
     r.close()
     raise FramesError("no_disc")
 
@@ -11418,10 +11484,16 @@ def frames_clpi_ep_map(data: bytes) -> list:
             return []
         _pid, n_c, n_f, base = best
         fine0 = base + struct.unpack_from(">I", data, base)[0]
+        # S10 (2.16.0-dev.16, AUD-2.5d): tabulky musí ležet v souboru a odkazy hrubé tabulky růst – poškozený klip
+        # s přeskakujícími odkazy jinak znamenal miliardy kroků (vyčerpání CPU a paměti workeru)
+        if base + 4 + 8 * n_c > len(data) or fine0 + 4 * n_f > len(data):
+            return []
         coarse = []
         for i in range(n_c):
             a = struct.unpack_from(">I", data, base + 4 + 8 * i)[0]
             coarse.append((a >> 14, a & 0x3FFF, struct.unpack_from(">I", data, base + 8 + 8 * i)[0]))
+            if len(coarse) > 1 and coarse[-1][0] < coarse[-2][0]:
+                return []
         out = []
         for ci, (ref, cpts, cspn) in enumerate(coarse):
             last = coarse[ci + 1][0] if ci + 1 < len(coarse) else n_f
@@ -11847,13 +11919,19 @@ def svc_frames(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, 
             err, detail = (ferr, "") if ferr in ("cancelled", "timeout") else ("ffmpeg", ferr[-300:])
     missing = [i for i, d in enumerate(jpgs) if not d]
     title = int(a.get("title") or 0)
-    if missing and err != "cancelled" and hb and os.path.isfile(hb) and (kind == "file" or title > 0):
+    # S10 (2.16.0-dev.16, AUD-2.5c): po vypršení času FFmpeg (pomalý / poškozený zdroj) už žádná záloha přes HandBrakeCLI
+    # a záloha jen do celkového limitu – dřív až 12 klipů po 240 s (servisní úloha blokovaná až ~50 min)
+    deadline = t0 + FRAMES_TOTAL_S
+
+    def _stop_or_late():
+        return (should_stop is not None and should_stop()) or time.monotonic() > deadline
+    if missing and err not in ("cancelled", "timeout") and hb and os.path.isfile(hb) and (kind == "file" or title > 0):
         hb_in = [None] * len(positions)                            # záloha HandBrakeCLI jen pro chybějící snímky
         for i in missing:
-            if should_stop is not None and should_stop():
+            if _stop_or_late():
                 break
             mkv = os.path.join(work_dir, f"hb{i:02d}.mkv")
-            if frames_hb_clip(hb, hb_src or src, title or 1, positions[i], mkv, should_stop, cpus, popen_kw):
+            if frames_hb_clip(hb, hb_src or src, title or 1, positions[i], mkv, _stop_or_late, cpus, popen_kw):
                 hb_in[i] = {"path": mkv}
         if any(hb_in):
             got, herr = frames_extract(ffmpeg, hb_in, work_dir, fset, width, hdr, inter, should_stop, cpus, popen_kw, tag="h")

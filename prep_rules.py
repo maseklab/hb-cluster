@@ -666,7 +666,7 @@ def render_name(naming: dict, fields: dict, fallback: str, version: str = "", ed
         base = clean_file_stem(base + " - " + ed)
     if version:
         base = clean_file_stem(base + prof["version"].replace("{version}", version))
-    return base or "output"
+    return fix_win_reserved(base) or "output"
 
 
 # ------------------------------------------------------------------------------ složka filmu s bonusy (2.16.0-dev.5)
@@ -691,7 +691,19 @@ def extras_folder(profile: str, kind: str) -> str:
     return _PLEX_EXTRAS[k]
 
 
-_WIN_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+_WIN_RESERVED = ({"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+                 | {"com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"})
+
+
+def fix_win_reserved(s: str) -> str:
+    """Rezervovaný název Windows (CON, NUL, COM1 …) podtržítkem hned za ním. Windows bere za název část před první
+    tečkou bez mezer na konci: „CON.2024“ i „CON .2024“ jsou rezervované. S7 (2.16.0-dev.16, AUD-2.2, 4.9): dřív se
+    podtržítko přidalo na konec („CON.2024_“ – pořád rezervované) a název výstupu se nekontroloval vůbec („CON.mkv“)."""
+    s = str(s or "")
+    stem = s.split(".", 1)[0].rstrip(" ")
+    if stem.lower() in _WIN_RESERVED:
+        return s[:len(stem)] + "_" + s[len(stem):]
+    return s
 
 
 def safe_part(s, n: int = 120) -> str:
@@ -700,9 +712,7 @@ def safe_part(s, n: int = 120) -> str:
     s = _BAD_CHARS_RE.sub(" ", str(s or ""))
     s = re.sub(r"\s+", " ", s).strip(" .")
     s = s[:n].strip(" .")
-    if s.split(".")[0].lower() in _WIN_RESERVED:
-        s = s + "_"
-    return s
+    return fix_win_reserved(s)
 
 
 def join_rel(*parts) -> str:

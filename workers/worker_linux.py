@@ -733,17 +733,9 @@ def perform_storage_handshake(force_log=False):
 
         saw_out = False
         if m_out and os.path.isdir(out_d):
-            p_out = os.path.join(out_d, m_out)
-            for _ in range(3):
-                if os.path.isfile(p_out):
-                    try:
-                        with open(p_out, "r", encoding="utf-8") as f:
-                            if f.read().strip() == tok:
-                                saw_out = True
-                                break
-                    except Exception:
-                        pass
-                time.sleep(0.3)
+            # S11 (2.16.0-dev.16): až 12 s, když Outputs dosud fungovalo – NFS / SMB si obsah síťové složky chvíli
+            # pamatuje (dřív ~1 s → „HTTP RELAY“); při relay krátce (ověření se opakuje)
+            saw_out = wc.wait_probe_token(os.path.join(out_d, m_out), tok, wc.storage_probe_wait_s(handshake_status))
 
         if w_out and os.path.isdir(out_d):
             try:
@@ -3372,6 +3364,15 @@ def worker_loop():
                     else:
                         nxt = note_update_failure(upd_target, rsn, 900, detail=res.get("detail") or "")
                         log(wc.T('w_update_recreate_failed', rsn, res.get("detail") or "", wc.fmt_retry_time(nxt)))
+                    upd_pend = False
+                    continue
+                except Exception as e_upd:
+                    # S4 (2.16.0-dev.16, AUD-2.1): neočekávaná chyba při aktualizaci (Docker, soubor s úlohami…) nesmí
+                    # shodit celý worker – Docker by ho s restart: unless-stopped spouštěl dokola. Zapíše se čekání
+                    # po neúspěchu (1. pokus za 15 min, opakovaný neúspěch téže verze 6 h) jako u ostatních chyb.
+                    det = f"{type(e_upd).__name__}: {e_upd}"[:300]
+                    nxt = note_update_failure(upd_target, "error", 900, detail=det)
+                    log(wc.T('w_update_recreate_failed', "error", det, wc.fmt_retry_time(nxt)))
                     upd_pend = False
                     continue
                 finally:
