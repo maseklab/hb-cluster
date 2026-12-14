@@ -38,6 +38,7 @@ import security as sec       # volitelné přihlášení do webu (Nastavení →
 import prep                  # záložka Nové úlohy – načtení zdrojů z Inputs a sken HandBrake (2.16, BETA)
 import job_editor as je      # Nové úlohy: presety, editor úlohy, do fronty, úprava čekající úlohy (2.16.0-dev.3)
 import prep_rules           # Nové úlohy: pravidla stop a šablony názvů výstupu (2.16.0-dev.4)
+import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastavení) a odchylky od Nastavení (2.16.0-dev.14)
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 
@@ -715,6 +716,7 @@ class ProgressData(BaseModel):
     premux_applied: Optional[bool] = None
     premux_status: Optional[str] = None
     step_message: Optional[str] = None
+    devs: Optional[List[dict]] = None       # odchylky od Nastavení za běhu (Pre-Mux neproběhl a proč …), worker ≥ 2.16.0-dev.14
     power_mode_override: Optional[str] = None
     custom_cores_override: Optional[List[int]] = None
     ui_lang_override: Optional[str] = None
@@ -781,6 +783,7 @@ class CompleteData(BaseModel):
     premux_applied: Optional[bool] = False
     premux_status: Optional[str] = None
     final_dest_path: Optional[str] = None
+    devs: Optional[List[dict]] = None       # odchylky od Nastavení za běhu (2.16.0-dev.14)
 
 
 class ErrorData(BaseModel):
@@ -1435,7 +1438,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
         ):
             if getattr(j, "is_paused", False):
                 continue
-            if mc.AppState.smart_premux and not can_premux and mc.is_job_disc_or_iso(j):
+            if not can_premux and mc.job_needs_premux_worker(j):
                 continue
             if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots_map(pol)):   # kodér grafiky, který worker neověřil (2.14)
                 continue
@@ -2235,6 +2238,7 @@ class EdTaskData(BaseModel):
     force: bool = False
     rebuild: bool = False                         # jiný preset / titul → úloha se sestaví znovu
     rebuilt_item: Optional[dict] = None
+    addons: Optional[dict] = None                 # ruční doplňky HB Clusteru (LPCM 1:1, vynucené, prázdné titulky – dev.14)
 
 
 class PresetSaveData(BaseModel):
@@ -2329,14 +2333,14 @@ def api_v2_prep_draft_update(did: int, data: EdTaskData):
         res = je.draft_rebuild(did, data.preset_key, data.title)
     else:
         res = je.draft_update(did, data.task or {}, data.out_name, data.dts_mode or "", data.changed or "",
-                              data.preset_key or None)
+                              data.preset_key or None, addons=data.addons)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
 @fastapi_app.post("/api/v2/prep/draft/{did}/queue")
 def api_v2_prep_draft_queue(did: int, data: EdTaskData):
     if data.task:
-        upd = je.draft_update(did, data.task, data.out_name, data.dts_mode or "", "")
+        upd = je.draft_update(did, data.task, data.out_name, data.dts_mode or "", "", addons=data.addons)
         if not upd.get("ok"):
             return JSONResponse(upd, status_code=400)
     res = je.draft_queue(did, bool(data.force))
@@ -2426,7 +2430,7 @@ def api_v2_job_edit_update(job_id: int, data: EdTaskData):
         res = je.job_rebuild(job_id, data.token or "", data.preset_key)
     else:
         res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
-                            data.changed or "", data.preset_key or "", data.rebuilt_item)
+                            data.changed or "", data.preset_key or "", data.rebuilt_item, addons=data.addons)
     return res if res.get("ok") else JSONResponse(res, status_code=409)
 
 
@@ -2434,7 +2438,7 @@ def api_v2_job_edit_update(job_id: int, data: EdTaskData):
 def api_v2_job_edit_save(job_id: int, data: EdTaskData):
     with job_assignment_lock:
         res = je.job_save(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
-                          data.preset_key or "", data.rebuilt_item)
+                          data.preset_key or "", data.rebuilt_item, addons=data.addons)
     return res if res.get("ok") else JSONResponse(res, status_code=409)
 
 
@@ -2457,14 +2461,15 @@ def api_v2_job_copy_update(job_id: int, data: EdTaskData):
         res = je.job_rebuild(job_id, data.token or "", data.preset_key, copy_mode=True)
     else:
         res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
-                            data.changed or "", data.preset_key or "", data.rebuilt_item, copy_mode=True)
+                            data.changed or "", data.preset_key or "", data.rebuilt_item, copy_mode=True,
+                            addons=data.addons)
     return res if res.get("ok") else JSONResponse(res, status_code=409)
 
 
 @fastapi_app.post("/api/v2/jobs/{job_id}/copy/queue")
 def api_v2_job_copy_queue(job_id: int, data: EdTaskData):
     res = je.job_copy_queue(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
-                            data.preset_key or "", data.rebuilt_item, bool(data.force))
+                            data.preset_key or "", data.rebuilt_item, bool(data.force), addons=data.addons)
     return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") in ("checks", "lock_lost", "not_finished") else 400)
 
 
@@ -3021,8 +3026,10 @@ def _get_next_job_locked(
             if not je.worker_supports_out_dir(version):
                 wait_list = [j for j in wait_list if not je.job_has_out_dir(j.hb_json_payload)]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
-            if mc.AppState.smart_premux and not can_premux:
-                wait_list = [j for j in wait_list if not mc.is_job_disc_or_iso(j)]
+            if not can_premux:
+                wait_list = [j for j in wait_list if not mc.job_needs_premux_worker(j)]
+            # Ruční LPCM 1:1 u stopy (copy:pcm) a „Převést bez Pre-Muxu“ umí worker od 2.16.0-dev.14 (2.16.0-dev.14)
+            wait_list = [j for j in wait_list if ad.worker_ok_for(j.hb_json_payload, version, bool(getattr(j, "no_premux", False)))]
 
             # Opakování po chybě (2.14): úloha, která tu selhala, jde přednostně na jiný worker – jen když ji nějaký
             # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (na stejném PC by neprošla).
@@ -3105,7 +3112,9 @@ def _get_next_job_locked(
 
                 stg_m = getattr(pol, 'staging_mode', mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode
                 use_loc = bool(pol.use_local_temp)
-                eff_premux = bool(mc.AppState.smart_premux and can_premux)
+                eff_premux = bool(mc.AppState.smart_premux and can_premux and not getattr(chosen, "no_premux", False))
+                # doplňky HB Clusteru této úlohy: ruční volba → preset → Nastavení (2.16.0-dev.14, R14)
+                _addons = ad.values(j_pl)
 
                 return {
                     "job_id": jid,
@@ -3116,16 +3125,17 @@ def _get_next_job_locked(
                     "convert_ass_to_srt": mc.AppState.convert_ass_to_srt,
                     "ass_srt_mode": mc.AppState.ass_srt_mode,
                     "burn_in_mode": mc.AppState.burn_in_subs,
-                    "dts_hd_mode": je.job_dts_mode(j_pl),     # Rozdělit / Sloučit u úlohy v editoru (2.16.0-dev.3)
+                    "dts_hd_mode": _addons["dts"],     # Rozdělit / Sloučit u úlohy (2.16.0-dev.3), preset, Nastavení
                     # složka výstupu ve složce Outputs (film s bonusy, 2.16.0-dev.5); starší worker klíč ignoruje
                     "out_dir": je.job_out_dir(j_pl),
-                    "auto_clean_empty_subs": mc.AppState.auto_clean_empty_subs,
-                    "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
+                    "auto_clean_empty_subs": _addons["clean"],
+                    "auto_extract_forced_subs": _addons["forced"],
                     "write_mkv_stats": mc.AppState.write_mkv_stats,
                     # technické údaje o převodu do výsledného MKV (2.16.0-dev.3); starší worker klíč ignoruje
                     "encoding_tags": je.encoding_tags_info(j_pl) if getattr(mc.AppState, "write_encoding_tags", True) else None,
-                    "lpcm_passthru": mc.AppState.lpcm_passthru,
+                    "lpcm_passthru": _addons["lpcm"],
                     "smart_premux": eff_premux,
+                    "no_premux": bool(getattr(chosen, "no_premux", False)),   # Převést bez Pre-Muxu (2.16.0-dev.14)
                     "ineffective_action": mc.AppState.ineffective_action,
                     "ineffective_prefix": mc.AppState.ineffective_prefix,
                     "ineffective_subfolder": mc.AppState.ineffective_subfolder,
@@ -3450,6 +3460,8 @@ def update_progress(job_id: int, data: ProgressData):
                 job.premux_applied = data.premux_applied
             if data.premux_status:
                 setattr(job, "premux_status", data.premux_status)
+            if data.devs is not None:
+                job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
 
             if job.status in ("PREMUX", "IN_PROGRESS", "STAGING") and data.step_message is not None:
                 # STAGING (2.15, D-1): „Sdílená kopie (ID …)“ – úloha čeká na kopii zdroje, kterou dělá jiná úloha
@@ -3719,7 +3731,11 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     setattr(job, "premux_status", "FALLBACK" if mc.AppState.smart_premux else "OFF")
                 if data.final_dest_path:
                     job.dest_path = data.final_dest_path
+                if data.devs is not None:
+                    job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
             mc.populate_job_static_metadata(job, allow_disk_probe=False)
+            # Dokončené ukazují odchylky tak, jak byly při převodu (ne proti pozdějšímu Nastavení)
+            job.hbc_devs = ad.freeze_static(getattr(job, "hbc_devs", None), getattr(job, "hbc_meta", None))
             mc.record_job_to_encoding_stats(db, job)
             _eta_pol = db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == job.worker_name).first() if job.worker_name else None
             mc.eta_record_completed_job(db, job, float(data.duration_sec or 0) if data else 0.0,
@@ -4450,7 +4466,19 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
 
     try:
         with db_scope(commit=True, immediate=True) as db:
-            if act in ("freeze", "unfreeze"):
+            if act in ("no_premux", "premux_on"):
+                # „Převést bez Pre-Muxu“ u čekající úlohy z disku (2.16.0-dev.14, R5 A) – dostane ji i worker bez
+                # Lokálního disku; „zpět“ vrátí Smart Pre-Mux
+                for j in (db.query(models.Job).options(defer(models.Job.hb_json_payload))
+                          .filter(models.Job.id.in_(req.job_ids)).all()):
+                    if j.status not in ("WAITING", "PAUSED"):
+                        continue
+                    want = act == "no_premux"
+                    if bool(getattr(j, "no_premux", False)) != want:
+                        j.no_premux = want
+                        _note("api_jobs_no_premux_user" if want else "api_jobs_premux_on_user", j)
+                        aff += 1
+            elif act in ("freeze", "unfreeze"):
                 target_pause = (act == "freeze")
                 for jid in req.job_ids:
                     j = (

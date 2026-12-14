@@ -273,7 +273,7 @@ createApp({
       framesClearConfirm: false,
       // Nové úlohy (2.16.0-dev.3): editor úlohy (nová úloha ze zdroje i čekající úloha ve frontě) a presety
       ed: { open: false, mode: '', id: 0, token: '', loading: false, busy: false, error: '', m: null, task: null, outName: '',
-            presetKey: '', dtsMode: '', rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '', checks: [],
+            presetKey: '', dtsMode: '', addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '', checks: [],
             lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, timer: null,
             save: { open: false, name: '', desc: '', replace: false, busy: false },
             fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'source', zoom: 'fit', big: null, bigBusy: false } },
@@ -384,6 +384,7 @@ createApp({
       selectedHistoryIds: [],
       busyJobs: {},
       confirmingMap: {},
+      noPremuxArm: null,             // „Převést bez Pre-Muxu“ – první kliknutí (2.16.0-dev.14)
       confirmTimers: {},
       rowShiftFreezeUntil: 0,
       isDragging: false,
@@ -961,7 +962,13 @@ createApp({
         const src = [s.LanguageCode || 'und', m[1] || '', m[2] || ''].filter(Boolean).join(' ');
         const pass = this.edAudioIsPass(a);
         const merged = Boolean(this.edDtsFullOf(i) && this.ed.dtsMode === 'merge');
-        const dst = pass ? this.t('prep_audio_copy') : (((a.Encoder && a.Encoder.DisplayName) || '') + (a.Bitrate ? ' ' + a.Bitrate : ''));
+        let dst = pass ? this.t('prep_audio_copy') : (((a.Encoder && a.Encoder.DisplayName) || '') + (a.Bitrate ? ' ' + a.Bitrate : ''));
+        // 2.16.0-dev.14: LPCM 1:1 a záložní AC3 (doplňky HB Clusteru) i v Souhrnu
+        if (this.edIsPcm(a) && this.edTrackRole(a) !== 'ac3' && pass) {
+          const r = this.edLpcmResult(a, i);
+          dst = this.edLpcmMode(a) === 'keep' ? this.t('prep_audio_lpcm_keep') : (r || dst);
+        }
+        if (this.edTrackRole(a) === 'ac3') dst += ' · ' + this.t('prep_audio_fb');
         out.push({ k: 'a' + i, n: this.edAudioNo(i), text: src + (merged ? ' + Core' : '') + ' → ' + dst, merged });
       });
       return out;
@@ -1090,7 +1097,17 @@ createApp({
         Number(t.PixelAspectX || 1) !== Number(t.PixelAspectY || 1);
     },
     // Nastavení → Nové úlohy (2.16.0-dev.4)
-    prepRules() { return (this.state.settings && this.state.settings.prep_track_rules) || { scope: 'hbc_user', langs: [], others: 'drop', commentary: 'drop', ac3: '448', sub_order: true }; },
+    prepRules() { return (this.state.settings && this.state.settings.prep_track_rules) || { scope: 'hbc_user', langs: [], others: 'drop', commentary: 'drop', ac3: '448', ac3_scope: 'each', ac3_dts: true, ac3_reuse: true, sub_order: true }; },
+    // Záložní AC3 (2.16.0-dev.14, R3): pro každý jazyk / jen první jazyk / vypnuto; dřívější „ac3: off“ = vypnuto
+    prepAc3Scope() {
+      const r = this.prepRules;
+      if (['each', 'first', 'off'].includes(r.ac3_scope)) return r.ac3_scope;
+      return String(r.ac3) === 'off' ? 'off' : 'each';
+    },
+    prepAc3Br() { return String(this.prepRules.ac3) === '640' ? '640' : '448'; },
+    prepAc3Br2() { const v = String(this.prepRules.ac3_2ch || ''); return ['224', '256', '320', '384', '448'].includes(v) ? v : '320'; },
+    // Zdroj úlohy má stopu LPCM / PCM (lišta Doplňky HB Clusteru ukáže LPCM 1:1 jen tehdy)
+    edHasPcmSrc() { return (this.edSti.AudioTracks || []).some(s => this.edIsPcmSrc(s)); },
     prepNaming() { return (this.state.settings && this.state.settings.prep_naming) || { profile: 'off', template: '' }; },
     prepLangChoices() {
       const have = new Set(this.prepRules.langs || []);
@@ -4934,8 +4951,16 @@ createApp({
     prepAudioOutChips(j) {
       return (((j || {}).tracks || {}).audio || []).map((a, i) => {
         const src = [a.lang, a.src, this.prepChLabel(a.ch)].filter(Boolean).join(' ');
-        const res = a.copy ? this.t('prep_audio_copy') : [a.enc, a.br ? a.br : '', a.mix === 'stereo' ? '2.0' : (a.mix === '5point1' ? '5.1' : '')].filter(Boolean).join(' ');
-        return { k: 'a' + i, src, res, tip: `${src} → ${res}` };
+        // 2.16.0-dev.14: LPCM 1:1 (doplněk HB Clusteru) a záložní AC3 z pravidel stop poznat i v seznamu
+        let res = a.copy ? this.t('prep_audio_copy') : [a.enc, a.br ? a.br : '', a.mix === 'stereo' ? '2.0' : (a.mix === '5point1' ? '5.1' : (a.mix === 'mono' ? '1.0' : ''))].filter(Boolean).join(' ');
+        // LPCM s Auto Passthru podle Nastavení: rozhodne dnešní Nastavení (LPCM 1:1), jinak záložní AC3 / záložní kodér
+        let lp = a.lpcm || '';
+        if (lp === 'auto') lp = (this.state.settings || {}).lpcm_passthru !== false ? 'keep' : (a.sib ? 'drop' : 'conv');
+        if (lp === 'keep') res = this.t('prep_audio_lpcm_keep');
+        else if (lp === 'drop') res = this.t('prep_audio_lpcm_drop');
+        else if (lp === 'conv') res = this.t('prep_audio_lpcm_conv');
+        if (a.role === 'ac3') res += ' · ' + this.t('prep_audio_fb');
+        return { k: 'a' + i, src, res, tip: `${src} → ${res}`, fb: a.role === 'ac3', lpcm: lp };
       });
     },
     prepSubsOutChips(j) {
@@ -5456,6 +5481,7 @@ createApp({
       }
       ed.presetKey = m.preset_key || '';
       ed.dtsMode = ((m.item.HBCluster || {}).dts_hd_mode) || m.dts_setting || 'keep_both';
+      if (!keepTask) ed.addonsSet = { ...((m.addons_set) || {}) };      // ruční volby doplňků HB Clusteru (2.16.0-dev.14)
       if ((m.mode === 'job' || m.mode === 'copy') && m.token) ed.token = m.token;
       if (m.mode === 'copy' && Array.isArray(m.checks)) ed.checks = m.checks;      // kontroly přijdou s každým přepočtem
       const enc = ed.task && ed.task.VideoEncoder && ed.task.VideoEncoder.ShortName;
@@ -5465,7 +5491,7 @@ createApp({
       clearTimeout(this.ed.timer);
       clearInterval(this._edKeepTimer);
       Object.assign(this.ed, { open: true, mode, id, token: '', loading: true, busy: false, error: '', m: null, task: null,
-        outName: '', presetKey: '', dtsMode: '', rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '',
+        outName: '', presetKey: '', dtsMode: '', addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '',
         checks: [], lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false,
         save: { open: false, name: '', desc: '', replace: false, busy: false },
         fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'source', zoom: 'fit', big: null, bigBusy: false } });
@@ -5544,7 +5570,7 @@ createApp({
       ed.inflight = true;
       ed.pending = false;
       const seq = ed.seq;
-      const body = { task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, changed: ed.changed };
+      const body = { task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, addons: ed.addonsSet || {}, changed: ed.changed };
       ed.changed = '';
       let url;
       if (ed.mode === 'job' || ed.mode === 'copy') {
@@ -5677,7 +5703,7 @@ createApp({
       await this.edFlush();
       const res = await this.edPost(`/api/v2/jobs/${ed.id}/copy/queue`, {
         token: ed.token, task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, preset_key: ed.presetKey,
-        rebuilt_item: ed.rebuiltItem, force
+        rebuilt_item: ed.rebuiltItem, force, addons: ed.addonsSet || {}
       }, 60000);
       ed.saving = false;
       if (res.ok) {
@@ -5706,7 +5732,8 @@ createApp({
       ed.saving = true;
       await this.edFlush();
       const res = await this.edPost(`/api/v2/jobs/${ed.id}/edit/save`, {
-        token: ed.token, task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, preset_key: ed.presetKey, rebuilt_item: ed.rebuiltItem
+        token: ed.token, task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, preset_key: ed.presetKey, rebuilt_item: ed.rebuiltItem,
+        addons: ed.addonsSet || {}
       }, 60000);
       ed.saving = false;
       if (res.ok) {
@@ -6077,6 +6104,116 @@ createApp({
       return (this.edOpts?.audio || []).filter(a => a[key] !== false);
     },
     edAudioIsPass(tr) { return Boolean(tr && tr.Encoder && tr.Encoder.IsPassthru); },
+    // --- 2.16.0-dev.14 (R14): doplňky HB Clusteru – úloha → preset → Nastavení, u každé stopy a kroku značka původu
+    origBadge(o) {
+      const k = o === 'preset' ? 'preset' : (o === 'manual' ? 'manual' : 'settings');
+      return { cls: 'hb-orig-' + k, ico: k === 'preset' ? 'stack' : (k === 'manual' ? 'pencil' : 'cog'),
+               label: this.t('orig_' + k), tip: this.t('orig_' + k + '_tip') };
+    },
+    // Doplněk úlohy: {v: hodnota, o: původ, s: hodnota v Nastavení, p: hodnota z presetu (null = preset ji nemá)}.
+    // Ruční volba v editoru (ed.addonsSet) má přednost hned, než odpoví Manager.
+    edAddon(key) {
+      const m = ((this.ed.m || {}).addons || {})[key] || { v: null, o: 'settings', s: null, p: null };
+      const set = this.ed.addonsSet || {};
+      if (Object.prototype.hasOwnProperty.call(set, key)) return { ...m, v: set[key], o: 'manual' };
+      return m;
+    },
+    edSetAddon(key, val) {
+      // val: true / false = ruční volba, 'auto' = zpět podle presetu nebo Nastavení
+      const set = { ...(this.ed.addonsSet || {}) };
+      if (val === 'auto') delete set[key]; else set[key] = val;
+      this.ed.addonsSet = set;
+      this.edChanged('');
+    },
+    edAddonFollows(key) {
+      // popis, čím se doplněk řídí, když ho uživatel nezmění („podle presetu“ / „podle Nastavení“)
+      const a = this.edAddon(key);
+      return this.t(a.p !== null && a.p !== undefined ? 'ed_addon_by_preset' : 'ed_addon_by_settings');
+    },
+    // Stopa zdroje je LPCM / PCM (Blu-ray LPCM hlásí HandBrake 1.11 jako kodek 0x20000 „BD LPCM“, DVD 0x1000, MKV „PCM“)
+    edIsPcm(a) { return this.edIsPcmSrc(this.edAudioSrcTrack(a)); },
+    edIsPcmSrc(s) {
+      const c = Number((s || {}).Codec || 0);
+      return Boolean((c & 0x1000) || (c & 0x10000000) || /\bL?PCM\b/i.test(String((s || {}).Description || '')));
+    },
+    // Volba u stopy LPCM: keep = LPCM 1:1, conv = převést (záložní kodér nebo zvolený kodér)
+    edLpcmMode(a) {
+      const sn = String((a && a.Encoder && a.Encoder.ShortName) || '');
+      if (sn === 'copy') return this.edAddon('lpcm').v ? 'keep' : 'conv';
+      return sn === 'copy:pcm' ? 'keep' : 'conv';
+    },
+    edLpcmOrigin(a) {
+      const sn = String((a && a.Encoder && a.Encoder.ShortName) || '');
+      return sn === 'copy' ? this.edAddon('lpcm').o : 'manual';
+    },
+    edLpcmAuto(a) { return String((a && a.Encoder && a.Encoder.ShortName) || '') === 'copy'; },
+    edSetLpcmMode(a, i, mode) {
+      if (mode === 'drop') { this.edTrackRemove(this.ed.task.AudioTracks, i); return; }
+      if (mode === 'auto') a.Encoder = { ShortName: 'copy' };
+      else if (mode === 'keep') a.Encoder = { ShortName: 'copy:pcm' };
+      else { a.Encoder = { ShortName: 'ac3' }; a.Bitrate = 0; a.MixDown = ''; }
+      this.edChanged('');
+    },
+    // Co ze stopy LPCM vznikne (řádek pod volbou): 1:1, převod zvoleným kodekem, nebo vynechání, když tentýž zdroj už
+    // převádí jiná stopa (záložní AC3) a LPCM 1:1 je vypnuté – HandBrake by jinak udělal druhou stejnou stopu
+    edLpcmResult(a, i) {
+      const mode = this.edLpcmMode(a);
+      const src = this.edAudioSrcVals(a);
+      if (mode === 'keep') return this.t('ed_lpcm_res_keep', src.mix || '');
+      if (!this.edLpcmAuto(a)) return '';
+      const tn = Number((a.ScannedTrack || {}).TrackNumber);
+      const sib = (this.ed.task.AudioTracks || []).findIndex((x, j) => j !== i && Number((x.ScannedTrack || {}).TrackNumber) === tn && !this.edAudioIsPass(x));
+      if (sib >= 0) return this.t('ed_lpcm_res_drop', this.edAudioNo(sib));
+      const fb = (this.ed.task.AudioFallbackEncoder || {}).ShortName || 'ac3';
+      const e = (this.edOpts?.audio || []).find(x => x.ShortName === fb);
+      return this.t('ed_lpcm_res_fallback', (e && e.DisplayName) || fb.toUpperCase());
+    },
+    // Záložní AC3 přidaná podle pravidel stop (Nastavení nebo preset): štítek a původ u stopy
+    edTrackRole(a) { return (a && a.HBC && a.HBC.role) || ''; },
+    edTrackRoleOrigin(a) { return (a && a.HBC && a.HBC.o) || 'settings'; },
+    // Souhrn „Co vznikne“: doplňky HB Clusteru jako štítky se značkou původu
+    edSumAddons() {
+      const out = [];
+      const yes = (v) => this.t(v ? 'ed_addon_on_short' : 'ed_addon_off_short');
+      const pcm = (this.ed.task.AudioTracks || []).filter(a => this.edIsPcm(a) && this.edTrackRole(a) !== 'ac3');
+      if (pcm.length) {
+        const keep = pcm.filter(a => this.edLpcmMode(a) === 'keep').length;
+        const a0 = pcm[0];
+        out.push({ k: 'lpcm', text: this.t('ed_addon_lpcm') + ': ' + (keep ? this.t('ed_addon_lpcm_n', keep) : yes(false)), o: this.edLpcmOrigin(a0) });
+      }
+      if ((this.ed.m?.dts?.pairs || []).length) {
+        out.push({ k: 'dts', text: this.t('ed_addon_dts') + ': ' + yes(this.ed.dtsMode === 'merge'), o: this.ed.dtsMode === this.ed.m.dts_setting && !(this.ed.addonsSet || {}).dts ? (this.edAddon('dts').o === 'preset' ? 'preset' : 'settings') : 'manual' });
+      }
+      const fb = (this.ed.task.AudioTracks || []).filter(a => this.edTrackRole(a) === 'ac3');
+      out.push({ k: 'ac3', text: this.t('ed_addon_ac3') + ': ' + (fb.length ? this.t('ed_addon_ac3_n', fb.length) : yes(false)), o: fb.length ? this.edTrackRoleOrigin(fb[0]) : ((this.ed.m || {}).ac3_origin || 'settings') });
+      out.push({ k: 'forced', text: this.t('ed_addon_forced') + ': ' + yes(this.edAddon('forced').v), o: this.edAddon('forced').o });
+      out.push({ k: 'clean', text: this.t('ed_addon_clean') + ': ' + yes(this.edAddon('clean').v), o: this.edAddon('clean').o });
+      return out;
+    },
+    // --- odchylky od Nastavení na kartě úlohy (Fronta, Dokončené): krátký štítek + celý důvod v popisku
+    jobDevs(j) {
+      return ((j && j.devs) || []).filter(d => d && d.k).map((d, n) => {
+        const p = d.p || {};
+        const key = 'dev_' + d.k + (p.why ? '_' + p.why : '');
+        const short = this.t(key + '_s', p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
+        const long = this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
+        const ob = d.o ? this.origBadge(d.o) : null;
+        return { k: 'd' + n + d.k, short, tip: long + (ob ? '\n' + ob.tip : ''), ob, info: Boolean(d.info) };
+      });
+    },
+    // Čekající úloha z disku se zapnutým Smart Pre-Muxem: dostane ji jen worker s Lokálním diskem – když teď žádný online
+    // není, karta řekne proč čeká a nabídne „Převést bez Pre-Muxu“ (2.16.0-dev.14, R5 A)
+    jobPremuxWait(j) {
+      if (!j || j.status !== 'WAITING' || !j.is_disc_source || j.no_premux) return false;
+      if (!(this.state.settings && this.state.settings.smart_premux)) return false;
+      return !(this.state.workers || []).some(w => w.is_online && w.is_enabled && w.use_local_temp);
+    },
+    async jobNoPremux(j, on = true) {
+      if (!j) return;
+      if (on && this.noPremuxArm !== j.id) { this.noPremuxArm = j.id; clearTimeout(this._noPremuxT); this._noPremuxT = setTimeout(() => { this.noPremuxArm = null; }, 4000); return; }
+      this.noPremuxArm = null;
+      await this.jobAction(j.id, on ? 'no_premux' : 'premux_on');
+    },
     edAudioAdd() {
       const src = this.edSti.AudioTracks || [];
       if (!src.length) return;
@@ -7236,6 +7373,8 @@ createApp({
           }
         } else if (act === 'release_disk') {
           q[idx].status = 'COPYING';
+        } else if (act === 'no_premux' || act === 'premux_on') {
+          q[idx].no_premux = act === 'no_premux';
         } else if (act === 'up' && idx > 0) { [q[idx - 1], q[idx]] = [q[idx], q[idx - 1]]; }
         else if (act === 'down' && idx < q.length - 1) { [q[idx + 1], q[idx]] = [q[idx], q[idx + 1]]; }
         else if (act === 'to_top') {

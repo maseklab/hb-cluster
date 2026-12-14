@@ -151,6 +151,23 @@ Core UI Architecture:
     .hb-chip-indigo { background: rgba(49, 46, 129, 0.55); border-color: #4f46e5; color: #c7d2fe; }
     .hb-chip-teal { background: rgba(19, 78, 74, 0.5); border-color: #0f766e; color: #99f6e4; }
     .hb-tag { display: inline-flex; align-items: center; height: 1.125rem; padding: 0 0.35rem; border-radius: 0.25rem; border: 1px solid #334155; background: #0b1220; color: #cbd5e1; font-family: 'JetBrains Mono', Consolas, monospace; font-size: 0.625rem; line-height: 1; white-space: nowrap; }
+    /* 2.16.0-dev.14 (R14): značka původu doplňku HB Clusteru nebo stopy – ⚙ Nastavení (tlumeně), preset (fialově), ručně (modře) */
+    .hb-orig { display: inline-flex; align-items: center; gap: 0.2rem; height: 1.125rem; padding: 0 0.4rem 0 0.3rem; border-radius: 999px; border: 1px solid; font-size: 0.625rem; font-weight: 700; line-height: 1; white-space: nowrap; cursor: help; vertical-align: middle; }
+    .hb-orig .ico-box { width: 0.75rem; height: 0.75rem; }
+    .hb-orig-settings { background: #0b1220; border-color: #334155; color: #94a3b8; }
+    .hb-orig-preset { background: rgba(76, 29, 149, 0.35); border-color: #6d28d9; color: #c4b5fd; }
+    .hb-orig-manual { background: rgba(8, 47, 73, 0.6); border-color: #0284c7; color: #7dd3fc; }
+    /* volba u stopy LPCM: LPCM 1:1 | převést | vyřadit (stejná výška jako pole editoru) */
+    .hb-seg { display: inline-flex; border: 1px solid #334155; border-radius: 0.5rem; overflow: hidden; flex-shrink: 0; }
+    .hb-seg > button { padding: 0 0.65em; height: 2.333em; font-size: 0.917em; font-weight: 700; color: #94a3b8; background: #0b1220; border-right: 1px solid #334155; white-space: nowrap; cursor: pointer; }
+    .hb-seg > button:last-child { border-right: 0; }
+    .hb-seg > button:hover { color: #e2e8f0; }
+    .hb-seg > button.is-on { background: #0c4a6e; color: #e0f2fe; }
+    .hb-seg > button.is-drop:hover { color: #fda4af; }
+    /* odchylka od Nastavení na kartě úlohy (Fronta, Dokončené) */
+    .hb-dev { display: inline-flex; align-items: center; gap: 0.3rem; height: 1.25rem; padding: 0 0.45rem; border-radius: 0.375rem; border: 1px dashed #b45309; background: rgba(120, 53, 15, 0.25); color: #fcd34d; font-size: 0.6875rem; font-weight: 700; line-height: 1; white-space: nowrap; cursor: help; }
+    .hb-dev .ico-box { width: 0.8rem; height: 0.8rem; }
+    .hb-dev.is-info { border-color: #475569; background: #0f172a; color: #cbd5e1; }
     /* nadpisy: karta 14 px tučně normálními písmeny, VELKÁ PÍSMENA jen záhlaví tabulek a skupin; popis pod volbou 11 px */
     .hb-eyebrow { font-size: 0.6875rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #94a3b8; }
     .hb-title { font-size: 0.875rem; font-weight: 700; color: #f1f5f9; line-height: 1.3; }
@@ -1150,6 +1167,7 @@ Core UI Architecture:
                     <span v-else class="hb-chip hb-chip-amber font-mono inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
                     <span v-if="cardShowPreset" class="hb-chip hb-chip-violet truncate">{{ job.preset_name }}</span>
                     <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
+                    <span v-for="d in jobDevs(job)" :key="d.k" class="hb-dev" :class="d.info ? 'is-info' : ''" :title="d.tip" data-job-dev><span class="ico-box" v-html="ico(d.ob ? d.ob.ico : 'alert', 'w-3 h-3')"></span>{{ d.short }}</span>
                   <!-- 2.16.0-dev.8: technické štítky v jedné řadě s ostatními (karta je nižší, bez prázdného středu) -->
                   <template v-if="(cardShowTechBadges && getTechBadges(job).length > 0) || job.premux_applied || job.premux_status || job.is_net_fallback">
                     <template v-if="cardShowTechBadges">
@@ -1248,6 +1266,12 @@ Core UI Architecture:
                   <div class="flex-1 min-w-0 space-y-1">
                     <div @click="copyPath(job.source_path, 'Path')" :title="job.source_path" class="text-sm sm:text-base font-bold text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
                     <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500 shrink-0"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span></span><span class="truncate">{{ job.dest_filename }}</span></div>
+                    <!-- 2.16.0-dev.14 (R5 A): disk se Smart Pre-Muxem čeká na worker s Lokálním diskem – proč a „Převést bez Pre-Muxu“ -->
+                    <div v-if="jobPremuxWait(job)" class="text-xs text-amber-300 font-bold flex items-center gap-2 flex-wrap pt-0.5" data-premux-wait>
+                      <span class="ico-box" v-html="ico('disk-hold', 'w-4 h-4')"></span>
+                      <span :title="t('q_premux_wait_tip')" class="cursor-help">{{ t('q_premux_wait') }}</span>
+                      <button type="button" @click="jobNoPremux(job)" :disabled="busyJobs[job.id]" :class="noPremuxArm === job.id ? 'hb-btn-danger is-armed' : 'hb-btn-warn'" class="hb-btn hb-btn-xs" data-no-premux>{{ noPremuxArm === job.id ? t('q_no_premux_confirm') : t('q_no_premux_btn') }}</button>
+                    </div>
                     <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
                       <span :class="job.res_out === '4K' ? 'hb-chip-teal' : 'hb-chip-indigo'" class="hb-chip">{{ job.res_in }} → {{ job.res_out }}</span>
                       <button v-if="jobEncDevice(job)" type="button" @click="toggleEncFilter(jobEncDevice(job))" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? '' : '!text-slate-100 !border-slate-400'" class="hb-chip hb-chip-slate cursor-pointer hover:brightness-125"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ encDevLabel(jobEncDevice(job)) }}</span></button>
@@ -1262,6 +1286,9 @@ Core UI Architecture:
                       <span v-else class="hb-chip hb-chip-amber font-mono inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
                       <span v-if="cardShowPreset" class="hb-chip hb-chip-violet truncate">{{ job.preset_name }}</span>
                       <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
+                      <!-- 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem (původ: ⚙ Nastavení / preset / ručně) -->
+                      <span v-for="d in jobDevs(job)" :key="d.k" class="hb-dev" :class="d.info ? 'is-info' : ''" :title="d.tip" data-job-dev><span class="ico-box" v-html="ico(d.ob ? d.ob.ico : 'alert', 'w-3 h-3')"></span>{{ d.short }}</span>
+                      <span v-if="job.no_premux" class="hb-dev" :title="t('q_no_premux_tip')" data-job-no-premux><span class="ico-box" v-html="ico('pencil', 'w-3 h-3')"></span>{{ t('q_no_premux') }}<button v-if="job.status === 'WAITING' || job.status === 'PAUSED'" type="button" @click="jobNoPremux(job, false)" class="hb-link ml-1">{{ t('q_no_premux_undo') }}</button></span>
                       <span v-if="job.error_code" class="text-xs text-rose-300 font-semibold truncate">{{ translateError(job) }}</span>
                     <!-- 2.16.0-dev.8: technické štítky v jedné řadě s ostatními -->
                     <template v-if="(cardShowTechBadges && getTechBadges(job).length > 0) || job.is_net_fallback">
@@ -1419,6 +1446,8 @@ Core UI Architecture:
                             <span v-else-if="h.premux_status === 'OFF' || h.is_disc_source" class="hb-tag">{{ t('premux_off') }}</span>
                             <span v-if="h.subs_status && h.subs_status !== 'OK'" class="hb-chip hb-chip-slate">{{ translateSubsStatus(h) }}</span>
                           </template>
+                          <!-- 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem -->
+                          <span v-for="d in jobDevs(h)" :key="d.k" class="hb-dev" :class="d.info ? 'is-info' : ''" :title="d.tip" data-hist-dev><span class="ico-box" v-html="ico(d.ob ? d.ob.ico : 'alert', 'w-3 h-3')"></span>{{ d.short }}</span>
                         </div>
                         <div v-if="h.is_ineffective" @click="copyPath(h.dest_path, 'Dest')" class="text-[11px] font-mono text-amber-300 hover:underline cursor-pointer truncate"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span> {{ h.dest_path }}</div>
                       </div>
@@ -3520,15 +3549,6 @@ Core UI Architecture:
                     </select>
                     <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_aorder_desc') }}</span>
                   </label>
-                  <label class="block">
-                    <span class="text-xs font-bold text-slate-200">{{ t('set_prep_ac3_title') }}</span>
-                    <select name="set_prep_ac3" :value="prepRules.ac3" @change="setPrepRule('ac3', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-ac3>
-                      <option value="off">{{ t('set_prep_ac3_off') }}</option>
-                      <option value="448">{{ t('set_prep_ac3_n', 448) }}</option>
-                      <option value="640">{{ t('set_prep_ac3_n', 640) }}</option>
-                    </select>
-                    <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_ac3_desc') }}</span>
-                  </label>
                   <button type="button" role="switch" :aria-checked="prepRules.sub_order !== false" @click="setPrepRule('sub_order', prepRules.sub_order === false)" class="text-left flex items-start gap-3 cursor-pointer">
                     <div :class="prepRules.sub_order !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="prepRules.sub_order !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
                     <div>
@@ -3536,6 +3556,58 @@ Core UI Architecture:
                       <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_suborder_desc') }}</div>
                     </div>
                   </button>
+                </div>
+                <!-- záložní AC3 (2.16.0-dev.14, R3): pro každý jazyk / jen první jazyk / vypnuto, datový tok 5.1, ztrátové DTS, existující stopa -->
+                <div class="hb-well p-3 space-y-2.5" data-set-prep-ac3-box>
+                  <div>
+                    <div class="text-xs font-bold text-slate-200">{{ t('set_prep_ac3_title') }}</div>
+                    <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_ac3_desc') }}</div>
+                  </div>
+                  <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <label class="block">
+                      <span class="text-xs font-bold text-slate-300">{{ t('set_prep_ac3_scope') }}</span>
+                      <select name="set_prep_ac3_scope" :value="prepAc3Scope" @change="setPrepRule('ac3_scope', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-ac3-scope>
+                        <option value="each">{{ t('set_prep_ac3_scope_each') }}</option>
+                        <option value="first">{{ t('set_prep_ac3_scope_first') }}</option>
+                        <option value="off">{{ t('set_prep_ac3_off') }}</option>
+                      </select>
+                    </label>
+                    <label class="block" :class="prepAc3Scope === 'off' ? 'opacity-50' : ''">
+                      <span class="text-xs font-bold text-slate-300">{{ t('set_prep_ac3_br2') }}</span>
+                      <select name="set_prep_ac3_br2" :value="prepAc3Br2" :disabled="prepAc3Scope === 'off'" @change="setPrepRule('ac3_2ch', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-ac3-2ch>
+                        <option v-for="b in ['224', '256', '320', '384', '448']" :key="'a2' + b" :value="b">{{ t('set_prep_ac3_n', b) }}</option>
+                      </select>
+                      <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_ac3_br2_desc') }}</span>
+                    </label>
+                    <label class="block" :class="prepAc3Scope === 'off' ? 'opacity-50' : ''">
+                      <span class="text-xs font-bold text-slate-300">{{ t('set_prep_ac3_br') }}</span>
+                      <select name="set_prep_ac3_br" :value="prepAc3Br" :disabled="prepAc3Scope === 'off'" @change="setPrepRule('ac3', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-ac3>
+                        <option value="448">{{ t('set_prep_ac3_n', 448) }}</option>
+                        <option value="640">{{ t('set_prep_ac3_n', 640) }}</option>
+                      </select>
+                      <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_ac3_br_desc') }}</span>
+                    </label>
+                  </div>
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <button type="button" role="switch" :aria-checked="prepRules.ac3_dts !== false" :disabled="prepAc3Scope === 'off'" @click="setPrepRule('ac3_dts', prepRules.ac3_dts === false)" :class="prepAc3Scope === 'off' ? 'opacity-50' : 'cursor-pointer'" class="text-left flex items-start gap-3" data-set-prep-ac3-dts>
+                      <div :class="prepRules.ac3_dts !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="prepRules.ac3_dts !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                      <div>
+                        <div class="text-xs font-bold text-slate-300">{{ t('set_prep_ac3_dts') }}</div>
+                        <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_ac3_dts_desc') }}</div>
+                      </div>
+                    </button>
+                    <button type="button" role="switch" :aria-checked="prepRules.ac3_reuse !== false" :disabled="prepAc3Scope === 'off'" @click="setPrepRule('ac3_reuse', prepRules.ac3_reuse === false)" :class="prepAc3Scope === 'off' ? 'opacity-50' : 'cursor-pointer'" class="text-left flex items-start gap-3" data-set-prep-ac3-reuse>
+                      <div :class="prepRules.ac3_reuse !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="prepRules.ac3_reuse !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                      <div>
+                        <div class="text-xs font-bold text-slate-300">{{ t('set_prep_ac3_reuse') }}</div>
+                        <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_ac3_reuse_desc') }}</div>
+                      </div>
+                    </button>
+                  </div>
+                  <div class="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
+                    <span class="hb-orig hb-orig-preset"><span class="ico-box" v-html="ico('stack', 'w-3 h-3')"></span>{{ t('orig_preset') }}</span>
+                    <span>{{ t('set_prep_ac3_preset_note') }}</span>
+                  </div>
                 </div>
               </template>
             </div>
@@ -5726,6 +5798,14 @@ Core UI Architecture:
                     </div>
                     <button v-if="!isMobileSettings" type="button" @click="ed.tab = 'subtitles'" class="hb-btn hb-btn-xs hb-btn-ghost">{{ t('ed_edit_link') }} ›</button>
                   </div>
+                  <!-- 2.16.0-dev.14 (R14): doplňky HB Clusteru se značkou původu (⚙ Nastavení / preset / ručně) -->
+                  <div class="hb-sum-row" data-ed-sum-addons>
+                    <span class="ico-box text-slate-500" v-html="ico('wrench', 'w-4 h-4')"></span>
+                    <span class="text-slate-400">{{ t('ed_addons_title') }}</span>
+                    <div class="flex flex-wrap gap-1 min-w-0">
+                      <span v-for="x in edSumAddons()" :key="'sa' + x.k" class="hb-chip hb-chip-slate gap-1.5"><span>{{ x.text }}</span><span v-for="ob in [origBadge(x.o)]" :key="'sab' + x.k" class="hb-orig !h-4" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span></span>
+                    </div>
+                  </div>
                   <div class="hb-sum-row">
                     <span class="ico-box text-slate-500" v-html="ico('list', 'w-4 h-4')"></span>
                     <span class="text-slate-400">{{ t('ed_lbl_range') }}</span>
@@ -5835,6 +5915,14 @@ Core UI Architecture:
                       <span v-if="!ed.task.SubtitleTracks.length" class="text-slate-500">{{ t('ed_sub_none') }}</span>
                     </div>
                     <button v-if="!isMobileSettings" type="button" @click="ed.tab = 'subtitles'" class="hb-btn hb-btn-xs hb-btn-ghost">{{ t('ed_edit_link') }} ›</button>
+                  </div>
+                  <!-- 2.16.0-dev.14 (R14): doplňky HB Clusteru se značkou původu (⚙ Nastavení / preset / ručně) -->
+                  <div class="hb-sum-row" data-ed-sum-addons>
+                    <span class="ico-box text-slate-500" v-html="ico('wrench', 'w-4 h-4')"></span>
+                    <span class="text-slate-400">{{ t('ed_addons_title') }}</span>
+                    <div class="flex flex-wrap gap-1 min-w-0">
+                      <span v-for="x in edSumAddons()" :key="'sa' + x.k" class="hb-chip hb-chip-slate gap-1.5"><span>{{ x.text }}</span><span v-for="ob in [origBadge(x.o)]" :key="'sab' + x.k" class="hb-orig !h-4" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span></span>
+                    </div>
                   </div>
                   <div class="hb-sum-row">
                     <span class="ico-box text-slate-500" v-html="ico('list', 'w-4 h-4')"></span>
@@ -6264,6 +6352,19 @@ Core UI Architecture:
 
             <!-- ZVUK -->
             <div v-if="ed.tab === 'audio'" class="space-y-3">
+              <!-- 2.16.0-dev.14 (R14): doplňky HB Clusteru nahoře – vidět i u disku s mnoha jazyky -->
+              <div class="hb-well px-3 py-2 flex flex-wrap items-center gap-x-5 gap-y-1.5" data-ed-addons-audio>
+                <span class="font-bold text-slate-300">{{ t('ed_addons_title') }}</span>
+                <span v-if="edHasPcmSrc" class="flex items-center gap-1.5" data-ed-addon-lpcm>
+                  <label class="flex items-center gap-1.5 cursor-pointer text-slate-200" :title="t('ed_addon_lpcm_tip')"><input type="checkbox" :checked="Boolean(edAddon('lpcm').v)" @change="edSetAddon('lpcm', $event.target.checked)" class="accent-sky-500"> {{ t('ed_addon_lpcm') }}</label>
+                  <span v-for="ob in [origBadge(edAddon('lpcm').o)]" :key="'alo'" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
+                  <button v-if="edAddon('lpcm').o === 'manual'" type="button" @click="edSetAddon('lpcm', 'auto')" class="hb-link text-[11px]" :title="t('ed_addon_reset_tip')">{{ edAddonFollows('lpcm') }}</button>
+                </span>
+                <span v-for="x in edSumAddons().filter(y => y.k === 'dts' || y.k === 'ac3')" :key="'aa' + x.k" class="flex items-center gap-1.5 text-slate-200" :data-ed-addon="x.k">
+                  <span>{{ x.text }}</span>
+                  <span v-for="ob in [origBadge(x.o)]" :key="'aab' + x.k" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
+                </span>
+              </div>
               <div class="hb-well overflow-x-auto">
                 <table class="hb-tbl" data-ed-aud-tbl>
                   <thead>
@@ -6305,10 +6406,30 @@ Core UI Architecture:
                           <span v-else-if="edDtsPairOf(i) && edDtsPairOf(i).full != null" class="hb-chip shrink-0" :style="edDtsChipStyle(i)" :title="t('ed_dts_save_tip', edFmtBytes(ed.m.dts.save_bytes))">{{ t('ed_dts_core_of', edAudioNo(edDtsPairOf(i).full)) }}</span>
                           <span v-else-if="edDtsPairOf(i)" class="hb-chip hb-chip-slate shrink-0">{{ t('ed_dts_core_short') }}</span>
                           <span v-else-if="edAudioCoreOf(a)" class="hb-chip hb-chip-slate shrink-0" :title="t('ed_aud_core_tip')" data-ed-core>{{ edAudioCoreOf(a) }}</span>
+                          <template v-if="edTrackRole(a) === 'ac3'">
+                            <span class="hb-chip hb-chip-teal shrink-0" :title="t('ed_role_ac3_tip')" data-ed-role-ac3>{{ t('ed_role_ac3') }}</span>
+                            <span v-for="ob in [origBadge(edTrackRoleOrigin(a))]" :key="'ro' + i" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
+                          </template>
                         </div>
                       </td>
                       <td>
-                        <select :name="'ed_aenc' + i" :aria-label="t('ed_aud_codec')" :value="a.Encoder && a.Encoder.ShortName" @change="edSetAudioEncoder(a, $event.target.value)" class="hb-field">
+                        <!-- 2.16.0-dev.14 (R14): stopa LPCM – LPCM 1:1 / převést / vyřadit; původ volby (Nastavení, preset, ručně) -->
+                        <div v-if="edIsPcm(a) && edTrackRole(a) !== 'ac3'" class="flex flex-col gap-1 min-w-[15em]" data-ed-lpcm>
+                          <div class="flex items-center gap-1.5 flex-wrap">
+                            <div class="hb-seg" role="group" :aria-label="t('ed_lpcm_choice')">
+                              <button type="button" :class="edLpcmMode(a) === 'keep' ? 'is-on' : ''" @click="edSetLpcmMode(a, i, 'keep')" :title="t('ed_lpcm_keep_tip')" data-ed-lpcm-keep>{{ t('ed_lpcm_keep') }}</button>
+                              <button type="button" :class="edLpcmMode(a) === 'conv' ? 'is-on' : ''" @click="edLpcmMode(a) === 'conv' || edSetLpcmMode(a, i, 'conv')" :title="t('ed_lpcm_conv_tip')" data-ed-lpcm-conv>{{ t('ed_lpcm_conv') }}</button>
+                              <button type="button" class="is-drop" @click="edSetLpcmMode(a, i, 'drop')" :title="t('ed_lpcm_drop_tip')" data-ed-lpcm-drop>{{ t('ed_lpcm_drop') }}</button>
+                            </div>
+                            <span v-for="ob in [origBadge(edLpcmOrigin(a))]" :key="'lo' + i" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
+                            <button v-if="!edLpcmAuto(a)" type="button" @click="edSetLpcmMode(a, i, 'auto')" class="hb-link text-[11px]" :title="t('ed_addon_reset_tip')">{{ t('ed_addon_reset') }}</button>
+                          </div>
+                          <select v-if="edLpcmMode(a) === 'conv' && !edLpcmAuto(a)" :name="'ed_aenc' + i" :aria-label="t('ed_aud_codec')" :value="a.Encoder && a.Encoder.ShortName" @change="edSetAudioEncoder(a, $event.target.value)" class="hb-field">
+                            <option v-for="e in edAudioEncoders().filter(x => !x.IsPassthru)" :key="'ae' + e.ShortName" :value="e.ShortName">{{ e.DisplayName }}</option>
+                          </select>
+                          <span v-if="edLpcmResult(a, i)" class="text-[11px] text-slate-400" data-ed-lpcm-res>→ {{ edLpcmResult(a, i) }}</span>
+                        </div>
+                        <select v-else :name="'ed_aenc' + i" :aria-label="t('ed_aud_codec')" :value="a.Encoder && a.Encoder.ShortName" @change="edSetAudioEncoder(a, $event.target.value)" class="hb-field">
                           <option v-for="e in edAudioEncoders()" :key="'ae' + e.ShortName" :value="e.ShortName">{{ e.DisplayName }}</option>
                         </select>
                       </td>
@@ -6353,7 +6474,7 @@ Core UI Architecture:
               <div v-if="edDtsLanes.length || ed.dtsMode === 'merge' && (ed.m.dts && ed.m.dts.pairs || []).length" class="flex flex-wrap items-center gap-2 text-slate-400" data-ed-dts-legend>
                 <span class="inline-flex items-center gap-1"><span v-for="p in edDtsLanes" :key="'lg' + p.a" class="hb-dts-dot" :style="{ background: p.color }"></span></span>
                 <span>{{ t(ed.dtsMode === 'merge' ? 'ed_dts_legend_merged' : 'ed_dts_legend', (ed.m.dts.pairs || []).length, edFmtBytes(ed.m.dts.save_bytes)) }}</span>
-                <span class="text-slate-500">{{ ed.dtsMode === ed.m.dts_setting ? t('ed_dts_by_setting') : t('ed_dts_this_job') }}</span>
+                <span v-for="ob in [origBadge(ed.dtsMode === ed.m.dts_setting ? (edAddon('dts').o === 'preset' ? 'preset' : 'settings') : 'manual')]" :key="'dob'" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
               </div>
               <div class="flex flex-wrap items-start justify-between gap-3">
                 <button type="button" @click="edAudioAdd()" :disabled="!(edSti.AudioTracks || []).length" class="hb-btn hb-btn-sec hb-btn-s">
@@ -6377,6 +6498,15 @@ Core UI Architecture:
 
             <!-- TITULKY -->
             <div v-if="ed.tab === 'subtitles'" class="space-y-3">
+              <!-- 2.16.0-dev.14 (R14): doplňky HB Clusteru u titulků nahoře – vynucené zvlášť, prázdné odstranit (úloha → preset → Nastavení) -->
+              <div class="hb-well px-3 py-2 flex flex-wrap items-center gap-x-5 gap-y-1.5" data-ed-addons-subs :title="t('ed_addons_subs_tip')">
+                <span class="font-bold text-slate-300">{{ t('ed_addons_title') }}</span>
+                <span v-for="k in ['forced', 'clean']" :key="'as' + k" class="flex items-center gap-1.5" :data-ed-addon="k">
+                  <label class="flex items-center gap-1.5 cursor-pointer text-slate-200"><input type="checkbox" :checked="Boolean(edAddon(k).v)" @change="edSetAddon(k, $event.target.checked)" class="accent-sky-500"> {{ t('ed_addon_' + k + '_cb') }}</label>
+                  <span v-for="ob in [origBadge(edAddon(k).o)]" :key="'ob' + k" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
+                  <button v-if="edAddon(k).o === 'manual'" type="button" @click="edSetAddon(k, 'auto')" class="hb-link text-[11px]" :title="t('ed_addon_reset_tip')">{{ edAddonFollows(k) }}</button>
+                </span>
+              </div>
               <div class="hb-well overflow-x-auto">
                 <table class="hb-tbl" data-ed-sub-tbl>
                   <thead>

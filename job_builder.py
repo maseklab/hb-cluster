@@ -549,27 +549,48 @@ def _lang_match(track_code: str, codes) -> bool:
     return str(track_code or "") in codes
 
 
+_MIX_CH = {"mono": 1, "left_only": 1, "right_only": 1, "stereo": 2, "dpl1": 2, "dpl2": 2, "5point1": 6, "6point1": 7,
+           "7point1": 8, "5_2_lfe": 8}
+# Výchozí datový tok HandBrake pro AC3 / E-AC3 podle mixu (stereo 224, mono 96) – po snížení mixu podle zdroje
+_AC3_MIX_BR = {1: 96, 2: 224}
+
+
 def make_audio_track(src: dict, tmpl: dict, copy_mask_shorts, fallback: str, mux: int, name_passthru: bool) -> dict:
-    """Jedna zvuková stopa podle šablony presetu (GUI AudioTrack(template, sourceTrack, …))."""
+    """Jedna zvuková stopa podle šablony presetu (GUI AudioTrack(template, sourceTrack, …)).
+    2.16.0-dev.14: stopa LPCM / PCM s Auto Passthru zůstane „copy“ jako v HandBrake GUI (V1) – co z ní vznikne, rozhodne
+    doplněk LPCM 1:1 (úloha → preset → Nastavení) až na workeru; ruční „copy:pcm“ (LPCM 1:1 u stopy) zůstane taky.
+    Mix nad počet kanálů zdroje se sníží (V2: stereo zdroj s šablonou 5.1 = stereo, AC3 pak 224 kb/s, ne 448)."""
     enc = hc.audio_encoder(tmpl.get("encoder")) or hc.audio_encoder("copy")
     codec = int(src.get("Codec") or 0)
+    pcm = hc.is_pcm_source(src)
     if enc["IsPassthru"]:
-        if enc["IsAutoPassthru"]:
+        if pcm and enc["ShortName"] in ("copy", "copy:pcm"):
+            pass
+        elif enc["IsAutoPassthru"]:
             enc = hc.autopassthru_encoder(codec, hc.copy_mask_of(copy_mask_shorts), fallback, mux)
         elif not hc.passthru_compatible(codec, enc):
             enc = hc.passthru_fallback(enc["ShortName"]) or hc.audio_encoder(fallback) or hc.audio_encoder("ac3")
     tr = {"ScannedTrack": copy.deepcopy(src), "DRC": tmpl.get("drc") or 0, "Gain": int(tmpl.get("gain") or 0),
           "Encoder": enc}
     mix = tmpl.get("mixdown") or "dpl2"
+    reduced = 0
     if not enc["IsPassthru"]:
         if not mix or mix == "none":
             mix = hc.default_mixdown(enc, src.get("ChannelLayout"))
+        src_ch = hc.layout_channels(src.get("ChannelLayout")) if src.get("ChannelLayout") else 0
+        if 0 < src_ch <= 2 and _MIX_CH.get(mix, 2) > src_ch:
+            mix = "stereo" if src_ch == 2 else "mono"
+            reduced = src_ch
         tr["MixDown"] = mix
     sr = tmpl.get("samplerate") or 0
     tr["SampleRate"] = int(sr) if float(sr).is_integer() else sr
     tr["EncoderRateType"] = 1 if tmpl.get("quality_mode") else 0
     br = int(tmpl.get("bitrate") or 0)
     if not enc["IsPassthru"]:
+        if reduced and enc["ShortName"] in ("ac3", "eac3") and br > _AC3_MIX_BR[reduced]:
+            br = _AC3_MIX_BR[reduced]
+        elif br <= 0 and enc["ShortName"] in ("ac3", "eac3"):     # bez datového toku = výchozí HandBrake podle mixu
+            br = _AC3_MIX_BR.get(_MIX_CH.get(tr["MixDown"], 6), 448)
         allowed = hc.audio_bitrates(enc["ShortName"])
         if br not in allowed and allowed:
             br = 448 if 448 in allowed else allowed[-1]
@@ -797,10 +818,12 @@ def build_task(sti: dict, preset: dict, *, source: str, destination: str, encode
               "ChromaSmoothTune", "CustomChromaSmooth"):
         if k in v:
             t[k] = copy.deepcopy(v[k])
-    # Volba HB Clusteru (Nastavení): u prokládaného zdroje rovnou zapnout odstranění prokládání (jinak jen doporučit)
+    # Volba HB Clusteru (Nastavení): u prokládaného zdroje rovnou zapnout odstranění prokládání (jinak jen doporučit).
+    # 2.16.0-dev.14 (R1): Bwdif (Default) + detekce česání (Default) místo Decomb – stejně výběrově (jen snímky, na
+    # kterých HandBrake česání najde; progresivní snímky zůstanou), u skutečně prokládaného videa čistší hrany.
     if interlace_auto and (sti.get("HBC") or {}).get("InterlaceDetected") and t.get("DeinterlaceFilter", 0) == DEINT_OFF:
-        t["DeinterlaceFilter"] = DEINT_DECOMB
-        t["DeinterlacePreset"] = hc.filter_obj("decomb", "default", "default", "ShortName")
+        t["DeinterlaceFilter"] = DEINT_BWDIF
+        t["DeinterlacePreset"] = hc.filter_obj("bwdif", "default", "default", "ShortName")
         t["CustomDeinterlaceSettings"] = ""
         t["CombDetect"] = COMB_DEFAULT
     t["VideoEncodeRateType"] = v["VideoEncodeRateType"]

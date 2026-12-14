@@ -1615,8 +1615,8 @@ def job_needs_premux_audio_postproc(job_node: dict, root_item: dict = None, lpcm
         sp = _extract_job_audio_spec(t, idx, is_libhb_a, t_alist)
         if not sp["is_passthru"]:
             continue
-        if lpcm_passthru and sp["src_fam"] == "pcm":
-            return True
+        # LPCM 1:1 u úlohy od půlky filmu dělá od 2.16.0-dev.14 HandBrake (PCM 24 bit, lpcm_tracks_to_hb_pcm24) –
+        # Pre-Mux kvůli němu blokovat netřeba; zůstává jen jádro DTS (FFmpeg dca_core ze souboru Pre-Mux)
         if sp["out_fam"] == "dts" and (sp["lang_grp"] in src_dtshd_langs or not src_dtshd_langs):
             return True
     return False
@@ -2331,15 +2331,29 @@ def _measure_extracted_clips_bytes(extract_dir: str, clips_set: set) -> int:
 
 
 def run_7z_extract_with_disk_progress(proc, extract_dir: str, clips: list, expected_bytes: int, is_cancelled_fn, on_progress_fn):
+    """Vybalení klipů z ISO 7-Zipem. Průběh podle hlášení 7-Zipu (-bsp1, procenta), když ho 7-Zip posílá – 7-Zip si
+    soubor předem založí v plné velikosti, takže velikost na disku skočí na 99,5 % hned na začátku (2.16.0-dev.14, V6);
+    jinak podle velikosti souborů. Vrátí návratový kód 7-Zipu."""
     clips_set = set(clips or [])
     t0 = time.time()
     last_prog_ts = 0.0
+    sz_pct = [-1.0]
+    pct_re = re.compile(r"(\d{1,3})%")
 
     def _drain_stdout():
         try:
             if proc.stdout:
-                for _ in proc.stdout:
-                    pass
+                fd = proc.stdout.fileno()
+                while True:
+                    chunk = os.read(fd, 512)          # hned, co 7-Zip pošle (procenta nekončí novým řádkem)
+                    if not chunk:
+                        break
+                    found = pct_re.findall(chunk.decode("ascii", errors="ignore"))
+                    if found:
+                        try:
+                            sz_pct[0] = min(100.0, float(found[-1]))
+                        except ValueError:
+                            pass
         except Exception:
             pass
 
@@ -2356,16 +2370,88 @@ def run_7z_extract_with_disk_progress(proc, extract_dir: str, clips: list, expec
             raise InterruptedError("Cancelled")
 
         if now_t - last_prog_ts >= 1.0:
-            cur_b = _measure_extracted_clips_bytes(extract_dir, clips_set)
             elap = max(0.001, now_t - t0)
+            if sz_pct[0] >= 0 and expected_bytes > 0:
+                pct = min(99.5, sz_pct[0])
+                cur_b = int(expected_bytes * pct / 100.0)
+            else:
+                cur_b = _measure_extracted_clips_bytes(extract_dir, clips_set)
+                pct = min(99.5, (cur_b / float(expected_bytes)) * 100.0) if expected_bytes > 0 else 0.0
             spd = (cur_b / elap) / (1024 * 1024)
-            pct = min(99.5, (cur_b / float(expected_bytes)) * 100.0) if expected_bytes > 0 else 0.0
             on_progress_fn(pct, spd, cur_b, expected_bytes, int(elap), now_t)
             last_prog_ts = now_t
 
         time.sleep(0.4)
 
     return proc.returncode
+
+
+def iso_clip_sizes(sevenzip_bin: str, iso_path: str, clip_ids) -> dict:
+    """Velikosti klipů BDMV/STREAM/<číslo>.m2ts v obrazu disku podle výpisu 7-Zipu ({"00002": bajtů}). Prázdné, když
+    výpis nejde (pak kontrola po vybalení bere jen existenci klipu)."""
+    want = {str(c).upper()[:5] for c in (clip_ids or [])}
+    if not sevenzip_bin or not iso_path or not want:
+        return {}
+    try:
+        r = subprocess.run([sevenzip_bin, "l", "-slt", "-ba", iso_path, "-ir!*STREAM/*.m2ts", "-ir!*STREAM/*.M2TS"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                           creationflags=SubprocFlags())
+    except Exception:
+        return {}
+    out, cur = {}, None
+    for ln in (r.stdout or "").splitlines():
+        k, _, v = ln.partition(" = ")
+        k = k.strip()
+        if k == "Path":
+            b = os.path.basename(v.strip().replace("\\", "/")).upper()
+            cur = b[:5] if b.endswith(".M2TS") and b[:5] in want else None
+        elif k == "Size" and cur:
+            try:
+                out[cur] = int(v.strip())
+            except ValueError:
+                pass
+            cur = None
+    return out
+
+
+def premux_skip_params(pm_try: int, blocked_partial: bool, tried: bool, local_write: bool, sp_plan: dict,
+                       why_info: dict = None) -> dict:
+    """Proč se Pre-Mux neprovedl – parametry odchylky „premux_skip“ pro kartu úlohy (2.16.0-dev.14, R5):
+    failed (převod se souborem Pre-Mux selhal, druhý pokus bez něj / nečekaná chyba), partial (úloha od půlky filmu),
+    space (málo místa v Temp: free_gb, need_gb), iso_check (klipy po vybalení z ISO: n z m), mkvmerge (rc)."""
+    if pm_try >= 1:
+        return {"why": "failed"}
+    if blocked_partial:
+        return {"why": "partial"}
+    sp = sp_plan if isinstance(sp_plan, dict) else {}
+    if not local_write or (tried and not sp.get("allow_premux")):
+        return {"why": "space", "free_gb": sp.get("free_temp_gb", 0), "need_gb": sp.get("premux_need_gb", 0)}
+    w = why_info if isinstance(why_info, dict) else {}
+    if w.get("why") in ("iso_check", "mkvmerge"):
+        return {k: v for k, v in w.items() if k in ("why", "n", "m", "rc")}
+    return {"why": "failed"}
+
+
+def check_extracted_clips(extract_dir: str, clip_ids, expected_sizes: dict = None) -> tuple:
+    """Klipy vybalené z ISO: ({číslo: cesta} v pořádku, [čísla chybějících nebo s jinou velikostí]). Kontrola podle přesné
+    velikosti z obrazu disku – bez dolní meze (2.16.0-dev.14, V6: hlavní playlist Desperada má vedle filmu jednosekundový
+    klip 30 kB a dřívější podmínka „větší než 64 kB“ celý Pre-Mux zahodila)."""
+    want = [str(c).upper()[:5] for c in (clip_ids or [])]
+    exp = {str(k).upper()[:5]: int(v) for k, v in (expected_sizes or {}).items()}
+    found = {}
+    for rd, _, fns in os.walk(extract_dir or ""):
+        for f in fns:
+            fu = f.upper()
+            if fu.endswith(".M2TS") and fu[:5] in want:
+                fp = os.path.join(rd, f)
+                try:
+                    sz = os.path.getsize(fp)
+                except OSError:
+                    continue
+                if (exp.get(fu[:5]) is not None and sz == exp[fu[:5]]) or (exp.get(fu[:5]) is None and sz > 0):
+                    found[fu[:5]] = fp
+    bad = [c for c in dict.fromkeys(want) if c not in found]
+    return found, bad
 
 
 def run_mkvmerge_with_disk_progress(proc, out_mkv_path: str, expected_bytes: int, is_cancelled_fn, on_progress_fn) -> int:
@@ -2481,6 +2567,29 @@ def reconcile_disc_video_bitrate(src_size_bytes: int, duration_sec: float, curre
     return v_cur
 
 
+def estimate_output_bytes(job_node: dict, stream_bytes: int, dur_s: float = 0.0) -> int:
+    """Odhad velikosti výsledku pro rezervu místa (2.16.0-dev.14, R5): u průměrného datového toku tok × délka, u RF
+    podíl z proudu zdroje (RF 18 ≈ 0,6×, každých 6 RF víc polovina), vždy nejvýš 0,6× proudu. 0 = nejde odhadnout."""
+    jn = job_node if isinstance(job_node, dict) else {}
+    sb = max(0, int(stream_bytes or 0))
+    try:
+        vbr = int(jn.get("VideoBitrate") or 0)
+    except (TypeError, ValueError):
+        vbr = 0
+    est = 0
+    if jn.get("VideoEncodeRateType", 2) != 2 and vbr > 0 and dur_s and dur_s > 0:
+        est = int(vbr * 1000 / 8 * float(dur_s) * 1.1)
+    elif sb > 0:
+        try:
+            rf = float(jn.get("Quality") if jn.get("Quality") is not None else 20.0)
+        except (TypeError, ValueError):
+            rf = 20.0
+        est = int(sb * max(0.1, min(0.6, 0.6 * (2.0 ** ((18.0 - rf) / 6.0)))))
+    if sb > 0 and est > 0:
+        est = min(est, int(sb * 0.6))
+    return est
+
+
 def evaluate_disk_space_strategy(
     local_temp_dir: str,
     outputs_dir: str,
@@ -2493,10 +2602,14 @@ def evaluate_disk_space_strategy(
     is_disc: bool,
     is_iso: bool,
     use_relay_mode: bool = False,
-    staging_shared: bool = False
+    staging_shared: bool = False,
+    est_out_bytes: int = 0
 ) -> dict:
     """staging_shared = zdroj už kopíruje (nebo zkopírovala) jiná úloha na tomto workeru (2.15, D-1) →
-    na kopii zdroje není potřeba další místo, jen rezerva na převod."""
+    na kopii zdroje není potřeba další místo, jen rezerva na převod.
+    2.16.0-dev.14 (R5): rezerva na převod = odhad velikosti výsledku (est_out_bytes, nejvýš 0,6× proudu) + 10 GB místo
+    pevných 85 GB (4K) / 30 GB; Pre-Mux navíc místo na mezisoubory (složka 1× proud, ISO 2× – vybalené klipy + MKV).
+    Bez odhadu (neznámá velikost proudu) zůstává dřívější pevná rezerva."""
     free_temp_b = 0
     try:
         os.makedirs(local_temp_dir, exist_ok=True)
@@ -2505,10 +2618,13 @@ def evaluate_disk_space_strategy(
         free_temp_b = 0
 
     ref_stream_b = est_stream_bytes if est_stream_bytes > 0 else phys_src_bytes
-    min_encode_reserve_b = max(
-        (85 if is_4k else 30) * (1024**3),
-        int(ref_stream_b * (0.85 if is_4k else 0.50))
-    )
+    if est_out_bytes > 0 and ref_stream_b > 0:
+        min_encode_reserve_b = min(int(est_out_bytes), int(ref_stream_b * 0.6)) + 10 * (1024**3)
+    else:
+        min_encode_reserve_b = max(
+            (85 if is_4k else 30) * (1024**3),
+            int(ref_stream_b * (0.85 if is_4k else 0.50))
+        )
 
     res = {
         "free_temp_gb": round(free_temp_b / (1024**3), 1),
@@ -2524,7 +2640,11 @@ def evaluate_disk_space_strategy(
     }
 
     if is_disc and smart_premux and use_local_write:
-        req_premux_b = int(ref_stream_b * (2.2 if is_iso else 1.4)) + int(min_encode_reserve_b * 0.5)
+        if est_out_bytes > 0 and ref_stream_b > 0:
+            req_premux_b = int(ref_stream_b * (2.0 if is_iso else 1.0)) + int(min_encode_reserve_b)
+        else:
+            req_premux_b = int(ref_stream_b * (2.2 if is_iso else 1.4)) + int(min_encode_reserve_b * 0.5)
+        res["premux_need_gb"] = round(req_premux_b / (1024**3), 1)
         if free_temp_b >= req_premux_b:
             res["allow_premux"] = True
         else:
@@ -2553,6 +2673,7 @@ def evaluate_disk_space_strategy(
             res["direct_to_outputs"] = True
             res["is_net_fallback"] = True
             res["direct_outputs_reason"] = T("wc_low_space_hb_temp", f'{free_temp_b / 1024 ** 3:.1f}', f'{min_encode_reserve_b / 1024 ** 3:.1f}')
+            res["premux_need_gb"] = res.get("premux_need_gb") or round(min_encode_reserve_b / (1024**3), 1)
             res["net_fallback_reason"] = json.dumps({
                 "kind": "direct_outputs_space",
                 "free_gb": round(free_temp_b / (1024**3), 1),
@@ -6425,6 +6546,16 @@ _ENC_FILE_KEYS = {"csv", "stats", "qpfile", "zonefile", "zones-file", "analysis-
 _ENC_FILE_EXT = re.compile(r"\.(log|csv|txt|json|bin|rpu|dat|cfg|y4m|yuv|mbtree|stats|tbl)$", re.I)
 _ENC_TAG_TEXT_MAX = 1000
 _hb_cli_ver_cache = {}
+# Filtry HandBrakeCLI do ENCODING_PARAMS (2.16.0-dev.14, V7): volba → (název v tagu, výchozí předvolba bez „=“)
+_ENC_FILTERS = (("--bwdif", "deint", "bwdif:default"), ("--decomb", "deint", "decomb:default"),
+                ("--deinterlace", "deint", "yadif:default"), ("--comb-detect", "comb", "default"),
+                ("--detelecine", "detelecine", "default"), ("--nlmeans", "denoise", "nlmeans:medium"),
+                ("--hqdn3d", "denoise", "hqdn3d:medium"), ("--deblock", "deblock", "default"),
+                ("--unsharp", "sharpen", "unsharp:medium"), ("--lapsharp", "sharpen", "lapsharp:medium"),
+                ("--chroma-smooth", "chroma_smooth", "medium"), ("--grayscale", "grayscale", "on"),
+                ("--colorspace", "colorspace", "default"))
+_ENC_FILTER_TUNES = {"--nlmeans-tune": "denoise", "--deblock-tune": "deblock", "--unsharp-tune": "sharpen",
+                     "--lapsharp-tune": "sharpen", "--chroma-smooth-tune": "chroma_smooth"}
 
 
 def hb_cli_version(hb_bin: str) -> str:
@@ -6469,9 +6600,10 @@ def _enc_safe_encopts(v: str) -> str:
     return ":".join(out)
 
 
-def encoding_params_text(hb_cmd, width: int = 0, height: int = 0, par: str = "") -> str:
+def encoding_params_text(hb_cmd, width: int = 0, height: int = 0, par: str = "", addons: dict = None) -> str:
     """Stručný souhrn parametrů převodu z příkazu HandBrakeCLI: kodér, RF / datový tok, preset, tune, profil, level,
-    parametry kodéru, rozlišení a poměr bodu výsledku, ořez, snímková frekvence. Jen povolené volby (seznam výše)."""
+    parametry kodéru, rozlišení a poměr bodu výsledku, ořez, snímková frekvence; od 2.16.0-dev.14 (V7) i zapnuté filtry
+    a doplňky HB Clusteru úlohy (hbc=…). Jen povolené volby (seznam výše)."""
     vals, flags = {}, set()
     args = [str(a) for a in (hb_cmd or [])]
     i = 1
@@ -6512,7 +6644,45 @@ def encoding_params_text(hb_cmd, width: int = 0, height: int = 0, par: str = "")
     rate = vals.get("rate", "") if re.match(r"^[\d.]+$", vals.get("rate", "")) else ""
     if rate or mode:
         parts.append("fps=" + " ".join(x for x in (rate, mode) if x))
+    parts += _enc_filter_parts(args)
+    if isinstance(addons, dict) and addons:
+        ad_p = []
+        if "lpcm" in addons:
+            ad_p.append("lpcm1:1=" + ("on" if addons.get("lpcm") else "off"))
+        if addons.get("dts") in ("merge", "keep_both"):
+            ad_p.append("dts=" + ("merge" if addons["dts"] == "merge" else "separate"))
+        if "forced" in addons:
+            ad_p.append("forced_subs=" + ("on" if addons.get("forced") else "off"))
+        if "clean" in addons:
+            ad_p.append("clean_subs=" + ("on" if addons.get("clean") else "off"))
+        if ad_p:
+            parts.append("hbc=" + " ".join(ad_p))
     return "; ".join(parts)[:_ENC_TAG_TEXT_MAX]
+
+
+def _enc_filter_parts(args) -> list:
+    """Zapnuté filtry z příkazu HandBrakeCLI: „deint=bwdif:default“, „comb=default“, „denoise=nlmeans:medium/film“…
+    (volba bez hodnoty = výchozí předvolba HandBrake). Vlastní řetězce filtrů jen bez cest."""
+    found, tunes = {}, {}
+    for a in [str(x) for x in (args or [])]:
+        key, _, val = a.partition("=")
+        if key in _ENC_FILTER_TUNES and val:
+            tunes[_ENC_FILTER_TUNES[key]] = _enc_safe(val)
+            continue
+        for opt, name, dflt in _ENC_FILTERS:
+            if key == opt:
+                kind = opt[2:] if name in ("deint", "denoise", "sharpen") else ""
+                v = _enc_safe(val) if val else ""
+                if "/" in v or "\\" in v:
+                    v = "custom"
+                if name == "deint":
+                    kind = {"--deinterlace": "yadif"}.get(opt, kind)
+                found[name] = (kind + ":" + v) if (kind and v) else (v or dflt)
+    out = []
+    for name in ("deint", "comb", "detelecine", "denoise", "deblock", "sharpen", "chroma_smooth", "grayscale", "colorspace"):
+        if name in found:
+            out.append(f"{name}={found[name]}" + (f"/{tunes[name]}" if name in tunes else ""))
+    return out
 
 
 def _ffprobe_json(ffprobe_bin: str, args: list, timeout: int = 30) -> dict:
@@ -6560,7 +6730,8 @@ def write_encoding_tags(mkv_path: str, info: dict, hb_cmd, hb_version: str = "",
         pv = 0
     if pv > 0:
         new.append(("ENCODING_PRESET_VER", str(pv)))
-    params = encoding_params_text(hb_cmd, int(vs.get("width") or 0), int(vs.get("height") or 0), par)
+    params = encoding_params_text(hb_cmd, int(vs.get("width") or 0), int(vs.get("height") or 0), par,
+                                  info.get("addons") if isinstance(info.get("addons"), dict) else None)
     if params:
         new.append(("ENCODING_PARAMS", params))
     new.append(("ENCODING_SOFTWARE", "HandBrake " + ver if ver else "HandBrake"))
@@ -6621,6 +6792,119 @@ def _build_source_sub_ord_map(t_slist: list) -> dict:
         ord_by_tn[tn] = counts.get(lg, 0)
         counts[lg] = ord_by_tn[tn] + 1
     return ord_by_tn
+
+
+# ------------------------------------------------------------------------------ LPCM 1:1 (2.16.0-dev.14, V1 + V9)
+# Stopa LPCM / PCM v úloze: „copy“ (Auto Passthru – řídí se doplňkem LPCM 1:1 úlohy: ruční volba → preset → Nastavení),
+# „copy:pcm“ (LPCM 1:1 zvolené u stopy – vždy). HandBrake LPCM z Blu-ray zkopírovat neumí (kodek FFmpeg 0x20000; copy:pcm
+# stopu zahodí), proto: 1) ze souboru (Pre-Mux MKV, MKV) vloží FFmpeg originál beze změny (detect_lpcm_audio_tracks_in_source,
+# původní bitová hloubka); 2) jinak (obraz disku bez Pre-Muxu, úloha od půlky filmu) HandBrake kodérem PCM 24 bit
+# (lpcm_tracks_to_hb_pcm24) – ověřeno bit po bitu u 16bit i 24bit LPCM 2.0 až 7.1, 48 i 96 kHz (16 bit se doplní na 24).
+# Vypnuté LPCM 1:1: stopa „copy“, ze které tentýž zdroj už převádí jiná stopa úlohy (záložní AC3), se vynechá
+# (apply_lpcm_addon) – jinak by HandBrake udělal druhou stejnou stopu záložním kodérem.
+_PCM_AC_BITS = 0x1000 | 0x10000000          # HB_ACODEC_LPCM | HB_ACODEC_PCM (MKV)
+
+
+def _a_enc_short(t: dict) -> str:
+    eo = (t or {}).get("Encoder")
+    return str(eo.get("ShortName") if isinstance(eo, dict) else (eo or "")).strip().lower()
+
+
+def is_pcm_scanned_track(sc: dict) -> bool:
+    """Stopa zdroje je LPCM / PCM (DVD LPCM, PCM v MKV, Blu-ray LPCM – HandBrake 1.11 ji hlásí jako kodek FFmpeg „BD LPCM“)."""
+    sc = sc if isinstance(sc, dict) else {}
+    c = sc.get("Codec")
+    try:
+        if int(c) & _PCM_AC_BITS:
+            return True
+    except (TypeError, ValueError):
+        pass
+    desc = str(sc.get("Description") or sc.get("Format") or "")
+    return bool(re.search(r"(?<![a-z])l?pcm(?![a-z])", desc, re.IGNORECASE))
+
+
+def _pcm_mixdown(sc: dict) -> str:
+    lay = str((sc or {}).get("ChannelLayout") or "").lower()
+    ch = {"mono": 1, "stereo": 2, "2.1": 3, "3.0": 3, "quad": 4, "4.0": 4, "5.0": 5, "5.1": 6, "6.1": 7, "7.1": 8}.get(lay, 0)
+    if not ch:
+        m = re.search(r"(\d+(?:\.\d)?)\s*ch", str((sc or {}).get("Description") or ""), re.IGNORECASE)
+        try:
+            a, _, b = (m.group(1) if m else "2.0").partition(".")
+            ch = int(a) + int(b or 0)
+        except ValueError:
+            ch = 2
+    if ch <= 1:
+        return "mono"
+    if ch == 2:
+        return "stereo"
+    if ch >= 8:
+        return "7point1"
+    return "6point1" if ch == 7 else "5point1"
+
+
+def job_output_is_mkv(job_node: dict) -> bool:
+    """Kontejner výstupu podle úlohy (Destination.Mux / OutputFormat) – stejné pravidlo jako build_hb_cmd_from_windows_json."""
+    jn = job_node if isinstance(job_node, dict) else {}
+    dst_d = jn.get("Destination") if isinstance(jn.get("Destination"), dict) else {}
+    mux_v = dst_d.get("Mux") if dst_d.get("Mux") is not None else jn.get("OutputFormat")
+    mux_low = str(mux_v or "").strip().lower()
+    return not (mux_v in (0, 1, 3) or mux_low in ("mp4", "av_mp4", "m4v", "mov", "av_mov") or "webm" in mux_low)
+
+
+def apply_lpcm_addon(job_node: dict, lpcm_on: bool, out_mkv: bool = True) -> int:
+    """Vypnuté LPCM 1:1 (nebo výstup MP4): stopu LPCM s Auto Passthru, ze které tentýž zdroj převádí jiná stopa úlohy
+    (záložní AC3 z pravidel stop), vynechá. Vrátí počet vynechaných stop. Mění job_node (kopii úlohy) na místě."""
+    tracks = (job_node or {}).get("AudioTracks")
+    if not isinstance(tracks, list) or (lpcm_on and out_mkv):
+        return 0
+    drop = []
+    for i, t in enumerate(tracks):
+        if not isinstance(t, dict) or _a_enc_short(t) != "copy":
+            continue
+        sc = t.get("ScannedTrack") or {}
+        if not is_pcm_scanned_track(sc):
+            continue
+        tn = sc.get("TrackNumber")
+        for j, u in enumerate(tracks):
+            if j == i or not isinstance(u, dict) or (u.get("ScannedTrack") or {}).get("TrackNumber") != tn:
+                continue
+            es = _a_enc_short(u)
+            if "copy" not in es and "pass" not in es:
+                drop.append(i)
+                break
+    for i in reversed(drop):
+        tracks.pop(i)
+    return len(drop)
+
+
+def lpcm_tracks_to_hb_pcm24(job_node: dict, handled_idx, lpcm_on: bool, out_mkv: bool = True) -> int:
+    """Stopy LPCM, které mají zůstat 1:1, ale FFmpeg je ze zdroje vložit nemůže (obraz disku bez Pre-Muxu, úloha od
+    půlky filmu), převede HandBrake kodérem PCM 24 bit – vzorky zůstanou stejné (bez mixu, zesílení a DRC).
+    Vrátí počet takových stop. Mění job_node na místě."""
+    tracks = (job_node or {}).get("AudioTracks")
+    if not isinstance(tracks, list):
+        return 0
+    done = set(int(x) for x in (handled_idx or []))
+    n = 0
+    for i, t in enumerate(tracks):
+        if i in done or not isinstance(t, dict):
+            continue
+        es = _a_enc_short(t)
+        sc = t.get("ScannedTrack") or {}
+        if not is_pcm_scanned_track(sc):
+            continue
+        if not out_mkv or not (es == "copy:pcm" or (es == "copy" and lpcm_on)):
+            continue                     # MP4 / MOV / WebM PCM neunese – stopu řeší záložní kodér HandBrake jako dřív
+        t["Encoder"] = {"ShortName": "pcm24"}
+        t["MixDown"] = _pcm_mixdown(sc)
+        t["Bitrate"] = 0
+        t["SampleRate"] = 0
+        t["EncoderRateType"] = 0
+        t["Quality"] = -1
+        t["Gain"] = 0
+        t["DRC"] = 0
+        n += 1
+    return n
 
 
 def detect_lpcm_audio_tracks_in_source(
@@ -6726,8 +7010,8 @@ def detect_lpcm_audio_tracks_in_source(
                     })
                     continue
 
-            if not lpcm_passthru:
-                continue
+            if not lpcm_passthru and not (es == "copy:pcm" and job_output_is_mkv(job_node)):
+                continue                 # ruční LPCM 1:1 u stopy platí vždy (2.16.0-dev.14) – jen do MKV
 
             if sc_desc and ("pcm" not in sc_desc and "lpcm" not in sc_desc):
                 continue
@@ -10367,6 +10651,24 @@ def svc_safe_rel(rel) -> str:
     return "/".join(parts)
 
 
+def path_inside(root: str, p: str, pm=None) -> bool:
+    """Leží cesta p v kořeni root (nebo je to on)? Zvládne kořen sdílené složky Windows (\\\\server\\share bez podsložky),
+    písmeno disku i linuxové cesty. os.path.commonpath na kořeni sdílené složky vyhodí „Can't mix absolute and relative
+    paths“ (2.16.0-dev.14, P31). pm = modul cest (ntpath / posixpath pro testy), výchozí os.path."""
+    pm = pm or os.path
+    try:
+        r = pm.normcase(pm.normpath(str(root or "")))
+        q = pm.normcase(pm.normpath(str(p or "")))
+    except Exception:
+        return False
+    if not r or not q:
+        return False
+    if q == r:
+        return True
+    seps = tuple(x for x in (pm.sep, pm.altsep) if x)
+    return q.startswith(r if r.endswith(seps) else r + pm.sep)
+
+
 def svc_resolve_source(inputs_root: str, rel: str) -> str:
     """Zdroj servisní úlohy na tomto workeru (Inputs + relativní cesta). Neexistuje / vede ven → ""."""
     r = svc_safe_rel(rel)
@@ -10374,10 +10676,7 @@ def svc_resolve_source(inputs_root: str, rel: str) -> str:
         return ""
     root = os.path.normpath(inputs_root)
     p = os.path.normpath(os.path.join(root, *r.split("/")))
-    try:
-        if os.path.commonpath([os.path.normcase(root), os.path.normcase(p)]) != os.path.normcase(root):
-            return ""
-    except ValueError:
+    if not path_inside(root, p):
         return ""
     return p if os.path.exists(p) else ""
 

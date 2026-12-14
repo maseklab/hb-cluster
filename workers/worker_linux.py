@@ -1491,7 +1491,7 @@ def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, 
 
     target_b = pl_exact_b if pl_exact_b > 0 else expected_bytes
     log(wc.T('w_id_system_pre_mux', job_id, os.path.basename(iso_path), m_clean, len(clips)))
-    s_cmd = [sz_bin, "x", "-y", iso_path, f"-o{ext_d}"] + inc_args
+    s_cmd = [sz_bin, "x", "-y", "-bsp1", iso_path, f"-o{ext_d}"] + inc_args
     proc = subprocess.Popen(s_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     with jobs_lock:
         if job_id in active_jobs:
@@ -1524,24 +1524,37 @@ def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, 
             last_7z_log[0] = now_t
             last_7z_log[1] = int(pct)
 
-    wc.run_7z_extract_with_disk_progress(proc, ext_d, unique_clips, target_b, _is_canc, _on_7z_prog)
+    rc_7z = wc.run_7z_extract_with_disk_progress(proc, ext_d, unique_clips, target_b, _is_canc, _on_7z_prog)
 
-    clip_file_map = {}
-    for rd, _, fns in os.walk(ext_d):
-        for f in fns:
-            fu = f.upper()
-            if fu.endswith(".M2TS") and fu[:5] in unique_clips:
-                fp = os.path.join(rd, f)
-                sz = os.path.getsize(fp)
-                if sz > 65536:
-                    clip_file_map[fu[:5]] = fp
+    # 2.16.0-dev.14 (V6): kontrola podle přesné velikosti každého klipu z obrazu disku – bez dolní meze (hlavní playlist
+    # může mít vedle filmu i jednosekundový klip o velikosti 30 kB); chybějící klip se vybalí ještě jednou
+    exp_sizes = wc.iso_clip_sizes(sz_bin, iso_path, unique_clips)
+    clip_file_map, bad_clips = wc.check_extracted_clips(ext_d, unique_clips, exp_sizes)
+    if bad_clips and not _is_canc(False):
+        log(wc.T('w_id_iso_clips_retry', job_id, rc_7z, ", ".join(bad_clips)))
+        r_args = []
+        for cid in bad_clips:
+            r_args.extend([f"-ir!*STREAM/{cid}.m2ts", f"-ir!*STREAM/{cid}.M2TS"])
+        proc = subprocess.Popen([sz_bin, "x", "-y", "-bsp1", iso_path, f"-o{ext_d}"] + r_args,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        with jobs_lock:
+            if job_id in active_jobs:
+                active_jobs[job_id]["process"] = proc
+        rc_7z = wc.run_7z_extract_with_disk_progress(proc, ext_d, bad_clips, sum(exp_sizes.get(c, 0) for c in bad_clips),
+                                                     _is_canc, _on_7z_prog)
+        clip_file_map, bad_clips = wc.check_extracted_clips(ext_d, unique_clips, exp_sizes)
 
     ordered_clip_files = [clip_file_map[cid] for cid in clips if cid in clip_file_map]
     ext_b = sum(os.path.getsize(fp) for fp in ordered_clip_files if os.path.isfile(fp))
 
     ref_pl_bytes = pl_exact_b if pl_exact_b > 0 else 0
-    if len(ordered_clip_files) < len(clips) or (ref_pl_bytes > 0 and ext_b < ref_pl_bytes * 0.90):
-        log(wc.T('w_id_iso_extraction_integrity', job_id, len(ordered_clip_files), len(clips), f'{ext_b / 1024 ** 3:.2f}'))
+    if bad_clips or len(ordered_clip_files) < len(clips) or (not exp_sizes and ref_pl_bytes > 0 and ext_b < ref_pl_bytes * 0.90):
+        n_ok = len(unique_clips) - len(bad_clips)
+        log(wc.T('w_id_iso_extraction_integrity', job_id, n_ok, len(unique_clips), f'{ext_b / 1024 ** 3:.2f}'))
+        log(wc.T('w_id_iso_clips_rc', job_id, rc_7z, ", ".join(bad_clips) or "-"))
+        with jobs_lock:
+            if job_id in active_jobs:
+                active_jobs[job_id]["premux_why"] = {"why": "iso_check", "n": n_ok, "m": len(unique_clips)}
         shutil.rmtree(ext_d, ignore_errors=True)
         return "", 0, []
 
@@ -1699,6 +1712,9 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     except Exception:
         pass
     log(wc.T('w_id_mkvmerge_pre_mux', job_id, rc))
+    with jobs_lock:
+        if job_id in active_jobs:
+            active_jobs[job_id]["premux_why"] = {"why": "mkvmerge", "rc": rc}
     return ""
 
 
@@ -1774,6 +1790,7 @@ def heartbeat_loop():
                         "premux_status": jd.get("premux_status", ""),
                         "step_message": jd.get("step_message"),
                         "hb_task": jd.get("hb_task") or {},
+                        "devs": jd.get("devs") or [],          # odchylky od Nastavení (2.16.0-dev.14)
                         "worker_name": WORKER_NAME,
                         "version": CURRENT_VERSION,
                         "telemetry": st_data,
@@ -2228,6 +2245,12 @@ def process_job_thread(
             is_nonzero_start_job and wc.job_needs_premux_audio_postproc(job_node, it, lpcm_passthru, dts_hd_mode)
         )
         s_rem, s_stat, lpcm_c = 0, "OK", 0
+        job_devs = []                                  # odchylky od Nastavení za běhu (2.16.0-dev.14, R5) → Manager
+
+        def _set_devs():
+            with jobs_lock:
+                if job_id in active_jobs:
+                    active_jobs[job_id]["devs"] = list(job_devs)
 
         def _cleanup_premux_retry_artifacts():
             for _fp in (
@@ -2245,6 +2268,10 @@ def process_job_thread(
                 shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
 
         for _pm_try in (0, 1):
+            job_devs.clear()
+            with jobs_lock:
+                if job_id in active_jobs:
+                    active_jobs[job_id].pop("premux_why", None)
             if _pm_try == 1:
                 _cleanup_premux_retry_artifacts()
                 orig_s = base_orig_s
@@ -2287,7 +2314,7 @@ def process_job_thread(
             sp_plan = wc.evaluate_disk_space_strategy(
                 LOCAL_TEMP_DIR, out_r, phys_sz, src_sz, is_4k_job,
                 use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
-                staging_shared=shared_hint
+                staging_shared=shared_hint, est_out_bytes=wc.estimate_output_bytes(job_node, src_sz or phys_sz, job_dur_s)
             )
 
             if sp_plan["premux_skip_reason"]:
@@ -2346,6 +2373,12 @@ def process_job_thread(
                                 job_node["Source"]["Title"] = 1
                 else:
                     pm_stat = "FALLBACK" if smart_premux else "OFF"
+                if smart_premux and not pm_done:
+                    with jobs_lock:
+                        pm_why = dict((active_jobs.get(job_id) or {}).get("premux_why") or {})
+                    job_devs.append({"k": "premux_skip", "p": wc.premux_skip_params(
+                        _pm_try, premux_blocked_partial, eff_try_premux, use_local_write, sp_plan, pm_why)})
+                    _set_devs()
 
                 if job_dur_s > 60.0 and src_sz > 100 * 1024 * 1024:
                     v_in = wc.reconcile_disc_video_bitrate(src_sz, job_dur_s, v_in, a_in)
@@ -2479,13 +2512,22 @@ def process_job_thread(
                     log(wc.T('w_id_bd_playlist_ok', job_id, pl_msg))
                 elif pl_st == "missing":
                     raise RuntimeError(wc.T('w_bd_playlist_missing', pl_msg))
+            out_mkv_j = wc.output_is_mkv(w_dest)
+            n_lpcm_drop = wc.apply_lpcm_addon(job_node, lpcm_passthru, out_mkv_j)     # 2.16.0-dev.14 (V1)
+            if n_lpcm_drop:
+                log(wc.T('w_id_lpcm_dropped', job_id, n_lpcm_drop))
             lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
                 orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
-                lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
+                lpcm_passthru=(lpcm_passthru and out_mkv_j), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
             )
             skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
             if lpcm_tr:
                 log(wc.T('w_id_ffmpeg_audio_tracks', job_id, *wc.ffmpeg_audio_track_counts(lpcm_tr)))
+            n_pcm24 = wc.lpcm_tracks_to_hb_pcm24(job_node, skip_a, lpcm_passthru, out_mkv_j)   # V9: bez Pre-Muxu
+            if n_pcm24:
+                log(wc.T('w_id_lpcm_hb_pcm24', job_id, n_pcm24))
+                job_devs.append({"k": "lpcm_hb", "info": True, "p": {"n": n_pcm24}})
+                _set_devs()
 
             eff_cores = get_effective_cpu_cores()
             hyb = wc.detect_cpu_topology()
@@ -2805,7 +2847,8 @@ def process_job_thread(
                 "lpcm_tracks_muxed": int(lpcm_c),
                 "premux_applied": bool(pm_done),
                 "premux_status": pm_stat,
-                "final_dest_path": f_dest_rep
+                "final_dest_path": f_dest_rep,
+                "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
             }
 
             if use_local_write:

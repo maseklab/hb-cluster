@@ -54,6 +54,8 @@ VIEW_S = 20.0                   # zdroj otevřený v detailu má přednost (web 
 POLL_S = 3                      # doporučený interval dotazu workeru
 POLL_IDLE_S = 15                # worker nic nedostane ani nedostane (volba vypnutá / Jen Manager)
 MAX_TRIES = 3                   # kolikrát úloha přejde na jiný worker, než ji udělá Manager (auto) / skončí chybou
+NOACC_LIMIT = 2                 # worker 2× po sobě nedosáhl na zdroj v Inputs → servisní úlohy na chvíli nedostane
+NOACC_BLOCK_S = 600.0           # (2.16.0-dev.14, P31) – 10 min; karta workeru řekne proč, do logu jedna věta
 
 _cv = threading.Condition()
 _seq = itertools.count(1)
@@ -61,6 +63,8 @@ _tasks = {}                     # id → úloha (dict)
 _polls = {}                     # worker → poslední dotaz (viz poll)
 _running = {}                   # worker → id úlohy, kterou právě dělá
 _viewed = {}                    # id zdroje → čas posledního otevření detailu
+_noacc = {}                     # worker → počet „nemám přístup ke zdroji“ po sobě
+_blocked = {}                   # worker → čas (monotonic), do kdy servisní úlohy nedostane
 _counts = {"worker": 0, "local": 0, "returned": 0}
 
 
@@ -126,6 +130,8 @@ def _worker_ok(name: str, info: dict, now: float, hb: str = None, kind: str = No
         return False
     if info.get("help") == "off" or not info.get("direct"):
         return False
+    if _blocked.get(name, 0) > now:
+        return False
     if info.get("paused") and not info.get("help_paused"):
         return False
     if info.get("busy") and info.get("help") != "busy":
@@ -186,6 +192,8 @@ def worker_view(name: str, hb: str = "") -> dict:
         why = "off"
     elif not info.get("direct"):
         why = "relay"
+    elif _blocked.get(name, 0) > now:
+        why = "noaccess"
     elif info.get("paused") and not info.get("help_paused"):
         why = "paused"
     elif info.get("busy") and info.get("help") != "busy":
@@ -442,12 +450,22 @@ def result(worker: str, tid: int, ok: bool, data: dict = None, error: str = "", 
             _cv.notify_all()
             return {"ok": True, "accepted": False}
         if not ok or not isinstance(data, dict):
-            if not returned:
-                mc.append_manager_log(mc.T("svc_log_failed", worker, _label(t), str(error or "?")[:200]))
+            err = str(error or "?")
+            if err == "no_access" and not returned:
+                # worker nedosáhl na zdroj v Inputs (např. špatná cesta Inputs) – do logu jedna věta za worker,
+                # ne za každou úlohu; po NOACC_LIMIT neúspěších po sobě servisní úlohy na chvíli nedostane (P31)
+                _noacc[worker] = _noacc.get(worker, 0) + 1
+                if _noacc[worker] >= NOACC_LIMIT and _blocked.get(worker, 0) <= time.monotonic():
+                    _blocked[worker] = time.monotonic() + NOACC_BLOCK_S
+                    mc.append_manager_log(mc.T("svc_log_noaccess", worker, int(NOACC_BLOCK_S // 60)))
+            elif not returned:
+                mc.append_manager_log(mc.T("svc_log_failed", worker, _label(t), err[:200]))
             _requeue_locked(t, worker)
             if returned:
                 t["tries"] -= 1                 # vrácení kvůli převodu není chyba workeru
             return {"ok": True, "accepted": True}
+        _noacc.pop(worker, None)
+        _blocked.pop(worker, None)
         res = dict(data)
         res["by"] = worker
         t["result"] = res
@@ -462,5 +480,7 @@ def reset_for_tests():
         _polls.clear()
         _running.clear()
         _viewed.clear()
+        _noacc.clear()
+        _blocked.clear()
         for k in _counts:
             _counts[k] = 0

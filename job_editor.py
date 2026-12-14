@@ -30,6 +30,7 @@ from contextlib import contextmanager, nullcontext
 
 import models
 import manager_core as mc
+import addons as ad
 import prep
 import presets as ps
 import job_builder as jb
@@ -758,7 +759,9 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
         if src is None:
             continue
         enc = hc.audio_encoder(_short(a.get("Encoder"))) or hc.audio_encoder("copy")
-        tmpl = {"encoder": enc["ShortName"], "mixdown": a.get("MixDown") or None, "bitrate": _int(a.get("Bitrate"), 0),
+        # převod bez zvoleného mixu (např. LPCM → Převést): výchozí mix kodéru podle zdroje, ne Dolby Pro Logic II
+        mix_in = a.get("MixDown") or (hc.default_mixdown(enc, src.get("ChannelLayout")) if not enc.get("IsPassthru") else None)
+        tmpl = {"encoder": enc["ShortName"], "mixdown": mix_in or None, "bitrate": _int(a.get("Bitrate"), 0),
                 "samplerate": _num(a.get("SampleRate"), 0), "quality_mode": _int(a.get("EncoderRateType")) == 1,
                 "quality": a.get("Quality"), "gain": _int(a.get("Gain")), "drc": _num(a.get("DRC"), 0)}
         fb = _short(t.get("AudioFallbackEncoder")) or "ac3"
@@ -766,6 +769,9 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
         tr = jb.make_audio_track(src, tmpl, copy_mask, fb, mux, False)
         if a.get("MixDown") and not tr["Encoder"]["IsPassthru"] and any(a["MixDown"] == s for _, s in hc.MIXDOWNS):
             tr["MixDown"] = a["MixDown"]
+        hb_in = a.get("HBC") if isinstance(a.get("HBC"), dict) else {}
+        if hb_in.get("role") == "ac3" and not tr["Encoder"]["IsPassthru"]:   # záložní AC3 z pravidel stop (2.16.0-dev.14)
+            tr["HBC"] = {"role": "ac3", "o": hb_in.get("o") if hb_in.get("o") in ad.ORIGINS else "settings"}
         name = _safe_text(a.get("TrackName"), TRACK_NAME_MAX)
         if name:
             tr["TrackName"] = name
@@ -1014,13 +1020,19 @@ def model(item: dict, preset_key: str, mode: str, ident, token: str = "", extra:
     sti = item.get("SourceTitleInfo") or {}
     base, meta = get_preset(preset_key) if preset_key else (None, None)
     mod = ps.modified_keys(t, base) if base else []
-    dts_mode = ((item.get("HBCluster") or {}).get("dts_hd_mode")) or mc.AppState.dts_hd_mode
+    eff = ad.effective(item)                    # doplňky HB Clusteru s původem (2.16.0-dev.14, R14)
+    dts_mode = eff["dts"]["v"]
     pv = preview(item, "merge") if with_preview else {"cli": [], "dts_drop": []}
     stem, ext = _out_name_of(item)
+    hbc = item.get("HBCluster") or {}
     m = {"ok": True, "mode": mode, "id": ident, "token": token, "item": item, "preset_key": preset_key,
          "preset": meta, "modified": mod, "out_name": stem, "out_ext": ext,
          "dts": dts_info(t, sti, pv.get("dts_drop"), dts_mode, _sti_duration(sti)),
-         "dts_setting": mc.AppState.dts_hd_mode,
+         # „Sloučit / Rozdělit“ bez ruční volby = zděděná hodnota (preset, jinak Nastavení)
+         "dts_setting": ad.inherited(item, "dts"),
+         "addons": eff, "addons_set": {k: v for k, v in ad.job_manual(item).items() if k != "dts"},
+         "ac3_origin": "preset" if hbc.get("ac3_off_preset") or hbc.get("ac3_rules_preset") else "settings",
+         "devs": ad.static_devs(item),
          "cli": (preview(item, dts_mode).get("cli") if with_preview and dts_mode != "merge" else pv.get("cli")) or []}
     m.update(extra or {})
     return m
@@ -1182,7 +1194,8 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
     res = sti.get("Resolution") or {}
     ow, oh = int(t.get("Width") or 0), int(t.get("Height") or 0)
     sm = {"preset_name": (meta or {}).get("name") or "", "out": stem + ext,
-          "res": pr.resolution_label(ow or res.get("Width"), oh or res.get("Height")), "tracks": pr.tracks_summary(t),
+          "res": pr.resolution_label(ow or res.get("Width"), oh or res.get("Height")),
+          "tracks": pr.tracks_summary(t, ad.effective(item)["lpcm"]),
           "no_audio_first": bool(rules_on and first and first != "und" and not has_a), "lang": first if rules_on else ""}
     # prokládání (2.16.0-dev.13, bod 8.45): seznam Nových úloh ukáže, že úloha prokládání odstraní (nebo že ho nechává)
     interlaced = bool((sti.get("HBC") or {}).get("InterlaceDetected"))
@@ -1246,10 +1259,16 @@ def _title_interlaced(data: dict, title: int) -> bool:
 
 
 def _file_interlaced(row) -> bool:
-    """Soubor s prokládaným obrazem podle ffprobe (field_order tt / bb / tb / bt) ze souhrnu zdroje (2.16.0-dev.11)."""
+    """Soubor s prokládaným obrazem podle ffprobe (field_order tt / bb / tb / bt) ze souhrnu zdroje (2.16.0-dev.11).
+    Od 2.16.0-dev.14 (V4) souhrn údaj z ffprobe drží i po skenu HandBrake (prep._merge_pre_scan)."""
     if getattr(row, "kind", "") != "file":
         return False
     return bool((_row_info(row).get("main") or {}).get("interlaced"))
+
+
+def _dvd_source(data: dict) -> bool:
+    """DVD-Video (složka i ISO) – obraz je vždy 480i / 576i (2.16.0-dev.14, R1)."""
+    return ((data or {}).get("structure") or {}).get("disc") == "dvd" or (data or {}).get("kind") in ("dvd", "iso_dvd")
 
 
 def _episode_preset(row, sti: dict, ep: dict) -> tuple:
@@ -1300,7 +1319,7 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     core = audio_core_map(data, title, sti)
     if core:
         sti["HBC"]["AudioCore"] = core
-    if _title_interlaced(data, title) or _file_interlaced(row):
+    if _title_interlaced(data, title) or _file_interlaced(row) or _dvd_source(data):
         # prokládaný obraz podle struktury disku (1080i, 576i, 480i) nebo souboru (ffprobe), i když ho HandBrake
         # v náhledech nenašel (2.16.0-dev.11; dřív jen u bonusů) → zapnout (nebo jen doporučit) odstranění prokládání
         sti["HBC"]["InterlaceDetected"] = True
@@ -1341,11 +1360,15 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
         pr.limit_task_to_1080p(task, sti)
     rules = _rules_now()
     rules_on = pr.rules_apply_to(rules, preset_key or DISPLAY_PRESET)
+    p_ac3 = ad.preset_ac3_rules(preset)         # výjimka presetu pro záložní AC3 (R14 – data, ovládání v dev.17)
+    ac3_n = 0
     if rules_on:
-        pr.apply_track_rules(task, sti, preset, rules)
+        r2 = pr.sanitize_track_rules({**rules, **p_ac3}) if p_ac3 else rules
+        ac3_n = pr.apply_track_rules(task, sti, preset, r2, "preset" if p_ac3 else "settings").get("ac3_added", 0)
     if base_task is not None:                 # verze 1080p: stejné stopy jako hlavní úloha
         task["AudioTracks"] = copy.deepcopy(base_task.get("AudioTracks") or [])
         task["SubtitleTracks"] = copy.deepcopy(base_task.get("SubtitleTracks") or [])
+        ac3_n = sum(1 for a in task["AudioTracks"] if (a.get("HBC") or {}).get("role") == "ac3")
     if not out_name:
         if tinfo.get("out_name"):              # díl seriálu, bonus seriálu jako speciál (2.16.0-dev.11)
             out_name = pr.safe_part(tinfo["out_name"], 180) or "output"
@@ -1361,6 +1384,15 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     hbc = {"origin": "web", "prep_source": row.id, "scan_hb": prep.hb_version(), "preset_key": preset_key}
     if out_dir:
         hbc["out_dir"] = out_dir
+    if ac3_n:
+        hbc["ac3_n"] = int(ac3_n)               # kolik záložních AC3 přidala pravidla (odebraná = odchylka, R5)
+    if rules_on and p_ac3:
+        hbc["ac3_rules_preset"] = True
+        if pr.sanitize_track_rules({**rules, **p_ac3}).get("ac3_scope") == "off" and rules.get("ac3_scope") != "off":
+            hbc["ac3_off_preset"] = True
+    pv_add = ad.preset_values(preset)
+    if pv_add:
+        hbc["addons_preset"] = pv_add           # výjimky presetu se do úlohy zkopírují (pozdější změna presetu ji nezmění)
     item = jb.build_item(sti, task, name, abs_src, hbc)
     if preset_key:
         _set_preset_ref(item, preset_key, meta)
@@ -1557,7 +1589,8 @@ def _base_task_of(source_id: int, key: str = ""):
     return None
 
 
-def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, changed: str, preset_key: str) -> dict:
+def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, changed: str, preset_key: str,
+                 addons: dict = None) -> dict:
     sti = item.get("SourceTitleInfo") or {}
     src = str((item.get("Task") or {}).get("Source") or "")
     srt_root = src if os.path.isdir(src) else os.path.dirname(src)
@@ -1577,10 +1610,15 @@ def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, change
     item["Task"] = t
     hbo = item.setdefault("HBCluster", {})
     if dts_mode in mc.VALID_DTS_HD_MODES:
-        if dts_mode == mc.AppState.dts_hd_mode:
+        # ruční volba shodná se zděděnou hodnotou (preset, jinak Nastavení) se neukládá – úloha dál sleduje Nastavení
+        if dts_mode == ad.inherited(item, "dts"):
             hbo.pop("dts_hd_mode", None)
         else:
             hbo["dts_hd_mode"] = dts_mode
+        if isinstance(hbo.get("addons"), dict):
+            hbo["addons"].pop("dts", None)
+    if addons is not None:                      # LPCM 1:1, vynucené titulky, prázdné titulky (2.16.0-dev.14, R14)
+        ad.set_manual(item, addons)
     if not hbo:
         item.pop("HBCluster", None)
     base, meta = get_preset(preset_key) if preset_key else (None, None)
@@ -1591,7 +1629,7 @@ def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, change
 
 
 def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str = "", changed: str = "",
-                 preset_key: str = None, manual: bool = True) -> dict:
+                 preset_key: str = None, manual: bool = True, addons: dict = None) -> dict:
     """Úprava rozpracované úlohy (uloží se hned). preset_key bez přestavby = jen odkaz na preset (např. po uložení
     nastavení jako nový preset – úloha se nemění, jen přestane být „(Modified)“)."""
     d, row, data = _read_draft(draft_id)
@@ -1608,7 +1646,7 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
         pk = preset_key
     old_item = json.loads(d.payload or "{}")
     old_sig = json.dumps([old_item.get("Task"), old_item.get("HBCluster")], sort_keys=True)
-    item = _apply_edits(json.loads(d.payload or "{}"), task, out_name, dts_mode, changed, pk)
+    item = _apply_edits(json.loads(d.payload or "{}"), task, out_name, dts_mode, changed, pk, addons)
     if meta is not None:
         _set_preset_ref(item, pk, meta)
     prev = _notes(d)
@@ -1642,8 +1680,9 @@ def draft_reviewed(draft_id: int) -> dict:
     return {"ok": True}
 
 
-def draft_queue(draft_id: int, force: bool = False) -> dict:
-    """Do fronty stejnou cestou jako import z GUI. Varování (stejný název…) projdou jen s force (druhé kliknutí)."""
+def draft_queue(draft_id: int, force: bool = False, log: bool = True) -> dict:
+    """Do fronty stejnou cestou jako import z GUI. Varování (stejný název…) projdou jen s force (druhé kliknutí).
+    log=False: řádek do logu napíše volající (hromadné Do fronty – jeden souhrnný řádek, 2.16.0-dev.14 P32)."""
     with _queue_lock:
         d, row, _data = _read_draft(draft_id)
         if d is None or row is None:
@@ -1656,7 +1695,7 @@ def draft_queue(draft_id: int, force: bool = False) -> dict:
             return {"ok": False, "error": "checks", "checks": ch}
         item["TaskId"] = str(uuid.uuid4())
         h = hashlib.md5(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
-        added, _skipped = mc.import_queue_payloads_to_db([item])
+        added, _skipped = mc.import_queue_payloads_to_db([item], log=False)
         with _tx() as db:
             job = db.query(models.Job.id).filter(models.Job.job_hash == h).order_by(models.Job.id.desc()).first()
             jid = int(job[0]) if job else None
@@ -1668,8 +1707,9 @@ def draft_queue(draft_id: int, force: bool = False) -> dict:
         return {"ok": False, "error": "import_failed"}
     prep.invalidate_job_index()
     prep.ENGINE.bump()
-    mc.append_manager_log(mc.T("prep_log_queued", row.name, jid))
-    return {"ok": True, "added": added, "job_id": jid}
+    if log:
+        mc.append_manager_log(mc.T("prep_log_queued", row.name, jid))
+    return {"ok": True, "added": added, "job_id": jid, "name": _out_name_of(item)[0] or row.name}
 
 
 def draft_delete(draft_id: int) -> dict:
@@ -3358,6 +3398,7 @@ def _bulk_queue(draft_ids, res) -> dict:
     # filmy (a jejich verze) před bonusy – v pořadí tabulky (2.16.0-dev.5)
     order = sorted(draft_ids, key=lambda i: 1 if items.get(i) is not None and _notes(items[i]).get("variant") == "extra" else 0)
     t_reasons = {}
+    logged = []
     for did in order:
         d = items.get(did)
         if d is None or d.status != "draft":
@@ -3377,13 +3418,15 @@ def _bulk_queue(draft_ids, res) -> dict:
         if dv["k"] != "ready":
             res["skipped"].append({"draft": did, "why": "review", "reasons": dv["reasons"]})
             continue
-        r = draft_queue(did, force=False)
+        r = draft_queue(did, force=False, log=False)
         if r.get("ok"):
             res["done"] += 1
             res["jobs"].append(r["job_id"])
+            logged.append((r["job_id"], r.get("name") or row.name))
         else:
             res["skipped"].append({"draft": did, "why": r.get("error"),
                                    "checks": [c.get("code") for c in r.get("checks") or []]})
+    mc.log_user_job_action("prep_log_queued_n", logged)     # jeden řádek za celé Do fronty (P32)
     return res
 
 
@@ -3590,7 +3633,7 @@ def job_copy_close(token: str) -> dict:
 
 
 def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode: str = "", preset_key: str = "",
-                   rebuilt_item: dict = None, force: bool = False) -> dict:
+                   rebuilt_item: dict = None, force: bool = False, addons: dict = None) -> dict:
     """Do fronty z kopie hotové úlohy: nová úloha s novým číslem (stejnou cestou jako import z GUI), původní úloha
     v Dokončených zůstane. Varování (stejný název, soubor už je v Outputs) projdou jen s force (druhé kliknutí)."""
     if not _check_token(job_id, token, copy_mode=True):
@@ -3603,7 +3646,7 @@ def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode:
             return {"ok": False, "error": "not_finished", "status": j.status}
         rebuilt = isinstance(rebuilt_item, dict) and isinstance(rebuilt_item.get("Task"), dict)
         item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item if rebuilt else None), task, out_name,
-                            dts_mode, "", preset_key)
+                            dts_mode, "", preset_key, addons)
         old_pk = _job_preset_key(copy.deepcopy(j.hb_json_payload or {}))
         if preset_key and (rebuilt or preset_key != old_pk):
             _set_preset_ref(item, preset_key, get_preset(preset_key)[1])
@@ -3613,7 +3656,7 @@ def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode:
             return {"ok": False, "error": "checks", "checks": ch}
         item["TaskId"] = str(uuid.uuid4())
         h = hashlib.md5(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
-        added, _skipped = mc.import_queue_payloads_to_db([item])
+        added, _skipped = mc.import_queue_payloads_to_db([item], log=False)
         db = SessionLocal()
         try:
             row = db.query(models.Job.id).filter(models.Job.job_hash == h).order_by(models.Job.id.desc()).first()
@@ -3648,7 +3691,7 @@ def job_close(job_id: int, token: str) -> dict:
 
 
 def job_update(job_id: int, token: str, task: dict, out_name=None, dts_mode: str = "", changed: str = "",
-               preset_key: str = "", rebuilt_item: dict = None, copy_mode: bool = False) -> dict:
+               preset_key: str = "", rebuilt_item: dict = None, copy_mode: bool = False, addons: dict = None) -> dict:
     """Náhled změn (přepočet rozměrů, příkaz) – nic se neukládá. copy_mode: kopie hotové úlohy (Upravit jako novou)."""
     if not _check_token(job_id, token, copy_mode):
         return {"ok": False, "error": "lock_lost"}
@@ -3659,7 +3702,8 @@ def job_update(job_id: int, token: str, task: dict, out_name=None, dts_mode: str
     j = _read_job(job_id)
     if j is None or j.status not in (COPY_JOB_STATUSES if copy_mode else EDITABLE_JOB_STATUSES):
         return {"ok": False, "error": "not_finished" if copy_mode else "not_waiting"}
-    item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item), task, out_name, dts_mode, changed, preset_key)
+    item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item), task, out_name, dts_mode, changed, preset_key,
+                        addons)
     extra = {"job": {"id": j.id, "status": j.status}}
     if copy_mode:
         full, ok = _job_src(item)
@@ -3708,7 +3752,7 @@ def job_rebuild(job_id: int, token: str, preset_key: str, copy_mode: bool = Fals
 
 
 def job_save(job_id: int, token: str, task: dict, out_name=None, dts_mode: str = "", preset_key: str = "",
-             rebuilt_item: dict = None) -> dict:
+             rebuilt_item: dict = None, addons: dict = None) -> dict:
     """Uložit úpravu čekající úlohy: stejné číslo i místo ve frontě, přepočet údajů pro kartu úlohy.
     Volat pod main.job_assignment_lock."""
     if not _check_token(job_id, token):
@@ -3720,7 +3764,7 @@ def job_save(job_id: int, token: str, task: dict, out_name=None, dts_mode: str =
         return {"ok": False, "error": "not_waiting", "status": j.status}
     rebuilt = isinstance(rebuilt_item, dict) and isinstance(rebuilt_item.get("Task"), dict)
     item = _apply_edits(_job_base_item(j.hb_json_payload, rebuilt_item if rebuilt else None), task, out_name, dts_mode,
-                        "", preset_key)
+                        "", preset_key, addons)
     old_pk = ((j.hb_json_payload or {}).get("HBCluster") or {}).get("preset_key") or \
         find_preset_by_name((j.hb_json_payload or {}).get("SelectedPresetKey") or "")
     if preset_key and (rebuilt or preset_key != old_pk):   # nově zvolený / uložený preset: klíč a generace (tag MKV)
@@ -3748,12 +3792,11 @@ def job_save(job_id: int, token: str, task: dict, out_name=None, dts_mode: str =
 
 
 def job_dts_mode(payload) -> str:
-    """Režim DTS pro konkrétní úlohu (Rozdělit / Sloučit v editoru), jinak nastavení Manageru."""
+    """Režim DTS pro konkrétní úlohu (Rozdělit / Sloučit v editoru), jinak preset (2.16.0-dev.14), jinak Nastavení."""
     try:
-        v = ((payload or {}).get("HBCluster") or {}).get("dts_hd_mode")
-    except AttributeError:
-        v = None
-    return v if v in mc.VALID_DTS_HD_MODES else mc.AppState.dts_hd_mode
+        return ad.values(payload)["dts"]
+    except Exception:
+        return mc.AppState.dts_hd_mode
 
 
 OUT_DIR_MIN_WORKER = "2.16.0-dev.5"
@@ -3802,7 +3845,11 @@ def encoding_tags_info(payload) -> dict:
         ver = int(ver) if ver not in (None, "") and int(ver) > 0 else None
     except (TypeError, ValueError):
         ver = None
-    return {"preset": name, "preset_ver": ver}
+    try:                                         # doplňky HB Clusteru úlohy do ENCODING_PARAMS (2.16.0-dev.14, V7)
+        addons = ad.values(pl)
+    except Exception:
+        addons = None
+    return {"preset": name, "preset_ver": ver, "addons": addons}
 
 
 

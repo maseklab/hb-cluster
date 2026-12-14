@@ -91,6 +91,11 @@ class Job(Base):
     burned_subs = Column(Integer, default=-1)
     range_duration_sec = Column(Float, default=-1.0)   # část filmu (s), 0 = celý film, -1 = ještě nespočítáno (2.14)
     eta_feat = Column(String, nullable=True)        # 2.14: rysy úlohy pro odhad času (pixely, filtry, víc průchodů)
+    # 2.16.0-dev.14 (R5, R14): odchylky od Nastavení – souhrn zadání pro kartu (addons.meta_of), odchylky za běhu od
+    # workeru a ruční „Převést bez Pre-Muxu“
+    hbc_meta = Column(String, nullable=True)
+    hbc_devs = Column(String, nullable=True)
+    no_premux = Column(Boolean, default=False)
 
 
 # Alias pro sjednocený přístup k LPCM atributu

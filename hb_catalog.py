@@ -206,6 +206,20 @@ _LAYOUT_CH = {"mono": 1, "stereo": 2, "2.1": 3, "3.0": 3, "quad": 4, "4.0": 4, "
               "5.1(side)": 6, "6.0": 6, "6.1": 7, "7.0": 7, "7.1": 8, "7.1(wide)": 8, "7.1(wide-side)": 8}
 
 
+_PCM_DESC_RE = re.compile(r"(?<![a-z])l?pcm(?![a-z])", re.I)
+
+
+def is_pcm_source(st: dict) -> bool:
+    """Stopa zdroje je LPCM / PCM: DVD LPCM (AC_LPCM), PCM v MKV (AC_PCM) i Blu-ray LPCM, které HandBrake 1.11 hlásí
+    jako kodek FFmpeg 0x20000 s popisem „BD LPCM“ (2.16.0-dev.14, V1). Rozhoduje i popis stopy ze skenu."""
+    st = st or {}
+    c = int(st.get("Codec") or 0)
+    if c & (AC_LPCM | AC_PCM):
+        return True
+    return bool(_PCM_DESC_RE.search(str(st.get("Description") or "")) or
+                str(st.get("CodecName") or "").lower().startswith("pcm"))
+
+
 def layout_channels(layout: str) -> int:
     s = str(layout or "").strip().lower()
     if s in _LAYOUT_CH:

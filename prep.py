@@ -47,8 +47,9 @@ TMP_DIR = os.path.join(PREP_DIR, "tmp")
 MIRROR_DIR = os.path.join(PREP_DIR, "mirror")   # zrcadla Blu-ray s nesprávnými názvy souborů (workers/bd_names.py)
 CACHE_FORMAT = 2                    # zvýšit, když se změní obsah mezipaměti (struktura, sken); 2 = dev.2 (tituly
                                     # Blu-ray přesně jako libbluray 1.4 – stopy STN, kapitoly, zvuk z vybraného úseku)
-INFO_FORMAT = 3                     # zvýšit, když se změní souhrn pro tabulku (build_info) – stačí přepočítat z mezipaměti;
+INFO_FORMAT = 4                     # zvýšit, když se změní souhrn pro tabulku (build_info) – stačí přepočítat z mezipaměti;
                                     # 3 = 2.16.0-dev.10 (HDR: Dolby Vision se základem, HDR10+ i u souborů – hdr_fields)
+                                    # 4 = 2.16.0-dev.14 (prokládání a HDR10+ ze struktury / ffprobe sken nepřepíše, DVD)
 FOLDERS_FILE = os.path.join(PREP_DIR, "folders.json")
 FOLDER_FORMAT = 1
 FOLDER_STALE_S = 300                # údaje o složce starší než 5 min se ukážou hned a přepočítají na pozadí
@@ -2198,7 +2199,9 @@ def build_info(data: dict) -> dict:
         t = titles_hb.get(str(main)) if main is not None else None
         if t is None:
             t = next(iter(titles_hb.values()))
+        pre = info.get("main") or {}
         info["main"] = hb_title_summary(t)
+        _merge_pre_scan(info["main"], pre, st, kind)
         if info["disc"] == "dvd" or not info["disc"]:
             vals = list(titles_hb.values())
             info["titles"] = len(vals)
@@ -2213,6 +2216,10 @@ def build_info(data: dict) -> dict:
                                        "duration": round(int((x.get("Duration") or {}).get("Ticks") or 0) / 90000.0, 3),
                                        "chapters": len(x.get("ChapterList") or []), "scanned": True} for x in longest]
     m = info.get("main") or {}
+    if info["disc"] == "dvd" and m and not m.get("interlaced"):
+        # DVD-Video je vždy 480i / 576i (i film se ukládá po půlsnímcích) – odstranění prokládání s detekcí česání
+        # zpracuje jen snímky, na kterých česání najde (2.16.0-dev.14, R1)
+        m["interlaced"], m["interlaced_by"] = True, "dvd"
     _add_bitrate(info, data)
     if m.get("interlaced"):
         info["warnings"].append("interlaced")
@@ -2222,6 +2229,35 @@ def build_info(data: dict) -> dict:
     if hbv and _cluster_hb_version() and hbv != _cluster_hb_version():
         info["warnings"].append("hb_version_differs")
     return info
+
+
+def _merge_pre_scan(m: dict, pre: dict, st: dict, kind: str):
+    """Sken HandBrake nesmí smazat, co víme ze struktury disku a z ffprobe (2.16.0-dev.14, V4): HandBrake pozná
+    prokládání jen na svých 10 náhledech – u klidných scén (REMUX seriálu 1080i) ho nenajde, ffprobe ho přečte
+    z hlavičky videa (field_order) a struktura Blu-ray z formátu videa (1080i, 576i, 480i). Stejně HDR10+ u souborů.
+    Pořadí: struktura disku → ffprobe → HandBrake (HandBrake jen doplní, např. soubor chybně označený jako progresivní)."""
+    if not isinstance(m, dict):
+        return
+    pre = pre or {}
+    il_by = ""
+    if st.get("disc") == "bd":
+        hb_i = m.get("hb")
+        t = next((x for x in st.get("titles") or [] if (x.get("hb") is not None and hb_i is not None and int(x["hb"]) == int(hb_i))
+                  or (m.get("mpls") and x.get("mpls") == m.get("mpls"))), None)
+        if t is not None and str((t.get("video") or {}).get("format") or "").endswith("i"):
+            il_by = "structure"
+    elif kind == "file" and pre.get("interlaced"):
+        il_by = "probe"
+    if il_by and not m.get("interlaced"):
+        m["interlaced"], m["interlaced_by"] = True, il_by
+    elif m.get("interlaced") and not m.get("interlaced_by"):
+        m["interlaced_by"] = "hb"
+    if pre.get("hdr10plus") and not m.get("hdr10plus"):
+        m["hdr10plus"] = True
+        if m.get("hdr") == "HDR10":
+            m.update(hdr="HDR10+", hdr_label="HDR10+")
+        elif m.get("hdr") == "DV" and m.get("hdr_base") == "HDR10":
+            m.update(hdr_base="HDR10+", hdr_label="DV · HDR10+")
 
 
 def _add_bitrate(info: dict, data: dict):

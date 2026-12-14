@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.13"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.14"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -717,6 +717,9 @@ def get_worker_logs_snapshot(worker_name: str = "ALL") -> dict:
 
 
 def clear_logs_buffer(target: str = "all"):
+    # 2.16.0-dev.14 (S1): chybu úklidu souboru zapsat až po uvolnění logs_lock – logger.warning
+    # by v RingBufferLogHandler žádal tentýž (nereentrantní) zámek a celé logování by zamrzlo
+    err = None
     with logs_lock:
         if target in ("all", "manager"):
             manager_log_buffer.clear()
@@ -743,14 +746,17 @@ def clear_logs_buffer(target: str = "all"):
             combined_worker_logs.clear()
             combined_worker_logs.extend(kept)
             # I ze souboru (audit 2.14.0, nález 7) – jinak by se řádky workeru po restartu Manageru vrátily
-            _drop_worker_from_log_file(target)
+            err = _drop_worker_from_log_file(target)
+    if err:
+        logger.warning(f"Worker log file cleanup failed ({target}): {err}")
 
 
 def _drop_worker_from_log_file(worker_name: str):
-    """Přepíše cluster_workers.log bez řádků jednoho workeru (řádek = jméno TAB text, jméno jako v _persist_worker_log_lines)."""
+    """Přepíše cluster_workers.log bez řádků jednoho workeru (řádek = jméno TAB text, jméno jako v _persist_worker_log_lines).
+    Nic nezapisuje do logu (volá se pod logs_lock) – chybu vrátí jako text, None = v pořádku."""
     w_clean = re.sub(r"[\t\r\n]+", " ", str(worker_name or "")).strip()
     if not w_clean:
-        return
+        return None
     try:
         with _worker_log_file_lock:
             if not os.path.isfile(WORKER_LOGS_FILE):
@@ -759,14 +765,15 @@ def _drop_worker_from_log_file(worker_name: str):
                 rows = f.readlines()
             kept = [ln for ln in rows if ln.partition("\t")[0].strip() != w_clean]
             if len(kept) == len(rows):
-                return
+                return None
             tmp = WORKER_LOGS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.writelines(kept)
             os.replace(tmp, WORKER_LOGS_FILE)
             safe_chmod_777(WORKER_LOGS_FILE)
     except Exception as e:
-        logger.warning(f"Worker log file cleanup failed ({worker_name}): {e}")
+        return str(e) or e.__class__.__name__
+    return None
 
 
 def udp_discovery_responder_loop():
@@ -824,6 +831,9 @@ DB_MIGRATION_COLS = [
     ("prep_sources", "titles_sel", "VARCHAR DEFAULT ''"),   # 2.16.0-dev.5 – výběr titulů disku a bonusový disk
     ("worker_policies", "svc_help", "VARCHAR DEFAULT 'busy'"),   # 2.16.0-dev.6 – servisní úlohy (Pomáhat s přípravou úloh)
     ("worker_policies", "svc_paused", "BOOLEAN DEFAULT 0"),      # 2.16.0-dev.6 – i při pozastavení
+    ("jobs", "hbc_meta", "VARCHAR"),                             # 2.16.0-dev.14 – odchylky od Nastavení (R5, R14)
+    ("jobs", "hbc_devs", "VARCHAR"),
+    ("jobs", "no_premux", "BOOLEAN DEFAULT 0"),                  # 2.16.0-dev.14 – „Převést bez Pre-Muxu“
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -3104,7 +3114,7 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
             continue
         if not worker_takes_job_resolution(pol, job):
             continue
-        if AppState.smart_premux and is_job_disc_or_iso(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
+        if job_needs_premux_worker(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
             continue
         if job_avoids_worker(job, w_name, now) == 2:
             continue
@@ -3303,6 +3313,12 @@ def payload_title_is_disc(pl) -> bool:
         if isinstance(p_, str) and p_.strip().lower().endswith(".mpls"):
             return True
     return False
+
+
+def job_needs_premux_worker(job) -> bool:
+    """Smart Pre-Mux posílá úlohy z disků jen workerům s Lokálním diskem – kromě úlohy s „Převést bez Pre-Muxu“
+    (2.16.0-dev.14, R5 A)."""
+    return bool(AppState.smart_premux and is_job_disc_or_iso(job) and not getattr(job, "no_premux", False))
 
 
 def is_job_disc_or_iso(job: models.Job, allow_disk_check: bool = False) -> bool:
@@ -4586,6 +4602,11 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         job.subs_count = s_cnt
         job.burned_subs = count_burned_subtitles(job.hb_json_payload)
         job.dup_key = compute_job_duplicate_key_str(job)
+        try:
+            import addons as _ad
+            job.hbc_meta = _ad.meta_of(job.hb_json_payload)        # odchylky od Nastavení pro kartu (2.16.0-dev.14)
+        except Exception:
+            pass
 
         if job.v_bitrate_in_kbps == 2500:
             job.v_bitrate_in_kbps = 0
@@ -5538,7 +5559,7 @@ def initialize_structured_metadata():
         enforce_open_permissions()
 
 
-def import_queue_payloads_to_db(jobs_list: list):
+def import_queue_payloads_to_db(jobs_list: list, log: bool = True):
     prepared_items = []
     for item in (jobs_list or []):
         if not isinstance(item, dict):
@@ -5621,9 +5642,10 @@ def import_queue_payloads_to_db(jobs_list: list):
 
         if added_cnt > 0:
             db.commit()
-            append_manager_log(
-                T("mgr_imported_new_jobs_into", added_cnt, skipped_cnt)
-            )
+            if log:              # Příprava píše vlastní řádek (2.16.0-dev.14, P32 – dřív dva řádky na každou úlohu)
+                append_manager_log(
+                    T("mgr_imported_new_jobs_into", added_cnt, skipped_cnt)
+                )
     except Exception as e:
         try:
             db.rollback()
@@ -6466,4 +6488,15 @@ def serialize_job(j: models.Job) -> dict:
         # Čekající úloha, která na těchto workerech neprošla kontrolou výstupu – dostane ji jen jiný worker (2.15: štítek)
         "check_failed_on": (sorted(w for w, r in job_failure_record(j).items() if r.get("audit"))
                             if j.status == "WAITING" else []),
+        # 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem (statické z dat úlohy + za běhu od workeru)
+        "devs": _job_devs_safe(j),
+        "no_premux": bool(getattr(j, "no_premux", False)),
     }
+
+
+def _job_devs_safe(j) -> list:
+    try:
+        import addons as _ad
+        return _ad.job_devs(getattr(j, "hbc_meta", None), getattr(j, "hbc_devs", None), bool(getattr(j, "no_premux", False)))
+    except Exception:
+        return []

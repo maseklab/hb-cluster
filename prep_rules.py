@@ -11,9 +11,11 @@ GUI) a nahradí jazyky presetu společným seznamem:
   datového toku), nebo jako zdroj (HandBrake); ostatní jazyky vynechat / ponechat za nimi;
 - komentáře (podle názvu stopy „Commentary“, „Komentář“ …) vynechat / ponechat na konci jazyka – Blu-ray stopy názvy
   nemají, tam komentář poznat nejde;
-- záložní AC3: když film nemá žádnou stopu AC3, E-AC3 ani AAC (2.16.0-dev.10 – ty přehraje skoro každá televize,
-  přehrávač i Plex / Jellyfin; dřív stačila jen AC3), přidá se jedna AC3 (448 nebo 640 kb/s, 5.1 – u stereo zdroje
-  stereo) z hlavní stopy; stopa AC3 ze zdroje (i 640 kb/s) se jen zkopíruje;
+- záložní AC3 (2.16.0-dev.14, R2 + R3): pro každý jazyk (nebo jen první / vypnuto), jehož nejlepší stopa se nepřehraje
+  všude (TrueHD, DTS-HD MA, LPCM / PCM, FLAC, ALAC; volitelně i ztrátové DTS), jedna AC3 se stejným počtem kanálů jako
+  ta stopa (nejvýš 5.1; 5.1 448 / 640 kb/s, 2.0 podle Nastavení – výchozí 320, mono polovina) z té nejlepší stopy;
+  existující AC3 / E-AC3 / AAC jazyka se stejným počtem kanálů stačí (volba); komentáře se nepočítají. Stopa nese
+  značku HBC {"role": "ac3", "o": původ} – editor ji ukáže jako „záložní AC3“ s původem (Nastavení / preset);
 - titulky: v jazyce vynucené → plné → SDH → ostatní (podle názvu stopy; titulky PGS na Blu-ray názvy nemají).
 Vestavěné presety HandBrake ve výchozím stavu vybírají stopy přesně jako HandBrake (rozsah pravidel jde změnit).
 
@@ -35,10 +37,16 @@ DEFAULT_TRACK_RULES = {
     "langs": ["ces", "eng", "und"],
     "others": "drop",             # ostatní jazyky: drop / keep
     "commentary": "drop",         # komentáře: drop / keep
-    "ac3": "448",                 # záložní AC3: off / 448 / 640
+    "ac3": "448",                 # záložní AC3 5.1: 448 / 640 kb/s (do 2.16.0-dev.13 i „off“ – teď ac3_scope)
+    "ac3_scope": "each",          # záložní AC3 (2.16.0-dev.14, R3): each = pro každý jazyk / first = jen první / off
+    "ac3_2ch": "320",             # záložní AC3 2.0 (autor 14. 12.: aspoň 320 kb/s); mono polovina
+    "ac3_dts": True,              # ztrátové DTS počítat jako „nepřehraje se všude“ (některé televize DTS neumí)
+    "ac3_reuse": True,            # existující AC3 / E-AC3 / AAC jazyka se stejným počtem kanálů stačí
     "sub_order": True,            # titulky v jazyce: vynucené → plné → SDH → ostatní
     "audio_order": "quality",     # zvuk v jazyce: quality = od nejvyšší kvality (2.16.0-dev.5), source = jako zdroj
 }
+AC3_SCOPES = ("each", "first", "off")
+AC3_2CH_RATES = ("224", "256", "320", "384", "448")
 COMMENTARY_RE = re.compile(r"comment|koment|kommentar|commentaire|commento|audio.?descri|popis.?pro.?nevid|"
                            r"descriptive|director.?s.?track", re.I)
 FORCED_RE = re.compile(r"forced|vynucen|nur.?erzwungen|forc[ée]s?", re.I)
@@ -62,8 +70,18 @@ def sanitize_track_rules(d) -> dict:
         out["others"] = d["others"]
     if d.get("commentary") in ("drop", "keep"):
         out["commentary"] = d["commentary"]
-    if str(d.get("ac3")) in ("off", "448", "640"):
+    legacy_off = str(d.get("ac3")) == "off"
+    if str(d.get("ac3")) in ("448", "640"):
         out["ac3"] = str(d["ac3"])
+    if d.get("ac3_scope") in AC3_SCOPES:
+        out["ac3_scope"] = d["ac3_scope"]
+    elif legacy_off:                       # nastavení z 2.16.0-dev.13 a starší: „off“ = záložní AC3 vypnutá
+        out["ac3_scope"] = "off"
+    if str(d.get("ac3_2ch")) in AC3_2CH_RATES:
+        out["ac3_2ch"] = str(d["ac3_2ch"])
+    for k in ("ac3_dts", "ac3_reuse"):
+        if k in d:
+            out[k] = bool(d[k])
     if "sub_order" in d:
         out["sub_order"] = bool(d["sub_order"])
     if d.get("audio_order") in ("quality", "source"):
@@ -123,27 +141,61 @@ def _group_by_lang(items, lang_of, order):
 
 
 # Pořadí zvuku v jazyce „od nejvyšší kvality“ (2.16.0-dev.5, pořadí autora): bezztrátové nahoře (TrueHD – i Atmos,
-# DTS-HD MA, LPCM, FLAC), pak ztrátové podle rodiny (DTS, E-AC3, AC3, ostatní) a v ní od vyššího datového toku
-# a víc kanálů. Jádro AC3 stopy TrueHD je obyčejná AC3 – zařadí se mezi AC3 podle datového toku.
-_LOSSLESS = ((hc.AC_FFTRUEHD, 0), (hc.AC_DCA_HD, 1), (hc.AC_LPCM, 2), (hc.AC_FFFLAC, 3))
-_LOSSY = ((hc.AC_DCA, 0), (hc.AC_FFEAC3, 1), (hc.AC_AC3, 2))
+# DTS-HD MA, LPCM, FLAC, ALAC), pak ztrátové podle rodiny (DTS – i HRA, E-AC3, AC3, ostatní) a v ní od vyššího
+# datového toku a víc kanálů. Jádro AC3 stopy TrueHD je obyčejná AC3 – zařadí se mezi AC3 podle datového toku.
+# 2.16.0-dev.14 (V3): rodina podle kodeku i popisu ze skenu – Blu-ray LPCM hlásí HandBrake 1.11 jako kodek FFmpeg
+# (0x20000, „BD LPCM“), PCM v MKV jako AC_PCM, FLAC 24 bit a ALAC mají vlastní kódy.
+_LOSSLESS_RANK = {"truehd": 0, "dtshd_ma": 1, "pcm": 2, "flac": 3, "alac": 4}
+_LOSSY_RANK = {"dts": 0, "eac3": 1, "ac3": 2, "aac": 3}
+_FAM_RE = ((re.compile(r"truehd|atmos", re.I), "truehd"), (re.compile(r"dts-?hd\s*ma|dts-?hd master", re.I), "dtshd_ma"),
+           (re.compile(r"dts-?hd\s*(?:hra|hr)|dts-?hd high", re.I), "dtshd_hra"), (re.compile(r"flac", re.I), "flac"),
+           (re.compile(r"(?<![a-z])alac(?![a-z])", re.I), "alac"), (re.compile(r"e-?ac-?3|dd\+|dolby digital plus", re.I), "eac3"),
+           (re.compile(r"(?<![a-z-])ac-?3(?![a-z])|dolby digital", re.I), "ac3"), (re.compile(r"(?<![a-z])dts(?![a-z])", re.I), "dts"),
+           (re.compile(r"(?<![a-z])aac(?![a-z])", re.I), "aac"))
+
+
+def audio_family(st: dict) -> str:
+    """Rodina zvukové stopy zdroje: truehd, dtshd_ma, dtshd_hra, pcm, flac, alac, dts, eac3, ac3, aac, other."""
+    st = st or {}
+    c = _codec(st)
+    desc = str(st.get("Description") or "")
+    if hc.is_pcm_source(st):
+        return "pcm"
+    if c & hc.AC_FFTRUEHD:
+        return "truehd"
+    if c & hc.AC_DCA_HD:
+        return "dtshd_hra" if re.search(r"hra|high res", desc, re.I) else "dtshd_ma"
+    if c & (hc.AC_FFFLAC | hc.AC_FFFLAC24):
+        return "flac"
+    if c & (hc.AC_FFALAC | hc.AC_FFALAC24):
+        return "alac"
+    if c & hc.AC_DCA:
+        return "dts"
+    if c & hc.AC_FFEAC3:
+        return "eac3"
+    if c & hc.AC_AC3:
+        return "ac3"
+    if c & (hc.AC_FFAAC | hc.AC_CA_AAC | hc.AC_CA_HAAC | hc.AC_FDK_AAC | hc.AC_FDK_HAAC):
+        return "aac"
+    for rx, fam in _FAM_RE:                 # kodek FFmpeg (0x20000) – podle popisu ze skenu
+        if rx.search(desc):
+            return fam
+    return "other"
+
+
+LOSSLESS_FAMILIES = ("truehd", "dtshd_ma", "pcm", "flac", "alac")
 
 
 def audio_quality_key(st: dict) -> tuple:
     """Klíč řazení zvukové stopy zdroje (ScannedTrack / AudioTracks ze SourceTitleInfo): menší = výš."""
-    c = _codec(st)
     ch = hc.layout_channels((st or {}).get("ChannelLayout")) or 0
     br = int((st or {}).get("Bitrate") or 0)
-    desc = str((st or {}).get("Description") or "").lower()
-    for bit, rank in _LOSSLESS:
-        if c & bit:
-            if bit == hc.AC_DCA_HD and "hra" in desc:       # DTS-HD HRA je ztrátové (vyšší tok než DTS)
-                return (1, 0, -br, -ch)
-            return (0, rank, -ch, -br)
-    for bit, rank in _LOSSY:
-        if c & bit:
-            return (1, rank, -br, -ch)
-    return (1, 9, -br, -ch)
+    fam = audio_family(st)
+    if fam in _LOSSLESS_RANK:
+        return (0, _LOSSLESS_RANK[fam], -ch, -br)
+    if fam == "dtshd_hra":                   # DTS-HD HRA je ztrátové (vyšší tok než DTS)
+        return (1, 0, -br, -ch)
+    return (1, _LOSSY_RANK.get(fam, 9), -br, -ch)
 
 
 def order_audio_by_quality(tracks: list, langs: list) -> list:
@@ -157,9 +209,115 @@ def order_audio_by_quality(tracks: list, langs: list) -> list:
                                          audio_quality_key(t.get("ScannedTrack") or {}), idx[id(t)]))
 
 
-def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
+_MIX_CH = {"mono": 1, "left_only": 1, "right_only": 1, "stereo": 2, "dpl1": 2, "dpl2": 2, "5point1": 6, "6point1": 7,
+           "7point1": 8, "5_2_lfe": 8}
+_ENC_FAMILY = {"flac16": "flac", "flac24": "flac", "alac16": "alac", "alac24": "alac", "truehd": "truehd",
+               "pcm16": "pcm", "pcm24": "pcm", "copy:dts": "dts"}
+
+
+def out_channels(tr: dict) -> int:
+    """Počet kanálů stopy ve výsledku: kopie = zdroj, převod = mix."""
+    st = tr.get("ScannedTrack") or {}
+    e = hc.audio_encoder((tr.get("Encoder") or {}).get("ShortName")) or {}
+    src_ch = hc.layout_channels(st.get("ChannelLayout"))
+    if e.get("IsPassthru"):
+        return src_ch
+    return _MIX_CH.get(str(tr.get("MixDown") or ""), src_ch)
+
+
+def ch_class(ch: int) -> int:
+    """Třída kanálů pro záložní AC3 (AC3 má nejvýš 5.1): 1 = mono, 2 = stereo, 3 = vícekanálový."""
+    return 1 if ch <= 1 else (2 if ch == 2 else 3)
+
+
+def out_family(tr: dict) -> str:
+    """Rodina stopy ve výsledku: kopie = rodina zdroje (copy:dts u DTS-HD = jádro DTS), převod = kodek."""
+    sn = str((tr.get("Encoder") or {}).get("ShortName") or "")
+    if sn in _ENC_FAMILY:
+        return _ENC_FAMILY[sn]
+    e = hc.audio_encoder(sn) or {}
+    if e.get("IsPassthru"):
+        return audio_family(tr.get("ScannedTrack") or {})
+    if sn in ("ac3",):
+        return "ac3"
+    if sn in ("eac3",):
+        return "eac3"
+    if sn in ("av_aac", "fdk_aac", "fdk_haac", "ca_aac", "ca_haac"):
+        return "aac"
+    return "other"
+
+
+def needs_fallback(tr: dict, rules: dict) -> bool:
+    """Stopa výsledku se nepřehraje všude: bezztrátová (TrueHD, DTS-HD MA, LPCM / PCM, FLAC, ALAC), u volby ac3_dts
+    i ztrátové DTS (a DTS-HD HRA). AC3, E-AC3 a AAC přehraje skoro každá televize i přehrávač."""
+    if _plays_everywhere(tr):
+        return False
+    fam = out_family(tr)
+    if fam in LOSSLESS_FAMILIES:
+        return True
+    if fam in ("dts", "dtshd_hra"):
+        return bool((rules or {}).get("ac3_dts", True))
+    return False
+
+
+def fallback_bitrate(rules: dict, cls: int) -> int:
+    rules = rules or {}
+    if cls >= 3:
+        return int(rules.get("ac3") or 448) if str(rules.get("ac3")) in ("448", "640") else 448
+    br2 = int(rules.get("ac3_2ch") or 320) if str(rules.get("ac3_2ch")) in AC3_2CH_RATES else 320
+    if cls == 2:
+        return br2
+    half = br2 // 2
+    return max(b for b in hc.AUDIO_BITRATES if b <= max(half, 64))
+
+
+def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str = "settings") -> int:
+    """Záložní AC3 po jazycích (R2 + R3, 2.16.0-dev.14). Upraví seznam stop audio na místě, vrátí počet přidaných."""
+    rules = rules or {}
+    scope = rules.get("ac3_scope", "each")
+    if scope == "off" or not audio:
+        return 0
+    enc = hc.audio_encoder("ac3")
+    if not enc or not (v["container"]["mux"] & int(enc.get("CompatibleContainers") or 0)):
+        return 0
+    langs = []
+    for t in audio:
+        lc = _lang_of(t.get("ScannedTrack"))
+        if lc not in langs:
+            langs.append(lc)
+    if scope == "first":
+        langs = langs[:1]
+    added = 0
+    for lc in langs:
+        own = [t for t in audio if _lang_of(t.get("ScannedTrack")) == lc and (t.get("HBC") or {}).get("role") != "ac3"
+               and not COMMENTARY_RE.search(str((t.get("ScannedTrack") or {}).get("Name") or ""))]
+        if not own:
+            continue
+        best = min(own, key=lambda t: audio_quality_key(t.get("ScannedTrack") or {}))
+        if not needs_fallback(best, rules):
+            continue
+        cls = ch_class(out_channels(best))
+        if rules.get("ac3_reuse", True) and any(_plays_everywhere(t) and ch_class(out_channels(t)) == cls for t in own):
+            continue
+        bst = best.get("ScannedTrack") or {}
+        src = next((x for x in src_a if x.get("TrackNumber") == bst.get("TrackNumber")), bst)
+        tmpl = {"encoder": "ac3", "mixdown": {1: "mono", 2: "stereo"}.get(cls, "5point1"),
+                "bitrate": fallback_bitrate(rules, cls), "samplerate": 0, "quality_mode": False, "quality": None,
+                "gain": 0, "drc": 0}
+        new = jb.make_audio_track(src, tmpl, v["AudioCopyMask"], v["AudioFallback"], v["container"]["mux"],
+                                  v["AudioNamePassthru"])
+        new["Bitrate"] = tmpl["bitrate"]          # make_audio_track sníží AC3 u stereo zdroje na výchozí 224
+        new["HBC"] = {"role": "ac3", "o": origin if origin in ("settings", "preset", "manual") else "settings"}
+        last = max((i for i, t in enumerate(audio) if _lang_of(t.get("ScannedTrack")) == lc), default=len(audio) - 1)
+        audio.insert(last + 1, new)
+        added += 1
+    return added
+
+
+def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_origin: str = "settings") -> dict:
     """Upraví AudioTracks a SubtitleTracks úlohy podle pravidel. Vrátí zprávu
-    {"langs": [...], "missing_first": bool, "no_audio_first": bool, "commentary": n, "ac3_added": bool}."""
+    {"langs": [...], "missing_first": bool, "no_audio_first": bool, "commentary": n, "ac3_added": počet}.
+    ac3_origin = odkud jsou pravidla záložní AC3 (settings / preset – výjimka v presetu, R14)."""
     rules = sanitize_track_rules(rules)
     v = jb.preset_view(preset or {})
     src_a = sti.get("AudioTracks") or []
@@ -167,7 +325,7 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
     langs_a = _ordered_langs(rules, src_a)
     langs_s = _ordered_langs(rules, src_s)
     rep = {"langs": list(rules["langs"]), "missing_first": False, "no_audio_first": False, "commentary": 0,
-           "ac3_added": False}
+           "ac3_added": 0}
     # --- zvuk: výběr jako HandBrake GUI, ale s jazyky z pravidel a všemi stopami v nich
     v2 = dict(v)
     # jen jazyky, které zdroj má: první stopa (hlavní) je pak z prvního jazyka pravidel, který ve filmu je – ne první
@@ -198,25 +356,8 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
         audio = merged + rest
     else:
         audio = keep
-    # záložní AC3 pro celý film (autor: jedna stopa AC3 na film, 448 kb/s; AC3 ze zdroje stačí – od 2.16.0-dev.10 i E-AC3
-    # nebo AAC, bod 8.40)
-    if rules["ac3"] != "off" and audio and not any(_plays_everywhere(t) for t in audio):
-        main = audio[0].get("ScannedTrack") or {}
-        enc = hc.audio_encoder("ac3")
-        if enc and (v["container"]["mux"] & int(enc.get("CompatibleContainers") or 0)):
-            ch = hc.layout_channels(main.get("ChannelLayout"))
-            # 5.1 v nastavené kvalitě; stereo a mono jako výchozí HandBrake (224 / 96 kb/s), nikdy víc než nastavení
-            br = int(rules["ac3"]) if ch >= 5 else min(int(rules["ac3"]), 224 if ch >= 2 else 96)
-            tmpl = {"encoder": "ac3", "mixdown": "5point1" if ch >= 5 else ("stereo" if ch >= 2 else "mono"),
-                    "bitrate": br, "samplerate": 0, "quality_mode": False, "quality": None,
-                    "gain": 0, "drc": 0}
-            src = next((s for s in src_a if s.get("TrackNumber") == main.get("TrackNumber")), main)
-            new = jb.make_audio_track(src, tmpl, v["AudioCopyMask"], v["AudioFallback"], v["container"]["mux"],
-                                      v["AudioNamePassthru"])
-            lc = _lang_of(src)
-            last = max((i for i, t in enumerate(audio) if _lang_of(t.get("ScannedTrack")) == lc), default=len(audio) - 1)
-            audio.insert(last + 1, new)
-            rep["ac3_added"] = True
+    # záložní AC3 po jazycích (2.16.0-dev.14, R2 + R3; dřív jedna na film, jen když film neměl žádnou AC3 / E-AC3 / AAC)
+    rep["ac3_added"] = add_fallback_ac3(audio, src_a, v, rules, ac3_origin)
     task["AudioTracks"] = audio
     # --- titulky: jazyky z pravidel, všechny stopy; v jazyce vynucené → plné → SDH → ostatní (komentáře)
     v3 = dict(v)
@@ -260,17 +401,41 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict) -> dict:
     return rep
 
 
-def tracks_summary(task: dict) -> dict:
-    """Stručný přehled výsledných stop pro tabulku (sloupce Zvuk a Titulky ve výsledku)."""
+def tracks_summary(task: dict, lpcm: dict = None) -> dict:
+    """Stručný přehled výsledných stop pro tabulku (sloupce Zvuk a Titulky ve výsledku).
+    lpcm = doplněk LPCM 1:1 úlohy {"v": hodnota, "o": původ} (2.16.0-dev.14): u stopy LPCM s Auto Passthru „lpcm“ =
+    keep (1:1) / drop (vynechá se – tentýž zdroj převádí záložní AC3) / conv (záložní kodér) / auto (podle Nastavení –
+    rozhodne web podle dnešního Nastavení, „sib“ = tentýž zdroj převádí jiná stopa); ruční LPCM 1:1 u stopy = keep;
+    „role“ ac3 = záložní AC3 z pravidel stop."""
     a_out = []
-    for tr in (task or {}).get("AudioTracks") or []:
+    tracks = [tr for tr in (task or {}).get("AudioTracks") or [] if isinstance(tr, dict)]
+    mkv = int((task or {}).get("OutputFormat") if (task or {}).get("OutputFormat") is not None else 2) == 2
+    for tr in tracks:
         st = tr.get("ScannedTrack") or {}
         enc = tr.get("Encoder") or {}
         sn = str(enc.get("ShortName") or "")
-        a_out.append({"lang": _lang_of(st), "src": _src_codec_label(st), "ch": str(st.get("ChannelLayout") or ""),
-                      "copy": bool(enc.get("IsPassthru")), "enc": "" if enc.get("IsPassthru") else (enc.get("CodecName") or sn),
-                      "br": int(tr.get("Bitrate") or 0) if not enc.get("IsPassthru") else 0,
-                      "mix": str(tr.get("MixDown") or "") if not enc.get("IsPassthru") else ""})
+        e = hc.audio_encoder(sn) or {}
+        is_pass = bool(enc.get("IsPassthru")) if "IsPassthru" in enc else bool(e.get("IsPassthru"))
+        row = {"lang": _lang_of(st), "src": _src_codec_label(st), "ch": str(st.get("ChannelLayout") or ""),
+               "copy": is_pass, "enc": "" if is_pass else (enc.get("CodecName") or e.get("CodecName") or sn),
+               "br": int(tr.get("Bitrate") or 0) if not is_pass else 0,
+               "mix": str(tr.get("MixDown") or "") if not is_pass else ""}
+        if (tr.get("HBC") or {}).get("role") == "ac3":
+            row["role"] = "ac3"
+        if hc.is_pcm_source(st) and sn in ("copy", "copy:pcm"):
+            sib = any(u is not tr and (u.get("ScannedTrack") or {}).get("TrackNumber") == st.get("TrackNumber")
+                      and not (hc.audio_encoder(str((u.get("Encoder") or {}).get("ShortName") or "")) or {}).get("IsPassthru")
+                      for u in tracks)
+            if sn == "copy:pcm":
+                row["lpcm"] = "keep"
+            elif not mkv:
+                row["lpcm"] = "drop" if sib else "conv"
+            elif lpcm and lpcm.get("o") in ("preset", "manual"):
+                row["lpcm"] = "keep" if lpcm.get("v") else ("drop" if sib else "conv")
+            else:
+                row["lpcm"] = "auto"
+                row["sib"] = bool(sib)
+        a_out.append(row)
     s_out = []
     for tr in (task or {}).get("SubtitleTracks") or []:
         st = tr.get("SourceTrack") or {}
