@@ -662,8 +662,11 @@ def fas_source() -> dict:
 
 def make_subtitle_track(src: dict, name_passthru: bool = False) -> dict:
     st = int(src.get("SubtitleType") or 0)
+    # Foreign Audio Scan jde vypálit i vynutit vždy (HandBrake GUI SubtitleTrack.CanBeBurned / CanBeForced);
+    # 2.16.0-dev.15 (GUI-2.1.1): dřív editor vypálení při každé úpravě zrušil
+    fas = bool(src.get("IsFakeForeignAudioScanTrack"))
     tr = {"Burned": False, "Default": False, "Forced": False, "SourceTrack": copy.deepcopy(src), "SrtOffset": 0,
-          "SubtitleType": st, "CanBeForced": bool(src.get("CanForce")), "CanBeBurned": bool(src.get("CanBurnIn")),
+          "SubtitleType": st, "CanBeForced": bool(src.get("CanForce")) or fas, "CanBeBurned": bool(src.get("CanBurnIn")) or fas,
           "IsSrtSubtitle": False}
     if name_passthru and src.get("Name"):
         tr["Name"] = src["Name"]
@@ -780,8 +783,23 @@ def video_encoder_for(short: str, lists: dict = None) -> dict:
                                 lst.get("levels") or [])
 
 
+DEINT_BY_NAME = {"yadif": DEINT_YADIF, "decomb": DEINT_DECOMB, "bwdif": DEINT_BWDIF}
+COMB_BY_NAME = {"off": COMB_OFF, "default": COMB_DEFAULT, "permissive": COMB_PERMISSIVE, "fast": COMB_FAST}
+
+
+def deint_task_fields(deint: dict = None) -> dict:
+    """Pole úlohy (Task) pro odstranění prokládání podle Nastavení → Příprava (2.16.0-dev.15); bez nastavení Bwdif
+    s předvolbou Default a detekcí prokládání Default (jako dev.14)."""
+    d = deint if isinstance(deint, dict) else {}
+    f = d.get("filter") if d.get("filter") in DEINT_BY_NAME else "bwdif"
+    p = str(d.get("preset") or "default")
+    c = d.get("comb") if d.get("comb") in COMB_BY_NAME else "default"
+    return {"DeinterlaceFilter": DEINT_BY_NAME[f], "DeinterlacePreset": hc.filter_obj(f, p, "default", "ShortName"),
+            "CustomDeinterlaceSettings": "", "CombDetect": COMB_BY_NAME[c]}
+
+
 def build_task(sti: dict, preset: dict, *, source: str, destination: str, encoder_lists: dict = None,
-               interlace_auto: bool = False) -> dict:
+               interlace_auto: bool = False, deint: dict = None) -> dict:
     """Nastavení převodu (Task) z presetu a titulu jako HandBrake GUI."""
     v = preset_view(preset)
     chapters = sti.get("Chapters") or []
@@ -821,11 +839,9 @@ def build_task(sti: dict, preset: dict, *, source: str, destination: str, encode
     # Volba HB Clusteru (Nastavení): u prokládaného zdroje rovnou zapnout odstranění prokládání (jinak jen doporučit).
     # 2.16.0-dev.14 (R1): Bwdif (Default) + detekce česání (Default) místo Decomb – stejně výběrově (jen snímky, na
     # kterých HandBrake česání najde; progresivní snímky zůstanou), u skutečně prokládaného videa čistší hrany.
+    # 2.16.0-dev.15: filtr, předvolba a detekce podle Nastavení → Příprava (deint = {"filter", "preset", "comb"}).
     if interlace_auto and (sti.get("HBC") or {}).get("InterlaceDetected") and t.get("DeinterlaceFilter", 0) == DEINT_OFF:
-        t["DeinterlaceFilter"] = DEINT_BWDIF
-        t["DeinterlacePreset"] = hc.filter_obj("bwdif", "default", "default", "ShortName")
-        t["CustomDeinterlaceSettings"] = ""
-        t["CombDetect"] = COMB_DEFAULT
+        t.update(deint_task_fields(deint))
     t["VideoEncodeRateType"] = v["VideoEncodeRateType"]
     t["VideoEncoder"] = video_encoder_for(v["VideoEncoderShort"], encoder_lists)
     t["VideoColourRange"] = v["VideoColourRange"]

@@ -525,14 +525,15 @@ def try_auto_discover_manager() -> bool:
         if resp and resp.get("ui_lang"):
             sync_worker_lang(resp.get("ui_lang"))
         if clean_u != MANAGER_URL:
-            # Při existující vazbě nejdřív ověřit identitu přes HTTP, než přepíšeme MANAGER_URL
-            if bound_id and not resp_mid:
-                try:
-                    r_chk = api_request("GET", f"{clean_u}/api/update/version", timeout=3)
-                    if r_chk.status_code != 200:
-                        return False
-                except Exception:
+            # Novou adresu jen když na ní Manager opravdu odpovídá (2.16.0-dev.15, jako Windows worker): odpověď UDP
+            # nese port 8383 – při jiném mapování portu, nebo když Manager jen chvíli neodpovídal (aktualizace, zátěž),
+            # by si worker uložil adresu, na které Manager není, a už by se k němu nevrátil
+            try:
+                r_chk = api_request("GET", f"{clean_u}/api/update/version", timeout=3)
+                if r_chk.status_code != 200:
                     return False
+            except Exception:
+                return False
             MANAGER_URL = clean_u
             save_local_worker_config()
             log(wc.T('w_udp_discovery_found_manager', MANAGER_URL))

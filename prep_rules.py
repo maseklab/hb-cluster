@@ -748,6 +748,82 @@ def folder_name(tpl: str, fields: dict, fallback: str) -> str:
     return safe_part(clean_file_stem(out)) or safe_part(clean_file_stem(fallback))
 
 
+# ------------------------------------------------------------------------------ díly seriálů (2.16.0-dev.15, R6)
+# Jedna šablona pro díly ze souborů i z disku, když jsou zapnuté „Názvy podle šablony“: složka „Seriál/Season 01“,
+# soubor „Seriál - S01E02 - Název dílu“. Rok v názvu seriálu jen s volbou (výchozí vypnuto – „Seriál (2012)“).
+# Názvy vypnuté: díly ze souborů jako zdroj, díly z disku „název disku - S01E02“ (disk názvy dílů nemá).
+# Odstranění prokládání u prokládaného zdroje (2.16.0-dev.15, autor 14. 12.): filtr, jeho předvolba a detekce prokládání
+# pro úlohy z Přípravy a tlačítko „Zapnout …“ v editoru; výchozí Bwdif / Výchozí / detekce Výchozí (R1 z dev.14).
+# Předvolby jako HandBrake 1.11 (hb_catalog), bez „custom“ (potřebuje vlastní řetězec – jde nastavit v editoru úlohy).
+DEINT_FILTERS = ("bwdif", "yadif", "decomb")
+DEINT_PRESETS = {"bwdif": ("default", "bob"), "yadif": ("default", "skip-spatial", "bob"),
+                 "decomb": ("default", "bob", "eedi2", "eedi2bob")}
+COMB_MODES = ("default", "permissive", "fast", "off")
+DEFAULT_DEINT = {"filter": "bwdif", "preset": "default", "comb": "default"}
+
+
+def sanitize_deint(d) -> dict:
+    """{"filter", "preset", "comb"} – neznámé hodnoty nahradí výchozí; předvolba, kterou filtr nemá, = „default“."""
+    d = d if isinstance(d, dict) else {}
+    f = str(d.get("filter") or "").lower()
+    f = f if f in DEINT_FILTERS else DEFAULT_DEINT["filter"]
+    p = str(d.get("preset") or "").lower()
+    p = p if p in DEINT_PRESETS[f] else "default"
+    c = str(d.get("comb") or "").lower()
+    c = c if c in COMB_MODES else DEFAULT_DEINT["comb"]
+    return {"filter": f, "preset": p, "comb": c}
+
+
+EPISODE_TOKENS = ("series", "show", "year", "season", "episode", "ep_title")
+DEFAULT_EPISODE_TPL = "{series} - S{season}E{episode}< - {ep_title}>"
+
+
+def sanitize_episode_template(t) -> str:
+    """Šablona názvu dílu – musí obsahovat {episode} (jinak by díly měly stejný název), nejvýš 200 znaků."""
+    t = re.sub(r"[\x00-\x1f]", "", str(t or "")).strip()
+    if not t or len(t) > 200 or "{episode}" not in t:
+        return DEFAULT_EPISODE_TPL
+    return t
+
+
+def series_name(show, year=None, year_on: bool = False) -> str:
+    """Název seriálu pro složku a soubor: „Seriál“, s volbou roku „Seriál (2012)“ (jedna část cesty)."""
+    s = clean_file_stem(show) or "Serial"
+    if year_on and str(year or "").strip().isdigit():
+        s = "%s (%s)" % (s, int(year))
+    return safe_part(s) or "Serial"
+
+
+def episode_fields(show, year, season, episode, episode_last=None, ep_title: str = "", year_on: bool = False) -> dict:
+    """Hodnoty značek šablony dílu: {series} (s rokem podle volby), {show}, {year}, {season} a {episode} dvoumístně
+    („02“, díl přes víc dílů „02-E03“), {ep_title}."""
+    se = int(season or 0)
+    e = int(episode or 0)
+    el = int(episode_last) if episode_last not in (None, "") else e
+    ep = "%02d" % e + ("-E%02d" % el if el and el != e else "")
+    return {"series": series_name(show, year, year_on), "show": clean_file_stem(show) or "Serial",
+            "year": str(year or ""), "season": "%02d" % se, "episode": ep, "ep_title": clean_file_stem(ep_title or "")}
+
+
+def episode_name(tpl: str, fields: dict) -> str:
+    """Název souboru dílu (bez přípony) podle šablony; volitelné části <…> zmizí, když je značka v nich prázdná."""
+    tpl = sanitize_episode_template(tpl)
+    f = {k: ("" if v is None else str(v)) for k, v in (fields or {}).items()}
+
+    def seg(m):
+        names = re.findall(r"\{([a-z_]+)\}", m.group(1))
+        return "" if any(not f.get(n, "").strip() for n in names) else m.group(1)
+    out = re.sub(r"<([^<>]*)>", seg, tpl)
+    out = re.sub(r"\{([a-z_]+)\}", lambda m: f.get(m.group(1), "") if m.group(1) in EPISODE_TOKENS else m.group(0), out)
+    out = re.sub(r"\(\s*\)", "", out)
+    return safe_part(clean_file_stem(out), 180) or "Episode"
+
+
+def episode_folder(fields: dict) -> str:
+    """Složka dílu: „Seriál/Season 01“ (Plex, Jellyfin, Emby i Kodi)."""
+    return join_rel((fields or {}).get("series") or "Serial", "Season %s" % ((fields or {}).get("season") or "00"))
+
+
 def resolution_label(w: int, h: int) -> str:
     w, h = int(w or 0), int(h or 0)
     if w >= 3200 or h >= 1800:

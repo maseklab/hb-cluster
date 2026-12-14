@@ -177,6 +177,7 @@ def db_scope(commit: bool = False, immediate: Optional[bool] = None):
 # ==============================================================================
 # ZABEZPEČENÍ WEBU (krok 1): přihlášení do webového rozhraní, workerů se NETÝKÁ
 # ==============================================================================
+sec.TR = mc.T          # 2.16.0-dev.15 (P29): řádky SECURITY v logu v jazyce Manageru (dřív jen česky)
 SEC = sec.SecurityStore(
     os.path.join(DATA_DIR, "security.json"),
     os.path.join(DATA_DIR, "reset_admin_password"),
@@ -288,10 +289,10 @@ def sync_worker_approval_with_signin(reason: str = "") -> None:
     try:
         if SEC.enabled and not WREG.approval:
             WREG.set_approval(True)
-            mc.append_manager_log(f"[SECURITY] Schvalování workerů zapnuto spolu s přihlášením do webu ({reason or 'start'}).")
+            mc.append_manager_log(mc.T("sec_log_appr_on_login", reason or 'start'))
         elif not SEC.enabled and WREG.approval:
             WREG.set_approval(False)
-            mc.append_manager_log(f"[SECURITY] Schvalování workerů vypnuto spolu s přihlášením do webu ({reason or 'start'}).")
+            mc.append_manager_log(mc.T("sec_log_appr_off_login", reason or 'start'))
     except Exception as e:
         mc.logger.warning(f"sync_worker_approval_with_signin failed: {e}")
 
@@ -309,7 +310,7 @@ def _log_cross_site_refusal(why: str, method: str, path: str, ip: str) -> None:
             return
         mc._lru_set(_xs_log_last, k, now, 500)
     try:
-        mc.append_manager_log(f"[SECURITY] Odmítnut požadavek z cizího webu ({why}): {method} {path} z {ip}")
+        mc.append_manager_log(mc.T("sec_log_csrf", why, method, path, ip))
     except Exception:
         pass
 
@@ -432,7 +433,7 @@ def api_auth_login(data: AuthLoginData, request: Request):
         return JSONResponse({"detail": "bad_password"}, status_code=401)
     SEC.register_success(ip)
     tok = SEC.create_session(request, data.remember)
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu z {ip}" + (" (zapamatované zařízení)" if data.remember else ""))
+    mc.append_manager_log(mc.T("sec_log_login_rem" if data.remember else "sec_log_login", ip))
     resp = JSONResponse({"ok": True})
     _set_session_cookie(resp, request, tok, data.remember)
     return resp
@@ -506,7 +507,7 @@ def api_auth_passkey_verify(data: PasskeyVerifyData, request: Request):
         return JSONResponse({"detail": "passkey_failed"}, status_code=401)
     SEC.register_success(ip)
     tok = SEC.create_session(request, data.remember)
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu passkey z {ip}")
+    mc.append_manager_log(mc.T("sec_log_login_pk", ip))
     resp = JSONResponse({"ok": True})
     _set_session_cookie(resp, request, tok, data.remember)
     return resp
@@ -533,9 +534,9 @@ def api_security_passkey_reg_verify(data: PasskeyVerifyData, request: Request):
     try:
         sec.passkey_register_verify(SEC, request, data.challenge_id, data.credential, data.name)
     except Exception as e:
-        mc.append_manager_log(f"[SECURITY] Passkey se nepodařilo uložit: {str(e)[:160]}")
+        mc.append_manager_log(mc.T("sec_log_pk_save_err", str(e)[:160]))
         raise HTTPException(status_code=400, detail="passkey_register_failed")
-    mc.append_manager_log(f"[SECURITY] Přidán passkey „{(data.name or 'Passkey')[:60]}“ z {SEC.client_ip(request)}.")
+    mc.append_manager_log(mc.T("sec_log_pk_added", (data.name or 'Passkey')[:60], SEC.client_ip(request)))
     return {"ok": True, "items": sec.passkey_list(SEC, request)}
 
 
@@ -577,12 +578,12 @@ def api_security_enable(data: SecurityEnableData, request: Request):
         raise HTTPException(status_code=400, detail="password_too_short")
     SEC.enable(data.password)
     tok = SEC.create_session(request, data.remember)   # kdo zapíná, zůstane přihlášený
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu ZAPNUTO (z {SEC.client_ip(request)}).")
+    mc.append_manager_log(mc.T("sec_log_login_on", SEC.client_ip(request)))
     # s přihlášením se zapne i schvalování workerů; 15 minut se nové workery schvalují samy,
     # aby se stihly ohlásit ty, které se právě aktualizují nebo ještě neposlaly svůj klíč
     sync_worker_approval_with_signin("enable")
     WREG.start_auto_window()
-    mc.append_manager_log("[SECURITY] Automatické schvalování nových workerů na 15 minut (zapnutí přihlášení).")
+    mc.append_manager_log(mc.T("sec_log_auto15_login"))
     resp = JSONResponse({"ok": True, "security": {**SEC.summary(request), "workers": WREG.summary()}})
     _set_session_cookie(resp, request, tok, data.remember)
     return resp
@@ -602,7 +603,7 @@ def api_security_disable(data: SecurityDisableData, request: Request):
             raise HTTPException(status_code=403, detail="bad_password")
         SEC.register_success(ip)
     SEC.disable()
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu VYPNUTO (z {ip}).")
+    mc.append_manager_log(mc.T("sec_log_login_off", ip))
     sync_worker_approval_with_signin("disable")
     resp = JSONResponse({"ok": True, "security": {**SEC.summary(request), "workers": WREG.summary()}})
     resp.delete_cookie(sec.SESSION_COOKIE, path="/")
@@ -623,7 +624,7 @@ def api_security_password(data: SecurityPasswordData, request: Request):
     if len(data.new or "") < sec.MIN_PASSWORD_LEN:
         raise HTTPException(status_code=400, detail="password_too_short")
     SEC.set_password(data.new, request, data.logout_others)
-    mc.append_manager_log(f"[SECURITY] Heslo do webu změněno (z {ip})" + (", ostatní zařízení odhlášena." if data.logout_others else "."))
+    mc.append_manager_log(mc.T("sec_log_pw_changed_out" if data.logout_others else "sec_log_pw_changed", ip))
     return {"ok": True, "security": SEC.summary(request)}
 
 
@@ -658,7 +659,7 @@ class JoinTokenData(BaseModel):
 def api_security_worker_auto(data: WorkerApprovalData):
     if data.enabled:
         WREG.start_auto_window()
-        mc.append_manager_log("[SECURITY] Automatické schvalování nových workerů na 15 minut.")
+        mc.append_manager_log(mc.T("sec_log_auto15"))
     else:
         WREG.stop_auto_window()
     return {"ok": True, "workers": WREG.summary()}
@@ -1919,53 +1920,6 @@ def api_v2_test_smb_and_save(req: V2SmbTestSaveRequest):
     }
 
 
-@fastapi_app.get("/api/v2/fs/browse")
-def api_v2_browse_filesystem(path: str = ""):
-    roots = []
-    for cand in (mc.get_manager_inputs_dir(), mc.get_manager_outputs_dir(), "/mnt", "/media", "/data", "/"):
-        if cand and os.path.isdir(cand) and cand not in roots:
-            roots.append(cand)
-    if os.name == "nt":
-        for drv in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-            dp = f"{drv}:\\"
-            if os.path.isdir(dp) and dp not in roots:
-                roots.append(dp)
-
-    cur = (path or "").strip()
-    if not cur or not os.path.isdir(cur):
-        cur = roots[0] if roots else "/"
-
-    _BLOCKED_FS_PREFIXES = ("/proc", "/sys", "/etc", "/root", "/dev", "/data/certs")
-    cur_abs = os.path.abspath(cur)
-    if os.name != "nt" and any(cur_abs == bp or cur_abs.startswith(bp + "/") for bp in _BLOCKED_FS_PREFIXES):
-        cur_abs = os.path.abspath(roots[0] if roots else "/")
-    parent_p = os.path.dirname(cur_abs.rstrip("\\/"))
-    if parent_p == cur_abs:
-        parent_p = ""
-
-    dirs = []
-    try:
-        for entry in sorted(os.scandir(cur_abs), key=lambda e: e.name.lower()):
-            if entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
-                ep = entry.path.replace("\\", "/") if not os.name == "nt" else entry.path
-                if os.name != "nt" and any(ep == bp or ep.startswith(bp + "/") for bp in _BLOCKED_FS_PREFIXES):
-                    continue
-                dirs.append({
-                    "name": entry.name,
-                    "path": ep,
-                })
-    except Exception:
-        pass
-
-    return {
-        "ok": True,
-        "current_path": cur_abs.replace("\\", "/") if not os.name == "nt" else cur_abs,
-        "parent_path": parent_p.replace("\\", "/") if (parent_p and not os.name == "nt") else parent_p,
-        "roots": roots,
-        "directories": dirs[:200],
-    }
-
-
 # ==============================================================================
 # NOVÉ ÚLOHY (2.16, BETA): výběr zdrojů v Inputs, jejich načtení a sken HandBrake na Manageru (prep.py)
 # ==============================================================================
@@ -1987,6 +1941,9 @@ class PrepSettingsData(BaseModel):
     parallel: Optional[int] = None
     default_preset: Optional[str] = None
     interlace_auto: Optional[bool] = None
+    deint_filter: Optional[str] = None      # 2.16.0-dev.15: filtr pro prokládaný zdroj (bwdif / yadif / decomb)
+    deint_preset: Optional[str] = None
+    comb_detect: Optional[str] = None
 
 
 class PrepFoldersData(BaseModel):
@@ -2146,9 +2103,19 @@ def api_v2_prep_settings(data: PrepSettingsData):
             return JSONResponse({"ok": False, "detail": "bad_preset"}, status_code=400)
     if data.interlace_auto is not None:
         mc.AppState.prep_interlace_auto = bool(data.interlace_auto)
-    if data.default_preset is not None or data.interlace_auto is not None:
+    di_set = any(x is not None for x in (data.deint_filter, data.deint_preset, data.comb_detect))
+    if di_set:
+        cur = je.deint_settings()
+        if data.deint_filter is not None and str(data.deint_filter) != cur["filter"]:
+            cur["preset"] = "default"                # jiný filtr má jiné předvolby
+        di = prep_rules.sanitize_deint({"filter": data.deint_filter if data.deint_filter is not None else cur["filter"],
+                                        "preset": data.deint_preset if data.deint_preset is not None else cur["preset"],
+                                        "comb": data.comb_detect if data.comb_detect is not None else cur["comb"]})
+        mc.AppState.prep_deint_filter, mc.AppState.prep_deint_preset, mc.AppState.prep_comb_detect = di["filter"], di["preset"], di["comb"]
+    if data.default_preset is not None or data.interlace_auto is not None or di_set:
         mc.save_manager_config()
-    res.update({"default_preset": mc.AppState.prep_default_preset, "interlace_auto": bool(mc.AppState.prep_interlace_auto)})
+    res.update({"default_preset": mc.AppState.prep_default_preset, "interlace_auto": bool(mc.AppState.prep_interlace_auto),
+                "deint": je.deint_settings()})
     return res
 
 
@@ -2349,7 +2316,16 @@ def api_v2_prep_draft_queue(did: int, data: EdTaskData):
 
 @fastapi_app.post("/api/v2/prep/draft/{did}/delete")
 def api_v2_prep_draft_delete(did: int):
-    return je.draft_delete(did)
+    """Odebrat (2.16.0-dev.15, R7): titul disku se odškrtne trvale, verze 1080p zmizí, hlavní úloha = Vrátit výchozí."""
+    res = je.draft_delete(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") == "confirm" else 400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/reset")
+def api_v2_prep_draft_reset(did: int):
+    """Vrátit výchozí (2.16.0-dev.15, R7): úloha znovu z výchozího presetu a pravidel stop, titul zůstane zaškrtnutý."""
+    res = je.draft_reset(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=404)
 
 
 @fastapi_app.post("/api/v2/prep/draft/{did}/reviewed")
@@ -2377,24 +2353,41 @@ def api_v2_prep_bulk(data: PrepBulkData):
 class PrepNamingData(BaseModel):
     naming: Dict = {}
     folder_tpl: Optional[str] = None
+    episode_tpl: Optional[str] = None
+    series_year: Optional[bool] = None
 
 
 @fastapi_app.post("/api/v2/prep/naming_preview")
 def api_v2_prep_naming_preview(data: PrepNamingData):
-    """Živý náhled šablony názvů výstupu a názvu složky filmu (Nastavení → Nové úlohy, 2.16.0-dev.4 / dev.6)."""
-    return {"ok": True, "items": je.naming_preview(data.naming or {}, data.folder_tpl)}
+    """Živý náhled šablony názvů výstupu a názvu složky filmu (Nastavení → Nové úlohy, 2.16.0-dev.4 / dev.6),
+    od 2.16.0-dev.15 i názvů dílů seriálu (šablona dílu, rok v názvu seriálu)."""
+    return {"ok": True, "items": je.naming_preview(data.naming or {}, data.folder_tpl),
+            "episodes": je.episode_preview(data.episode_tpl, data.series_year, data.naming or None)}
 
 
-class PrepSeriesData(BaseModel):
+class PrepSeriesPresetData(BaseModel):
     show: str
     season: Optional[int] = None
     preset_key: str = ""
 
 
 @fastapi_app.post("/api/v2/prep/series")
-def api_v2_prep_series(data: PrepSeriesData):
+def api_v2_prep_series(data: PrepSeriesPresetData):
     """Preset pro celý seriál nebo jednu sérii (zapamatuje se pro další díly, 2.16.0-dev.4)."""
     res = je.set_series_preset(str(data.show or "")[:300], data.season, str(data.preset_key or "")[:200])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepSeriesConfirmData(BaseModel):
+    show: str
+    season: Optional[int] = None
+    lang: str = ""
+
+
+@fastapi_app.post("/api/v2/prep/series/confirm")
+def api_v2_prep_series_confirm(data: PrepSeriesConfirmData):
+    """Potvrdit sérii (2.16.0-dev.15, R4): chybějící jazyk je u celé série v pořádku – i u dílů načtených později."""
+    res = je.series_confirm(str(data.show or "")[:300], data.season, str(data.lang or "")[:8])
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
@@ -2427,7 +2420,7 @@ def api_v2_job_edit_keep(job_id: int, data: EdTaskData):
 @fastapi_app.post("/api/v2/jobs/{job_id}/edit/update")
 def api_v2_job_edit_update(job_id: int, data: EdTaskData):
     if data.rebuild and data.preset_key:
-        res = je.job_rebuild(job_id, data.token or "", data.preset_key)
+        res = je.job_rebuild(job_id, data.token or "", data.preset_key, out_name=data.out_name)
     else:
         res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
                             data.changed or "", data.preset_key or "", data.rebuilt_item, addons=data.addons)
@@ -2458,7 +2451,7 @@ def api_v2_job_copy_open(job_id: int):
 @fastapi_app.post("/api/v2/jobs/{job_id}/copy/update")
 def api_v2_job_copy_update(job_id: int, data: EdTaskData):
     if data.rebuild and data.preset_key:
-        res = je.job_rebuild(job_id, data.token or "", data.preset_key, copy_mode=True)
+        res = je.job_rebuild(job_id, data.token or "", data.preset_key, copy_mode=True, out_name=data.out_name)
     else:
         res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
                             data.changed or "", data.preset_key or "", data.rebuilt_item, copy_mode=True,
@@ -2507,8 +2500,7 @@ def _verify_relay_source_owner(job, request: Request, worker_name: str):
         or (worker_name and job.worker_name != worker_name)
     ):
         mc.append_manager_log(
-            f"[SECURITY] Odmítnut přístup ke zdroji úlohy {job.id} přes HTTP relay od {eff_w or '?'} "
-            f"(stav {job.status}, worker úlohy {job.worker_name or '-'})."
+            mc.T("sec_log_relay_src", job.id, eff_w or '?', job.status, job.worker_name or '-')
         )
         raise HTTPException(status_code=403, detail="relay_download_not_allowed")
 
@@ -2638,8 +2630,7 @@ async def relay_upload_output_file(
                 or (hdr_name and hdr_name != worker_name)
             ):
                 mc.append_manager_log(
-                    f"[SECURITY] Odmítnut výstup úlohy {job_id} přes HTTP relay od {hdr_name or worker_name or '?'} "
-                    f"(stav {job.status}, worker úlohy {job.worker_name or '-'})."
+                    mc.T("sec_log_relay_out", job_id, hdr_name or worker_name or '?', job.status, job.worker_name or '-')
                 )
                 raise HTTPException(status_code=409, detail="relay_upload_not_allowed")
             mc.job_heartbeats[job_id] = time.time()
@@ -4428,7 +4419,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
     is_w_auth = bool(getattr(request.state, "is_worker_auth", False))
     w_bound = getattr(request.state, "worker_bound_name", "") or ""
     if is_w_auth and act not in ("freeze", "unfreeze"):
-        mc.append_manager_log(f"[SECURITY] Worker „{w_bound or '?'}“ se pokusil o zakázanou akci nad úlohami: {act}.")
+        mc.append_manager_log(mc.T("sec_log_wk_job_act", w_bound or '?', act))
         raise HTTPException(status_code=403, detail="worker_action_not_allowed")
     if act == "release_disk":
         with db_scope(commit=True, immediate=True) as db:
@@ -4887,10 +4878,10 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
     w_bound = getattr(request.state, "worker_bound_name", "") or ""
     if is_w_auth:
         if w_bound and w_bound != worker_name:
-            mc.append_manager_log(f"[SECURITY] Worker „{w_bound}“ se pokusil změnit politiku cizího workeru „{worker_name}“.")
+            mc.append_manager_log(mc.T("sec_log_wk_foreign_policy", w_bound, worker_name))
             raise HTTPException(status_code=403, detail="worker_policy_not_allowed")
         if any(getattr(req, f) is not None for f in ("capability", "allow_4k", "max_slots", "staging_mode", "prioritize_4k", "use_local_temp", "gpu_slots", "gpu_slots_dev")):
-            mc.append_manager_log(f"[SECURITY] Worker „{w_bound or worker_name}“ se pokusil změnit vyhrazené pole politiky.")
+            mc.append_manager_log(mc.T("sec_log_wk_reserved", w_bound or worker_name))
             raise HTTPException(status_code=403, detail="worker_policy_field_not_allowed")
     try:
         with db_scope(commit=True, immediate=True) as db:
@@ -5050,7 +5041,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
             and set(req.settings.keys()) <= {"ui_lang"}
         )
         if not allowed_lang_only:
-            mc.append_manager_log(f"[SECURITY] Worker „{w_bound}“ se pokusil o zakázanou akci clusteru: {act}.")
+            mc.append_manager_log(mc.T("sec_log_wk_cluster_act", w_bound, act))
             raise HTTPException(status_code=403, detail="worker_action_not_allowed")
     action_extra = {}
     try:
@@ -5272,6 +5263,13 @@ def _prep_settings_view() -> dict:
         "prep_frames_cache_mb": prep_frames.cache_limit_mb(),
         "prep_series_extras": str(getattr(mc.AppState, "prep_series_extras", "folder") or "folder"),
         "prep_preset_favs": mc.sanitize_preset_favs(getattr(mc.AppState, "prep_preset_favs", {})),
+        # 2.16.0-dev.15 (R6): díly seriálů – šablona názvu dílu a rok v názvu seriálu
+        "prep_episode_tpl": prep_rules.sanitize_episode_template(getattr(mc.AppState, "prep_episode_tpl", "")),
+        "prep_series_year": bool(getattr(mc.AppState, "prep_series_year", False)),
+        # 2.16.0-dev.15: filtr pro prokládaný zdroj
+        "prep_deint_filter": je.deint_settings()["filter"],
+        "prep_deint_preset": je.deint_settings()["preset"],
+        "prep_comb_detect": je.deint_settings()["comb"],
     }
 
 
@@ -5318,17 +5316,32 @@ def _apply_prep_settings(st: dict) -> bool:
         prep_frames.prune_soon()
     if isinstance(st.get("prep_preset_favs"), dict):
         mc.AppState.prep_preset_favs = mc.sanitize_preset_favs(st["prep_preset_favs"])
+    # 2.16.0-dev.15 (R6): složka a název dílu závisí i na profilu názvů (Vypnuto = bez složek „Seriál/Season 01“) –
+    # rozpracované díly se přepočítají; filmy si název nechají (Název podle šablony), mění se jen jejich složka
     f_before = (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""),
-                getattr(mc.AppState, "prep_series_extras", "folder"))
+                getattr(mc.AppState, "prep_series_extras", "folder"), getattr(mc.AppState, "prep_episode_tpl", ""),
+                bool(getattr(mc.AppState, "prep_series_year", False)), t_before[2])
     if st.get("prep_series_extras") in ("folder", "season0"):
         mc.AppState.prep_series_extras = st["prep_series_extras"]
+    if isinstance(st.get("prep_episode_tpl"), str):
+        mc.AppState.prep_episode_tpl = prep_rules.sanitize_episode_template(st["prep_episode_tpl"])
+    if "prep_series_year" in st:
+        mc.AppState.prep_series_year = bool(st["prep_series_year"])
+    if any(k in st for k in ("prep_deint_filter", "prep_deint_preset", "prep_comb_detect")):
+        cur = je.deint_settings()
+        di = prep_rules.sanitize_deint({"filter": st.get("prep_deint_filter", cur["filter"]),
+                                        "preset": st.get("prep_deint_preset", cur["preset"]),
+                                        "comb": st.get("prep_comb_detect", cur["comb"])})
+        mc.AppState.prep_deint_filter, mc.AppState.prep_deint_preset, mc.AppState.prep_comb_detect = di["filter"], di["preset"], di["comb"]
     if st.get("prep_film_folder") in ("bonus", "always"):
         mc.AppState.prep_film_folder = st["prep_film_folder"]
     if isinstance(st.get("prep_folder_tpl"), str):
         mc.AppState.prep_folder_tpl = prep_rules.sanitize_folder_template(st["prep_folder_tpl"])
     mc.sanitize_prep_settings()
     if (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""),
-            getattr(mc.AppState, "prep_series_extras", "folder")) != f_before:
+            getattr(mc.AppState, "prep_series_extras", "folder"), getattr(mc.AppState, "prep_episode_tpl", ""),
+            bool(getattr(mc.AppState, "prep_series_year", False)),
+            json.dumps(getattr(mc.AppState, "prep_naming", {}), sort_keys=True)) != f_before:
         # Složky filmů jen u rozpracovaných úloh (2.16.0-dev.6) – až po zápisu Nastavení, v jiném vlákně (zápis do
         # databáze uvnitř zápisu Nastavení by čekal na zámek téhož vlákna, viz záznam dev.5)
         threading.Thread(target=_resync_film_folders_later, name="prep-folder-resync", daemon=True).start()

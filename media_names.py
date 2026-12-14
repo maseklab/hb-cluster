@@ -14,7 +14,9 @@ import re
 
 _SEP = r"[ ._\-]"
 # S01E02 (+ další díly E03 / -E03 / -03)
-_SXE_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})" + _SEP + r"?e(\d{1,3})((?:" + _SEP + r"?-?" + _SEP + r"?e\d{1,3}|-\d{1,3}(?![0-9p]))*)(?![0-9])", re.I)
+# 2.16.0-dev.15 (P10, AUD-3.11c): „-4K“, „-576i“, „-10bit“, „-5.1“ za dílem nejsou rozsah dílů (číslo před písmenem
+# nebo desetinnou tečkou je technický údaj)
+_SXE_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})" + _SEP + r"?e(\d{1,3})((?:" + _SEP + r"?-?" + _SEP + r"?e\d{1,3}(?![0-9a-z])|-\d{1,3}(?![0-9a-z]|\.\d(?!\d)))*)(?![0-9])", re.I)
 # 1x02 / 01x02-03 (ne rozlišení 1920x1080: série nejvýš 2 číslice, před ní nesmí být číslice ani písmeno)
 _NXN_RE = re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})((?:-\d{2,3})*)(?![0-9p])", re.I)
 _SEASON_WORDS = r"(?:season|seasons|series|s[ée]rie|serie|s[ée]rii|řada|rada|staffel|saison|temporada|stagione|seizoen|" \
@@ -207,6 +209,19 @@ _TECH_START_RE = re.compile(r"(?<![a-z0-9])(?:\d{3,4}[pi]|4k|uhd|hdr\d*|dv|sdr|b
                             r"hdtv|dvd(?:rip|5|9)?|[xh]\.?26[45]|hevc|avc|av1|10.?bit|dts(?:-?hd)?|truehd|atmos|ddp?5\.1|"
                             r"aac|ac3|flac|multi|complete|proper|repack|internal|limited)(?![a-z0-9])", re.I)
 _DISC_LABEL_RE = re.compile(r"^[A-Z0-9_]+$")
+# Sběrné složky stahování a knihoven (2.16.0-dev.15, P10): u štítku disku („DEVILS_OWN_P3“) se název bere ze složky
+# nad diskem, jen když je to složka vydání filmu – ne „radarr“, „complete_nzb“, „Movies“…
+_GENERIC_DIRS = {
+    "radarr", "sonarr", "lidarr", "readarr", "whisparr", "prowlarr", "sabnzbd", "nzbget", "qbittorrent", "transmission",
+    "deluge", "rtorrent", "jdownloader", "complete", "completed", "complete nzb", "complete torrent", "incomplete",
+    "downloads", "download", "stazene", "stažené", "movies", "movie", "films", "film", "filmy", "tv", "tv shows",
+    "shows", "series", "serialy", "seriály", "anime", "iso", "isos", "bluray", "blu ray", "bd", "bdmv", "uhd", "dvd",
+    "4k", "video", "videos", "media", "inputs", "input", "incoming", "nzb", "torrent", "torrents", "usenet", "done",
+    "hotove", "hotové", "temp", "tmp", "new", "staging", "remux", "remuxes", "rips", "backup", "zalohy", "zálohy",
+    "disky", "disks", "discs", "library", "knihovna", "seed", "seeding", "share", "public", "data", "volume1",
+}
+# Části štítku disku, které do názvu filmu nepatří: číslo disku / části a druh disku („_P3“, „_D1“, „_DISC2“, „_UHD“)
+_DISC_TAIL_RE = re.compile(r"(?:_(?:P|D|CD|DISC|DISK|PART|PT)\d{1,2}|_(?:UHD|BD|BLURAY|DVD|4K|3D|HD))+$", re.I)
 # Obecný název souboru bez názvu filmu (MakeMKV „title_t00“, „A1_t00“, „movie.mkv“) – název a rok ze složky
 _MAKEMKV_SUFFIX_RE = re.compile(r"_t\d{2,3}$", re.I)
 _GENERIC_FILE_RE = re.compile(r"^(?:movie|film|title|main|feature|video|untitled|[a-z]\d{1,2})?$", re.I)
@@ -255,7 +270,7 @@ def film_info(name: str, parents=(), kind: str = "") -> dict:
     base = _EXT_RE.sub("", str(name or ""))
     parents = [str(p or "") for p in (parents or []) if p]
     out = {"title": "", "year": None, "edition": "", "show": "", "season": None, "episode": None, "episode_last": None,
-           "ep_label": "", "extra": False}
+           "ep_label": "", "ep_title": "", "extra": False}
     joined = " ".join([base] + parents[:2])
     for rx, label in _EDITION_RES:
         if rx.search(joined):
@@ -282,14 +297,23 @@ def film_info(name: str, parents=(), kind: str = "") -> dict:
         show = _clean_title(_YEAR_RE.sub(" ", stem[:cut]))
         if not show:                         # „S01E02.mkv“ ve složce seriálu
             for p in parents:
-                s2 = _SEASON_WORD_RE.sub(" ", _SEASON_TOKEN_RE.sub(" ", p))
+                if _generic_dir(p):
+                    continue
+                # „1. série“ / „2. řada“ (AUD-3.11b) i „Season 01“ / „S01“ – zbylá čísla nejsou název seriálu
+                s2 = _SEASON_WORD_REV_RE.sub(" ", _SEASON_WORD_RE.sub(" ", _SEASON_TOKEN_RE.sub(" ", p)))
                 s2 = _no_year_title(_YEAR_RE.sub(" ", s2))
-                if s2:
+                if s2 and re.search(r"[^\W\d_]", s2):
                     show = s2
                     break
         out["show"] = show
         out["title"] = show
-        yr = _year_split(base[:cut]) or (parents and _year_split(parents[0]))
+        out["ep_title"] = episode_title(stem[cut:])
+        yr = _year_split(base[:cut])
+        for p in parents[:2]:                # „Show (2008)/Season 01/S01E01.mkv“ – rok i ze složky seriálu (AUD-3.11a)
+            if yr:
+                break
+            if not _generic_dir(p):
+                yr = _year_split(p)
         if yr:
             out["year"] = yr[1]
         return out
@@ -302,21 +326,76 @@ def film_info(name: str, parents=(), kind: str = "") -> dict:
     if generic:
         cands = parents[:1] + [base]
     disc_label = is_disc and bool(_DISC_LABEL_RE.match(base)) and ("_" in base or base.upper() in ("BDMV", "VIDEO_TS"))
-    if disc_label and parents:
-        cands = parents[:2] + [base]
-    own_words = set() if generic else set(re.findall(r"[a-z0-9]{3,}", _no_year_title(base).lower()))
+    if is_disc:
+        # 2.16.0-dev.15 (P10): složky nad diskem jen do první sběrné složky („radarr“, „complete“…) – ta název nedává
+        rel_parents = []
+        for p in parents[:2]:
+            if _generic_dir(p):
+                break
+            rel_parents.append(p)
+        if disc_label:
+            cands = rel_parents + [base]
+        else:
+            cands = [base] + rel_parents
+    own_words = set() if generic else _words(_no_year_title(base))
     for c in cands:
         ys = _year_split(c)
         if not ys:
             continue
-        if c is not base and not is_disc and own_words and not (own_words & set(re.findall(r"[a-z0-9]{3,}", ys[0].lower()))):
-            continue                         # soubor bez roku ve složce s jiným názvem (např. „Movies 2020“)
+        if c is not base and not is_disc and own_words and not (own_words & _words(ys[0])):
+            continue                         # soubor bez roku ve složce s jiným názvem (např. „Movies 2020“, „Filmy (2020)“)
         out["title"], out["year"] = ys
         return out
+    lbl_words = _words(_DISC_TAIL_RE.sub("", base).replace("_", " ")) if disc_label else set()
     for c in cands:
+        if disc_label and c == base:
+            break                            # štítek disku až jako poslední možnost (níže, očištěný)
+        if disc_label and not (_TECH_START_RE.search(c) or (lbl_words & _words(c))):
+            continue                         # složka nad štítkem disku, která nevypadá jako vydání filmu
         t = _no_year_title(c)
-        if t and not (disc_label and c == base and parents) and not (generic and c is base):
+        if t and not (generic and c is base):
             out["title"] = t
             return out
+    if disc_label:
+        lbl = _DISC_TAIL_RE.sub("", base) or base       # „DEVILS_OWN_P3“ → „Devils Own“
+        lbl = _clean_title(lbl.lower()) if lbl.upper() == lbl else _clean_title(lbl)
+        if lbl and lbl.upper() not in ("BDMV", "VIDEO TS", "VIDEO_TS"):
+            out["title"] = lbl
+            return out
+        for p in parents[:2]:
+            if not _generic_dir(p):
+                out["title"] = _no_year_title(p) or p
+                return out
     out["title"] = _clean_title(base) or base
     return out
+
+
+def _words(s: str) -> set:
+    """Slova názvu pro porovnání se složkou: i s diakritikou a krátká („Up“, „Čára“, „Tři oříšky“ – AUD-3.11d)."""
+    return {w for w in re.findall(r"[^\W_]{2,}", str(s or "").lower()) if not w.isdigit()}
+
+
+def _generic_dir(name: str) -> bool:
+    """Sběrná složka (radarr, complete_nzb, Movies…) – nedává název filmu ani seriálu (2.16.0-dev.15, P10)."""
+    k = re.sub(r"[\W_]+", " ", str(name or "").lower()).strip()
+    return not k or k in _GENERIC_DIRS
+
+
+def episode_title(tail: str) -> str:
+    """Název dílu z části názvu souboru za označením dílu (2.16.0-dev.15, R6): „S03E01.Dish.and.Dishonesty.1080i…“ →
+    „Dish and Dishonesty“. Technické údaje, skupina vydání a druhé označení dílu se zahodí; nic rozumného → ""."""
+    t = str(tail or "")
+    for rx in (_SXE_RE, _NXN_RE, _WORDS_RE, _CZ_RE):
+        m = rx.match(t) or rx.search(t[:12])
+        if m:
+            t = t[m.end():]
+            break
+    m = _TECH_START_RE.search(t)
+    if m:
+        t = t[:m.start()]
+    t = re.sub(r"-[A-Za-z0-9]+$", "", t.strip(" ._-")) if not re.search(r"[ ._]", t.strip(" ._-")) else t
+    t = _YEAR_RE.sub(" ", t)
+    t = _clean_title(t)
+    if not t or not re.search(r"[^\W\d_]{2,}", t) or len(t) > 120:
+        return ""
+    return t

@@ -127,6 +127,10 @@ function brandLogoBox(key) {
 // Volitelná loga výrobců na kartě workeru (štítky Procesor / Grafika): 'brand-intel', 'brand-amd', 'brand-nvidia', 'brand-arm'.
 // Vložte cestu SVG o rozměru 24×24 s fill="currentColor" stroke="none" (stejně jako 'windows'); bez nich štítek ukáže jen název.
 const ED_SORT = {};          // 2.16.0-dev.8: Sortable pro pořadí stop v editoru (mimo reaktivní data)
+// 2.16.0-dev.15 (P2): Sortable fronty také mimo reaktivní data (Vue by ho obalil do Proxy – jako u editoru stop)
+const QUEUE_SORT = { s: null };
+// Vážné důvody ke kontrole úlohy Přípravy (jako prep.HARD_REVIEW): takovou úlohu „Přesto do fronty“ neodešle (R13)
+const PREP_HARD_REVIEW = ['no_preset', 'prefill_failed', 'cuts', 'no_titles'];
 const SVG_ICONS = {
   'pencil': '<path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0115.75 21H5.25A2.25 2.25 0 013 18.75V8.25A2.25 2.25 0 015.25 6H10"/>',
   'list': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>',
@@ -245,6 +249,7 @@ createApp({
       prepIntroOk: (() => { try { return localStorage.getItem('hb_prep_intro_ok') === '1'; } catch (e) { return false; } })(),   // úvod Přípravy do „Rozumím“ (dev.12)
       prepPresetAll: {},        // řádky, kde výběr presetu ukazuje všechny presety („Další presety…“)
       prepConfirm: '',
+      prepQueueAsk: null,       // 2.16.0-dev.15 (R13): Do fronty s úlohami Zkontrolovat – {ready, review, why}
       prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '', q: '', sort: 'new' },
       // Nové úlohy (2.16.0-dev.4): filtr podle stavu práce a řazení (prohlížeč si je pamatuje), vysvětlení, rozbalené
       // úlohy filmů a díly seriálů, potvrzení úklidu a odebrání jednoho řádku, hledání v presetech
@@ -339,6 +344,10 @@ createApp({
       queuePage: 1,
       perPage: pagInit ? 50 : 10000,
       requireTwoClickConfirm: localStorage.getItem('hb_two_click') !== 'false',
+      secNetBase: '',                 // Síť a přístup: hodnoty naposledy načtené do formuláře (2.16.0-dev.15, P27)
+      prepEpisodePreview: [],         // Nastavení → Příprava: náhled názvů dílů seriálu (2.16.0-dev.15)
+      prepEpisodeTplDefault: '{series} - S{season}E{episode}< - {ep_title}>',
+      confirmingMgrUpdate: false,     // aktualizace Manageru – 1. kliknutí (2.16.0-dev.15)
       confirmingResetStats: false,
       confirmingDeleteWorkerStats: '',
       _delStatsTimer: null,
@@ -455,7 +464,7 @@ createApp({
       logsData: { manager_logs: [], workers_with_logs: [], selected_worker: 'ALL', worker_logs: [] },
       changelogText: '',
       inspectModal: { open: false, data: null },
-      dupModal: { open: false, exact: [], diff: [], keepMode: 'newer', includeDiff: false },
+      dupModal: { open: false, exact: [], diff: [], keepMode: 'newer', includeDiff: false, armed: '' },
       showOnboardingModal: false,
       stateLoaded: false,            // true po prvním načtení stavu → do té doby neukazovat „0 online“, průvodce ani „Fronta je prázdná“ (problikávalo při načtení stránky)
       onboardingStep: 1,
@@ -515,13 +524,6 @@ createApp({
       slotsFlash: {},
       dbBackups: [],
       workerWinDrafts: {},
-      folderBrowser: {
-        open: false,
-        targetField: '',
-        currentPath: '/',
-        parentPath: '',
-        entries: []
-      },
       metricPopover: {
         visible: false,
         x: 0,
@@ -545,7 +547,6 @@ createApp({
       kofiTimer: null,
       pollTimer: null,
       ghcrTimer: null,
-      sortableInstance: null,
       resizeObserver: null
     };
   },
@@ -778,9 +779,42 @@ createApp({
       if (!w.length) return items;
       return items.filter(r => { const h = this.prepHay(r); return w.every(x => h.includes(x)); });
     },
+    // 2.16.0-dev.15 (P4, P5, N8): všechny úlohy zdroje – rozpracované i odeslané (Ve frontě, Převádí se, Převedeno,
+    // Chyba). Strom zdroje je ukazuje vždy (dřív odeslaná úloha zmizela a strom se rozpadl), stav po úlohách.
+    prepJobsMap() {
+      const ordV = { main: 0, episode: 1, cut: 2, '1080p': 3, extra: 4 };
+      const out = {};
+      for (const r of (this.prep.items || [])) {
+        const all = (r.jobs || []).map(j => Object.assign({ kind: 'draft' }, j))
+          .concat((r.sent || []).map(x => Object.assign({ kind: 'sent' }, x)));
+        all.sort((a, b) => ((ordV[a.variant] ?? 5) - (ordV[b.variant] ?? 5))
+          || (((a.episode || {}).e || 0) - ((b.episode || {}).e || 0)) || (a.draft - b.draft));
+        out[r.id] = all;
+      }
+      return out;
+    },
+    // Stavy, pod kterými zdroj najde filtr STAV: stav zdroje a k tomu stavy jeho úloh (zdroj s díly ve frontě
+    // a dalšími připravenými je ve filtru Ve frontě i Připraveno); nenalezený zdroj jen pod Nenalezené (jeho
+    // rozpracované úlohy do fronty nejdou)
+    prepRowKinds() {
+      const out = {};
+      for (const r of (this.prep.items || [])) {
+        const ks = new Set([(r.state && r.state.k) || 'loading']);
+        if ((r.state || {}).k === 'missing') { out[r.id] = ks; continue; }
+        for (const j of (this.prepJobsMap[r.id] || [])) {
+          if (j.kind === 'draft') ks.add(j.k);
+          else ks.add(j.k === 'running' ? 'queued' : (j.k === 'failed' ? 'queued_err' : j.k));
+        }
+        out[r.id] = ks;
+      }
+      return out;
+    },
     prepCounts() {
       const c = { all: 0, review: 0, ready: 0, queued: 0, done: 0, missing: 0, loading: 0, error: 0 };
-      for (const r of this.prepQItems) { c.all += 1; const k = (r.state && r.state.k) || 'loading'; c[k] = (c[k] || 0) + 1; }
+      for (const r of this.prepQItems) {
+        c.all += 1;
+        for (const k of (this.prepRowKinds[r.id] || [(r.state && r.state.k) || 'loading'])) if (k in c && k !== 'all') c[k] += 1;
+      }
       return c;
     },
     prepChips() {
@@ -804,7 +838,7 @@ createApp({
     prepFilteredItems() {
       const f = this.prepFilter;
       const items = this.prepQItems;
-      return f === 'all' ? items : items.filter(r => ((r.state && r.state.k) || 'loading') === f);
+      return f === 'all' ? items : items.filter(r => (this.prepRowKinds[r.id] || new Set([(r.state && r.state.k) || 'loading'])).has(f));
     },
     prepViewIds() {
       // zdroje viditelné v tabulce (filtr STAV a hledání) – „vybrat vše“ vybere jen je
@@ -907,17 +941,39 @@ createApp({
     },
     // Vybrané úlohy (2.16.0-dev.11): zaškrtnutý zdroj = všechny jeho úlohy, k tomu jednotlivě zaškrtnuté úlohy
     prepSelJobRows() {
+      // úlohy vybraných zdrojů a jednotlivě vybrané úlohy: nejdřív v pořadí tabulky, pak vybrané zdroje schované
+      // filtrem (lišta je ukáže jako „+ N skryté“ a akce se jich týkají – 2.16.0-dev.15, P18)
       const sel = new Set(this.prepSel), jobs = new Set(this.prepSelJobs);
-      const out = [];
-      for (const e of this.prepView) {
-        for (const r of (e.type === 'series' ? e.rows : [e.row])) {
-          for (const j of r.jobs || []) if (sel.has(r.id) || jobs.has(j.draft)) out.push(j);
-        }
-      }
+      const out = [], seen = new Set();
+      const add = (r) => {
+        if (seen.has(r.id)) return;
+        seen.add(r.id);
+        for (const j of r.jobs || []) if (sel.has(r.id) || jobs.has(j.draft)) out.push(j);
+      };
+      for (const e of this.prepView) for (const r of (e.type === 'series' ? e.rows : [e.row])) add(r);
+      for (const r of (this.prep.items || [])) if (sel.has(r.id) || (r.jobs || []).some(j => jobs.has(j.draft))) add(r);
       return out;
     },
     prepSelJobIds() { return this.prepSelJobRows.map(j => j.draft); },
+    // hodnoty pro lištu výběru (P8): u vybraných zdrojů film a verze, k tomu jednotlivě vybrané úlohy
+    prepSelVals() {
+      const sel = new Set(this.prepSel), jobs = new Set(this.prepSelJobs), out = [];
+      for (const r of (this.prep.items || [])) {
+        if (sel.has(r.id)) out.push(...this.prepFilmJobs(r.jobs || []));
+        for (const j of r.jobs || []) if (jobs.has(j.draft) && !(sel.has(r.id) && j.variant !== 'extra')) out.push(j);
+      }
+      return this.prepScopeVals(out);
+    },
     prepSelAny() { return this.prepSel.length > 0 || this.prepSelJobs.length > 0; },
+    dupDeleteCount() {
+      // kolik úloh smaže „Smazat duplicity“ (v každé skupině zůstane jedna)
+      const n = (gs) => (gs || []).reduce((a, g) => a + Math.max(0, (g || []).length - 1), 0);
+      return n(this.dupModal.exact) + (this.dupModal.includeDiff ? n(this.dupModal.diff) : 0);
+    },
+    prepSelReviewable() {
+      // vybrané úlohy Zkontrolovat, které jde poslat „Přesto do fronty“ (R13) – bez vážných důvodů (bez presetu…)
+      return this.prepSelJobRows.filter(j => j.k === 'review' && !(j.reasons || []).some(r => PREP_HARD_REVIEW.includes(r.code))).map(j => j.draft);
+    },
     // Editor: na kterých záložkách se úloha liší od presetu nebo je co zkontrolovat
     edTabFlags() {
       const out = {};
@@ -950,7 +1006,7 @@ createApp({
     edDtsGutW() { const n = this.edDtsLanes.reduce((m, p) => Math.max(m, p.lane + 1), 0); return (0.9 + Math.max(0, n - 1) * 1.15 + 1.6) + 'em'; },
     edVideoShort() {
       const t = this.ed.task || {};
-      return ((t.VideoEncoder && t.VideoEncoder.DisplayName) || '') + ' · ' + (this.edIsCq ? (this.edQuality.name + ' ' + t.Quality) : (t.VideoBitrate + ' kb/s'));
+      return this.edVideoRateText();
     },
     // Souhrn: zvuk jako štítky „ces · DTS-HD MA 7.1 → passthru“ (sloučené jádro se nepočítá)
     edSumAudio() {
@@ -1086,6 +1142,18 @@ createApp({
     },
     edIsCq() { return Number(this.ed.task?.VideoEncodeRateType ?? 2) === 2; },
     edQuality() { return (this.edEncInfo && this.edEncInfo.quality) || { name: 'RF', min: 0, max: 51, step: 1 }; },
+    // kodér bez nastavení kvality (bezztrátové FFV1, ProRes podle profilu…) – posuvník RF 0–51 by byl nesmyslný
+    edSrtCharsets() {
+      return [{ v: 'UTF-8', l: 'UTF-8' }, { v: 'CP1250', l: this.t('ed_srt_cs_1250') }, { v: 'ISO-8859-2', l: 'ISO-8859-2' },
+        { v: 'CP1252', l: this.t('ed_srt_cs_1252') }, { v: 'ISO-8859-1', l: 'ISO-8859-1' }, { v: 'CP1251', l: this.t('ed_srt_cs_1251') },
+        { v: 'UTF-16', l: 'UTF-16' }];
+    },
+    edHasQuality() { return !this.edEncInfo || Boolean(this.edEncInfo.quality); },
+    // posuvník kvality jako v HandBrake: doprava vyšší kvalita = nižší číslo RF / CQ (2.16.0-dev.15, GUI-2.1.5a)
+    edRfSlider: {
+      get() { const q = this.edQuality; return Number(q.min) + Number(q.max) - Number((this.ed.task || {}).Quality || 0); },
+      set(v) { const q = this.edQuality; if (this.ed.task) this.ed.task.Quality = Math.round((Number(q.min) + Number(q.max) - Number(v)) * 100) / 100; }
+    },
     // posuvník RF / CQ po 0,5 jako v HandBrake (kodéry s jemnějším krokem, x264 / x265 0,1); číslo se dá zapsat přesněji
     edRfSliderStep() { const s = Number(this.edQuality.step) || 1; return s < 0.5 ? 0.5 : s; },
     prepRfOptions() { const out = []; for (let q = 14; q <= 28; q += 0.5) out.push(q); return out; },
@@ -1114,6 +1182,8 @@ createApp({
       return PREP_LANG_CODES.filter(c => !have.has(c));
     },
     edIsVariant() { return Boolean(this.ed.m && this.ed.m.variant && this.ed.m.variant !== 'main'); },
+    // titul disku (další verze filmu, bonus, díl) – Odebrat ho odškrtne trvale, Vrátit výchozí je zvlášť (R7)
+    edIsTitleVariant() { return Boolean(this.ed.m && ['cut', 'extra', 'episode'].includes(this.ed.m.variant)); },
     edChecksErr() { return (this.ed.checks || []).filter(c => c.level === 'error'); },
     edChecksOther() { return (this.ed.checks || []).filter(c => c.level !== 'error'); },
     edPresetGroups() {
@@ -1196,6 +1266,12 @@ createApp({
       if (this.activeTab === 'history' && this.selectedHistoryIds.length) return 'history';
       if (this.activeTab === 'prep' && this.prepSelAny) return 'prep';
       return '';
+    },
+    prepSelHidden() {
+      // vybrané zdroje, které filtr STAV nebo hledání schovává (P18) – lišta je ukáže („+ 2 skryté“), jdou zrušit
+      if (this.activeTab !== 'prep') return [];
+      const vis = new Set(this.prepViewIds);
+      return this.prepSel.filter(i => !vis.has(i));
     },
     selDockCountText() {
       if (this.selDockTab === 'queue') return this.t('bulk_selected_lbl') + ' ' + this.selectedIds.length;
@@ -1351,17 +1427,42 @@ createApp({
       if (this.anyToolNeedsUpdate) return { level: 'upd', cls: 'bg-violet-950 border-violet-500 text-violet-200', text: this.t('mon_tools_update') };
       return { level: 'ok', cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('mon_tools_ok') };
     },
+    monStorageOk() {
+      // Úložiště Manageru v pořádku: Inputs i Outputs připojené a Outputs bez nedostatku místa (P28)
+      const m = this.state?.storage_mounts;
+      return Boolean(m) && Boolean(m.inputs_ok) && m.outputs_ok !== false && !this.state.output_storage?.is_low_space;
+    },
     monToolsOpen() {
       if (this.monToolsUserToggled !== null) return this.monToolsUserToggled;
-      const storageBad = Boolean(this.state?.storage_mounts) && (!this.state.storage_mounts.inputs_ok || Boolean(this.state.output_storage?.is_low_space));
+      const storageBad = Boolean(this.state?.storage_mounts) && !this.monStorageOk;
       return this.monToolsSummary.level === 'err' || storageBad;
     },
     secNetExpanded() {
       if (this.secNetUserToggled !== null) return this.secNetUserToggled;
       return Boolean(this.secInfo?.proxy_hint);
     },
+    // Ruční přesouvání ve Frontě (2.16.0-dev.15, P2): i s filtrem „Čeká“ (právě čekající úlohy chce člověk řadit);
+    // s hledáním a dalšími filtry, když je vidět souvislý úsek fronty. Manager přesune jen poslané úlohy mezi jejich
+    // místa (/api/v2/jobs/reorder), skryté úlohy zůstanou, kde jsou.
+    // Síť a přístup (Nastavení → Zabezpečení) má vlastní Uložit: rozepsané změny hlídat (2.16.0-dev.15, P27)
+    secNetDirty() {
+      // proti hodnotám, které se do formuláře naposledy načetly (před prvním otevřením sekce nic rozepsaného není)
+      if (!this.stateLoaded || !this.secNetBase) return false;
+      return this._secNetNorm(this.secNet || {}) !== this.secNetBase;
+    },
+    dragBlockReason() {
+      if (this.activeTab !== 'queue') return 'tab';
+      if (!['ALL', 'WAITING'].includes(this.filterStatus)) return 'status';
+      if (!this.hasPanelFilterCriteria) return '';
+      const all = (this.state.queue || []).filter(j => !RUNNING_STATES.includes(j.status) && j.status !== 'WAITING_DISK'
+        && (this.filterStatus !== 'WAITING' || j.status === 'WAITING'));
+      const vis = new Set(this.otherJobs.map(j => j.id));
+      if (vis.size < 2) return 'few';
+      const pos = all.map((j, i) => (vis.has(j.id) ? i : -1)).filter(i => i >= 0);
+      return pos.length && pos[pos.length - 1] - pos[0] + 1 === pos.length ? '' : 'gaps';
+    },
     canDragReorder() {
-      return this.activeTab === 'queue' && !this.hasActiveFilters;
+      return this.dragBlockReason === '';
     },
     // Pořadí workerů v Monitoringu i na záložce Workery: pracující -> volné -> offline, pak podle jména
     sortedWorkersForDisplay() {
@@ -1444,7 +1545,10 @@ createApp({
     // Zpracování videa: 'recommended' (výchozí úklidy navíc) / 'handbrake' (výstup přesně jako desktopový HandBrake) / 'custom'
     videoProfile() {
       const s = this.state.settings || {};
-      const same = (p) => Object.keys(p).every(k => (k === 'burn_in_subs' ? (s[k] || 'respect') : k === 'dts_hd_mode' ? (s[k] || 'keep_both') : k === 'ineffective_action' ? (s[k] || 'none') : Boolean(s[k])) === p[k]);
+      // odstranění prokládání se nastavuje v Nastavení → Příprava: profil ho při volbě nastaví, ale jeho přepnutí
+      // v Přípravě profil na „Vlastní“ nemění (2.16.0-dev.15, GUI-3.3.1 – přepínače v této sekci se nezměnily)
+      const same = (p) => Object.keys(p).filter(k => k !== 'prep_interlace_auto')
+        .every(k => (k === 'burn_in_subs' ? (s[k] || 'respect') : k === 'dts_hd_mode' ? (s[k] || 'keep_both') : k === 'ineffective_action' ? (s[k] || 'none') : Boolean(s[k])) === p[k]);
       if (same(this.videoProfileValues('handbrake')) && !s.smart_premux) return 'handbrake';
       if (same(this.videoProfileValues('recommended'))) return 'recommended';
       return 'custom';
@@ -1462,17 +1566,18 @@ createApp({
     },
     managerEngineBadge() {
       const me = this.state.storage_mounts?.manager_engine;
-      if (!me) return { cls: 'bg-slate-800 border-slate-700 text-slate-300', text: 'Manager Engine: ...', tooltip: 'Loading...' };
+      // 2.16.0-dev.15 (P29): texty z překladů (dřív anglicky napevno i v češtině)
+      if (!me) return { cls: 'bg-slate-800 border-slate-700 text-slate-300', text: this.t('mon_engine_loading'), tooltip: '' };
       const allCentral = me.hbcli_central && me.ffprobe_central && me.sevenzip_central;
       const tip = [
-        'Tools used directly by Manager (/data/binaries/linux):',
-        `• HandBrakeCLI (v${me.hbcli_version}): Title scanning (--scan) for .ISO & BDMV`,
-        `• FFprobe (v${me.ffprobe_version}): Async resolution & duration detection`,
-        `• 7-Zip (v${me.sevenzip_version}): Parsing .MPLS playlists & .M2TS sizes inside .ISO`
+        this.t('mon_engine_tip_head'),
+        this.t('mon_engine_tip_hb', me.hbcli_version || '?'),
+        this.t('mon_engine_tip_ffprobe', me.ffprobe_version || '?'),
+        this.t('mon_engine_tip_7z', me.sevenzip_version || '?')
       ].join('\n');
-      if (me.all_ok && allCentral) return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: 'Manager Engine: HBCLI + FFprobe + 7-Zip OK ✓', tooltip: tip };
-      if (me.all_ok) return { cls: 'bg-teal-950 border-teal-700 text-teal-200', text: 'Manager Engine: Active (System fallback)', tooltip: tip };
-      return { cls: 'bg-rose-950 border-rose-600 text-rose-200 hb-sync-pulse', text: '! Manager Engine: Missing Tool', tooltip: tip };
+      if (me.all_ok && allCentral) return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('mon_engine_ok'), tooltip: tip };
+      if (me.all_ok) return { cls: 'bg-teal-950 border-teal-700 text-teal-200', text: this.t('mon_engine_fallback'), tooltip: tip };
+      return { cls: 'bg-rose-950 border-rose-600 text-rose-200 hb-sync-pulse', text: this.t('mon_engine_missing'), tooltip: tip };
     },
     headerBubbleUniformWidthPx() {
       const cpuSrc = this.workerCpuSourcePref();
@@ -2233,9 +2338,7 @@ createApp({
       if (n !== nv) this.addWorkerModal.workerName = n;
     },
     canDragReorder(val) {
-      if (this.sortableInstance) {
-        this.sortableInstance.option('disabled', !val);
-      }
+      if (QUEUE_SORT.s) QUEUE_SORT.s.option('disabled', !val);
     },
     // náhledy v editoru (2.16.0-dev.7): jiný titul → jiné snímky; „Po převodu“ se při změně rozměrů složí znovu
     'ed.task.Title'(nv, ov) {
@@ -2436,6 +2539,16 @@ createApp({
     },
     async triggerClusterUpdate() {
       if (this.isUpdatingFromGitHub) return;
+      // aktualizace Manageru restartuje celý cluster: dvojí potvrzení (2.16.0-dev.15, GUI-3.3.4 – dřív na jedno kliknutí)
+      if (this.requireTwoClickConfirm && !this.confirmingMgrUpdate) {
+        this.confirmingMgrUpdate = true;
+        this.toast(this.t('toast_mgr_update_confirm'), 'info');
+        clearTimeout(this._mgrUpdTimer);
+        this._mgrUpdTimer = setTimeout(() => { this.confirmingMgrUpdate = false; }, 5000);
+        return;
+      }
+      this.confirmingMgrUpdate = false;
+      clearTimeout(this._mgrUpdTimer);
       this.isUpdatingFromGitHub = true;
       this.otaClientStart = Date.now();
       this.otaNow = Date.now();
@@ -2607,6 +2720,7 @@ createApp({
         if (v !== this.filterVersion) return false;
       }
       const q = (this.searchQuery || '').toLowerCase().trim();
+      if (/^#\d+$/.test(q)) return String(j.id) === q.slice(1);     // „#123“ = přesně úloha 123 (P1)
       if (q) {
         const v = this.extractJobWorkerVersion(j);
         const m1 = j.original_filename && j.original_filename.toLowerCase().includes(q);
@@ -2668,7 +2782,6 @@ createApp({
       const ae = document.activeElement;
       const isEditable = ae && (['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) || ae.isContentEditable);
       if (ev.key === 'Escape') {
-        if (this.folderBrowser?.open) { ev.preventDefault(); this.folderBrowser.open = false; return; }
         if (this.ed?.save?.open) { ev.preventDefault(); this.ed.save.open = false; return; }
         if (this.ed?.open) { ev.preventDefault(); this.edClose(); return; }
         if (this.pp?.open) { ev.preventDefault(); this.pp.open = false; return; }
@@ -4485,6 +4598,7 @@ createApp({
       if (d) {
         this.prep.engine = { ...this.prep.engine, parallel: d.parallel };
         if (this.state.settings) this.state.settings.prep_scan_parallel = d.parallel;   // Nastavení → Nové úlohy
+        this._settingsSnapMerge({ prep_scan_parallel: d.parallel });
       }
     },
     prepToggleAll(on) {
@@ -4492,6 +4606,22 @@ createApp({
       const ids = this.prepViewIds;
       const vis = new Set(ids);
       this.prepSel = on ? [...new Set([...this.prepSel, ...ids])] : this.prepSel.filter(i => !vis.has(i));
+      if (!on) this.prepDropJobsOf(ids);
+    },
+    prepDropJobsOf(sourceIds) {
+      // zrušený výběr zdroje zruší i jednotlivě vybrané úlohy toho zdroje (2.16.0-dev.15, Gemini R6 – dřív zůstaly)
+      const ids = new Set(sourceIds || []);
+      const drop = new Set();
+      for (const r of (this.prep.items || [])) if (ids.has(r.id)) for (const j of r.jobs || []) drop.add(j.draft);
+      if (drop.size) this.prepSelJobs = this.prepSelJobs.filter(d => !drop.has(d));
+    },
+    prepRowCheck(row, ev) {
+      if (ev && ev.target && !ev.target.checked) this.prepDropJobsOf([row.id]);
+    },
+    selDockClearHidden() {
+      const hid = new Set(this.prepSelHidden);
+      this.prepSel = this.prepSel.filter(i => !hid.has(i));
+      this.prepDropJobsOf([...hid]);
     },
     prepNorm(s) {
       return String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
@@ -4525,8 +4655,10 @@ createApp({
       this.prepLoadDetail(row.id);
     },
     async prepLoadDetail(id) {
-      if (this._prepDetailBusy) return;
-      this._prepDetailBusy = true;
+      // jen jeden dotaz na tentýž zdroj; jiný zdroj se načte vždy (2.16.0-dev.15, GUI-2.3.3a – po rychlém přepnutí
+      // detailů zůstal druhý natrvalo na „Načítá se…“)
+      if (this._prepDetailBusy === id) return;
+      this._prepDetailBusy = id;
       try {
         const r = await this.apiFetch('/api/v2/prep/sources/' + encodeURIComponent(id), { cache: 'no-store' });
         const d = await r.json().catch(() => ({}));
@@ -4536,7 +4668,7 @@ createApp({
           this.prepTlInitVers();
         } else if (!this.prepDetail.src) this.prepDetail.error = this.t('toast_prep_failed');
       } finally {
-        this._prepDetailBusy = false;
+        if (this._prepDetailBusy === id) this._prepDetailBusy = null;
       }
     },
     prepFmtSize(b) {
@@ -4611,6 +4743,12 @@ createApp({
     prepMain(row) {
       return row?.info?.main || null;
     },
+    prepIs4k(row) {
+      // verze 1080p má smysl jen u 4K zdroje (2.16.0-dev.15, P9 – dřív tlačítko i u 1080p a SD, úloha se pak přeskočila)
+      const m = this.prepMain(row) || {};
+      return String(m.res || '').toUpperCase() === '4K' || Number(m.height || 0) > 1100 || Number(m.width || 0) > 2600;
+    },
+    prepSelAny4k() { return (this.prep.items || []).some(r => this.prepSel.includes(r.id) && this.prepIs4k(r)); },
     prepMainSub(row) {
       const m = this.prepMain(row);
       if (!m) return '';
@@ -4860,7 +4998,7 @@ createApp({
     },
     prepReasonText(r) {
       const c = (r && r.code) || '';
-      if (c === 'no_lang') return this.t('prep_why_no_lang', this.prepLangFull(r.lang || 'ces'));
+      if (c === 'no_lang') return this.t(r.others ? 'prep_why_no_lang_others' : 'prep_why_no_lang', this.prepLangFull(r.lang || 'ces'));
       if (c === 'verify_preset') return this.t('prep_why_verify_preset', r.year || '');
       if (c === 'failed') return this.t('prep_why_failed', r.job || '?');
       if (c === 'prefill_failed') return this.t('prep_why_prefill_failed');
@@ -4872,17 +5010,22 @@ createApp({
       // řádky pod stavem: důvody ke kontrole, chyba načtení, poznámky (upraveno ručně, převedeno dříve, úlohy)
       const st = row.state || {};
       const out = [];
-      if (st.k === 'review') for (const r of st.reasons || []) out.push({ k: 'r' + r.code, text: this.prepReasonText(r), cls: 'text-amber-300' });
+      if (st.k === 'review' && !(this.prepAllJobs(row).length > 1)) for (const r of st.reasons || []) out.push({ k: 'r' + r.code, text: this.prepReasonText(r), cls: 'text-amber-300' });
+      if (st.k === 'review' && this.prepAllJobs(row).length > 1) {
+        // u zdroje s víc úlohami jen důvody celého zdroje (víc verzí filmu, díly…); důvody úloh jsou u úloh ve stromu
+        for (const r of st.reasons || []) if (['cuts', 'episodes', 'bonus_disc', 'no_titles', 'prefill_failed'].includes(r.code)) out.push({ k: 'r' + r.code, text: this.prepReasonText(r), cls: 'text-amber-300' });
+      }
       if (st.k === 'error') out.push({ k: 'err', text: this.prepErrText(row), cls: 'text-rose-300' });
       if (st.k === 'missing') out.push({ k: 'miss', text: this.t('prep_state_missing_sub') + (row.missing_since ? ' (' + this.prepFmtDate(row.missing_since) + ')' : ''), cls: 'text-slate-400' });
-      if (st.k === 'queued' && (st.queued_ids || []).length) out.push({ k: 'q', text: this.t('prep_state_jobs', (st.queued_ids || []).map(i => '#' + i).join(', ')), cls: 'text-slate-400' });
+      const multi = this.prepAllJobs(row).length > 1;
+      if (st.k === 'queued' && (st.queued_ids || []).length && !multi) out.push({ k: 'q', text: this.t('prep_state_jobs', (st.queued_ids || []).map(i => '#' + i).join(', ')), cls: 'text-slate-400' });
       if (st.k === 'done') out.push({ k: 'd', text: this.t('prep_state_done_sub', this.prepFmtDate(st.done_at), st.done_job || '?'), cls: 'text-slate-400' });
       if (st.done_before && st.k !== 'done') out.push({ k: 'db', text: this.t('prep_state_done_before', this.prepFmtDate(st.done_at)), cls: 'text-emerald-300/80' });
       if (st.manual && ['ready', 'review'].includes(st.k)) out.push({ k: 'man', text: this.t('prep_state_manual'), cls: 'text-sky-300/80' });
       if (st.prefill) out.push({ k: 'pf', text: this.t('prep_state_prefill'), cls: 'text-slate-400' });
       // tituly disku (2.16.0-dev.5): sken zaškrtnutého titulu, rozpracované úlohy navíc u zdroje ve frontě, bonusy
       if (st.titles) out.push({ k: 'tl', text: this.t('prep_state_titles'), cls: 'text-slate-400' });
-      if (st.k === 'queued' && st.drafts_left) out.push({ k: 'dl', text: this.t('prep_state_drafts_left', st.drafts_left), cls: 'text-amber-300/90' });
+      if (st.k === 'queued' && st.drafts_left && !multi) out.push({ k: 'dl', text: this.t('prep_state_drafts_left', st.drafts_left), cls: 'text-amber-300/90' });
       const ts = row.tsum || {};
       if (ts.bonus_of) out.push({ k: 'bo', text: this.t('prep_state_bonus_of', this.prepFilmNameById(ts.bonus_of)), cls: 'text-violet-300' });
       else if (ts.extras_on) out.push({ k: 'bx', text: this.t('prep_state_extras', ts.extras_on), cls: 'text-violet-300' });
@@ -4897,7 +5040,7 @@ createApp({
       if (ser) return ser.year ? `${ser.show} (${ser.year})` : ser.show;
       const f = row.film || {};
       const t = f.title || row.name || '';
-      if (f.ep_label) return t + ' ' + f.ep_label;
+      if (f.ep_label) return t + ' ' + f.ep_label + (f.ep_title ? ' · ' + f.ep_title : '');     // díl se jménem (P15)
       return (f.year ? `${t} (${f.year})` : t) + (f.extra ? ' · ' + this.t('prep_bonus') : '');
     },
     prepFilmSub(row) {
@@ -4975,12 +5118,12 @@ createApp({
     // Strom Nových úloh (2.16.0-dev.13, bod 8.45): třídy buňky Film – díl seriálu jako větev pod hlavičkou série
     // (poslední díl └), rozbalený zdroj s víc úlohami vede čáru dolů k úlohám
     prepTreeCls(e, ri, row) {
-      const open = (row.jobs || []).length > 1 && this.prepJobsOpen(row) && this.prepState(row).k !== 'queued';
+      const open = this.prepAllJobs(row).length > 1 && this.prepJobsOpen(row);
       if (e.type !== 'series') return open ? 'hb-tree-open' : '';
-      return ['hb-tree-cell', ri === e.rows.length - 1 ? 'is-last' : ''];
+      return ['hb-tree-cell', ri === e.rows.length - 1 ? 'is-last' : '', open ? 'hb-tree-open2' : ''];
     },
     prepTreeJobCls(e, ri, ji, row) {
-      const last = ji === (row.jobs || []).length - 1;
+      const last = ji === this.prepAllJobs(row).length - 1;
       if (e.type !== 'series') return ['hb-tree-cell', last ? 'is-last' : ''];
       // úlohy dílu seriálu: druhá úroveň; čára série vede dál, pokud pod dílem jsou další díly
       return ['hb-tree-cell', 'hb-tree-l2', last ? 'is-last' : '', ri < e.rows.length - 1 ? 'hb-tree-through' : ''];
@@ -4989,7 +5132,8 @@ createApp({
     // a u zdroje s víc úlohami jen „Prokládaný“ jako dřív
     prepDeintChip(row, j) {
       const m = this.prepMain(row) || {};
-      const inter = Boolean(m.interlaced || (j && j.interlaced));
+      // úloha zná svůj titul (2.16.0-dev.15, Gemini R10): progresivní bonus nebo díl nezdědí prokládání hlavního titulu
+      const inter = j && j.interlaced != null ? Boolean(j.interlaced) : Boolean(m.interlaced || (j && j.interlaced));
       if (j && j.deint) {
         const f = { decomb: 'Decomb', yadif: 'Yadif', bwdif: 'Bwdif' }[j.deint] || j.deint;
         return { label: this.t('prep_deint_on'), cls: 'hb-chip-sky', tip: this.t('prep_deint_on_tip', f) };
@@ -5076,14 +5220,37 @@ createApp({
       this.prepConfirmRow = 0;
       this.prepRemoveIds([row.id]);
     },
-    prepGoQueue(row) {
-      // Ve frontě: na Frontu a vyhledat úlohu (číslo úlohy)
-      const id = (((row || {}).state || {}).queued_ids || [])[0];
+    prepGoQueue(row, jobId) {
+      // Ve frontě (2.16.0-dev.15, P1): na Frontu, posunout na úlohu a krátce ji zvýraznit – bez filtru (dřív hledání
+      // „#ID“, které nic nenašlo a vypnulo přetahování)
+      const id = Number(jobId || (((row || {}).state || {}).queued_ids || [])[0] || 0);
       this.switchTab('queue');
-      if (id) {
-        this.searchQuery = '#' + id;
-        this.toast(this.t('toast_prep_job_in_queue', id), 'info');
+      if (id) this.queueReveal(id);
+    },
+    queueReveal(id) {
+      const q = this.state.queue || [];
+      const job = q.find(j => Number(j.id) === Number(id));
+      if (!job) { this.toast(this.t('toast_prep_job_gone', id), 'info'); return; }
+      if (!this.filteredQueue.some(j => j.id === job.id)) {
+        // filtr by úlohu schoval – zrušit ho (jinak není kam posunout)
+        this.searchQuery = '';
+        this.filterStatus = 'ALL';
+        ['filterPreset', 'filterWorker', 'filterVersion', 'filterRes', 'filterPremux', 'filterEncDev'].forEach(k => { this[k] = ''; });
+        this.filterNetFallback = false;
+        this.filterIneffective = false;
       }
+      const i = this.otherJobs.findIndex(j => j.id === job.id);
+      if (i >= 0 && this.enablePagination && this.perPage < 10000) this.queuePage = Math.floor(i / this.perPage) + 1;
+      const go = (n) => this.$nextTick(() => {
+        const el = document.querySelector(`[data-id="${job.id}"], [data-act-job="${job.id}"]`);
+        if (!el) { if (n > 0) setTimeout(() => go(n - 1), 150); return; }
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        el.classList.remove('hb-flash');
+        void el.offsetWidth;
+        el.classList.add('hb-flash');
+        setTimeout(() => el.classList.remove('hb-flash'), 2600);
+      });
+      go(8);
     },
     prepAgain(row) { this.edOpenDraft(row, { isNew: true }); },
     prepDetailGoQueue(src) { this.prepDetail.open = false; this.prepGoQueue(src); },
@@ -5097,13 +5264,38 @@ createApp({
     prepJobsOpen(row) {
       // víc úloh pod filmem: rozbalené, u filmu s mnoha bonusy (víc než 4 úlohy) sbalené – jde rozbalit ▸
       const v = this.prepOpenJobs[row.id];
-      return v === undefined ? (row.jobs || []).length <= 4 : v !== false;
+      return v === undefined ? this.prepAllJobs(row).length <= 4 : v !== false;
+    },
+    prepAllJobs(row) { return (row && this.prepJobsMap[row.id]) || []; },
+    prepOne(row) { const a = this.prepAllJobs(row); return a.length === 1 ? a[0] : null; },
+    prepSentState(j) {
+      // stav odeslané úlohy ve stromu: Ve frontě #12, Převádí se #12, Převedeno 14. 12., Chyba #12
+      if (j.k === 'running') return { label: this.t('prep_job_st_running', j.job), cls: 'bg-sky-900/60 border-sky-400/80 text-sky-100 hb-sync-pulse' };
+      if (j.k === 'done') return { label: j.done_at ? this.t('prep_job_st_done_at', this.prepFmtDate(j.done_at)) : this.t('prep_state_done'), cls: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200' };
+      if (j.k === 'failed') return { label: this.t('prep_job_st_failed', j.job), cls: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
+      return { label: this.t('prep_job_st_queued', j.job), cls: 'bg-sky-950/60 border-sky-600/70 text-sky-200' };
+    },
+    prepAnyJobState(j) { return j.kind === 'sent' ? this.prepSentState(j) : this.prepJobState(j); },
+    prepRowSummary(row) {
+      // souhrn zdroje s víc úlohami (N8): „Ve frontě 3 · Zkontrolovat 1 · Připraveno 1 · Převedeno 1“
+      const all = this.prepAllJobs(row);
+      if (all.length < 2) return [];
+      const c = {};
+      for (const j of all) {
+        const k = j.kind === 'sent' ? (j.k === 'running' ? 'queued' : j.k) : j.k;
+        c[k] = (c[k] || 0) + 1;
+      }
+      const cls = { queued: 'bg-sky-950/60 border-sky-600/70 text-sky-200', review: 'bg-amber-950/60 border-amber-500/80 text-amber-200',
+        ready: 'bg-slate-900 border-slate-400 text-slate-100', done: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200',
+        failed: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
+      return ['queued', 'review', 'ready', 'done', 'failed'].filter(k => c[k]).map(k => ({ k, n: c[k], label: this.t('prep_sum_' + k, c[k]), cls: cls[k] }));
     },
     prepToggleSeries(g) { this.prepOpenSeries = { ...this.prepOpenSeries, [g.key]: !this.prepOpenSeries[g.key] }; },
     prepSeriesSel(g) { return g.rows.length > 0 && g.rows.every(r => this.prepSel.includes(r.id)); },
     prepSeriesToggleSel(g, on) {
       const ids = g.rows.map(r => r.id);
       this.prepSel = on ? [...new Set([...this.prepSel, ...ids])] : this.prepSel.filter(i => !ids.includes(i));
+      if (!on) this.prepDropJobsOf(ids);
     },
     prepSeriesSummary(g) {
       const c = {};
@@ -5118,9 +5310,40 @@ createApp({
       return keys.size === 1 ? [...keys][0] : '';
     },
     async prepSeriesSetPreset(g, key, whole) {
-      if (!key) return;
-      const d = await this.prepPost('/api/v2/prep/series', { show: g.show, season: whole ? null : g.season, preset_key: key });
-      if (d) this.toast(this.t(whole ? 'toast_prep_series_show' : 'toast_prep_series_season', d.applied || 0), 'success');
+      // prázdná volba (2.16.0-dev.15, R11) = zrušit preset série: zapamatovaný preset pryč, díly s výchozím presetem
+      const d = await this.prepPost('/api/v2/prep/series', { show: g.show, season: whole ? null : g.season, preset_key: key || '' });
+      if (d) this.toast(key ? this.t(whole ? 'toast_prep_series_show' : 'toast_prep_series_season', d.applied || 0) : this.t('toast_prep_series_cleared', d.applied || 0), 'success');
+      this.prepFetch(true);
+    },
+    // Potvrdit sérii (2.16.0-dev.15, R4): chybějící jazyk je u celé série v pořádku – jedno potvrzení, platí i pro díly
+    // načtené později. Díl, kterému chybí jazyk, který ostatní díly mají, zůstane Zkontrolovat.
+    prepSeriesMissLang(rows) {
+      for (const r of rows || []) {
+        for (const j of r.jobs || []) {
+          if (j.k !== 'review') continue;
+          const x = (j.reasons || []).find(z => z.code === 'no_lang' && !z.others);
+          if (x) return x.lang || 'ces';
+        }
+      }
+      return '';
+    },
+    prepSeriesOfRow(row) {
+      // seriál na disku: řádek zdroje je celá série (údaje z výběru titulů)
+      const ser = row && row.tsum && row.tsum.series;
+      return ser ? { show: ser.show, season: ser.season, rows: [row] } : null;
+    },
+    async prepSeriesConfirm(g, lang) {
+      if (!g || !lang) return;
+      const key = 'sc:' + g.show + '|' + g.season;
+      if (this.prepConfirm !== key) {
+        this.prepConfirm = key;
+        clearTimeout(this._prepConfirmTimer);
+        this._prepConfirmTimer = setTimeout(() => { if (this.prepConfirm === key) this.prepConfirm = ''; }, 4000);
+        return;
+      }
+      this.prepConfirm = '';
+      const d = await this.prepPost('/api/v2/prep/series/confirm', { show: g.show, season: g.season == null ? null : g.season, lang });
+      if (d) this.toast(this.t('toast_prep_series_confirmed', this.prepLangFull(lang)), 'success');
       this.prepFetch(true);
     },
     async prepBulk(action, value, scope) {
@@ -5131,14 +5354,21 @@ createApp({
       const ids = scope ? scope.ids : this.prepSel;
       const drafts = scope ? scope.drafts : this.prepSelJobIds;
       if ((onJobs ? !drafts.length : !ids.length) || this.prepBulkBusy) return;
+      // Preset a RF u vybraného zdroje (2.16.0-dev.15, P11): film a jeho verze – bonusy jen když jsou vybrané samy
+      // (Manager to u zdrojů hlídá; dřív web rozbalil zdroj do všech úloh včetně bonusů)
+      const filmsOnly = ['preset', 'rf'].includes(action);
+      const kept = filmsOnly ? this.prepBonusesKept(ids, scope ? [] : this.prepSelJobs) : 0;
       this.prepBulkBusy = action;
       try {
-        const body = onJobs ? { action, draft_ids: drafts.slice(), value: value == null ? null : value }
-          : { action, ids: ids.slice(), value: value == null ? null : value };
+        let body;
+        if (filmsOnly) body = { action, ids: ids.slice(), draft_ids: (scope ? [] : this.prepSelJobs).slice(), value: value == null ? null : value };
+        else if (onJobs) body = { action, draft_ids: drafts.slice(), value: value == null ? null : value };
+        else body = { action, ids: ids.slice(), value: value == null ? null : value };
         const d = await this.prepPost('/api/v2/prep/bulk', body);
         if (d) {
           const sk = (d.skipped || []).length;
-          this.toast(this.t('toast_prep_bulk_' + action, d.done || 0) + (sk ? ' ' + this.t('toast_prep_bulk_skipped', sk) : ''), sk && !d.done ? 'warn' : 'success');
+          this.toast(this.t('toast_prep_bulk_' + action, d.done || 0) + (sk ? ' ' + this.t('toast_prep_bulk_skipped', sk) : '')
+            + (kept ? ' ' + this.t('toast_prep_bulk_extras_kept', kept) : ''), sk && !d.done ? 'warn' : 'success');
         }
       } finally {
         this.prepBulkBusy = '';
@@ -5161,7 +5391,47 @@ createApp({
         this.prepFetch(true);
       }
     },
+    prepBonusesKept(ids, jobIds) {
+      // bonusy vybraných zdrojů, které hromadný Preset / RF nezmění (nejsou vybrané samy) – počet do hlášení
+      const sel = new Set(ids || []), jobs = new Set(jobIds || []);
+      let n = 0;
+      for (const r of (this.prep.items || [])) {
+        if (!sel.has(r.id)) continue;
+        for (const j of r.jobs || []) if (j.variant === 'extra' && !jobs.has(j.draft)) n++;
+      }
+      return n;
+    },
     prepQueueRow(row) { this.prepQueueDrafts((row.jobs || []).filter(j => j.k === 'ready').map(j => j.draft)); },
+    // Do fronty z lišty výběru (2.16.0-dev.15, R13): úlohy Zkontrolovat se dřív tiše přeskočily – teď se nabídne
+    // „Jen připravené“ nebo „Přesto do fronty“ (mírné důvody, např. chybí čeština; bez presetu nikdy)
+    prepQueueSel() {
+      const rows = this.prepSelJobRows;
+      const ready = rows.filter(j => j.k === 'ready').map(j => j.draft);
+      const rev = rows.filter(j => j.k === 'review' && !(j.reasons || []).some(r => PREP_HARD_REVIEW.includes(r.code)));
+      if (!rev.length) { this.prepQueueDrafts(ready); return; }
+      const why = [...new Set(rev.flatMap(j => (j.reasons || []).map(r => this.prepReasonText(r))))].slice(0, 3).join(', ');
+      this.prepQueueAsk = { ready, review: rev.map(j => j.draft), why };
+    },
+    async prepQueueAskGo(force) {
+      const a = this.prepQueueAsk;
+      this.prepQueueAsk = null;
+      if (!a) return;
+      if (!force) { this.prepQueueDrafts(a.ready); return; }
+      const order = this.prepSelJobRows.map(j => j.draft).filter(d => a.ready.includes(d) || a.review.includes(d));
+      if (!order.length || this.prepBulkBusy) return;
+      this.prepBulkBusy = 'queue';
+      try {
+        const d = await this.prepPost('/api/v2/prep/bulk', { action: 'queue', draft_ids: order, value: 'force' });
+        if (d) {
+          const sk = (d.skipped || []).length;
+          this.toast(this.t('toast_prep_queued_n', d.done || 0) + (sk ? ' ' + this.t('toast_prep_queue_skipped', sk) : ''), (sk && !d.done) ? 'warn' : 'success');
+          this.fetchState?.(true);
+        }
+      } finally {
+        this.prepBulkBusy = '';
+        this.prepFetch(true);
+      }
+    },
     prepSelClear() { this.prepSel = []; this.prepSelJobs = []; },
     prepIntroDone() {
       // úvod Nových úloh už nezobrazovat (paměť prohlížeče); nápověda zůstane pod ikonou ?
@@ -5232,18 +5502,44 @@ createApp({
       });
     },
     prepBulkPreset(ev, scope) {
+      // 2.16.0-dev.15 (P8): výběr zůstane ukazovat zvolený preset (hodnota se po uložení vykreslí z úloh)
       const v = ev && ev.target ? ev.target.value : '';
-      if (ev && ev.target) ev.target.value = '';
       if (v) this.prepBulk('preset', v, scope);
     },
     prepBulkRf(ev, scope) {
       const v = ev && ev.target ? ev.target.value : '';
-      if (ev && ev.target) ev.target.value = '';
       if (v !== '') this.prepBulk('rf', Number(v), scope);
+    },
+    // Současný preset a RF úloh (P8): stejné u všech → hodnota, různé → „*“ (ukáže „různé“), žádné → ""
+    prepScopeVals(jobs) {
+      const ps = [...new Set((jobs || []).map(j => j.preset_key || ''))];
+      const rfs = [...new Set((jobs || []).map(j => (j.rf == null ? '' : String(Number(j.rf)))))];
+      return { preset: ps.length === 1 ? ps[0] : (ps.length ? '*' : ''), rf: rfs.length === 1 ? rfs[0] : (rfs.length ? '*' : '') };
+    },
+    prepFilmJobs(jobs) {
+      // na co jde Preset / RF zdroje: film a jeho verze (bonusy jen vybrané samy – P11); zdroj jen s bonusy = všechny
+      const f = (jobs || []).filter(j => j.variant !== 'extra');
+      return f.length ? f : (jobs || []);
+    },
+    prepDetailVals(src) { return this.prepScopeVals(this.prepFilmJobs((src && src.jobs) || [])); },
+    prepRfList(cur) {
+      // RF po 0,5 a k tomu současná hodnota, když mezi nimi není (např. 19.3 z presetu)
+      const out = this.prepRfOptions.slice();
+      const c = Number(cur);
+      if (cur !== '' && cur !== '*' && Number.isFinite(c) && !out.includes(c)) { out.push(c); out.sort((a, b) => a - b); }
+      return out;
     },
     // Detail zdroje (2.16.0-dev.13, bod 8.45): stejné akce jako lišta výběru – na tento zdroj a všechny jeho úlohy
     prepDetailScope(src) { return { ids: src ? [src.id] : [], drafts: ((src && src.jobs) || []).map(j => j.draft) }; },
-    prepDetailQueue(src) { this.prepQueueDrafts(((src && src.jobs) || []).filter(j => j.k === 'ready').map(j => j.draft)); },
+    // Do fronty u zdroje, který čeká na rozhodnutí o titulech disku (víc verzí filmu, díly, bonusový disk): Manager by
+    // všechny úlohy přeskočil – tlačítko zašedne s vysvětlením (2.16.0-dev.15, REV-R7)
+    prepSrcBlocked(src) {
+      return ((src && src.state && src.state.reasons) || []).some(r => ['cuts', 'episodes', 'bonus_disc'].includes(r.code));
+    },
+    prepDetailQueue(src) {
+      if (this.prepSrcBlocked(src)) { this.toast(this.t('prep_queue_blocked_tip'), 'warn'); return; }
+      this.prepQueueDrafts(((src && src.jobs) || []).filter(j => j.k === 'ready').map(j => j.draft));
+    },
     prepDetailRemove(src) {
       if (!src) return;
       if (this.prepConfirmRow !== src.id) { this.prepRemoveOne(src); return; }
@@ -5299,9 +5595,11 @@ createApp({
       this.prepNamingPreviewLoad();
     },
     async prepNamingPreviewLoad() {
+      const st = this.state.settings || {};
       const d = await this.prepPost('/api/v2/prep/naming_preview', { naming: this.prepNaming,
-        folder_tpl: (this.state.settings && this.state.settings.prep_folder_tpl) || '' });
+        folder_tpl: st.prep_folder_tpl || '', episode_tpl: st.prep_episode_tpl || '', series_year: Boolean(st.prep_series_year) });
       this.prepNamingPreview = (d && d.items) || [];
+      this.prepEpisodePreview = (d && d.episodes) || [];
     },
     async setPrepFolder(key, val) {
       // složka filmu a šablona jejího názvu (2.16.0-dev.6) – náhled názvů ukáže i složku
@@ -5404,11 +5702,14 @@ createApp({
         this.prepDetail.busy = false;
       }
     },
-    prepTlToggle(tt) {
+    prepTlToggle(tt, ev = null) {
       const src = this.prepDetail.src;
       if (!src) return;
       const on = !tt.on;
-      // odškrtnutí úlohy s ručními úpravami chce druhé kliknutí (Manager vrátí „confirm“) – zaškrtávátko zůstane, jak bylo
+      // odškrtnutí úlohy s ručními úpravami chce druhé kliknutí (Manager vrátí „confirm“) – zaškrtávátko zůstane, jak bylo.
+      // Prohlížeč ho ale přepnul sám a Vue ho při nezměněném stavu nevrátí → vrátit hned (2.16.0-dev.15, GUI-2.3.2b);
+      // po úspěchu ho přepne nový stav ze serveru
+      if (ev && ev.target) ev.target.checked = Boolean(tt.on);
       this.prepTlPost('/api/v2/prep/titles/' + src.id, { key: tt.key, on }, 'on:' + tt.key).then(d => {
         if (!d && this.prepDetail.src) this.prepDetail.src = { ...this.prepDetail.src };
       });
@@ -5417,6 +5718,14 @@ createApp({
       const src = this.prepDetail.src;
       if (!src) return;
       this.prepTlPost('/api/v2/prep/titles/' + src.id, { key: tt.key, ...body }, 'set:' + tt.key);
+    },
+    prepTlPa(tt, pa, ev = null) {
+      // Přehrát vše: celek / po scénách – přepínač se vrátí na uložený stav, dokud Manager změnu nepřijme
+      // (u ruční úpravy chce druhé kliknutí; 2.16.0-dev.15, GUI-2.3.2a)
+      if (ev && ev.target) {
+        document.getElementsByName(ev.target.name).forEach(el => { el.checked = (el.value === (tt.pa === 'scenes' ? 'scenes' : 'whole')); });
+      }
+      this.prepTlSet(tt, { pa });
     },
     prepTlVersionsSave() {
       const src = this.prepDetail.src;
@@ -5474,6 +5783,12 @@ createApp({
     edApply(m, keepTask = false) {
       if (!m || !m.item) return;
       const ed = this.ed;
+      // název úlohy a titulky ze souboru: přepočet je dřív nevracel (2.16.0-dev.15, GUI-2.1.3) – kdyby chyběly, ponechat
+      const prevM = ed.m;
+      if (prevM && prevM !== m && prevM.mode === m.mode && String(prevM.id) === String(m.id)) {
+        if (!(m.job && m.job.name) && prevM.job) m.job = { ...prevM.job, ...(m.job || {}), name: (prevM.job || {}).name };
+        if (m.srt_files === undefined && prevM.srt_files !== undefined) m.srt_files = prevM.srt_files;
+      }
       ed.m = m;
       if (!keepTask) {
         ed.task = JSON.parse(JSON.stringify(m.item.Task || {}));
@@ -5483,14 +5798,14 @@ createApp({
       ed.dtsMode = ((m.item.HBCluster || {}).dts_hd_mode) || m.dts_setting || 'keep_both';
       if (!keepTask) ed.addonsSet = { ...((m.addons_set) || {}) };      // ruční volby doplňků HB Clusteru (2.16.0-dev.14)
       if ((m.mode === 'job' || m.mode === 'copy') && m.token) ed.token = m.token;
-      if (m.mode === 'copy' && Array.isArray(m.checks)) ed.checks = m.checks;      // kontroly přijdou s každým přepočtem
+      if (['copy', 'job'].includes(m.mode) && Array.isArray(m.checks)) ed.checks = m.checks;      // kontroly přijdou s každým přepočtem
       const enc = ed.task && ed.task.VideoEncoder && ed.task.VideoEncoder.ShortName;
       if (enc) this.edLoadEnc(enc);
     },
     edReset(mode, id) {
       clearTimeout(this.ed.timer);
       clearInterval(this._edKeepTimer);
-      Object.assign(this.ed, { open: true, mode, id, token: '', loading: true, busy: false, error: '', m: null, task: null,
+      Object.assign(this.ed, { sess: (this.ed.sess || 0) + 1, open: true, mode, id, token: '', loading: true, busy: false, error: '', m: null, task: null,
         outName: '', presetKey: '', dtsMode: '', addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '',
         checks: [], lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false,
         save: { open: false, name: '', desc: '', replace: false, busy: false },
@@ -5563,15 +5878,8 @@ createApp({
       clearTimeout(this.ed.timer);
       this.ed.timer = setTimeout(() => this.edSend(), kind === 'name' ? 600 : 350);
     },
-    async edSend() {
-      const ed = this.ed;
-      if (!ed.open || !ed.task) return;
-      if (ed.inflight) { ed.pending = true; return; }
-      ed.inflight = true;
-      ed.pending = false;
-      const seq = ed.seq;
+    _edUpdateReq(ed) {
       const body = { task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, addons: ed.addonsSet || {}, changed: ed.changed };
-      ed.changed = '';
       let url;
       if (ed.mode === 'job' || ed.mode === 'copy') {
         url = `/api/v2/jobs/${ed.id}/${ed.mode === 'copy' ? 'copy' : 'edit'}/update`;
@@ -5579,9 +5887,26 @@ createApp({
       } else {
         url = `/api/v2/prep/draft/${ed.id}/update`;
       }
-      const res = await this.edPost(url, body);
+      return { url, body };
+    },
+    async edSend() {
+      const ed = this.ed;
+      if (!ed.open || !ed.task) return false;
+      if (ed.inflight) { ed.pending = true; return false; }
+      ed.inflight = true;
+      ed.pending = false;
+      const seq = ed.seq;
+      const sess = ed.sess;
+      const { url, body } = this._edUpdateReq(ed);
+      ed.changed = '';
+      const p = this.edPost(url, body);
+      ed._sendP = p;
+      ed._sendSeq = seq;
+      const res = await p;
+      // mezitím zavřeno a otevřena jiná úloha: odpověď patří starému oknu (nepřepsat nové)
+      if (ed.sess !== sess) return res.ok;
       ed.inflight = false;
-      if (!ed.open) return;
+      if (!ed.open) return res.ok;
       if (!res.ok) {
         if (res.d.error === 'lock_lost') ed.lockLost = true;
         else this.toast(this.edErrText(res.d.error || res.d.detail), 'error');
@@ -5590,18 +5915,25 @@ createApp({
         this.edApply(res.d, ed.seq !== seq);
         if (ed.mode === 'draft' && res.d.out_name !== undefined) this.edFetchChecks();
       }
-      if (ed.pending || ed.seq !== seq) this.edSend();
+      if (ed.pending || ed.seq !== seq) return this.edSend();
+      return res.ok;
     },
     async edFlush() {
-      // před odesláním / uložením: počkat na rozeslané změny
+      // před odesláním / uložením: počkat na rozeslané změny; false = poslední změnu se nepodařilo uložit
+      // (2.16.0-dev.15, AUD-5.1: dřív se brala jako uložená a do fronty šla úloha bez ní)
       clearTimeout(this.ed.timer);
       for (let i = 0; i < 60 && this.ed.inflight; i++) await new Promise(r => setTimeout(r, 100));
       if (this.ed.seq !== this._edSentSeq) {
-        const seq = this.ed.seq;
-        await this.edSend();
+        const ok = await this.edSend();
         for (let i = 0; i < 60 && this.ed.inflight; i++) await new Promise(r => setTimeout(r, 100));
-        this._edSentSeq = seq;
+        return Boolean(ok) && this.ed.seq === this._edSentSeq;
       }
+      return true;
+    },
+    edDirtyUnsent() {
+      // rozpracovaná úloha s neodeslanou změnou (zavření stránky → dotaz prohlížeče)
+      const ed = this.ed;
+      return Boolean(ed && ed.open && ed.mode === 'draft' && ed.task && (ed.inflight || ed.seq !== this._edSentSeq));
     },
     async edRebuild(presetKey, title) {
       // jiný preset nebo titul: Manager úlohu sestaví znovu jako HandBrake GUI (stopy podle presetu)
@@ -5611,7 +5943,8 @@ createApp({
       ed.busy = true;
       let res;
       if (ed.mode === 'job' || ed.mode === 'copy') {
-        res = await this.edPost(`/api/v2/jobs/${ed.id}/${ed.mode === 'copy' ? 'copy' : 'edit'}/update`, { token: ed.token, preset_key: presetKey, rebuild: true });
+        // ručně přepsaný název výstupu se po změně presetu nepřepíše (2.16.0-dev.15, AUD-4.6)
+        res = await this.edPost(`/api/v2/jobs/${ed.id}/${ed.mode === 'copy' ? 'copy' : 'edit'}/update`, { token: ed.token, preset_key: presetKey, rebuild: true, out_name: ed.outName });
         if (res.ok) ed.rebuiltItem = res.d.item;
       } else {
         const body = { rebuild: true };
@@ -5648,7 +5981,7 @@ createApp({
       if (ed.saving || !ed.m) return;
       const force = ed.confirm === (next ? 'queue_next' : 'queue');
       ed.saving = true;
-      await this.edFlush();
+      if (!(await this.edFlush())) { ed.saving = false; return; }
       const srcId = ((ed.m || {}).source || {}).id;
       const res = await this.edPost(`/api/v2/prep/draft/${ed.id}/queue`, { force }, 60000);
       ed.saving = false;
@@ -5669,7 +6002,8 @@ createApp({
         if (!ed.checks.some(c => c.level === 'error')) {
           ed.confirm = next ? 'queue_next' : 'queue';
           clearTimeout(this._edConfirmTimer);
-          this._edConfirmTimer = setTimeout(() => { if (this.ed.confirm === 'queue') this.ed.confirm = ''; }, 8000);
+          // potvrzení vyprší u obou tlačítek – dřív jen u „Do fronty“, „Do fronty a další“ zůstalo odjištěné (2.16.0-dev.15)
+          this._edConfirmTimer = setTimeout(() => { if (['queue', 'queue_next'].includes(this.ed.confirm)) this.ed.confirm = ''; }, 8000);
         }
         return;
       }
@@ -5729,8 +6063,17 @@ createApp({
     async edSaveJob() {
       const ed = this.ed;
       if (ed.saving || ed.lockLost || !ed.m) return;
-      ed.saving = true;
       await this.edFlush();
+      // varování kontrol (stejný název ve frontě / v Outputs, bez zvuku) projdou až na druhé kliknutí – jako Do fronty
+      // (2.16.0-dev.15, GUI-2.1.6: u úpravy čekající úlohy se kontroly dřív vůbec nepočítaly)
+      if ((ed.checks || []).some(c => c.level === 'warn') && ed.confirm !== 'save') {
+        ed.confirm = 'save';
+        clearTimeout(this._edConfirmTimer);
+        this._edConfirmTimer = setTimeout(() => { if (this.ed.confirm === 'save') this.ed.confirm = ''; }, 8000);
+        return;
+      }
+      ed.confirm = '';
+      ed.saving = true;
       const res = await this.edPost(`/api/v2/jobs/${ed.id}/edit/save`, {
         token: ed.token, task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, preset_key: ed.presetKey, rebuilt_item: ed.rebuiltItem,
         addons: ed.addonsSet || {}
@@ -5751,17 +6094,33 @@ createApp({
       clearTimeout(ed.timer);
       clearInterval(this._edKeepTimer);
       if ((ed.mode === 'job' || ed.mode === 'copy') && ed.token) this.edPost(`/api/v2/jobs/${ed.id}/${ed.mode === 'copy' ? 'copy' : 'edit'}/close`, { token: ed.token });
-      else if (ed.mode === 'draft' && !done && ed.id) this.edFinishDraft(ed.id, Boolean(ed.task && ed.seq !== this._edSentSeq && !ed.inflight));
+      else if (ed.mode === 'draft' && !done && ed.id) {
+        // zavření během ukládání (2.16.0-dev.15, AUD-5.1): poslední změnu dopsat i po zavření okna
+        const unsent = Boolean(ed.task && (ed.inflight || ed.seq !== this._edSentSeq));
+        this.edFinishDraft(ed.id, unsent ? {
+          req: this._edUpdateReq(ed), seq: ed.seq, wait: ed.inflight ? ed._sendP : null, waitSeq: ed.inflight ? ed._sendSeq : -1
+        } : null);
+      }
       ed.open = false;
       ed.save.open = false;
       clearTimeout(this._edFrTimer);
       clearTimeout(this._edBigTimer);
       if (ed.mode === 'draft') setTimeout(() => this.prepFetch(true), 400);
     },
-    async edFinishDraft(id, send) {
+    async edFinishDraft(id, last) {
       // zavření editoru rozpracované úlohy: nejdřív odeslat poslední úpravy, pak ji označit jako zkontrolovanou
-      // (Zkontrolovat → Připraveno; bez presetu zůstává Zkontrolovat) – 2.16.0-dev.4
-      if (send) await this.edSend();
+      // (Zkontrolovat → Připraveno; bez presetu zůstává Zkontrolovat) – 2.16.0-dev.4. Poslední úprava se posílá
+      // ze stavu v okamžiku zavření (okno už je zavřené) – až doběhne odesílání předchozí (2.16.0-dev.15, AUD-5.1).
+      if (last) {
+        let done = false;
+        if (last.wait) {
+          try { const r = await last.wait; done = Boolean(r && r.ok) && last.waitSeq === last.seq; } catch (e) { done = false; }
+        }
+        if (!done) {
+          const res = await this.edPost(last.req.url, last.req.body);
+          if (!res.ok) this.toast(this.edErrText(res.d.error || res.d.detail), 'error');
+        }
+      }
       await this.edPost(`/api/v2/prep/draft/${id}/reviewed`, {});
       this.prepFetch(true);
     },
@@ -5784,8 +6143,24 @@ createApp({
         return;
       }
       clearTimeout(this.ed.timer);
-      await this.edPost(`/api/v2/prep/draft/${this.ed.id}/delete`, {});
+      const res = await this.edPost(`/api/v2/prep/draft/${this.ed.id}/delete`, {});
+      if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
       this.ed.open = false;
+      this.prepFetch(true);
+    },
+    async edResetDraft() {
+      // Vrátit výchozí (2.16.0-dev.15, R7): úloha znovu z výchozího presetu a pravidel stop, titul zůstane (dvojí kliknutí)
+      if (this.ed.confirm !== 'reset') {
+        this.ed.confirm = 'reset';
+        clearTimeout(this._edConfirmTimer);
+        this._edConfirmTimer = setTimeout(() => { if (this.ed.confirm === 'reset') this.ed.confirm = ''; }, 4000);
+        return;
+      }
+      clearTimeout(this.ed.timer);
+      const res = await this.edPost(`/api/v2/prep/draft/${this.ed.id}/reset`, {});
+      if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
+      this.ed.open = false;
+      this.toast(this.t('toast_ed_reset'), 'info');
       this.prepFetch(true);
     },
     // ---------------------------------------------------------------- náhledy (2.16.0-dev.7)
@@ -6064,23 +6439,35 @@ createApp({
       this.edChanged('');
     },
     edInterlaceFix() {
-      // doporučení: prokládaný zdroj → Decomb s výchozí detekcí prokládání (jako HandBrake)
+      // doporučení: prokládaný zdroj → filtr podle Nastavení → Příprava (výchozí Bwdif, předvolba a detekce prokládání
+      // Výchozí – 2.16.0-dev.15; dřív pevně Decomb)
       const t = this.ed.task;
-      t.DeinterlaceFilter = 2;
-      t.DeinterlacePreset = { DisplayName: 'Default', ShortName: 'default' };
-      if (!t.CombDetect) t.CombDetect = 2;
+      const c = this.deintCfg();
+      t.DeinterlaceFilter = { yadif: 1, decomb: 2, bwdif: 3 }[c.filter] || 3;
+      const po = this.deintPresetOpts(c.filter).find(o => o.k === c.preset) || { k: 'default' };
+      t.DeinterlacePreset = { DisplayName: po.k === 'default' ? 'Default' : po.label, ShortName: po.k };
+      t.CustomDeinterlaceSettings = '';
+      t.CombDetect = { off: 0, default: 2, permissive: 3, fast: 4 }[c.comb] ?? 2;
       this.edChanged('');
     },
     // --- video
-    edSetVideoEncoder(id) {
+    async edSetVideoEncoder(id) {
       const t = this.ed.task;
       t.VideoEncoder = { ShortName: id };
       t.VideoPreset = null;
       t.VideoTunes = [];
       t.VideoProfile = { ShortName: 'auto' };
       t.VideoLevel = { ShortName: 'auto' };
-      this.edLoadEnc(id);
-      this.edChanged('');
+      // předvolba kodéru jako v HandBrake GUI: medium / balanced, jinak prostřední z nabídky (2.16.0-dev.15, GUI-2.1.5c –
+      // dřív zůstala prázdná)
+      await this.edLoadEnc(id);
+      for (let i = 0; i < 50 && (this.edEnc[id] || {}).loading; i++) await new Promise(r => setTimeout(r, 100));
+      const ps = ((this.edEnc[id] || {}).presets) || [];
+      if (this.ed.task === t && !t.VideoPreset && ps.length) {
+        const def = ps.includes('medium') ? 'medium' : (ps.includes('balanced') ? 'balanced' : ps[Math.floor((ps.length - 1) / 2)]);
+        t.VideoPreset = { ShortName: def };
+      }
+      if (this.ed.task === t) this.edChanged('');
     },
     edVideoTune() { const v = (this.ed.task.VideoTunes || [])[0]; return (v && v.ShortName) || 'none'; },
     edSetVideoTune(v) { this.ed.task.VideoTunes = (v && v !== 'none') ? [{ ShortName: v }] : []; this.edChanged(''); },
@@ -6221,10 +6608,37 @@ createApp({
         SampleRate: 0, EncoderRateType: 0, Quality: null, Gain: 0, DRC: 0 });
       this.edChanged('');
     },
-    edTrackRemove(list, i) { list.splice(i, 1); this.edChanged(''); },
+    edTrackRemove(list, i) {
+      // zvuk: se sloučenou DTS-HD MA zmizí i její skryté jádro (2.16.0-dev.15, AUD-5.2 – dřív ve výsledku zůstalo)
+      const audio = Boolean(this.ed.task && list === this.ed.task.AudioTracks);
+      const rm = [i];
+      if (audio && this.ed.dtsMode === 'merge') {
+        const p = ((this.ed.m?.dts?.pairs) || []).find(q => q.full === i && q.index !== i);
+        if (p) rm.push(p.index);
+      }
+      rm.sort((x, y) => y - x).forEach(k => list.splice(k, 1));
+      if (audio) {
+        const d = this.ed.m && this.ed.m.dts;
+        if (d && Array.isArray(d.pairs)) d.pairs = d.pairs.filter(q => !rm.includes(q.index) && !(q.full != null && rm.includes(q.full)));
+        const left = [...Array(list.length + rm.length).keys()].filter(k => !rm.includes(k));
+        this.edRemapDts(left);
+      }
+      this.edChanged('');
+    },
     edTrackMove(list, i, d) {
       let j = i + d;
       const audio = Boolean(this.ed.task && list === this.ed.task.AudioTracks);
+      // zvuk: šipky posouvají viditelné řádky, sloučené jádro DTS jde se svou DTS-HD MA (2.16.0-dev.15, AUD-5.2 –
+      // dřív se jádro od dvojice odtrhlo); stejně jako přetažení (edTrkApplyOrder)
+      if (audio && this.ed.dtsMode === 'merge') {
+        const vis = [...list.keys()].filter(k => !this.edAudioHidden(k));
+        const a = vis.indexOf(i);
+        const b = a + d;
+        if (a < 0 || b < 0 || b >= vis.length) return;
+        [vis[a], vis[b]] = [vis[b], vis[a]];
+        this.edTrkApplyOrder('audio', vis);
+        return;
+      }
       // zvuk: sloučené jádro DTS (skrytý řádek) se přeskočí
       if (audio) while (j >= 0 && j < list.length && this.edAudioHidden(j)) j += d;
       if (j < 0 || j >= list.length) return;
@@ -6347,6 +6761,31 @@ createApp({
     },
     // 2.16.0-dev.5: DTS-HD MA a jeho jádro jako jeden řádek „DTS-HD MA + Core“ (Rozdělit / Sloučit platí pro celou úlohu)
     edDtsFullOf(i) { return ((this.ed.m?.dts?.pairs) || []).find(p => p.full === i) || null; },
+    edVideoRateText() {
+      // kodér · RF 20 / 8000 kb/s; průměrný datový tok bez čísla → „chybí datový tok“ (2.16.0-dev.15, GUI-2.1.5b – dřív „undefined kb/s“)
+      const t = this.ed.task || {};
+      const enc = (t.VideoEncoder && t.VideoEncoder.DisplayName) || '';
+      let rate;
+      if (this.edIsCq) rate = this.edHasQuality ? (this.edQuality.name + ' ' + t.Quality) : '';
+      else rate = Number(t.VideoBitrate) > 0 ? (t.VideoBitrate + ' kb/s') : this.t('ed_vid_no_bitrate');
+      return [enc, rate].filter(Boolean).join(' · ');
+    },
+    edModNames(keys) {
+      return [...new Set((keys || []).map(k => this.t('ed_mod_' + k) !== 'ed_mod_' + k ? this.t('ed_mod_' + k) : k))].join(', ');
+    },
+    presetChipTip(job) {
+      // „(Modified)“: co je proti presetu upravené (2.16.0-dev.15, R8); úloha z HandBrake GUI podrobnosti nemá
+      const mod = (job && job.preset_mod) || [];
+      if (mod.length) return this.t('q_preset_mod_tip', job.preset_name, this.edModNames(mod));
+      return (job && job.preset_name) || '';
+    },
+    edAudioCanMove(i, d) {
+      // šipka jen tam, kde je kam posunout (skryté sloučené jádro DTS se nepočítá) – 2.16.0-dev.15, GUI-2.2.1b
+      const list = (this.ed.task && this.ed.task.AudioTracks) || [];
+      let j = i + d;
+      while (j >= 0 && j < list.length && this.edAudioHidden(j)) j += d;
+      return j >= 0 && j < list.length;
+    },
     edAudioHidden(i) { const p = this.edDtsPairOf(i); return Boolean(p && p.full != null && this.ed.dtsMode === 'merge'); },
     edAudioNo(i) {
       // pořadí stopy ve výsledku – sloučené jádro DTS se nepočítá
@@ -6404,7 +6843,8 @@ createApp({
       const f = ((this.ed.m && this.ed.m.srt_files) || []).find(x => x.path === path);
       if (!f) return;
       const list = this.ed.task.SubtitleTracks || (this.ed.task.SubtitleTracks = []);
-      list.push({ IsSrtSubtitle: true, SrtPath: f.path, SrtLangCode: f.lang || 'und', SrtCharCode: 'UTF-8', SrtOffset: 0, Forced: false, Burned: false, Default: false, SourceTrack: {} });
+      // kódování podle odhadu Manageru (české titulky bývají ve Windows-1250) – v řádku stopy jde změnit (2.16.0-dev.15, GUI-2.2.2a)
+      list.push({ IsSrtSubtitle: true, SrtPath: f.path, SrtLangCode: f.lang || 'und', SrtCharCode: f.charset || 'UTF-8', SrtOffset: 0, Forced: false, Burned: false, Default: false, SourceTrack: {} });
       this.ed.srtSel = '';
       this.edChanged('');
     },
@@ -6536,6 +6976,7 @@ createApp({
       if (d) {
         this.presets.def = d.default_preset || 'auto';
         if (this.state.settings) this.state.settings.prep_default_preset = this.presets.def;   // Nastavení → Nové úlohy
+        this._settingsSnapMerge({ prep_default_preset: this.presets.def });
       }
     },
     async ppSetInterlace(on) {
@@ -6543,7 +6984,38 @@ createApp({
       if (d) {
         this.presets.interlaceAuto = Boolean(d.interlace_auto);
         if (this.state.settings) this.state.settings.prep_interlace_auto = this.presets.interlaceAuto;   // profil v Nastavení
+        this._settingsSnapMerge({ prep_interlace_auto: this.presets.interlaceAuto });
       }
+    },
+    // Filtr pro prokládaný zdroj (Nastavení → Příprava, 2.16.0-dev.15): ukládá se hned jako přepínač nad ním
+    deintCfg() {
+      const s = this.state.settings || {};
+      return { filter: s.prep_deint_filter || 'bwdif', preset: s.prep_deint_preset || 'default', comb: s.prep_comb_detect || 'default' };
+    },
+    deintPresetOpts(filter) {
+      const lab = { default: this.t('ed_default'), bob: 'Bob', 'skip-spatial': this.t('set_deint_skip_spatial'), eedi2: 'EEDI2', eedi2bob: 'EEDI2 Bob' };
+      const keys = { bwdif: ['default', 'bob'], yadif: ['default', 'skip-spatial', 'bob'], decomb: ['default', 'bob', 'eedi2', 'eedi2bob'] }[filter] || ['default'];
+      return keys.map(k => ({ k, label: lab[k] || k }));
+    },
+    deintName(filter) { return { bwdif: 'Bwdif', yadif: 'Yadif', decomb: 'Decomb' }[filter] || 'Bwdif'; },
+    async ppSetDeint(field, value) {
+      const body = { [field]: String(value || '') };
+      const d = await this.prepPost('/api/v2/prep/settings', body);
+      if (d && d.deint && this.state.settings) {
+        const vals = { prep_deint_filter: d.deint.filter, prep_deint_preset: d.deint.preset, prep_comb_detect: d.deint.comb };
+        Object.assign(this.state.settings, vals);
+        this._settingsSnapMerge(vals);
+      }
+    },
+    _settingsSnapMerge(vals) {
+      // hodnota uložená hned (mimo tlačítko Uložit): zapsat i do snímku Nastavení, ať ji „Zahodit“ nevrátí
+      // (2.16.0-dev.15, GUI-3.2.3)
+      if (!this.settingsSnapshot) return;
+      try {
+        const snap = JSON.parse(this.settingsSnapshot) || {};
+        Object.assign(snap, vals || {});
+        this.settingsSnapshot = JSON.stringify(snap);
+      } catch (e) { /* snímek nečitelný – nic */ }
     },
     ppKindLabel(p) { return this.t(p.kind === 'hbc' ? 'pp_kind_hbc' : (p.kind === 'user' ? 'pp_kind_user' : 'pp_kind_hb')); },
     ppQualityText(p) {
@@ -6588,6 +7060,11 @@ createApp({
       }
       this.closeMoreActions();
       const prevTab = this.activeTab;
+      // odchod z Nastavení s neuloženými změnami: lišta Uložit / Zahodit je jen v Nastavení – připomenout (2.16.0-dev.15, P27)
+      if (prevTab === 'settings' && t !== 'settings') {
+        if (this.settingsDirty) this.toast(this.t('toast_settings_unsaved_left'), 'warn');
+        else if (this.secNetDirty) this.toast(this.t('toast_sec_net_unsaved'), 'warn');
+      }
       if (prevTab === 'queue' && !['queue', 'search', 'history'].includes(t) && !preserveSearch && !this.hasPanelFilterCriteria) {
         this.queueFiltersExpanded = false;
       }
@@ -6691,7 +7168,6 @@ createApp({
     },
     onPopState(ev) {
       // Gesto / tlačítko Zpět na mobilu i desktopu: nejdřív zavřít otevřené okno/nabídku, pak vrátit předchozí záložku nebo sekci Nastavení.
-      if (this.folderBrowser?.open) { this.folderBrowser.open = false; return; }
       if (this.ed?.open) { this.edClose(); return; }
       if (this.pp?.open) { this.pp.open = false; return; }
       if (this.prepPicker?.open) { this.prepPicker.open = false; return; }
@@ -6729,10 +7205,13 @@ createApp({
       const r = await this.apiFetch('/api/auth/status', { cache: 'no-store' });
       if (r.ok) { const d = await r.json().catch(() => ({})); this.secHasSession = !!d.session; }
     },
-    securityOpen() {
-      if (!this.stateLoaded) return;   // počkat na první fetchState(), aby se secNet/secDevices/secPk nevyplnily prázdnými výchozími hodnotami
-      const s = this.secInfo;
-      this.secNet = {
+    _secNetNorm(n) {
+      const split = (txt) => String(txt || '').split(/[\s,;]+/).map(x => x.trim()).filter(Boolean).join(',');
+      return JSON.stringify([!!n.home_bypass, split(n.networksText), !!n.behind_proxy, split(n.proxiesText), !!n.trust_cf_header, !!n.public_stats]);
+    },
+    _secNetFromInfo() {
+      const s = this.secInfo || {};
+      return {
         home_bypass: !!s.home_bypass,
         networksText: (s.home_networks || []).join('\n'),
         behind_proxy: !!s.behind_proxy,
@@ -6740,6 +7219,15 @@ createApp({
         trust_cf_header: !!s.trust_cf_header,
         public_stats: s.public_stats !== false
       };
+    },
+    securityOpen(force = false) {
+      if (!this.stateLoaded) return;   // počkat na první fetchState(), aby se secNet/secDevices/secPk nevyplnily prázdnými výchozími hodnotami
+      const s = this.secInfo;
+      // Rozepsané a neuložené „Síť a přístup“ se při návratu do sekce nepřepíší (2.16.0-dev.15, P27)
+      if (force || !this.secNetDirty) {
+        this.secNet = this._secNetFromInfo();
+        this.secNetBase = this._secNetNorm(this.secNet);
+      }
       this.secForm = { ...this.secForm, new1: '', new2: '', cur: '', disablePw: '' };
       this.securityRefreshSession();
       if (s.enabled) { this.securityLoadDevices(); this.secPasskeysLoad(); }
@@ -6856,6 +7344,15 @@ createApp({
       const r = await this.apiFetch('/api/v2/security/passkeys/' + encodeURIComponent(p.id), { method: 'DELETE' });
       if (r.ok) { this.toast(this.t('toast_sec_pk_removed')); this.secPasskeysLoad(); }
     },
+    secUseProxyIp() {
+      // „Použít {IP}“: adresu přidat do seznamu proxy, ostatní ponechat (2.16.0-dev.15, P27 – dřív seznam přepsala)
+      const ip = String(this.secInfo.peer_ip || '').trim();
+      this.secNet.behind_proxy = true;
+      if (!ip) return;
+      const list = String(this.secNet.proxiesText || '').split(/[\s,;]+/).map(x => x.trim()).filter(Boolean);
+      if (!list.includes(ip)) list.push(ip);
+      this.secNet.proxiesText = list.join('\n');
+    },
     secToggleProxy() {
       // zapnutí „Používám reverse proxy“: prázdné pole předvyplnit adresou proxy, kterou Manager právě vidí
       this.secNet.behind_proxy = !this.secNet.behind_proxy;
@@ -6902,7 +7399,7 @@ createApp({
       this.secForm.busy = false;
       if (!r.ok) { this.toast(this._secErrMsg(d), 'error'); return; }
       this._secApply(d);
-      this.securityOpen();
+      this.securityOpen(true);
       this.toast(this.t('toast_sec_saved'));
     },
     async securityLoadDevices() {
@@ -6945,7 +7442,11 @@ createApp({
       const toChangelog = (sec === 'changelog');
       if (toChangelog) sec = 'about';
       if (!this.state) this.state = {};
+      const prevSec = this.state.settingsSection;
       this.state.settingsSection = SETTINGS_SECTIONS.includes(sec) ? sec : 'general';
+      if (prevSec === 'security' && this.state.settingsSection !== 'security' && this.secNetDirty) {
+        this.toast(this.t('toast_sec_net_unsaved'), 'warn');
+      }
       if (this.isMobileSettings && this.mobileSetList) {
         this.mobileSetList = false;
         if (!toChangelog) window.scrollTo({ top: 0 });
@@ -7127,7 +7628,7 @@ createApp({
     },
     isSettingsEditLocked() {
       if (this.settingsDirty || this.isSavingSettings) return true;
-      if (this.showOnboardingModal || this.addWorkerModal?.open || this.folderBrowser?.open || this.smbModal?.open) return true;
+      if (this.showOnboardingModal || this.addWorkerModal?.open || this.smbModal?.open) return true;
       const ae = typeof document !== 'undefined' ? document.activeElement : null;
       if (this.activeTab === 'settings' && ae && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return true;
       return false;
@@ -7457,18 +7958,21 @@ createApp({
       this.selectedIds = visibleList.map(j => j.id);
     },
     initSortable() {
-      if (this.sortableInstance) {
-        this.sortableInstance.destroy();
-        this.sortableInstance = null;
+      if (QUEUE_SORT.s) {
+        try { QUEUE_SORT.s.destroy(); } catch (e) { /* nic */ }
+        QUEUE_SORT.s = null;
       }
       const el = this.$refs.sortableContainer;
       if (!el || typeof Sortable === 'undefined') return;
-      this.sortableInstance = new Sortable(el, {
+      let next = null;
+      QUEUE_SORT.s = new Sortable(el, {
         handle: '.drag-handle', animation: 150, ghostClass: 'sortable-ghost', dragClass: 'sortable-drag',
         disabled: !this.canDragReorder,
-        onStart: () => { this.isDragging = true; },
+        onStart: (evt) => { this.isDragging = true; next = evt.item.nextSibling; },
         onEnd: async (evt) => {
           this.isDragging = false;
+          // P2: Sortable jen přesunul uzel – vrátit ho zpět (pořadí vykreslí Vue z dat), jinak se Vue a DOM rozejdou
+          try { el.insertBefore(evt.item, next); } catch (e) { /* nic */ }
           if (!this.canDragReorder || evt.oldIndex === evt.newIndex) return;
           const sub = [...this.paginatedOtherJobs];
           const [mv] = sub.splice(evt.oldIndex, 1);
@@ -7492,15 +7996,32 @@ createApp({
       if (r.ok) {
         const d = await r.json();
         if (!d.exact_groups.length && !d.diff_groups.length) { this.toast(this.t('toast_no_dups')); return; }
-        this.dupModal.exact = d.exact_groups; this.dupModal.diff = d.diff_groups; this.dupModal.includeDiff = false; this.dupModal.open = true; this.pushModalHistory();
+        this.dupModal.exact = d.exact_groups; this.dupModal.diff = d.diff_groups; this.dupModal.includeDiff = false; this.dupModal.armed = ''; this.dupModal.open = true; this.pushModalHistory();
       }
     },
     async resolveDuplicates(act) {
+      // 2.16.0-dev.15 (P26): nevratné smazání duplicit na dvě kliknutí, s počtem a hlášením (dřív na jedno kliknutí bez
+      // hlášení, i když nebylo co smazat)
+      if (act === 'delete' && !this.dupDeleteCount) return;
+      if (this.requireTwoClickConfirm && this.dupModal.armed !== act) {
+        this.dupModal.armed = act;
+        clearTimeout(this._dupArmTimer);
+        this._dupArmTimer = setTimeout(() => { this.dupModal.armed = ''; }, 4000);
+        return;
+      }
+      this.dupModal.armed = '';
       const r = await this.apiFetch('/api/v2/jobs/duplicates/resolve', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: act, keep_mode: this.dupModal.keepMode, include_diff: this.dupModal.includeDiff })
       });
-      if (r.ok) { this.dupModal.open = false; this.fetchState(true); }
+      if (r && r.ok) {
+        const d = await r.json().catch(() => ({}));
+        this.toast(act === 'delete' ? this.t('toast_dup_deleted', d.deleted || 0) : this.t('toast_dup_renamed', d.renamed || 0), 'success');
+        this.dupModal.open = false;
+        this.fetchState(true);
+      } else {
+        this.toast(this.t('toast_action_failed'), 'error');
+      }
     },
     async clusterAction(act) {
       this.pausePollingUntil = Date.now() + 1500;
@@ -7605,27 +8126,34 @@ createApp({
       const s = this.state.settings || {};
       this._settingsMutationSeq = (this._settingsMutationSeq || 0) + 1;
       this.smbSettingsTest = { running: true, result: null };
+      // Tlačítko ukládá jen cesty a přihlášení SMB (2.16.0-dev.15, P27): ostatní rozepsané změny zůstanou neuložené
+      const sent = {
+        win_default_inputs_dir: (s.win_default_inputs_dir || '').trim(),
+        win_default_outputs_dir: (s.win_default_outputs_dir || '').trim(),
+        smb_username: (s.smb_username || '').trim(),
+        smb_password: s.smb_password || '',
+        linux_default_inputs_dir: (s.linux_default_inputs_dir || '').trim(),
+        linux_default_outputs_dir: (s.linux_default_outputs_dir || '').trim(),
+        linux_default_temp_dir: (s.linux_default_temp_dir || '').trim()
+      };
       try {
         const r = await this.apiFetch('/api/v2/settings/test_smb_and_save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            win_default_inputs_dir: (s.win_default_inputs_dir || '').trim(),
-            win_default_outputs_dir: (s.win_default_outputs_dir || '').trim(),
-            smb_username: (s.smb_username || '').trim(),
-            smb_password: s.smb_password || '',
-            linux_default_inputs_dir: (s.linux_default_inputs_dir || '').trim(),
-            linux_default_outputs_dir: (s.linux_default_outputs_dir || '').trim(),
-            linux_default_temp_dir: (s.linux_default_temp_dir || '').trim()
-          })
+          body: JSON.stringify(sent)
         }, 60000);
         if (!r.ok) {
           this.smbSettingsTest = { running: false, result: { ok: false, rows: [{ label: 'Manager', ok: false, detail: this.t('toast_mgr_unreachable') }] } };
           return;
         }
         const d = await r.json().catch(() => ({}));
-        this.settingsSnapshot = JSON.stringify(this.state.settings || {});
-        this.settingsDirty = false;
+        let snap = {};
+        try { snap = JSON.parse(this.settingsSnapshot || '{}') || {}; } catch (e) { snap = {}; }
+        Object.assign(snap, sent);
+        this.settingsSnapshot = JSON.stringify(snap);
+        const cur = this.state.settings || {};
+        this.settingsDirty = [...new Set([...Object.keys(cur), ...Object.keys(snap)])]
+          .some(k => JSON.stringify(cur[k] ?? null) !== JSON.stringify(snap[k] ?? null));
         this.smbSettingsTest = {
           running: false,
           result: {
@@ -8290,30 +8818,6 @@ createApp({
         m.isTestingSmb = false;
       }
     },
-    async openFolderBrowser(targetField, initialPath = '/') {
-      this.folderBrowser.targetField = targetField;
-      this.folderBrowser.open = true;
-      this.pushModalHistory();
-      await this.browseFolderPath(initialPath || '/');
-    },
-    async browseFolderPath(p) {
-      try {
-        const r = await this.apiFetch(`/api/v2/fs/browse?path=${encodeURIComponent(p || '/')}`);
-        if (r.ok) {
-          const d = await r.json();
-          this.folderBrowser.currentPath = d.current_path || '/';
-          this.folderBrowser.parentPath = d.parent_path || '';
-          this.folderBrowser.entries = d.entries || [];
-        }
-      } catch (e) {}
-    },
-    confirmFolderBrowserSelection() {
-      const f = this.folderBrowser.targetField;
-      if (f && this.folderBrowser.currentPath) {
-        this.addWorkerModal[f] = this.folderBrowser.currentPath;
-      }
-      this.folderBrowser.open = false;
-    },
     isValidWorkerName(v) {
       const s = String(v || '').trim();
       return /^[A-Za-z0-9._-]{1,48}$/.test(s);
@@ -8634,6 +9138,16 @@ createApp({
     },
   },
   mounted() {
+    // Zavření nebo obnovení stránky s neuloženými změnami Nastavení → dotaz prohlížeče (2.16.0-dev.15, P27)
+    this._onBeforeUnload = (ev) => {
+      if (this.settingsDirty || this.secNetDirty || this.edDirtyUnsent()) {
+        ev.preventDefault();
+        ev.returnValue = '';
+        return '';
+      }
+      return undefined;
+    };
+    window.addEventListener('beforeunload', this._onBeforeUnload);
     this.initHbTooltips();
     document.documentElement.setAttribute('lang', this.uiLang);
     this.updateDynamicFavicon();
@@ -8687,6 +9201,7 @@ createApp({
     this.progTimer = setInterval(() => this._progTickRun(), 500);
   },
   beforeUnmount() {
+    if (this._onBeforeUnload) window.removeEventListener('beforeunload', this._onBeforeUnload);
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.progTimer) clearInterval(this.progTimer);
     if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);

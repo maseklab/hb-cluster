@@ -634,6 +634,12 @@ _COLOR_RE = re.compile(r"^(?:[a-zA-Z]{3,20}|0x[0-9a-fA-F]{6}|#[0-9a-fA-F]{6})$")
 def result_geometry(geo: dict, src_w: int, src_h: int) -> dict:
     """Úprava obrazu podle úlohy (ořez, rozměr, poměr bodu, okraje, otočení) – ověřené hodnoty pro FFmpeg."""
     g = geo if isinstance(geo, dict) else {}
+    # Otočení o 90° / 270°: ořez, rozměr a okraje úlohy platí pro otočený obraz (jako HandBrake GUI – RotateGeometry,
+    # job_builder.apply_picture); 2.16.0-dev.15 (GUI-2.1.2) – dřív se zdroj nejdřív zmenšil na prohozené rozměry
+    rot = _clamp_int(g.get("Rotation"), 0, 270, 0)
+    rot = rot if rot in (0, 90, 180, 270) else 0
+    if rot in (90, 270):
+        src_w, src_h = src_h, src_w
     c = g.get("Cropping") if isinstance(g.get("Cropping"), dict) else {}
     t, b = _clamp_int(c.get("Top"), 0, max(0, src_h - 2)), _clamp_int(c.get("Bottom"), 0, max(0, src_h - 2))
     left, r = _clamp_int(c.get("Left"), 0, max(0, src_w - 2)), _clamp_int(c.get("Right"), 0, max(0, src_w - 2))
@@ -651,8 +657,6 @@ def result_geometry(geo: dict, src_w: int, src_h: int) -> dict:
     color = str(pad.get("Color") or "black")
     if not _COLOR_RE.match(color):
         color = "black"
-    rot = _clamp_int(g.get("Rotation"), 0, 270, 0)
-    rot = rot if rot in (0, 90, 180, 270) else 0
     return {"crop": [t, b, left, r], "w": w - w % 2, "h": h - h % 2, "par": [pax, pay],
             "pad": [pt, pb, pl, pr], "color": color.replace("#", "0x"), "rot": rot, "hflip": bool(g.get("FlipVideo"))}
 
@@ -664,11 +668,9 @@ def _render_vf(view: str, gm: dict, src_par: list) -> tuple:
         if px == py:
             return "", 0, 0
         return f"scale=w='trunc(iw*{px}/{py}/2)*2':h=ih,setsar=1", 0, 0
-    t, b, left, r = gm["crop"]
-    v = [f"crop=iw-{left}-{r}:ih-{t}-{b}:{left}:{t}", f"scale={gm['w']}:{gm['h']}:flags=lanczos"]
-    pt, pb, pl, pr = gm["pad"]
-    if pt or pb or pl or pr:
-        v.append(f"pad=iw+{pl}+{pr}:ih+{pt}+{pb}:{pl}:{pt}:color={gm['color']}")
+    # nejdřív převrácení a otočení zdroje (HandBrake: zrcadlení se počítá před otočením), pak ořez, rozměr a okraje
+    # v otočeném obraze – stejné souřadnice jako v úloze (result_geometry)
+    v = []
     if gm["hflip"]:
         v.append("hflip")
     if gm["rot"] == 90:
@@ -677,6 +679,11 @@ def _render_vf(view: str, gm: dict, src_par: list) -> tuple:
         v.append("hflip,vflip")
     elif gm["rot"] == 270:
         v.append("transpose=2")
+    t, b, left, r = gm["crop"]
+    v += [f"crop=iw-{left}-{r}:ih-{t}-{b}:{left}:{t}", f"scale={gm['w']}:{gm['h']}:flags=lanczos"]
+    pt, pb, pl, pr = gm["pad"]
+    if pt or pb or pl or pr:
+        v.append(f"pad=iw+{pl}+{pr}:ih+{pt}+{pb}:{pl}:{pt}:color={gm['color']}")
     px, py = gm["par"]
     if px != py:
         v.append(f"scale=w='trunc(iw*{px}/{py}/2)*2':h=ih")

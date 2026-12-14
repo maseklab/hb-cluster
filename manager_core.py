@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.14"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.15"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -450,6 +450,10 @@ class AppState:
     # "manual" = vybrat ručně, jinak klíč presetu (hbc:… / user:… / hb:…); prokládaný zdroj → filtr rovnou zapnout
     prep_default_preset = "auto"
     prep_interlace_auto = True     # 2.16.0-dev.4: výchozí zapnuto (součást profilu „Doporučeno“)
+    # 2.16.0-dev.15: jaký filtr se u prokládaného zdroje zapne (prep_rules.DEINT_FILTERS / DEINT_PRESETS / COMB_MODES)
+    prep_deint_filter = "bwdif"
+    prep_deint_preset = "default"
+    prep_comb_detect = "default"
     # 2.16.0-dev.9: „auto“ = tabulka „Který preset kdy“ (rozlišení × druh obrazu, prep_rules.DEFAULT_PRESET_TABLE) a hranice
     # roků pro druh obrazu (prep_rules.DEFAULT_YEAR_RULES); ukládají se jen hodnoty jiné než výchozí ({} = výchozí)
     prep_preset_table = {}
@@ -465,6 +469,9 @@ class AppState:
     prep_bonus_preset = "digital"  # preset bonusů: digital (1080p / 4K Digital podle rozlišení), film (jako film), klíč presetu
     prep_bonus_check = "off"       # bonusy na disku s filmem: off = nezaškrtnuté, all = zaškrtnout (kromě trailerů a skrytých)
     prep_series_presets = {}       # {klíč seriálu: {"*": preset, "1": preset …}} – preset pro seriál a série
+    # 2.16.0-dev.15 (R4, P7): potvrzení série – {klíč seriálu: {"*" nebo číslo série: {"all": bool, "langs": [..]}}};
+    # all = sérii uživatel prošel (preset série), langs = chybějící jazyk potvrzený pro celou sérii (i později načtené díly)
+    prep_series_ok = {}
     # 2.16.0-dev.6: kde skenovat (servisní úlohy – service_tasks.py): auto = volný worker, jinak Manager / manager / workers
     prep_scan_where = "auto"
     # 2.16.0-dev.6 (bod 8.36): složka filmu – bonus = jen film s bonusy (jako dev.5) / always = každý film; název složky
@@ -477,6 +484,10 @@ class AppState:
     # season0 = speciály „Season 00“ (S00Exx); oblíbené presety pro výběr ve sloupci Preset ({klíč presetu: 1})
     prep_series_extras = "folder"
     prep_preset_favs = {}
+    # 2.16.0-dev.15 (R6): díly seriálů – šablona názvu dílu (soubory i disky, s „Názvy podle šablony“) a rok v názvu
+    # seriálu (výchozí vypnuto)
+    prep_episode_tpl = "{series} - S{season}E{episode}< - {ep_title}>"
+    prep_series_year = False
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -1078,11 +1089,34 @@ CONFIG_KEYS = (
     "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
     "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
     "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check",
-    "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb", "prep_series_extras"
+    "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb", "prep_series_extras",
+    "prep_episode_tpl", "prep_series_year", "prep_deint_filter", "prep_deint_preset", "prep_comb_detect"
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
 CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets", "prep_preset_table", "prep_year_rules",
-                    "prep_preset_favs")
+                    "prep_preset_favs", "prep_series_ok")
+
+
+def sanitize_series_ok(d) -> dict:
+    """Potvrzení sérií (2.16.0-dev.15): {klíč seriálu: {"*" nebo číslo série: {"all": bool, "langs": [kódy jazyků]}}}."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:500]:
+        ks = str(k or "").strip().lower()[:200]
+        if not ks or not isinstance(v, dict):
+            continue
+        m = {}
+        for sk, e in list(v.items())[:100]:
+            sk = str(sk)
+            if not (sk == "*" or sk.isdigit()) or not isinstance(e, dict):
+                continue
+            langs = sorted({str(x).lower()[:8] for x in (e.get("langs") or []) if re.match(r"^[a-z]{2,3}$", str(x).lower())})[:20]
+            if e.get("all") or langs:
+                m[sk] = {"all": bool(e.get("all")), "langs": langs}
+        if m:
+            out[ks] = m
+    return out
 
 
 def sanitize_series_presets(d) -> dict:
@@ -1110,6 +1144,7 @@ def sanitize_prep_settings():
     AppState.prep_track_rules = _pr.sanitize_track_rules(AppState.prep_track_rules)
     AppState.prep_naming = _pr.sanitize_naming(AppState.prep_naming)
     AppState.prep_series_presets = sanitize_series_presets(AppState.prep_series_presets)
+    AppState.prep_series_ok = sanitize_series_ok(AppState.prep_series_ok)
     AppState.prep_preset_table = _pr.preset_table_store(AppState.prep_preset_table)
     AppState.prep_year_rules = _pr.year_rules_store(AppState.prep_year_rules)
     if AppState.prep_add_1080p not in ("never", "always"):
@@ -1131,6 +1166,11 @@ def sanitize_prep_settings():
     AppState.prep_frames_cache_mb = clamp_num(AppState.prep_frames_cache_mb, 100, 20000, 500, as_int=True)
     if AppState.prep_series_extras not in ("folder", "season0"):
         AppState.prep_series_extras = "folder"
+    AppState.prep_episode_tpl = _pr.sanitize_episode_template(AppState.prep_episode_tpl)
+    AppState.prep_series_year = bool(AppState.prep_series_year)
+    di = _pr.sanitize_deint({"filter": AppState.prep_deint_filter, "preset": AppState.prep_deint_preset,
+                             "comb": AppState.prep_comb_detect})
+    AppState.prep_deint_filter, AppState.prep_deint_preset, AppState.prep_comb_detect = di["filter"], di["preset"], di["comb"]
     AppState.prep_preset_favs = sanitize_preset_favs(AppState.prep_preset_favs)
 
 
@@ -3937,6 +3977,47 @@ def classify_pixels(width, height):
     return "576p" if h >= 520 else "480p"
 
 
+def file_vkbps_cached(src: str) -> int:
+    """Datový tok obrazu souboru (kb/s) z mezipaměti; když ještě není změřený, zařadí měření na pozadí (P14) → 0."""
+    ck = f"{src}::VBR"
+    with media_cache_lock:
+        c = media_cache.get(ck)
+        if isinstance(c, dict):
+            return int(c.get("vkbps") or 0)
+        if ck in ffprobe_queued_paths:
+            return 0
+        _lru_set(ffprobe_queued_paths, ck, True, 5000)
+    ffprobe_queue.put((ck, src, 0, "", "vbr"))
+    return 0
+
+
+def _probe_file_vkbps(raw_p: str) -> int:
+    """Datový tok obrazu souboru: statistika BPS z MKV (mkvmerge), jinak bit_rate stopy (MP4), jinak celkový datový tok
+    souboru (stejně jako Příprava – job_editor._source_vkbps); jen čtení hlavičky."""
+    p = raw_p if (raw_p and os.path.isabs(raw_p) and os.path.isfile(raw_p) and is_path_within(get_manager_inputs_dir(), raw_p)) \
+        else translate_path_for_manager(raw_p)
+    if not p or not os.path.isfile(p) or p.lower().endswith(".iso"):
+        return 0
+    fp_bin = resolve_manager_own_tool("ffprobe") or shutil.which("ffprobe") or "ffprobe"
+    try:
+        cmd = [fp_bin, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=bit_rate:stream_tags:format=bit_rate",
+               "-of", "json", p]
+        d = json.loads(subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=12))
+        st = (d.get("streams") or [{}])[0] or {}
+        tags = {str(k).upper(): v for k, v in (st.get("tags") or {}).items()}
+        for k in ("BPS", "BPS-ENG"):
+            if str(tags.get(k) or "").isdigit():
+                return int(tags[k]) // 1000
+        if str(st.get("bit_rate") or "").isdigit():
+            return int(st["bit_rate"]) // 1000
+        fb = str(((d.get("format") or {}).get("bit_rate")) or "")
+        if fb.isdigit():
+            return int(fb) // 1000
+    except Exception:
+        pass
+    return 0
+
+
 def ffprobe_worker_loop():
     global media_cache_version
     dirty = 0
@@ -3945,6 +4026,12 @@ def ffprobe_worker_loop():
         try:
             item = ffprobe_queue.get()
             ck, raw_p, t_num = item[0], item[1], item[2]
+            if len(item) > 4 and item[4] == "vbr":
+                vk = _probe_file_vkbps(raw_p)
+                with media_cache_lock:
+                    _lru_set(media_cache, ck, {"vkbps": vk if 50 <= vk <= 1000000 else 0}, MEDIA_CACHE_MAX)
+                    media_cache_version += 1
+                continue
             mpls_hint = item[3] if len(item) > 3 else ""
             w, h, dur_s, det_mpls, src_bytes = 0, 0, 0.0, str(mpls_hint or ""), 0
             is_disc_p = False
@@ -4612,6 +4699,16 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
             job.v_bitrate_in_kbps = 0
 
         pl, j_node = unwrap_job_payload_nodes(job.hb_json_payload)
+        # 2.16.0-dev.15 (P14): úloha z Přípravy nese datový tok obrazu změřený při načtení zdroje (ffprobe / statistika
+        # BPS u MKV) – Fronta ho ukáže hned, ne až po hlášení workeru
+        if (job.v_bitrate_in_kbps or 0) <= 0 and isinstance(pl, dict):
+            try:
+                hbc_n = pl.get("HBCluster") if isinstance(pl.get("HBCluster"), dict) else {}
+                vk = int(float(hbc_n.get("src_vkbps") or 0))
+                if 50 <= vk <= 1000000:
+                    job.v_bitrate_in_kbps = vk
+            except (TypeError, ValueError):
+                pass
         is_disc = is_job_disc_or_iso(job, allow_disk_check=allow_disk_probe) or payload_title_is_disc(pl)
         job.is_disc_source = bool(is_disc)
 
@@ -6102,6 +6199,22 @@ def clean_old_jobs(days=30):
         set_tx_immediate(prev_imm)
 
 
+
+def _job_preset_mod(j, preset_name) -> list:
+    """Klíče presetu upravené v editoru HB Clusteru (2.16.0-dev.15, R8) – jen u úlohy „(Modified)“; úloha z fronty
+    HandBrake GUI je nemá."""
+    if "(Modified)" not in str(preset_name or ""):
+        return []
+    p = j.hb_json_payload
+    if isinstance(p, str):
+        try:
+            p = json.loads(p)
+        except Exception:
+            return []
+    mod = ((p or {}).get("HBCluster") or {}).get("preset_mod") if isinstance(p, dict) else None
+    return [str(x) for x in mod][:40] if isinstance(mod, list) else []
+
+
 def record_disk_hold_entered(job_id: int):
     now_t = time.time()
     with held_sync_lock:
@@ -6399,6 +6512,11 @@ def serialize_job(j: models.Job) -> dict:
         if isinstance(c_hit, dict) and int(c_hit.get("src_bytes") or 0) > 0:
             src_b = int(c_hit["src_bytes"])
 
+    # Soubor z fronty HandBrake GUI (2.16.0-dev.15, P14): datový tok obrazu ze statistiky BPS / ffprobe hned po importu
+    # (dřív „Neměřeno“, dokud worker převod nezačal) – měří vlákno ffprobe na pozadí, jen pro zobrazení
+    if v_in <= 0 and not is_disc and full_s and j.status in ("WAITING", "PAUSED", "WAITING_DISK", "STAGING"):
+        v_in = file_vkbps_cached(full_s)
+
     full_vid_dur = src_vid_dur or eff_vid_dur   # velikost zdroje patří k celému filmu, ne k části
     if src_b >= 100 * 1024 * 1024 and full_vid_dur > 60 and is_disc and (v_in <= 0 or a_in <= 0):
         est_v, est_a = estimate_disc_bitrates_from_size_and_duration(
@@ -6446,6 +6564,7 @@ def serialize_job(j: models.Job) -> dict:
         "video_duration_sec": eff_vid_dur,
         "source_duration_sec": src_vid_dur,
         "preset_name": j.preset_name or preset_n,
+        "preset_mod": _job_preset_mod(j, j.preset_name or preset_n),
         "encoder_summary": j.encoder_summary or "",
         "video_encoder": j.video_encoder or "",
         "enc_id": hbe.canonical_encoder_id(j.video_encoder or "default"),

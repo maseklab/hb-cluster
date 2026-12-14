@@ -210,6 +210,8 @@ Core UI Architecture:
     .hb-card-branch { margin-left: 1.25rem; position: relative; }
     .hb-card-branch::before { content: ''; position: absolute; left: -0.8rem; top: -0.5rem; bottom: 50%; width: 0.7rem; border-left: 1.5px solid #3e4c66; border-bottom: 1.5px solid #3e4c66; border-bottom-left-radius: 0.375rem; }
     .hb-tree-through { background-image: linear-gradient(#3e4c66, #3e4c66); background-size: 1.5px 100%; background-position: 1.375rem 0; background-repeat: no-repeat; }
+    /* 2.16.0-dev.15 (Gemini D5): rozbalený díl seriálu s víc úlohami – čára od jeho šipky dolů k úlohám druhé úrovně */
+    .hb-tree-open2 { background-image: linear-gradient(#3e4c66, #3e4c66); background-size: 1.5px calc(100% - 1.85rem); background-position: 3.25rem 1.85rem; background-repeat: no-repeat; }
     /* Stopa ve výsledku úlohy i ve zdroji (2.16.0-dev.9): technický štítek na stopu, „→ passthru“ slabší barvou; příznaky titulků
        (vynucené, SDH, vypálené) od 2.16.0-dev.10 stejnou slabší barvou – žlutá je v HB stylu barva upozornění (bod 8.40);
        dlouhý popis zdroje se zkrátí (celý text v popisku), výsledek zůstane vidět */
@@ -379,6 +381,9 @@ Core UI Architecture:
     .group:hover .bulk-stop-expand, .bulk-stop-expand.is-confirm { max-width: 360px; opacity: 1; margin-left: 0.45rem; }
     .hb-btn-expand { display: inline-block; vertical-align: middle; max-width: 0; overflow: hidden; white-space: nowrap; opacity: 0; transition: max-width 0.25s ease, opacity 0.2s ease, margin 0.2s ease; }
     .group:hover .hb-btn-expand, .group:focus-visible .hb-btn-expand, .hb-btn-expand.is-active { max-width: 260px; opacity: 1; margin-left: 0.45rem; }
+    /* 2.16.0-dev.15 (P1): úloha, na kterou vede odkaz z Přípravy – krátké zvýraznění bez filtru */
+    .hb-flash { animation: hbFlash 2.4s ease-out; }
+    @keyframes hbFlash { 0%, 35% { box-shadow: 0 0 0 3px rgba(56, 189, 248, .85); border-color: #38bdf8; } 100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); } }
     @keyframes hbSyncPulse {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.42; }
@@ -1147,8 +1152,8 @@ Core UI Architecture:
                 </div>
 
                 <div class="flex-1 min-w-0 space-y-1">
-                  <div @click="copyPath(job.source_path, 'Path')" :title="job.source_path" class="text-sm sm:text-base font-bold text-white hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
-                  <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-300 hover:text-white cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-400 shrink-0"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span></span><span class="truncate">{{ job.dest_filename }}</span></div>
+                  <div @click="copyPath(job.source_path, t('copy_lbl_source'))" :title="job.source_path" class="text-sm sm:text-base font-bold text-white hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
+                  <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, t('copy_lbl_dest'))" :title="job.dest_path" class="text-xs text-slate-300 hover:text-white cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-400 shrink-0"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span></span><span class="truncate">{{ job.dest_filename }}</span></div>
 
                   <div v-if="job.status === 'WAITING_DISK'" class="text-xs font-mono text-amber-300 font-bold flex items-center gap-1.5 pt-0.5">
                     <span class="ico-box" v-html="ico('alert', 'w-4 h-4')"></span>
@@ -1170,7 +1175,7 @@ Core UI Architecture:
                     <span v-if="job.out_size_bytes > 0" class="hb-chip hb-chip-amber font-mono">Out: {{ formatBytes(job.out_size_bytes) }}</span>
                     <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="hb-chip hb-chip-sky font-mono inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
                     <span v-else class="hb-chip hb-chip-amber font-mono inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
-                    <span v-if="cardShowPreset" class="hb-chip hb-chip-violet truncate">{{ job.preset_name }}</span>
+                    <span v-if="cardShowPreset" :title="presetChipTip(job)" :class="(job.preset_mod || []).length ? 'cursor-help' : ''" class="hb-chip hb-chip-violet truncate" data-job-preset>{{ job.preset_name }}</span>
                     <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
                     <span v-for="d in jobDevs(job)" :key="d.k" class="hb-dev" :class="d.info ? 'is-info' : ''" :title="d.tip" data-job-dev><span class="ico-box" v-html="ico(d.ob ? d.ob.ico : 'alert', 'w-3 h-3')"></span>{{ d.short }}</span>
                   <!-- 2.16.0-dev.8: technické štítky v jedné řadě s ostatními (karta je nižší, bez prázdného středu) -->
@@ -1232,7 +1237,7 @@ Core UI Architecture:
                     <span class="hb-btn-expand">{{ job.is_paused ? t('unfreeze_running') : t('freeze_running') }}</span>
                   </button>
                   <button @click="triggerDestructiveAction(job.id, 'cancel')" :disabled="busyJobs[job.id]" :class="confirmingMap[job.id] === 'cancel' ? 'bg-rose-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs font-bold' : 'hb-btn-stop'" class="group" :aria-label="t('act_stop')">
-                    <span v-if="confirmingMap[job.id] === 'cancel'">Stop?</span><span v-else class="ico-box" v-html="ico('stop-sign', 'w-5 h-5')"></span>
+                    <span v-if="confirmingMap[job.id] === 'cancel'">{{ t('act_stop_q') }}</span><span v-else class="ico-box" v-html="ico('stop-sign', 'w-5 h-5')"></span>
                     <span :class="confirmingMap[job.id] === 'cancel' ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingMap[job.id] === 'cancel' ? t('act_stop_confirm') : t('act_stop') }}</span>
                   </button>
                 </div>
@@ -1247,12 +1252,16 @@ Core UI Architecture:
           <div class="flex-1 h-px bg-slate-800"></div>
         </div>
 
+        <!-- 2.16.0-dev.15 (P2): proč teď nejde přetahovat (dřív jen zašedlý úchyt s bublinou) -->
+        <div v-if="activeTab === 'queue' && otherJobs.length > 1 && ['status', 'gaps'].includes(dragBlockReason)" class="text-[11px] text-slate-400 flex items-center gap-1.5 -mt-1 mb-1.5" data-dnd-why>
+          <span class="ico-box" v-html="ico('info', 'w-3.5 h-3.5')"></span><span>{{ t('dnd_why_' + dragBlockReason) }}</span>
+        </div>
         <div ref="sortableContainer" class="space-y-2.5 w-full">
           <div v-for="(job, idx) in (activeTab === 'queue' ? paginatedOtherJobs : otherJobs)" :key="job.id" :data-id="job.id" :class="selectedIds.includes(job.id) ? 'border-sky-500 bg-slate-900' : (job.status === 'ERROR' ? 'border-rose-600/80 bg-slate-900/95' : 'border-slate-800 bg-slate-900/90 hover:border-slate-700')" class="w-full p-3 border rounded-xl flex flex-col gap-2.5 transition shadow">
             <div class="flex flex-col xl:flex-row xl:items-center gap-3 w-full">
               <div class="flex items-start sm:items-center gap-3 flex-1 min-w-0">
                 <div class="flex items-center gap-2 shrink-0 pt-1 sm:pt-0">
-                  <span :class="canDragReorder ? 'drag-handle cursor-grab active:cursor-grabbing text-slate-500 hover:text-slate-200' : 'text-slate-700 opacity-40 cursor-not-allowed'" :title="canDragReorder ? '' : t('dnd_disabled_filtered')" class="p-1 select-none"><span class="ico-box" v-html="ico('grip', 'w-5 h-5')"></span></span>
+                  <span :class="canDragReorder ? 'drag-handle cursor-grab active:cursor-grabbing text-slate-500 hover:text-slate-200' : 'text-slate-700 opacity-40 cursor-not-allowed'" :title="canDragReorder ? t('dnd_handle_tip') : t('dnd_why_' + (dragBlockReason || 'status'))" class="p-1 select-none"><span class="ico-box" v-html="ico('grip', 'w-5 h-5')"></span></span>
                   <input type="checkbox" :name="'sel_job_' + job.id" :aria-label="t('aria_select_job', job.id)" :checked="selectedIds.includes(job.id)" @click="toggleSelectJob(job.id, idx, $event)" class="w-4 h-4 rounded bg-slate-950 border-slate-600 text-sky-500 cursor-pointer">
                 </div>
 
@@ -1269,8 +1278,8 @@ Core UI Architecture:
                   </div>
 
                   <div class="flex-1 min-w-0 space-y-1">
-                    <div @click="copyPath(job.source_path, 'Path')" :title="job.source_path" class="text-sm sm:text-base font-bold text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
-                    <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, 'Dest')" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500 shrink-0"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span></span><span class="truncate">{{ job.dest_filename }}</span></div>
+                    <div @click="copyPath(job.source_path, t('copy_lbl_source'))" :title="job.source_path" class="text-sm sm:text-base font-bold text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ job.original_filename }}</div>
+                    <div v-if="cardShowDestPath" @click="copyPath(job.dest_path, t('copy_lbl_dest'))" :title="job.dest_path" class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer truncate flex items-center gap-1.5"><span class="text-slate-500 shrink-0"><span class="ico-box inline-flex align-middle -mt-0.5" v-html="ico('corner', 'w-3.5 h-3.5')"></span></span><span class="truncate">{{ job.dest_filename }}</span></div>
                     <!-- 2.16.0-dev.14 (R5 A): disk se Smart Pre-Muxem čeká na worker s Lokálním diskem – proč a „Převést bez Pre-Muxu“ -->
                     <div v-if="jobPremuxWait(job)" class="text-xs text-amber-300 font-bold flex items-center gap-2 flex-wrap pt-0.5" data-premux-wait>
                       <span class="ico-box" v-html="ico('disk-hold', 'w-4 h-4')"></span>
@@ -1289,7 +1298,7 @@ Core UI Architecture:
                       <span v-if="job.src_size_bytes > 0" class="hb-chip hb-chip-slate font-mono">{{ formatBytes(job.src_size_bytes) }}</span>
                       <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="hb-chip hb-chip-sky font-mono inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
                       <span v-else class="hb-chip hb-chip-amber font-mono inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
-                      <span v-if="cardShowPreset" class="hb-chip hb-chip-violet truncate">{{ job.preset_name }}</span>
+                      <span v-if="cardShowPreset" :title="presetChipTip(job)" :class="(job.preset_mod || []).length ? 'cursor-help' : ''" class="hb-chip hb-chip-violet truncate" data-job-preset>{{ job.preset_name }}</span>
                       <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
                       <!-- 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem (původ: ⚙ Nastavení / preset / ručně) -->
                       <span v-for="d in jobDevs(job)" :key="d.k" class="hb-dev" :class="d.info ? 'is-info' : ''" :title="d.tip" data-job-dev><span class="ico-box" v-html="ico(d.ob ? d.ob.ico : 'alert', 'w-3 h-3')"></span>{{ d.short }}</span>
@@ -1318,11 +1327,11 @@ Core UI Architecture:
                 <button v-if="job.status === 'WAITING'" @click="jobAction(job.id, 'pause')" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-indigo-400 hover:text-indigo-300" :aria-label="t('act_postpone')"><span class="ico-box" v-html="ico('pause', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_postpone') }}</span></button>
                 <button v-if="job.status === 'CANCELLED' || job.status === 'ERROR' || job.status === 'PAUSED'" @click="jobAction(job.id, 'requeue')" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-emerald-400 hover:text-emerald-300" :aria-label="t('act_requeue')"><span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_requeue') }}</span></button>
                 <button v-if="job.status !== 'CANCELLED' && job.status !== 'ERROR'" @click="triggerDestructiveAction(job.id, 'cancel')" :disabled="busyJobs[job.id]" :class="confirmingMap[job.id] === 'cancel' ? 'bg-rose-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs font-bold' : 'hb-btn-stop'" class="group" :aria-label="t('act_stop')">
-                  <span v-if="confirmingMap[job.id] === 'cancel'">Stop?</span><span v-else class="ico-box" v-html="ico('stop-sign', 'w-5 h-5')"></span>
+                  <span v-if="confirmingMap[job.id] === 'cancel'">{{ t('act_stop_q') }}</span><span v-else class="ico-box" v-html="ico('stop-sign', 'w-5 h-5')"></span>
                   <span :class="confirmingMap[job.id] === 'cancel' ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingMap[job.id] === 'cancel' ? t('act_stop_confirm') : t('act_stop') }}</span>
                 </button>
                 <button @click="triggerDestructiveAction(job.id, 'delete')" :disabled="busyJobs[job.id]" :class="confirmingMap[job.id] === 'delete' ? 'bg-rose-600 text-white px-2.5 py-1.5 rounded-lg hb-sync-pulse text-xs font-bold' : 'hb-btn-sq text-rose-400 hover:text-rose-300 ml-1'" class="group" :aria-label="t('act_delete')">
-                  <span v-if="confirmingMap[job.id] === 'delete'">Del?</span><span v-else class="ico-box" v-html="ico('trash', 'w-4 h-4')"></span>
+                  <span v-if="confirmingMap[job.id] === 'delete'">{{ t('act_del_q') }}</span><span v-else class="ico-box" v-html="ico('trash', 'w-4 h-4')"></span>
                   <span :class="confirmingMap[job.id] === 'delete' ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingMap[job.id] === 'delete' ? t('act_delete_confirm') : t('act_delete') }}</span>
                 </button>
               </div>
@@ -1434,13 +1443,13 @@ Core UI Architecture:
                       </div>
 
                       <div class="flex-1 min-w-0 space-y-1">
-                        <div @click="copyPath(h.source_path, 'Source')" :title="'Source: ' + h.source_path + '\nDest: ' + h.dest_path" class="font-bold text-sm text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ h.original_filename }}</div>
+                        <div @click="copyPath(h.source_path, t('copy_lbl_source'))" :title="t('copy_lbl_source') + ': ' + h.source_path + '\n' + t('copy_lbl_dest') + ': ' + h.dest_path" class="font-bold text-sm text-slate-100 hover:text-sky-400 cursor-pointer truncate">{{ h.original_filename }}</div>
                         <div class="flex items-center gap-1.5 flex-wrap">
                           <span :class="h.res_out === '4K' ? 'bg-teal-950 border-teal-800 text-teal-200' : 'bg-indigo-950 border-indigo-800 text-indigo-200'" class="2xl:hidden border text-[11px] font-bold px-2 py-px rounded whitespace-nowrap">{{ h.res_in }} → {{ h.res_out }}</span>
                           <span v-if="h.video_duration_sec > 0" :title="jobDurTip(h)" :class="h.source_duration_sec > 0 ? 'border-sky-700 cursor-help' : 'border-slate-700'" class="2xl:hidden bg-slate-800 text-slate-200 border text-[11px] font-mono px-1.5 py-px rounded whitespace-nowrap">{{ jobDurLabel(h) }}</span>
                           <span v-if="h.duration_sec > 0" class="hb-tag 2xl:hidden font-mono inline-flex items-center gap-1 whitespace-nowrap"><span class="ico-box" v-html="ico('clock', 'w-3 h-3')"></span><span>{{ formatSecondsHM(h.duration_sec) }}</span></span>
                           <button v-if="jobEncDevice(h)" type="button" @click="toggleEncFilter(jobEncDevice(h))" :title="jobEncTip(h)" :class="jobEncDevice(h) === 'cpu' ? '' : '!text-slate-100 !border-slate-400'" class="hb-chip hb-chip-slate cursor-pointer hover:brightness-125 shrink-0"><span class="ico-box" v-html="ico(jobEncDevice(h) === 'cpu' ? 'cpu' : 'gpu', 'w-3 h-3')"></span><span>{{ encDevLabel(jobEncDevice(h)) }}</span></button>
-                          <span v-if="h.preset_name" class="hb-chip hb-chip-violet truncate max-w-[240px]">{{ h.preset_name }}</span>
+                          <span v-if="h.preset_name" :title="presetChipTip(h)" :class="(h.preset_mod || []).length ? 'cursor-help' : ''" class="hb-chip hb-chip-violet truncate max-w-[240px]">{{ h.preset_name }}</span>
                           <span v-if="h.video_rf !== undefined && h.video_rf !== null" class="hb-chip hb-chip-slate font-mono whitespace-nowrap">{{ h.enc_quality || 'RF' }}:{{ h.video_rf }}</span>
                           <!-- 2.16.0-dev.8: štítky zpracování u filmu (dřív třetí řádek u datového toku – řádek byl o třetinu vyšší) -->
                           <template v-if="(h.subs_status && h.subs_status !== 'OK') || h.mkv_stats_written || h.lpcm_tracks_muxed > 0 || h.premux_status === 'OK' || h.premux_applied || h.premux_status === 'FALLBACK' || h.premux_status === 'OFF' || h.is_disc_source">
@@ -1495,7 +1504,7 @@ Core UI Architecture:
                       <button v-if="['COMPLETED', 'ERROR', 'CANCELLED'].includes(h.status)" type="button" @click="edOpenCopy(h)" class="group hb-btn-sq text-violet-300 hover:text-violet-200" :aria-label="t('act_edit_copy')" data-hist-edit-copy><span class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_edit_copy') }}</span></button>
                       <button @click="historyJobAction(h.id, 'requeue')" class="group hb-btn-sq text-emerald-400 hover:text-emerald-300" :aria-label="t('act_requeue')"><span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t('act_requeue') }}</span></button>
                       <button type="button" @click="triggerHistoryDelete(h.id)" :class="confirmingHistoryDelMap[h.id] ? 'bg-rose-600 text-white px-2 py-1 rounded-lg hb-sync-pulse text-xs font-bold cursor-pointer' : 'hb-btn-sq text-rose-400 hover:text-rose-300'" class="group" :aria-label="t('act_hist_delete')">
-                        <span v-if="confirmingHistoryDelMap[h.id]">Del?</span><span v-else class="ico-box" v-html="ico('trash', 'w-4 h-4')"></span>
+                        <span v-if="confirmingHistoryDelMap[h.id]">{{ t('act_del_q') }}</span><span v-else class="ico-box" v-html="ico('trash', 'w-4 h-4')"></span>
                         <span :class="confirmingHistoryDelMap[h.id] ? 'is-active' : ''" class="hb-btn-expand">{{ confirmingHistoryDelMap[h.id] ? t('act_delete_confirm') : t('act_hist_delete') }}</span>
                       </button>
                     </div>
@@ -1690,17 +1699,24 @@ Core UI Architecture:
                     </select>
                     <div class="text-[11px] text-slate-500 mt-1">{{ e.season != null ? t('prep_series_preset_tip') : t('prep_series_preset_tip_show') }}</div>
                   </td>
-                  <td><span :class="prepSeriesSummary(e).cls" class="hb-chip">{{ prepSeriesSummary(e).label }}</span></td>
+                  <td>
+                    <span :class="prepSeriesSummary(e).cls" class="hb-chip">{{ prepSeriesSummary(e).label }}</span>
+                    <!-- 2.16.0-dev.15 (R4): série bez jazyka – jedno potvrzení pro celou sérii (i díly načtené později) -->
+                    <button v-if="prepSeriesMissLang(e.rows)" type="button" @click.stop="prepSeriesConfirm(e, prepSeriesMissLang(e.rows))"
+                            :class="prepConfirm === 'sc:' + e.show + '|' + e.season ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-sec'"
+                            :title="t('prep_series_confirm_tip', prepLangFull(prepSeriesMissLang(e.rows)))" class="hb-btn hb-btn-xs mt-1.5 block" data-prep-series-confirm>
+                      {{ prepConfirm === 'sc:' + e.show + '|' + e.season ? t('confirm_click_again') : t('prep_series_confirm', prepLangFull(prepSeriesMissLang(e.rows))) }}</button>
+                  </td>
                   <td class="hb-col-act"></td>
                 </tr>
                 <!-- film (nebo díl rozbalené série – pod hlavičkou série jako větev stromu) -->
                 <template v-for="(row, ri) in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'r' + row.id">
                   <tr :data-prep-row="row.id" @click="prepOpenDetail(row)"
                       :class="[prepSel.includes(row.id) ? 'bg-sky-950/30' : '', prepRowDim(row) ? 'opacity-70' : '']" class="hover:bg-slate-800/40 cursor-pointer align-top">
-                    <td @click.stop><input type="checkbox" :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer mt-0.5"></td>
+                    <td @click.stop><input type="checkbox" :value="row.id" v-model="prepSel" @change="prepRowCheck(row, $event)" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer mt-0.5"></td>
                     <td :class="prepTreeCls(e, ri, row)">
                       <div class="flex items-start gap-1.5 min-w-0">
-                        <button v-if="(row.jobs || []).length > 1 && prepState(row).k !== 'queued'" type="button" @click.stop="prepToggleJobs(row)" :aria-expanded="prepJobsOpen(row)"
+                        <button v-if="prepAllJobs(row).length > 1" type="button" @click.stop="prepToggleJobs(row)" :aria-expanded="prepJobsOpen(row)"
                                 :aria-label="t('prep_act_jobs_tip')" :title="t('prep_act_jobs_tip')" class="hb-tree-caret" data-prep-jobs-toggle>
                           <span class="ico-box" v-html="ico(prepJobsOpen(row) ? 'chevron-down' : 'chevron-right', 'w-4 h-4')"></span>
                         </button>
@@ -1708,7 +1724,7 @@ Core UI Architecture:
                         <div class="min-w-0 flex-1">
                           <div class="font-bold text-slate-50 text-[13px] truncate" :title="row.rel" data-prep-film>{{ prepFilmTitle(row) }}</div>
                           <div class="text-[11px] text-slate-500 font-mono truncate" :title="row.rel">{{ row.name }}</div>
-                          <div class="text-[11px] text-slate-400 truncate mt-0.5">{{ prepFilmSub(row) }}<template v-if="prepBitrateText(row)"> · <span :title="prepBitrateTip(row)" data-prep-bitrate>{{ prepBitrateText(row) }}</span></template><template v-if="(row.jobs || []).length > 1"> · {{ t('prep_jobs_n', row.jobs.length) }}</template></div>
+                          <div class="text-[11px] text-slate-400 truncate mt-0.5">{{ prepFilmSub(row) }}<template v-if="prepBitrateText(row)"> · <span :title="prepBitrateTip(row)" data-prep-bitrate>{{ prepBitrateText(row) }}</span></template><template v-if="prepAllJobs(row).length > 1"> · {{ t('prep_jobs_n', prepAllJobs(row).length) }}</template></div>
                         </div>
                       </div>
                     </td>
@@ -1718,46 +1734,49 @@ Core UI Architecture:
                           <span class="font-mono font-bold text-slate-100">{{ prepFmtDur(prepMain(row).duration) }}</span>
                           <span v-if="prepMain(row).res" class="hb-chip hb-chip-indigo">{{ prepMain(row).res }}</span>
                           <span v-for="h in prepHdrChips(prepMain(row))" :key="h.k" :title="h.tip" :class="h.cls" class="hb-chip" data-prep-hdr>{{ h.label }}</span>
-                          <span v-if="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null)" :title="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).tip"
-                                :class="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).cls" class="hb-chip" data-prep-deint>{{ prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).label }}</span>
+                          <span v-if="prepAllJobs(row).length <= 1 && prepDeintChip(row, prepOne(row))" :title="prepDeintChip(row, prepOne(row)).tip"
+                                :class="prepDeintChip(row, prepOne(row)).cls" class="hb-chip" data-prep-deint>{{ prepDeintChip(row, prepOne(row)).label }}</span>
                         </div>
                         <div v-if="row.info && row.info.disc && row.info.disc !== 'file'" class="text-[11px] text-slate-500 mt-0.5" :title="prepTitlesTip(row)">{{ row.tsum && row.tsum.series ? t('prep_disc_titles_ser', row.info.titles_long || row.info.titles || 0) : t('prep_disc_titles', prepMain(row).hb || '?', row.info.titles_long || row.info.titles || 0) }}</div>
                       </template>
                       <span v-else class="text-slate-600">—</span>
                     </td>
-                    <!-- jediná úloha: výsledek přímo v řádku; víc úloh: pod zdrojem jako strom; bez úlohy: stopy zdroje šedě -->
-                    <template v-if="(row.jobs || []).length === 1">
+                    <!-- jediná úloha (rozpracovaná i odeslaná): výsledek přímo v řádku; víc úloh: pod zdrojem jako strom (i odeslané
+                         a převedené – 2.16.0-dev.15, P4/P5); bez úlohy: stopy zdroje šedě s popiskem Zdroj (P13) -->
+                    <template v-if="prepOne(row)">
                       <td>
-                        <div v-if="prepAudioWarn(row.jobs[0])" class="text-[11px] text-amber-300 font-bold mb-1" data-prep-audio-warn><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3 h-3')"></span>{{ prepAudioWarn(row.jobs[0]) }}</div>
+                        <div v-if="prepAudioWarn(prepOne(row))" class="text-[11px] text-amber-300 font-bold mb-1" data-prep-audio-warn><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3 h-3')"></span>{{ prepAudioWarn(prepOne(row)) }}</div>
                         <div class="flex flex-wrap gap-1" data-prep-audio-out>
-                          <span v-for="a in prepAudioOutChips(row.jobs[0])" :key="a.k" :title="a.tip" class="hb-tag hb-tag-trk"><span class="hb-tag-main">{{ a.src }}</span><span class="hb-tag-sub">→ {{ a.res }}</span></span>
+                          <span v-for="a in prepAudioOutChips(prepOne(row))" :key="a.k" :title="a.tip" class="hb-tag hb-tag-trk"><span class="hb-tag-main">{{ a.src }}</span><span class="hb-tag-sub">→ {{ a.res }}</span></span>
                         </div>
                       </td>
                       <td>
-                        <div v-if="prepSubsOutChips(row.jobs[0]).length" class="flex flex-wrap gap-1" data-prep-subs-out>
-                          <span v-for="x in prepSubsOutChips(row.jobs[0])" :key="x.k" :title="x.tip" class="hb-tag hb-tag-trk"><span class="hb-tag-main">{{ x.lang }}</span><span v-if="x.flags" class="hb-tag-flag">{{ x.flags }}</span></span>
+                        <div v-if="prepSubsOutChips(prepOne(row)).length" class="flex flex-wrap gap-1" data-prep-subs-out>
+                          <span v-for="x in prepSubsOutChips(prepOne(row))" :key="x.k" :title="x.tip" class="hb-tag hb-tag-trk"><span class="hb-tag-main">{{ x.lang }}</span><span v-if="x.flags" class="hb-tag-flag">{{ x.flags }}</span></span>
                         </div>
                         <span v-else class="text-slate-600">—</span>
                       </td>
                       <td>
-                        <select :name="'pps' + row.jobs[0].draft" :aria-label="t('prep_preset_choose')" :value="row.jobs[0].preset_key || ''" @change="prepJobPreset(row.jobs[0], $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="row.jobs[0].preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
-                          <option v-if="!row.jobs[0].preset_key" value="">{{ t('prep_preset_pick') }}</option>
-                          <optgroup v-for="g in prepPresetMenu(row.jobs[0])" :key="'pm' + row.jobs[0].draft + g.label" :label="g.label">
-                            <option v-for="p in g.items" :key="'pmo' + row.jobs[0].draft + p.key" :value="p.key">{{ p.name }}</option>
+                        <select v-if="prepOne(row).kind === 'draft'" :name="'pps' + prepOne(row).draft" :aria-label="t('prep_preset_choose')" :value="prepOne(row).preset_key || ''" @change="prepJobPreset(prepOne(row), $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="prepOne(row).preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
+                          <option v-if="!prepOne(row).preset_key" value="">{{ t('prep_preset_pick') }}</option>
+                          <optgroup v-for="g in prepPresetMenu(prepOne(row))" :key="'pm' + prepOne(row).draft + g.label" :label="g.label">
+                            <option v-for="p in g.items" :key="'pmo' + prepOne(row).draft + p.key" :value="p.key">{{ p.name }}</option>
                           </optgroup>
-                          <option v-if="!prepPresetAll[row.jobs[0].draft]" value="__more">{{ t('prep_preset_more') }}</option>
+                          <option v-if="!prepPresetAll[prepOne(row).draft]" value="__more">{{ t('prep_preset_more') }}</option>
                         </select>
-                        <div v-if="row.jobs[0].preset_key && prepPresetWhy(row.jobs[0]).text" :class="prepPresetWhy(row.jobs[0]).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(row.jobs[0]).text }}</div>
+                        <div v-else class="font-bold text-violet-200/90" data-prep-sent-preset>{{ prepOne(row).preset || '—' }}</div>
+                        <div v-if="prepOne(row).kind === 'draft' && prepOne(row).preset_key && prepPresetWhy(prepOne(row)).text" :class="prepPresetWhy(prepOne(row)).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(prepOne(row)).text }}</div>
                       </td>
-                      <td class="font-mono text-[11px] text-slate-200 hb-fname" :title="row.jobs[0].out" data-prep-out>{{ prepBreakName(row.jobs[0].out) }}</td>
+                      <td class="font-mono text-[11px] text-slate-200 hb-fname" :title="prepOne(row).out" data-prep-out>{{ prepBreakName(prepOne(row).out) }}</td>
                     </template>
-                    <template v-else-if="(row.jobs || []).length > 1">
+                    <template v-else-if="prepAllJobs(row).length > 1">
                       <td class="text-[11px] text-slate-500" colspan="4">
-                        <button v-if="!prepJobsOpen(row) && prepState(row).k !== 'queued'" type="button" @click.stop="prepToggleJobs(row)" class="hb-link" data-prep-jobs-show>{{ t('prep_jobs_show', row.jobs.length) }}</button>
+                        <button v-if="!prepJobsOpen(row)" type="button" @click.stop="prepToggleJobs(row)" class="hb-link" data-prep-jobs-show>{{ t('prep_jobs_show', prepAllJobs(row).length) }}</button>
                       </td>
                     </template>
                     <template v-else>
-                      <td>
+                      <td :title="t('prep_src_tracks_tip')">
+                        <div class="text-[10px] font-bold uppercase tracking-wide text-slate-500 mb-0.5" data-prep-src-lbl>{{ t('prep_src_tracks') }}</div>
                         <div class="flex flex-wrap gap-1" data-prep-audio-src>
                           <span v-for="(a, i) in prepAudioChips(row)" :key="'a' + i" :title="a.tip" class="hb-tag hb-tag-trk hb-tag-dim"><span class="hb-tag-main">{{ a.label }}</span></span>
                         </div>
@@ -1771,13 +1790,21 @@ Core UI Architecture:
                       <td class="font-mono text-[11px] text-slate-400 hb-fname" :title="row.state && row.state.done_name">{{ prepBreakName((row.state && row.state.k === 'done' && row.state.done_name) || '—') }}</td>
                     </template>
                     <td>
-                      <span :class="prepState(row).cls" class="hb-chip" :data-prep-state="prepState(row).k">{{ prepState(row).label }}</span>
+                      <span v-if="!prepRowSummary(row).length" :class="prepState(row).cls" class="hb-chip" :data-prep-state="prepState(row).k">{{ prepState(row).label }}</span>
+                      <!-- zdroj s víc úlohami (N8): stav po úlohách místo jednoho štítku -->
+                      <div v-else class="flex flex-wrap gap-1" :data-prep-state="prepState(row).k" data-prep-state-sum>
+                        <span v-for="c in prepRowSummary(row)" :key="'sum' + c.k" :class="c.cls" class="hb-chip" :data-prep-sum="c.k">{{ c.label }}</span>
+                      </div>
                       <div v-if="prepLive(row)" class="mt-1.5 space-y-1">
                         <div class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
                         <div class="text-[10px] text-slate-400 font-mono">{{ prepLiveText(row) }}</div>
                       </div>
                       <div v-for="ln in prepStateLines(row)" :key="ln.k" :class="ln.cls" class="text-[11px] mt-1 break-words hb-clamp2" :title="ln.text">{{ ln.text }}</div>
                       <div v-for="w in prepWarnings(row)" :key="w.k" :title="w.tip" class="text-[11px] text-amber-300 mt-1"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ w.label }}</div>
+                      <button v-if="prepSeriesOfRow(row) && prepSeriesMissLang([row])" type="button" @click.stop="prepSeriesConfirm(prepSeriesOfRow(row), prepSeriesMissLang([row]))"
+                              :class="prepConfirm === 'sc:' + prepSeriesOfRow(row).show + '|' + prepSeriesOfRow(row).season ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-sec'"
+                              :title="t('prep_series_confirm_tip', prepLangFull(prepSeriesMissLang([row])))" class="hb-btn hb-btn-xs mt-1.5 block" data-prep-series-confirm>
+                        {{ prepConfirm === 'sc:' + prepSeriesOfRow(row).show + '|' + prepSeriesOfRow(row).season ? t('confirm_click_again') : t('prep_series_confirm', prepLangFull(prepSeriesMissLang([row]))) }}</button>
                     </td>
                     <td class="hb-col-act" @click.stop>
                       <div data-hb-pop="end" class="inline-flex items-center justify-end gap-1.5">
@@ -1786,7 +1813,7 @@ Core UI Architecture:
                           <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ (row.jobs || []).filter(j => j.k === 'ready').length }}</span>
                           <span class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
                         </button>
-                        <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length === 1" type="button" @click="edOpenDraft(row, { draft: row.jobs[0].draft })" :aria-label="t('prep_act_edit')"
+                        <button v-if="['ready', 'review'].includes(prepState(row).k) && prepOne(row) && prepOne(row).kind === 'draft'" type="button" @click="edOpenDraft(row, { draft: prepOne(row).draft })" :aria-label="t('prep_act_edit')"
                                 :class="prepState(row).k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq" data-prep-job>
                           <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
                         </button>
@@ -1808,9 +1835,10 @@ Core UI Architecture:
                     </td>
                   </tr>
                   <!-- úlohy zdroje (hlavní úloha, verze 1080p, bonusy, díly …) – větve stromu pod zdrojem -->
-                  <template v-if="(row.jobs || []).length > 1 && prepJobsOpen(row)">
-                    <tr v-for="(j, ji) in row.jobs" :key="'j' + j.draft" :class="prepJobChecked(row, j) ? 'bg-sky-950/30' : 'bg-slate-950/30'" class="align-top" :data-prep-subjob="j.draft">
-                      <td @click.stop><input type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer mt-0.5" data-prep-job-check></td>
+                  <template v-if="prepAllJobs(row).length > 1 && prepJobsOpen(row)">
+                    <tr v-for="(j, ji) in prepAllJobs(row)" :key="'j' + j.kind + j.draft" :class="[j.kind === 'draft' && prepJobChecked(row, j) ? 'bg-sky-950/30' : 'bg-slate-950/30', j.kind === 'sent' && j.k === 'done' ? 'opacity-75' : '']" class="align-top"
+                        :data-prep-subjob="j.kind === 'draft' ? j.draft : null" :data-prep-sentjob="j.kind === 'sent' ? j.job : null">
+                      <td @click.stop><input v-if="j.kind === 'draft'" type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer mt-0.5" data-prep-job-check></td>
                       <td :class="prepTreeJobCls(e, ri, ji, row)">
                         <div class="font-bold text-slate-200 text-[12px]">{{ prepJobLabel(row, j) }}</div>
                         <div v-if="j.variant === '1080p'" class="text-[11px] text-slate-500">{{ t('prep_job_1080p_sub') }}</div>
@@ -1834,28 +1862,37 @@ Core UI Architecture:
                         <span v-else class="text-slate-600">—</span>
                       </td>
                       <td>
-                        <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
+                        <select v-if="j.kind === 'draft'" :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
                           <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
                           <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
                             <option v-for="p in g.items" :key="'pmo' + j.draft + p.key" :value="p.key">{{ p.name }}</option>
                           </optgroup>
                           <option v-if="!prepPresetAll[j.draft]" value="__more">{{ t('prep_preset_more') }}</option>
                         </select>
-                        <div v-if="j.preset_key && prepPresetWhy(j).text" :class="prepPresetWhy(j).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(j).text }}</div>
+                        <div v-else class="font-bold text-violet-200/90" data-prep-sent-preset>{{ j.preset || '—' }}</div>
+                        <div v-if="j.kind === 'draft' && j.preset_key && prepPresetWhy(j).text" :class="prepPresetWhy(j).warn ? 'text-amber-300' : 'text-slate-500'" class="text-[11px] mt-0.5">{{ prepPresetWhy(j).text }}</div>
                       </td>
                       <td class="font-mono text-[11px] text-slate-200 hb-fname" :title="j.out">{{ prepBreakName(j.out) }}</td>
                       <td>
-                        <span :class="prepJobState(j).cls" class="hb-chip">{{ prepJobState(j).label }}</span>
-                        <div v-for="r in j.reasons" :key="'jr' + r.code" class="text-[11px] text-amber-300 mt-1">{{ prepReasonText(r) }}</div>
-                        <div v-if="j.manual" class="text-[11px] text-sky-300/80 mt-1">{{ t('prep_state_manual') }}</div>
+                        <span :class="prepAnyJobState(j).cls" class="hb-chip" :data-prep-job-state="j.kind === 'sent' ? j.k : j.k">{{ prepAnyJobState(j).label }}</span>
+                        <template v-if="j.kind === 'draft'">
+                          <div v-for="r in j.reasons" :key="'jr' + r.code" class="text-[11px] text-amber-300 mt-1">{{ prepReasonText(r) }}</div>
+                          <div v-if="j.manual" class="text-[11px] text-sky-300/80 mt-1">{{ t('prep_state_manual') }}</div>
+                          <div v-if="j.done_before" class="text-[11px] text-emerald-300/80 mt-1">{{ t('prep_job_done_before') }}</div>
+                        </template>
                       </td>
                       <td class="hb-col-act">
                         <div data-hb-pop="end" class="inline-flex items-center justify-end gap-1.5">
-                          <button v-if="j.k === 'ready'" type="button" @click="prepQueueDrafts([j.draft])" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_act_queue')" class="group hb-btn-sq hb-sq-pri" data-prep-subjob-queue>
-                            <span class="ico-box" v-html="ico('queue-add')"></span><span class="hb-btn-expand">{{ t('prep_act_queue') }}</span>
-                          </button>
-                          <button type="button" @click="edOpenDraft(row, { draft: j.draft })" :aria-label="t('prep_act_edit')" :class="j.k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq" data-prep-subjob-edit>
-                            <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
+                          <template v-if="j.kind === 'draft'">
+                            <button v-if="j.k === 'ready'" type="button" @click="prepQueueDrafts([j.draft])" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_act_queue')" class="group hb-btn-sq hb-sq-pri" data-prep-subjob-queue>
+                              <span class="ico-box" v-html="ico('queue-add')"></span><span class="hb-btn-expand">{{ t('prep_act_queue') }}</span>
+                            </button>
+                            <button type="button" @click="edOpenDraft(row, { draft: j.draft })" :aria-label="t('prep_act_edit')" :class="j.k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq" data-prep-subjob-edit>
+                              <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
+                            </button>
+                          </template>
+                          <button v-else-if="j.k !== 'done'" type="button" @click="prepGoQueue(row, j.job)" :aria-label="t('prep_act_open_job')" class="group hb-btn-sq" data-prep-sentjob-goqueue>
+                            <span class="ico-box" v-html="ico('list')"></span><span class="hb-btn-expand">{{ t('prep_act_open_job') }}</span>
                           </button>
                         </div>
                       </td>
@@ -1894,7 +1931,7 @@ Core UI Architecture:
             <div v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'pm' + row.id" @click="prepOpenDetail(row)" :data-prep-card="row.id"
                  :class="[prepSel.includes(row.id) ? 'border-sky-600' : '', prepRowDim(row) ? 'opacity-70' : '', e.type === 'series' ? 'hb-card-branch' : '']" class="hb-card p-3 space-y-1.5 cursor-pointer">
               <div class="flex items-start gap-2">
-                <input type="checkbox" @click.stop :value="row.id" v-model="prepSel" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
+                <input type="checkbox" @click.stop :value="row.id" v-model="prepSel" @change="prepRowCheck(row, $event)" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
                 <div class="min-w-0 flex-1">
                   <div class="font-bold text-slate-50 text-sm truncate">{{ prepFilmTitle(row) }}</div>
                   <div class="text-[11px] text-slate-500 font-mono truncate">{{ row.name }}</div>
@@ -1907,14 +1944,19 @@ Core UI Architecture:
                   <span class="font-mono font-bold text-slate-200">{{ prepFmtDur(prepMain(row).duration) }}</span>
                   <span v-if="prepMain(row).res" class="hb-chip hb-chip-indigo">{{ prepMain(row).res }}</span>
                   <span v-for="h in prepHdrChips(prepMain(row))" :key="'m' + h.k" :title="h.tip" :class="h.cls" class="hb-chip" data-prep-card-hdr>{{ h.label }}</span>
-                  <span v-if="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null)" :class="prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).cls" class="hb-chip" data-prep-card-deint>{{ prepDeintChip(row, (row.jobs || []).length === 1 ? row.jobs[0] : null).label }}</span>
+                  <span v-if="prepAllJobs(row).length <= 1 && prepDeintChip(row, prepOne(row))" :class="prepDeintChip(row, prepOne(row)).cls" class="hb-chip" data-prep-card-deint>{{ prepDeintChip(row, prepOne(row)).label }}</span>
                 </template>
                 <span v-if="row.size" class="text-slate-500 font-mono">{{ prepFmtSize(row.size) }}</span>
               </div>
               <div v-if="row.tsum && row.tsum.series" class="text-[11px] text-teal-300" data-prep-card-series>{{ t('prep_ser_row', row.tsum.series.season, row.tsum.series.n || 0) }}</div>
-              <div v-for="j in (row.jobs || [])" :key="'mj' + j.draft" class="text-[11px] text-slate-300 border-l-2 border-sky-800/70 pl-2 space-y-1" :data-prep-card-job="j.draft">
-                <div class="flex flex-wrap items-center gap-1.5 min-w-0" @click.stop>
-                  <input v-if="(row.jobs || []).length > 1" type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer" data-prep-card-job-check>
+              <div v-for="j in prepAllJobs(row)" :key="'mj' + j.kind + j.draft" class="text-[11px] text-slate-300 border-l-2 border-sky-800/70 pl-2 space-y-1" :data-prep-card-job="j.kind === 'draft' ? j.draft : null" :data-prep-card-sent="j.kind === 'sent' ? j.job : null">
+                <div v-if="j.kind === 'sent'" class="flex flex-wrap items-center gap-1.5 min-w-0" @click.stop>
+                  <span class="text-slate-400">{{ prepJobLabel(row, j) }}</span>
+                  <span :class="prepSentState(j).cls" class="hb-chip">{{ prepSentState(j).label }}</span>
+                  <button v-if="j.k !== 'done'" type="button" @click="prepGoQueue(row, j.job)" class="hb-link">{{ t('prep_act_open_job') }}</button>
+                </div>
+                <div v-else class="flex flex-wrap items-center gap-1.5 min-w-0" @click.stop>
+                  <input v-if="prepAllJobs(row).length > 1" type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer" data-prep-card-job-check>
                   <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] flex-1 min-w-0" data-prep-preset-sel>
                           <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
                           <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
@@ -1924,7 +1966,7 @@ Core UI Architecture:
                         </select>
                 </div>
                 <div class="font-mono hb-fname text-slate-300">{{ prepBreakName(j.out) }}</div>
-                <div v-if="(row.jobs || []).length > 1" class="flex flex-wrap items-center gap-1.5 text-slate-400"><span>{{ prepJobLabel(row, j) }}</span><span :class="prepJobState(j).cls" class="hb-chip">{{ prepJobState(j).label }}</span><span v-if="(row.jobs || []).length > 1 && prepDeintChip(row, j)" :class="prepDeintChip(row, j).cls" class="hb-chip">{{ prepDeintChip(row, j).label }}</span></div>
+                <div v-if="j.kind === 'draft' && prepAllJobs(row).length > 1" class="flex flex-wrap items-center gap-1.5 text-slate-400"><span>{{ prepJobLabel(row, j) }}</span><span :class="prepJobState(j).cls" class="hb-chip">{{ prepJobState(j).label }}</span><span v-if="prepDeintChip(row, j)" :class="prepDeintChip(row, j).cls" class="hb-chip">{{ prepDeintChip(row, j).label }}</span></div>
                 <div v-if="prepAudioWarn(j)" class="text-amber-300 font-bold"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3 h-3')"></span>{{ prepAudioWarn(j) }}</div>
                 <div v-if="prepAudioOutChips(j).length" class="flex flex-wrap items-center gap-1" data-prep-card-audio>
                   <span class="text-[10px] text-slate-500 font-bold mr-0.5">{{ t('ed_tab_audio') }}</span>
@@ -1935,7 +1977,7 @@ Core UI Architecture:
                   <span v-for="x in prepSubsOutChips(j)" :key="x.k" :title="x.tip" class="hb-tag hb-tag-trk"><span class="hb-tag-main">{{ x.lang }}</span><span v-if="x.flags" class="hb-tag-flag">{{ x.flags }}</span></span>
                 </div>
               </div>
-              <template v-if="!(row.jobs || []).length">
+              <template v-if="!prepAllJobs(row).length">
                 <div v-if="prepAudioChips(row).length" class="flex flex-wrap items-center gap-1 text-[11px]" data-prep-card-audio-src>
                   <span class="text-[10px] text-slate-500 font-bold mr-0.5">{{ t('ed_tab_audio') }}</span>
                   <span v-for="(a, i) in prepAudioChips(row)" :key="'ma' + i" :title="a.tip" class="hb-tag hb-tag-trk hb-tag-dim"><span class="hb-tag-main">{{ a.label }}</span></span>
@@ -1991,7 +2033,8 @@ Core UI Architecture:
           <button type="button" @click="toggleMonTools()" :aria-expanded="monToolsOpen" class="w-full flex items-center justify-between gap-3 cursor-pointer text-left">
             <span class="flex items-center gap-2 flex-wrap text-xs font-bold">
               <span :class="monToolsSummary.cls" class="border px-2.5 py-1 rounded-lg">{{ monToolsSummary.text }}</span>
-              <span v-if="state.storage_mounts" :class="(state.storage_mounts.inputs_ok && !state.output_storage?.is_low_space) ? 'bg-emerald-950 border-emerald-700 text-emerald-300' : 'bg-amber-950 border-amber-600 text-amber-200'" class="border px-2.5 py-1 rounded-lg">{{ t('mon_mgr_storage_lbl') }}: {{ (state.storage_mounts.inputs_ok && !state.output_storage?.is_low_space) ? 'OK ✓' : t('mon_check_lbl') }}</span>
+              <!-- 2.16.0-dev.15 (P28): OK jen když jdou Inputs i Outputs (dřív „OK ✓“ i s nefunkčním Outputs) -->
+              <span v-if="state.storage_mounts" :class="monStorageOk ? 'bg-emerald-950 border-emerald-700 text-emerald-300' : 'bg-amber-950 border-amber-600 text-amber-200'" class="border px-2.5 py-1 rounded-lg" data-mon-storage>{{ t('mon_mgr_storage_lbl') }}: {{ monStorageOk ? 'OK ✓' : t('mon_check_lbl') }}</span>
             </span>
             <span class="ico-box text-slate-400" v-html="ico(monToolsOpen ? 'chevron-up' : 'chevron-down', 'w-4 h-4')"></span>
           </button>
@@ -3457,6 +3500,31 @@ Core UI Architecture:
                 <div class="text-xs text-slate-400 mt-0.5">{{ t('pp_interlace_desc') }}</div>
               </div>
             </button>
+            <!-- jaký filtr (2.16.0-dev.15, autor 14. 12.): platí pro úlohy z Přípravy i pro „Zapnout …“ v editoru úlohy -->
+            <div class="pl-14 -mt-2 space-y-2" data-set-prep-deint>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+                <label class="flex items-center gap-2">
+                  <span class="text-slate-400 font-bold">{{ t('ed_flt_deint') }}</span>
+                  <select name="set_prep_deint_filter" :aria-label="t('ed_flt_deint')" :value="deintCfg().filter" @change="ppSetDeint('deint_filter', $event.target.value)" class="hb-field" data-set-prep-deint-filter>
+                    <option value="bwdif">Bwdif ({{ t('set_deint_dflt') }})</option><option value="yadif">Yadif</option><option value="decomb">Decomb</option>
+                  </select>
+                </label>
+                <label class="flex items-center gap-2">
+                  <span class="text-slate-400 font-bold">{{ t('ed_flt_preset') }}</span>
+                  <select name="set_prep_deint_preset" :aria-label="t('ed_flt_preset')" :value="deintCfg().preset" @change="ppSetDeint('deint_preset', $event.target.value)" class="hb-field" data-set-prep-deint-preset>
+                    <option v-for="o in deintPresetOpts(deintCfg().filter)" :key="'dp' + o.k" :value="o.k">{{ o.label }}</option>
+                  </select>
+                </label>
+                <label class="flex items-center gap-2">
+                  <span class="text-slate-400 font-bold">{{ t('ed_flt_comb') }}</span>
+                  <select name="set_prep_comb_detect" :aria-label="t('ed_flt_comb')" :value="deintCfg().comb" @change="ppSetDeint('comb_detect', $event.target.value)" class="hb-field" data-set-prep-comb>
+                    <option value="default">{{ t('ed_default') }}</option><option value="permissive">{{ t('ed_comb_less') }}</option>
+                    <option value="fast">{{ t('ed_comb_fast') }}</option><option value="off">{{ t('set_deint_comb_off') }}</option>
+                  </select>
+                </label>
+              </div>
+              <div class="text-[11px] text-slate-400">{{ t('set_deint_help') }}</div>
+            </div>
 
             <!-- skenů najednou -->
             <div class="flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
@@ -3610,7 +3678,7 @@ Core UI Architecture:
                     </button>
                   </div>
                   <div class="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
-                    <span class="hb-orig hb-orig-preset"><span class="ico-box" v-html="ico('stack', 'w-3 h-3')"></span>{{ t('orig_preset') }}</span>
+                    <span class="hb-orig hb-orig-preset" :title="t('set_prep_orig_chip_tip')" data-set-prep-orig-chip><span class="ico-box" v-html="ico('stack', 'w-3 h-3')"></span>{{ t('orig_preset') }}</span>
                     <span>{{ t('set_prep_ac3_preset_note') }}</span>
                   </div>
                 </div>
@@ -3708,6 +3776,31 @@ Core UI Architecture:
                   <div v-if="x.folder && state.settings.prep_film_folder !== 'always'" class="text-slate-500 font-sans">{{ t('set_prep_folder_preview_bonus', x.folder) }}</div>
                 </div>
                 <div v-if="!prepNamingPreview.length" class="text-slate-500">…</div>
+              </div>
+              <!-- díly seriálu (2.16.0-dev.15, R6): šablona názvu dílu a rok v názvu seriálu – stejně pro díly ze souborů i z disku -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2" data-set-prep-episodes>
+                <label class="block">
+                  <span class="text-xs font-bold text-slate-200">{{ t('set_prep_ep_tpl') }}</span>
+                  <input type="text" name="set_prep_episode_tpl" :value="setDraftVal('episode_tpl', state.settings.prep_episode_tpl || prepEpisodeTplDefault)" @input="setDraftInput('episode_tpl', $event)" @change="setPrepFolder('prep_episode_tpl', $event.target.value); setDraftDone('episode_tpl')" @blur="setDraftDone('episode_tpl')" data-instant-save="1" spellcheck="false" class="w-full hb-field font-mono mt-1" data-set-prep-episode-tpl>
+                  <span class="block text-[11px] text-slate-400 mt-1">{{ t('set_prep_ep_tpl_desc') }}</span>
+                </label>
+                <div>
+                  <button type="button" role="switch" :aria-checked="Boolean(state.settings.prep_series_year)" @click="setPrepFolder('prep_series_year', !state.settings.prep_series_year)" class="w-full text-left flex items-start gap-3 cursor-pointer" data-set-prep-series-year>
+                    <div :class="state.settings.prep_series_year ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5 shrink-0"><div :class="state.settings.prep_series_year ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                    <div>
+                      <div class="text-xs font-bold text-slate-200">{{ t('set_prep_series_year') }}</div>
+                      <div class="text-[11px] text-slate-400 mt-0.5">{{ t('set_prep_series_year_desc') }}</div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+              <div class="hb-well p-2.5 space-y-1 text-[11px] font-mono" data-set-prep-episode-preview>
+                <div class="text-slate-500 font-sans font-bold">{{ t('set_prep_ep_preview') }}</div>
+                <div v-for="(x, i) in prepEpisodePreview" :key="'eprev' + i" class="break-all">
+                  <span class="text-slate-500">{{ x.src }}</span> → <span v-if="x.folder" class="text-amber-300">{{ x.folder }}/</span><span class="text-emerald-300">{{ x.out }}</span>
+                </div>
+                <div v-if="prepEpisodePreview.some(x => x.off)" class="text-slate-500 font-sans">{{ t('set_prep_ep_off') }}</div>
+                <div v-if="!prepEpisodePreview.length" class="text-slate-500">…</div>
               </div>
             </div>
 
@@ -4159,7 +4252,7 @@ Core UI Architecture:
               <button type="button" @click="toggleSecNet()" :aria-expanded="secNetExpanded" class="w-full p-4 flex items-center justify-between gap-3 text-left cursor-pointer">
                 <span class="min-w-0">
                   <span class="text-sm font-black text-white flex items-center gap-2"><span class="ico-box text-sky-400" v-html="ico('server', 'w-4 h-4')"></span><span>{{ t('sec_card_network') }}</span></span>
-                  <span class="block text-[11px] text-slate-400 mt-1">{{ secNetSummary }}</span>
+                  <span class="block text-[11px] text-slate-400 mt-1">{{ secNetSummary }}<span v-if="secNetDirty" class="text-amber-300 font-bold"> · {{ t('sec_net_unsaved') }}</span></span>
                 </span>
                 <span class="ico-box text-slate-400 shrink-0 transition-transform" :class="secNetExpanded ? 'rotate-180' : ''" v-html="ico('chevron-down', 'w-5 h-5')"></span>
               </button>
@@ -4206,7 +4299,7 @@ Core UI Architecture:
                 </div>
                 <div v-if="secInfo.proxy_hint && !(secNet.behind_proxy && secNet.proxiesText.includes(secInfo.peer_ip))" class="hb-well p-3 border-amber-800/60 text-xs text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <span>{{ t('sec_proxy_hint', secInfo.peer_ip) }}</span>
-                  <button type="button" @click="secNet.behind_proxy = true; secNet.proxiesText = secInfo.peer_ip" class="hb-btn hb-btn-warn shrink-0">{{ t('sec_proxy_use_btn', secInfo.peer_ip) }}</button>
+                  <button type="button" @click="secUseProxyIp()" class="hb-btn hb-btn-warn shrink-0">{{ t('sec_proxy_use_btn', secInfo.peer_ip) }}</button>
                 </div>
                 <button type="button" role="switch" :aria-checked="Boolean(secNet.public_stats)" @click="secNet.public_stats = !secNet.public_stats" class="w-full text-left flex items-start gap-3 cursor-pointer">
                   <div :class="secNet.public_stats ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="secNet.public_stats ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
@@ -4216,9 +4309,12 @@ Core UI Architecture:
                   </div>
                 </button>
                 <div class="text-[11px] text-slate-400 font-mono break-all">{{ t('sec_your_ip', secInfo.client_ip || '?') }}<span v-if="secInfo.home_bypass && secInfo.enabled" :class="secInfo.is_home_now ? 'text-emerald-300' : 'text-amber-300'"> · {{ secInfo.is_home_now ? t('sec_home_now_yes') : t('sec_home_now_no') }}</span><span v-if="secInfo.via_cloudflare" class="text-sky-300"> · Cloudflare</span></div>
-                <button type="button" @click="securitySaveNetwork()" :disabled="secForm.busy" class="hb-btn hb-btn-pri">
-                  <span class="ico-box" v-html="ico('save', 'w-4 h-4')"></span><span>{{ t('sec_network_save_btn') }}</span>
-                </button>
+                <div class="flex flex-wrap items-center gap-3">
+                  <button type="button" @click="securitySaveNetwork()" :disabled="secForm.busy" :class="secNetDirty ? 'hb-sync-pulse' : ''" class="hb-btn hb-btn-pri">
+                    <span class="ico-box" v-html="ico('save', 'w-4 h-4')"></span><span>{{ t('sec_network_save_btn') }}</span>
+                  </button>
+                  <span v-if="secNetDirty" class="text-xs font-bold text-amber-300" data-sec-net-unsaved>{{ t('sec_net_unsaved') }}</span>
+                </div>
               </div>
               </div>
             </div>
@@ -4300,9 +4396,9 @@ Core UI Architecture:
                   <span>{{ isCheckingGitHub ? '...' : t('set_check_ghcr_btn') }}</span>
                 </button>
                 <button type="button" v-if="state.github_updater?.update_available && state.github_updater?.docker_sock_available" @click="triggerClusterUpdate" :disabled="isUpdatingFromGitHub || updateWaitActive"
-                        class="hb-btn hb-btn-pri flex-1">
+                        :class="confirmingMgrUpdate ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-pri'" class="hb-btn flex-1" data-mgr-update>
                   <span class="ico-box" v-html="ico('refresh', 'w-4 h-4')"></span>
-                  <span>{{ (isUpdatingFromGitHub || updateWaitActive) ? t('set_ota_updating_btn') : t('ota_recreate_btn') }}</span>
+                  <span>{{ (isUpdatingFromGitHub || updateWaitActive) ? t('set_ota_updating_btn') : (confirmingMgrUpdate ? t('confirm_click_again') : t('ota_recreate_btn')) }}</span>
                 </button>
               </div>
               <p v-if="state.github_updater?.update_available && !state.github_updater?.docker_sock_available" class="text-[11px] text-amber-200 font-mono bg-amber-950/60 border border-amber-700/70 rounded-lg px-3 py-2 leading-relaxed">{{ t('set_ota_manual_hint') }}</p>
@@ -4448,10 +4544,14 @@ Core UI Architecture:
        Smazat a Odebrat); stránka má pod sebou místo, aby lišta nezakryla poslední řádek -->
   <div v-if="selDockTab" v-cloak data-sel-dock :data-sel-dock-tab="selDockTab"
        class="fixed bottom-20 md:bottom-4 left-1/2 -translate-x-1/2 z-50 w-[94%] max-w-5xl bg-slate-950/95 backdrop-blur-md border-2 border-sky-500 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-2xl">
-    <div class="flex items-center gap-3 flex-wrap">
-      <span class="text-xs sm:text-sm font-black text-white bg-sky-600 px-3 py-1 rounded-lg" data-sel-dock-count :data-prep-sel-count="selDockTab === 'prep' ? '' : null">{{ selDockCountText }}</span>
+    <!-- 2.16.0-dev.15 (P18): počet jako tichý text (dřív modré pole jako tlačítko), Zrušit výběr jako tlačítko s ×,
+         vybrané zdroje schované filtrem / hledáním vidět („+ 2 skryté“) a jdou zrušit -->
+    <div class="flex items-center gap-2.5 flex-wrap">
+      <span class="text-xs sm:text-sm font-bold text-sky-100" data-sel-dock-count :data-prep-sel-count="selDockTab === 'prep' ? '' : null">{{ selDockCountText }}</span>
+      <button v-if="selDockTab === 'prep' && prepSelHidden.length" type="button" @click="selDockClearHidden()" :title="t('sel_hidden_tip')" class="hb-chip hb-chip-amber cursor-pointer inline-flex items-center gap-1" data-sel-dock-hidden>
+        {{ t('sel_hidden_n', prepSelHidden.length) }}<span class="ico-box" v-html="ico('x', 'w-3 h-3')"></span></button>
       <button v-if="selDockTab === 'queue'" type="button" @click="selectAllVisibleWaiting" class="hb-link text-xs">{{ t('bulk_select_all') }}</button>
-      <button type="button" @click="selDockClear()" class="text-xs text-slate-300 hover:text-white font-semibold cursor-pointer" data-sel-dock-clear>{{ t('bulk_clear_sel') }}</button>
+      <button type="button" @click="selDockClear()" class="hb-btn hb-btn-sec hb-btn-s" data-sel-dock-clear><span>{{ t('bulk_clear_sel') }}</span><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
     </div>
     <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap">
       <!-- Fronta a Hledání -->
@@ -4475,23 +4575,23 @@ Core UI Architecture:
       </template>
       <!-- Nové úlohy: preset, RF a pravidla stop na vybrané úlohy; verze 1080p, název, načtení a odebrání na vybrané zdroje -->
       <div v-else-if="selDockTab === 'prep'" class="flex flex-wrap items-center gap-2" data-prep-bulk>
-        <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
-          <option value="">{{ t('prep_bulk_preset') }}…</option>
+        <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" :value="prepSelVals.preset === '*' ? '' : prepSelVals.preset" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy) || !prepSelJobIds.length" :title="t('prep_bulk_preset_tip')" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
+          <option value="">{{ prepSelVals.preset === '*' ? t('prep_preset_mixed') : t('prep_bulk_preset') + '…' }}</option>
           <optgroup v-for="g in edPresetGroups" :key="'bg' + g.label" :label="g.label">
             <option v-for="p in g.items" :key="'bp' + p.key" :value="p.key">{{ p.name }}</option>
           </optgroup>
         </select>
-        <select name="prep_bulk_rf" :aria-label="t('prep_bulk_rf')" @change="prepBulkRf($event)" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-bulk-rf>
-          <option value="">RF…</option>
-          <option v-for="q in prepRfOptions" :key="'rf' + q" :value="q">RF {{ q }}</option>
+        <select name="prep_bulk_rf" :aria-label="t('prep_bulk_rf')" :value="prepSelVals.rf === '*' ? '' : prepSelVals.rf" @change="prepBulkRf($event)" :disabled="Boolean(prepBulkBusy) || !prepSelJobIds.length" class="hb-field font-bold" data-prep-bulk-rf>
+          <option value="">{{ prepSelVals.rf === '*' ? t('prep_rf_mixed') : 'RF…' }}</option>
+          <option v-for="q in prepRfList(prepSelVals.rf)" :key="'rf' + q" :value="String(q)">RF {{ q }}</option>
         </select>
-        <button type="button" @click="prepBulk('rules')" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_rules')" class="group hb-btn-sq" data-prep-bulk-rules>
+        <button type="button" @click="prepBulk('rules')" :disabled="Boolean(prepBulkBusy) || !prepSelJobIds.length" :aria-label="t('prep_bulk_rules')" :title="t('prep_bulk_rules_tip')" class="group hb-btn-sq" data-prep-bulk-rules>
           <span class="ico-box" v-html="ico('rules')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rules') }}</span>
         </button>
-        <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :aria-label="t('prep_bulk_1080p')" class="group hb-btn-sq" data-prep-bulk-1080p>
-          <span class="ico-box" v-html="ico('res-down')"></span><span class="hb-btn-expand">+ {{ t('prep_bulk_1080p') }}</span>
+        <button type="button" @click="prepBulk('add1080')" :disabled="Boolean(prepBulkBusy) || !prepSelAny4k()" :aria-label="t('prep_bulk_1080p')" :title="t('prep_bulk_1080p_tip')" class="group hb-btn-sq" data-prep-bulk-1080p>
+          <span class="ico-box" v-html="ico('res-down')"></span><span class="hb-btn-expand">{{ prepSelAny4k() ? '+ ' + t('prep_bulk_1080p') : t('prep_1080p_only_4k') }}</span>
         </button>
-        <button type="button" @click="prepBulk('rename')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :aria-label="t('prep_bulk_rename')" class="group hb-btn-sq" data-prep-bulk-rename>
+        <button type="button" @click="prepBulk('rename')" :disabled="Boolean(prepBulkBusy) || !prepSel.length" :aria-label="t('prep_bulk_rename')" :title="t('prep_bulk_rename_tip')" class="group hb-btn-sq" data-prep-bulk-rename>
           <span class="ico-box" v-html="ico('text')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rename') }}</span>
         </button>
         <span class="hb-tb-sep" aria-hidden="true"></span>
@@ -4507,13 +4607,21 @@ Core UI Architecture:
           <span :class="prepConfirm === 'remove' ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirm === 'remove' ? t('confirm_click_again') : t('prep_remove_btn') }}</span>
         </button>
         <span class="hb-tb-sep" aria-hidden="true"></span>
-        <button type="button" @click="prepQueueDrafts(prepSelDrafts)" :disabled="!prepSelDrafts.length || Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_queue', prepSelDrafts.length)"
+        <button type="button" @click="prepQueueSel()" :disabled="(!prepSelDrafts.length && !prepSelReviewable.length) || Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_queue', prepSelDrafts.length)" :title="t('prep_bulk_queue_tip')"
                 class="group hb-btn-sq hb-sq-pri" data-prep-bulk-queue>
           <span class="ico-box" v-html="ico('queue-add')"></span>
           <span v-if="prepSelDrafts.length" class="hb-sq-badge">{{ prepSelDrafts.length }}</span>
           <span class="hb-btn-expand">{{ t('prep_bulk_queue', prepSelDrafts.length) }}</span>
         </button>
       </div>
+    </div>
+    <!-- 2.16.0-dev.15 (R13): ve výběru jsou úlohy Zkontrolovat – co se stane a „Přesto do fronty“ -->
+    <div v-if="selDockTab === 'prep' && prepQueueAsk" class="basis-full flex flex-wrap items-center gap-2 border-t border-slate-800 pt-2.5" data-prep-queue-ask>
+      <span class="text-xs text-amber-200"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ t('prep_queue_ask', prepQueueAsk.ready.length, prepQueueAsk.review.length, prepQueueAsk.why) }}</span>
+      <span class="flex-1"></span>
+      <button type="button" @click="prepQueueAsk = null" class="hb-btn hb-btn-sec hb-btn-s" data-prep-queue-ask-cancel>{{ t('confirm_cancel_btn') }}</button>
+      <button v-if="prepQueueAsk.ready.length" type="button" @click="prepQueueAskGo(false)" class="hb-btn hb-btn-sec hb-btn-s" data-prep-queue-ready-only>{{ t('prep_queue_ready_only', prepQueueAsk.ready.length) }}</button>
+      <button type="button" @click="prepQueueAskGo(true)" class="hb-btn hb-btn-warn hb-btn-s" data-prep-queue-force>{{ t('prep_queue_force', prepQueueAsk.ready.length + prepQueueAsk.review.length) }}</button>
     </div>
   </div>
 
@@ -4578,10 +4686,10 @@ Core UI Architecture:
         <div v-for="(g, i) in dupModal.diff" :key="'df'+i" class="text-amber-300 break-all">• {{ t('modal_dup_coll_tag') }} {{ g[0].original_filename }} — <span v-for="x in g" :key="x.id">[ID:{{ x.id }} {{ x.summary }}] </span></div>
       </div>
       <div class="flex items-center justify-between pt-2 flex-wrap gap-2">
-        <button v-if="dupModal.diff.length > 0" type="button" @click="resolveDuplicates('rename_diff')" class="hb-btn hb-btn-warn">{{ t('dup_rename_btn') }}</button>
+        <button v-if="dupModal.diff.length > 0" type="button" @click="resolveDuplicates('rename_diff')" :class="dupModal.armed === 'rename_diff' ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-warn'" class="hb-btn" data-dup-rename>{{ dupModal.armed === 'rename_diff' ? t('confirm_click_again') : t('dup_rename_btn') }}</button>
         <div class="flex gap-2 ml-auto">
           <button type="button" @click="dupModal.open = false" class="hb-btn hb-btn-sec">{{ t('dup_cancel_btn') }}</button>
-          <button type="button" @click="resolveDuplicates('delete')" class="hb-btn hb-btn-danger">{{ t('dup_delete_btn') }}</button>
+          <button type="button" @click="resolveDuplicates('delete')" :disabled="!dupDeleteCount" :class="dupModal.armed === 'delete' ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'" class="hb-btn" data-dup-delete>{{ dupModal.armed === 'delete' ? t('dup_delete_confirm', dupDeleteCount) : t('dup_delete_btn_n', dupDeleteCount) }}</button>
         </div>
       </div>
     </div>
@@ -4606,7 +4714,7 @@ Core UI Architecture:
       <div class="flex items-center justify-end gap-2 pt-1 flex-wrap">
         <button type="button" @click="delWorkerModal.open = false" class="hb-btn hb-btn-sec">{{ t('confirm_cancel_btn') }}</button>
         <button type="button" @click="confirmRemoveWorker()" :disabled="delWorkerModal.busy" data-del-confirm :data-armed="delWorkerModal.armed ? '1' : '0'"
-                :class="delWorkerModal.armed ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger is-armed'"
+                :class="delWorkerModal.armed ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'"
                 class="hb-btn">{{ delWorkerConfirmLabel() }}</button>
       </div>
     </div>
@@ -4889,21 +4997,20 @@ Core UI Architecture:
             <label class="block text-slate-400 mb-1 font-semibold">{{ t('add_wrk_lin_in_lbl') }}</label>
             <div class="flex items-center gap-1.5">
               <input type="text" v-model="addWorkerModal.linInputsDir" placeholder="/mnt/nas/inputs" class="flex-1 hb-field-lg font-mono">
-              <button type="button" @click="openFolderBrowser('linInputsDir', addWorkerModal.linInputsDir)" class="hb-btn hb-btn-sec shrink-0">{{ t('add_wrk_browse_btn') }}</button>
             </div>
           </div>
           <div>
             <label class="block text-slate-400 mb-1 font-semibold">{{ t('add_wrk_lin_out_lbl') }}</label>
             <div class="flex items-center gap-1.5">
               <input type="text" v-model="addWorkerModal.linOutputsDir" placeholder="/mnt/nas/outputs" class="flex-1 hb-field-lg font-mono">
-              <button type="button" @click="openFolderBrowser('linOutputsDir', addWorkerModal.linOutputsDir)" class="hb-btn hb-btn-sec shrink-0">{{ t('add_wrk_browse_btn') }}</button>
             </div>
           </div>
+          <!-- 2.16.0-dev.15: cesty na počítači nového workeru – dřívější „Procházet“ ukazovalo složky kontejneru Manageru -->
+          <div class="sm:col-span-2 -mt-1 text-[11px] text-slate-400" data-add-wrk-lin-paths-hint>{{ t('add_wrk_lin_paths_hint') }}</div>
           <div class="sm:col-span-2 space-y-1">
             <label class="block text-slate-300 font-semibold">{{ t('add_wrk_data_dir_lbl') }}</label>
             <div class="flex items-center gap-1.5">
               <input type="text" v-model="addWorkerModal.linDataDir" :placeholder="addWorkerModal.linDeployMode === 'compose' ? './data' : linuxAutoDataDir(addWorkerModal.linWorkerName)" class="flex-1 hb-field-lg font-mono text-emerald-300">
-              <button type="button" @click="openFolderBrowser('linDataDir', addWorkerModal.linDataDir.startsWith('/') ? addWorkerModal.linDataDir : '/')" class="hb-btn hb-btn-sec shrink-0">{{ t('add_wrk_browse_btn') }}</button>
             </div>
             <div class="text-[11px] text-slate-400">
               {{ addWorkerModal.linDeployMode === 'portainer' ? t('add_wrk_data_dir_portainer_hint') : (addWorkerModal.linDeployMode === 'compose' ? t('add_wrk_data_dir_compose_hint') : t('add_wrk_data_dir_hint')) }}
@@ -4922,7 +5029,6 @@ Core UI Architecture:
             </div>
             <div class="flex items-center gap-1.5">
               <input type="text" v-model="addWorkerModal.linTempDir" :disabled="!addWorkerModal.linUseCustomTemp" :placeholder="addWorkerModal.linUseCustomTemp ? '/mnt/nvme/hb_temp' : t('add_wrk_lin_auto_temp_ph')" :class="!addWorkerModal.linUseCustomTemp ? 'opacity-50 cursor-not-allowed' : ''" class="flex-1 hb-field-lg font-mono">
-              <button type="button" v-if="addWorkerModal.linUseCustomTemp" @click="openFolderBrowser('linTempDir', addWorkerModal.linTempDir)" class="hb-btn hb-btn-sec shrink-0">{{ t('add_wrk_browse_btn') }}</button>
             </div>
             <div v-if="addWorkerModal.linUseCustomTemp" class="text-[10px] text-slate-400">{{ t('add_wrk_temp_subfolder_hint', linuxWorkerTempDir(addWorkerModal.linTempDir, addWorkerModal.linWorkerName)) }}</div>
             <div v-if="addWorkerModal.smbTestResult" :class="addWorkerModal.smbTestResult.ok ? 'bg-emerald-950/80 border-emerald-700 text-emerald-200' : 'bg-amber-950/80 border-amber-600 text-amber-200'" class="border rounded-lg px-3 py-2 font-mono text-[11px]">
@@ -5776,7 +5882,7 @@ Core UI Architecture:
                   <div class="hb-sum-row">
                     <span class="ico-box text-slate-500" v-html="ico('film', 'w-4 h-4')"></span>
                     <span class="text-slate-400">{{ t('ed_tab_video') }}</span>
-                    <span class="text-slate-200 min-w-0">{{ (ed.task.VideoEncoder && ed.task.VideoEncoder.DisplayName) || '' }} · {{ edIsCq ? (edQuality.name + ' ' + ed.task.Quality) : (ed.task.VideoBitrate + ' kb/s') }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></span>
+                    <span class="text-slate-200 min-w-0">{{ edVideoRateText() }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></span>
                     <button v-if="!isMobileSettings" type="button" @click="ed.tab = 'video'" class="hb-btn hb-btn-xs hb-btn-ghost">{{ t('ed_edit_link') }} ›</button>
                   </div>
                   <div class="hb-sum-row">
@@ -5849,6 +5955,8 @@ Core UI Architecture:
                     <template v-if="edFrameCur.url && edCropBox && edCropBox.any">
                       <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
                       <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
+                      <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: 0, width: edCropBox.l + '%' }"></div>
+                      <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', right: 0, width: edCropBox.r + '%' }"></div>
                       <div class="hb-crop-line" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: edCropBox.l + '%', right: edCropBox.r + '%' }"></div>
                     </template>
                   </div></div>
@@ -5894,7 +6002,7 @@ Core UI Architecture:
                   <div class="hb-sum-row">
                     <span class="ico-box text-slate-500" v-html="ico('film', 'w-4 h-4')"></span>
                     <span class="text-slate-400">{{ t('ed_tab_video') }}</span>
-                    <span class="text-slate-200 min-w-0">{{ (ed.task.VideoEncoder && ed.task.VideoEncoder.DisplayName) || '' }} · {{ edIsCq ? (edQuality.name + ' ' + ed.task.Quality) : (ed.task.VideoBitrate + ' kb/s') }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></span>
+                    <span class="text-slate-200 min-w-0">{{ edVideoRateText() }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></span>
                     <button v-if="!isMobileSettings" type="button" @click="ed.tab = 'video'" class="hb-btn hb-btn-xs hb-btn-ghost">{{ t('ed_edit_link') }} ›</button>
                   </div>
                   <div class="hb-sum-row">
@@ -5967,6 +6075,8 @@ Core UI Architecture:
                     <template v-if="edFrameCur.url && edCropBox && edCropBox.any">
                       <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
                       <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
+                      <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: 0, width: edCropBox.l + '%' }"></div>
+                      <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', right: 0, width: edCropBox.r + '%' }"></div>
                       <div class="hb-crop-line" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: edCropBox.l + '%', right: edCropBox.r + '%' }"></div>
                     </template>
                   </div></div>
@@ -6029,7 +6139,9 @@ Core UI Architecture:
                         <button type="button" @click="edFrameBigLoad()" class="hb-link">{{ t('frames_retry') }}</button>
                       </div>
                       <div v-else class="relative inline-block m-auto" :class="ed.fr.zoom === 'fit' ? 'max-w-full' : 'shrink-0'">
-                        <img :src="ed.fr.big.url" :alt="t('ed_frames_alt', ed.fr.i + 1)" :style="edFrameImgStyle(ed.fr.big)" :class="ed.fr.zoom === 'fit' ? 'block max-w-full max-h-[54vh] hb-fr-max w-auto h-auto' : 'block'" @load="edFrameCenter($event)" data-ed-fr-big>
+                        <img :src="ed.fr.big.url" :alt="t('ed_frames_alt', ed.fr.i + 1)" :style="edFrameImgStyle(ed.fr.big)" :class="[ed.fr.zoom === 'fit' ? 'block max-w-full max-h-[54vh] hb-fr-max w-auto h-auto' : 'block', ed.fr.bigBusy ? 'opacity-60 transition-opacity' : '']" @load="edFrameCenter($event)" data-ed-fr-big>
+                        <!-- 2.16.0-dev.15 (GUI-2.1.7e): po změně ořezu nebo rozměru se snímek skládá znovu – ukazatel načítání -->
+                        <div v-if="ed.fr.bigBusy" class="absolute top-2 right-2 bg-slate-950/85 border border-sky-700 text-sky-300 text-[11px] font-bold rounded-md px-2 py-1 flex items-center gap-1.5" data-ed-fr-busy><span class="ico-box animate-spin" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('frames_updating') }}</div>
                         <template v-if="ed.fr.big.view === 'source' && edCropBox && edCropBox.any">
                           <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
                           <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
@@ -6180,7 +6292,7 @@ Core UI Architecture:
             <div v-if="ed.tab === 'filters'" class="space-y-3">
               <div v-if="edInterlaced && !Number(ed.task.DeinterlaceFilter)" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2">
                 <span><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ t('ed_interlace_rec') }}</span>
-                <button type="button" @click="edInterlaceFix()" class="hb-btn hb-btn-warn hb-btn-s">{{ t('ed_interlace_fix_btn') }}</button>
+                <button type="button" @click="edInterlaceFix()" class="hb-btn hb-btn-warn hb-btn-s" data-ed-interlace-fix>{{ t('ed_interlace_fix_btn', deintName(deintCfg().filter)) }}</button>
               </div>
               <div class="hb-well p-3 grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-2.5">
                 <div class="flex flex-wrap items-center gap-2">
@@ -6308,10 +6420,15 @@ Core UI Architecture:
                   <label class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_rate" :value="2" v-model.number="ed.task.VideoEncodeRateType" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_vid_cq') }}</label>
                   <label class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_rate" :value="1" v-model.number="ed.task.VideoEncodeRateType" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_vid_abr') }}</label>
                 </div>
-                <div v-if="edIsCq" class="flex items-center gap-2">
-                  <span class="font-mono text-slate-400 w-10">{{ edQuality.name }}</span>
-                  <input type="range" name="ed_rf_slider" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edRfSliderStep" v-model.number="ed.task.Quality" @change="edChanged('')" class="flex-1 min-w-0 accent-sky-500" data-ed-rf-slider>
-                  <input type="number" name="ed_rf" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edQuality.step || 1" v-model.number="ed.task.Quality" @change="edChanged('')" class="hb-field font-mono w-20">
+                <div v-if="edIsCq && !edHasQuality" class="text-xs text-slate-400" data-ed-no-quality>{{ t('ed_vid_no_quality') }}</div>
+                <div v-else-if="edIsCq" class="space-y-0.5">
+                  <div class="flex items-center gap-2">
+                    <span class="font-mono text-slate-400 w-10">{{ edQuality.name }}</span>
+                    <!-- 2.16.0-dev.15 (GUI-2.1.5a): jako v HandBrake – doprava vyšší kvalita (nižší RF), dřív obráceně -->
+                    <input type="range" name="ed_rf_slider" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edRfSliderStep" v-model.number="edRfSlider" @change="edChanged('')" class="flex-1 min-w-0 accent-sky-500" data-ed-rf-slider>
+                    <input type="number" name="ed_rf" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edQuality.step || 1" v-model.number="ed.task.Quality" @change="edChanged('')" class="hb-field font-mono w-20">
+                  </div>
+                  <div class="flex justify-between text-[10px] text-slate-500 pl-12 pr-[5.5rem]" data-ed-rf-scale><span>{{ t('ed_rf_low') }}</span><span>{{ t('ed_rf_high') }}</span></div>
                 </div>
                 <div v-else class="flex items-center gap-2">
                   <span class="text-slate-400 whitespace-nowrap">{{ t('ed_vid_bitrate') }}</span>
@@ -6467,8 +6584,8 @@ Core UI Architecture:
                       </template>
                       <td><input type="text" :name="'ed_aname' + i" :aria-label="t('ed_aud_name')" v-model="a.TrackName" @change="edChanged('')" class="hb-field w-32"></td>
                       <td class="hb-col-act">
-                        <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, -1)" :disabled="i === 0" :aria-label="t('ed_move_up')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span></button>
-                        <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, 1)" :disabled="i === ed.task.AudioTracks.length - 1" :aria-label="t('ed_move_down')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-down', 'w-3.5 h-3.5')"></span></button>
+                        <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, -1)" :disabled="!edAudioCanMove(i, -1)" :aria-label="t('ed_move_up')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span></button>
+                        <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, 1)" :disabled="!edAudioCanMove(i, 1)" :aria-label="t('ed_move_down')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-down', 'w-3.5 h-3.5')"></span></button>
                         <button type="button" @click="edTrackRemove(ed.task.AudioTracks, i)" :aria-label="t('ed_remove')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico !text-rose-300"><span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span></button>
                       </td>
                     </tr>
@@ -6530,7 +6647,19 @@ Core UI Architecture:
                     <tr v-for="(s, i) in ed.task.SubtitleTracks" :key="'st' + i" :data-i="i">
                       <td><span class="hb-trk-handle" :title="t('ed_drag_tip')" v-html="ico('grip', 'w-3.5 h-3.5')"></span></td>
                       <td class="px-2 py-1 font-mono text-slate-500">{{ i + 1 }}</td>
-                      <td class="px-2 py-1 text-slate-200">{{ edSubLabel(s) }}</td>
+                      <td class="px-2 py-1 text-slate-200">
+                        <div>{{ edSubLabel(s) }}</div>
+                        <!-- 2.16.0-dev.15 (GUI-2.2.2a): titulky ze souboru – kódování a posun (dřív vždy UTF-8, bez posunu) -->
+                        <div v-if="s.IsSrtSubtitle" class="flex flex-wrap items-center gap-1.5 mt-1 text-[11px] text-slate-400" data-ed-srt-opts>
+                          <span>{{ t('ed_srt_charset') }}</span>
+                          <select :name="'ed_srt_cs' + i" :aria-label="t('ed_srt_charset')" v-model="s.SrtCharCode" @change="edChanged('')" class="hb-field !py-0.5 !text-[11px]">
+                            <option v-for="c in edSrtCharsets" :key="'cs' + c.v" :value="c.v">{{ c.l }}</option>
+                          </select>
+                          <span>{{ t('ed_srt_offset') }}</span>
+                          <input type="number" step="100" min="-600000" max="600000" :name="'ed_srt_off' + i" :aria-label="t('ed_srt_offset')" v-model.number="s.SrtOffset" @change="edChanged('')" class="hb-field font-mono !py-0.5 !text-[11px] w-24">
+                          <span>ms</span>
+                        </div>
+                      </td>
                       <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Forced" @change="edSubFlag(s, 'Forced')" :aria-label="t('ed_sub_forced')" class="accent-sky-500 cursor-pointer"></td>
                       <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Burned" @change="edSubFlag(s, 'Burned')" :disabled="s.CanBeBurned === false" :aria-label="t('ed_sub_burn')" class="accent-sky-500 cursor-pointer disabled:opacity-30"></td>
                       <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Default" @change="edSubFlag(s, 'Default')" :aria-label="t('ed_sub_default')" class="accent-sky-500 cursor-pointer"></td>
@@ -6602,9 +6731,13 @@ Core UI Architecture:
           <div v-for="c in edChecksOther" :key="'cw' + c.code" :class="c.level === 'warn' ? 'text-amber-300' : 'text-slate-400'"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico(c.level === 'warn' ? 'alert' : 'info', 'w-3.5 h-3.5')"></span>{{ edCheckText(c) }}</div>
           <div class="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center sm:justify-end sm:gap-2 pt-1">
             <span v-if="ed.mode === 'draft'" class="hidden sm:inline text-[11px] text-slate-500 mr-auto">{{ t('ed_draft_saved_tip') }}</span>
-            <button v-if="ed.mode === 'draft'" type="button" @click="edDiscardDraft()" :title="edIsVariant ? t('ed_discard_variant_tip') : t('ed_discard_tip')"
+            <!-- 2.16.0-dev.15 (R7): titul disku (verze filmu, bonus, díl) – Odebrat ho odškrtne trvale; Vrátit výchozí zvlášť -->
+            <button v-if="ed.mode === 'draft' && edIsTitleVariant" type="button" @click="edResetDraft()" :title="t('ed_reset_title_tip')"
+                    :class="ed.confirm === 'reset' ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-sec'"
+                    class="hb-btn" data-ed-reset>{{ ed.confirm === 'reset' ? t('confirm_click_again') : t('ed_discard_btn') }}</button>
+            <button v-if="ed.mode === 'draft'" type="button" @click="edDiscardDraft()" :title="edIsTitleVariant ? t('ed_remove_title_tip') : (edIsVariant ? t('ed_discard_variant_tip') : t('ed_discard_tip'))"
                     :class="ed.confirm === 'discard' ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'"
-                    class="hb-btn" data-ed-discard>{{ ed.confirm === 'discard' ? t('confirm_click_again') : (edIsVariant ? t('ed_discard_variant_btn') : t('ed_discard_btn')) }}</button>
+                    class="hb-btn" data-ed-discard>{{ ed.confirm === 'discard' ? t('confirm_click_again') : (edIsTitleVariant ? t('ed_remove_title_btn') : (edIsVariant ? t('ed_discard_variant_btn') : t('ed_discard_btn'))) }}</button>
             <button type="button" @click="edClose()" class="hb-btn hb-btn-sec">{{ ed.mode === 'draft' ? t('prep_close_btn') : t('ed_cancel_btn') }}</button>
             <button v-if="ed.mode === 'draft'" type="button" @click="edQueue(true)" :disabled="!edCanQueue" :title="t('ed_queue_next_tip')"
                     :class="ed.confirm === 'queue_next' ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-sec'"
@@ -6621,9 +6754,10 @@ Core UI Architecture:
                     class="hb-btn" data-ed-copy-queue>
               <span class="ico-box" v-html="ico('plus', 'w-4 h-4')"></span><span>{{ ed.confirm === 'queue' ? t('ed_queue_anyway') : t('ed_copy_queue_btn') }}</span>
             </button>
-            <button v-else type="button" @click="edSaveJob()" :disabled="ed.saving || ed.busy || ed.lockLost"
-                    class="hb-btn hb-btn-pri" data-ed-save>
-              <span class="ico-box" v-html="ico('save', 'w-4 h-4')"></span><span>{{ t('ed_save_btn') }}</span>
+            <button v-else type="button" @click="edSaveJob()" :disabled="ed.saving || ed.busy || ed.lockLost || edChecksErr.length > 0"
+                    :class="ed.confirm === 'save' ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-pri'"
+                    class="hb-btn" data-ed-save>
+              <span class="ico-box" v-html="ico('save', 'w-4 h-4')"></span><span>{{ ed.confirm === 'save' ? t('ed_save_anyway') : t('ed_save_btn') }}</span>
             </button>
           </div>
         </div>
@@ -6912,7 +7046,8 @@ Core UI Architecture:
         </div>
 
         <!-- tituly disku jako MakeMKV (2.16.0-dev.5): zaškrtnutý titul = úloha -->
-        <div v-if="prepTlist && prepTlist.titles.length" class="space-y-2" data-prep-titles>
+        <!-- 2.16.0-dev.15 (P15): soubor nemá tituly disku, bonusový disk ani přepínač Film / Seriál – jen disky -->
+        <div v-if="prepTlist && prepTlist.titles.length && prepDetail.src.kind !== 'file'" class="space-y-2" data-prep-titles>
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="font-bold text-slate-200 text-sm">{{ t('prep_tl_title', prepTlist.titles.length) }}<span v-if="prepTlistOnN" class="text-emerald-300 font-normal"> · {{ t('prep_tl_on_n', prepTlistOnN) }}</span></div>
             <label v-if="prepTlistHiddenN" class="flex items-center gap-2 text-slate-300 cursor-pointer"><input type="checkbox" v-model="prepDetail.showHidden" class="accent-sky-500" data-prep-tl-hidden> {{ t('prep_tl_show_hidden', prepTlistHiddenN) }}</label>
@@ -6995,7 +7130,7 @@ Core UI Architecture:
               <!-- kam díly a bonusy půjdou (2.16.0-dev.13): dvě cesty pod sebou se složkou, ne jedna věta -->
               <div class="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1 text-[11px]" data-prep-ser-where>
                 <span class="text-slate-400">{{ t('prep_ser_where_eps') }}</span>
-                <span class="inline-flex items-center gap-1.5 font-mono text-violet-200 break-all min-w-0"><span class="ico-box text-violet-400 shrink-0" v-html="ico('folder', 'w-3.5 h-3.5')"></span>{{ prepTlist.series.dir }}/</span>
+                <span class="inline-flex items-center gap-1.5 font-mono text-violet-200 break-all min-w-0"><span class="ico-box text-violet-400 shrink-0" v-html="ico('folder', 'w-3.5 h-3.5')"></span><template v-if="prepTlist.series.dir">{{ prepTlist.series.dir }}/</template><span v-else class="font-sans text-slate-300" data-prep-ser-root>{{ t('prep_ser_where_root') }}</span></span>
                 <span class="text-slate-400">{{ t('prep_ser_where_extras') }}</span>
                 <span class="inline-flex items-center gap-1.5 font-mono text-violet-200 break-all min-w-0"><span class="ico-box text-violet-400 shrink-0" v-html="ico('folder', 'w-3.5 h-3.5')"></span>{{ prepTlist.series.extras_dir }}/</span>
               </div>
@@ -7018,7 +7153,7 @@ Core UI Architecture:
                 <template v-for="tt in prepTlRows" :key="'tl' + tt.key">
                 <tr :class="[tt.on ? 'bg-emerald-950/25' : '', tt.hidden ? 'opacity-60' : '']" :data-prep-tl-row="tt.key">
                   <td class="px-2 py-1.5 align-top">
-                    <input type="checkbox" :checked="tt.on" @change="prepTlToggle(tt)" :disabled="prepDetail.busy || !tt.hb" :aria-label="t('prep_tl_check_aria', tt.hb || tt.key)" class="accent-emerald-500 mt-0.5 cursor-pointer" data-prep-tl-check>
+                    <input type="checkbox" :checked="tt.on" @change="prepTlToggle(tt, $event)" :disabled="prepDetail.busy || !tt.hb" :aria-label="t('prep_tl_check_aria', tt.hb || tt.key)" class="accent-emerald-500 mt-0.5 cursor-pointer" data-prep-tl-check>
                   </td>
                   <td class="px-2 py-1.5 align-top whitespace-nowrap font-mono">
                     <span class="text-white font-bold">{{ tt.hb || '–' }}</span>
@@ -7034,8 +7169,8 @@ Core UI Architecture:
                     <div v-else-if="tt.label === 'dup'" class="text-slate-500 mt-0.5">{{ t('prep_tl_dup_of', (tt.of || []).join(', ')) }}</div>
                     <div v-if="(tt.in_playall || []).length" class="text-slate-500 mt-0.5">{{ t('prep_tl_in_playall') }}</div>
                     <div v-if="tt.is_pa && tt.role === 'extra' && !(prepTlist.series && prepTlist.series.on && tt.key === prepTlist.main)" class="flex items-center gap-3 mt-1" data-prep-tl-pa>
-                      <label class="flex items-center gap-1 cursor-pointer"><input type="radio" :name="'pa' + tt.key" :checked="tt.pa !== 'scenes'" @change="prepTlSet(tt, { pa: 'whole' })" :disabled="prepDetail.busy" class="accent-sky-500"> {{ t('prep_tl_pa_whole') }}</label>
-                      <label class="flex items-center gap-1 cursor-pointer"><input type="radio" :name="'pa' + tt.key" :checked="tt.pa === 'scenes'" @change="prepTlSet(tt, { pa: 'scenes' })" :disabled="prepDetail.busy" class="accent-sky-500"> {{ t('prep_tl_pa_scenes') }}</label>
+                      <label class="flex items-center gap-1 cursor-pointer"><input type="radio" :name="'pa' + tt.key" value="whole" :checked="tt.pa !== 'scenes'" @change="prepTlPa(tt, 'whole', $event)" :disabled="prepDetail.busy" class="accent-sky-500"> {{ t('prep_tl_pa_whole') }}</label>
+                      <label class="flex items-center gap-1 cursor-pointer"><input type="radio" :name="'pa' + tt.key" value="scenes" :checked="tt.pa === 'scenes'" @change="prepTlPa(tt, 'scenes', $event)" :disabled="prepDetail.busy" class="accent-sky-500"> {{ t('prep_tl_pa_scenes') }}</label>
                     </div>
                   </td>
                   <td class="px-2 py-1.5 align-top font-mono text-slate-300">
@@ -7062,7 +7197,7 @@ Core UI Architecture:
                       <input type="text" :name="'tle' + tt.key" :aria-label="t('prep_tl_edition')" :value="setDraftVal('tle:' + tt.key, tt.edition)" @input="setDraftInput('tle:' + tt.key, $event)" :placeholder="t('prep_tl_edition_ph')" @change="prepTlSet(tt, { edition: $event.target.value }); setDraftDone('tle:' + tt.key)" @blur="setDraftDone('tle:' + tt.key)" :disabled="prepDetail.busy" class="hb-field w-40" data-prep-tl-edition>
                     </template>
                     <div class="mt-0.5 flex flex-wrap items-center gap-x-2">
-                      <span v-if="prepDetail.confirm === 'on:' + tt.key" class="font-bold text-amber-300">{{ t('prep_tl_confirm') }}</span>
+                      <span v-if="prepDetail.confirm === 'on:' + tt.key || prepDetail.confirm === 'set:' + tt.key" class="font-bold text-amber-300" data-prep-tl-confirm>{{ t('prep_tl_confirm') }}</span>
                       <span v-else-if="tt.on && tt.pending" class="text-sky-300" data-prep-tl-pending>{{ t('prep_tl_pending') }}</span>
                       <template v-else-if="tt.draft">
                         <span :class="tt.draft.k === 'review' ? 'text-amber-300' : 'text-emerald-300'" class="font-bold">{{ t('prep_state_' + tt.draft.k) }}</span>
@@ -7123,21 +7258,21 @@ Core UI Architecture:
         <div class="hb-modal-foot flex flex-wrap items-center gap-2 pt-3 border-t border-slate-800" data-prep-detail-acts>
           <div data-hb-pop="start" class="flex flex-wrap items-center gap-2 mr-auto">
             <template v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).length">
-              <select name="prep_detail_preset" :aria-label="t('prep_detail_preset_all')" @change="prepBulkPreset($event, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-detail-preset>
-                <option value="">{{ t('prep_bulk_preset') }}…</option>
+              <select name="prep_detail_preset" :aria-label="t('prep_detail_preset_all')" :value="prepDetailVals(prepDetail.src).preset === '*' ? '' : prepDetailVals(prepDetail.src).preset" @change="prepBulkPreset($event, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" :title="t('prep_bulk_preset_tip')" class="hb-field font-bold max-w-[11rem]" data-prep-detail-preset>
+                <option value="">{{ prepDetailVals(prepDetail.src).preset === '*' ? t('prep_preset_mixed') : t('prep_bulk_preset') + '…' }}</option>
                 <optgroup v-for="g in edPresetGroups" :key="'dg' + g.label" :label="g.label">
                   <option v-for="p in g.items" :key="'dp' + p.key" :value="p.key">{{ p.name }}</option>
                 </optgroup>
               </select>
-              <select name="prep_detail_rf" :aria-label="t('prep_bulk_rf')" @change="prepBulkRf($event, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-detail-rf>
-                <option value="">RF…</option>
-                <option v-for="q in prepRfOptions" :key="'drf' + q" :value="q">RF {{ q }}</option>
+              <select name="prep_detail_rf" :aria-label="t('prep_bulk_rf')" :value="prepDetailVals(prepDetail.src).rf === '*' ? '' : prepDetailVals(prepDetail.src).rf" @change="prepBulkRf($event, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold" data-prep-detail-rf>
+                <option value="">{{ prepDetailVals(prepDetail.src).rf === '*' ? t('prep_rf_mixed') : 'RF…' }}</option>
+                <option v-for="q in prepRfList(prepDetailVals(prepDetail.src).rf)" :key="'drf' + q" :value="String(q)">RF {{ q }}</option>
               </select>
               <button type="button" @click="prepBulk('rules', null, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_rules')" class="group hb-btn-sq" data-prep-detail-rules>
                 <span class="ico-box" v-html="ico('rules')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rules') }}</span>
               </button>
-              <button type="button" @click="prepBulk('add1080', null, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_1080p')" class="group hb-btn-sq" data-prep-detail-1080p>
-                <span class="ico-box" v-html="ico('res-down')"></span><span class="hb-btn-expand">+ {{ t('prep_bulk_1080p') }}</span>
+              <button type="button" @click="prepBulk('add1080', null, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy) || !prepIs4k(prepDetail.src)" :aria-label="t('prep_bulk_1080p')" class="group hb-btn-sq" data-prep-detail-1080p>
+                <span class="ico-box" v-html="ico('res-down')"></span><span class="hb-btn-expand">{{ prepIs4k(prepDetail.src) ? '+ ' + t('prep_bulk_1080p') : t('prep_1080p_only_4k') }}</span>
               </button>
               <button type="button" @click="prepBulk('rename', null, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_bulk_rename')" class="group hb-btn-sq" data-prep-detail-rename>
                 <span class="ico-box" v-html="ico('text')"></span><span class="hb-btn-expand">{{ t('prep_bulk_rename') }}</span>
@@ -7155,7 +7290,8 @@ Core UI Architecture:
           </div>
           <div class="flex flex-wrap items-center gap-2 ml-auto">
             <button type="button" @click="prepDetail.open = false" class="hb-btn hb-btn-sec">{{ t('prep_close_btn') }}</button>
-            <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).some(j => j.k === 'ready')" type="button" @click="prepDetailQueue(prepDetail.src)" :disabled="Boolean(prepBulkBusy)"
+            <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).some(j => j.k === 'ready')" type="button" @click="prepDetailQueue(prepDetail.src)" :disabled="Boolean(prepBulkBusy) || prepSrcBlocked(prepDetail.src)"
+                    :title="prepSrcBlocked(prepDetail.src) ? t('prep_queue_blocked_tip') : ''"
                     class="hb-btn hb-btn-pri" data-prep-detail-queue>
               <span class="ico-box" v-html="ico('queue-add', 'w-4 h-4')"></span><span>{{ prepQueueRowLabel(prepDetail.src) }}</span>
             </button>
@@ -7168,31 +7304,6 @@ Core UI Architecture:
           </div>
         </div>
       </template>
-    </div>
-  </div>
-
-  <div v-if="folderBrowser.open" v-cloak role="dialog" aria-modal="true" class="hb-modal-ov z-[60] p-4">
-    <div class="hb-card hb-modal hb-modal-s max-h-[82vh] flex flex-col space-y-3 text-xs border-sky-500/80 shadow-2xl">
-      <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
-        <span class="font-bold text-base text-white">{{ t('fb_title') }}</span>
-        <button type="button" @click="folderBrowser.open = false" :aria-label="t('aria_close_modal')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-s hb-btn-ico shrink-0"><span class="ico-box" v-html="ico('x', 'w-4 h-4')"></span></button>
-      </div>
-      <div class="flex items-center gap-2">
-        <button v-if="folderBrowser.parentPath" @click="browseFolderPath(folderBrowser.parentPath)" class="hb-btn hb-btn-sec hb-btn-s shrink-0">⬆ ..</button>
-        <input type="text" v-model="folderBrowser.currentPath" @keyup.enter="browseFolderPath(folderBrowser.currentPath)" class="flex-1 hb-field font-mono text-sky-200">
-        <button @click="browseFolderPath(folderBrowser.currentPath)" class="hb-btn hb-btn-sec hb-btn-s shrink-0">Go</button>
-      </div>
-      <div class="bg-slate-950 border border-slate-800 rounded-xl p-2 max-h-72 overflow-y-auto divide-y divide-slate-900 font-mono">
-        <div v-for="entry in folderBrowser.entries" :key="entry.path" @click="browseFolderPath(entry.path)" class="px-3 py-2 hover:bg-slate-800/80 rounded-lg cursor-pointer flex items-center justify-between text-slate-200 hover:text-sky-300 transition">
-          <span class="truncate">📁 {{ entry.name }}</span>
-          <span class="text-[10px] text-slate-500 ml-2 shrink-0">{{ entry.path }}</span>
-        </div>
-        <div v-if="!folderBrowser.entries.length" class="text-slate-500 italic py-6 text-center">{{ t('fb_empty') }}</div>
-      </div>
-      <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
-        <button @click="folderBrowser.open = false" class="hb-btn hb-btn-sec">{{ t('dup_cancel_btn') }}</button>
-        <button @click="confirmFolderBrowserSelection()" class="hb-btn hb-btn-pri">{{ t('fb_select_btn') }}</button>
-      </div>
     </div>
   </div>
 
@@ -7298,7 +7409,10 @@ Core UI Architecture:
     </div>
   </nav>
 
-  <div v-cloak class="fixed bottom-20 md:bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-[90vw]">
+  <!-- Hlášení (2.16.0-dev.15, P25): nad všemi okny (průvodce, SMB, výběr zdrojů a složek – dřív pod nimi) a nad lištou
+       výběru / neuložených změn, když je vidět -->
+  <div v-cloak :class="(selDockTab || (activeTab === 'settings' && settingsDirty)) ? 'bottom-40 md:bottom-24' : 'bottom-20 md:bottom-4'"
+       class="fixed right-4 z-[80] flex flex-col gap-2 pointer-events-none max-w-[90vw]" data-toasts>
     <div v-for="n in toasts" :key="n.id" :class="n.type === 'error' ? 'bg-rose-900/95 border-rose-500' : (n.type === 'warn' ? 'bg-amber-900/95 border-amber-500' : 'bg-slate-900/95 border-sky-500')" class="border text-white text-xs font-bold px-4 py-2.5 rounded-xl shadow-xl backdrop-blur break-all">{{ n.msg }}</div>
   </div>
 

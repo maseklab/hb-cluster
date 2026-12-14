@@ -2393,21 +2393,31 @@ def film_of(rel: str, name: str, kind: str) -> dict:
 HARD_REVIEW = ("no_preset", "prefill_failed", "cuts", "no_titles")
 
 
-def draft_view(d: dict, marks: dict) -> dict:
-    """Jedna rozpracovaná úloha zdroje pro seznam: stav Připraveno / Zkontrolovat s důvody."""
+def draft_view(d: dict, marks: dict, sctx: str = "") -> dict:
+    """Jedna rozpracovaná úloha zdroje pro seznam: stav Připraveno / Zkontrolovat s důvody.
+    sctx = rozhodnutí u série (2.16.0-dev.15, R4 / P7): "ok" = sérii uživatel potvrdil (preset série nebo „Potvrdit
+    sérii“) – platí i pro díly načtené později; "others" = dílu chybí jazyk, který ostatní díly série mají – potvrzení
+    série se na něj nevztahuje (zůstane Zkontrolovat s poznámkou)."""
     notes = d.get("notes") or {}
     reasons = [dict(x) for x in (notes.get("review") or []) if isinstance(x, dict) and x.get("code")]
     if notes.get("variant", "main") == "main" and marks.get("failed") and not marks.get("queued") and not marks.get("done"):
         reasons.append({"code": "failed", "job": (marks.get("f") or [None])[-1]})
+    reviewed = bool(notes.get("reviewed"))
+    if sctx == "others":
+        for x in reasons:
+            if x["code"] == "no_lang":
+                x["others"] = True
+    elif sctx == "ok" and reasons:
+        reviewed = True
     hard = [x for x in reasons if x["code"] in HARD_REVIEW]
-    k = "review" if hard or (reasons and not notes.get("reviewed")) else "ready"
+    k = "review" if hard or (reasons and not reviewed) else "ready"
     sm = notes.get("sum") or {}
     return {"draft": d["id"], "k": k, "reasons": reasons if k == "review" else [], "variant": notes.get("variant", "main"),
             "title": d.get("title"), "preset_key": d.get("preset_key") or "", "preset": sm.get("preset_name", ""),
-            "preset_why": notes.get("default") or {}, "out": sm.get("out", ""), "res": sm.get("res", ""),
+            "preset_why": notes.get("default") or {}, "out": sm.get("out", ""), "res": sm.get("res", ""), "rf": sm.get("rf"),
             "tracks": sm.get("tracks") or {"audio": [], "subs": []}, "manual": bool(notes.get("manual")),
             "no_audio_first": bool(sm.get("no_audio_first")), "lang": sm.get("lang", ""),
-            "updated": d.get("updated") or "", "reviewed": bool(notes.get("reviewed")),
+            "updated": d.get("updated") or "", "reviewed": reviewed, "series_ok": sctx == "ok",
             # titul disku (2.16.0-dev.5): klíč, edice verze filmu, bonus (druh, název), složka výstupu
             "key": notes.get("key") or "", "edition": notes.get("edition") or "",
             "extra": notes.get("extra") or None, "dir": sm.get("dir", ""),
@@ -2432,24 +2442,47 @@ def title_reasons(tsel: dict, drafts: list) -> list:
     return out
 
 
-def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "", tsel: dict = None) -> dict:
+def _job_ident(j: dict) -> tuple:
+    """Která úloha zdroje to je (P3): varianta + titul disku (klíč playlistu, jinak číslo titulu) + edice."""
+    return ((j.get("variant") or "main"), str(j.get("key") or "") or "t%s" % (j.get("title") or ""), str(j.get("edition") or ""))
+
+
+def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "", tsel: dict = None, sent: list = None) -> dict:
     """Stav práce u zdroje. tsel = výběr titulů disku (prep_sources.titles_sel, 2.16.0-dev.5): zaškrtnutý titul
-    čekající na sken = Načítá se, nic zaškrtnutého = Zkontrolovat (nevybrán žádný titul), víc verzí filmu a díly."""
+    čekající na sken = Načítá se, nic zaškrtnutého = Zkontrolovat (nevybrán žádný titul), víc verzí filmu a díly.
+    sent = odeslané úlohy zdroje (2.16.0-dev.15, P3): „převedeno dříve“ jen u převodu, který k nim nepatří (dřívější
+    převod téhož zdroje, fronta z HandBrake GUI); počty po úlohách pro souhrn „Ve frontě 3 · Připraveno 1 · Převedeno 1“."""
     marks = marks or {}
     tsel = tsel or {}
+    sent = sent or []
     tsm = tsel.get("sum") or {}
+    own = {int(x["job"]) for x in sent if x.get("job")}
+    q_ids = list(dict.fromkeys([int(x["job"]) for x in sent if x["k"] in ("queued", "running")] +
+                               [int(j) for j in (marks.get("q") or []) if int(j) not in own]))
+    other_done = [int(j) for j in (marks.get("d") or []) if int(j) not in own]
+    # převedeno dříve po úlohách (P3): převod téhož titulu a varianty (díl, bonus, verze), u hlavní úlohy i převod,
+    # který k odeslaným úlohám zdroje nepatří (fronta z HandBrake GUI, starší převod před úklidem seznamu)
+    own_done = {_job_ident(x) for x in sent if x["k"] == "done"}
+    for d in drafts:
+        d["done_before"] = _job_ident(d) in own_done or (bool(other_done) and (d.get("variant") or "main") == "main")
     st = {"k": "", "reasons": [], "manual": any(d.get("manual") for d in drafts), "done_at": marks.get("done_at"),
-          "done_job": marks.get("done_job"), "done_name": marks.get("done_name") or "", "queued_ids": marks.get("q") or [],
-          "failed_ids": marks.get("f") or [], "done_before": False}
+          "done_job": marks.get("done_job"), "done_name": marks.get("done_name") or "", "queued_ids": q_ids,
+          "failed_ids": marks.get("f") or [], "done_before": False,
+          "counts": {"queued": sum(1 for x in sent if x["k"] in ("queued", "running")),
+                     "running": sum(1 for x in sent if x["k"] == "running"),
+                     "done": sum(1 for x in sent if x["k"] == "done"),
+                     "failed": sum(1 for x in sent if x["k"] == "failed"),
+                     "ready": sum(1 for d in drafts if d.get("k") == "ready"),
+                     "review": sum(1 for d in drafts if d.get("k") == "review")}}
     if status == "missing":
         st["k"] = "missing"
     elif status in ACTIVE_STATUSES:
         st["k"] = "loading"
     elif status in ("error", "cancelled"):
         st["k"] = "error"
-    elif marks.get("queued"):
+    elif q_ids:
         st["k"] = "queued"
-        st["done_before"] = bool(marks.get("done"))
+        st["done_before"] = bool(other_done) or any(d["done_before"] for d in drafts)
         st["drafts_left"] = len(drafts)            # rozpracované úlohy navíc (bonus zaškrtnutý později, verze) – poznámka
     elif drafts:
         tr = title_reasons(tsel, drafts)
@@ -2460,7 +2493,7 @@ def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "", 
         for d in drafts:
             if d["k"] == "review":
                 st["reasons"] += [r for r in d["reasons"] if r not in st["reasons"]]
-        st["done_before"] = bool(marks.get("done"))
+        st["done_before"] = any(d["done_before"] for d in drafts)
     elif marks.get("done"):
         st["k"] = "done"
     elif tsm.get("pending"):
@@ -2515,7 +2548,129 @@ def _drafts_by_source(db, sids=None) -> dict:
     return out
 
 
-def _row_view(r, index, live, drafts=None) -> dict:
+SENT_KIND = {"COMPLETED": "done", "ERROR": "failed", "IN_PROGRESS": "running", "STAGING": "running", "PREMUX": "running",
+             "COPYING": "running", "WAITING": "queued", "PAUSED": "queued", "WAITING_DISK": "queued"}
+
+
+def _sent_by_source(db, sids=None) -> dict:
+    """Odeslané úlohy zdrojů (2.16.0-dev.15, P3–P5): záznamy prep_items se stavem queued a stav jejich úlohy ve Frontě /
+    Dokončených. Strom zdroje tak ukáže i odeslané a převedené úlohy (díl, bonus, verze) se svým stavem a výsledkem.
+    Zrušené a smazané nepřevedené úlohy se vynechají (titul dostane novou rozpracovanou úlohu jako dosud)."""
+    q = db.query(models.PrepItem.id, models.PrepItem.source_id, models.PrepItem.title, models.PrepItem.preset_key,
+                 models.PrepItem.notes, models.PrepItem.job_id).filter(models.PrepItem.status == "queued",
+                                                                       models.PrepItem.job_id.isnot(None))
+    if sids is not None:
+        q = q.filter(models.PrepItem.source_id.in_(list(sids)))
+    rows = q.order_by(models.PrepItem.id).all()
+    jids = list({int(r[5]) for r in rows})
+    jobs, done = {}, {}
+    for i in range(0, len(jids), 500):
+        part = jids[i:i + 500]
+        for jid, st_, comp, dest in db.query(models.Job.id, models.Job.status, models.Job.completed_at,
+                                             models.Job.dest_path).filter(models.Job.id.in_(part)).all():
+            jobs[int(jid)] = (st_, comp, dest)
+        for jid, at, name in db.query(models.PrepDone.job_id, models.PrepDone.done_at, models.PrepDone.out_name).filter(
+                models.PrepDone.job_id.in_(part)).all():
+            done[int(jid)] = (at, name)
+    out = {}
+    for did, sid, title, pk, notes, jid in rows:
+        jid = int(jid)
+        j = jobs.get(jid)
+        st_ = j[0] if j else ""
+        if st_ == "COMPLETED" or (st_ in ("", "DELETED") and jid in done):
+            k = "done"
+        elif st_ in SENT_KIND:
+            k = SENT_KIND[st_]
+        else:
+            continue                                  # zrušená nebo smazaná nepřevedená úloha
+        try:
+            nt = json.loads(notes) if notes else {}
+        except ValueError:
+            nt = {}
+        sm = nt.get("sum") or {}
+        at = (j[1] if j and j[1] else (done.get(jid) or (None,))[0])
+        out.setdefault(int(sid), []).append({
+            "job": jid, "draft": int(did), "k": k, "status": st_ or "COMPLETED", "title": title,
+            "variant": nt.get("variant") or "main", "key": nt.get("key") or "", "edition": nt.get("edition") or "",
+            "extra": nt.get("extra") or None, "episode": nt.get("episode") or None, "preset_key": pk or "",
+            "preset": sm.get("preset_name", ""), "out": sm.get("out", ""), "res": sm.get("res", ""), "dir": sm.get("dir", ""),
+            "tracks": sm.get("tracks") or {"audio": [], "subs": []}, "lang": sm.get("lang", ""),
+            "interlaced": sm.get("interlaced"), "deint": sm.get("deint"),
+            "no_lang": [r.get("lang") or "" for r in nt.get("review") or [] if isinstance(r, dict) and r.get("code") == "no_lang"],
+            "done_at": at.isoformat() + "Z" if isinstance(at, datetime.datetime) else None})
+    def _order(x):
+        ep = x.get("episode") or {}
+        return (0 if x["variant"] == "main" else 1 if x["variant"] == "episode" else 2,
+                int(ep.get("e") or 0) if x["variant"] == "episode" else 0, x["draft"])
+    for lst in out.values():
+        lst.sort(key=_order)
+    return out
+
+
+def series_group_of(film: dict, tsum: dict = None):
+    """Klíč série pro potvrzení u série (R4 / P7): (klíč seriálu, číslo série nebo None) – díl ze souboru podle názvu,
+    seriál na disku podle nastavení seriálu u disku; jinak None."""
+    ser = (tsum or {}).get("series") if tsum else None
+    if ser and ser.get("show"):
+        show, season = ser.get("show"), ser.get("season")
+    elif film and film.get("show") and film.get("episode") is not None:
+        show, season = film.get("show"), film.get("season")
+    else:
+        return None
+    k = re.sub(r"[\W_]+", " ", str(show or "").lower()).strip()[:200]
+    return (k, None if season is None else int(season)) if k else None
+
+
+def series_ok_for(group) -> dict:
+    """Potvrzení série uložené v Nastavení Manageru (prep_series_ok): {"all": bool, "langs": [..]} nebo {}."""
+    if not group:
+        return {}
+    m = (getattr(mc.AppState, "prep_series_ok", {}) or {}).get(group[0]) or {}
+    a = m.get("*") or {}
+    b = m.get(str(group[1])) or {} if group[1] is not None else {}
+    return {"all": bool(a.get("all") or b.get("all")), "langs": sorted(set((a.get("langs") or []) + (b.get("langs") or [])))}
+
+
+def _no_lang_of(notes: dict) -> list:
+    return [r.get("lang") or "" for r in (notes or {}).get("review") or [] if isinstance(r, dict) and r.get("code") == "no_lang"]
+
+
+def series_context(entries) -> dict:
+    """{id rozpracované úlohy: "ok" / "others"} pro díly sérií (R4, P7). entries = [(skupina série, [rozpracované úlohy
+    jako slovníky {id, notes}], [odeslané úlohy {variant, no_lang}])] pro všechny zdroje seznamu – rozhoduje celá série
+    (i díly už odeslané do fronty), ne jen vybrané zdroje.
+    - díl, kterému chybí jazyk, který jiný díl téže série má → "others" (potvrzení série se na něj nevztahuje);
+    - jinak, když je série potvrzená (preset série nebo „Potvrdit sérii“ pro ten jazyk) → "ok"."""
+    groups = {}
+    for e in entries:
+        grp, drafts = e[0], e[1]
+        sent = e[2] if len(e) > 2 else []
+        if grp is None:
+            continue
+        g = groups.setdefault(grp, {"d": [], "miss": []})
+        for d in drafts or []:
+            nt = d.get("notes") or {}
+            if (nt.get("variant") or "main") not in ("main", "episode"):
+                continue
+            g["d"].append(d)
+            g["miss"].append(set(_no_lang_of(nt)))
+        for x in sent or []:
+            if (x.get("variant") or "main") in ("main", "episode"):
+                g["miss"].append(set(x.get("no_lang") or []))
+    out = {}
+    for grp, g in groups.items():
+        ok = series_ok_for(grp)
+        n = len(g["miss"])
+        for d in g["d"]:
+            miss = _no_lang_of(d.get("notes") or {})
+            if miss and n > 1 and any(sum(1 for m in g["miss"] if lg in m) < n for lg in miss):
+                out[d["id"]] = "others"
+            elif ok.get("all") or (miss and all(lg in ok.get("langs", []) for lg in miss)):
+                out[d["id"]] = "ok"
+    return out
+
+
+def _row_view(r, index, live, drafts=None, sent=None, sctx=None) -> dict:
     try:
         info = json.loads(r.info) if r.info else {}
     except ValueError:
@@ -2530,10 +2685,12 @@ def _row_view(r, index, live, drafts=None) -> dict:
          "added_at": r.added_at.isoformat() + "Z" if r.added_at else None,
          "missing_since": float(getattr(r, "missing_since", 0) or 0),
          "film": film_of(r.rel_path, r.name, r.kind)}
-    dv = [draft_view(d, marks) for d in (drafts or [])]
+    sctx = sctx or {}
+    dv = [draft_view(d, marks, sctx.get(d["id"], "")) for d in (drafts or [])]
     v["jobs"] = dv
+    v["sent"] = list(sent or [])
     tsel = titles_sel_of(r)
-    v["state"] = source_state(r.status, marks, dv, PREFILL_ERRORS.get(r.id, ""), tsel)
+    v["state"] = source_state(r.status, marks, dv, PREFILL_ERRORS.get(r.id, ""), tsel, v["sent"])
     tsm = tsel.get("sum") or {}
     if tsel.get("init"):                             # tituly disku (2.16.0-dev.5) – souhrn pro řádek tabulky
         v["tsum"] = {"n": int(tsm.get("n") or 0), "on": int(tsm.get("on") or 0), "extras_on": int(tsm.get("extras_on") or 0),
@@ -2546,6 +2703,21 @@ def _row_view(r, index, live, drafts=None) -> dict:
     return v
 
 
+def _tsum_series(r) -> dict:
+    """{"series": {...}} seriálu na disku ze souhrnu výběru titulů (pro skupinu série), jinak {}."""
+    ser = ((titles_sel_of(r).get("sum") or {}).get("series")) or None
+    return {"series": ser} if ser else {}
+
+
+def series_ctx_all(db) -> dict:
+    """Kontext série (series_context) pro všechny zdroje seznamu – Do fronty a detail rozhodují stejně jako tabulka."""
+    rows = db.query(models.PrepSource).all()
+    drafts = _drafts_by_source(db)
+    sent = _sent_by_source(db)
+    return series_context([(series_group_of(film_of(r.rel_path, r.name, r.kind), _tsum_series(r)), drafts.get(r.id),
+                            sent.get(r.id)) for r in rows])
+
+
 def list_sources(since: int = 0) -> dict:
     lv = ENGINE.live()
     if since and since == lv["ver"]:
@@ -2556,7 +2728,10 @@ def list_sources(since: int = 0) -> dict:
     try:
         rows = db.query(models.PrepSource).order_by(models.PrepSource.sort_order, models.PrepSource.id).all()
         drafts = _drafts_by_source(db)
-        items = [_row_view(r, index, lv["active"], drafts.get(r.id)) for r in rows]
+        sent = _sent_by_source(db)
+        sctx = series_context([(series_group_of(film_of(r.rel_path, r.name, r.kind), _tsum_series(r)), drafts.get(r.id),
+                                sent.get(r.id)) for r in rows])
+        items = [_row_view(r, index, lv["active"], drafts.get(r.id), sent.get(r.id), sctx) for r in rows]
     finally:
         db.close()
     hbv = hb_version_nowait()
@@ -2608,7 +2783,8 @@ def source_detail(sid: int) -> dict:
         r = db.query(models.PrepSource).filter(models.PrepSource.id == int(sid)).first()
         if r is None:
             return None
-        view = _row_view(r, job_source_index(), ENGINE.live()["active"], _drafts_by_source(db, [r.id]).get(r.id))
+        view = _row_view(r, job_source_index(), ENGINE.live()["active"], _drafts_by_source(db, [r.id]).get(r.id),
+                         _sent_by_source(db, [r.id]).get(r.id), series_ctx_all(db))
         key = r.cache_key or ""
     finally:
         db.close()
