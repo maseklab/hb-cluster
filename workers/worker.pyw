@@ -6221,6 +6221,11 @@ class HandBrakeWorkerApp:
                 except Exception:
                     pass
             try:
+                # průběh aktualizace do Manageru (2.16.0-dev.18) – hlášení jde každých 5 s i během ní
+                self.cached_diag["ota"] = wc.update_retry_view(self.update_retry_state)
+            except Exception:
+                pass
+            try:
                 self.cached_diag["gpu"] = self.gpu_probe.snapshot()
             except Exception:
                 pass
@@ -7721,7 +7726,7 @@ class HandBrakeWorkerApp:
         verified_mpls_p = wc.resolve_bdmv_mpls_path(ext_d, m_clean, require_stream_dir=True) or ext_mpls_p
         return (verified_mpls_p if (verified_mpls_p and os.path.isfile(verified_mpls_p)) else ""), ext_b, ordered_clip_files
 
-    def _run_mkvmerge_process_with_progress(self, job_id: int, mm_cmd: list, p_out: str, expected_bytes: int, d_title: str) -> int:
+    def _run_mkvmerge_process_with_progress(self, job_id: int, mm_cmd: list, p_out: str, expected_bytes: int, d_title: str, errors: list = None) -> int:
         mm_p = subprocess.Popen(
             mm_cmd,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -7764,7 +7769,7 @@ class HandBrakeWorkerApp:
                 last_mm_ui[1] = int(pct)
                 last_mm_ui[2] = now_t
 
-        return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog)
+        return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog, errors)
 
     def run_local_mkvmerge_premux(self, job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, orig_display_name: str = "", job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
         jt = TOOLS.job_paths(job_id, _tool_globals)
@@ -7838,7 +7843,8 @@ class HandBrakeWorkerApp:
         p_out = os.path.join(job_temp_dir, "premux_source.mkv")
         self.update_job_ui(job_id, d_title, 0.0, "mkvmerge", wc.T('w_2_2_muxing_mkv'))
         self.log(wc.T('w_id_starting_mkvmerge_premux', job_id, d_title, os.path.basename(t_in), len(extracted_clips) or 1))
-        rc = self._run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, d_title)
+        mm_err, why = [], ""
+        rc = self._run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, d_title, mm_err)
 
         if self.is_job_cancelled(job_id):
             shutil.rmtree(iso_clean_d, ignore_errors=True)
@@ -7854,11 +7860,18 @@ class HandBrakeWorkerApp:
             if free_gb_pre >= 0 and free_gb_pre < 2.0:
                 self.log(f"ID {job_id}: Pre-Mux raw M2TS fallback skipped (low temp disk space: {free_gb_pre:.1f} GB)")
             else:
-                self.log(wc.T('w_id_mkvmerge_mpls_returned', job_id, d_title, rc, len(extracted_clips)))
-                direct_cmd = [mm_b, "--gui-mode", "-o", p_out, extracted_clips[0]]
-                for extra_c in extracted_clips[1:]:
-                    direct_cmd.extend(["+", extra_c])
-                rc = self._run_mkvmerge_process_with_progress(job_id, direct_cmd, p_out, ref_b, d_title)
+                # 2.16.0-dev.18: skutečný důvod do logu; krátký klip s jiným formátem (1 s s PCM za dílem s DTS-HD MA) Pre-Mux nezastaví
+                self.log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
+                jn = wc.premux_join_clips(mm_b, t_in, extracted_clips, p_out, job_temp_dir, jt.get("ffprobe"))
+                for k_n, a_n in jn["notes"]:
+                    self.log(wc.T(k_n, job_id, *a_n))
+                why = jn["why"]
+                if jn["cmd"]:
+                    self.log(wc.T('w_id_mkvmerge_mpls_returned', job_id, d_title, rc, len(extracted_clips)))
+                    mm_err = []
+                    rc = self._run_mkvmerge_process_with_progress(job_id, jn["cmd"], p_out, ref_b, d_title, mm_err)
+                    if rc not in (0, 1) and mm_err:
+                        self.log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
 
         shutil.rmtree(iso_clean_d, ignore_errors=True)
 
@@ -7885,7 +7898,7 @@ class HandBrakeWorkerApp:
         self.log(wc.T('w_id_mkvmerge_pre_mux', job_id, rc))
         with self.jobs_lock:
             if job_id in self.active_jobs:
-                self.active_jobs[job_id]["premux_why"] = {"why": "mkvmerge", "rc": rc}
+                self.active_jobs[job_id]["premux_why"] = {"why": "clips"} if why == "clips" else {"why": "mkvmerge", "rc": rc}
         return ""
     def worker_loop(self):
         l_clean = time.time()
@@ -8028,6 +8041,7 @@ class HandBrakeWorkerApp:
                         finally:
                             if self.is_running:
                                 self.update_in_progress = False
+                                wc.set_ota_progress()        # aktualizace se nespustila – ve Frontě Manageru už neběží
                     else:
                         time.sleep(5)
                         continue
@@ -9066,6 +9080,7 @@ class HandBrakeWorkerApp:
                     "premux_status": pm_stat,
                     "final_dest_path": f_dest_rep,
                     "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
+                    "out_tracks": wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")),   # skutečné stopy (2.16.0-dev.18, N9)
                 }
 
                 # Koordinace volného místa na výstupu (Storage Guard) a přesun do Outputs

@@ -211,6 +211,9 @@ const SVG_ICONS = {
   'queue-add': '<g transform="translate(-0.38 -1.13)"><path d="M3.75 6.75h10.5M3.75 12h10.5M3.75 17.25h6.75M18 13.5v6m-3-3h6"/></g>',
   'res-down': '<path d="M3.75 4.5h16.5a.75.75 0 01.75.75v13.5a.75.75 0 01-.75.75H3.75a.75.75 0 01-.75-.75V5.25a.75.75 0 01.75-.75z"/><path d="M3 12h8.25a.75.75 0 01.75.75v6.75"/><path d="M18 7.5l-4.5 4.5"/><path d="M13.5 8.25V12h3.75"/>',
   'text': '<path d="M4.5 7.5V4.5h15v3M12 4.5v15m-3 0h6"/>',
+  'audio': '<path stroke-linecap="round" stroke-linejoin="round" d="M19.114 5.636a9 9 0 010 12.728M16.463 8.288a5.25 5.25 0 010 7.424M6.75 8.25l4.72-4.72a.75.75 0 011.28.53v15.88a.75.75 0 01-1.28.53l-4.72-4.72H4.51c-.88 0-1.704-.507-1.938-1.354A9.01 9.01 0 012.25 12c0-.83.112-1.633.322-2.396C2.806 8.756 3.63 8.25 4.51 8.25H6.75z"/>',
+  'subs': '<path stroke-linecap="round" stroke-linejoin="round" d="M4.5 5.25h15A1.75 1.75 0 0121.25 7v10a1.75 1.75 0 01-1.75 1.75h-15A1.75 1.75 0 012.75 17V7A1.75 1.75 0 014.5 5.25zM6.5 14.75h3.5m3 0h4.5M6.5 11h5.5m3 0h2.5"/>',
+  'dups': '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 8.25V5.5A1.75 1.75 0 0110 3.75h8.5a1.75 1.75 0 011.75 1.75V14a1.75 1.75 0 01-1.75 1.75h-2.75M5.5 8.25H14A1.75 1.75 0 0115.75 10v8.5A1.75 1.75 0 0114 20.25H5.5a1.75 1.75 0 01-1.75-1.75V10A1.75 1.75 0 015.5 8.25zM7.5 12.75H12M7.5 15.75H12"/>',
   'percent': '<path d="M18.75 5.25l-13.5 13.5"/><path d="M9 6.75a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0zM19.5 17.25a2.25 2.25 0 11-4.5 0 2.25 2.25 0 014.5 0z"/>',
   'rules': '<path d="M3.75 6.75h9M3.75 12h6M3.75 17.25h9"/><path d="M20.25 12a3.75 3.75 0 11-1.1-2.65M20.25 7.5v2.25H18"/>',
   'folder': '<path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 014.5 9.75h15A2.25 2.25 0 0121.75 12v.75m-8.69-6.44l-2.12-2.12a1.5 1.5 0 00-1.061-.44H4.5A2.25 2.25 0 002.25 6v12a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9a2.25 2.25 0 00-2.25-2.25h-5.379a1.5 1.5 0 01-1.06-.44z"/>',
@@ -231,7 +234,7 @@ const SVG_ICONS = {
   'brand-arm': '<path d="M5.419 8.534h1.614v6.911H5.419v-.72c-.71.822-1.573.933-2.07.933C1.218 15.658 0 13.882 0 11.985c0-2.253 1.542-3.633 3.37-3.633.507 0 1.4.132 2.049.984zm-3.765 3.491c0 1.198.751 2.202 1.918 2.202 1.015 0 1.959-.74 1.959-2.181 0-1.512-.934-2.233-1.959-2.233-1.167-.01-1.918.974-1.918 2.212zm7.297-3.49h1.613v.618a3 3 0 0 1 .67-.578c.314-.183.619-.233.984-.233.396 0 .822.06 1.269.324l-.66 1.462a1.432 1.432 0 0 0-.822-.244c-.345 0-.69.05-1.005.376-.446.477-.446 1.136-.446 1.593v3.582H8.94zm5.56 0h1.614v.639c.538-.66 1.177-.822 1.705-.822.72 0 1.4.345 1.786 1.015.579-.822 1.441-1.015 2.05-1.015.842 0 1.573.396 1.969 1.086.132.233.365.74.365 1.745v4.272h-1.614V11.65c0-.771-.08-1.086-.152-1.228-.101-.264-.345-.609-.923-.609-.396 0-.741.213-.954.508-.284.395-.315.984-.315 1.572v3.562H18.43V11.65c0-.771-.081-1.086-.152-1.228-.102-.264-.345-.609-.924-.609-.396 0-.74.213-.954.508-.284.395-.314.984-.314 1.572v3.562h-1.573z" fill="currentColor" stroke="none"/>'
 };
 
-createApp({
+const HB_APP = createApp({
   data() {
     const pagInit = localStorage.getItem('hb_enable_pagination') === 'true';
     return {
@@ -283,7 +286,7 @@ createApp({
       prepBulkBusy: '',
       prepNamingPreview: [],
       ppSearch: '',
-      prepDetail: { open: false, id: 0, src: null, error: '', showHidden: false, busy: false, confirm: '', versSel: [],
+      prepDetail: { open: false, id: 0, src: null, error: '', showHidden: false, busy: false, confirm: '', versSel: [], more: false,
                     exp: {}, thumbs: {} },          // náhledy titulů po rozbalení (2.16.0-dev.7)
       prepDetailBack: null,          // 2.16.0-dev.17: zdroj, do jehož detailu se vrátit po zavření editoru / hromadných úprav
       framesUsage: null,             // Nastavení → Nové úlohy: obsazení mezipaměti náhledů
@@ -319,6 +322,8 @@ createApp({
       queueFiltersExpanded: false,
       moreFiltersOpen: false,        // Dokončené / Hledání: výběry Preset / Worker / Verze a štítky filtrů
       historySearchOpen: false,      // Dokončené: hledání a filtry pod ikonou lupy jako ve Frontě (2.16.0-dev.13)
+      selDockMore: false,            // mobil: lišta výběru Přípravy – rozbalené další akce (⋯)
+      jobMenu: 0,                    // mobil: otevřená nabídka ⋯ čekající úlohy (id úlohy)
       moreActionsOpen: false,        // nabídka ⋯ v liště (duplicity, mazání historie)
       mobileMoreOpen: false,         // mobil: nabídka „Více“ ve spodní liště
       tipsSeen: [],                  // jednorázové tipy, které uživatel už zavřel (ui_pref tips_seen)
@@ -370,7 +375,6 @@ createApp({
       secNetBase: '',                 // Síť a přístup: hodnoty naposledy načtené do formuláře (2.16.0-dev.15, P27)
       prepEpisodePreview: [],         // Nastavení → Příprava: náhled názvů dílů seriálu (2.16.0-dev.15)
       prepEpisodeTplDefault: '{series} - S{season}E{episode}< - {ep_title}>',
-      confirmingMgrUpdate: false,     // aktualizace Manageru – 1. kliknutí (2.16.0-dev.15)
       confirmingResetStats: false,
       confirmingDeleteWorkerStats: '',
       _delStatsTimer: null,
@@ -403,6 +407,7 @@ createApp({
       otaNow: Date.now(),
       otaWentDown: false,
       settingsDirty: false,
+      helpDetailed: false,            // Nastavení: u všech voleb celý popis (2.16.0-dev.18, N6)
       isSavingSettings: false,
       smbSettingsTest: { running: false, result: null },
       bulkStagingSelect: 'Všechny formáty',
@@ -1535,6 +1540,7 @@ createApp({
     // s hledáním a dalšími filtry, když je vidět souvislý úsek fronty. Manager přesune jen poslané úlohy mezi jejich
     // místa (/api/v2/jobs/reorder), skryté úlohy zůstanou, kde jsou.
     // Síť a přístup (Nastavení → Zabezpečení) má vlastní Uložit: rozepsané změny hlídat (2.16.0-dev.15, P27)
+    settingsBar() { return this.activeTab === 'settings' && (this.settingsDirty || (this.secNetDirty && this.state.settingsSection === 'security')); },
     secNetDirty() {
       // proti hodnotám, které se do formuláře naposledy načetly (před prvním otevřením sekce nic rozepsaného není)
       if (!this.stateLoaded || !this.secNetBase) return false;
@@ -1564,6 +1570,10 @@ createApp({
       (this.logsData?.workers_with_logs || []).forEach(n => names.add(n));
       return ['MANAGER'].concat(Array.from(names).filter(n => n && n !== 'MANAGER').sort());
     },
+    logsFilterSig() { return [this.logSources.join(), this.logsSearchQuery, this.logsOnlyErrors, this.logsHideProgress].join('|'); },
+    logsSrcNames() { return (this.logSources || []).map(s => (s === 'MANAGER' ? 'HB Manager' : s)).join(', '); },
+    logsClearLabel() { return this.logSources.length ? this.t('logs_clear_sel_btn', this.logsSrcNames) : this.t('logs_clear_all_btn'); },
+    logsClearConfirm() { return this.logSources.length ? this.t('logs_clear_sel_confirm', this.logsSrcNames) : this.t('logs_clear_confirm'); },
     visibleLogEntries() {
       const on = new Set(this.logSources || []);
       const q = (this.logsSearchQuery || '').toLowerCase().trim();
@@ -1582,25 +1592,34 @@ createApp({
       const an = this.state.analytics || {};
       return [
         {
-          title: this.t('mon_cpu_title'),
-          color: 'text-sky-400',
-          main: cs.weightedCpu.toFixed(1) + ' %',
-          sub: `HandBrake: <strong class="text-slate-200">${cs.weightedHbCpu.toFixed(1)} %</strong> (${cs.totalCores} ${this.t('mon_threads_lbl')})`
+          k: 'eta', title: this.t('mon_queue_title'), color: 'text-amber-300',
+          main: this.queueFinish.main, sub: this.queueFinish.sub
         },
         {
-          title: this.t('mon_ram_title'),
+          k: 'fps', title: this.t('mon_speed_title'), color: 'text-emerald-400',
+          main: this.clusterSpeed.fps.toFixed(1) + ' fps', sub: this.t('mon_speed_sub', this.clusterSpeed.n, this.clusterSpeed.workers)
+        },
+        {
+          k: 'cpu', title: this.t('mon_cpu_title'),
+          color: 'text-sky-400',
+          main: cs.weightedCpu.toFixed(1) + '\u00a0%',
+          sub: `HandBrake:\u00a0<strong class="text-slate-200">${cs.weightedHbCpu.toFixed(1)}\u00a0%</strong> <span class="whitespace-nowrap">(${cs.totalCores} ${this.t('mon_threads_lbl')})</span>`
+            + this.clusterGpus.map(g => `<br>${g.label}: <strong class="text-slate-200">${g.val}</strong>`).join('')
+        },
+        {
+          k: 'ram', title: this.t('mon_ram_title'),
           color: 'text-purple-400',
           main: `${cs.ramUsed.toFixed(1)} / ${cs.ramTotal.toFixed(1)} GB`,
           sub: `HandBrake RAM: <strong class="text-slate-200">${cs.ramHb.toFixed(2)} GB</strong>`
         },
         {
-          title: this.t('mon_saved_title'),
+          k: 'saved', title: this.t('mon_saved_title'),
           color: 'text-emerald-400',
           main: this.formatBytes(an.total_saved_bytes || 0),
           sub: `${this.formatBytes(an.total_src_bytes || 0)} → ${this.formatBytes(an.total_out_bytes || 0)} (<strong class="text-emerald-300">-${this.totalSavedPct}%</strong>)`
         },
         {
-          title: this.t('mon_count_title'),
+          k: 'done', title: this.t('mon_count_title'),
           color: 'text-amber-400',
           main: String(an.completed_count || 0),
           sub: `${this.t('mon_encoding_time')} <strong class="text-slate-200">${this.formatSecondsHM(an.total_encoding_sec || 0)}</strong>`
@@ -1772,7 +1791,7 @@ createApp({
     filterShownInfo() {
       const qAll = (this.state.queue || []).length;
       if (this.activeTab === 'history') return { shown: this.sortedHistory.length, total: this.historyList.length };
-      if (this.activeTab === 'search') return { shown: this.filteredQueue.length + this.sortedHistory.length, total: qAll + this.historyList.length };
+      if (this.activeTab === 'search') return { shown: this.filteredQueue.length + this.sortedHistory.length + this.searchPrepItems.length, total: qAll + this.historyList.length + (this.searchInPrep ? (this.prep.items || []).length : 0) };
       return { shown: this.filteredQueue.length, total: qAll };
     },
     moreFiltersCount() {
@@ -1876,6 +1895,28 @@ createApp({
       const s = this.state.analytics?.total_src_bytes || 0;
       const o = this.state.analytics?.total_out_bytes || 0;
       return s > 0 ? Math.max(0, (100 - (o / s) * 100)).toFixed(1) : '0.0';
+    },
+    // Monitoring (2.16.0-dev.18, N11): rychlost všech běžících převodů dohromady, kdy bude fronta hotová, vytížení grafik
+    clusterSpeed() {
+      const run = (this.state.queue || []).filter(q => q.status === 'IN_PROGRESS' && !this.isJobFrozenOrDiskPaused(q));
+      return { fps: run.reduce((s, q) => s + (Number(q.fps_current) || 0), 0), n: run.length, workers: new Set(run.map(q => q.worker_name)).size };
+    },
+    queueFinish() {
+      const n = (this.state.queue || []).length, sec = this.queueEtaSim.total;
+      if (!n || !(sec > 0)) return { main: n ? '–' : this.t('mon_queue_empty'), sub: n ? this.t('mon_queue_sub_n', n) : this.t('mon_queue_empty_sub') };
+      const d = new Date(Date.now() + sec * 1000), now = new Date(), loc = this.uiLang === 'en' ? 'en-GB' : 'cs-CZ';
+      const day = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
+      const hm = d.toLocaleTimeString(loc, { hour: '2-digit', minute: '2-digit' });
+      const main = day === 0 ? hm : (day === 1 ? this.t('mon_queue_tomorrow', hm) : d.toLocaleDateString(loc, { weekday: 'short', day: 'numeric', month: 'numeric' }) + ' ' + hm);
+      return { main, sub: this.t('mon_queue_sub', this.formatSecondsHM(sec), n) };
+    },
+    clusterGpus() {
+      const out = [];
+      this.onlineWorkers.forEach(w => this.workerGpuLoad(w).forEach(g => {
+        const v = g.util != null ? g.util : g.hb;
+        if (v != null) out.push({ label: this.escHtml(`${g.label} (${w.worker_name})`), val: v.toFixed(0) + '\u00a0%' });
+      }));
+      return out.slice(0, 3);
     },
     totalQueueEtaSec() {
       return this.queueEtaSim.total;
@@ -2357,6 +2398,41 @@ createApp({
       }
       return null;
     },
+    // Řádky systémových úloh: aktualizace workerů (počítá Manager – system_tasks) a worker, který čeká na nástroje
+    systemTasks() {
+      if (this.filterStatus !== 'ALL' && this.filterStatus !== 'ACTIVE') return [];
+      const out = [];
+      for (const x of (this.state.system_tasks || [])) {
+        if (x.k !== 'upd') continue;
+        const to = 'v' + (x.to || '?');
+        const r = { key: 'u' + x.worker, worker: x.worker, st: x.st, tone: x.st === 'done' ? 'done' : 'upd', icon: x.st === 'done' ? 'check' : 'arrow-up',
+          tag: this.t('sys_upd_tag'), busy: x.st === 'run' || x.st === 'restart', pct: null, right: '' };
+        if (x.st === 'wait') {
+          const eta = this.sysWorkerEta(x.worker);
+          r.title = this.t('sys_upd_wait', to);
+          r.text = this.t('sys_upd_wait_sub');
+          r.right = eta > 0 ? this.t('sys_upd_wait_eta', x.jobs, this.formatSecondsHM(eta)) : this.t('sys_upd_wait_n', x.jobs);
+        } else if (x.st === 'run') {
+          r.title = this.t('sys_upd_run', to);
+          r.text = this.t('sys_upd_ph_' + (x.phase || 'any'));
+          r.pct = x.phase === 'download' && x.pct != null ? x.pct : null;
+          r.right = r.pct != null ? r.pct + ' %' : this.formatSecondsHMS(x.age || 0);
+        } else if (x.st === 'restart') {
+          r.title = this.t('sys_upd_restart', to);
+          r.text = this.t('sys_upd_restart_sub');
+          r.right = this.formatSecondsHMS(x.age || 0);
+        } else { r.title = this.t('sys_upd_done', to); r.text = ''; }
+        out.push(r);
+      }
+      for (const w of (this.state.workers || [])) {
+        if (!w.is_online || !w.waits_for_tools) continue;
+        out.push({ key: 't' + w.worker_name, worker: w.worker_name, st: 'tools', tone: 'tools', icon: 'download', tag: this.t('sys_tools_tag'),
+          title: this.t('sys_tools_title'), text: this.t('sys_tools_sub'), busy: Boolean(w.tools_syncing), pct: null, right: '' });
+      }
+      return out;
+    },
+    cardMoveButtons() { return this.isMobileSettings ? this.moveButtons.filter(m => m.act === 'up' || m.act === 'down') : this.moveButtons; },
+    mobileHeaderNotices() { return [this.headerClusterUpdateNotice].filter(Boolean).concat(this.headerOperationalNotices); },
     headerOperationalNotices() {
       const items = [];
       if (this.secWkPending.length > 0) {
@@ -2416,6 +2492,10 @@ createApp({
     }
   },
   watch: {
+    // 2.16.0-dev.18 (N11): po změně zdrojů, hledání a filtrů se počítadlo nových řádků počítá znovu
+    logsFilterSig() { this.logsNewCount = 0; this.confirmingClearLogs = false; if (this.logsAutoScroll && !this.logsUserScrolled) this.scrollLogsToBottom(); },
+    // mobil: lišta výběru se u nového výběru ukáže zase sbalená (2.16.0-dev.18, N10)
+    selDockTab() { this.selDockMore = false; },
     // S10 (2.16.0-dev.16, REV-R2): hledání v Přípravě filtruje 150 ms po posledním znaku (při stovkách zdrojů se tabulka
     // nepřekresluje po každém písmenu); smazání hledání platí hned
     prepQ: {
@@ -2640,16 +2720,8 @@ createApp({
     },
     async triggerClusterUpdate() {
       if (this.isUpdatingFromGitHub) return;
-      // aktualizace Manageru restartuje celý cluster: dvojí potvrzení (2.16.0-dev.15, GUI-3.3.4 – dřív na jedno kliknutí)
-      if (this.requireTwoClickConfirm && !this.confirmingMgrUpdate) {
-        this.confirmingMgrUpdate = true;
-        this.toast(this.t('toast_mgr_update_confirm'), 'info');
-        clearTimeout(this._mgrUpdTimer);
-        this._mgrUpdTimer = setTimeout(() => { this.confirmingMgrUpdate = false; }, 5000);
-        return;
-      }
-      this.confirmingMgrUpdate = false;
-      clearTimeout(this._mgrUpdTimer);
+      // na jedno kliknutí (autor 15. 12. 2026): rozpracované převody běží dál a nic se neztratí; v 2.16.0-dev.15 až dev.17
+      // chtěla dvě kliknutí a výzva se objevila na opačné straně obrazovky
       this.isUpdatingFromGitHub = true;
       this.otaClientStart = Date.now();
       this.otaNow = Date.now();
@@ -3950,7 +4022,51 @@ createApp({
       this._uiPrefTs = this._uiPrefTs || {};
       this._uiPrefTs[key] = Date.now();
       this.cacheUiPref(key, value);
-      this.apiFetch('/api/v2/ui_prefs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefs: { [key]: value } }) }).catch(() => {});
+      this.apiFetch('/api/v2/ui_prefs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefs: { [key]: value } }) })
+        .then(r => { if (r && r.ok && this.activeTab === 'settings') this.markSaved(); }).catch(() => {});
+    },
+    // Nastavení (2.16.0-dev.18, R12): přepínače, výběry a čísla se ukládají hned – „✓ Uloženo“ se ukáže přímo u volby, které
+    // se to týká (dřív hlášení v rohu, nebo vůbec nic). setTouched = poslední volba, na kterou uživatel sáhl.
+    setTouched(ev) {
+      const el = ev.target && ev.target.closest ? ev.target.closest('[role="switch"], select, input, textarea, button') : null;
+      if (el && !el.classList.contains('hb-help-q')) { this._setEl = el; this._setElTs = Date.now(); }
+    },
+    markSaved() {
+      const el = this._setEl;
+      if (this.activeTab !== 'settings' || !el || !el.isConnected || Date.now() - (this._setElTs || 0) > 8000) return false;
+      document.querySelectorAll('.hb-saved').forEach(x => x.remove());
+      const b = document.createElement('div');
+      b.className = 'hb-saved';
+      b.setAttribute('role', 'status');
+      b.innerHTML = `<span class="ico-box">${this.ico('check', 'w-3 h-3', 3)}</span>${this.escHtml(this.t('set_saved'))}`;
+      document.body.appendChild(b);
+      const bw = b.offsetWidth, bh = b.offsetHeight, vw = document.documentElement.clientWidth;
+      let r = el.getBoundingClientRect(), x, y;
+      const ttl = el.getAttribute('role') === 'switch' ? el.querySelector('.font-bold, .font-semibold') : null;
+      if (ttl) {                                             // přepínač: hned za názvem volby
+        const rg = document.createRange();
+        rg.selectNodeContents(ttl);
+        const rs = rg.getClientRects();
+        r = rs.length ? rs[rs.length - 1] : ttl.getBoundingClientRect();
+        x = r.right + 10; y = r.top + (r.height - bh) / 2;
+        if (x + bw > vw - 8) { x = vw - 8 - bw; y = r.bottom + 2; }
+      } else if (el.classList.contains('hb-choice')) { x = r.right - bw - 8; y = r.top + 8; }
+      else if (el.closest('.hb-seg')) { r = el.closest('.hb-seg').getBoundingClientRect(); x = r.right + 8; y = r.top + (r.height - bh) / 2; if (x + bw > vw - 8) { x = r.right - bw; y = r.top - bh - 4; } }
+      else { x = r.right - bw; y = r.top - bh - 3; }         // výběr, číslo: nad pravým koncem pole
+      b.style.left = Math.max(8, x + window.scrollX) + 'px';
+      b.style.top = (y + window.scrollY) + 'px';
+      setTimeout(() => b.classList.add('is-out'), 1500);
+      setTimeout(() => b.remove(), 1900);
+      return true;
+    },
+    settingsBarSave() {
+      // jedna lišta pro textová pole i kartu Síť a přístup (dřív měla vlastní tlačítko)
+      if (this.settingsDirty) this.saveGlobalSettings();
+      if (this.secNetDirty) this.securitySaveNetwork();
+    },
+    settingsBarDiscard() {
+      if (this.settingsDirty) this.discardSettingsChanges();
+      if (this.secNetDirty) this.secNetReset();
     },
     cacheUiPref(key, value) {
       const legacy = { workers_placement: 'hb_workers_placement', sidebar_side: 'hb_sidebar_side', card_dest: 'hb_card_dest', card_preset: 'hb_card_preset',
@@ -3971,6 +4087,7 @@ createApp({
       }
       if (take('sidebar_side')) this.sidebarSide = p.sidebar_side === 'left' ? 'left' : 'right';
       if (take('logo_motion')) this.logoMotion = ['on', 'events', 'off'].includes(p.logo_motion) ? p.logo_motion : 'on';
+      if (take('help_detailed')) this.helpDetailed = Boolean(p.help_detailed);
       if (take('card_dest')) this.cardShowDestPath = Boolean(p.card_dest);
       if (take('card_preset')) this.cardShowPreset = Boolean(p.card_preset);
       if (take('card_tech')) this.cardShowTechBadges = Boolean(p.card_tech);
@@ -4322,14 +4439,139 @@ createApp({
       if (this.historySortKey === k) this.historySortDir = (this.historySortDir === 'asc') ? 'desc' : 'asc';
       else { this.historySortKey = k; this.historySortDir = (k === 'original_filename' || k === 'worker_name') ? 'asc' : 'desc'; }
     },
+    // ---------------------------------------------------------------- SYSTÉMOVÉ ÚLOHY VE FRONTĚ (2.16.0-dev.18)
+    sysWorkerEta(name) {
+      // za jak dlouho worker dokončí, co převádí (sekundy; 0 = nejde odhadnout)
+      let m = 0;
+      for (const j of (this.state.queue || [])) {
+        if (j.worker_name !== name || !['IN_PROGRESS', 'STAGING', 'PREMUX', 'COPYING'].includes(j.status)) continue;
+        const st = this.jobStep(j);
+        if (!(j.eta_sec > 0) || (st && !st.last)) return 0;
+        m = Math.max(m, this.jobEtaLive(j));
+      }
+      return m;
+    },
+    // Karta úlohy (2.16.0-dev.18, N7 a P17): nadpis = název výstupu bez přípony (u seriálu díl), pod ním zdroj
+    jobTitle(j) {
+      const n = String((j && (j.dest_filename || j.original_filename)) || '');
+      return n.replace(/\.(mkv|mp4|m4v|webm)$/i, '') || '?';
+    },
+    jobTitleNo(j) {
+      // titul disku („titul 3“) – u dílů z jednoho Blu-ray je jinak zdroj u všech stejný
+      const p = (j && j.plan) || {};
+      return (j && j.is_disc_source && p.title) ? this.t('job_src_title', p.title) : '';
+    },
+    // Stopy výsledku (N9): tentýž plán jako v Přípravě a v editoru (Job.hbc_plan), na kartě po jazycích
+    planHas(j) { return Array.isArray(((j || {}).plan || {}).audio); },
+    planRows(j) {
+      // jedna položka na výslednou stopu: jazyk, co vznikne, z čeho a jak (pro detail úlohy i karty)
+      const pl = (j || {}).plan || {};
+      if (!Array.isArray(pl.audio)) return [];
+      const nm = (x) => ({ 'DTS-HD': 'DTS-HD MA', 'BD LPCM': 'LPCM' }[x] || x || '?');
+      const mix = { stereo: '2.0', '5point1': '5.1', mono: '1.0', '7point1': '7.1', '6point1': '6.1', dpl1: '2.0', dpl2: '2.0' };
+      const set = this.state.settings || {};
+      return pl.audio.map((a, i) => {
+        if (this.prepDtsMerged(a.core)) return null;                      // jádro, které sloučení vynechá
+        const ch = this.prepChLabel(a.ch);
+        let lp = a.lpcm || '';
+        if (lp === 'auto') lp = set.lpcm_passthru !== false ? 'keep' : (a.sib ? 'drop' : 'conv');
+        if (lp === 'drop') return null;
+        const src = [nm(a.src), ch].filter(Boolean).join(' ');
+        const merged = this.prepDtsMerged(a.merged);
+        let out; let how; let cod = nm(a.src); let och = ch;
+        if (lp === 'keep') { out = ['LPCM', ch].filter(Boolean).join(' '); how = this.t('plan_how_lpcm'); cod = 'LPCM'; }
+        else if (lp === 'conv') { out = '?'; how = this.t('prep_audio_lpcm_conv'); cod = ''; och = ''; }
+        else if (a.copy) { out = src; how = merged ? this.t('plan_how_merged') : this.t('plan_how_copy'); }
+        else { och = mix[a.mix] || (a.mix ? '' : ch); cod = a.enc; out = [a.enc, och, a.br || ''].filter(Boolean).join(' '); how = a.role === 'ac3' ? this.t('plan_how_ac3') : this.t('plan_how_conv'); }
+        return { i, lang: a.lang || 'und', src, out, how, cod, och, kind: lp === 'keep' ? 'lpcm' : (a.copy ? (merged ? 'merged' : 'copy') : (a.role === 'ac3' ? 'ac3' : 'conv')) };
+      }).filter(Boolean);
+    },
+    // Skutečné stopy hotového souboru (j.out – od workeru 2.16.0-dev.18) vedle plánu: ok = true / false, null = nejde ověřit
+    outTrackLabel(t) {
+      const ch = { 1: '1.0', 2: '2.0', 6: '5.1', 7: '6.1', 8: '7.1' }[t.ch] || (t.ch ? t.ch + ' ch' : '');
+      return [t.codec, ch, t.br && !/^(LPCM|FLAC|ALAC|DTS-HD MA|TrueHD)/.test(t.codec) ? t.br : ''].filter(Boolean).join(' ');
+    },
+    planChecked(j) {
+      const rows = this.planRows(j);
+      const real = Array.isArray(((j || {}).out || {}).audio) ? j.out.audio : null;
+      if (!real) return rows.map(r => ({ ...r, real: '', ok: null }));
+      const fam = (s) => { const n = String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); return ['truehd', 'dtshd', 'dts', 'eac3', 'ac3', 'aac', 'flac', 'opus', 'mp3', 'mp2', 'vorbis', 'pcm'].find(f => n.includes(f)) || n; };
+      const chn = { '1.0': 1, '2.0': 2, '5.1': 6, '6.1': 7, '7.1': 8 };
+      const out = rows.map((r, i) => {
+        const t = real[i];
+        if (!t) return { ...r, real: this.t('plan_real_missing'), ok: false };
+        const okC = !r.cod || fam(t.codec) === fam(r.cod);
+        const okCh = !chn[r.och] || !t.ch || chn[r.och] === t.ch;
+        const okL = t.lang === r.lang || t.lang === 'und' || r.lang === 'und';
+        return { ...r, real: (okL ? '' : t.lang + ' ') + this.outTrackLabel(t), ok: okC && okCh && okL };
+      });
+      real.slice(rows.length).forEach((t, k) => out.push({ i: 'x' + k, lang: t.lang, src: '–', out: '–', how: this.t('plan_real_extra'), kind: 'extra', real: this.outTrackLabel(t), ok: false }));
+      return out;
+    },
+    planDiffers(j) { return this.planHas(j) && this.planChecked(j).some(r => r.ok === false); },
+    // Karta úlohy a Dokončené: jen počet stop výsledku a nejlepší stopa, když je bezztrátová nebo prostorová (TrueHD Atmos,
+    // DTS-HD MA, LPCM, FLAC…). Při několika jazycích a verzích zvuku by se výčet na kartu nevešel – celý je v popisku (planTip).
+    planAudioSum(j) {
+      if (!j) return null;
+      const real = Array.isArray((j.out || {}).audio) ? j.out.audio : null;
+      if (!real && !this.planHas(j)) return j.audio_count == null ? null : { n: Number(j.audio_count) || 0, best: '' };
+      const cods = real ? real.map(t => t.codec) : this.planRows(j).map(r => r.cod);
+      const top = [['TrueHD Atmos'], ['DTS-HD MA DTS:X', 'DTS:X'], ['TrueHD'], ['DTS-HD MA'], ['LPCM'], ['FLAC'], ['ALAC'], ['E-AC3 Atmos']]
+        .find(([p]) => cods.some(c => String(c || '').startsWith(p)));
+      return { n: cods.length, best: top ? (top[1] || top[0]) : '' };
+    },
+    planSubsSum(j) {
+      if (!j) return null;
+      const real = Array.isArray((j.out || {}).subs) && Array.isArray((j.out || {}).audio) ? j.out.subs : null;
+      if (real) return { n: real.length };
+      if (Array.isArray((j.plan || {}).subs)) return { n: j.plan.subs.length };
+      return j.subs_count == null ? null : { n: Number(j.subs_count) || 0 };
+    },
+    // Popisek se stopami (najetí myší, na dotyku klepnutí): jazyk, co vznikne a z čeho; u hotové úlohy i co v souboru opravdu je.
+    // k: a = zvuk, s = titulky, d = obojí (štítek „Liší se od plánu“)
+    planTip(j, k) {
+      const has = this.planHas(j);
+      const rows = has ? this.planTable(j).filter(r => (k === 'd' ? r.k !== 'v' : r.k[0] === k)) : [];
+      const n = k === 'd' ? 0 : ((k === 'a' ? this.planAudioSum(j) : this.planSubsSum(j)) || {}).n || 0;
+      return {
+        head: k === 'd' ? this.t('plan_differs') : this.t(k === 'a' ? 'plan_tip_audio' : 'plan_tip_subs', n),
+        rows: rows.map(r => {
+          const sub = r.k[0] === 's';
+          const how = r.kind === 'ac3' ? this.t('plan_tip_ac3_from', r.src) : (r.kind === 'conv' ? this.t('plan_tip_conv_from', r.src)
+            : (sub && r.how === this.t('plan_how_copy') ? '' : r.how));
+          const real = r.ok === false && r.real ? this.t('plan_real_is', r.real) : '';
+          return { lang: r.lang, out: r.out, how: [real && r.kind !== 'extra' ? '' : how, real].filter(Boolean).join(' · '), ok: r.ok };
+        }),
+        note: !has ? this.t('plan_tip_unknown') : (!rows.length ? this.t(k === 's' ? 'plan_no_subs' : 'plan_tip_unknown') : '')
+      };
+    },
+    // Detail úlohy (2.16.0-dev.18, N9): řádky „Co vznikne / Co vzniklo“ – obraz, zvuk, titulky
+    planTable(j) {
+      if (!j) return [];
+      const rows = [];
+      const done = j.status === 'COMPLETED';
+      const br = (v) => (Number(v) > 0 ? this.formatBitrate(v) : '');
+      rows.push({ k: 'v', ico: 'film', lang: '', src: [j.res_in, this.hasValidInputBitrate(j) ? br(j.v_bitrate_in_kbps) : ''].filter(Boolean).join(' · '),
+        how: [(j.enc_quality || 'RF') + ' ' + (j.video_rf ?? '?'), j.video_preset].filter(Boolean).join(' · '),
+        out: [this.jobEncShort(j) || j.video_encoder, j.res_out].filter(Boolean).join(' · '), real: done ? br(j.v_bitrate_out_kbps) : '', ok: done && j.v_bitrate_out_kbps > 0 ? true : null });
+      this.planChecked(j).forEach(r => rows.push({ k: 'a' + r.i, ico: 'audio', kind: r.kind, lang: r.lang, src: r.src, how: r.how, out: r.out, real: r.real, ok: r.ok }));
+      const subs = ((j.plan || {}).subs) || [];
+      const rs = Array.isArray((j.out || {}).subs) ? j.out.subs : null;
+      const fl = (x) => [x.forced ? this.t('prep_sub_forced') : '', x.sdh ? 'SDH' : '', x.burn ? this.t('prep_sub_burn') : ''].filter(Boolean).join(' ');
+      const n = Math.max(subs.length, rs ? rs.length : 0);
+      for (let i = 0; i < n; i++) {
+        const p = subs[i], t = rs && rs[i];
+        rows.push({ k: 's' + i, ico: 'subs', lang: p ? (p.lang === 'fas' ? this.t('prep_sub_fas') : p.lang || 'und') : (t && t.lang) || '', src: p ? this.t('plan_sub_src') : '–', how: p ? (p.burn ? this.t('prep_sub_burn') : this.t('plan_how_copy')) : this.t('plan_sub_added'),
+          out: p ? (fl(p) || this.t('plan_sub_full')) : '–', real: t ? [t.codec, t.forced ? this.t('prep_sub_forced') : ''].filter(Boolean).join(' ') : (rs ? this.t('plan_sub_none') : ''), ok: t ? true : null });
+      }
+      return rows;
+    },
     getTechBadges(j) {
       if (j.video_encoder) {
         const arr = [j.video_encoder];
-        if (j.video_rf !== undefined && j.video_rf !== null) arr.push(`${j.enc_quality || 'RF'}:${j.video_rf}`);
+        if (j.video_rf !== undefined && j.video_rf !== null) arr.push(`${j.enc_quality || 'RF'} ${j.video_rf}`);
         if (j.video_preset) arr.push(j.video_preset);
-        if (j.audio_count !== undefined) arr.push(`Audio:${j.audio_count}×`);
-        if (j.subs_count !== undefined) arr.push(`Sub:${j.subs_count}×`);
-        return arr;
+        return arr;          // stopy výsledku mají vlastní štítky s počtem (2.16.0-dev.18, N9 – planAudioSum)
       }
       if (j.encoder_summary) return j.encoder_summary.split('|').map(s => s.trim()).filter(Boolean);
       return [];
@@ -4388,9 +4630,33 @@ createApp({
         const t = norm(txt);
         return !!t && norm(el.innerText || el.textContent).includes(t) && !clipped(el);
       };
+      // Bohatý popisek (2.16.0-dev.18): prvek [data-hb-tip-rich] nese funkci hbTip() → { head, rows: [{ lang, out, how, ok }], note }
+      // – stopy úlohy (planTip). Obsah se skládá až při zobrazení; jen text (textContent), žádné HTML z dat.
+      const richOf = (el) => (el && el.hasAttribute && el.hasAttribute('data-hb-tip-rich') && typeof el.hbTip === 'function') ? el.hbTip() : null;
+      const node = (tag, cls, txt) => { const n = document.createElement(tag); n.className = cls; if (txt != null) n.textContent = txt; return n; };
+      const fillRich = (c) => {
+        tip.textContent = '';
+        tip.appendChild(node('div', 'hb-tip-h', c.head));
+        if (c.rows.length) {
+          const g = node('div', 'hb-tip-g');
+          c.rows.forEach(r => g.append(node('b', 'hb-tip-l', r.lang || ''), node('span', 'hb-tip-o', r.out),
+            node('span', 'hb-tip-d' + (r.ok === false ? ' is-warn' : ''), r.how), node('span', 'hb-tip-ok', r.ok === true ? '✓' : (r.ok === false ? '!' : ''))));
+          tip.appendChild(g);
+        }
+        if (c.note) tip.appendChild(node('div', 'hb-tip-n', c.note));
+      };
       const show = (el) => {
+        if (!el.isConnected) return;
+        const rich = richOf(el);
+        if (rich) {
+          fillRich(rich);
+          tip.className = 'is-rich tone-' + (rich.rows.some(r => r.ok === false) ? 'warn' : 'brand');
+          place(el);
+          requestAnimationFrame(() => { if (cur === el) tip.classList.add('show'); });
+          return;
+        }
         const txt = el.getAttribute('data-hb-tip') || '';
-        if (!txt || !el.isConnected) return;
+        if (!txt) return;
         if (repeatsVisible(el, txt)) { tip.classList.remove('show'); return; }
         tip.textContent = txt;
         tip.className = 'tone-' + (el.getAttribute('data-hb-tip-tone') || 'brand');
@@ -4399,12 +4665,12 @@ createApp({
       };
       document.addEventListener('pointerover', (e) => {
         if (e.pointerType && e.pointerType !== 'mouse') return;
-        const el = e.target && e.target.closest ? e.target.closest('[title],[data-hb-tip]') : null;
+        const el = e.target && e.target.closest ? e.target.closest('[title],[data-hb-tip],[data-hb-tip-rich]') : null;
         if (!el) { if (cur) hide(); return; }
         convert(el);
         if (el === cur) return;
         hide();
-        if (!el.getAttribute('data-hb-tip')) return;
+        if (!el.getAttribute('data-hb-tip') && !el.hasAttribute('data-hb-tip-rich')) return;
         cur = el;
         timer = setTimeout(() => { if (cur === el) show(el); }, 350);
       }, true);
@@ -4414,7 +4680,20 @@ createApp({
         if (to && cur.contains(to)) return;
         hide();
       }, true);
-      document.addEventListener('pointerdown', hide, true);
+      let downOn = null;                                  // popisek vidět při stisku → klepnutí na tentýž prvek ho jen schová
+      const visible = () => (tip.classList.contains('show') ? cur : null);
+      document.addEventListener('pointerdown', () => { downOn = visible(); hide(); }, true);
+      document.addEventListener('click', (e) => {
+        const el = e.target && e.target.closest ? e.target.closest('[data-hb-tip-rich]') : null;
+        if (!el) return;
+        const was = e.detail === 0 ? visible() : downOn;  // detail 0 = klávesnice (bez stisku ukazatele)
+        downOn = null;
+        hide();
+        if (was === el) return;
+        cur = el;
+        show(el);
+      }, true);
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && visible()) hide(); }, true);
       window.addEventListener('scroll', hide, true);
       window.addEventListener('blur', hide);
       try {
@@ -4666,6 +4945,7 @@ createApp({
       const r = await this.apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, 30000);
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.ok) { this.toast(this.t('toast_prep_failed'), 'error'); return null; }
+      if (url === '/api/v2/prep/settings') this.markSaved();           // Nastavení → Příprava: „✓ Uloženo“ u volby
       return d;
     },
     async prepRescan(ids) {
@@ -4765,6 +5045,7 @@ createApp({
       this.prepDetail.error = '';
       this.prepDetail.confirm = '';
       this.prepDetail.showHidden = false;
+      this.prepDetail.more = false;      // mobil: další akce v patičce zase sbalené
       this.prepDetail.exp = {};          // náhledy titulů se rozbalují znovu u každého zdroje (2.16.0-dev.7)
       this.prepDetail.thumbs = {};
       this.pushModalHistory();
@@ -5401,6 +5682,13 @@ createApp({
       this.edOpenDraft(src, j ? { draft: j.draft } : {});
     },
     prepDetailAgain(src) { this.prepDetailLeave(src); this.prepAgain(src); },
+    // mobilní karta zdroje (2.16.0-dev.18, N10): u víc rozpracovaných úloh „Upravit všechny (N)“ jako v detailu, dřív jen první
+    prepEditLabel(src) { const n = this.prepDetailEditable(src).length; return n > 1 ? this.t('prep_act_edit_all', n) : this.t('prep_act_edit'); },
+    prepCardEdit(row) {
+      const ed = this.prepDetailEditable(row);
+      if (ed.length > 1) this.meOpen({ drafts: ed.map(x => x.draft) });
+      else this.edOpenDraft(row, { draft: (ed[0] || (row.jobs || [])[0] || {}).draft });
+    },
     prepToggleJobs(row) { this.prepOpenJobs = { ...this.prepOpenJobs, [row.id]: !this.prepJobsOpen(row) }; },
     prepJobsOpen(row) {
       // víc úloh pod filmem: rozbalené, u filmu s mnoha bonusy (víc než 4 úlohy) sbalené – jde rozbalit ▸
@@ -6765,8 +7053,12 @@ createApp({
       if (!d.open || d.id !== sid || !d.exp[key]) return;
       const res = r && r.ok ? await r.json().catch(() => ({})) : { state: 'error', err: 'failed' };
       d.thumbs = { ...d.thumbs, [key]: res };
-      if (res.state === 'pending') this._prepThumbTimers[key] = setTimeout(() => this.prepTlThumbsLoad(key), 1500);
+      this._prepThumbTry = this._prepThumbTry || {};
+      if (res.state !== 'pending') this._prepThumbTry[key] = 0;
+      else this._prepThumbTimers[key] = setTimeout(() => this.prepTlThumbsLoad(key), this.framesWait(this._prepThumbTry[key] = (this._prepThumbTry[key] || 0) + 1));
     },
+    // čekání před dalším dotazem na připravovaný snímek (2.16.0-dev.18, P20): 0,35 / 0,5 / 0,8 s, pak 1,5 s
+    framesWait(n) { return [350, 500, 800][n - 1] || 1500; },
     edFramesReq() {
       const ed = this.ed;
       return ed.mode === 'draft' ? { draft: ed.id } : { job: ed.id };        // úloha ve frontě i kopie hotové úlohy
@@ -6791,9 +7083,10 @@ createApp({
       if (res.state === 'ready') {
         fr.frames = res.frames || [];
         if (fr.i >= fr.frames.length) fr.i = 0;
+        this._edFrTry = 0;
         this.edFrameBigLoad();          // 2.16.0-dev.17 (N4): Po převodu je výchozí – snímek se připraví hned
       } else if (res.state === 'pending') {
-        this._edFrTimer = setTimeout(() => this.edFramesLoad(), 1500);
+        this._edFrTimer = setTimeout(() => this.edFramesLoad(), this.framesWait(this._edFrTry = (this._edFrTry || 0) + 1));
       }
     },
     edFrameGo(i) {
@@ -6858,8 +7151,16 @@ createApp({
       const res = r && r.ok ? await r.json().catch(() => ({})) : { state: 'error', err: 'failed' };
       if (res.state === 'pending') {
         fr.big = { state: 'pending', svc: res.svc || null, view };
-        this._edBigTimer = setTimeout(() => this.edFrameBigLoad(), 1500);
+        this._edBigTimer = setTimeout(() => this.edFrameBigLoad(), this.framesWait(this._edBigTry = (this._edBigTry || 0) + 1));
         return;
+      }
+      this._edBigTry = 0;
+      if (res.state === 'ready' && res.url) {
+        // 2.16.0-dev.18 (P20): přepnout, až když prohlížeč obrázek opravdu má – do té doby zůstane vidět snímek zdroje
+        const img = new Image();
+        img.src = res.url;
+        await img.decode().catch(() => null);
+        if (!ed.open || ed.id !== id || seq !== this._edBigSeq) return;
       }
       fr.bigBusy = false;
       fr.big = { ...res, view, i };
@@ -7212,7 +7513,7 @@ createApp({
         const short = this.t(key + '_s', p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
         const long = this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
         const ob = d.o ? this.origBadge(d.o) : null;
-        return { k: 'd' + n + d.k, short, tip: long + (ob ? '\n' + ob.tip : ''), ob, info: Boolean(d.info) };
+        return { k: 'd' + n + d.k, short, tip: long + (ob ? '\n' + ob.tip : ''), ob, info: Boolean(d.info), pm: d.k === 'premux_skip' };
       });
     },
     // Čekající úloha z disku se zapnutým Smart Pre-Muxem: dostane ji jen worker s Lokálním diskem – když teď žádný online
@@ -7850,6 +8151,7 @@ createApp({
         public_stats: s.public_stats !== false
       };
     },
+    secNetReset() { this.secNet = this._secNetFromInfo(); this.secNetBase = this._secNetNorm(this.secNet); },
     securityOpen(force = false) {
       if (!this.stateLoaded) return;   // počkat na první fetchState(), aby se secNet/secDevices/secPk nevyplnily prázdnými výchozími hodnotami
       const s = this.secInfo;
@@ -8450,6 +8752,15 @@ createApp({
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     },
+    escHtml(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); },
+    copyLogs() {
+      const txt = this.visibleLogEntries.map(e => (e.date && e.time) ? `[${e.date} ${e.time}] [${e.src}] ${e.msg}` : e.raw).join('\n');
+      if (!txt) return;
+      this.copyPath(txt, '', this.t('toast_logs_copied', this.visibleLogEntries.length));
+      this.copiedKey = 'logs';
+      clearTimeout(this._copiedTimer);
+      this._copiedTimer = setTimeout(() => { if (this.copiedKey === 'logs') this.copiedKey = ''; }, 2200);
+    },
     async triggerClearLogs() {
       if (this.requireTwoClickConfirm && !this.confirmingClearLogs) {
         this.confirmingClearLogs = true;
@@ -8457,15 +8768,18 @@ createApp({
         return;
       }
       this.confirmingClearLogs = false;
-      await this.clearLogs('all');
+      // 2.16.0-dev.18 (N11): s vybranými zdroji jen jejich log (dřív vždy všechno)
+      const sel = (this.logSources || []).map(s => (s === 'MANAGER' ? 'manager' : s));
+      await this.clearLogs(sel.length ? sel : ['all']);
     },
-    async clearLogs(target) {
-      const r = await this.apiFetch('/api/v2/logs/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target }) });
-      if (r && r.ok) {
-        this.toast(this.t('toast_logs_cleared'));
-      } else {
-        this.toast(this.t('toast_action_failed'), 'error');
+    async clearLogs(targets) {
+      let ok = true;
+      for (const target of [].concat(targets)) {
+        const r = await this.apiFetch('/api/v2/logs/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target }) });
+        ok = ok && Boolean(r && r.ok);
       }
+      if (ok) this.toast(this.t('toast_logs_cleared')); else this.toast(this.t('toast_action_failed'), 'error');
+      this.logsNewCount = 0;
       this.fetchLogs();
     },
     triggerDestructiveAction(jid, act) {
@@ -8684,15 +8998,18 @@ createApp({
       this._settingsMutationSeq = (this._settingsMutationSeq || 0) + 1;
       this.isSavingSettings = true;
       this.pausePollingUntil = Date.now() + 3000;
+      const wantPm = Boolean((this.state.settings || {}).smart_premux);
       try {
         const r = await this.apiFetch('/api/v2/cluster/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update_settings', settings: this.state.settings }) });
         const d = r.ok ? await r.json().catch(() => ({})) : {};
         if (r.ok && d.ok !== false) {
+          const pmRefused = wantPm && d.smart_premux === false;      // Manager Pre-Mux nezapnul (žádný worker ho neumí) – netvrdit „Uloženo“
           if (d.smart_premux !== undefined) this.state.settings.smart_premux = d.smart_premux;
           this.settingsSnapshot = JSON.stringify(this.state.settings);
           this.settingsDirty = false;
           this.pausePollingUntil = Date.now() + 1200;
-          if (showToast) this.toast(this.t('toast_settings_saved'));
+          if (pmRefused) this.toast(this.t('toast_premux_req'), 'warn');
+          else if (showToast && !this.markSaved()) this.toast(this.t('toast_settings_saved'));
           return true;
         }
         this.toast(d.detail || this.t('toast_settings_save_failed'), 'error');
@@ -9304,14 +9621,14 @@ createApp({
       await this.importQueueFiles(files);
       ev.target.value = '';
     },
-    copyPath(txt, lbl) {
+    copyPath(txt, lbl, msg) {
       if (!txt) return;
       if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(txt);
       else {
         const el = document.createElement('textarea'); el.value = txt; el.style.position = 'fixed'; el.style.opacity = '0';
         document.body.appendChild(el); el.select(); document.execCommand('copy'); document.body.removeChild(el);
       }
-      this.toast(this.t('toast_copied_fmt', lbl, txt));
+      this.toast(msg || this.t('toast_copied_fmt', lbl, txt));
     },
     copyWithFeedback(txt, key, lbl) {
       if (!txt) return;
@@ -9325,8 +9642,11 @@ createApp({
     formatBytes(b) {
       const n = Number(b || 0);
       if (n <= 0) return '0.0 GB';
-      const tb = n / Math.pow(1024, 4);
-      return tb >= 1.0 ? tb.toFixed(2) + ' TB' : (n / Math.pow(1024, 3)).toFixed(1) + ' GB';
+      const tb = n / Math.pow(1024, 4), gb = n / Math.pow(1024, 3);
+      if (tb >= 1.0) return tb.toFixed(2) + ' TB';
+      if (gb >= 1.0) return gb.toFixed(1) + ' GB';
+      const mb = n / Math.pow(1024, 2);                       // malé soubory v MB (2.16.0-dev.18, P17 – dřív „0.0 GB“)
+      return (mb >= 10 ? String(Math.round(mb)) : mb.toFixed(1)) + ' MB';
     },
     formatSecondsHM(sec) {
       const s = Math.max(0, Math.round(Number(sec || 0)));
@@ -9728,6 +10048,7 @@ createApp({
       if (st === 'PAUSED') return this.t('paused_lbl');
       if (st === 'ERROR') return this.t('errors_lbl');
       if (st === 'CANCELLED') return this.t('cancelled_lbl');
+      if (st === 'COMPLETED') return this.t('completed_lbl');
       return st;
     },
     statusBadgeClass(st) {
@@ -9740,7 +10061,8 @@ createApp({
         COPYING: 'bg-cyan-700 text-white font-bold',
         PAUSED: 'bg-amber-900/80 text-amber-100 font-bold border border-amber-500',
         ERROR: 'bg-rose-600 text-white font-black border border-rose-400 shadow-sm shadow-rose-950',
-        CANCELLED: 'bg-slate-700 text-slate-300 font-bold'
+        CANCELLED: 'bg-slate-700 text-slate-300 font-bold',
+        COMPLETED: 'bg-emerald-950 text-emerald-200 font-bold border border-emerald-700'
       };
       return m[st] || 'bg-slate-700 text-white font-bold';
     },
@@ -9886,7 +10208,53 @@ createApp({
     window.removeEventListener('dragleave', this.onWindowDragLeave, false);
     window.removeEventListener('drop', this.onWindowDrop, false);
   }
-}).mount('#app');
+});
+
+// Součásti webu (2.16.0-dev.18). R = kořenová aplikace (data, překlady, pomocné funkce).
+// hb-job-tech: 3. řádek karty úlohy – preset, kodér, kvalita, počet zvukových stop a titulků výsledku (podrobnosti v popisku,
+// tentýž plán jako v Přípravě a v editoru), Pre-Mux a odchylky od Nastavení. Stejně ve Frontě i v Dokončených (N7, N9).
+HB_APP.component('hb-help', {
+  // Popis volby v Nastavení (2.16.0-dev.18, N6): má-li text krátkou verzi (klíč + „_short“), ukáže ji a celý text dá pod „?“
+  props: { k: { type: String, required: true }, a: { type: Array, default: () => [] } },
+  data() { return { open: false }; },
+  computed: {
+    R() { return this.$root; },
+    full() { return this.R.t(this.k, ...this.a); },
+    short() { const key = this.k + '_short'; const s = this.R.t(key, ...this.a); return s !== key ? s : ''; },
+    head() { return this.short.slice(0, this.short.lastIndexOf(' ') + 1); },
+    last() { return this.short.slice(this.short.lastIndexOf(' ') + 1); }          // poslední slovo a „?“ se nerozdělí
+  },
+  template: `<div class="hb-help" :data-help="k"><template v-if="!short || R.helpDetailed">{{ full }}</template><template v-else><span>{{ head }}<span class="whitespace-nowrap">{{ last }}<button type="button" class="hb-help-q" :class="open ? 'is-on' : ''" :aria-expanded="open" :aria-label="R.t('help_more')" :title="open ? null : full" @click.stop.prevent="open = !open">?</button></span></span><div v-if="open" class="hb-help-more">{{ full }}</div></template></div>`
+});
+
+HB_APP.component('hb-job-tech', {
+  props: { job: { type: Object, required: true }, undo: Boolean, hist: Boolean },
+  computed: {
+    R() { return this.$root; },
+    au() { return this.R.cardShowTechBadges || this.hist ? this.R.planAudioSum(this.job) : null; },
+    su() { return this.R.cardShowTechBadges || this.hist ? this.R.planSubsSum(this.job) : null; },
+    dev() { return this.R.jobEncDevice(this.job); }
+  },
+  template: `<div class="hb-job-tech" :class="hist ? '!contents' : ''" data-job-tech>
+    <span v-if="R.cardShowPreset && job.preset_name && !hist" :title="R.presetChipTip(job)" :class="(job.preset_mod || []).length ? 'cursor-help' : ''" class="hb-chip hb-chip-violet truncate" data-job-preset>{{ job.preset_name }}</span>
+    <button v-if="dev && !hist" type="button" @click="R.toggleEncFilter(dev)" :title="R.jobEncTip(job)" :class="dev === 'cpu' ? '' : '!text-slate-100 !border-slate-400'" class="hb-chip hb-chip-slate cursor-pointer hover:brightness-125"><span class="ico-box" v-html="R.ico(dev === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ R.encDevLabel(dev) }}</span></button>
+    <template v-if="R.cardShowTechBadges && !hist"><span v-for="(b, i) in R.getTechBadges(job)" :key="'b' + i" class="hb-tag font-mono">{{ b }}</span></template>
+    <button v-if="au" type="button" class="hb-plan" :class="au.n ? '' : 'is-none'" data-hb-tip-rich :hbTip.prop="() => R.planTip(job, 'a')" :aria-label="R.t('plan_tip_audio', au.n) + (au.best ? ', ' + au.best : '')" @click.stop data-plan-audio><span class="ico-box" v-html="R.ico('audio', 'w-3.5 h-3.5')"></span><b>{{ au.n }}</b><span v-if="au.best" class="hb-plan-x">{{ au.best }}</span></button>
+    <button v-if="su" type="button" class="hb-plan hb-plan-s" :class="su.n ? '' : 'is-none'" data-hb-tip-rich :hbTip.prop="() => R.planTip(job, 's')" :aria-label="R.t('plan_tip_subs', su.n)" @click.stop data-plan-subs><span class="ico-box" v-html="R.ico('subs', 'w-3.5 h-3.5')"></span><b>{{ su.n }}</b></button>
+    <span v-if="job.burned_subs > 0" :title="R.t(R.state.settings?.burn_in_subs === 'separate' ? 'q_burn_tip_separate' : 'q_burn_tip_respect')" :class="R.state.settings?.burn_in_subs === 'separate' ? 'bg-slate-800 border-slate-600 text-slate-300 line-through' : 'bg-fuchsia-950 border-fuchsia-700 text-fuchsia-200'" class="hb-chip cursor-help">Burn-in</span>
+    <template v-if="!hist">
+      <span v-if="job.premux_applied || job.premux_status === 'OK'" class="hb-chip hb-chip-teal">{{ R.t('premux_ok') }}</span>
+      <span v-else-if="job.premux_status === 'FALLBACK' && !R.jobDevs(job).some(d => d.pm)" class="hb-chip hb-chip-amber">{{ R.t('premux_fallback') }}</span>
+      <span v-else-if="job.premux_status === 'OFF' && job.is_disc_source && job.status !== 'WAITING'" class="hb-tag font-mono">{{ R.t('premux_off') }}</span>
+      <span v-if="job.is_net_fallback" @mouseenter="R.showNetFallbackTip($event, job)" @mouseleave="R.hideNetFallbackTip()" class="hb-chip hb-chip-sky font-mono cursor-help transition">{{ R.t('direct_net_io_badge') }}</span>
+    </template>
+    <button v-if="hist && R.planDiffers(job)" type="button" class="hb-chip hb-chip-amber cursor-help" data-hb-tip-rich :hbTip.prop="() => R.planTip(job, 'd')" @click.stop data-plan-differs><span class="ico-box" v-html="R.ico('alert', 'w-3 h-3')"></span>{{ R.t('plan_differs') }}</button>
+    <span v-for="d in R.jobDevs(job)" :key="d.k" class="hb-dev" :class="d.info ? 'is-info' : ''" :title="d.tip" data-job-dev><span class="ico-box" v-html="R.ico(d.ob ? d.ob.ico : 'alert', 'w-3 h-3')"></span>{{ d.pm && !hist ? R.t('premux_fallback') + ': ' : '' }}{{ d.short }}</span>
+    <span v-if="job.no_premux && !hist" class="hb-dev" :title="R.t('q_no_premux_tip')" data-job-no-premux><span class="ico-box" v-html="R.ico('pencil', 'w-3 h-3')"></span>{{ R.t('q_no_premux') }}<button v-if="undo && (job.status === 'WAITING' || job.status === 'PAUSED')" type="button" @click="R.jobNoPremux(job, false)" class="hb-link ml-1">{{ R.t('q_no_premux_undo') }}</button></span>
+  </div>`
+});
+
+HB_APP.mount('#app');
 
 // ==============================================================================
 // POPISKY TLAČÍTEK „T / L“ – jedna sdílená funkce pro celou aplikaci (vybráno autorem 2026-11-18 po testu variant

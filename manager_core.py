@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.17"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.18"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -859,6 +859,8 @@ DB_MIGRATION_COLS = [
     ("jobs", "hbc_meta", "VARCHAR"),                             # 2.16.0-dev.14 – odchylky od Nastavení (R5, R14)
     ("jobs", "hbc_devs", "VARCHAR"),
     ("jobs", "no_premux", "BOOLEAN DEFAULT 0"),                  # 2.16.0-dev.14 – „Převést bez Pre-Muxu“
+    ("jobs", "hbc_plan", "VARCHAR"),                             # 2.16.0-dev.18 – plán výsledku (N9)
+    ("jobs", "hbc_out", "VARCHAR"),                              # 2.16.0-dev.18 – skutečné stopy hotového souboru
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -1054,6 +1056,7 @@ UI_PREF_DEFAULTS = {
     "history_per_page": 50,        # Dokončené + Hledání: položek na stránku
     "tips_seen": [],               # jednorázové tipy v záložkách, které už uživatel zavřel
     "logo_motion": "on",           # pohyb loga v hlavičce: on / events (jen při událostech) / off
+    "help_detailed": False,        # Nastavení: u všech voleb celý popis místo krátkého s „?“ (2.16.0-dev.18)
 }
 UI_PER_PAGE_CHOICES = (25, 50, 100, 250, 10000)   # 10000 = „Vše“
 
@@ -3267,6 +3270,64 @@ def worker_waits_for_update(w: dict, now: float = None) -> bool:
     return True
 
 
+# Systémové úlohy ve Frontě (2.16.0-dev.18): proč worker teď nebere úlohy, i když má volné místo – čeká na aktualizaci,
+# aktualizuje se, restartuje se. Jen v paměti; podle toho, co worker hlásí (verze, rozpracované úlohy, telemetrie diag.ota –
+# od 2.16.0-dev.18 i „phase“ a „pct“), starší worker bez postupu. {jméno: {"st", "since", "from", "to", "seen"}}
+_system_upd = {}
+_system_upd_lock = threading.Lock()
+SYS_UPD_RESTART_S = 300.0      # worker, který se při aktualizaci odmlčel: nejdéle takhle dlouho „Restartuje se“
+SYS_UPD_DONE_S = 20.0          # „Aktualizováno“ zůstane chvíli vidět
+OTA_PHASES = ("check", "download", "selftest", "restart")
+
+
+def system_tasks_snapshot(w_list, now: float = None) -> list:
+    """Řádky systémových úloh pro záložku Fronta: [{"k": "upd", "worker", "st": wait | run | restart | done, "from", "to",
+    "age" (s v tomto stavu), "jobs", "phase", "pct"}]. w_list = workers[] ze stavu (online i offline)."""
+    now = time.time() if now is None else float(now)
+    out = []
+    with _system_upd_lock:
+        names = set()
+        for w in w_list or []:
+            n = str(w.get("worker_name") or "")
+            if not n:
+                continue
+            names.add(n)
+            cur = _system_upd.get(n)
+            ver = str(w.get("version") or "")
+            online = bool(w.get("is_online"))
+            jobs = int(w.get("active_jobs_count") or 0)
+            st = ""
+            if online and worker_waits_for_update(w, now):
+                st = "wait" if jobs > 0 else "run"
+            elif not online and cur and cur["st"] in ("run", "restart") and now - cur["seen"] < SYS_UPD_RESTART_S:
+                st = "restart"
+            elif online and cur and cur["st"] in ("run", "restart") and ver == WORKER_VERSION:
+                st = "done"
+            elif online and cur and cur["st"] == "done" and ver == WORKER_VERSION and now - cur["since"] < SYS_UPD_DONE_S:
+                st = "done"
+            if not st:
+                _system_upd.pop(n, None)
+                continue
+            if not cur or cur["st"] != st:
+                cur = {"st": st, "since": now, "from": (cur or {}).get("from") or ver, "to": WORKER_VERSION, "seen": now}
+                _system_upd[n] = cur
+            if online:
+                cur["seen"] = now
+            row = {"k": "upd", "worker": n, "st": st, "from": cur["from"], "to": WORKER_VERSION,
+                   "age": int(now - cur["since"]), "jobs": jobs}
+            ota = (((w.get("telemetry") or {}).get("diag") or {}).get("ota")) if online else None
+            if st == "run" and isinstance(ota, dict) and ota.get("phase") in OTA_PHASES:
+                row["phase"] = ota["phase"]
+                try:
+                    row["pct"] = max(0, min(100, int(float(ota.get("pct") or 0))))
+                except (TypeError, ValueError):
+                    pass
+            out.append(row)
+        for n in [x for x in _system_upd if x not in names]:
+            _system_upd.pop(n, None)
+    return out
+
+
 def hw_encoders_ready(workers) -> list:
     """Kodéry grafiky, které teď může převést aspoň jeden z uvedených workerů (online, s příjmem úloh).
     workers: {jméno: sloty po výrobcích grafiky} – grafika s 0 sloty se nepočítá; nebo jen seznam jmen."""
@@ -4719,6 +4780,9 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         try:
             import addons as _ad
             job.hbc_meta = _ad.meta_of(job.hb_json_payload)        # odchylky od Nastavení pro kartu (2.16.0-dev.14)
+            if getattr(job, "status", "") != "COMPLETED" or getattr(job, "hbc_plan", None) is None:
+                # plán výsledku (2.16.0-dev.18, N9); u hotové úlohy je zmrazený podle převodu – nepřepočítávat
+                job.hbc_plan = _ad.plan_of(job.hb_json_payload)
         except Exception:
             pass
 
@@ -5642,6 +5706,14 @@ def initialize_structured_metadata():
                 or int(getattr(j, "burned_subs", -1) if getattr(j, "burned_subs", None) is not None else -1) < 0
                 or getattr(j, "is_disc_source", None) is None
             )
+            if j.status == "COMPLETED" and getattr(j, "hbc_plan", None) is None:
+                # 2.16.0-dev.18 (N9): plán výsledku i u dřívějších převodů (jednou po aktualizaci)
+                try:
+                    import addons as _ad
+                    j.hbc_plan = _ad.freeze_plan(_ad.plan_of(j.hb_json_payload),
+                                                 _ad.lpcm_kept(getattr(j, "lpcm_Tracks_muxed", 0), getattr(j, "hbc_devs", None)))
+                except Exception:
+                    j.hbc_plan = ""
             if (
                 j.status != "COMPLETED"
                 or needs_backfill
@@ -6192,6 +6264,16 @@ def reset_job_for_requeue(job, priority=None, reset_attempts: bool = False, clea
     job.is_net_fallback = False
     setattr(job, "net_fallback_reason", None)
     setattr(job, "disk_hold_reason", "")
+    if getattr(job, "hbc_out", None) or '"st"' in str(getattr(job, "hbc_devs", None) or ""):
+        # dokončená úloha znovu do fronty (2.16.0-dev.18): skutečné stopy a zmrazené odchylky patří předchozímu převodu,
+        # kroky plánu se zase řídí Nastavením
+        job.hbc_out = None
+        job.hbc_devs = None
+        try:
+            import addons as _ad
+            job.hbc_plan = _ad.plan_of(job.hb_json_payload)
+        except Exception:
+            pass
     if getattr(job, "id", None) is not None:
         job_hb_tasks.pop(job.id, None)
     if reset_attempts:
@@ -6647,7 +6729,20 @@ def serialize_job(j: models.Job) -> dict:
         # 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem (statické z dat úlohy + za běhu od workeru)
         "devs": _job_devs_safe(j),
         "no_premux": bool(getattr(j, "no_premux", False)),
+        # 2.16.0-dev.18 (N9): stopy výsledku (stejně jako v Přípravě) a skutečné stopy hotového souboru
+        "plan": _job_json_safe("plan_view", getattr(j, "hbc_plan", None)),
+        "out": _job_json_safe("_store", getattr(j, "hbc_out", None)),
     }
+
+
+def _job_json_safe(fn: str, raw) -> dict:
+    if not raw:
+        return {}
+    try:
+        import addons as _ad
+        return getattr(_ad, fn)(raw)
+    except Exception:
+        return {}
 
 
 def _job_devs_safe(j) -> list:

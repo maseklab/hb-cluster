@@ -522,10 +522,18 @@ _SRC_CODECS = ((hc.AC_FFTRUEHD, "TrueHD"), (hc.AC_DCA_HD, "DTS-HD"), (hc.AC_DCA,
 
 def _src_codec_label(st: dict) -> str:
     c = _codec(st)
+    d = str(st.get("Description") or "")
     for bit, label in _SRC_CODECS:
         if c & bit:
+            # 2.16.0-dev.18: Dolby Atmos (TrueHD, E-AC3), DTS:X a ztrátové DTS-HD HRA podle popisu ze skenu HandBrake
+            if label in ("TrueHD", "E-AC3") and re.search(r"atmos", d, re.I):
+                return label + " Atmos"
+            if label == "DTS-HD":
+                if re.search(r"dts[: ]?x\b", d, re.I):
+                    return "DTS-HD MA DTS:X"
+                if re.search(r"hra|high res", d, re.I):
+                    return "DTS-HD HRA"
             return label
-    d = str(st.get("Description") or "")
     m = re.search(r"\(([^,)]+)", d)
     return m.group(1).strip() if m else ""
 

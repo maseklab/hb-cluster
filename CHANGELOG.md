@@ -44,6 +44,10 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Another variant in the job editor:** like in HandBrake, *Add to queue* keeps the editor open (*In the queue as #123*); a change then prepares another variant – the job in the queue stays as it is – named after what differs (*Film - RF18*, *Film - RF18 Bwdif bob*). Closing the editor with a variant not sent asks whether to keep it in Prepare or discard it, with *Don't ask next time*; the choice is also in Settings → Prepare.
 - **RF with a slider for several jobs:** *RF* in the selection bar and in the source detail opens a small window with a slider and a number (steps of 0.5) that shows the current range when the jobs differ.
 - **HB Cluster in the preset window:** the cog next to a preset sets exceptions for that preset only – the HB Cluster add-ons (LPCM 1:1, DTS-HD MA merge, forced subtitles, empty subtitles) and the track rules: *by Settings* (default), own rules (languages and their order, other languages, commentaries, audio and subtitle order, fallback AC3 and its bitrates – for example Japanese first for anime) or *exactly like HandBrake*. New jobs and *Reset to defaults* use them; the export to HandBrake leaves them out.
+
+- **Planned and real result of a job:** *Job details* lists what comes out of the job – the picture, every audio track and subtitles, each with its source and how it is made (unchanged, LPCM 1:1, fallback AC3, merged DTS core) – the same tracks as in Prepare and in the job editor. When the job is done, the worker reads the tracks of the finished file and the detail shows them next to the plan; a job whose result differs is marked *Differs from the plan* in Completed.
+- **Worker updates in the Queue:** a worker that waits for an update (it finishes its jobs and takes no new ones), downloads, tests or restarts has its own violet line in the Queue, so it is clear why it does not take the next job.
+- **Short help in Settings:** every option shows one sentence, and *?* next to it opens the full description; *Detailed help* in the left column shows all full descriptions.
 ### Changed
 - **The *Recommended* profile** in Settings → Video Processing no longer turns off the DTS-HD MA merge (beta); *Exactly like HandBrake* still does.
 - **Job editor:** a larger window on large screens with text that grows with the window, and *Dimensions* shows the preview next to the settings.
@@ -74,13 +78,21 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Remove a disc title** (another cut, bonus, episode) in the editor unticks the title for good; *Reset to defaults* is a separate button. *+ 1080p version* is offered only for 4K sources, and the detail of a file no longer shows disc controls.
 - **Drag and drop in the Queue** also works with the *Waiting* filter and with a search that shows a continuous part of the queue; otherwise the queue says why it is off.
 - **RF slider in the editor** goes like in HandBrake – higher quality to the right, with labels at both ends; encoders without a quality setting no longer show RF 0–51.
-- **Two-click confirmation** also for deleting duplicates and for the Manager update in Settings and in the header.
+- **Two-click confirmation** also for deleting duplicates.
 
 - **Worker approval:** with worker approval on, a worker acts only under its own name – a request in the name of another worker (its settings, jobs, uploads and downloads through the Manager) is refused and logged once as a *[SECURITY]* line. A worker renamed while approval was off stays approved under its new name when approval is turned on. Workers without approval work as before, with no tokens.
 - **Windows worker package with tools:** the web interface asks the Manager to prepare the Windows tools first and waits for them itself, so the download no longer waits up to 150 seconds in one request (a proxy such as Cloudflare closes it after 100 seconds).
 
 - **Previews in Dimensions** show the picture *After conversion* by default; click or hold the picture to see the *Original* and let go to come back. The next frames are prepared ahead, so switching frames no longer flickers.
 - **Source detail in Prepare:** for a source with several jobs (episodes of a TV series disc, a film with bonuses) *Edit* becomes *Edit all (N)* and opens *Edit selected* for all of them; one job is edited with *Edit ›* next to its title. The job editor and the other windows opened from the detail return to it when closed (*Close*, ✕, Esc, Back), and *Confirm season* for episodes without the first language is in the detail too.
+
+- **Job cards in the Queue, Completed and search results:** the output name is the title, so episodes from one disc are told apart, with the source and its title number below it. Audio and subtitles are an icon with the number of tracks and the best audio (*TrueHD Atmos*, *DTS-HD MA*, *LPCM*, *FLAC*…); pointing at it, or a tap on phones, lists every track. A waiting job no longer offers *Stop* (*Postpone* and *Delete* stay).
+- **Main action with text:** *Add .json*, *Add sources*, *Add worker* and *Add to queue* show their text, the other toolbar buttons stay icons with a label on hover; *Find duplicates* is directly in the toolbar of the Queue.
+- **Monitoring:** the first tiles show when the queue will be done and the speed of the whole cluster, the processor tile adds the load of graphics cards, and running jobs are listed by output name with a link to the Queue.
+- **Live logs:** *Copy* copies the lines shown, and *Clear* deletes only the logs of the chosen sources (before, always all of them). On phones the time and source are above the text.
+- **Saving in Settings:** switches, choices and numbers are saved right away and *Saved* shows next to the changed option instead of in the corner of the page; text fields and *Network & access* share one bar with *Save* and *Discard*.
+- **Phones:** every job in Prepare has its own *Edit* and *Add to queue*, the source detail, the selection bar and waiting jobs keep the main actions in one row with the others under *⋯*, warnings sit in a row under the header, and a button waiting for the second tap shows the question inside it.
+- **Search** counts the results in Prepare too, and previews appear sooner (the page asks for finished frames after 0.35, 0.5 and 0.8 seconds, then every 1.5 seconds).
 
 ### Removed
 - ***Browse* in Add worker → Linux:** it listed folders inside the Manager container, not on the computer of the new worker, so the generated docker-compose could point to folders that do not exist; type the paths on the worker's computer instead (an example is under the fields). The Manager no longer lists its own folders to the web interface.
@@ -133,6 +145,10 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **DTS core listed twice in Prepare:** with *Merge DTS-HD MA with its core* on, *Audio in the result* no longer shows the DTS core as another track of the result, and the *Audio* tab of the job editor counts only the tracks of the result.
 - **Bonus disc suggestion:** a bonus disc inside a collecting folder (complete, prowlarr, radarr…) is no longer suggested for an unrelated film lying in that folder.
 - **Windows worker update during a scan or previews:** the update waits until the running Prepare task is handed back and its tools are stopped; before, HandBrakeCLI could keep running after the worker closed and the task waited without a result.
+
+- **Pre-Mux of titles made of clips with different formats:** an episode followed by a one-second clip with another audio format (PCM after DTS-HD MA) no longer stops Pre-Mux – mkvmerge cannot join them, so the worker takes only the picture of that clip and keeps the chapters; a longer different clip is never dropped, the job then converts directly from the disc. The worker log shows the real mkvmerge message, and the card says *No Pre-Mux* with the reason in one label.
+- **Dolby Atmos, DTS:X and DTS-HD HRA** are named in the audio of the result (before, only *TrueHD*, *E-AC3* and *DTS-HD MA*).
+- **Smart Pre-Mux** that could not be turned on, because no worker can do it, says so instead of *Saved*.
 
 ## [2.15.0] - 2026-12-07
 ### Added

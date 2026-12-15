@@ -96,6 +96,10 @@ class Job(Base):
     hbc_meta = Column(String, nullable=True)
     hbc_devs = Column(String, nullable=True)
     no_premux = Column(Boolean, default=False)
+    # 2.16.0-dev.18 (N9): plán výsledku (stopy, které vzniknou – addons.plan_of) a skutečné stopy hotového souboru, jak je
+    # worker přečetl při kontrole výstupu (addons.out_tracks)
+    hbc_plan = Column(String, nullable=True)
+    hbc_out = Column(String, nullable=True)
 
 
 # Alias pro sjednocený přístup k LPCM atributu

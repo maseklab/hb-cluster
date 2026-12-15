@@ -824,6 +824,7 @@ class CompleteData(BaseModel):
     premux_status: Optional[str] = None
     final_dest_path: Optional[str] = None
     devs: Optional[List[dict]] = None       # odchylky od Nastavení za běhu (2.16.0-dev.14)
+    out_tracks: Optional[dict] = None       # skutečné stopy hotového souboru (2.16.0-dev.18): {"audio": [...], "subs": [...]}
 
 
 class ErrorData(BaseModel):
@@ -3904,12 +3905,15 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     job.dest_path = data.final_dest_path
                 if data.devs is not None:
                     job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
+                job.hbc_out = ad.out_tracks(data.out_tracks)
             # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4) – S6 (2.16.0-dev.16, AUD-1.8): až po
             # zápisu skutečné cesty výsledku (worker mohl název upravit, např. „Název [ID 1234].mkv“ při kolizi)
             prep.record_done(db, job)
             mc.populate_job_static_metadata(job, allow_disk_probe=False)
             # Dokončené ukazují odchylky tak, jak byly při převodu (ne proti pozdějšímu Nastavení)
             job.hbc_devs = ad.freeze_static(getattr(job, "hbc_devs", None), getattr(job, "hbc_meta", None))
+            job.hbc_plan = ad.freeze_plan(getattr(job, "hbc_plan", None),
+                                          ad.lpcm_kept(data.lpcm_tracks_muxed, job.hbc_devs) if data else None)
             mc.record_job_to_encoding_stats(db, job)
             _eta_pol = db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == job.worker_name).first() if job.worker_name else None
             mc.eta_record_completed_job(db, job, float(data.duration_sec or 0) if data else 0.0,
@@ -4419,6 +4423,7 @@ def api_v2_get_state(request: Request):
             "queue_4k_unservable": bool(w_list) and not any(
                 bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
             "workers": w_list,
+            "system_tasks": mc.system_tasks_snapshot(w_list),       # 2.16.0-dev.18: aktualizace workerů ve Frontě
             "queue": q_ser,
             "analytics": mc.get_cached_analytics(db),
         }

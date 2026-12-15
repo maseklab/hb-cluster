@@ -2451,7 +2451,8 @@ def premux_skip_params(pm_try: int, blocked_partial: bool, tried: bool, local_wr
                        why_info: dict = None) -> dict:
     """Proč se Pre-Mux neprovedl – parametry odchylky „premux_skip“ pro kartu úlohy (2.16.0-dev.14, R5):
     failed (převod se souborem Pre-Mux selhal, druhý pokus bez něj / nečekaná chyba), partial (úloha od půlky filmu),
-    space (málo místa v Temp: free_gb, need_gb), iso_check (klipy po vybalení z ISO: n z m), mkvmerge (rc)."""
+    space (málo místa v Temp: free_gb, need_gb), iso_check (klipy po vybalení z ISO: n z m), mkvmerge (rc), clips (klipy
+    titulu mají různé formáty a spojit je nejde – 2.16.0-dev.18)."""
     if pm_try >= 1:
         return {"why": "failed"}
     if blocked_partial:
@@ -2460,9 +2461,155 @@ def premux_skip_params(pm_try: int, blocked_partial: bool, tried: bool, local_wr
     if not local_write or (tried and not sp.get("allow_premux")):
         return {"why": "space", "free_gb": sp.get("free_temp_gb", 0), "need_gb": sp.get("premux_need_gb", 0)}
     w = why_info if isinstance(why_info, dict) else {}
-    if w.get("why") in ("iso_check", "mkvmerge"):
+    if w.get("why") in ("iso_check", "mkvmerge", "clips"):
         return {k: v for k, v in w.items() if k in ("why", "n", "m", "rc")}
     return {"why": "failed"}
+
+
+# ------------------------------------------------------------------------------ Pre-Mux, když mkvmerge playlist nespojí
+# (2.16.0-dev.18, hlášení autora 15. 12. – Blackadder the Third): díl = klip se zvukem DTS-HD MA + 1 s dlouhý konec se zvukem
+# PCM; „The formats do not match“, kód 2 a převod přímo z disku (kopie celých 41 GB). Klipy se pak spojí přímo: krátký klip
+# na konci dá jen stopy, které k filmu pasují (obraz), jiný krátký klip se vynechá; kapitoly podle playlistu.
+PREMUX_SHORT_CLIP_S = 3.0          # delší klip s jiným formátem se nevynechá nikdy (chyběl by obsah)
+
+
+def mpls_items_marks(mpls_bytes: bytes) -> tuple:
+    """([(číslo klipu, začátek, konec)], [(pořadí klipu, čas)]) z playlistu Blu-ray; časy v tikách 45 kHz, značky jen kapitol."""
+    b = mpls_bytes or b""
+    items, marks = [], []
+    try:
+        pl, mk = struct.unpack_from(">II", b, 8)
+        n = struct.unpack_from(">H", b, pl + 6)[0]
+        pos = pl + 10
+        for _ in range(n):
+            ln = struct.unpack_from(">H", b, pos)[0]
+            t_in, t_out = struct.unpack_from(">II", b, pos + 14)
+            items.append((b[pos + 2:pos + 7].decode("ascii", "ignore"), t_in, t_out))
+            pos += 2 + ln
+        for i in range(struct.unpack_from(">H", b, mk + 4)[0]):
+            _, typ, ref, tm = struct.unpack_from(">BBHI", b, mk + 6 + 14 * i)
+            if typ == 1 and ref < len(items):
+                marks.append((ref, tm))
+    except (struct.error, IndexError):
+        pass
+    return items, marks
+
+
+def _mkvmerge_tracks(mm_bin: str, path: str) -> dict:
+    """Stopy klipu podle mkvmerge -J: {(PID, pořadí v PID): {"id", "type", "codec", "ch", "rate", "dim"}} – TrueHD a jeho
+    jádro AC-3 mají stejný PID; {} = nejde přečíst."""
+    try:
+        r = subprocess.run([mm_bin, "-J", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                           creationflags=SubprocFlags())
+        out = {}
+        for t in (json.loads(r.stdout or "{}")).get("tracks") or []:
+            q = t.get("properties") or {}
+            pid = int(q.get("number") or 0) or -1 - int(t.get("id") or 0)
+            out[(pid, sum(1 for k in out if k[0] == pid))] = {
+                "id": int(t.get("id") or 0), "type": str(t.get("type") or ""), "codec": str(t.get("codec") or ""),
+                "ch": q.get("audio_channels"), "rate": q.get("audio_sampling_frequency"), "dim": q.get("pixel_dimensions")}
+        return out
+    except Exception:
+        return {}
+
+
+def _tracks_fit(a: dict, b: dict) -> bool:
+    """Stopu b jde připojit za stopu a (stejný druh, formát, u zvuku kanály a vzorkování, u obrazu rozměr)."""
+    if not a or not b or a["type"] != b["type"] or a["codec"] != b["codec"]:
+        return False
+    return (a["ch"], a["rate"]) == (b["ch"], b["rate"]) if a["type"] == "audio" else (a["dim"] == b["dim"] if a["type"] == "video" else True)
+
+
+def _clip_duration_s(ffprobe_bin: str, path: str) -> float:
+    try:
+        r = subprocess.run([ffprobe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                           capture_output=True, text=True, timeout=60, creationflags=SubprocFlags())
+        return float((r.stdout or "0").strip().splitlines()[0])
+    except Exception:
+        return 0.0
+
+
+def mkvmerge_error_text(errors) -> str:
+    """První chybový řádek mkvmerge pro log – jen názvy souborů místo celých cest."""
+    t = str((errors or [""])[0])
+    return re.sub(r"'[^']*[\\/]([^'\\/]+)'", r"'\1'", t)[:400]
+
+
+def premux_join_clips(mm_bin: str, mpls_path: str, clip_paths, out_mkv: str, work_dir: str, ffprobe_bin: str = None) -> dict:
+    """Příkaz mkvmerge, který spojí klipy playlistu přímo, když mkvmerge samotný playlist odmítl. Vrátí {"cmd": [...],
+    "notes": [(klíč textu, parametry)…], "why": ""}; cmd [] = spojit nejde („clips“ = klipy s různými formáty, „part“ =
+    playlist používá jen část klipu). clip_paths = cesty klipů v pořadí playlistu (jako dosud)."""
+    res = {"cmd": [], "notes": [], "why": ""}
+    try:
+        with open(mpls_path, "rb") as f:
+            items, marks = mpls_items_marks(f.read())
+    except OSError:
+        items, marks = [], []
+    by_id = {os.path.basename(p).upper()[:5]: p for p in clip_paths or []}
+    plain = [mm_bin, "--gui-mode", "-o", out_mkv, "--chapters", mpls_path] + [x for i, p in enumerate(clip_paths or []) for x in (["+", p] if i else [p])]
+    if not items or len(items) > 60 or any(c not in by_id for c, _, _ in items):
+        res["cmd"] = plain                        # playlist nejde rozebrat – klipy za sebou jako dřív (navíc s kapitolami)
+        return res
+    dur = [max(0.0, (o - i) / 45000.0) for _, i, o in items]
+    paths = [by_id[c] for c, _, _ in items]
+    trk = {p: _mkvmerge_tracks(mm_bin, p) for p in dict.fromkeys(paths)}
+    if not all(trk.values()):
+        res["cmd"] = plain
+        return res
+    if ffprobe_bin:
+        for p, d in {p: d for p, d in zip(paths, dur)}.items():
+            real = _clip_duration_s(ffprobe_bin, p)
+            if real > d + 2.0 and paths.count(p) == 1:      # playlist hraje jen část klipu – celý klip by přidal cizí záběry
+                return dict(res, why="part", notes=[("w_pm_clip_part", (os.path.basename(p), f"{d:.0f}", f"{real:.0f}"))])
+    main = max(range(len(items)), key=lambda i: dur[i])
+    ref = trk[paths[main]]
+    fits = [all(_tracks_fit(t, trk[p].get(pid)) for pid, t in ref.items()) for p in paths]
+    keep, tail = [], None
+    for i, p in enumerate(paths):
+        if fits[i]:
+            keep.append(i)
+            continue
+        diff = ", ".join(dict.fromkeys(T("w_pm_diff_other", trk[p][pid]["codec"], t["codec"]) if pid in trk[p] else T("w_pm_diff_none", t["codec"])
+                                       for pid, t in ref.items() if not _tracks_fit(t, trk[p].get(pid))))
+        if dur[i] > PREMUX_SHORT_CLIP_S:
+            return dict(res, why="clips", notes=[("w_pm_clips_differ", (os.path.basename(p), f"{dur[i]:.0f}", diff))])
+        vids = [pid for pid, t in ref.items() if t["type"] == "video"]
+        if i == len(paths) - 1 and i > main and vids and all(_tracks_fit(ref[v], trk[p].get(v)) for v in vids):
+            tail = i                             # poslední klip: obraz (a co pasuje) zůstane, jiný zvuk ne
+            keep.append(i)
+            res["notes"].append(("w_pm_tail_partial", (os.path.basename(p), f"{dur[i]:.1f}", diff)))
+        else:
+            res["notes"].append(("w_pm_clip_skipped", (os.path.basename(p), f"{dur[i]:.1f}", diff)))
+    cmd = [mm_bin, "--gui-mode", "-o", out_mkv]
+    if len(keep) == len(paths):
+        cmd += ["--chapters", mpls_path]
+    else:                                        # vynechaný klip posune časy kapitol – vlastní seznam
+        start, off = {}, 0.0
+        for i in keep:
+            start[i] = off
+            off += dur[i]
+        tm = sorted({round(start[r] + max(0, t - items[r][1]) / 45000.0, 3) for r, t in marks if r in start})
+        if tm:
+            ch = os.path.join(work_dir, "premux_chapters.txt")
+            with open(ch, "w", encoding="utf-8") as f:
+                for n, x in enumerate(tm, 1):
+                    f.write(f"CHAPTER{n:02d}={int(x // 3600):02d}:{int(x % 3600 // 60):02d}:{x % 60:06.3f}\nCHAPTER{n:02d}NAME=Chapter {n:02d}\n")
+            cmd += ["--chapters", ch]
+    maps, files, prev = [], [], None
+    for n, i in enumerate(keep):
+        t = trk[paths[i]]
+        use = [pid for pid in ref if pid in t and (i != tail or _tracks_fit(ref[pid], t[pid]))]
+        for k, opt, no in (("video", "-d", "-D"), ("audio", "-a", "-A"), ("subtitles", "-s", "-S")):
+            ids = [str(t[pid]["id"]) for pid in use if t[pid]["type"] == k]
+            if len(ids) < sum(1 for x in t.values() if x["type"] == k):      # stopy navíc / s jiným formátem vynechat
+                files += [opt, ",".join(ids)] if ids else [no]
+        if prev is not None:
+            maps += [f"{n}:{t[pid]['id']}:{n - 1}:{trk[paths[prev]][pid]['id']}" for pid in use]
+            files.append("+")
+        files.append(paths[i])
+        prev = i
+    res["cmd"] = cmd + (["--append-to", ",".join(maps)] if maps else []) + files
+    return res
 
 
 def check_extracted_clips(extract_dir: str, clip_ids, expected_sizes: dict = None) -> tuple:
@@ -2487,7 +2634,8 @@ def check_extracted_clips(extract_dir: str, clip_ids, expected_sizes: dict = Non
     return found, bad
 
 
-def run_mkvmerge_with_disk_progress(proc, out_mkv_path: str, expected_bytes: int, is_cancelled_fn, on_progress_fn) -> int:
+def run_mkvmerge_with_disk_progress(proc, out_mkv_path: str, expected_bytes: int, is_cancelled_fn, on_progress_fn, errors: list = None) -> int:
+    """errors (2.16.0-dev.18) = seznam, do kterého se přidají chybové řádky mkvmerge (důvod do logu workeru)."""
     t0 = time.time()
     last_prog_ts = 0.0
     stdout_pct = [0.0]
@@ -2502,10 +2650,13 @@ def run_mkvmerge_with_disk_progress(proc, out_mkv_path: str, expected_bytes: int
                         val = float(mp.group(1) or mp.group(2) or 0.0)
                         if val > stdout_pct[0]:
                             stdout_pct[0] = val
+                    elif errors is not None and len(errors) < 5 and re.match(r"\s*(?:#GUI#error\s|Error:)", ln):
+                        errors.append(re.sub(r"^\s*(?:#GUI#error\s+|Error:\s*)", "", ln).strip())
         except Exception:
             pass
 
-    threading.Thread(target=_read_stdout, daemon=True).start()
+    rd = threading.Thread(target=_read_stdout, daemon=True)
+    rd.start()
 
     last_remote_chk = t0
     while proc.poll() is None:
@@ -2536,6 +2687,7 @@ def run_mkvmerge_with_disk_progress(proc, out_mkv_path: str, expected_bytes: int
         time.sleep(0.4)
 
     proc.wait()
+    rd.join(3.0)            # poslední řádky (text chyby)
     return proc.returncode
 
 
@@ -5090,6 +5242,25 @@ def update_retry_reset(state: dict):
     state.clear()
 
 
+# Průběh vlastní aktualizace (2.16.0-dev.18) – jde Manageru v telemetrii diag.ota, aby ho Fronta ukázala jako systémovou
+# úlohu: check = zjišťuje novou verzi, download = stahuje (pct), selftest = zkouší ji spustit, restart = přechází na ni
+OTA_PROGRESS = {"phase": "", "pct": 0}
+
+
+def set_ota_progress(phase: str = "", pct: float = 0.0):
+    OTA_PROGRESS["phase"] = str(phase or "")
+    OTA_PROGRESS["pct"] = int(max(0.0, min(100.0, float(pct or 0.0))))
+
+
+def ota_progress_from_docker(step: int, pct: float, info: dict = None):
+    """progress_fn pro docker_selfupdate.trigger_self_recreate (Linux): krok 1 zjištění, 2 stahování obrazu (5–80 %),
+    3 zkouška a příprava, 4 výměna kontejneru."""
+    if int(step) == 2:
+        set_ota_progress("download", (float(pct) - 5.0) / 75.0 * 100.0)
+    else:
+        set_ota_progress({1: "check", 3: "selftest", 4: "restart"}.get(int(step), ""))
+
+
 def update_retry_view(state: dict, channel: str = "", now: float = None) -> dict:
     """Pro Manager (telemetrie diag.ota): proč a do kdy worker s aktualizací čeká, z jakého kanálu běží."""
     now = time.time() if now is None else float(now)
@@ -5099,6 +5270,8 @@ def update_retry_view(state: dict, channel: str = "", now: float = None) -> dict
         out.update({"blocked_until": int(until), "reason": str(state.get("reason") or ""),
                     "detail": str(state.get("detail") or ""), "fails": int(state.get("fails") or 0),
                     "target": str(state.get("target") or "")})
+    if OTA_PROGRESS["phase"]:
+        out.update({"phase": OTA_PROGRESS["phase"], "pct": OTA_PROGRESS["pct"]})
     return out
 
 
@@ -5266,6 +5439,7 @@ def stage_windows_update(manager_url: str, app_dir: str, script_path: str, api_r
                     pass
 
     try:
+        set_ota_progress("check")
         rm = api_request_fn("GET", f"{manager_url}/api/update/manifest?target=windows", timeout=10)
         if rm.status_code != 200:
             if log_fn:
@@ -5283,7 +5457,8 @@ def stage_windows_update(manager_url: str, app_dir: str, script_path: str, api_r
                 return {"ok": False, "reason": "integrity", "detail": req_name, "target": target_ver}
 
         blobs = {}
-        for name in ("worker_core.py", "worker.pyw", "VERSION", "locales.js"):
+        for n_done, name in enumerate(("worker_core.py", "worker.pyw", "VERSION", "locales.js")):
+            set_ota_progress("download", n_done * 25)
             ent = entries.get(name)
             if not ent:
                 continue
@@ -5326,6 +5501,7 @@ def stage_windows_update(manager_url: str, app_dir: str, script_path: str, api_r
             with open(os.path.join(stage, n), "w", encoding="utf-8", newline="\n") as f:
                 f.write(t)
         if selftest_fn:
+            set_ota_progress("selftest")
             st_ok, st_detail = selftest_fn(stage, target_ver)
             if not st_ok:
                 _cleanup()
@@ -5353,6 +5529,7 @@ def stage_windows_update(manager_url: str, app_dir: str, script_path: str, api_r
             except OSError:
                 pass
         _cleanup(stage_only=True)
+        set_ota_progress("restart")
         return {"ok": True, "reason": "", "detail": "", "target": target_ver, "files": list(texts)}
     except Exception as e:
         if log_fn:
@@ -6121,6 +6298,49 @@ def _parse_tag_duration_sec(dur_val) -> float:
         return float(s)
     except Exception:
         return 0.0
+
+
+_OUT_SUB_LABEL = {"hdmv_pgs_subtitle": "PGS", "dvd_subtitle": "VobSub", "subrip": "SRT", "ass": "ASS", "ssa": "SSA",
+                  "mov_text": "TX3G", "webvtt": "VTT", "dvb_subtitle": "DVB"}
+_OUT_AUDIO_LABEL = {"truehd": "TrueHD", "eac3": "E-AC3", "ac3": "AC3", "aac": "AAC", "flac": "FLAC", "opus": "Opus", "mp3": "MP3",
+                    "mp2": "MP2", "vorbis": "Vorbis", "alac": "ALAC", "mlp": "MLP"}
+
+
+def output_tracks(file_path: str, ffprobe_bin: str = None):
+    """Skutečné stopy hotového souboru (2.16.0-dev.18) – pošlou se Manageru s dokončením úlohy, aby detail úlohy
+    a Dokončené ukázaly, co v souboru opravdu je, vedle toho, co se plánovalo. Chyba ani chybějící ffprobe převod
+    neovlivní (None = Manager ukáže jen plán)."""
+    fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
+    if not fp_b or not file_path or not os.path.isfile(file_path):
+        return None
+    try:
+        cmd = [fp_b, "-v", "error", "-show_entries",
+               "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_tags=language,title,BPS,BPS-eng:"
+               "stream_disposition=default,forced", "-of", "json", file_path]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, creationflags=SubprocFlags())
+        out = {"audio": [], "subs": []}
+        for st in json.loads(res.stdout or "{}").get("streams") or []:
+            tags, dsp = st.get("tags") or {}, st.get("disposition") or {}
+            cn, prof = str(st.get("codec_name") or "").lower(), str(st.get("profile") or "")
+            row = {"lang": str(tags.get("language") or "und"), "title": str(tags.get("title") or "")[:80], "def": bool(dsp.get("default"))}
+            if st.get("codec_type") == "audio":
+                if cn == "dts":
+                    up = prof.upper()
+                    lab = "DTS" if "HD" not in up else ("DTS-HD HRA" if "HRA" in up else ("DTS-HD MA DTS:X" if "DTS:X" in up else "DTS-HD MA"))
+                elif cn.startswith("pcm_"):
+                    lab = "LPCM"
+                else:
+                    lab = _OUT_AUDIO_LABEL.get(cn, cn.upper()) + (" Atmos" if "atmos" in prof.lower() else "")
+                try:
+                    br = int(float(st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng") or 0) / 1000)
+                except (TypeError, ValueError):
+                    br = 0
+                out["audio"].append(dict(row, codec=lab, ch=int(st.get("channels") or 0), br=br))
+            elif st.get("codec_type") == "subtitle":
+                out["subs"].append(dict(row, codec=_OUT_SUB_LABEL.get(cn, cn.upper()), forced=bool(dsp.get("forced"))))
+        return out if (out["audio"] or out["subs"]) else None
+    except Exception:
+        return None
 
 
 def probe_media_bitrates(file_path: str, ffprobe_bin: str = None):

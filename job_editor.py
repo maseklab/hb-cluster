@@ -1396,7 +1396,8 @@ def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant
 # Formát souhrnu rozpracované úlohy (notes.sum) – 2.16.0-dev.15 (P12): úlohy uložené starší verzí (bez údajů, které
 # nová verze ukazuje – např. prokládání z dev.13) se při startu přepočítají z uložené úlohy (úloha sama se nemění).
 # 3 = 2.16.0-dev.17: jádra DTS, která sloučení vynechá (sloupec Zvuk ve výsledku) – přepočítá i stopy odeslaných úloh
-DRAFT_SUM_FORMAT = 3
+# 4 = 2.16.0-dev.18: Dolby Atmos a DTS:X v názvu stopy (TrueHD Atmos)
+DRAFT_SUM_FORMAT = 4
 
 
 def _tracks_sum(item: dict) -> dict:

@@ -25,6 +25,7 @@ Jen čisté funkce nad daty úlohy; Nastavení čte z manager_core.AppState."""
 import json
 
 import manager_core as mc
+import prep_rules as pr
 
 KEYS = ("lpcm", "dts", "forced", "clean")
 DTS_MODES = ("keep_both", "merge")
@@ -263,6 +264,106 @@ def static_devs_from_meta(meta) -> list:
 
 def static_devs(payload) -> list:
     return static_devs_from_meta(meta_of(payload))
+
+
+# ------------------------------------------------------------------------------ plán výsledku (2.16.0-dev.18, N9)
+PLAN_FORMAT = 1
+
+
+def plan_of(payload) -> str:
+    """Plán výsledku úlohy (Job.hbc_plan): stopy, které vzniknou, stejně jako v Přípravě (prep_rules.tracks_summary
+    včetně LPCM 1:1, sloučení DTS a záložní AC3) + titul disku. Karta ve Frontě, detail úlohy a Dokončené pak ukazují
+    totéž co Příprava a editor. Počítá se, když se úloha změní (jako hbc_meta); „“ = fronta bez rozpoznaných stop
+    (formát libhb) – web ukáže jen počty."""
+    it = item_of(payload)
+    t = it.get("Task") if isinstance(it.get("Task"), dict) else {}
+    if not isinstance(t.get("AudioTracks"), list):
+        return ""
+    eff = effective(it)
+    ts = pr.tracks_summary(t, eff["lpcm"], eff["dts"])
+    # jen vyplněné údaje (plán jde do webu s každou úlohou fronty)
+    d = {k: [{a: b for a, b in x.items() if b not in ("", 0, False, None)} for x in ts[k]] for k in ("audio", "subs")}
+    d["f"] = PLAN_FORMAT
+    sti = it.get("SourceTitleInfo") if isinstance(it.get("SourceTitleInfo"), dict) else {}
+    try:
+        n = int(t.get("Title") or sti.get("TitleNumber") or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n > 0:
+        d["title"] = n
+    pl = str(sti.get("Playlist") or "").strip().lower()
+    if pl:
+        d["pl"] = pl[:24]
+    return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+
+
+def plan_view(raw) -> dict:
+    """Uložený plán pro web ({} = není)."""
+    d = _store(raw)
+    return {k: d[k] for k in ("audio", "subs", "title", "pl") if k in d} if int(d.get("f") or 0) == PLAN_FORMAT else {}
+
+
+def lpcm_kept(lpcm_muxed, devs_raw) -> int:
+    """Kolik stop LPCM skončilo ve výsledku 1:1: vložené FFmpegem po převodu (hlášení workeru lpcm_tracks_muxed) a uložené
+    kodekem PCM 24 bit HandBrake při převodu přímo z disku bez Pre-Muxu (odchylka za běhu „lpcm_hb“)."""
+    try:
+        n = max(0, int(lpcm_muxed or 0))
+    except (TypeError, ValueError):
+        n = 0
+    for x in runtime_devs(_store(devs_raw).get("rt")):
+        if x.get("k") == "lpcm_hb":
+            try:
+                n += max(1, int((x.get("p") or {}).get("n") or 1))
+            except (TypeError, ValueError):
+                n += 1
+    return n
+
+
+def freeze_plan(raw, lpcm_n=None) -> str:
+    """Po dokončení: kroky „podle Nastavení“ (auto) nahradit tím, co platilo při převodu – pozdější změna Nastavení plán
+    hotové úlohy nezmění. lpcm_n = počet stop LPCM, které ve výsledku zůstaly 1:1 (lpcm_kept; None = podle Nastavení)."""
+    d = _store(raw)
+    if int(d.get("f") or 0) != PLAN_FORMAT:
+        return raw or ""
+    s = settings_values()
+    for a in d.get("audio") or []:
+        if not isinstance(a, dict):
+            continue
+        if a.get("lpcm") == "auto":
+            keep = s["lpcm"] if lpcm_n is None else int(lpcm_n) > 0
+            a["lpcm"] = "keep" if keep else ("drop" if a.get("sib") else "conv")
+        for k in ("core", "merged"):
+            if a.get(k) == "auto":
+                if s["dts"] == "merge":
+                    a[k] = "drop"
+                else:
+                    a.pop(k)
+    return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+
+
+def out_tracks(d) -> str:
+    """Skutečné stopy výsledku, jak je worker přečetl z hotového souboru (ffprobe při kontrole výstupu) – jen známé tvary."""
+    if not isinstance(d, dict):
+        return ""
+    def _s(x, n):
+        return str(x or "").strip()[:n]
+    def _i(x):
+        try:
+            return max(0, min(int(float(x or 0)), 100_000_000))
+        except (TypeError, ValueError):
+            return 0
+    def _lg(x):
+        # MKV může mít kód B („cze“), plán má T („ces“)
+        v = _s(x, 8).lower().split("-")[0]
+        return ds_lang.get(v, v) or "und"
+    from disc_structure import _LANG_B_TO_T as ds_lang
+    a = [{"lang": _lg(x.get("lang")), "codec": _s(x.get("codec"), 24), "ch": _i(x.get("ch")), "br": _i(x.get("br")),
+          "title": _s(x.get("title"), 80), "def": bool(x.get("def"))}
+         for x in (d.get("audio") or [])[:40] if isinstance(x, dict)]
+    b = [{"lang": _lg(x.get("lang")), "codec": _s(x.get("codec"), 24), "title": _s(x.get("title"), 80),
+          "forced": bool(x.get("forced")), "def": bool(x.get("def"))}
+         for x in (d.get("subs") or [])[:60] if isinstance(x, dict)]
+    return json.dumps({"audio": a, "subs": b}, ensure_ascii=False, separators=(",", ":")) if (a or b) else ""
 
 
 def runtime_devs(lst) -> list:

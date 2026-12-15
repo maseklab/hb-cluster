@@ -1555,7 +1555,7 @@ def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, 
     return (verified_mpls_p if (verified_mpls_p and os.path.isfile(verified_mpls_p)) else ""), ext_b, ordered_clip_files
 
 
-def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, expected_bytes: int) -> int:
+def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, expected_bytes: int, errors: list = None) -> int:
     mm_p = subprocess.Popen(mm_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding="utf-8", errors="replace")
     with jobs_lock:
         if job_id in active_jobs:
@@ -1588,7 +1588,7 @@ def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, e
             last_mm_log[0] = now_t
             last_mm_log[1] = int(pct)
 
-    return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog)
+    return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog, errors)
 
 
 def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
@@ -1664,7 +1664,8 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     ref_b = playlist_clips_bytes if playlist_clips_bytes > 0 else expected_src_bytes
     p_out = os.path.join(job_temp_dir, "premux_source.mkv")
     log(wc.T('w_id_system_pre_mux_2', job_id, m_title, os.path.basename(t_in), len(extracted_clips) or 1))
-    rc = _run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b)
+    mm_err, why = [], ""
+    rc = _run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, mm_err)
 
     if is_job_cancelled(job_id):
         shutil.rmtree(iso_clean_d, ignore_errors=True)
@@ -1680,11 +1681,18 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
         if free_gb_pre >= 0 and free_gb_pre < 2.0:
             log(f"ID {job_id}: Pre-Mux raw M2TS fallback skipped (low temp disk space: {free_gb_pre:.1f} GB)")
         else:
-            log(wc.T('w_id_system_pre_mux_3', job_id, m_title, rc, len(extracted_clips)))
-            direct_cmd = [mm_b, "--gui-mode", "-o", p_out, extracted_clips[0]]
-            for extra_c in extracted_clips[1:]:
-                direct_cmd.extend(["+", extra_c])
-            rc = _run_mkvmerge_process_with_progress(job_id, direct_cmd, p_out, ref_b)
+            # 2.16.0-dev.18: skutečný důvod do logu; krátký klip s jiným formátem (1 s s PCM za dílem s DTS-HD MA) Pre-Mux nezastaví
+            log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
+            jn = wc.premux_join_clips(mm_b, t_in, extracted_clips, p_out, job_temp_dir, jt.get("ffprobe"))
+            for k_n, a_n in jn["notes"]:
+                log(wc.T(k_n, job_id, *a_n))
+            why = jn["why"]
+            if jn["cmd"]:
+                log(wc.T('w_id_system_pre_mux_3', job_id, m_title, rc, len(extracted_clips)))
+                mm_err = []
+                rc = _run_mkvmerge_process_with_progress(job_id, jn["cmd"], p_out, ref_b, mm_err)
+                if rc not in (0, 1) and mm_err:
+                    log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
 
     shutil.rmtree(iso_clean_d, ignore_errors=True)
 
@@ -1711,7 +1719,7 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     log(wc.T('w_id_mkvmerge_pre_mux', job_id, rc))
     with jobs_lock:
         if job_id in active_jobs:
-            active_jobs[job_id]["premux_why"] = {"why": "mkvmerge", "rc": rc}
+            active_jobs[job_id]["premux_why"] = {"why": "clips"} if why == "clips" else {"why": "mkvmerge", "rc": rc}
     return ""
 
 
@@ -2846,6 +2854,7 @@ def process_job_thread(
                 "premux_status": pm_stat,
                 "final_dest_path": f_dest_rep,
                 "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
+                "out_tracks": wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")),   # skutečné stopy (2.16.0-dev.18, N9)
             }
 
             if use_local_write:
@@ -3337,8 +3346,10 @@ def worker_loop():
                         user_agent=f"HB-Cluster-Worker/{CURRENT_VERSION}", stop_timeout=20,
                         selftest_cmd=["python", os.path.abspath(__file__), "--selftest"],
                         attempt_dir=WORKER_DATA_DIR, current_version=CURRENT_VERSION, verify_role="worker",
+                        progress_fn=wc.ota_progress_from_docker,
                     ) if dsu else {"ok": False, "reason": "no_docker_sock"}
                     if res.get("ok"):
+                        wc.set_ota_progress("restart")
                         log(wc.T('w_docker_recreate_started', worker_image, res.get("version") or "?"))
                         # Pomocník tento kontejner do pár sekund zastaví. Když se do 2 min nic nestane, nepovedlo se.
                         t_wait = time.time()
@@ -3382,6 +3393,7 @@ def worker_loop():
                 finally:
                     if is_running:
                         _updating_or_restarting = False
+                        wc.set_ota_progress()                # aktualizace se nespustila – ve Frontě Manageru už neběží
             else:
                 time.sleep(5)
                 continue
