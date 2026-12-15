@@ -145,6 +145,7 @@ const SVG_ICONS = {
   'pencil': '<path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0115.75 21H5.25A2.25 2.25 0 013 18.75V8.25A2.25 2.25 0 015.25 6H10"/>',
   'list': '<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/>',
   'chart': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/>',
+  'power': '<path stroke-linecap="round" stroke-linejoin="round" d="M5.636 5.636a9 9 0 1012.728 0M12 3v9"/>',
   'clock': '<path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/>',
   'moon': '<path stroke-linecap="round" stroke-linejoin="round" d="M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z"/>',
   'upload': '<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>',
@@ -466,7 +467,7 @@ const HB_APP = createApp({
           onboarding_done: false,
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
           auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, write_encoding_tags: true, prep_interlace_auto: true, lpcm_passthru: true,
-          prep_scan_parallel: 1, prep_scan_where: 'auto', prep_frames_cache_mb: 500, prep_film_folder: 'bonus', prep_folder_tpl: '{title} ({year})', prep_default_preset: 'auto', prep_add_1080p: 'never', prep_auto_clean: true, prep_auto_clean_days: 7,
+          prep_scan_parallel: 2, prep_scan_where: 'auto', prep_frames_cache_mb: 500, prep_film_folder: 'bonus', prep_folder_tpl: '{title} ({year})', prep_default_preset: 'auto', prep_add_1080p: 'never', prep_auto_clean: true, prep_auto_clean_days: 7,
           prep_track_rules: { scope: 'hbc_user', langs: ['ces', 'eng', 'und'], others: 'drop', commentary: 'drop', ac3: '448', sub_order: true },
           prep_naming: { profile: 'off', template: '{title} ({year})< - {edition}>' },
           gpu_hw_decode: true, qsv_low_power: true,
@@ -2623,7 +2624,7 @@ const HB_APP = createApp({
     retryTooltip(job) {
       const cnt = Number(job?.attempt_count || 0);
       if (cnt <= 0) return '';
-      const errTxt = this.translateError(job) || job?.error_detail || this.t('err_prev_attempt_failed');
+      const errTxt = (this.jobErrInfo(job) ? '' : (this.translateError(job) || job?.error_detail)) || this.t('err_prev_attempt_failed');
       return this.t('retry_tooltip_fmt', cnt, errTxt);
     },
     buildHistorySvgPoints(histArr, key, maxVal = 100.0, width = 360, height = 56) {
@@ -3830,6 +3831,15 @@ const HB_APP = createApp({
       const enc = (w?.active_jobs_count || 0) > 0;
       const needsUpd = this.needsWorkerUpdate(w);
       const updSuffix = needsUpd ? ' · ' + this.t('st_reason_update') : '';
+      // Worker se odhlásil sám (2.16.0-dev.19): vypnutý nebo uspaný počítač, ukončený program, zastavený kontejner – není to chyba
+      const left = offline ? this.workerLeft(w) : null;
+      if (left) {
+        return left.sleep
+          ? { boxCls: 'bg-slate-900/90 border-indigo-800', dotCls: 'bg-indigo-400', lineCls: 'text-indigo-200', updateGlowCls: '',
+              cardCls: 'border-indigo-800/80', stripeCls: 'border-l-4 border-l-indigo-500', reason: left.text + updSuffix, sleeping: true, left }
+          : { boxCls: 'bg-slate-900/90 border-slate-700', dotCls: 'bg-slate-500', lineCls: 'text-slate-300', updateGlowCls: '',
+              cardCls: 'border-slate-700', stripeCls: 'border-l-4 border-l-slate-600', reason: left.text + updSuffix, left };
+      }
       // Windows worker, který smí nechat PC usnout a je offline: spíš spí, než že by byla chyba
       const ws = w?.windows_settings || {};
       if (offline && w?.is_windows === true && ws.reported && ws.sleep_prevention_mode && ws.sleep_prevention_mode !== 'always') {
@@ -3857,6 +3867,23 @@ const HB_APP = createApp({
       }
       return { boxCls: 'bg-sky-950/90 border-sky-700/80', dotCls: 'bg-sky-400', lineCls: 'text-sky-200', updateGlowCls: needsUpd ? 'hb-bubble-upd-blue' : '',
                cardCls: 'border-sky-800/80', stripeCls: 'border-l-4 border-l-sky-500', reason: this.t('st_reason_idle') + updSuffix };
+    },
+    // Proč je worker pryč, když to sám nahlásil (2.16.0-dev.19): {text, tip, icon, sleep} nebo null
+    workerLeft(w) {
+      const l = w && !w.is_online ? w.left : null;
+      if (!l || !l.reason) return null;
+      const sleep = l.reason === 'sleep';
+      return { text: this.t('st_left_' + l.reason), tip: this.t('st_left_tip', this.formatLastSeen(l.ts)), icon: sleep ? 'moon' : 'power', sleep };
+    },
+    // Štítek Online / Offline na kartě workeru
+    workerOnlineChip(w) {
+      if (w?.is_online) return { text: 'Online', cls: 'hb-chip-emerald', tip: '', icon: '' };
+      const left = this.workerLeft(w);
+      if (left) return { text: left.text, cls: left.sleep ? 'hb-chip-indigo cursor-help' : 'hb-chip-slate cursor-help', tip: left.tip, icon: left.icon };
+      if (this.workerStatusInfo(w).sleeping) {
+        return { text: this.t('st_reason_sleeping'), cls: 'hb-chip-indigo cursor-help', tip: this.t('st_reason_sleeping_tip'), icon: 'moon' };
+      }
+      return { text: 'Offline', cls: 'hb-chip-rose', tip: '', icon: '' };
     },
     // Barva systémové RAM: neutrální, oranžová nad 90 %, červená nad 97 %.
     ramLevel(t) {
@@ -4980,7 +5007,7 @@ const HB_APP = createApp({
       await this.prepFetch(true);
     },
     async prepSetParallel(v) {
-      const d = await this.prepPost('/api/v2/prep/settings', { parallel: Number(v) || 1 });
+      const d = await this.prepPost('/api/v2/prep/settings', { parallel: Number(v) || 2 });
       if (d) {
         this.prep.engine = { ...this.prep.engine, parallel: d.parallel };
         if (this.state.settings) this.state.settings.prep_scan_parallel = d.parallel;   // Nastavení → Nové úlohy
@@ -5129,7 +5156,9 @@ const HB_APP = createApp({
       const el = this.prepFmtSec(lv.elapsed || 0);
       // servisní úlohy (2.16.0-dev.6): sken dělá worker / zdroj čeká na volný worker
       const sv = lv.svc || {};
+      if (lv.n > 1) return `${this.t('prep_live_titles', lv.n)} · ${el}`;      // díly a bonusy disku (2.16.0-dev.19)
       if (sv.state === 'wait') return `${this.t('prep_svc_wait')} · ${el}`;
+      if (sv.state === 'queue') return `${this.t('prep_svc_queue')} · ${el}`;
       if (sv.state === 'worker') return `${this.t('prep_svc_worker', sv.worker || '?')} · ${el}`;
       if (lv.phase === 'scanning' && p.previews) {
         const step = p.steps > 1 ? `${p.step}/${p.steps} · ` : '';
@@ -9208,7 +9237,7 @@ const HB_APP = createApp({
         d.smb_user !== (ws.smb_user || s.smb_username || '') || d.smb_pass !== (ws.smb_pass || s.smb_password || '') ||
         d.desktop_shortcut !== (ws.desktop_shortcut !== false) || d.start_menu_shortcut !== (ws.start_menu_shortcut !== false) ||
         d.tray_minimize !== (ws.tray_minimize !== false) || d.sleep_prevention_mode !== (ws.sleep_prevention_mode || 'encoding') ||
-        d.skip_tray_prompt !== Boolean(ws.skip_tray_prompt) || d.show_log !== Boolean(ws.show_log) || d.wake_check !== (ws.wake_check !== false);
+        d.skip_tray_prompt !== Boolean(ws.skip_tray_prompt) || d.wake_check !== (ws.wake_check !== false);
     },
     closeIdleWorkerPanels() {
       const now = Date.now();
@@ -9315,6 +9344,7 @@ const HB_APP = createApp({
     workerSvcText(w) {
       const sv = (w && w.svc) || {};
       if (!w || !w.is_online) return '';
+      if (sv.task && sv.n > 1) return this.t('wrk_svc_now_n', sv.n);           // víc úloh najednou (2.16.0-dev.19)
       if (sv.task) return this.t(sv.kind === 'frames' ? 'wrk_svc_now_frames' : 'wrk_svc_now');
       if (sv.ok && sv.why) return this.t('wrk_svc_why_' + sv.why);   // jiná verze HandBrake: jen náhledy (2.16.0-dev.7)
       if (sv.ok) return this.t('wrk_svc_ready');
@@ -9443,7 +9473,7 @@ const HB_APP = createApp({
     },
     getWorkerWinDraft(w) {
       if (!w || !w.worker_name) {
-        return { autostart_mode: 'after_login', smb_server: '', smb_user: '', smb_pass: '', desktop_shortcut: true, start_menu_shortcut: true, tray_minimize: true, sleep_prevention_mode: 'encoding', skip_tray_prompt: false, show_log: false, wake_check: true };
+        return { autostart_mode: 'after_login', smb_server: '', smb_user: '', smb_pass: '', desktop_shortcut: true, start_menu_shortcut: true, tray_minimize: true, sleep_prevention_mode: 'encoding', skip_tray_prompt: false, wake_check: true };
       }
       if (!this.workerWinDrafts[w.worker_name]) {
         const ws = w.windows_settings || {};
@@ -9460,7 +9490,6 @@ const HB_APP = createApp({
           tray_minimize: ws.tray_minimize !== false,
           sleep_prevention_mode: ws.sleep_prevention_mode || 'encoding',
           skip_tray_prompt: Boolean(ws.skip_tray_prompt),
-          show_log: Boolean(ws.show_log),
           wake_check: ws.wake_check !== false
         };
       }
@@ -9484,7 +9513,6 @@ const HB_APP = createApp({
           tray_minimize: ws.tray_minimize !== false,
           sleep_prevention_mode: ws.sleep_prevention_mode || 'encoding',
           skip_tray_prompt: Boolean(ws.skip_tray_prompt),
-          show_log: Boolean(ws.show_log),
           wake_check: ws.wake_check !== false
         };
       }
@@ -9507,7 +9535,6 @@ const HB_APP = createApp({
           tray_minimize: Boolean(draft.tray_minimize),
           sleep_prevention_mode: draft.sleep_prevention_mode || 'encoding',
           skip_tray_prompt: Boolean(draft.skip_tray_prompt),
-          show_log: Boolean(draft.show_log),
           wake_check: draft.wake_check !== false
         })
       });
@@ -9540,7 +9567,6 @@ const HB_APP = createApp({
           tray_minimize: draft.tray_minimize !== false,
           sleep_prevention_mode: draft.sleep_prevention_mode || ws.sleep_prevention_mode || 'encoding',
           skip_tray_prompt: Boolean(draft.skip_tray_prompt),
-          show_log: Boolean(draft.show_log),
           wake_check: draft.wake_check !== false,
           force_task_repair: true
         })
@@ -10028,7 +10054,17 @@ const HB_APP = createApp({
       if (j.subs_status === 'ERROR' || j.subs_status === 'ANALYZE_ERR') return this.t('subs_status_err');
       return '';
     },
+    // Vrácení do fronty, které není chyba převodu (worker se odhlásil, pozastavená úloha bez workeru) – neutrální barvou
+    jobErrInfo(j) {
+      return j?.error_code === 'ERR_WORKER_LEFT' || j?.error_code === 'ERR_PAUSED_GONE';
+    },
     translateError(j) {
+      if (j.error_code === 'ERR_WORKER_LEFT') {
+        const [why, ...rest] = String(j.error_detail || '').split('|');
+        const known = ['quit', 'shutdown', 'logoff', 'sleep', 'stop', 'uninstall'].includes(why);
+        return this.t('err_left_' + (known ? why : 'quit'), (known ? rest.join('|') : j.error_detail) || 'worker');
+      }
+      if (j.error_code === 'ERR_PAUSED_GONE') return this.t('err_paused_gone', j.error_detail || 'worker');
       if (j.error_code === 'ERR_SOURCE_MISSING') return this.t('err_source_missing');
       if (j.error_code === 'ERR_NAS_UNREACHABLE') return this.t('err_nas_unreachable_fmt', j.error_detail || '');
       if (j.error_code === 'ERR_NETWORK_LOST') return this.t('err_network_lost_fmt', j.error_detail || '');

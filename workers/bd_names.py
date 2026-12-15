@@ -14,6 +14,7 @@ ověření playlistu, převod)."""
 
 import hashlib
 import os
+import threading
 
 # Složky disku, které libbluray hledá velkými písmeny (bd-*.c: „BDMV“, „PLAYLIST“, „CLIPINF“, „STREAM“ …)
 _UPPER_DIRS = {"bdmv", "playlist", "clipinf", "stream", "backup", "auxdata", "meta", "bdjo", "jar", "ssif",
@@ -105,9 +106,17 @@ def _build(src_dir: str, dst_dir: str, budget: list):
                 os.symlink(os.path.abspath(e.path), target)
 
 
+_mirror_lock = threading.Lock()       # víc skenů stejného disku najednou (2.16.0-dev.19) – zrcadlo staví jen jeden
+
+
 def mirror_for(path: str, work_dir: str) -> str:
     """Zrcadlo disku se správnými názvy ve work_dir (odkazy na původní soubory); vrátí cestu ke kořeni zrcadla
     (stejné jméno jako původní složka disku – HandBrake z něj bere název titulu). Existující zrcadlo se použije znovu."""
+    with _mirror_lock:
+        return _mirror_for(path, work_dir)
+
+
+def _mirror_for(path: str, work_dir: str) -> str:
     root = disc_root(path)
     if not root:
         return path

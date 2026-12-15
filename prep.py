@@ -52,6 +52,7 @@ INFO_FORMAT = 4                     # zvýšit, když se změní souhrn pro tabu
                                     # 3 = 2.16.0-dev.10 (HDR: Dolby Vision se základem, HDR10+ i u souborů – hdr_fields)
                                     # 4 = 2.16.0-dev.14 (prokládání a HDR10+ ze struktury / ffprobe sken nepřepíše, DVD)
 FOLDERS_FILE = os.path.join(PREP_DIR, "folders.json")
+TIMES_FILE = os.path.join(PREP_DIR, "scan_times.json")     # naučené časy skenů podle stroje a druhu zdroje (2.16.0-dev.19)
 FOLDER_FORMAT = 1
 FOLDER_STALE_S = 300                # údaje o složce starší než 5 min se ukážou hned a přepočítají na pozadí
 FOLDER_MAX_ENTRIES = 100000         # pojistka pro jednu složku (položek při procházení)
@@ -78,7 +79,9 @@ HB_MIN_DURATION = 10                # jako HandBrake GUI (nejkratší titul v se
 HB_LIST_PREVIEWS = 2                # rychlý sken celého Blu-ray jen kvůli číslům titulů (s 1 náhledem HandBrake titul
                                     # „zkouší víc“ a může ho vynechat)
 MAIN_CANDIDATES = 3
-SCAN_THREADS = 8                    # 2.16.0-dev.6: víc skenů najednou jen díky workerům (Manager sám dál „Skenů najednou“)
+SCAN_THREADS = 40                   # vlákna, která čekají na výsledek skenu (2.16.0-dev.19: worker jich dělá víc najednou)
+SCAN_AHEAD = 3                      # o kolik skenů víc, než je volných míst – servisní úlohy z nich plánují, kdo co vezme
+TITLES_AHEAD = 4                    # … a o kolik navíc smějí zaškrtnuté tituly (nečekají, až doběhne dávka)
 PRIO_TITLE = 1                      # servisní úlohy: zaškrtnutý titul (uživatel čeká v seznamu titulů)
 PRIO_BATCH = 2                      # načtení dávky; otevřený detail zdroje má přednost (service_tasks, 0)
 SCAN_TIMEOUT_S = 1800
@@ -769,7 +772,7 @@ def run_hb_scan(src: str, title: int, previews: int, min_duration: int, on_proc=
     log_path = os.path.join(TMP_DIR, f"hbscan-{uuid.uuid4().hex[:12]}.log")
     # Blu-ray s názvy playlistů velkými písmeny („00800.MPLS“): HandBrake na Linuxu spadne → čte zrcadlo disku se
     # správnými názvy (odkazy na původní soubory, zdroj se nemění; 2.16.0-dev.4)
-    src = bd_names.hb_view(src, MIRROR_DIR)
+    disc, src = src, bd_names.hb_view(src, MIRROR_DIR)
     cmd = _nice_prefix() + [hb, "-i", src, "--scan", "--json", "-t", str(int(title)),
                             "--previews", f"{int(previews)}:0", "--min-duration", str(int(min_duration))]
     t0 = time.monotonic()
@@ -835,6 +838,8 @@ def run_hb_scan(src: str, title: int, previews: int, min_duration: int, on_proc=
         pass
     ts = _decode_json_after("".join(out_chunks), "JSON Title Set:")
     titles = (ts or {}).get("TitleList") or []
+    if src != disc:                                   # ve výsledku cesta disku, ne jeho zrcadla (jako u skenu na workeru)
+        titles = [dict(x, Path=disc) if isinstance(x, dict) else x for x in titles]
     return {"ok": ts is not None and not cancelled[0], "titles": titles, "main_feature": int((ts or {}).get("MainFeature") or 0),
             "rc": rc, "err": _last_error_line(err_tail), "ms": ms, "cancelled": cancelled[0]}
 
@@ -1449,6 +1454,16 @@ def _fmt_s(ms) -> str:
     return txt.replace(".", ",") if getattr(mc.AppState, "ui_lang", "en") == "cs" else txt
 
 
+def _load_times() -> list:
+    """Naučené časy skenů z minulého běhu ({"v": 1, "t": [[stroj, druh zdroje, převádí, [sekundy…]], …]})."""
+    try:
+        with open(TIMES_FILE, "r", encoding="utf-8") as f:
+            t = _jdict(f.read()).get("t")
+        return t if isinstance(t, list) else []
+    except OSError:
+        return []
+
+
 class _Engine:
     def __init__(self):
         self.lock = threading.RLock()
@@ -1462,15 +1477,15 @@ class _Engine:
         self.stopping = False
         self.scans_running = 0
         self.saves = 0
+        self._times_saved = 0
         self.last_presence_check = 0.0
         self._pending = {}        # id → struktura čekající na sken HandBrake (jen v paměti)
         self._scan_data = {}      # id → struktura právě skenovaného zdroje (pro detail během skenu)
         # Sken zaškrtnutých titulů (2.16.0-dev.5): (id zdroje, číslo titulu, klíč titulu) – mají přednost před
-        # skenem dalších zdrojů dávky (uživatel na ně čeká v seznamu titulů); nejvýš jeden sken titulu na zdroj
+        # skenem dalších zdrojů dávky (uživatel na ně čeká v seznamu titulů); od 2.16.0-dev.19 i víc titulů
+        # stejného zdroje najednou (self.active[zdroj]["t"] = {klíč titulu: průběh})
         self.title_q = deque()
         self.title_pending = {}   # id → {klíč titulu}
-        # 2.16.0-dev.6: skeny na Manageru najednou (Skenů najednou) – ostatní souběžné skeny dělají workery
-        self.local_running = 0
         # S6 (2.16.0-dev.16, AUD-3.8): zdroje, které se mají načíst znovu, jakmile dojede jejich zastavené načítání
         self._requeue = set()
 
@@ -1490,6 +1505,8 @@ class _Engine:
             cache_prune()
         except Exception:
             pass
+        svc.import_times(_load_times())                       # naučené časy skenů (odhad, kdo sken dokončí nejdřív)
+        self._times_saved = svc.times_rev[0]
         pending = []
         db = SessionLocal()
         try:
@@ -1511,10 +1528,33 @@ class _Engine:
     def stop(self):
         with self.lock:
             self.stopping = True
-            procs = [a.get("proc") for a in self.active.values() if a.get("proc")]
+            procs = [p for a in self.active.values() for p in self._procs(a)]
             self.cond.notify_all()
         for p in procs:
             kill_tree(p, grace=2.0)
+        self.save_times()
+
+    def save_times(self):
+        """Naučené časy skenů na disk, když přibyly (nejvýš jednou za pár minut z vlákna čtení a při vypnutí)."""
+        rev = svc.times_rev[0]
+        if rev == self._times_saved:
+            return
+        try:
+            mc.atomic_write_json(TIMES_FILE, {"v": 1, "t": svc.export_times()}, mode=0o644, indent=None)
+            self._times_saved = rev
+        except OSError as e:
+            mc.logger.warning(f"prep: scan times: {e}")
+
+    # -------------------------------------------------------------- záznamy o běžící práci (pod zámkem)
+    @staticmethod
+    def _procs(a) -> list:
+        return [x["proc"] for x in [a, *(a.get("t") or {}).values()] if x.get("proc")]
+
+    def _slot(self, who):
+        """Běžící práce: who = číslo zdroje, nebo (číslo zdroje, klíč titulu) u skenu zaškrtnutého titulu."""
+        if isinstance(who, tuple):
+            return ((self.active.get(who[0]) or {}).get("t") or {}).get(who[1])
+        return self.active.get(who)
 
     def bump(self):
         with self.lock:
@@ -1612,8 +1652,7 @@ class _Engine:
                 if i in ids:
                     self.stop_ids.add(i)
                     hit.add(i)
-                    p = a.get("proc")
-                    if p is not None:
+                    for p in self._procs(a):
                         threading.Thread(target=kill_tree, args=(p,), daemon=True).start()
             queued_only = [i for i in hit if i not in self.active]
         if queued_only:
@@ -1657,10 +1696,14 @@ class _Engine:
         with self.lock:
             out = {}
             for i, a in self.active.items():
-                out[i] = {"phase": a.get("phase"), "progress": dict(a.get("progress") or {}),
-                          "elapsed": round(time.monotonic() - a.get("since", time.monotonic()), 1)}
-                if a.get("svc"):
-                    out[i]["svc"] = dict(a["svc"])
+                # víc titulů zdroje najednou (2.16.0-dev.19): průběh ukazuje nejstarší z nich, n = kolik jich běží
+                x = next(iter((a.get("t") or {}).values()), a)
+                out[i] = {"phase": a.get("phase"), "progress": dict(x.get("progress") or {}),
+                          "elapsed": round(time.monotonic() - x.get("since", time.monotonic()), 1)}
+                if x.get("svc"):
+                    out[i]["svc"] = dict(x["svc"])
+                if len(a.get("t") or ()) > 1:
+                    out[i]["n"] = len(a["t"])
             return {"active": out, "read_q": len(self.read_q), "scan_q": len(self.scan_q), "ver": self.ver,
                     "parallel": prep_parallel(), "running": self.scans_running, "title_q": len(self.title_q)}
 
@@ -1681,6 +1724,7 @@ class _Engine:
                 if not self.read_q:
                     self.last_presence_check = time.monotonic()
             if not self.read_q:
+                self.save_times()
                 try:
                     self._presence_check()
                 except Exception as e:
@@ -1739,12 +1783,12 @@ class _Engine:
         except Exception as e:
             mc.logger.warning(f"prep: auto clean: {e}")
 
-    def _set_proc(self, sid, p):
+    def _set_proc(self, who, p):
         with self.lock:
-            a = self.active.get(sid)
+            a = self._slot(who)
             if a is not None:
                 a["proc"] = p
-            if p is not None and sid in self.stop_ids:
+            if p is not None and (who[0] if isinstance(who, tuple) else who) in self.stop_ids:
                 threading.Thread(target=kill_tree, args=(p,), daemon=True).start()
 
     def _read_one(self, sid):
@@ -1847,9 +1891,11 @@ class _Engine:
 
     # -------------------------------------------------------------- 2. fáze: sken HandBrake
     def _next_title_job(self):
-        """První sken titulu, jehož zdroj se zrovna nenačítá (pod zámkem)."""
+        """První sken titulu, jehož zdroj se zrovna nenačítá (pod zámkem). Víc titulů stejného zdroje smí běžet najednou
+        (2.16.0-dev.19 – dřív se díly seriálu a bonusy na disku skenovaly jeden po druhém)."""
         for job in list(self.title_q):
-            if job[0] not in self.active:
+            a = self.active.get(job[0])
+            if a is None or (a.get("phase") == "title" and job[0] not in self.stop_ids):
                 self.title_q.remove(job)
                 return job
         return None
@@ -1859,17 +1905,20 @@ class _Engine:
             tjob = None
             with self.lock:
                 while not self.stopping:
-                    if self.scans_running < prep_parallel() + svc.capacity(hb_version_nowait()):
-                        tjob = self._next_title_job()
-                        if tjob is not None or self.scan_q:
+                    if self.title_q or self.scan_q:
+                        room = svc.places(hb_version_nowait()) + SCAN_AHEAD - self.scans_running
+                        if room + TITLES_AHEAD > 0:
+                            tjob = self._next_title_job()
+                        if tjob is not None or (room > 0 and self.scan_q):
                             break
-                    self.cond.wait(5)
+                    self.cond.wait(1.0 if (self.title_q or self.scan_q) else 5)     # worker se mezitím mohl přihlásit
                 if self.stopping:
                     return
                 if tjob is not None:
                     sid = tjob[0]
                     job = None
-                    self.active[sid] = {"phase": "title", "proc": None, "progress": {"hb": tjob[1]}, "since": time.monotonic()}
+                    a = self.active.setdefault(sid, {"phase": "title", "proc": None, "progress": {}, "since": time.monotonic(), "t": {}})
+                    a["t"][tjob[2]] = {"proc": None, "progress": {"hb": tjob[1]}, "since": time.monotonic()}
                 else:
                     sid = self.scan_q.popleft()
                     job = self._pending.pop(sid, None)
@@ -1893,10 +1942,15 @@ class _Engine:
                     self._done_title(sid, tjob[2])
                 with self.lock:
                     self.scans_running -= 1
-                    self.active.pop(sid, None)
-                    self._scan_data.pop(sid, None)
-                    self.stop_ids.discard(sid)
-                    requeued = self._take_requeue(sid)
+                    others = (self.active.get(sid) or {}).get("t") if tjob is not None else None
+                    if others is not None:
+                        others.pop(tjob[2], None)
+                    requeued = False
+                    if not others:                        # poslední běžící titul zdroje (nebo sken celého zdroje)
+                        self.active.pop(sid, None)
+                        self._scan_data.pop(sid, None)
+                        self.stop_ids.discard(sid)
+                        requeued = self._take_requeue(sid)
                     self.cond.notify_all()
                 if requeued:
                     self._set_status([sid], "waiting", "")
@@ -1909,52 +1963,34 @@ class _Engine:
                         except Exception:
                             pass
 
-    def _progress(self, sid, title, titles, prev, prevs, frac, step=0, steps=1):
+    def _progress(self, who, title, titles, prev, prevs, frac, step=0, steps=1):
         with self.lock:
-            a = self.active.get(sid)
+            a = self._slot(who)
             if a is not None:
                 a["progress"] = {"title": title, "titles": titles, "preview": prev, "previews": prevs,
                                  "frac": round((step + max(0.0, min(1.0, frac))) / max(1, steps), 3), "step": step + 1, "steps": steps}
 
     # -------------------------------------------------------------- 2.16.0-dev.6: sken na workeru, nebo na Manageru
-    def _local_wait(self, stop) -> bool:
-        """Místo pro sken na Manageru (nejvýš „Skenů najednou“). False = zastaveno během čekání."""
+    def _svc_status(self, who, state, worker):
         with self.lock:
-            while self.local_running >= prep_parallel():
-                if self.stopping or (stop is not None and stop()):
-                    return False
-                self.cond.wait(1.0)
-            self.local_running += 1
-            return True
-
-    def _local_done(self):
-        with self.lock:
-            self.local_running = max(0, self.local_running - 1)
-            self.cond.notify_all()
-
-    def _svc_status(self, sid, state, worker):
-        with self.lock:
-            a = self.active.get(sid)
+            a = self._slot(who)
             if a is not None:
                 a["svc"] = {"state": state, "worker": worker or ""}
 
-    def _hb_scan(self, sid, rel, abs_p, title, previews, min_duration, on_proc, prog, stop, prio=PRIO_BATCH) -> dict:
-        """HandBrakeCLI --scan: servisní úlohou na workeru, nebo na Manageru (run_hb_scan jako dřív). Výsledek ve tvaru
-        run_hb_scan; cesta ve výsledku workeru je cesta na Manageru."""
+    def _hb_scan(self, sid, rel, abs_p, title, previews, min_duration, on_proc, prog, stop, prio=PRIO_BATCH, who=None,
+                 cls="") -> dict:
+        """HandBrakeCLI --scan: servisní úlohou na workeru, nebo na Manageru (run_hb_scan; kolik najednou, hlídají
+        servisní úlohy). Výsledek ve tvaru run_hb_scan; cesta ve výsledku workeru je cesta na Manageru."""
+        who = sid if who is None else who
+
         def local():
-            if not self._local_wait(stop):
-                return {"ok": False, "titles": [], "main_feature": 0, "rc": -1, "err": "cancelled", "ms": 0, "cancelled": True}
-            try:
-                self._svc_status(sid, "local", "")
-                return run_hb_scan(abs_p, title, previews, min_duration, on_proc, prog, should_stop=stop)
-            finally:
-                self._local_done()
+            return run_hb_scan(abs_p, title, previews, min_duration, on_proc, prog, should_stop=stop)
         # S5 (2.16.0-dev.16, AUD-3.9): verzi HandBrake zjistit i za cenu čekání (vlákno skenu) – s hb_version_nowait()
         # šel první sken po startu Manageru nebo po výměně sady nástrojů na Manager i v režimu „Jen workery“
         res = svc.run("scan", sid, rel, {"title": int(title), "previews": int(previews), "min_duration": int(min_duration)},
                       prio, hb_version(), should_stop=stop,
-                      on_status=lambda st, w: self._svc_status(sid, st, w),
-                      on_frac=lambda fr: prog(0, 0, 0, 0, fr) if prog else None, local_fn=local)
+                      on_status=lambda st, w: self._svc_status(who, st, w),
+                      on_frac=lambda fr: prog(0, 0, 0, 0, fr) if prog else None, local_fn=local, cls=cls)
         return _svc_scan_result(res, abs_p)
 
     def _scan_one(self, sid, job):
@@ -1968,7 +2004,7 @@ class _Engine:
         err = ""
         rel = data.get("rel") or ""
         if kind == "file":
-            r = self._hb_scan(sid, rel, abs_p, 1, HB_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), stop)
+            r = self._hb_scan(sid, rel, abs_p, 1, HB_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), stop, cls=_scan_class(data))
             hbres["runs"].append(_run_note(1, r))
             if r["titles"]:
                 hbres["titles"]["1"] = r["titles"][0]
@@ -1978,7 +2014,7 @@ class _Engine:
             err = self._scan_bd(sid, abs_p, data, hbres, on_proc, stop)
         else:                                           # dvd, iso_dvd, neznámé ISO: celý disk jako HandBrake GUI
             r = self._hb_scan(sid, rel, abs_p, 0, HB_PREVIEWS, HB_MIN_DURATION, on_proc,
-                              lambda *a: self._progress(sid, *a), stop)
+                              lambda *a: self._progress(sid, *a), stop, cls=_scan_class(data))
             hbres["runs"].append(_run_note(0, r))
             for t in r["titles"]:
                 hbres["titles"][str(int(t.get("Index") or 0))] = t
@@ -2018,11 +2054,12 @@ class _Engine:
         mc.append_manager_log(mc.T("prep_log_ready", row.get("name") or row.get("rel") or "?", _fmt_s(timings.get("structure")),
                                    _fmt_s(timings.get("scan")), timings.get("scan_titles", 0)))
 
-    def _renumber(self, sid, abs_p, data, hbres, on_proc, stop) -> bool:
+    def _renumber(self, sid, abs_p, data, hbres, on_proc, stop, who=None) -> bool:
         """Čísla titulů HandBrake se liší od odhadu (jiné pořadí souborů na disku, jiná verze libbluray): rychlý sken
         celého disku (2 náhledy) → skutečná čísla všech titulů. Už ověřené tituly ve skenu zůstávají (mají svoje číslo)."""
         st = data.get("structure") or {}
-        r = run_hb_scan(abs_p, 0, HB_LIST_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid, *a), should_stop=stop)
+        r = run_hb_scan(abs_p, 0, HB_LIST_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid if who is None else who, *a),
+                        should_stop=stop)
         hbres.setdefault("runs", []).append({"t": 0, "ms": r["ms"], "rc": r["rc"], "list": True})
         if not r["titles"]:
             return False
@@ -2038,26 +2075,23 @@ class _Engine:
         mc.append_manager_log(mc.T("prep_log_numbering", row.get("name") or "?", 1))
         return True
 
-    def _scan_bd_title(self, sid, abs_p, data, hbres, t, on_proc, stop, step=0, steps=1, prio=PRIO_BATCH):
+    def _scan_bd_title(self, sid, abs_p, data, hbres, t, on_proc, stop, step=0, steps=1, prio=PRIO_BATCH, who=None):
         """Sken jednoho titulu Blu-ray s ověřením playlistu – servisní úlohou na workeru (worker přečísluje sám, stejně
         jako Manager), nebo na Manageru (_scan_bd_title_local). → titul ze skenu (JSON) nebo None."""
         if not t.get("hb") or stop():
             return None
-        prog = (lambda a, b, cc, d, e, _s=step: self._progress(sid, a, b, cc, d, e, _s, steps))
+        who = sid if who is None else who
+        prog = (lambda a, b, cc, d, e, _s=step: self._progress(who, a, b, cc, d, e, _s, steps))
 
         def local():
-            if not self._local_wait(stop):
-                return {"_local": True, "tj": None}
-            try:
-                self._svc_status(sid, "local", "")
-                return {"_local": True, "tj": self._scan_bd_title_local(sid, abs_p, data, hbres, t, on_proc, stop, step, steps)}
-            finally:
-                self._local_done()
+            n0 = len(hbres.get("runs") or [])
+            tj = self._scan_bd_title_local(sid, abs_p, data, hbres, t, on_proc, stop, step, steps, who=who)
+            return {"_local": True, "tj": tj, "renumbered": len(hbres.get("runs") or []) - n0 > 1}
         args = {"title": int(t.get("hb") or 0), "playlist": int(t["num"]), "previews": HB_PREVIEWS,
                 "list_previews": HB_LIST_PREVIEWS}
         res = svc.run("bd_title", sid, data.get("rel") or "", args, prio, hb_version(), should_stop=stop,
-                      on_status=lambda st, w: self._svc_status(sid, st, w),
-                      on_frac=lambda fr: prog(0, 0, 0, 0, fr), local_fn=local)
+                      on_status=lambda st, w: self._svc_status(who, st, w),
+                      on_frac=lambda fr: prog(0, 0, 0, 0, fr), local_fn=local, cls=_scan_class(data))
         if not isinstance(res, dict) or res.get("cancelled"):
             return None
         if res.get("_local"):
@@ -2101,7 +2135,7 @@ class _Engine:
         hbres.setdefault("titles", {})[str(n)] = tj
         return tj
 
-    def _scan_bd_title_local(self, sid, abs_p, data, hbres, t, on_proc, stop, step=0, steps=1):
+    def _scan_bd_title_local(self, sid, abs_p, data, hbres, t, on_proc, stop, step=0, steps=1, who=None):
         """Sken jednoho titulu Blu-ray s ověřením playlistu na Manageru. Nesouhlasí-li číslo, jednou přečísluje podle
         skutečného skenu disku a titul naskenuje pod správným číslem. → titul ze skenu (JSON) nebo None."""
         for attempt in range(2):
@@ -2109,7 +2143,8 @@ class _Engine:
             if not n or stop():
                 return None
             r = run_hb_scan(abs_p, int(n), HB_PREVIEWS, 0, on_proc,
-                            lambda a, b, cc, d, e, _s=step: self._progress(sid, a, b, cc, d, e, _s, steps), should_stop=stop)
+                            lambda a, b, cc, d, e, _s=step: self._progress(sid if who is None else who, a, b, cc, d, e, _s, steps),
+                            should_stop=stop)
             hbres.setdefault("runs", []).append({"t": int(n), "ms": r["ms"], "rc": r["rc"]})
             tj = r["titles"][0] if r["titles"] else None
             if tj is not None and int(tj.get("Playlist", -1)) == int(t["num"]):
@@ -2119,7 +2154,7 @@ class _Engine:
             # playlistu), smí Manager přečíslovat znovu podle sebe (2.16.0-dev.6)
             if attempt or (hbres.get("numbering") == "handbrake" and not hbres.get("numbering_by")) or stop():
                 return None
-            if not self._renumber(sid, abs_p, data, hbres, on_proc, stop):
+            if not self._renumber(sid, abs_p, data, hbres, on_proc, stop, who=who):
                 return None
         return None
 
@@ -2160,45 +2195,50 @@ class _Engine:
             abs_p = resolve_rel(row["rel"])
         except ValueError:
             return
+        who = (int(sid), key)                           # vlastní průběh – zároveň můžou běžet další tituly zdroje
         stop = lambda: self._stopped(sid)  # noqa: E731
-        on_proc = lambda p: self._set_proc(sid, p)  # noqa: E731
+        on_proc = lambda p: self._set_proc(who, p)  # noqa: E731
         hbres = dict(data.get("hb") or {})
         hbres["titles"] = dict(hbres.get("titles") or {})
-        hbres["runs"] = list(hbres.get("runs") or [])
+        hbres["runs"] = []                              # jen běhy tohoto skenu; k ostatním je přidá merge
         st = data.get("structure") or {}
-        if st.get("disc") == "bd":
+        bd = st.get("disc") == "bd"
+        if bd:
             t = next((x for x in st.get("titles") or [] if dt.title_key(x) == key), None)
             if t is None:
                 return
             if str(t.get("hb")) in hbres["titles"]:
                 return
-            tj = self._scan_bd_title(sid, abs_p, data, hbres, t, on_proc, stop, prio=PRIO_TITLE)
+            tj = self._scan_bd_title(sid, abs_p, data, hbres, t, on_proc, stop, prio=PRIO_TITLE, who=who)
         else:
             if str(int(hb)) in hbres["titles"]:
                 return
             res = self._hb_scan(sid, row["rel"], abs_p, int(hb), HB_PREVIEWS, 0, on_proc,
-                                lambda *a: self._progress(sid, *a), stop, prio=PRIO_TITLE)
+                                lambda *a: self._progress(who, *a), stop, prio=PRIO_TITLE, who=who, cls=_scan_class(data))
             hbres["runs"].append(_run_note(int(hb), res))
             tj = res["titles"][0] if res["titles"] else None
-            if tj is not None:
-                hbres["titles"][str(int(hb))] = tj
         renum = bool(hbres.pop("_renum", False)) or (
             hbres.get("numbering") == "handbrake" and (data.get("hb") or {}).get("numbering") != "handbrake")
 
         def merge(d):
+            # d = dnešní obsah mezipaměti: souběžný sken jiného titulu mezitím mohl přidat svůj titul nebo disk
+            # přečíslovat (2.16.0-dev.19) – proto se přidává jen to, co zjistil tenhle sken
             h = d.setdefault("hb", {})
+            cur = d.setdefault("structure", st) if bd else {}
             if renum:
                 # S6 (2.16.0-dev.16, AUD-3.3): po přečíslování platí naskenované tituly i hlavní film pod novými čísly
-                h["titles"] = dict(hbres["titles"])
-                if hbres.get("main") is not None:
-                    h["main"] = hbres.get("main")
-            else:
-                h.setdefault("titles", {}).update(hbres["titles"])
-            h["runs"] = (hbres.get("runs") or [])[-200:]
-            if renum:
-                h["numbering"] = "handbrake"
+                by_pl = {x["num"]: x.get("hb") for x in st.get("titles") or []}
+                for x in cur.get("titles") or []:
+                    x["hb"] = by_pl.get(x["num"])
+                _rekey_scanned_titles(h, by_pl)
+                h["numbering"] = cur["numbering"] = "handbrake"
                 h["numbering_by"] = hbres.get("numbering_by") or ""
-                d["structure"] = st
+            if tj is not None:
+                n = int(hb)
+                if bd:
+                    n = next((_int(x.get("hb")) for x in cur.get("titles") or [] if dt.title_key(x) == key), 0) or _int(t.get("hb"))
+                h.setdefault("titles", {})[str(n)] = dict(tj, Index=n) if bd else tj
+            h["runs"] = ((h.get("runs") or []) + hbres["runs"])[-200:]
         saved = cache_update(row["key"], merge)
         if saved is not None and renum:
             self._set_status([sid], "ready", "", info=json.dumps(build_info(saved), ensure_ascii=False))
@@ -2425,11 +2465,19 @@ ENGINE = _Engine()
 
 
 def prep_parallel() -> int:
-    try:
-        v = int(getattr(mc.AppState, "prep_scan_parallel", 1) or 1)
-    except (TypeError, ValueError):
-        v = 1
-    return 2 if v >= 2 else 1
+    """Skenů najednou na Manageru (1 / 2 / 4) – hlídají servisní úlohy."""
+    return svc.local_slots()
+
+
+def _scan_class(data: dict) -> str:
+    """Druh zdroje pro odhad, jak dlouho sken potrvá (service_tasks.BASE_S)."""
+    kind = data.get("kind") or ""
+    if kind == "file":
+        v = (data.get("probe") or {}).get("video") or {}
+        return "f_4k" if _int(v.get("height")) > 1200 or _int(v.get("width")) > 2600 else "f_hd"
+    if kind in ("bd", "iso_bd"):
+        return "uhd" if (data.get("structure") or {}).get("uhd") else "bd"
+    return "dvd"
 
 
 # ------------------------------------------------------------------------------ rozhraní pro main.py
@@ -3119,9 +3167,9 @@ def cancel(ids, all_flag: bool = False) -> dict:
 
 def set_parallel(n) -> dict:
     try:
-        v = 2 if int(n) >= 2 else 1
+        v = max([x for x in svc.LOCAL_SLOTS if x <= int(n)] or [svc.LOCAL_SLOTS[0]])     # 1, 2 nebo 4
     except (TypeError, ValueError):
-        v = 1
+        v = svc.LOCAL_SLOTS[0]
     mc.AppState.prep_scan_parallel = v
     mc.save_manager_config()
     with ENGINE.lock:

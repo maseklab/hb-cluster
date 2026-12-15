@@ -1409,7 +1409,7 @@ Core UI Architecture:
                       <span v-if="job.status === 'WAITING' && (job.check_failed_on || []).length" :title="t('q_check_failed_on_tip', job.check_failed_on.join(', '))" class="hb-chip hb-chip-amber cursor-help">{{ t('q_check_failed_on', job.check_failed_on.join(', ')) }}</span>
                       <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="hb-chip hb-chip-rose cursor-help">{{ t('q_4k_nobody') }}</span>
                       <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
-                      <span v-if="job.error_code" class="text-xs text-rose-300 font-semibold truncate" :title="translateError(job)">{{ translateError(job) }}</span>
+                      <span v-if="job.error_code" :class="jobErrInfo(job) ? 'text-slate-400' : 'text-rose-300 font-semibold'" class="text-xs truncate" :title="translateError(job)" data-job-err>{{ translateError(job) }}</span>
                     </div>
                     <hb-job-tech :job="job" :undo="true"></hb-job-tech>
                   </div>
@@ -2292,8 +2292,9 @@ Core UI Architecture:
             </div>
 
             <!-- offline -->
-            <div v-if="!w.is_online" class="hb-well p-3 text-sm text-rose-200 font-semibold">
-              {{ t('mon_offline_since', formatLastSeen(w.last_seen_ts)) }}
+            <div v-if="!w.is_online" :class="workerLeft(w) ? 'text-slate-300' : 'text-rose-200 font-semibold'" class="hb-well p-3 text-sm" data-mon-offline>
+              <div v-if="workerLeft(w)" class="flex items-center gap-2 font-semibold"><span class="ico-box" v-html="ico(workerLeft(w).icon, 'w-4 h-4')"></span>{{ workerLeft(w).text }}</div>
+              <div>{{ t('mon_offline_since', formatLastSeen(w.last_seen_ts)) }}</div>
             </div>
 
             <!-- právě převádí -->
@@ -2594,7 +2595,7 @@ Core UI Architecture:
               </div>
 
               <!-- 4. OSTATNÍ ŠTÍTKY (ONLINE, VERZE, SLOTY, ATD.) -->
-              <span :class="w.is_online ? 'hb-chip-emerald' : (workerStatusInfo(w).sleeping ? 'hb-chip-indigo' : 'hb-chip-rose')" :title="!w.is_online && workerStatusInfo(w).sleeping ? t('st_reason_sleeping_tip') : ''" class="hb-chip"><span v-if="!w.is_online && workerStatusInfo(w).sleeping" class="ico-box" v-html="ico('moon', 'w-3.5 h-3.5')"></span>{{ w.is_online ? 'Online' : (workerStatusInfo(w).sleeping ? t('st_reason_sleeping') : 'Offline') }}</span>
+              <span v-for="oc in [workerOnlineChip(w)]" :key="'oc'" :class="oc.cls" :title="oc.tip" class="hb-chip" data-wrk-online><span v-if="oc.icon" class="ico-box" v-html="ico(oc.icon, 'w-3.5 h-3.5')"></span>{{ oc.text }}</span>
               <span v-if="workerCooldownMin(w) > 0" :title="w.cooldown_reason || t('wrk_cooldown_tip')" class="hb-chip hb-chip-amber cursor-help">{{ t('wrk_cooldown_badge', workerCooldownMin(w)) }}</span>
               <span v-if="!w.is_enabled && w.intake_off_reason" :title="w.intake_off_reason" class="hb-chip hb-chip-rose cursor-help">{{ t('wrk_intake_off_auto') }}</span>
               <span v-if="workerBoundElsewhere(w)" :title="t('wk_bound_desc')" class="hb-chip hb-chip-amber cursor-help">{{ t('wk_bound_badge') }}</span>
@@ -3055,10 +3056,6 @@ Core UI Architecture:
                 <button type="button" role="switch" :aria-checked="Boolean(getWorkerWinDraft(w).skip_tray_prompt)" @click="getWorkerWinDraft(w).skip_tray_prompt = !getWorkerWinDraft(w).skip_tray_prompt" class="flex items-center gap-2 cursor-pointer">
                   <div :class="getWorkerWinDraft(w).skip_tray_prompt ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="getWorkerWinDraft(w).skip_tray_prompt ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
                   <span class="font-semibold text-slate-200">{{ t('wrk_win_chk_noprompt') }}</span>
-                </button>
-                <button type="button" role="switch" :aria-checked="Boolean(getWorkerWinDraft(w).show_log)" @click="getWorkerWinDraft(w).show_log = !getWorkerWinDraft(w).show_log" class="flex items-center gap-2 cursor-pointer">
-                  <div :class="getWorkerWinDraft(w).show_log ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="getWorkerWinDraft(w).show_log ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
-                  <span class="font-semibold text-slate-200">{{ t('wrk_win_chk_log') }}</span>
                 </button>
               </div>
 
@@ -3681,18 +3678,7 @@ Core UI Architecture:
               <hb-help k="set_deint_help" class="text-[11px]"></hb-help>
             </div>
 
-            <!-- skenů najednou -->
-            <div class="flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
-              <div>
-                <div class="text-sm font-bold text-slate-100">{{ t('prep_parallel_lbl') }}</div>
-                <div class="text-xs text-slate-400 mt-0.5">{{ t('prep_parallel_tip') }}</div>
-              </div>
-              <select name="set_prep_parallel" :aria-label="t('prep_parallel_lbl')" :value="state.settings.prep_scan_parallel || 1" @change="prepSetParallel($event.target.value)" class="hb-field font-bold w-24" data-set-prep-parallel>
-                <option :value="1">1</option><option :value="2">2</option>
-              </select>
-            </div>
-
-            <!-- kde skenovat (servisní úlohy, 2.16.0-dev.6) -->
+            <!-- kde skenovat (servisní úlohy, 2.16.0-dev.6; podle odhadu 2.16.0-dev.19) -->
             <div class="flex flex-col sm:flex-row sm:items-center gap-2 justify-between" data-set-prep-where>
               <div>
                 <div class="text-sm font-bold text-slate-100">{{ t('set_prep_where_title') }}</div>
@@ -3700,8 +3686,20 @@ Core UI Architecture:
               </div>
               <select name="set_prep_where" :aria-label="t('set_prep_where_title')" :value="state.settings.prep_scan_where || 'auto'" @change="setPrepSetting('prep_scan_where', $event.target.value)" class="hb-field font-bold sm:w-72" data-set-prep-where-sel>
                 <option value="auto">{{ t('set_prep_where_auto') }}</option>
-                <option value="manager">{{ t('set_prep_where_manager') }}</option>
+                <option value="fallback">{{ t('set_prep_where_fallback') }}</option>
                 <option value="workers">{{ t('set_prep_where_workers') }}</option>
+                <option value="manager">{{ t('set_prep_where_manager') }}</option>
+              </select>
+            </div>
+
+            <!-- skenů najednou na Manageru (1 / 2 / 4, 2.16.0-dev.19) -->
+            <div class="flex flex-col sm:flex-row sm:items-center gap-2 justify-between">
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('prep_parallel_lbl') }}</div>
+                <div class="text-xs text-slate-400 mt-0.5">{{ t('prep_parallel_tip') }}</div>
+              </div>
+              <select name="set_prep_parallel" :aria-label="t('prep_parallel_lbl')" :value="state.settings.prep_scan_parallel || 2" :disabled="state.settings.prep_scan_where === 'workers'" @change="prepSetParallel($event.target.value)" class="hb-field font-bold w-24" data-set-prep-parallel>
+                <option :value="1">1</option><option :value="2">2</option><option :value="4">4</option>
               </select>
             </div>
 
@@ -5070,7 +5068,7 @@ Core UI Architecture:
             <div class="hb-well divide-y divide-slate-800"><div v-for="s in inspectModal.data.subtitle_tracks" :key="s.index" class="px-3 py-1.5 flex flex-wrap justify-between gap-2 font-mono"><span class="break-words">#{{ s.track }} {{ s.name }}</span><span class="text-purple-300 shrink-0">{{ s.forced ? '[FORCED]' : '' }} {{ s.default ? '[DEFAULT]' : '' }}</span></div></div>
           </div>
         </template>
-        <div v-if="j.error_code" class="text-rose-300 font-semibold">{{ translateError(j) }}</div>
+        <div v-if="j.error_code" :class="jobErrInfo(j) ? 'text-slate-400' : 'text-rose-300 font-semibold'">{{ translateError(j) }}</div>
         <div class="hb-well p-3 space-y-1.5" data-inspect-paths>
           <div v-for="pp in [[t('modal_source'), j.source_path, t('copy_lbl_source')], [t('modal_dest'), j.dest_path, t('copy_lbl_dest')]]" :key="pp[0]" class="flex items-start gap-2">
             <span class="text-slate-400 shrink-0 w-16">{{ pp[0] }}</span><span class="text-slate-200 break-all font-mono flex-1 min-w-0">{{ pp[1] }}</span>

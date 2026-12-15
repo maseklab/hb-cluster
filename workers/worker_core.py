@@ -4237,6 +4237,71 @@ def load_persisted_held_jobs(local_temp_dir: str) -> dict:
     return held
 
 
+def finished_output_ids(local_temp_dir: str) -> list:
+    """Úlohy, jejichž hotový film leží v Temp workeru a zbývá ho jen uložit do Outputs (záznam held_job_meta.json
+    a soubor). Jen čte – na rozdíl od load_persisted_held_jobs nic nemaže."""
+    out = []
+    try:
+        names = os.listdir(local_temp_dir) if local_temp_dir else []
+    except OSError:
+        return out
+    for item in names:
+        if not item.startswith("job_"):
+            continue
+        try:
+            with open(os.path.join(local_temp_dir, item, HELD_META_FILENAME), "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if data.get("w_dest") and os.path.isfile(data["w_dest"]):
+                out.append(int(data.get("job_id") or item.split("_")[1]))
+        except Exception:
+            continue
+    return sorted(out)
+
+
+# ------------------------------------------------------------------------------
+# Odhlášení workeru od Manageru (2.16.0-dev.19)
+# ------------------------------------------------------------------------------
+LEAVE_REASONS = ("quit", "shutdown", "logoff", "sleep", "stop", "uninstall")
+
+
+def report_leaving(manager_url: str, worker_name: str, reason: str, local_temp_dir: str = "", log_lines=None,
+                   budget_s: float = 3.0) -> bool:
+    """Řekne Manageru, že worker končí nebo počítač usíná (reason z LEAVE_REASONS). Manager rozdělané převody hned vrátí
+    do fronty a pokus se nepočítá; hotové filmy, které se jen nestihly uložit, zůstanou tomuto workeru. Vypínání Windows
+    i zastavení kontejneru čeká jen pár vteřin, proto má požadavek pevný limit; když neprojde, platí vypršení na
+    Manageru jako dřív. True = Manager odhlášení přijal."""
+    if not manager_url or not worker_name:
+        return False
+    t_end = time.time() + max(0.5, float(budget_s))
+    body = {"worker_name": worker_name, "reason": reason if reason in LEAVE_REASONS else "quit", "version": CURRENT_VERSION,
+            "held": finished_output_ids(local_temp_dir), "log_lines": list(log_lines or [])}
+    while True:
+        left = t_end - time.time()
+        if left < 0.3:
+            return False
+        try:
+            r = http_request("POST", f"{str(manager_url).rstrip('/')}/api/workers/leaving", retries=1, json=body,
+                             timeout=(min(2.0, left), left))
+            if r.status_code != 503:             # 503 = Manager měl zrovna obsazenou databázi → v limitu ještě jednou
+                return r.status_code == 200
+        except Exception:
+            return False
+        time.sleep(0.2)
+
+
+SM_SHUTTINGDOWN = 0x2000
+
+
+def windows_session_ending() -> bool:
+    """Windows se právě vypíná nebo odhlašuje uživatele – převod ukončil systém, není to chyba úlohy."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetSystemMetrics(SM_SHUTTINGDOWN))
+    except Exception:
+        return False
+
+
 def flush_held_jobs_metadata(held_jobs: dict, held_lock, local_temp_dir: str):
     """Zajistí okamžité zapsání held_job_meta.json pro všechny aktuálně podržené úlohy před restartem/aktualizací."""
     try:
@@ -5985,6 +6050,11 @@ class ToolStore:
     def current_name(self):
         with self._lock:
             return self._current
+
+    def current_label(self) -> str:
+        """Název sady v aktuální složce („tools-2026.12.03“), "" = žádná."""
+        n = self.current_name()
+        return self._label(n) if n else ""
 
     def current_gen(self):
         """Generace nástrojů aktuální složky (None = neznámá / žádná složka)."""
@@ -9480,6 +9550,51 @@ def job_hw_encoder_name(payload) -> str:
         return ""
 
 
+_ENC_SHORT = (("265", "H.265"), ("hevc", "H.265"), ("264", "H.264"), ("av1", "AV1"), ("vp9", "VP9"), ("vp8", "VP8"), ("ffv1", "FFV1"),
+              ("mpeg4", "MPEG-4"), ("mpeg2", "MPEG-2"), ("theora", "Theora"))
+
+
+def encoder_short_label(enc) -> str:
+    """Kodér pro kartu převodu v okně Windows workeru: „x265_10bit“ i „H.265 10-bit (x265)“ → „H.265 10-bit“ (2.16.0-dev.19)."""
+    s = re.sub(r"[.\-\s]", "", str(enc or "").lower())
+    fam = next((v for k, v in _ENC_SHORT if k in s), "")
+    if not fam:
+        return str(enc or "").strip()[:24]
+    bits = next((b for b in ("12", "10") if b + "bit" in s), "")
+    return f"{fam} {bits}-bit" if bits else fam
+
+
+_CARD_VIDEO_EXTS = frozenset(".mkv .mp4 .m4v .mov .avi .wmv .ts .m2ts .mts .mpg .mpeg .m2v .vob .webm .flv .divx .ogm .ogv .3gp .hevc .264 .265".split())
+
+
+def job_card_info(payload, rel_source: str = "") -> dict:
+    """Údaje úlohy pro kartu v okně Windows workeru (2.16.0-dev.19): název výstupu, zdroj, titul disku (0 = soubor) a kodér.
+    rel_source = cesta zdroje v Inputs podle Manageru; u disku se ukáže jeho složka nebo obraz, ne BDMV / STREAM."""
+    it = payload[0] if isinstance(payload, list) and payload else payload
+    it = it if isinstance(it, dict) else {}
+    jn = it.get("Task") if isinstance(it.get("Task"), dict) else (it.get("Job") if isinstance(it.get("Job"), dict) else it)
+    ui = it.get("uiSettings") if isinstance(it.get("uiSettings"), dict) else {}
+    sv, dv = jn.get("Source"), jn.get("Destination")
+    src = str(rel_source or "") or str((sv.get("Path") if isinstance(sv, dict) else sv) or "") or str(ui.get("source") or "")
+    dest = str((dv.get("File") if isinstance(dv, dict) else dv) or "") or str(ui.get("destination") or "")
+    parts = [x for x in src.replace("\\", "/").split("/") if x]
+    disc = False
+    for i, x in enumerate(parts):
+        if x.lower() in ("bdmv", "video_ts"):
+            parts, disc = parts[:i], True
+            break
+    name = parts[-1] if parts else ""
+    ext = os.path.splitext(name)[1].lower()
+    disc = disc or ext not in _CARD_VIDEO_EXTS          # složka disku nebo .iso; tečka v názvu složky („Sliver.1993“) nevadí
+    stem = os.path.splitext(os.path.basename(dest.replace("\\", "/")))[0] or (name if disc and ext != ".iso" else os.path.splitext(name)[0])
+    vid = jn.get("Video") if isinstance(jn.get("Video"), dict) else {}
+    enc = jn.get("VideoEncoder") or vid.get("Encoder") or ui.get("VideoEncoder")
+    if isinstance(enc, dict):
+        enc = enc.get("ShortName") or enc.get("DisplayName") or enc.get("Name")
+    return {"title": stem, "src": name, "titul": job_title_number(jn) if disc and name else 0,
+            "enc": encoder_short_label(enc) if enc else "", "enc_id": job_hw_encoder_name(payload) or str(enc or "").lower()}
+
+
 # Knihovny ovladače NVIDIA pro HandBrakeCLI na Linuxu (2.15.0-dev.11). NVIDIA Container Toolkit je dává do kontejneru
 # tam, kde je má počítač: na Debianu a Ubuntu do standardní složky, ve WSL 2 do /usr/lib/wsl/drivers/…, jinde třeba do
 # /usr/lib64. HandBrakeCLI ze sady nástrojů (staticx) je mimo standardní složky nenačte, i když je zná ldconfig
@@ -9962,11 +10077,12 @@ class GpuProbe:
         self._wake.set()
         return True
 
-    def request_retest(self):
-        """„Otestovat znovu“ z Manageru: test proběhne hned (po dokončení úloh na grafice), i když se nic nezměnilo."""
+    def request_retest(self, local: bool = False):
+        """„Otestovat znovu“ z Manageru (local = z okna workeru): test proběhne hned (po dokončení úloh na grafice), i když
+        se nic nezměnilo."""
         with self._lock:
             self._force = True
-        self.log_fn(T('w_gpu_probe_retest_requested'))
+        self.log_fn(T('w_gpu_probe_retest_window' if local else 'w_gpu_probe_retest_requested'))
         self._wake.set()
 
     def _loop(self):
@@ -12178,8 +12294,66 @@ def svc_frames(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, 
     return res
 
 
+SVC_MAX_SLOTS = 4                  # servisních úloh najednou (měření 15. 12. 2026: čtyři skeny trvají skoro jako jeden)
+SVC_THREADS_PER_SLOT = 4           # slabší počítač: jedna úloha na každá 4 vlákna, která smějí používat převody
+SVC_RAM_PER_SLOT_GB = 1.0          # … a jen když na ni zbývá paměť (sken 4K zdroje potřebuje stovky MB)
+
+
+def free_ram_gb():
+    """Volná paměť počítače v GB (v kontejneru s limitem paměti podle limitu); None = nejde zjistit."""
+    if os.name == "nt":
+        class _Mem(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+                (n, ctypes.c_ulonglong) for n in ("total", "avail", "tpf", "apf", "tv", "av", "ave")]
+        try:
+            m = _Mem()
+            m.dwLength = ctypes.sizeof(_Mem)
+            return m.avail / 1024 ** 3 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
+        except Exception:
+            return None
+
+    def _num_file(path):
+        try:
+            with open(path, "r", encoding="ascii") as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):                       # „max“ = bez limitu
+            return None
+    free = None
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as f:
+            free = next(int(ln.split()[1]) * 1024 for ln in f if ln.startswith("MemAvailable:"))
+    except (OSError, ValueError, StopIteration):
+        pass
+    for lim, cur, stat, key in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat", "inactive_file"),
+                                ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+                                 "/sys/fs/cgroup/memory/memory.stat", "total_inactive_file")):
+        mx, used = _num_file(lim), _num_file(cur)
+        if mx is None or used is None or mx > 1 << 60:
+            continue
+        try:                                                # mezipaměť souborů jádro při nedostatku uvolní
+            with open(stat, "r", encoding="ascii") as f:
+                used -= next((int(ln.split()[1]) for ln in f if ln.startswith(key + " ")), 0)
+        except (OSError, ValueError):
+            pass
+        left = max(0, mx - max(0, used))
+        free = left if free is None else min(free, left)
+        break
+    return None if free is None else free / 1024 ** 3
+
+
+def svc_slots(cpus=None, running: int = 0, free_gb=None) -> int:
+    """Kolik servisních úloh smí worker dělat najednou (2.16.0-dev.19): podle vláken, která mají převody k dispozici
+    (režim výkonu), a volné paměti; aspoň jednu vždycky, jako dřív."""
+    threads = len(cpus) if cpus else (os.cpu_count() or 1)
+    n = max(1, min(SVC_MAX_SLOTS, threads // SVC_THREADS_PER_SLOT))
+    if free_gb is not None:
+        n = min(n, int(running) + int(max(0.0, float(free_gb)) / SVC_RAM_PER_SLOT_GB))
+    return max(1, n)
+
+
 class ServiceTaskRunner:
-    """Vlákno servisních úloh workeru – společné pro Windows i Linux worker (2.16.0-dev.6).
+    """Servisní úlohy workeru – společné pro Windows i Linux worker (2.16.0-dev.6): jedno vlákno se ptá Manageru, každá
+    úloha běží ve svém vlákně (od 2.16.0-dev.19 víc najednou, viz svc_slots).
 
     state_fn() → dict: "ok" (worker běží a není uprostřed aktualizace), "busy" (převádí / kopíruje / drží hotový film),
     "direct" (Inputs dostupné přímo, ne přes HTTP relay), "hb" (verze HandBrake), "night" (režim NIGHT mimo svůj čas),
@@ -12201,7 +12375,9 @@ class ServiceTaskRunner:
         self.on_reply_fn = on_reply_fn
         self.api_fn = api_fn or http_request
         self.running = False
-        self.current = None            # id právě běžící úlohy
+        self._lock = threading.Lock()
+        self._tasks = {}               # id běžící úlohy → {"kind", "rel", "t0", "frac"}
+        self._threads = {}             # id úlohy → vlákno
         self.help = "busy"             # volba workeru podle poslední odpovědi Manageru (pro okno Windows workeru)
         self.help_paused = False
         self.pending_help = None       # změna volby z okna workeru, dokud ji Manager nepotvrdí
@@ -12218,16 +12394,32 @@ class ServiceTaskRunner:
         self._thread = threading.Thread(target=self._loop, name="hb-service-tasks", daemon=True)
         self._thread.start()
 
+    @property
+    def current(self):
+        """Id jedné z běžících úloh (None = nic nedělá)."""
+        with self._lock:
+            return next(iter(self._tasks), None)
+
+    def active(self) -> list:
+        """Právě běžící úlohy pro okno workeru: [{"id", "kind", "rel", "sec", "frac"}]."""
+        now = time.monotonic()
+        with self._lock:
+            return [{"id": i, "kind": t["kind"], "rel": t["rel"], "sec": now - t["t0"], "frac": t["frac"]}
+                    for i, t in self._tasks.items()]
+
     def stop(self, wait_s: float = 0.0) -> bool:
-        """Zastaví vlákno. Běžící úloha se vrátí Manageru (nástroj se ukončí, složka svc_ v Temp se smaže).
+        """Zastaví vlákna. Běžící úlohy se vrátí Manageru (nástroj se ukončí, složka svc_ v Temp se smaže).
         wait_s > 0: počká na to nejvýš wait_s s – před ukončením procesu workeru (aktualizace Windows workeru:
         po os._exit by nástroj bez Job Objectu běžel dál a Temp zůstal neuklizený – AUD-2.5b, 2.16.0-dev.17).
         Vrátí True, když už žádná úloha neběží."""
         self.running = False
         self._wake.set()
-        t = self._thread
-        if wait_s > 0 and t is not None and t is not threading.current_thread():
-            t.join(wait_s)
+        t_end = time.monotonic() + max(0.0, wait_s)
+        with self._lock:
+            ths = [self._thread, *self._threads.values()]
+        for t in ths:
+            if t is not None and t is not threading.current_thread() and time.monotonic() < t_end:
+                t.join(max(0.0, t_end - time.monotonic()))
         return self.current is None
 
     def wake(self):
@@ -12236,7 +12428,8 @@ class ServiceTaskRunner:
     def _loop(self):
         poll_s = 3.0
         while self.running:
-            self._wake.wait(poll_s)
+            if self._wake.wait(poll_s):
+                time.sleep(0.2)                              # skončila úloha – hned si říct o další (víc konců = jeden dotaz)
             self._wake.clear()
             if not self.running:
                 return
@@ -12257,6 +12450,10 @@ class ServiceTaskRunner:
                   "hb": st.get("hb") or "", "night": "1" if st.get("night") else "0",
                   # náhledy jen s FFmpeg (sada nástrojů) – worker bez něj dostane jen skeny (2.16.0-dev.7)
                   "kinds": ",".join(k for k in SVC_KINDS if k != "frames" or st.get("ffmpeg_bin"))}
+        with self._lock:
+            ids = sorted(self._tasks)
+        params["slots"] = svc_slots(st.get("cpus"), len(ids), free_ram_gb())
+        params["running"] = ",".join(str(i) for i in ids)
         if self.pending_help is not None:
             params["help"] = self.pending_help
         if self.pending_help_paused is not None:
@@ -12280,14 +12477,36 @@ class ServiceTaskRunner:
         if self.pending_help_paused is not None and hp == self.pending_help_paused:
             self.pending_help_paused = None
         self.help, self.help_paused = h, hp
-        task = d.get("task")
-        if isinstance(task, dict) and task.get("id"):
-            self._run(task, st, srv)
-            return 0.2                                       # hned se zeptat na další
+        tasks = d.get("tasks") if isinstance(d.get("tasks"), list) else [d.get("task")]    # Manager ≤ 2.16.0-dev.18: jen "task"
+        for task in tasks:
+            if isinstance(task, dict) and str(task.get("id") or "").isdigit():
+                self._start_task(task, st, srv)
         try:
             return max(1.0, min(60.0, float(d.get("poll_s") or 3)))
         except (TypeError, ValueError):
             return 3.0
+
+    def _start_task(self, task: dict, st: dict, srv: str):
+        """Úloha ve vlastním vlákně; zapíše se hned, aby ji další dotaz už uvedl mezi běžícími."""
+        tid = int(task["id"])
+        with self._lock:
+            if tid in self._tasks:
+                return
+            self._tasks[tid] = {"kind": str(task.get("kind") or ""), "rel": str(task.get("rel") or ""),
+                                "t0": time.monotonic(), "frac": 0.0}
+
+        def _go():
+            try:
+                self._run(task, st, srv)
+            finally:
+                with self._lock:
+                    self._tasks.pop(tid, None)
+                    self._threads.pop(tid, None)
+                self._wake.set()
+        th = threading.Thread(target=_go, name=f"svc-task-{tid}", daemon=True)
+        with self._lock:
+            self._threads[tid] = th
+        th.start()
 
     def _post(self, srv, path, payload, timeout=10):
         try:
@@ -12317,7 +12536,6 @@ class ServiceTaskRunner:
         wdir = os.path.join(self.temp_dir_fn(), dname)
         with _svc_live_lock:
             _svc_live_dirs.add(dname)
-        self.current = tid
         frac = [0.0]
         cancel = [False]
         yielded = [False]
@@ -12351,6 +12569,9 @@ class ServiceTaskRunner:
 
         def _on_frac(v):
             frac[0] = v
+            with self._lock:
+                if tid in self._tasks:
+                    self._tasks[tid]["frac"] = v
 
         hb_thr = threading.Thread(target=_heartbeat, name="svc-heartbeat", daemon=True)
         hb_thr.start()
@@ -12386,7 +12607,6 @@ class ServiceTaskRunner:
             self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "error": str(e)[:200]})
         finally:
             hb_stop.set()
-            self.current = None
             if self.tools_release_fn is not None:
                 try:
                     self.tools_release_fn(tkey)

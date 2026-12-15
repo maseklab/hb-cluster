@@ -781,6 +781,15 @@ class PingData(BaseModel):
     storage_ok: Optional[bool] = None   # workery ho posílají odedávna, Manager si ho pamatuje od 2.15
 
 
+class LeavingData(BaseModel):
+    """Odhlášení workeru (2.16.0-dev.19): počítač se vypíná nebo usíná, worker se ukončuje, kontejner se zastavuje."""
+    worker_name: str
+    reason: str = "quit"                       # mc.LEAVE_REASONS
+    version: Optional[str] = None
+    held: Optional[List[int]] = None           # úlohy s hotovým filmem na disku workeru (nahraje ho, až se vrátí)
+    log_lines: Optional[List[str]] = None
+
+
 class HandshakeRequest(BaseModel):
     worker_name: str
     phase: str = "init"
@@ -880,7 +889,6 @@ class V2WorkerWindowsSettingsRequest(BaseModel):
     tray_minimize: Optional[bool] = True
     sleep_prevention_mode: Optional[str] = None   # None = ponechat (starší webové UI)
     skip_tray_prompt: Optional[bool] = None
-    show_log: Optional[bool] = None
     wake_check: Optional[bool] = None
     force_task_repair: Optional[bool] = False   # C+: vynutit vytvoření / opravu / odebrání naplánované úlohy ve Windows
 
@@ -1132,6 +1140,7 @@ def inputs_sample_files(in_root: str, max_files: int = 12, max_dirs: int = 30, m
 @fastapi_app.post("/api/workers/handshake")
 def worker_storage_handshake(req: HandshakeRequest, request: Request):
     _guard_worker_name(request, req.worker_name)
+    mc.clear_worker_left(req.worker_name)          # start workeru nebo probuzení počítače: odhlášení už neplatí
     in_root = mc.get_manager_inputs_dir()
     out_root = mc.get_manager_outputs_dir()
     w_safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", req.worker_name)
@@ -1228,7 +1237,7 @@ def get_cluster_stats():
         c_1080 = len(act_list) - c_4k
         tot_act = len(act_list)
     now_t = time.time()
-    on_cnt = sum(1 for _, t in mc.active_workers.items() if now_t - t <= 45)
+    on_cnt = sum(1 for n in list(mc.active_workers) if now_t - mc.worker_seen_ts(n) <= 45)
     return {
         "online_workers": on_cnt,
         "running_jobs": run_cnt,
@@ -1587,6 +1596,70 @@ def worker_ping(data: PingData, request: Request):
         "smb_password": "" if is_lin_w else mc.AppState.smb_password,
         "pending_windows_settings": None if is_lin_w else mc.get_pending_worker_windows_settings(data.worker_name),
     }
+
+
+@fastapi_app.post("/api/workers/leaving")
+def worker_leaving(data: LeavingData, request: Request):
+    """Worker se odhlašuje (2.16.0-dev.19): vypnutí nebo uspání počítače, odhlášení z Windows, ukončení programu,
+    zastavení kontejneru, odinstalace. Jeho převody jdou hned na začátek fronty a pokus se nepočítá (dřív čekaly 5 minut
+    na vypršení a po třetím vypnutí počítače skončily chybou). Hotový film, který worker jen nestihl uložit, zůstává
+    jeho – nahraje ho, až se vrátí. Starší workery se neodhlašují – platí pro ně vypršení jako dřív."""
+    _guard_worker_name(request, data.worker_name)
+    w = str(data.worker_name or "").strip()
+    if not w or w.lower() == "unknown":
+        raise HTTPException(status_code=400, detail="worker_name")
+    reason = data.reason if data.reason in mc.LEAVE_REASONS else "quit"
+    mc.active_workers[w] = time.time()
+    if data.version:
+        mc.worker_versions[w] = data.version
+    if data.log_lines:
+        mc.append_worker_logs(w, data.log_lines)
+    mc.note_worker_left(w, reason)                 # od teď ten worker žádnou úlohu nedostane
+    svc.worker_left(w)
+    held = {int(x) for x in (data.held or [])}
+    back, kept = [], []
+    # Zámek přidělení: úloha, kterou si worker v téže chvíli bere, se buď stihne vrátit tady, nebo se mu už nepřidělí.
+    # Na odpověď worker čeká jen pár vteřin, proto se zámek nečeká donekonečna.
+    locked = job_assignment_lock.acquire(timeout=1.5)
+    try:
+        with db_scope(commit=True, immediate=True) as db:
+            rows = (
+                db.query(models.Job)
+                .options(defer(models.Job.hb_json_payload))
+                .filter(models.Job.worker_name == w, models.Job.status.in_(mc.COMPUTE_ACTIVE_STATUSES))
+                .all()
+            )
+            # nejdřív nejpozději přidělené: každá další jde na začátek fronty, takže první zůstane ta nejrozdělanější
+            rows.sort(key=lambda j: mc.job_assigned_time.get(j.id, 0.0), reverse=True)
+            for j in rows:
+                if j.id in held:
+                    mc.release_output_upload_slot(j.id)
+                    j.status = "WAITING_DISK"
+                    j.progress = 100.0
+                    j.fps_current = 0.0
+                    j.speed_mbps = 0.0
+                    setattr(j, "is_paused", False)
+                    setattr(j, "disk_hold_reason", mc.T("api_worker_left_held_reason", w))
+                    mc.record_disk_hold_entered(j.id)
+                    mc.job_heartbeats[j.id] = time.time()
+                    kept.append((j.id, j.original_filename))
+                    continue
+                mc.note_left_job(j.id, w, bool(getattr(j, "is_paused", False)))
+                mc.reset_job_for_requeue(j, priority=mc.next_top_priority(db), clear_errors=True)
+                j.error_code = mc.ERR_WORKER_LEFT
+                j.error_detail = f"{reason}|{w}"
+                back.append((j.id, j.original_filename))
+                db.flush()
+    finally:
+        if locked:
+            job_assignment_lock.release()
+    msg = mc.T("api_worker_left_" + reason, w)
+    if back:
+        msg += " " + mc.T("api_worker_left_jobs", mc.job_names_for_log(back[::-1]))
+    if kept:
+        msg += " " + mc.T("api_worker_left_held", mc.job_names_for_log(kept))
+    mc.append_manager_log(msg)
+    return {"ok": True, "returned": [i for i, _ in back], "held": [i for i, _ in kept]}
 
 
 @fastapi_app.get("/api/workers/{worker_name}/config")
@@ -2022,6 +2095,7 @@ def api_v2_prep_add(data: PrepAddData):
 
 @fastapi_app.get("/api/v2/prep/sources")
 def api_v2_prep_sources(since: int = 0):
+    svc.note_web()                               # otevřená Příprava: workery se ptají na skeny častěji (2.16.0-dev.19)
     res = prep.list_sources(since)
     try:
         res["drafts"] = je.drafts_by_source()
@@ -2903,7 +2977,19 @@ def _claim_waiting_job(db, job_id: int) -> bool:
         models.Job.id == job_id,
         models.Job.status == "WAITING"
     ).update({models.Job.status: "IN_PROGRESS"}, synchronize_session=False)
+    if claimed == 1:
+        mc.forget_left_job(job_id)
     return claimed == 1
+
+
+def _resume_left_job(job, worker_name: str, lj: dict):
+    """Worker po probuzení počítače pokračuje v úloze, kterou mu Manager při uspání vrátil do fronty (2.16.0-dev.19)."""
+    if job.error_code in mc.JOB_INFO_CODES:
+        job.error_code = None
+        job.error_detail = None
+    if lj:
+        setattr(job, "is_paused", bool(lj.get("paused")))
+        mc.append_manager_log(mc.T("api_worker_back_continues", worker_name, job.id, job.original_filename))
 
 
 @fastapi_app.get("/api/jobs/next")
@@ -2984,6 +3070,10 @@ def _get_next_job_locked(
         mc.AppState.ui_lang = ui_lang_override
         mc.save_manager_config()
 
+    if mc.worker_left_info(worker_name):
+        # dotaz odeslaný těsně před odhlášením workeru (2.16.0-dev.19): nic nepřidělit ani nepřevzít
+        return {"job_id": None, "ui_lang": mc.AppState.ui_lang}
+
     need_write = _poll_needs_write(worker_name, running, held,
                                    (power_mode_override, custom_cores_override, is_enabled_override))
     try:
@@ -3002,9 +3092,11 @@ def _get_next_job_locked(
                         if rj and rj.status in mc.ACTIVE_JOB_STATUSES and rj.worker_name == worker_name:
                             mc.job_heartbeats[r_id] = now_t
                         elif rj and rj.status == "WAITING" and (rj.worker_name is None or rj.worker_name == worker_name):
+                            lj = mc.left_job(rj.id, worker_name)
                             if _claim_waiting_job(db, rj.id):
                                 rj.status = "IN_PROGRESS"
                                 rj.worker_name = worker_name
+                                _resume_left_job(rj, worker_name, lj)
                                 mc.job_heartbeats[r_id] = now_t
 
                     rep_held_pre = set()
@@ -3248,7 +3340,7 @@ def _get_next_job_locked(
                 chosen.progress = 0.0
                 chosen.worker_name = worker_name
                 chosen.worker_version = version
-                if (chosen.attempt_count or 0) == 0:
+                if (chosen.attempt_count or 0) == 0 or chosen.error_code in mc.JOB_INFO_CODES:
                     chosen.error_code = None
                     chosen.error_detail = None
                 setattr(chosen, "disk_hold_reason", "")
@@ -3365,7 +3457,7 @@ class SvcProgressData(BaseModel):
 @fastapi_app.get("/api/jobs/svc/next")
 def api_svc_next(request: Request, worker_name: str = "", version: str = "", proto: int = 0, busy: str = "0",
                  direct: str = "0", hb: str = "", night: str = "0", kinds: str = "", help: Optional[str] = None,
-                 help_paused: Optional[str] = None):
+                 help_paused: Optional[str] = None, slots: Optional[int] = None, running: Optional[str] = None):
     w = _svc_worker(request, worker_name)
     if not w:
         raise HTTPException(status_code=400, detail="worker_name")
@@ -3392,8 +3484,11 @@ def api_svc_next(request: Request, worker_name: str = "", version: str = "", pro
         mc.logger.error(f"Service task poll failed ({w}): {e}")
         raise HTTPException(status_code=503, detail="database_busy")
     mc.active_workers[w] = time.time()
+    if mc.worker_left_info(w):
+        return {"task": None, "help": help_mode, "help_paused": help_p, "poll_s": svc.POLL_S, "proto": svc.PROTO}
     return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night),
-                    [k for k in str(kinds or "").split(",") if k][:10], help_mode, help_p, enabled)
+                    [k for k in str(kinds or "").split(",") if k][:10], help_mode, help_p, enabled,
+                    slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
 
 
 @fastapi_app.post("/api/jobs/svc/{tid}/progress")
@@ -3468,7 +3563,7 @@ def _hdr_worker_name(request) -> str:
 
 
 def _owner_gone(owner: str) -> bool:
-    return (time.time() - mc.active_workers.get(owner or "", 0)) > OWNER_GONE_S
+    return (time.time() - mc.worker_seen_ts(owner)) > OWNER_GONE_S
 
 
 def _contender_wins(job, c_rank: int, c_progress: float = 0.0, c_eta: int = 0):
@@ -3581,10 +3676,16 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 # Pozastavenou úlohu uživatel schválně pozastavil – update_progress ji nikdy samovolně neoživuje.
                 return {"success": True, "status": "PAUSED", "is_paused": True, **base_r}
 
+            left_j = mc.left_job(job_id, data.worker_name) if valid_w else {}
+            if left_j and mc.worker_left_info(data.worker_name):
+                # hlášení, které doběhlo až po odhlášení workeru (2.16.0-dev.19): úloha už čeká ve frontě na jiný worker
+                return {"success": True, "status": "WAITING", "is_paused": False, **base_r}
+
             if job.status == "WAITING" and valid_w and (job.worker_name is None or job.worker_name == data.worker_name):
                 if _claim_waiting_job(db, job.id):
                     job.status = "IN_PROGRESS"
                     job.worker_name = data.worker_name
+                    _resume_left_job(job, data.worker_name, left_j)
                 else:
                     db.refresh(job)
 
@@ -3666,6 +3767,9 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
 @fastapi_app.post("/api/jobs/{job_id}/request_upload")
 def job_request_upload_slot(job_id: int, req: UploadSlotRequest, request: Request):
     _guard_worker_name(request, req.worker_name)
+    if mc.worker_left_info(req.worker_name):
+        # worker mezitím končí (2.16.0-dev.19): hotový film si nechá a nahraje ho, až se vrátí
+        return {"allowed": False, "reason": mc.T("api_worker_left_held_reason", req.worker_name)}
     mc.active_workers[req.worker_name] = time.time()
     slot_reserved = False
     try:
@@ -3692,6 +3796,9 @@ def job_request_upload_slot(job_id: int, req: UploadSlotRequest, request: Reques
             # i úloha ve stavu ERROR / WAITING (worker po výpadku vypadl z fronty) se hotovým převodem „oživí“
             if job.status in ("WAITING", "ERROR"):
                 mc.append_manager_log(mc.T("api_job_finished_back", job_id, req.worker_name))
+                mc.forget_left_job(job_id)
+                if job.error_code in mc.JOB_INFO_CODES:
+                    job.error_code = job.error_detail = None
             setattr(job, "is_paused", False)
             job.worker_name = req.worker_name
             if req.out_size_bytes > 0:
@@ -3793,6 +3900,15 @@ def _update_job_phase(job_id: int, new_status: str, reset_transfer: bool = False
             )
             if job and w_name and job.worker_name and job.worker_name != w_name:
                 return {"success": False, "status": "REVOKED"}      # fázi mění jen worker, který úlohu má
+            lj = mc.left_job(job_id, w_name) if job and w_name else {}
+            if lj and job.status == "WAITING" and not mc.worker_left_info(w_name) and _claim_waiting_job(db, job_id):
+                job.worker_name = w_name                            # probuzený počítač pokračuje (např. rovnou kopírováním)
+                job.status = "IN_PROGRESS"
+                _resume_left_job(job, w_name, lj)
+            if job and (mc.worker_left_info(w_name) or (job.status == "WAITING" and mc.is_left_job(job_id))):
+                # hlášení, které doběhlo až po odhlášení workeru (2.16.0-dev.19): úloha už je ve frontě (nebo čeká hotový
+                # film na jeho návrat) a fáze končícího převodu na tom nic nemění
+                return {"success": False, "status": "LEFT"}
             if job and job.status not in ["CANCELLED", "COMPLETED", "ERROR"]:
                 mc.job_heartbeats[job_id] = time.time()
                 job.status = new_status
@@ -3983,6 +4099,11 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                     f"Ignoring stale error report for job #{job_id} from '{caller_w}' (owned by '{job.worker_name}', status={job.status})."
                 )
                 return {"success": False, "ignored": "not_owner"}
+
+            if job.status == "WAITING" and not job.worker_name and mc.left_job(job_id, caller_w):
+                # worker se odhlásil a Manager mu úlohu vrátil do fronty; chyba patří převodu, který ukončilo vypnutí
+                # nebo uspání počítače – pokus se nepočítá (2.16.0-dev.19)
+                return {"success": False, "ignored": "worker_left"}
 
             mc.release_output_upload_slot(job_id)
             setattr(job, "is_paused", False)
@@ -4268,7 +4389,7 @@ def api_v2_get_state(request: Request):
         all_names = sorted(set(list(pol_map.keys()) + list(mc.active_workers.keys())))
         # Odhad času převodu pro každou čekající úlohu a každý online worker, který ji smí převést (2.14)
         eta_online = {n for n in all_names
-                      if (now_t - (mc.active_workers.get(n) or 0)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
+                      if (now_t - mc.worker_seen_ts(n)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
         try:
             mc.annotate_queue_eta(sorted_q, q_ser, pol_map, eta_online)
         except Exception as e:
@@ -4278,7 +4399,8 @@ def api_v2_get_state(request: Request):
         svc_hb = prep.hb_version_nowait()
         for w_name in all_names:
             l_seen = mc.active_workers.get(w_name, 0)
-            on_flag = (now_t - l_seen) <= 45 if l_seen else False
+            w_left = mc.worker_left_info(w_name)           # odhlášený worker (vypnutý počítač, ukončený program)
+            on_flag = (now_t - l_seen) <= 45 if (l_seen and not w_left) else False
             pol = pol_map.get(w_name)
             # 2.15.0-dev.21: offline worker bez živého hlášení (po restartu Manageru) = poslední známé údaje z databáze;
             # worker, o kterém Manager nic neví, má neznámý systém (is_windows None) – dřív se ukazoval jako Windows
@@ -4299,6 +4421,7 @@ def api_v2_get_state(request: Request):
                 "gpu": mc.worker_gpu_summary(w_name, t_data),
                 "is_online": on_flag,
                 "last_seen_ts": int(l_seen) if l_seen else 0,
+                "left": {"reason": w_left["reason"], "ts": int(w_left["ts"])} if w_left else None,
                 "is_enabled": pol.is_enabled if pol else True,
                 "cooldown_left_s": mc.worker_cooldown_left(w_name),
                 "cooldown_reason": (mc.worker_cooldown.get(w_name) or {}).get("reason", ""),
@@ -4447,7 +4570,7 @@ def api_v2_encoders():
     now_t = time.time()
     workers = {}
     for w_name in sorted(set(list(mc.active_workers.keys()) + list(mc.worker_telemetry.keys()))):
-        seen = mc.active_workers.get(w_name, 0)
+        seen = mc.worker_seen_ts(w_name)
         workers[w_name] = {
             "online": bool(seen) and (now_t - seen) <= 45,
             "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
@@ -5222,6 +5345,7 @@ def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = Fals
         db.flush()
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
+        svc.forget_worker(worker_name)
         mc.save_manager_config(db)
     out = {"ok": True, "revoked": 0}
     if revoke:

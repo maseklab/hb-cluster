@@ -34,7 +34,7 @@ Every worker creates its own random key on first start (`worker_identity.json`) 
 Each Manager has a random ID (`/data/manager_identity.json`) and sends it with every response. A worker remembers the ID on its first connection (`manager_binding.json` next to `worker_identity.json`) and from then on **accepts nothing from a Manager with a different ID** – no jobs, settings or updates. This protects against a fake Manager (for example a forged answer to *Find*) and against a mistyped address. The address itself may change (new IP, domain) – only the ID matters.
 
 - Such a worker shows **Other Manager – accepting nothing** in its window and appears on the **Workers** tab of the other Manager under *Bound to another Manager*.
-- To re-bind (e.g. after reinstalling the Manager with an empty `/data`): in the Windows worker open **Options → Bind to this Manager** (with confirmation); for a Linux worker delete `/data/manager_binding.json`, or start it once with `HB_MANAGER_REBIND=1` and then remove the variable.
+- To re-bind (e.g. after reinstalling the Manager with an empty `/data`): in the Windows worker window click **Bind to this Manager** (with confirmation); for a Linux worker delete `/data/manager_binding.json`, or start it once with `HB_MANAGER_REBIND=1` and then remove the variable.
 - Keep the Manager's `/data` in your backups – with it the ID survives reinstalls and updates.
 
 ## Protection against other websites

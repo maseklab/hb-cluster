@@ -1,39 +1,47 @@
 # ==============================================================================
-# HB CLUSTER - SERVISNÍ ÚLOHY (service_tasks.py, 2.16.0-dev.6, náhledy 2.16.0-dev.7)
+# HB CLUSTER - SERVISNÍ ÚLOHY (service_tasks.py, 2.16.0-dev.6, náhledy 2.16.0-dev.7, rozdělování skenů 2.16.0-dev.19)
 # ==============================================================================
 """
-Servisní úlohy = krátké práce pro záložku Nové úlohy, které místo Manageru udělá worker:
+Servisní úlohy = krátké práce pro záložku Příprava, které místo Manageru udělá worker:
   - "scan"     – HandBrakeCLI --scan celého zdroje nebo jednoho titulu (soubor, DVD, ISO),
   - "bd_title" – titul Blu-ray s ověřením playlistu (při nesouladu worker sám přečísluje a naskenuje správný titul),
   - "frames"   – náhledy (2.16.0-dev.7, prep_frames.py): JPEG z vybraných míst titulu (worker_core.svc_frames).
-Manager čte strukturu disků sám (prep.py); sken (dekódování obrazu) dá workeru, a když úlohu do ~30 s nikdo
-nepřevezme, udělá ji sám stejně jako dřív (prep.run_hb_scan). Náhled převezme Manager už po 10 s (uživatel na něj
-čeká v seznamu titulů nebo v editoru) – a hned, když žádný worker, který náhledy umí, není.
+Manager čte strukturu disků sám (prep.py); sken (dekódování obrazu) dá workeru nebo ho udělá sám.
 
-Pravidla (zadání 2.16.0, oddíl 5; rozhodnutí autora 9. 12. 2026):
-- Nastavení → Nové úlohy „Kde skenovat a dělat náhledy“ (AppState.prep_scan_where): auto (výchozí – volný worker,
-  jinak Manager) / manager (jako dřív) / workers (Manager nikdy; zdroj čeká na volný worker).
+Kdo sken udělá (2.16.0-dev.19): ten, kdo ho podle odhadu dokončí nejdřív – počítají se volná místa i skeny, které už
+běží (_plan_locked). Worker zvládne víc skenů najednou (počet posílá s dotazem: nejvýš 4, slabší počítač méně) i během
+převodu; worker, který nepřevádí, má při podobném čase přednost. Manager se přidá, jen když tím sken skončí dřív
+(větší dávka, pomalý nebo žádný worker). Odhad vychází z času posledních skenů (stroj × druh zdroje × převádí /
+nepřevádí, _learn_locked), do té doby z výchozích časů BASE_S.
+
+Pravidla:
+- Nastavení → Příprava „Kde skenovat“ (AppState.prep_scan_where): auto (výchozí – workery i Manager podle odhadu) /
+  fallback (workery; Manager, až když úlohu 30 s nikdo nevezme nebo žádný worker není) / workers (Manager nikdy, zdroj
+  čeká na worker) / manager (jen Manager). „Skenů najednou na Manageru“ (prep_scan_parallel) 1 / 2 / 4.
+- Náhled převezme Manager po 10 s (uživatel na něj čeká) – a hned, když žádný worker, který náhledy umí, není.
 - Worker: verze ≥ 2.16.0-dev.6 a protokol 1 – starší worker se na servisní úlohy neptá, takže je nikdy nedostane;
   worker posílá druhy úloh, které umí (dev.6 jen sken), a náhledy navíc chtějí verzi ≥ 2.16.0-dev.7 (KIND_MIN_VERSION);
   volba workeru „Pomáhat s přípravou úloh“ (WorkerPolicy.svc_help): busy = i během převodu (výchozí), idle = jen když
   nepřevádí, off = ne; přímý přístup ke zdrojům (ne přes HTTP relay); u skenu stejná verze HandBrake jako Manager (jiná
-  verze může dát jiná čísla stop) – náhledy dělá FFmpeg, ty verzi HandBrake nehlídají; nejvýš jedna servisní úloha
-  najednou. Omezení rozlišení workeru se na ně nevztahuje.
+  verze může dát jiná čísla stop) – náhledy dělá FFmpeg, ty verzi HandBrake nehlídají. Worker ≤ 2.16.0-dev.18 dělá
+  jednu servisní úlohu po druhé. Omezení rozlišení workeru se na ně nevztahuje.
 - Pozastavený worker (vypnutý příjem úloh, pozastavený cluster, režim NIGHT mimo 22–6) jen s volbou
   „I při pozastavení“ (WorkerPolicy.svc_paused, výchozí vypnuto).
 - Pořadí: zdroj otevřený v detailu (posledních 20 s), pak zaškrtnuté tituly, pak zbytek dávky; jinak podle pořadí.
-  Volný worker má přednost před převádějícím (převádějící úlohu nedostane, když se před chvílí ptal volný).
-- Worker hlásí průběh nejvýš po 5 s; po 20 s bez hlášení se úloha vrátí a ten worker ji už nedostane.
+- Worker hlásí průběh nejvýš po 5 s; po 20 s bez hlášení se úloha vrátí a ten worker ji už nedostane. Odhlášený worker
+  (vypnutý počítač, ukončený program – worker_left) ji vrátí hned.
 - Převody se nikdy nepřeruší ani nepozastaví: servisní úloha jen krátce dostane přednost (worker ji spouští s vyšší
   prioritou než převody); s volbou „jen když nepřevádí“ ji worker vrátí, jakmile začne převádět.
 
-Modul nesahá na databázi ani na soubory – volby workeru mu předává main.py, výsledky zpracuje prep.py.
-Zámek _cv: pod ním se nevolá nic zvenku (should_stop, on_status, on_frac, local_fn) – prep volá capacity() a available()
+Modul nesahá na databázi ani na soubory – volby workeru mu předává main.py, výsledky i naučené časy ukládá prep.py.
+Zámek _cv: pod ním se nevolá nic zvenku (should_stop, on_status, on_frac, local_fn) – prep volá places() a available()
 se svým zámkem, opačné pořadí by vedlo k zablokování.
 """
 import itertools
+import statistics
 import threading
 import time
+from collections import deque
 
 import manager_core as mc
 
@@ -42,30 +50,53 @@ MIN_VERSION = "2.16.0-dev.6"
 KINDS = ("scan", "bd_title", "frames")
 HB_KINDS = ("scan", "bd_title")                     # potřebují stejnou verzi HandBrake jako Manager
 KIND_MIN_VERSION = {"frames": "2.16.0-dev.7"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
-WHERE_MODES = ("auto", "manager", "workers")
+WHERE_MODES = ("auto", "fallback", "workers", "manager")
 HELP_MODES = ("busy", "idle", "off")
-TAKE_S = 30.0                   # úlohu nikdo nevzal → Manager (jen „auto“)
+LOCAL = ""                      # Manager v plánu a v naučených časech
+LOCAL_SLOTS = (1, 2, 4)         # „Skenů najednou na Manageru“
+MAX_SLOTS = 8                   # pojistka: víc úloh najednou worker nedostane, ať pošle cokoli
+TAKE_S = 30.0                   # úlohu nikdo nevzal → Manager (jen „fallback“)
 TAKE_S_KIND = {"frames": 10.0}  # náhled: uživatel čeká – Manager ho převezme dřív
 WAIT_MAX_KIND = {"frames": 180.0}   # „Jen workery“ a žádný worker náhled nevezme → po 3 min chyba (sken čeká dál)
 LEASE_S = 20.0                  # worker 20 s nehlásí průběh → úloha se vrátí
+LOST_S = 3.0                    # worker úlohu ve svém seznamu nemá (odpověď se k němu nedostala) → vrátit už po 3 s
 POLL_FRESH_S = 15.0             # worker, který se ptal naposledy před víc než 15 s, se nepočítá
-FREE_FIRST_S = 6.0              # převádějící worker ustoupí volnému, který se ptal před méně než 6 s
 VIEW_S = 20.0                   # zdroj otevřený v detailu má přednost (web se ptá na detail co 2–5 s)
 POLL_S = 3                      # doporučený interval dotazu workeru
+POLL_HOT_S = 1                  # … když je co dělat nebo má někdo otevřenou záložku Příprava (2.16.0-dev.19)
 POLL_IDLE_S = 15                # worker nic nedostane ani nedostane (volba vypnutá / Jen Manager)
-MAX_TRIES = 3                   # kolikrát úloha přejde na jiný worker, než ji udělá Manager (auto) / skončí chybou
+HOT_S = 20.0                    # jak dlouho po posledním dotazu webu na Přípravu se workery ptají častěji
+MAX_TRIES = 3                   # kolikrát úloha přejde na jiný worker, než ji udělá Manager / skončí chybou
 NOACC_LIMIT = 2                 # worker 2× po sobě nedosáhl na zdroj v Inputs → servisní úlohy na chvíli nedostane
 NOACC_BLOCK_S = 600.0           # (2.16.0-dev.14, P31) – 10 min; karta workeru řekne proč, do logu jedna věta
+
+# Odhad délky skenu v sekundách, dokud ho neupřesní provoz (měření 15. 12. 2026: worker během převodu; Manager = NAS).
+BASE_S = {"bd": 2.6, "uhd": 7.0, "dvd": 2.2, "f_hd": 2.6, "f_4k": 5.6, "frames": 3.0}
+BASE_OTHER_S = 3.0
+LOCAL_FACTOR = 2.0              # Manager bývá NAS – sken na něm trvá asi dvakrát déle
+BUSY_FACTOR = 1.25              # převádějící worker proti témuž, když nepřevádí (jen když neznáme oba časy)
+SLOW_PER_SCAN = 0.14            # každý další souběžný sken na stejném stroji ho zpomalí asi o 14 %
+BUSY_PENALTY_S = 1.5            # o kolik musí být převádějící worker rychlejší než volný, aby sken dostal
+LOCAL_PENALTY_S = 2.0           # … a Manager proti workerům (jeden sken má udělat worker, ne NAS)
+TIMES_KEEP = 15                 # kolik posledních časů se pamatuje (medián)
+TIMES_MAX_KEYS = 400
+PLAN_TASKS = 64                 # kolik čekajících úloh plán rozděluje (dál by to na přidělení nic nezměnilo)
 
 _cv = threading.Condition()
 _seq = itertools.count(1)
 _tasks = {}                     # id → úloha (dict)
 _polls = {}                     # worker → poslední dotaz (viz poll)
-_running = {}                   # worker → id úlohy, kterou právě dělá
+_running = {}                   # worker → množina id úloh, které právě dělá
+_local_run = {}                 # id úlohy, kterou dělá Manager → {"t0", "cls", "k"}
 _viewed = {}                    # id zdroje → čas posledního otevření detailu
 _noacc = {}                     # worker → počet „nemám přístup ke zdroji“ po sobě
 _blocked = {}                   # worker → čas (monotonic), do kdy servisní úlohy nedostane
 _counts = {"worker": 0, "local": 0, "returned": 0}
+_times = {}                     # (stroj, druh zdroje, převádí) → poslední časy jednoho skenu v s (deque)
+_web_ts = [-1e9]                # kdy se web naposledy ptal na záložku Příprava
+_rev = [0]                      # zvýší se při každé změně úloh (platnost uloženého plánu)
+_plan_cache = [None, 0.0, {}]
+times_rev = [0]                 # zvýší se při každém naučeném čase (prep.py podle něj ukládá)
 
 
 # ------------------------------------------------------------------------------ nastavení a pomocné funkce
@@ -97,6 +128,25 @@ def note_view(sid):
         if len(_viewed) > 200:
             for k, _ in sorted(_viewed.items(), key=lambda kv: kv[1])[:100]:
                 _viewed.pop(k, None)
+
+
+def note_web():
+    """Někdo má otevřenou záložku Příprava – workery se chvíli ptají častěji, aby nové zdroje nečekaly na dotaz."""
+    _web_ts[0] = time.monotonic()
+
+
+def local_slots() -> int:
+    """Skenů najednou na Manageru (Nastavení → Příprava)."""
+    try:
+        v = int(getattr(mc.AppState, "prep_scan_parallel", 2) or 2)
+    except (TypeError, ValueError):
+        v = 2
+    return v if v in LOCAL_SLOTS else 2
+
+
+def _changed_locked():
+    _rev[0] += 1
+    _cv.notify_all()
 
 
 def _prio(t, now) -> int:
@@ -148,23 +198,151 @@ def _worker_ok(name: str, info: dict, now: float, hb: str = None, kind: str = No
     return True
 
 
-def _free_worker_waiting(now: float, hb: str, exclude=(), kind: str = None) -> bool:
-    """Ptal se před chvílí volný worker (nepřevádí, nic nedělá), který může úlohu vzít?"""
-    for n, info in _polls.items():
-        if n in exclude or n in _running:
-            continue
-        if now - info["ts"] <= FREE_FIRST_S and not info.get("busy") and _worker_ok(n, info, now, hb, kind):
-            return True
-    return False
+# ------------------------------------------------------------------------------ odhad a plán (2.16.0-dev.19)
+def slow(k) -> float:
+    """Kolikrát déle trvá jeden sken, když jich na stejném stroji běží k najednou."""
+    return 1.0 + SLOW_PER_SCAN * max(0.0, float(k) - 1.0)
 
 
-def capacity(hb: str) -> int:
-    """Kolik skenů navíc teď můžou vzít workery (volné místo pro servisní úlohu) – prep podle toho pouští víc skenů."""
-    if where() == "manager" or not hb:
-        return 0
+def _learn_locked(name: str, cls: str, busy: bool, wall: float, k: float):
+    """Zapamatuje čas skenu (přepočtený na jeden sken samotný)."""
+    if not cls or wall <= 0:
+        return
+    key = (name, cls, bool(busy))
+    dq = _times.pop(key, None) or deque(maxlen=TIMES_KEEP)
+    dq.append(round(max(0.05, wall / slow(k)), 2))
+    _times[key] = dq                               # naposledy použitý klíč na konci (nejstarší se zahodí první)
+    while len(_times) > TIMES_MAX_KEYS:
+        _times.pop(next(iter(_times)))
+    times_rev[0] += 1
+
+
+def _estimate_locked(name: str, cls: str, busy: bool) -> float:
+    """Jak dlouho bude stroji trvat jeden sken tohoto druhu: medián posledních, jinak odvozený z jeho jiných skenů,
+    jinak výchozí čas."""
+    own = _times.get((name, cls, bool(busy)))
+    if own:
+        return statistics.median(own)
+    base = BASE_S.get(cls, BASE_OTHER_S) * (LOCAL_FACTOR if name == LOCAL else 1.0)
+    other = _times.get((name, cls, not busy))
+    if other:
+        m = statistics.median(other)
+        return m * BUSY_FACTOR if busy else m / BUSY_FACTOR
+    ratios = [statistics.median(v) / (BASE_S[c] * (LOCAL_FACTOR if name == LOCAL else 1.0))
+              for (n, c, _b), v in _times.items() if n == name and c in BASE_S and c != "frames" and v]
+    if ratios and cls != "frames":
+        return base * min(5.0, max(0.2, statistics.median(ratios)))
+    return base
+
+
+def export_times() -> list:
+    with _cv:
+        return [[n, c, bool(b), list(v)] for (n, c, b), v in _times.items()]
+
+
+def import_times(rows):
+    """Naučené časy z minulého běhu (prep.py je drží v /data/prep/scan_times.json)."""
+    with _cv:
+        for r in rows or []:
+            try:
+                n, c, b, v = r
+                vals = [float(x) for x in v if 0 < float(x) < 3600][-TIMES_KEEP:]
+            except (TypeError, ValueError):
+                continue
+            if vals and isinstance(n, str) and isinstance(c, str):
+                _times.setdefault((n[:80], c[:20], bool(b)), deque(vals, maxlen=TIMES_KEEP))
+
+
+def _run_end_locked(name, t, now, k, est) -> float:
+    """Kdy rozdělaný sken nejspíš skončí: podle hlášeného průběhu, jinak podle odhadu."""
+    el = max(0.0, now - t["run_since"])
+    if t["frac"] >= 0.2 and el > 1.0:
+        return now + el * (1.0 - t["frac"]) / t["frac"]
+    return max(now + 0.3, t["run_since"] + est(name, t["cls"], t["busy"]) * slow(k))
+
+
+def _fits(name: str, info: dict, t: dict) -> bool:
+    """Smí tenhle worker tuhle úlohu (vyloučený, verze HandBrake u skenu, druh úlohy)?"""
+    return name not in t["excluded"] and (not t["hb"] or info.get("hb") == t["hb"]) and kind_ok(t["kind"], info)
+
+
+def _local_fits_locked(t: dict, now: float, mode: str) -> bool:
+    """Smí sken udělat Manager? (náhledy se sem neplánují – Manager je převezme po 10 s, viz run)"""
+    if t["kind"] not in HB_KINDS or mode == "workers":
+        return False
+    if mode in ("manager", "auto"):
+        return True
+    return now - t["since"] > TAKE_S or t["tries"] >= MAX_TRIES or \
+        not any(_worker_ok(n, i, now) and _fits(n, i, t) for n, i in _polls.items())
+
+
+def _plan_locked(now: float, polling: str = None) -> dict:
+    """Rozdělí čekající úlohy: každá (v pořadí důležitosti) připadne tomu, kdo ji podle odhadu dokončí nejdřív.
+    Vrací {id úlohy: (worker nebo LOCAL, kdy může začít)}. polling = worker, který se právě ptá (je tu hned)."""
+    if polling is None and _plan_cache[0] == _rev[0] and abs(now - _plan_cache[1]) < 0.2:
+        return _plan_cache[2]
+    mode = where()
+    wait = [t for t in _tasks.values() if t["state"] == "wait"]
+    out = {}
+    if wait:
+        wait.sort(key=lambda t: (_prio(t, now), t["created"], t["id"]))
+        memo = {}
+
+        def est(name, cls, busy):
+            k_ = (name, cls, bool(busy))
+            if k_ not in memo:
+                memo[k_] = _estimate_locked(name, cls, busy)
+            return memo[k_]
+        parts = []                                          # [jméno, info, kdy se uvolní která místa, přirážka]
+        if mode != "manager":
+            for n, info in _polls.items():
+                if not _worker_ok(n, info, now):
+                    continue
+                run_ = [_tasks[i] for i in _running.get(n, ()) if i in _tasks]
+                if n == polling:
+                    here = now
+                else:
+                    due = info["ts"] + info["poll_s"]       # kdy se má ozvat; když už měl, nejspíš přijde až později
+                    here = due if due > now else now + (now - due) + 0.2
+                ends = [_run_end_locked(n, t, now, len(run_), est) + 0.2 for t in run_]
+                parts.append([n, info, [here] * max(0, info["slots"] - len(run_)) + ends,
+                              BUSY_PENALTY_S if info.get("busy") else 0.0])
+        n_loc = len(_local_run)
+        loc_ends = [max(now + 0.3, r["t0"] + est(LOCAL, r["cls"], False) * slow(n_loc)) for r in _local_run.values()]
+        local = [LOCAL, {}, [now] * max(0, local_slots() - n_loc) + loc_ends, LOCAL_PENALTY_S if parts else 0.0]
+        for t in wait[:PLAN_TASKS]:
+            best = None
+            cands = [x for x in parts if x[2] and _fits(x[0], x[1], t)]
+            if local[2] and _local_fits_locked(t, now, mode):
+                cands.append(local)
+            for x in cands:
+                start = min(x[2])
+                together = sum(1 for e in x[2] if e > start + 1e-6) + 1
+                if x[0] != LOCAL:                           # místa, která teď čekají prázdná, sken nezpomalí
+                    together = min(together, x[1]["slots"])
+                end = start + est(x[0], t["cls"], bool(x[1].get("busy"))) * slow(together)
+                if best is None or end + x[3] < best[0]:
+                    best = (end + x[3], x, start, end)
+            if best is None:
+                continue
+            _c, x, start, end = best
+            x[2].remove(start)
+            x[2].append(end + (0.0 if x[0] == LOCAL else 0.2))
+            out[t["id"]] = (x[0], start)
+    if polling is None:
+        _plan_cache[0], _plan_cache[1], _plan_cache[2] = _rev[0], now, out
+    return out
+
+
+def places(hb: str) -> int:
+    """Kolik skenů najednou teď dokážou udělat workery a Manager – prep podle toho pouští skeny do fronty."""
+    mode = where()
+    if mode == "manager" or not hb:
+        return local_slots()
     now = time.monotonic()
     with _cv:
-        return sum(1 for n, info in _polls.items() if n not in _running and _worker_ok(n, info, now, hb, "scan"))
+        n = sum(i["slots"] for w, i in _polls.items() if _worker_ok(w, i, now, hb, "scan"))
+    return n if mode == "workers" else n + local_slots()
 
 
 def available(hb: str, exclude=(), kind: str = None) -> bool:
@@ -177,14 +355,15 @@ def available(hb: str, exclude=(), kind: str = None) -> bool:
 def worker_view(name: str, hb: str = "") -> dict:
     """Stav servisních úloh pro kartu workeru: ok = teď může pomáhat, why = proč ne (none = neptá se – starší verze
     nebo neběží, off, relay, hb = jiná verze HandBrake, paused, busy = převádí a smí jen když nepřevádí),
-    task = id právě běžící úlohy."""
+    task = id jedné z právě běžících úloh, n = kolik jich dělá."""
     now = time.monotonic()
     with _cv:
         info = _polls.get(name)
-        run_id = _running.get(name, 0)
+        ids = sorted(_running.get(name) or ())
+        run_id = ids[0] if ids else 0
         run_kind = (_tasks.get(run_id) or {}).get("kind", "") if run_id else ""
     if not info or now - info["ts"] > POLL_FRESH_S:
-        return {"ok": False, "why": "none", "task": 0, "kind": ""}
+        return {"ok": False, "why": "none", "task": 0, "kind": "", "n": 0}
     why = ""
     if not info.get("ver_ok") or info.get("proto") != PROTO:
         why = "none"
@@ -201,8 +380,8 @@ def worker_view(name: str, hb: str = "") -> dict:
     elif hb and info.get("hb") != hb:
         # jiná verze HandBrake: sken ne, náhledy (FFmpeg) ano – když je worker umí (2.16.0-dev.7)
         return {"ok": kind_ok("frames", info), "why": "hb_frames" if kind_ok("frames", info) else "hb",
-                "task": run_id, "kind": run_kind}
-    return {"ok": not why, "why": why, "task": run_id, "kind": run_kind}
+                "task": run_id, "kind": run_kind, "n": len(ids)}
+    return {"ok": not why, "why": why, "task": run_id, "kind": run_kind, "n": len(ids)}
 
 
 def status() -> dict:
@@ -211,17 +390,18 @@ def status() -> dict:
     with _cv:
         return {"where": where(), "waiting": sum(1 for t in _tasks.values() if t["state"] == "wait"),
                 "waiting_kinds": sorted({t["kind"] for t in _tasks.values() if t["state"] == "wait"}),
-                "running": {w: tid for w, tid in _running.items()},
+                "running": {w: sorted(ids) for w, ids in _running.items() if ids}, "local": len(_local_run),
                 "workers": sorted(n for n, i in _polls.items() if _worker_ok(n, i, now)),
                 "counts": dict(_counts)}
 
 
 # ------------------------------------------------------------------------------ strana Manageru (prep.py)
 def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_stop=None, on_status=None,
-        on_frac=None, local_fn=None):
+        on_frac=None, local_fn=None, cls: str = ""):
     """Udělá servisní úlohu na workeru, nebo zavolá local_fn() (Manager). Blokuje, dokud není výsledek.
     Vrací výsledek workeru (dict, klíč "by" = jméno workeru) nebo výsledek local_fn(); při zastavení {"cancelled": True}.
-    on_status(stav, worker) – "wait" (čeká na worker), "worker" (dělá worker), "local" (dělá Manager)."""
+    on_status(stav, worker) – "queue" (čeká na volné místo), "wait" (žádný vhodný worker tu není, čeká se na něj),
+    "worker" (dělá worker), "local" (dělá Manager). cls = druh zdroje pro odhad času (BASE_S)."""
     def _status(st, w=None):
         if on_status:
             try:
@@ -229,31 +409,45 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
             except Exception:
                 pass
 
-    def _local():
+    def _local(tid=None):
         _status("local")
+        t0 = time.monotonic()
         with _cv:
             _counts["local"] += 1
-        return local_fn() if local_fn else {"cancelled": True}
+        res_ = None
+        try:
+            res_ = local_fn() if local_fn else {"cancelled": True}
+            return res_
+        finally:
+            with _cv:
+                k_end = len(_local_run)
+                lr = _local_run.pop(tid, None)
+                if lr is not None:
+                    if _result_counts(res_):
+                        _learn_locked(LOCAL, cls, False, time.monotonic() - t0, (lr["k"] + k_end) / 2.0)
+                    _changed_locked()
 
     if kind not in KINDS:
         return _local()
-    mode = where()
-    need_hb = kind in HB_KINDS
-    hb = (hb or "") if need_hb else ""          # náhledy: verze HandBrake nerozhoduje (dělá je FFmpeg)
+    scan = kind in HB_KINDS
+    hb = (hb or "") if scan else ""             # náhledy: verze HandBrake nerozhoduje (dělá je FFmpeg)
     take_s = TAKE_S_KIND.get(kind, TAKE_S)
     wait_max = WAIT_MAX_KIND.get(kind)
-    # Manager hned: „Jen Manager“, neznámá verze HandBrake u skenu, nebo (Automaticky) žádný worker, který úlohu umí
-    if mode == "manager" or (need_hb and not hb) or (mode == "auto" and not available(hb, kind=kind)):
+    if scan and not hb:                         # Manager verzi HandBrake nezná (nástroj chybí) – chybu ukáže jeho sken
+        return _local()
+    # Náhled: Manager hned s „Jen Manager“ nebo když žádný worker, který náhledy umí, není
+    if not scan and (where() == "manager" or (where() != "workers" and not available(hb, kind=kind))):
         return _local()
     now = time.monotonic()
     with _cv:
         tid = next(_seq)
-        t = {"id": tid, "kind": kind, "sid": int(sid), "rel": str(rel or ""), "args": dict(args or {}),
-             "prio": int(prio), "hb": hb, "state": "wait", "worker": None, "since": now, "seen": now,
-             "excluded": set(), "result": None, "frac": 0.0, "tries": 0, "created": now}
+        t = {"id": tid, "kind": kind, "cls": str(cls or ("frames" if not scan else "")), "sid": int(sid), "rel": str(rel or ""),
+             "args": dict(args or {}), "prio": int(prio), "hb": hb, "state": "wait", "worker": None, "since": now,
+             "seen": now, "run_since": now, "busy": False, "k": 1, "excluded": set(), "result": None, "frac": 0.0,
+             "tries": 0, "created": now}
         _tasks[tid] = t
-        _cv.notify_all()
-    _status("wait")
+        _changed_locked()
+    first = True
     try:
         while True:
             go_local = False
@@ -261,8 +455,9 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
             w_now = None
             frac = None
             lost_msg = ""
-            # zastavení zjistit mimo zámek: should_stop bere zámek fronty Nových úloh (prep), který drží vlákno skenu,
-            # když se ptá na volné workery (capacity) – pod zámkem by se zablokovaly navzájem
+            none_fits = False
+            # zastavení zjistit mimo zámek: should_stop bere zámek fronty Přípravy (prep), který drží vlákno skenu,
+            # když se ptá na volná místa (places) – pod zámkem by se zablokovaly navzájem
             stop_now = False
             if should_stop is not None:
                 try:
@@ -270,8 +465,9 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
                 except Exception:
                     stop_now = False
             with _cv:
-                if t["state"] != "done" and not stop_now:
+                if t["state"] != "done" and not stop_now and not first:
                     _cv.wait(1.0)
+                first = False
                 now = time.monotonic()
                 if t["state"] == "done":
                     res = t["result"]
@@ -285,23 +481,28 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
                     _counts["returned"] += 1
                 mode = where()
                 if t["state"] == "wait":
-                    if mode == "manager":
+                    none_fits = not any(_worker_ok(n, i, now) and _fits(n, i, t) for n, i in _polls.items())
+                    if scan:
+                        who, start = _plan_locked(now).get(tid, (None, 0.0))
+                        go_local = who == LOCAL and start <= now + 0.05 and len(_local_run) < local_slots()
+                    elif mode == "manager" or (mode != "workers" and (
+                            now - t["since"] > take_s or t["tries"] >= MAX_TRIES or none_fits)):
                         go_local = True
-                    elif mode == "auto" and (now - t["since"] > take_s or t["tries"] >= MAX_TRIES or
-                                             not available(hb, exclude=t["excluded"], kind=kind)):
-                        go_local = True
-                    elif mode == "workers" and (t["tries"] >= MAX_TRIES or
-                                                (wait_max is not None and now - t["created"] > wait_max)):
+                    if not go_local and mode == "workers" and (
+                            t["tries"] >= MAX_TRIES or (wait_max is not None and now - t["created"] > wait_max)):
                         failed = True
                     if go_local or failed:
                         _tasks.pop(tid, None)
+                        if go_local and scan:
+                            _local_run[tid] = {"t0": now, "cls": t["cls"], "k": len(_local_run) + 1}
+                        _changed_locked()
                 elif t["state"] == "run":
                     w_now = t["worker"]
                     frac = t["frac"]
             if lost_msg:
                 mc.append_manager_log(lost_msg)
             if go_local:
-                return _local()
+                return _local(tid)
             if failed:
                 _status("local")
                 return {"ok": False, "titles": [], "rc": -1, "err": "svc_failed", "ms": 0, "cancelled": False}
@@ -313,7 +514,7 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
                     except Exception:
                         pass
             else:
-                _status("wait")
+                _status("wait" if none_fits and mode == "workers" else "queue")
         with _cv:
             _counts["worker"] += 1
         return res
@@ -321,7 +522,14 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
         with _cv:
             if _tasks.get(tid) is t and t["state"] in ("done", "wait"):
                 _tasks.pop(tid, None)
-            _cv.notify_all()
+            _changed_locked()
+
+
+def _result_counts(data) -> bool:
+    """Počítá se čas tohoto skenu do odhadu? Jen povedený sken bez přečíslování titulů (to trvá několikrát déle)."""
+    if not isinstance(data, dict) or data.get("cancelled") or data.get("numbering") or data.get("renumbered"):
+        return False
+    return bool(data.get("titles") or data.get("title") or data.get("tj") or data.get("frames"))
 
 
 def _label(t) -> str:
@@ -336,77 +544,120 @@ def _cancel_locked(t):
         t["seen"] = time.monotonic()
     else:
         _tasks.pop(t["id"], None)
-    _cv.notify_all()
+    _changed_locked()
+
+
+def _drop_running(worker, tid):
+    """Worker úlohu už nedělá (pod zámkem)."""
+    ids = _running.get(worker)
+    if ids is not None:
+        ids.discard(tid)
+        if not ids:
+            _running.pop(worker, None)
 
 
 def _requeue_locked(t, worker, exclude: bool = True):
     if worker:
         if exclude:
             t["excluded"].add(worker)
-        if _running.get(worker) == t["id"]:
-            _running.pop(worker, None)
+        _drop_running(worker, t["id"])
     t["state"] = "wait"
     t["worker"] = None
     t["since"] = time.monotonic()
     t["tries"] += 1
     t["frac"] = 0.0
-    _cv.notify_all()
+    _changed_locked()
 
 
 def _gc_locked(now):
     """Zrušené úlohy, které si worker nevyzvedl, a úlohy bez čekajícího vlákna (pojistka)."""
     for tid, t in list(_tasks.items()):
         if t["state"] == "cancel" and now - t["seen"] > LEASE_S:
-            if t["worker"] and _running.get(t["worker"]) == tid:
-                _running.pop(t["worker"], None)
+            if t["worker"]:
+                _drop_running(t["worker"], tid)
             _tasks.pop(tid, None)
-    for w, tid in list(_running.items()):
-        if tid not in _tasks:
-            _running.pop(w, None)
+    for w, ids in list(_running.items()):
+        for tid in [i for i in ids if i not in _tasks]:
+            _drop_running(w, tid)
+
+
+def worker_left(worker: str):
+    """Worker se odhlásil (vypnutý počítač, ukončený program): jeho úlohy hned vrátit, do dalšího dotazu tu není."""
+    with _cv:
+        _polls.pop(worker, None)
+        for tid in list(_running.get(worker) or ()):
+            t = _tasks.get(tid)
+            if t is not None and t["state"] == "run":
+                _requeue_locked(t, worker, exclude=False)
+                t["tries"] -= 1                     # vypnutý počítač není chyba úlohy
+            else:
+                _tasks.pop(tid, None)
+        _running.pop(worker, None)
+        _changed_locked()
+
+
+def forget_worker(worker: str):
+    """Smazaný worker: i jeho naučené časy skenů."""
+    worker_left(worker)
+    with _cv:
+        for k in [k for k in _times if k[0] == worker]:
+            _times.pop(k, None)
+        times_rev[0] += 1
 
 
 # ------------------------------------------------------------------------------ strana workeru (main.py)
 def poll(worker: str, version: str, proto: int, busy: bool, direct: bool, hb: str, night: bool, kinds,
-         help_mode: str, help_paused: bool, enabled: bool) -> dict:
-    """Dotaz workeru. help_mode / help_paused / enabled = jeho volby z databáze (main.py). Vrací úlohu nebo None."""
+         help_mode: str, help_paused: bool, enabled: bool, slots=None, running=None) -> dict:
+    """Dotaz workeru. help_mode / help_paused / enabled = jeho volby z databáze (main.py), slots = kolik úloh zvládne
+    najednou, running = id úloh, které právě dělá (oboje posílá worker od 2.16.0-dev.19; starší dělá jednu po druhé).
+    Vrací úlohy, které má začít ("tasks"; starší worker čte jen první – "task")."""
     now = time.monotonic()
     help_mode = sanitize_help(help_mode)
     kinds = {k for k in (kinds or ()) if k in KINDS}
+    try:
+        n_slots = max(1, min(MAX_SLOTS, int(slots))) if slots is not None else 1
+    except (TypeError, ValueError):
+        n_slots = 1
+    idle = where() == "manager" or help_mode == "off"
     info = {"ts": now, "ver_ok": version_ok(version), "version": str(version or "")[:40], "proto": int(proto or 0),
             "busy": bool(busy),
             "direct": bool(direct), "hb": str(hb or ""), "help": help_mode, "help_paused": bool(help_paused),
             "paused": bool((not enabled) or night or getattr(mc.AppState, "maintenance_mode", False)),
-            "kinds": kinds}
-    out = {"task": None, "help": help_mode, "help_paused": bool(help_paused), "poll_s": POLL_S, "proto": PROTO}
-    if where() == "manager" or help_mode == "off":
-        out["poll_s"] = POLL_IDLE_S
+            "kinds": kinds, "slots": n_slots, "poll_s": POLL_S}
+    out = {"task": None, "tasks": [], "help": help_mode, "help_paused": bool(help_paused), "poll_s": POLL_S, "proto": PROTO}
     with _cv:
+        if idle:
+            info["poll_s"] = POLL_IDLE_S
+        elif _tasks or now - _web_ts[0] <= HOT_S:
+            info["poll_s"] = POLL_HOT_S                 # je co skenovat, nebo se na Přípravu někdo dívá
+        out["poll_s"] = info["poll_s"]
         _polls[worker] = info
         _gc_locked(now)
-        if worker in _running or not _worker_ok(worker, info, now):
+        if running is not None:
+            # úloha, o které worker neví (odpověď s ní se k němu nedostala), jde hned zpět – ne až po LEASE_S
+            for tid in [i for i in (_running.get(worker) or ()) if i not in running]:
+                t = _tasks.get(tid)
+                if t is not None and t["state"] == "run" and now - t["run_since"] > LOST_S:
+                    _requeue_locked(t, worker, exclude=False)
+        free = n_slots - len(_running.get(worker) or ())
+        if free <= 0 or not _worker_ok(worker, info, now):
             return out
-        best = None
-        for t in _tasks.values():
-            if t["state"] != "wait" or worker in t["excluded"] or t["kind"] not in kinds:
-                continue
-            if (t["hb"] and t["hb"] != info["hb"]) or not kind_ok(t["kind"], info):
-                continue
-            key = (_prio(t, now), t["created"], t["id"])
-            if best is None or key < best[0]:
-                best = (key, t)
-        if best is None:
-            return out
-        t = best[1]
-        if info["busy"] and _free_worker_waiting(now, t["hb"], exclude=t["excluded"] | {worker}, kind=t["kind"]):
-            return out                          # přednost má volný worker – ten se zeptá za chvíli
-        t["state"] = "run"
-        t["worker"] = worker
-        t["seen"] = now
-        t["frac"] = 0.0
-        _running[worker] = t["id"]
-        _cv.notify_all()
-        out["task"] = {"id": t["id"], "kind": t["kind"], "rel": t["rel"], "args": dict(t["args"]),
-                       "yield_on_busy": help_mode == "idle", "lease_s": LEASE_S}
+        plan = _plan_locked(now, polling=worker)
+        take = [tid for tid, (who, start) in plan.items() if who == worker and start <= now + 0.05][:free]
+        for tid in take:
+            t = _tasks[tid]
+            t["state"] = "run"
+            t["worker"] = worker
+            t["seen"] = t["run_since"] = now
+            t["frac"] = 0.0
+            t["busy"] = bool(busy)
+            _running.setdefault(worker, set()).add(tid)
+            t["k"] = len(_running[worker])
+            out["tasks"].append({"id": t["id"], "kind": t["kind"], "rel": t["rel"], "args": dict(t["args"]),
+                                 "yield_on_busy": help_mode == "idle", "lease_s": LEASE_S})
+        if take:
+            out["task"] = out["tasks"][0]
+            _changed_locked()
         return out
 
 
@@ -416,14 +667,12 @@ def progress(worker: str, tid: int, frac=None) -> dict:
     with _cv:
         t = _tasks.get(int(tid))
         if t is None or t["worker"] != worker:
-            if _running.get(worker) == int(tid):
-                _running.pop(worker, None)
+            _drop_running(worker, int(tid))
             return {"cancel": True}
         if t["state"] == "cancel":
             _tasks.pop(t["id"], None)
-            if _running.get(worker) == t["id"]:
-                _running.pop(worker, None)
-            _cv.notify_all()
+            _drop_running(worker, t["id"])
+            _changed_locked()
             return {"cancel": True}
         if t["state"] != "run":
             return {"cancel": True}
@@ -453,15 +702,15 @@ def result(worker: str, tid: int, ok: bool, data: dict = None, error: str = "", 
 
 def _result_locked(worker: str, tid: int, ok: bool, data, error: str, returned: bool, logs: list) -> dict:
     with _cv:
-        if _running.get(worker) == int(tid):
-            _running.pop(worker, None)
+        k_end = len(_running.get(worker) or ()) or 1
+        _drop_running(worker, int(tid))
         t = _tasks.get(int(tid))
         if t is None or t["worker"] != worker or t["state"] not in ("run", "cancel"):
-            _cv.notify_all()
+            _changed_locked()
             return {"ok": True, "accepted": False}
         if t["state"] == "cancel":
             _tasks.pop(t["id"], None)
-            _cv.notify_all()
+            _changed_locked()
             return {"ok": True, "accepted": False}
         if not ok or not isinstance(data, dict):
             err = str(error or "?")
@@ -485,11 +734,13 @@ def _result_locked(worker: str, tid: int, ok: bool, data, error: str, returned: 
             return {"ok": True, "accepted": True}
         _noacc.pop(worker, None)
         _blocked.pop(worker, None)
+        if _result_counts(data):
+            _learn_locked(worker, t["cls"], t["busy"], time.monotonic() - t["run_since"], (t["k"] + k_end) / 2.0)
         res = dict(data)
         res["by"] = worker
         t["result"] = res
         t["state"] = "done"
-        _cv.notify_all()
+        _changed_locked()
         return {"ok": True, "accepted": True}
 
 
@@ -501,5 +752,9 @@ def reset_for_tests():
         _viewed.clear()
         _noacc.clear()
         _blocked.clear()
+        _local_run.clear()
+        _times.clear()
+        _web_ts[0] = -1e9
+        _changed_locked()
         for k in _counts:
             _counts[k] = 0

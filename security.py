@@ -46,7 +46,7 @@ PUBLIC_PREFIX = ("/static/",)
 
 # Adresy, které volají workery (Windows i Linux). Krok 1 je NIKDY nezamyká.
 WORKER_PUBLIC_EXACT = {
-    "/api/workers/handshake", "/api/workers/ping", "/api/locales",
+    "/api/workers/handshake", "/api/workers/ping", "/api/workers/leaving", "/api/locales",
     "/api/v2/cluster/action", "/api/v2/jobs/action",
     "/api/v2/workers/package/windows", "/api/v2/workers/download_windows_package", "/api/worker/download_windows_zip",
 }
@@ -82,7 +82,7 @@ def worker_guard_kind(path: str):
     parts = p.strip("/").split("/")
     if len(parts) == 5 and parts[:3] == ["api", "v2", "workers"] and parts[4] == "policy":
         return "shared"
-    if p in ("/api/workers/handshake", "/api/workers/ping"):
+    if p in ("/api/workers/handshake", "/api/workers/ping", "/api/workers/leaving"):
         return "worker"
     if len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "config":
         return "worker"

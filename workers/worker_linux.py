@@ -667,17 +667,55 @@ def api_request(method, url, **kwargs):
 
 def handle_sigterm(*args):
     # Signal handler nesmí brát zámky ani dělat HTTP/disk I/O (hrozil deadlock při přerušení hlavního vlákna).
-    global is_running
+    global is_running, _shutdown_ts
     is_running = False
+    _shutdown_ts = _shutdown_ts or time.time()
     _shutdown_event.set()
 
 
+_shutdown_ts = 0.0
+_shutdown_lock = threading.Lock()
+_shutdown_begun = False
+
+
 def perform_graceful_shutdown():
-    """Čisté ukončení z hlavního vlákna po SIGTERM/SIGINT: zabije podprocesy, počká na úklid .tmp a odešle logy."""
+    """Čisté ukončení po SIGTERM/SIGINT – jen jednou; druhé volání počká, až první doběhne."""
+    global _shutdown_begun
+    with _shutdown_lock:
+        if not _shutdown_begun:
+            _shutdown_begun = True
+            _graceful_shutdown()
+
+
+def shutdown_guard():
+    """Docker dává kontejneru na ukončení 10 s, hlavní vlákno ale může zrovna desítky sekund čekat na odpověď Manageru
+    (přetížený nebo zamrzlý NAS). Když se do sekundy po SIGTERM nedostane ke slovu, ukončí worker tohle vlákno – ať se
+    worker stihne odhlásit a uklidit po sobě (2.16.0-dev.19)."""
+    _shutdown_event.wait()
+    t_end = time.time() + 1.0
+    while time.time() < t_end and not _shutdown_begun:
+        time.sleep(0.05)
+    if not _shutdown_begun:
+        perform_graceful_shutdown()
+        sys.stdout.flush()
+        os._exit(0)
+
+
+def _graceful_shutdown():
+    """Odhlásí worker u Manageru, zabije podprocesy, počká na úklid .tmp a odešle zbylé řádky logu."""
     try:
         log(wc.T('w_received_sigterm_sigint_signal'))
     except Exception:
         pass
+    t_dead = (_shutdown_ts or time.time()) + 8.0         # Docker čeká 10 s od signálu, pak proces zabije
+    answers = True
+    if not _updating_or_restarting:
+        # 2.16.0-dev.19: rozdělané převody jdou hned zpět do fronty (bez čekání na vypršení a bez započtení pokusu).
+        # Vlastní aktualizace se nehlásí – worker při ní nic nepřevádí a hned se vrátí.
+        lines = log_buffer.drain(50) if log_buffer else []
+        answers = wc.report_leaving(MANAGER_URL, WORKER_NAME, "stop", LOCAL_TEMP_DIR, lines, budget_s=2.5)
+        if not answers and log_buffer:
+            log_buffer.requeue(lines)
     if svc_runner is not None:
         svc_runner.stop()                    # běžící servisní sken se ukončí (Manager úlohu vrátí)
     with jobs_lock:
@@ -687,8 +725,8 @@ def perform_graceful_shutdown():
         if jd.get("process"):
             wc.kill_process_tree(jd["process"], wait_s=2.0)
     # Krátce vyčkat (max 5 s), aby vlákna úloh a uploadu doběhla do finally: a smazala částečné .tmp soubory
-    t_wait = time.time()
-    while time.time() - t_wait < 5.0:
+    t_wait = min(time.time() + 5.0, max(time.time() + 1.0, t_dead))
+    while time.time() < t_wait:
         with jobs_lock:
             has_act = len(active_jobs) > 0
         with held_lock:
@@ -701,7 +739,7 @@ def perform_graceful_shutdown():
     except Exception:
         pass
     try:
-        final_logs = log_buffer.drain(50) if log_buffer else []
+        final_logs = log_buffer.drain(50) if log_buffer and answers else []      # Manager, který mlčí, by konec jen zdržel
         if final_logs:
             wc.http_request(
                 "POST", f"{MANAGER_URL}/api/workers/ping",
@@ -2983,17 +3021,28 @@ def process_job_thread(
                         complete_pl["final_dest_path"] = final_d
                 log(wc.T('w_job_finished_renamed_clean', job_id))
 
+            confirmed = False
             while is_running:
                 try:
                     r = api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/complete", json=complete_pl, timeout=5)
                     if r.status_code == 200 or wc.is_own_manager_refusal(r):
+                        confirmed = True
                         break
-                    time.sleep(5)
+                    _shutdown_event.wait(5)
                 except Exception:
-                    time.sleep(5)
+                    _shutdown_event.wait(5)
+            if not confirmed and saved_meta_obj:
+                # worker končí dřív, než Manager dokončení potvrdil: záznam v Temp zůstane a potvrdí se po startu
+                keep_temp_for_disk_hold = True
 
     except InterruptedError:
-        log(wc.T('w_job_cleanly_cancelled_temp', job_id))
+        if saved_meta_obj and not is_running and w_dest and os.path.isfile(w_dest):
+            # worker končí uprostřed ukládání hotového filmu (2.16.0-dev.19): film zůstane v Temp a po dalším startu se
+            # uloží – dřív se smazal a film se převáděl znovu
+            log(wc.T('w_finished_kept_for_restart', job_id))
+            keep_temp_for_disk_hold = True
+        else:
+            log(wc.T('w_job_cleanly_cancelled_temp', job_id))
     except Exception as e:
         if not is_job_cancelled(job_id):
             if encode_completed_ok and w_dest and os.path.isfile(w_dest) and os.path.getsize(w_dest) > 256 * 1024 and "[AUDIT STOP" not in str(e) and "[STREAM AUDIT" not in str(e):
@@ -3548,6 +3597,7 @@ if __name__ == "__main__":
     t_up = threading.Thread(target=held_jobs_upload_loop, daemon=True)
     t_up.start()
     start_service_tasks()
+    threading.Thread(target=shutdown_guard, daemon=True, name="hb-shutdown").start()
     try:
         worker_loop()
     finally:

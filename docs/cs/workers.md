@@ -20,7 +20,12 @@
 
 **Z GitHub Releases** – stáhněte [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), rozbalte, spusťte `HBWorker.exe` a klepněte na **Najít** – worker najde Manager v síti (UDP 8383), nebo zadejte jeho adresu.
 
-**V okně workeru** (*⚙ Možnosti*): režim výkonu, bránění uspání (*při převodu* / *vždy* / *vypnuto* – obrazovka se může vypnout), složky a tlačítko *📂 Otevřít složku workeru*. `Uninstall_Worker.bat` worker odinstaluje.
+**Okno workeru** vypadá jako Manager v prohlížeči a má tři záložky. Příjem úloh, režim výkonu, *Pozastavit převody* a *Ukončit* jsou vždy nahoře, vytížení počítače dole.
+- **Převody** – každá úloha má kartu: film, zdroj, co worker právě dělá, rychlost a zbývající čas. Když je potřeba něco udělat (složky nejsou dostupné, worker čeká na schválení, odpovídá jiný Manager), pruh nahoře řekne co a má u sebe správné tlačítko.
+- **Nastavení** – *Připojení* (adresa Manageru, jméno workeru, složky Inputs a Outputs; ukládá se tlačítkem *Uložit a ověřit*), *Spouštění a okno*, *Výkon a spánek* (režim výkonu i s vybranými jádry, bránění uspání, buzení), *Příprava* (pomoc se skeny a náhledy) a *Program* (test grafiky, složka workeru, odinstalace). Vše kromě připojení se uloží hned.
+- **Log** – stejný log jako *Živé logy* v Manageru, s filtrem na převody a chyby.
+
+**Když počítač vypínáte nebo uspáváte a když worker ukončíte**, řekne to worker nejdřív Manageru. Jeho úlohy se hned vrátí na začátek fronty, může je převzít jiný worker a neúspěšný pokus se nepočítá; karta workeru ukáže důvod. Po probuzení počítače worker v převodu pokračuje, pokud si úlohu mezitím nikdo nevzal. Hotový film, který worker ještě nestihl uložit do Outputs, zůstane na jeho disku a uloží se po příštím spuštění. Stejně se chová Linux worker při zastavení kontejneru. Výpadek proudu nebo sítě worker ohlásit nemůže – tam Manager čeká 5 minut jako dřív.
 
 ## Linux worker (Docker)
 

@@ -20,7 +20,12 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 
 **From GitHub Releases** – download [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), extract it and run `HBWorker.exe`. The first-run wizard automatically searches for the Manager on your LAN (UDP 8383) – click **Verify** (or **Find** in the main window) to retry, or enter the Manager address manually.
 
-**In the worker window**: **⚡ Power** switches the power mode directly from the top bar; **⚙ Options** holds sleep prevention (*while encoding* / *always* / *off* – the screen can still turn off), folders, custom CPU cores and the *📂 Open worker folder* button. `Uninstall_Worker.bat` removes the worker.
+**The worker window** looks like the Manager in the browser and has three tabs. Job intake, the power mode, *Pause encodes* and *Quit* are always at the top, the load of the computer is at the bottom.
+- **Jobs** – one card per job: the film, its source, what the worker is doing right now, speed and remaining time. When something needs you (the folders are not available, the worker waits for approval, another Manager answers), a bar at the top says what and has the right button.
+- **Settings** – *Connection* (Manager address, worker name, Inputs and Outputs folders; saved with *Save and check*), *Startup and window*, *Performance and sleep* (power mode with selected cores, keeping the computer awake, waking it up), *Prepare* (help with scans and previews) and *Program* (graphics card test, worker folder, uninstall). Everything except the connection is saved right away.
+- **Log** – the same log as *Live logs* in the Manager, with a filter for encodes and errors.
+
+**When the computer shuts down, goes to sleep or you quit the worker**, the worker tells the Manager first. Its jobs go back to the top of the queue right away, another worker can take them, and no failed attempt is counted; the worker card shows the reason. After waking up the worker continues the encode if nobody has taken the job in the meantime. A finished film that the worker has not saved to Outputs yet stays on its disk and is saved after the next start. The same applies to a Linux worker when its container stops. A power cut or a lost network cannot be reported – there the Manager waits 5 minutes as before.
 
 ## Linux worker (Docker)
 

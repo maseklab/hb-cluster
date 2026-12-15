@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.18"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.19"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -453,7 +453,7 @@ class AppState:
     linux_default_inputs_dir = "/mnt/nas/inputs"
     linux_default_outputs_dir = "/mnt/nas/outputs"
     linux_default_temp_dir = "/mnt/nvme/hb_temp"
-    prep_scan_parallel = 1   # Nové úlohy (2.16): skenů HandBrake na Manageru najednou (1–2)
+    prep_scan_parallel = 2   # Příprava: skenů HandBrake na Manageru najednou (1 / 2 / 4, service_tasks.LOCAL_SLOTS)
     # Nové úlohy (2.16.0-dev.3): výchozí preset nového filmu – "auto" = podle roku a rozlišení (presety HB Clusteru),
     # "manual" = vybrat ručně, jinak klíč presetu (hbc:… / user:… / hb:…); prokládaný zdroj → filtr rovnou zapnout
     prep_default_preset = "auto"
@@ -480,7 +480,8 @@ class AppState:
     # 2.16.0-dev.15 (R4, P7): potvrzení série – {klíč seriálu: {"*" nebo číslo série: {"all": bool, "langs": [..]}}};
     # all = sérii uživatel prošel (preset série), langs = chybějící jazyk potvrzený pro celou sérii (i později načtené díly)
     prep_series_ok = {}
-    # 2.16.0-dev.6: kde skenovat (servisní úlohy – service_tasks.py): auto = volný worker, jinak Manager / manager / workers
+    # 2.16.0-dev.6: kde skenovat (servisní úlohy – service_tasks.py): auto = ten, kdo sken dokončí nejdřív (workery
+    # i Manager, 2.16.0-dev.19) / fallback = workery, Manager až když sken nikdo nevezme / workers / manager
     prep_scan_where = "auto"
     # 2.16.0-dev.6 (bod 8.36): složka filmu – bonus = jen film s bonusy (jako dev.5) / always = každý film; název složky
     # vlastní šablonou (zvlášť od šablony názvu souboru – výhledově český název z databáze filmů)
@@ -629,10 +630,15 @@ def log_user_job_action(key: str, rows):
     rows = [r for r in (rows or []) if r]
     if not rows:
         return
+    append_manager_log(T(key, len(rows), job_names_for_log(rows)))
+
+
+def job_names_for_log(rows) -> str:
+    """„#12 Film.mkv, #13 …“ – nejvýš 5 úloh a „… a N dalších“. rows = [(id, název souboru)]."""
     shown = ", ".join(f"#{jid} {name or ''}".strip() for jid, name in rows[:5])
     if len(rows) > 5:
         shown += " " + T("api_jobs_deleted_more", len(rows) - 5)
-    append_manager_log(T(key, len(rows), shown))
+    return shown
 
 
 def _format_worker_log_line_with_name(worker_name: str, raw_line: str) -> str:
@@ -1179,7 +1185,7 @@ def sanitize_prep_settings():
     AppState.prep_bonus_preset = bp
     if AppState.prep_bonus_check not in ("off", "all"):
         AppState.prep_bonus_check = "off"
-    if AppState.prep_scan_where not in ("auto", "manager", "workers"):
+    if AppState.prep_scan_where not in ("auto", "fallback", "workers", "manager"):
         AppState.prep_scan_where = "auto"
     if AppState.prep_film_folder not in ("bonus", "always"):
         AppState.prep_film_folder = "bonus"
@@ -1277,8 +1283,8 @@ def load_manager_config():
                 not re.match(r"^(auto|manual|(hbc|hb|user):.+)$", AppState.prep_default_preset or ""):
             AppState.prep_default_preset = "auto"
         AppState.prep_interlace_auto = bool(AppState.prep_interlace_auto)
-        if AppState.prep_scan_parallel not in (1, 2):
-            AppState.prep_scan_parallel = 2 if AppState.prep_scan_parallel > 2 else 1
+        if AppState.prep_scan_parallel not in (1, 2, 4):
+            AppState.prep_scan_parallel = 2
         for k in CONFIG_DICT_KEYS:
             if isinstance(cfg.get(k), dict):
                 setattr(AppState, k, cfg[k])
@@ -1794,6 +1800,21 @@ def release_output_upload_slot(job_id: int):
 # 5. STAV WORKERŮ, BINÁREK A TELEMETRIE
 # ==============================================================================
 active_workers = {}
+
+# Odhlášení workeru (2.16.0-dev.19): před vypnutím počítače, uspáním, ukončením programu nebo zastavením kontejneru pošle
+# worker důvod (POST /api/workers/leaving). Manager jeho převody hned vrátí do fronty – dřív čekaly 5 minut na vypršení
+# a počítal se jim neúspěšný pokus – a karta workeru ukáže důvod místo „Offline“. Hlášení, která po odhlášení ještě
+# doběhnou (průběh, chyba HandBrake ukončeného Windows, dotaz na další úlohu), LEAVE_LATE_S nic nemění; nový start
+# workeru i probuzení počítače (handshake) odhlášení zruší hned.
+LEAVE_REASONS = ("quit", "shutdown", "logoff", "sleep", "stop", "uninstall")
+LEAVE_LATE_S = 15.0
+ERR_WORKER_LEFT = "ERR_WORKER_LEFT"            # úloha vrácená po odhlášení workeru; error_detail = "důvod|worker"
+ERR_PAUSED_WORKER_GONE = "ERR_PAUSED_GONE"     # pozastavená úloha, jejíž worker zmizel bez odhlášení; error_detail = worker
+JOB_INFO_CODES = (ERR_WORKER_LEFT, ERR_PAUSED_WORKER_GONE)     # vrácení do fronty, které není chyba převodu
+worker_left = {}                               # worker → {"ts": čas, "reason": důvod}
+left_jobs = OrderedDict()                      # id úlohy → {"worker", "ts", "paused"} (do dalšího převzetí úlohy)
+worker_left_lock = threading.Lock()
+
 worker_versions = {}
 worker_seen_ip = {}   # adresa, ze které worker naposledy přišel (jak ji vidí Manager); jen pro zobrazení
 worker_update_now = {}   # O4: „Aktualizovat teď“ – worker_name -> čas požadavku (doručí se 1× v ping / jobs/next)
@@ -1970,7 +1991,6 @@ def _get_worker_windows_settings_effective(worker_name: str) -> dict:
         "tray_minimize": bool(eff.get("tray_minimize", eff.get("start_in_tray", True))),
         "sleep_prevention_mode": _norm_sleep_mode(eff.get("sleep_prevention_mode")),
         "skip_tray_prompt": bool(eff.get("skip_tray_prompt", False)),
-        "show_log": bool(eff.get("show_log", False)),
         "wake_check": bool(eff.get("wake_check", True)),
         "caps": dict(cur.get("caps") or {}) if isinstance(cur.get("caps"), dict) else {},   # co PC umí (šednutí voleb v UI)
         "reported": bool(cur.get("reported")),   # worker už sám poslal svůj stav (verze s těmito volbami)
@@ -2008,7 +2028,6 @@ def queue_worker_windows_settings(worker_name: str, req_data: dict) -> dict:
         "tray_minimize": bool(req_data.get("tray_minimize", True)),
         "sleep_prevention_mode": _norm_sleep_mode(req_data.get("sleep_prevention_mode"), cur_eff.get("sleep_prevention_mode") or "encoding"),
         "skip_tray_prompt": _opt_bool("skip_tray_prompt"),
-        "show_log": _opt_bool("show_log"),
         "wake_check": _opt_bool("wake_check"),
         "req_ts": now_ts,
         "updated_at": now_ts,
@@ -2067,7 +2086,6 @@ def record_worker_windows_settings_state(worker_name: str, state_dict: dict):
             "tray_minimize": bool(state_dict.get("tray_minimize", state_dict.get("start_in_tray", prev.get("tray_minimize", False)))),
             "sleep_prevention_mode": _norm_sleep_mode(state_dict.get("sleep_prevention_mode"), _norm_sleep_mode(prev.get("sleep_prevention_mode"))),
             "skip_tray_prompt": bool(state_dict.get("skip_tray_prompt", prev.get("skip_tray_prompt", False))),
-            "show_log": bool(state_dict.get("show_log", prev.get("show_log", False))),
             "wake_check": bool(state_dict.get("wake_check", prev.get("wake_check", True))),
             "caps": _clean_caps(state_dict.get("caps")) if isinstance(state_dict.get("caps"), dict) else dict(prev.get("caps") or {}),
             "reported": bool(prev.get("reported")) or ("sleep_prevention_mode" in state_dict),
@@ -2090,7 +2108,7 @@ def record_worker_windows_settings_state(worker_name: str, state_dict: dict):
                 AppState.pending_worker_windows_settings.pop(worker_name, None)
                 dirty = True
         if any(prev.get(k) != norm[k] for k in ("autostart_mode", "desktop_shortcut", "start_menu_shortcut", "tray_minimize",
-                                                 "sleep_prevention_mode", "skip_tray_prompt", "show_log", "wake_check", "reported")):
+                                                 "sleep_prevention_mode", "skip_tray_prompt", "wake_check", "reported")):
             dirty = True
         AppState.worker_windows_settings[worker_name] = norm
     if dirty:
@@ -3171,7 +3189,8 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
     excl = set(exclude or ())
     pols = {p.worker_name: p for p in db_session.query(models.WorkerPolicy).all()}
     out = []
-    for w_name, seen in list(active_workers.items()):
+    for w_name in list(active_workers):
+        seen = worker_seen_ts(w_name)
         if w_name in excl or not seen or (now - seen) > 45:
             continue
         pol = pols.get(w_name)
@@ -3642,6 +3661,11 @@ def load_worker_last_info() -> int:
     with worker_last_info_lock:
         worker_last_info.clear()
         worker_last_info.update(loaded)
+    with worker_left_lock:
+        for w_name, v in loaded.items():
+            lf = v.get("left")
+            if isinstance(lf, dict) and lf.get("reason") in LEAVE_REASONS and isinstance(lf.get("ts"), (int, float)):
+                worker_left.setdefault(w_name, {"ts": float(lf["ts"]), "reason": lf["reason"]})
     return len(loaded)
 
 
@@ -3671,6 +3695,83 @@ def worker_display_info(w_name: str) -> dict:
         return {"telemetry": last.get("telemetry") or {}, "version": worker_versions.get(w_name) or last.get("version") or "?",
                 "cached_ts": int(last.get("ts") or 0)}
     return {"telemetry": {}, "version": worker_versions.get(w_name, "?"), "cached_ts": 0}
+
+
+def worker_left_info(w_name: str) -> dict:
+    """Platné odhlášení workeru {"ts", "reason"}; prázdné, když se worker od té doby ozval (nebo se neodhlásil)."""
+    with worker_left_lock:
+        inf = worker_left.get(w_name or "")
+        if not inf:
+            return {}
+        if (active_workers.get(w_name) or 0) <= inf["ts"] + LEAVE_LATE_S:
+            return dict(inf)
+        worker_left.pop(w_name, None)
+    _store_worker_left(w_name, None)
+    return {}
+
+
+def worker_seen_ts(w_name: str) -> float:
+    """Kdy se worker naposledy ozval; 0 = nikdy, nebo se odhlásil (vypnutý počítač, ukončený program)."""
+    return 0.0 if worker_left_info(w_name) else float(active_workers.get(w_name or "") or 0)
+
+
+def note_worker_left(w_name: str, reason: str):
+    """Worker se odhlásil: od teď se bere jako offline a do LEAVE_LATE_S nedostane žádnou úlohu."""
+    inf = {"ts": time.time(), "reason": reason if reason in LEAVE_REASONS else "quit"}
+    with worker_left_lock:
+        worker_left[w_name] = inf
+    _store_worker_left(w_name, inf)
+
+
+def clear_worker_left(w_name: str):
+    """Worker se znovu hlásí (start, probuzení počítače) – odhlášení už neplatí."""
+    with worker_left_lock:
+        had = worker_left.pop(w_name or "", None)
+    if had:
+        _store_worker_left(w_name, None)
+
+
+def _store_worker_left(w_name: str, inf):
+    """Důvod odhlášení k posledním známým údajům workeru (tabulka worker_info) – karta ho ukáže i po restartu
+    Manageru. Zápis na pozadí; worker, o kterém nic uloženého není, zůstane jen v paměti."""
+    with worker_last_info_lock:
+        old = worker_last_info.get(w_name)
+        if not old or (old.get("left") or None) == (inf or None):
+            return
+        new = {k: v for k, v in old.items() if k != "left"}
+        if inf:
+            new["left"] = dict(inf)
+        worker_last_info[w_name] = new
+        _worker_info_saving.add(w_name)
+    try:
+        threading.Thread(target=_save_worker_info, args=(w_name, new), daemon=True, name="worker-left-save").start()
+    except Exception:
+        with worker_last_info_lock:
+            _worker_info_saving.discard(w_name)
+
+
+def note_left_job(job_id: int, w_name: str, paused: bool):
+    """Úloha vrácená do fronty, protože se její worker odhlásil. Po probuzení počítače v ní smí pokračovat."""
+    with worker_left_lock:
+        _lru_set(left_jobs, int(job_id), {"worker": w_name, "ts": time.time(), "paused": bool(paused)}, 500)
+
+
+def left_job(job_id: int, w_name: str) -> dict:
+    """Záznam o úloze, kterou tomuhle workeru Manager vzal při odhlášení a nikdo ji mezitím nepřevzal."""
+    with worker_left_lock:
+        e = left_jobs.get(int(job_id))
+        return dict(e) if e and e["worker"] == w_name else {}
+
+
+def is_left_job(job_id: int) -> bool:
+    """Vrátila se úloha do fronty při odhlášení workeru a nikdo ji mezitím nepřevzal?"""
+    with worker_left_lock:
+        return int(job_id) in left_jobs
+
+
+def forget_left_job(job_id: int):
+    with worker_left_lock:
+        left_jobs.pop(int(job_id), None)
 
 
 def record_telemetry_sample(w_name: str, telem: dict):
@@ -6225,6 +6326,7 @@ def cleanup_deleted_worker_state(w_name: str):
         worker_gpu_retest, worker_gpu_seen, encoding_now,
         worker_telemetry, worker_telemetry_history,
         worker_file_errors, worker_cooldown, worker_intake_off_reason, worker_storage_state, worker_tools_wait_since,
+        worker_left,
     ):
         d.pop(w_name, None)
     with worker_last_info_lock:
@@ -6410,7 +6512,7 @@ def is_job_known_missing_on_worker(job_id: int, worker_name: str, max_age_sec: f
     if not worker_name:
         return False
     now_t = time.time()
-    l_seen = active_workers.get(worker_name, 0)
+    l_seen = worker_seen_ts(worker_name)
     if not l_seen or (now_t - l_seen) > max_age_sec:
         return False
     with held_sync_lock:
@@ -6512,14 +6614,36 @@ def check_zombie_jobs():
             if j.id not in job_heartbeats:
                 job_heartbeats[j.id] = now_t
                 continue
+            if j.status != "WAITING_DISK":
+                left = worker_left_info(j.worker_name or "")
+                if left and now_t - left["ts"] > LEAVE_LATE_S:
+                    # worker se odhlásil, ale úlohu se tehdy vrátit nepodařilo (třeba obsazená databáze) – 2.16.0-dev.19
+                    w_gone = j.worker_name
+                    note_left_job(j.id, w_gone, bool(getattr(j, "is_paused", False)))
+                    reset_job_for_requeue(j, priority=next_top_priority(db), clear_errors=True)
+                    j.error_code = ERR_WORKER_LEFT
+                    j.error_detail = f"{left['reason']}|{w_gone}"
+                    append_manager_log(T("api_worker_left_" + left["reason"], w_gone) + " " +
+                                       T("api_worker_left_jobs", job_names_for_log([(j.id, j.original_filename)])))
+                    dirty = True
+                    continue
             if j.status == "WAITING_DISK" or bool(getattr(j, "is_paused", False)):
-                w_last = active_workers.get(j.worker_name or "", 0)
+                w_last = worker_seen_ts(j.worker_name or "")
                 if (now_t - w_last) <= 120:
                     job_heartbeats[j.id] = now_t
                     continue
 
             if now_t - job_heartbeats[j.id] > 300:
                 if j.status == "WAITING_DISK":
+                    continue
+                if bool(getattr(j, "is_paused", False)):
+                    # 2.16.0-dev.19: převod stál (pozastavil ho uživatel) a worker mezitím zmizel – úloha za to nemůže
+                    w_gone = sanitize_display_name(j.worker_name or "worker", "worker")
+                    append_manager_log(T("mgr_paused_job_worker_gone", j.id, j.original_filename, w_gone))
+                    reset_job_for_requeue(j, priority=next_top_priority(db), clear_errors=True)
+                    j.error_code = ERR_PAUSED_WORKER_GONE
+                    j.error_detail = w_gone
+                    dirty = True
                     continue
                 j.attempt_count += 1
                 j.error_code = "ERR_ZOMBIE_TIMEOUT"
