@@ -37,6 +37,13 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **External subtitles:** the encoding (UTF-8, Windows-1250, ISO-8859-2…) and the offset of an SRT or SSA file can be set for each track; the Manager guesses the encoding of the file (UTF-8, otherwise Windows-1250).
 - ***(Modified)* explained:** hovering *(Modified)* next to a job's preset in the Queue and Completed shows what was changed from the preset; the automatic deinterlacing of Prepare no longer counts as a change.
 - **Deinterlacing filter in Settings → Prepare:** for an interlaced source choose the filter (Bwdif – default, Yadif, Decomb), its preset and interlace detection; jobs from Prepare and *Turn on* in the job editor use it (the editor used to turn on Decomb).
+
+- **Edit selected (beta):** a pencil next to the selected jobs in Prepare (and *Edit all* in the detail of a source with several jobs) opens one editor for all of them. A field with the same value shows it, different values show *mixed – no change*, and only the fields you change are saved – preset, RF, encoder preset, deinterlacing, denoise, sharpening, crop, resolution limit, track rules (again by the rules or *exactly like HandBrake*), the HB Cluster add-ons and *checked*.
+- **Remember for a season or a show:** when the selection is a whole season (episodes from files) or a TV series disc, *Remember* keeps the changes for episodes loaded later – they get them right away, also after a preset change or *Reset to defaults*. The season row shows *Remembered: …* with *Edit* and *Forget*.
+- **Convert again for a TV series disc** lists all episodes and bonuses of the disc with their state (in the queue, converted, ready) and creates a new prepared job for each one you choose, with the remembered settings of the season.
+- **Another variant in the job editor:** like in HandBrake, *Add to queue* keeps the editor open (*In the queue as #123*); a change then prepares another variant – the job in the queue stays as it is – named after what differs (*Film - RF18*, *Film - RF18 Bwdif bob*). Closing the editor with a variant not sent asks whether to keep it in Prepare or discard it, with *Don't ask next time*; the choice is also in Settings → Prepare.
+- **RF with a slider for several jobs:** *RF* in the selection bar and in the source detail opens a small window with a slider and a number (steps of 0.5) that shows the current range when the jobs differ.
+- **HB Cluster in the preset window:** the cog next to a preset sets exceptions for that preset only – the HB Cluster add-ons (LPCM 1:1, DTS-HD MA merge, forced subtitles, empty subtitles) and the track rules: *by Settings* (default), own rules (languages and their order, other languages, commentaries, audio and subtitle order, fallback AC3 and its bitrates – for example Japanese first for anime) or *exactly like HandBrake*. New jobs and *Reset to defaults* use them; the export to HandBrake leaves them out.
 ### Changed
 - **The *Recommended* profile** in Settings → Video Processing no longer turns off the DTS-HD MA merge (beta); *Exactly like HandBrake* still does.
 - **Job editor:** a larger window on large screens with text that grows with the window, and *Dimensions* shows the preview next to the settings.
@@ -71,6 +78,9 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 - **Worker approval:** with worker approval on, a worker acts only under its own name – a request in the name of another worker (its settings, jobs, uploads and downloads through the Manager) is refused and logged once as a *[SECURITY]* line. A worker renamed while approval was off stays approved under its new name when approval is turned on. Workers without approval work as before, with no tokens.
 - **Windows worker package with tools:** the web interface asks the Manager to prepare the Windows tools first and waits for them itself, so the download no longer waits up to 150 seconds in one request (a proxy such as Cloudflare closes it after 100 seconds).
+
+- **Previews in Dimensions** show the picture *After conversion* by default; click or hold the picture to see the *Original* and let go to come back. The next frames are prepared ahead, so switching frames no longer flickers.
+- **Source detail in Prepare:** for a source with several jobs (episodes of a TV series disc, a film with bonuses) *Edit* becomes *Edit all (N)* and opens *Edit selected* for all of them; one job is edited with *Edit ›* next to its title. The job editor and the other windows opened from the detail return to it when closed (*Close*, ✕, Esc, Back), and *Confirm season* for episodes without the first language is in the detail too.
 
 ### Removed
 - ***Browse* in Add worker → Linux:** it listed folders inside the Manager container, not on the computer of the new worker, so the generated docker-compose could point to folders that do not exist; type the paths on the worker's computer instead (an example is under the fields). The Manager no longer lists its own folders to the web interface.
@@ -116,6 +126,13 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Prepare with hundreds of sources and Live logs** react faster: the search filters 150 ms after the last key, sorting and the *Preset* menu are computed once, and the log is no longer processed again every 2 seconds.
 - **Tool sets:** a `tools.json` of another set attached to an uploaded archive is refused with an explanation, and an unverified archive uploaded again stays unverified.
 - **Builds on GitHub:** a GitHub cache error no longer fails an image build, pushing images, creating tags and starting builds retry after a short outage, an unfinished tool set draft no longer blocks the next tool set, a failed *Build* or *Tools* run re-runs its failed jobs once by itself, and the README of the Windows worker release has Windows line endings.
+
+- **Windows worker version:** a synchronization of the package files no longer writes the new version to the `VERSION` next to *HBWorker.exe* before the program itself was updated; a worker already showing a wrong version corrects it after its next start.
+- **Pre-Mux on Linux from a Blu-ray folder with lowercase names** (`bdmv/playlist`, `bdmv/stream`): mkvmerge gets the playlist through the same folder view with the right names that HandBrake uses (the source is not changed); before, mkvmerge did not recognize the playlist and the job was converted straight from the disc.
+- **Converted jobs of a removed source:** a source added after another one was removed from Prepare could show that source's sent and converted jobs and warn *converted before* (Blu-ray folders showed the conversions of removed REMUX files). Removed sources now let go of their jobs, new sources never reuse their number, and mixed-up records are fixed when the Manager starts.
+- **DTS core listed twice in Prepare:** with *Merge DTS-HD MA with its core* on, *Audio in the result* no longer shows the DTS core as another track of the result, and the *Audio* tab of the job editor counts only the tracks of the result.
+- **Bonus disc suggestion:** a bonus disc inside a collecting folder (complete, prowlarr, radarr…) is no longer suggested for an unrelated film lying in that folder.
+- **Windows worker update during a scan or previews:** the update waits until the running Prepare task is handed back and its tools are stopped; before, HandBrakeCLI could keep running after the worker closed and the task waited without a result.
 
 ## [2.15.0] - 2026-12-07
 ### Added

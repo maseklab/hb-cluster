@@ -945,6 +945,10 @@ def startup_event():
     except Exception as e:
         mc.logger.warning(f"prep done backfill failed: {e}")
     try:
+        prep.repair_source_links()                # odeslané úlohy u zdroje s cizím číslem (odebraný zdroj, 2.16.0-dev.17)
+    except Exception as e:
+        mc.logger.warning(f"prep source links repair failed: {e}")
+    try:
         je.start_autofill()                       # předvyplnění úloh u načtených zdrojů (dávka, 2.16.0-dev.4)
     except Exception as e:
         mc.logger.warning(f"prep autofill start failed: {e}")
@@ -2284,6 +2288,19 @@ def api_v2_preset_item(key: str):
     return {"ok": True, "preset": d, "meta": meta}
 
 
+class PresetOptsData(BaseModel):
+    key: str
+    addons: Optional[Dict] = None
+    rules: Optional[Dict] = None
+
+
+@fastapi_app.post("/api/v2/presets/opts")
+def api_v2_presets_opts(data: PresetOptsData):
+    """Okno presetu (2.16.0-dev.17, R14): výjimky jen pro tento preset – doplňky HB Clusteru a pravidla stop."""
+    res = je.set_preset_opts(str(data.key or "")[:220], data.addons, data.rules)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
 @fastapi_app.post("/api/v2/presets/import")
 def api_v2_presets_import(file: UploadFile = File(...), replace: bool = False):
     raw = file.file.read(je.ps.MAX_IMPORT_BYTES + 1)
@@ -2376,6 +2393,72 @@ def api_v2_prep_draft_reviewed(did: int):
     """Editor rozpracované úlohy zavřen: úloha je zkontrolovaná (mírné důvody ke kontrole pominou, 2.16.0-dev.4)."""
     res = je.draft_reviewed(did)
     return res if res.get("ok") else JSONResponse(res, status_code=404)
+
+
+class PrepMultiData(BaseModel):
+    draft_ids: List[int] = []
+
+
+@fastapi_app.post("/api/v2/prep/multi")
+def api_v2_prep_multi(data: PrepMultiData):
+    """Upravit vybrané (2.16.0-dev.17, N1): současné hodnoty vybraných rozpracovaných úloh (stejné / různé)."""
+    res = je.multi_open((data.draft_ids or [])[:PREP_MAX_IDS])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepMultiApplyData(BaseModel):
+    draft_ids: List[int] = []
+    set: Dict = {}
+    remember: Optional[Dict] = None
+
+
+@fastapi_app.post("/api/v2/prep/multi/apply")
+def api_v2_prep_multi_apply(data: PrepMultiApplyData):
+    """Upravit vybrané (2.16.0-dev.17, N1): uloží jen změněná pole (preset, RF, předvolba kodéru, filtry, ořez, omezení
+    rozměru, výběr stop, doplňky HB Clusteru, zkontrolováno); remember = {show, season} – i pro díly načtené později."""
+    rem = data.remember if isinstance(data.remember, dict) else None
+    if rem is not None:
+        se = rem.get("season")
+        rem = {"show": str(rem.get("show") or "")[:300],
+               "season": int(se) if str(se if se is not None else "").isdigit() else None}
+    res = je.multi_apply((data.draft_ids or [])[:PREP_MAX_IDS], data.set or {}, rem)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepGroupData(BaseModel):
+    show: str
+    season: Optional[int] = None
+
+
+@fastapi_app.post("/api/v2/prep/group/forget")
+def api_v2_prep_group_forget(data: PrepGroupData):
+    """Zapomenout zapamatované nastavení dílů série / seriálu (2.16.0-dev.17) – úlohy zůstanou, jak jsou."""
+    return je.group_forget(str(data.show or "")[:300], data.season)
+
+
+class PrepAgainData(BaseModel):
+    keys: List[str] = []
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/again")
+def api_v2_prep_titles_again(sid: int, data: PrepAgainData):
+    """Převést znovu u disku se seriálem (2.16.0-dev.17, N1): nové rozpracované úlohy vybraných dílů a bonusů."""
+    return _titles_res(je.titles_again(sid, [str(k)[:40] for k in (data.keys or [])][:200]))
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/fork")
+def api_v2_prep_draft_fork(did: int):
+    """Editor jako HandBrake (2.16.0-dev.17, N2): další varianta odeslané úlohy – nová rozpracovaná úloha ze stejných
+    hodnot (odeslaná úloha ve frontě se nemění)."""
+    res = je.draft_fork(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/discard")
+def api_v2_prep_draft_discard(did: int):
+    """Zahodit změněnou variantu, která se do fronty neposlala (zavření editoru, 2.16.0-dev.17 N2)."""
+    res = je.draft_discard(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
 class PrepBulkData(BaseModel):
@@ -5386,6 +5469,9 @@ def _prep_settings_view() -> dict:
         "prep_deint_filter": je.deint_settings()["filter"],
         "prep_deint_preset": je.deint_settings()["preset"],
         "prep_comb_detect": je.deint_settings()["comb"],
+        # 2.16.0-dev.17: zapamatované nastavení dílů (Upravit vybrané → Zapamatovat) a změněná varianta při zavření editoru
+        "prep_group_opts": prep_rules.sanitize_group_opts(getattr(mc.AppState, "prep_group_opts", {})),
+        "prep_ed_close": str(getattr(mc.AppState, "prep_ed_close", "ask") or "ask"),
     }
 
 
@@ -5432,6 +5518,8 @@ def _apply_prep_settings(st: dict) -> bool:
         prep_frames.prune_soon()
     if isinstance(st.get("prep_preset_favs"), dict):
         mc.AppState.prep_preset_favs = mc.sanitize_preset_favs(st["prep_preset_favs"])
+    if st.get("prep_ed_close") in ("ask", "keep", "discard"):
+        mc.AppState.prep_ed_close = st["prep_ed_close"]
     # 2.16.0-dev.15 (R6): složka a název dílu závisí i na profilu názvů (Vypnuto = bez složek „Seriál/Season 01“) –
     # rozpracované díly se přepočítají; filmy si název nechají (Název podle šablony), mění se jen jejich složka
     f_before = (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""),

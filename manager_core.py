@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.16"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.17"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -496,6 +496,12 @@ class AppState:
     # seriálu (výchozí vypnuto)
     prep_episode_tpl = "{series} - S{season}E{episode}< - {ep_title}>"
     prep_series_year = False
+    # 2.16.0-dev.17 (N1, N2, R14): zapamatované nastavení dílů série / seriálu ({klíč seriálu: {"*" nebo číslo série:
+    # pole Upravit vybrané}} – prep_rules.sanitize_group_opts), výjimky presetů ({klíč presetu: {"addons", "rules"}} –
+    # okno presetu) a co udělat se změněnou variantou při zavření editoru (ask = zeptat se / keep / discard)
+    prep_group_opts = {}
+    prep_preset_opts = {}
+    prep_ed_close = "ask"
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -1098,11 +1104,11 @@ CONFIG_KEYS = (
     "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
     "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check",
     "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb", "prep_series_extras",
-    "prep_episode_tpl", "prep_series_year", "prep_deint_filter", "prep_deint_preset", "prep_comb_detect"
+    "prep_episode_tpl", "prep_series_year", "prep_deint_filter", "prep_deint_preset", "prep_comb_detect", "prep_ed_close"
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
 CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets", "prep_preset_table", "prep_year_rules",
-                    "prep_preset_favs", "prep_series_ok")
+                    "prep_preset_favs", "prep_series_ok", "prep_group_opts", "prep_preset_opts")
 
 
 def sanitize_series_ok(d) -> dict:
@@ -1153,6 +1159,10 @@ def sanitize_prep_settings():
     AppState.prep_naming = _pr.sanitize_naming(AppState.prep_naming)
     AppState.prep_series_presets = sanitize_series_presets(AppState.prep_series_presets)
     AppState.prep_series_ok = sanitize_series_ok(AppState.prep_series_ok)
+    AppState.prep_group_opts = _pr.sanitize_group_opts(getattr(AppState, "prep_group_opts", {}))
+    AppState.prep_preset_opts = _pr.sanitize_preset_opts(getattr(AppState, "prep_preset_opts", {}))
+    if getattr(AppState, "prep_ed_close", "ask") not in ("ask", "keep", "discard"):
+        AppState.prep_ed_close = "ask"
     AppState.prep_preset_table = _pr.preset_table_store(AppState.prep_preset_table)
     AppState.prep_year_rules = _pr.year_rules_store(AppState.prep_year_rules)
     if AppState.prep_add_1080p not in ("never", "always"):

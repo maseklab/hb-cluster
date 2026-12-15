@@ -203,7 +203,7 @@ def meta_of(payload) -> str:
     """Souhrn dat úlohy pro odchylky (Job.hbc_meta) – počítá se, když se úloha změní (import, úprava, dokončení),
     karta úlohy pak nemusí číst celé zadání: {"m": ruční doplňky, "p": z presetu, "pcm": má LPCM, "pc": stop LPCM
     převedených na jiný kodek (volba u stopy), "an": záložních AC3 podle pravidel, "ac": záložních AC3 teď, "ao": preset
-    záložní AC3 vypnul, "di": prokládaný bez filtru}."""
+    záložní AC3 vypnul (True) nebo úloha „Přesně jako HandBrake“ ("manual"), "di": prokládaný bez filtru}."""
     it = item_of(payload)
     if not it:
         return ""
@@ -217,7 +217,7 @@ def meta_of(payload) -> str:
                    and _enc_short(a) not in ("copy", "copy:pcm")),
          "an": int(hbc.get("ac3_n") or 0),
          "ac": sum(1 for a in tracks if (a.get("HBC") or {}).get("role") == "ac3"),
-         "ao": bool(hbc.get("ac3_off_preset")),
+         "ao": "manual" if hbc.get("ac3_off_job") else bool(hbc.get("ac3_off_preset")),
          "di": bool((sti.get("HBC") or {}).get("InterlaceDetected") and not int(t.get("DeinterlaceFilter") or 0)
                     and hbc.get("origin") == "web")}
     return json.dumps(m, separators=(",", ":"))
@@ -254,7 +254,8 @@ def static_devs_from_meta(meta) -> list:
     if int(d.get("an") or 0) > int(d.get("ac") or 0):
         out.append({"k": "ac3_removed", "o": "manual"})
     if d.get("ao"):
-        out.append({"k": "ac3_off", "o": "preset"})
+        # záložní AC3 vypnutá presetem (okno presetu), nebo u úlohy „Přesně jako HandBrake“ (2.16.0-dev.17)
+        out.append({"k": "ac3_off", "o": "manual" if d.get("ao") == "manual" else "preset"})
     if d.get("di") and bool(getattr(mc.AppState, "prep_interlace_auto", True)):
         out.append({"k": "deint_off", "o": "manual"})
     return out

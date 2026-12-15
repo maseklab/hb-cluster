@@ -475,6 +475,7 @@ def export_doc(presets: list, version: dict = None) -> dict:
             folders[f] = []
             order.append(f)
         q = copy.deepcopy(p)
+        q.pop("HBCluster", None)            # výjimky HB Clusteru (okno presetu) HandBrake nezná – nevyvážejí se
         q["Type"] = 1                       # v HandBrake jako vlastní preset (jde upravit)
         q["Default"] = False
         folders[f].append(q)
@@ -507,6 +508,7 @@ def preset_from_task(task: dict, base: dict, name: str, description: str = "") -
     a titulků (jazyky, šablony, chování) ze zdrojového presetu."""
     t = task or {}
     p = copy.deepcopy(base or _HBC_BASE)
+    p.pop("HBCluster", None)                # výjimky presetu z okna presetu má každý preset vlastní (2.16.0-dev.17)
     p["PresetName"] = name
     p["PresetDescription"] = description or ""
     p["Type"], p["Default"], p["Folder"], p["ChildrenArray"] = 1, False, False, []

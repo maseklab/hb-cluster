@@ -31,6 +31,7 @@ import subprocess
 from collections import deque
 
 from sqlalchemy import event as _sa_event
+from sqlalchemy import func as _sa_func
 
 import models
 import manager_core as mc
@@ -1296,6 +1297,16 @@ def norm_key(p: str) -> str:
     return "/".join(_path_parts(p))
 
 
+def same_source(job_parts: list, rel_parts: list, root_parts: list) -> bool:
+    """Cesta zdroje úlohy (části z _path_parts) patří zdroji seznamu s relativní cestou rel_parts (2.16.0-dev.17):
+    uvnitř Inputs Manageru přesně (jako job_source_index od dev.16), cesta odjinud (změněná složka Inputs) koncem cesty."""
+    if not job_parts or not rel_parts:
+        return False
+    if root_parts and len(job_parts) > len(root_parts) and job_parts[:len(root_parts)] == root_parts:
+        return job_parts[len(root_parts):] == rel_parts
+    return len(job_parts) >= len(rel_parts) and job_parts[-len(rel_parts):] == rel_parts
+
+
 def job_source_index(force: bool = False) -> dict:
     """{konec cesty zdroje: záznam} z úloh (Fronta, Dokončené, chyby) a z převedených zdrojů (prep_done – zůstanou
     i po smazání historie, 2.16.0-dev.4). Záznam: queued / done / failed (počty), ids (prvních 5 úloh), q / d / f (čísla
@@ -2422,6 +2433,15 @@ def prep_parallel() -> int:
 
 
 # ------------------------------------------------------------------------------ rozhraní pro main.py
+def _next_source_id(db) -> int:
+    """Číslo pro nový zdroj (2.16.0-dev.17): nikdy číslo dřívějšího zdroje. SQLite by dalšímu zdroji dalo číslo
+    smazaného posledního řádku a nový zdroj by „zdědil“ odeslané úlohy odebraného zdroje (převedeno, strom, převedeno
+    dříve). Odeslané úlohy odebraných zdrojů nesou jeho číslo záporně (remove) – i to se počítá."""
+    a = db.query(_sa_func.max(models.PrepSource.id)).scalar() or 0
+    b = db.query(_sa_func.max(_sa_func.abs(models.PrepItem.source_id))).scalar() or 0
+    return max(int(a), int(b)) + 1
+
+
 def add_sources(rel_paths, recursive: bool = True) -> dict:
     t0 = time.monotonic()
     disc = discover(rel_paths, recursive=recursive)
@@ -2437,6 +2457,7 @@ def add_sources(rel_paths, recursive: bool = True) -> dict:
                 have[r.rel_path] = r
         top = db.query(models.PrepSource.sort_order).order_by(models.PrepSource.sort_order.desc()).first()
         order = (top[0] if top and top[0] is not None else 0) + 1
+        next_id = _next_source_id(db)
         now = datetime.datetime.utcnow()
         for f in disc["found"]:
             r = have.get(f["rel"])
@@ -2446,10 +2467,12 @@ def add_sources(rel_paths, recursive: bool = True) -> dict:
             if total + len(added) >= MAX_SOURCES_TOTAL:
                 disc["skipped"].append({"rel": f["rel"], "reason": "list_full"})
                 continue
-            r = models.PrepSource(rel_path=f["rel"], kind=f["kind"], name=f["name"][:300], size_bytes=int(f["size"] or 0),
+            r = models.PrepSource(id=next_id, rel_path=f["rel"], kind=f["kind"], name=f["name"][:300],
+                                  size_bytes=int(f["size"] or 0),
                                   mtime=float(f["mtime"] or 0.0), status="waiting", detail="", info="", timings="",
                                   cache_key="", sort_order=order, added_at=now, updated_at=now)
             order += 1
+            next_id += 1
             db.add(r)
             db.flush()
             added.append(r.id)
@@ -2669,16 +2692,35 @@ def _sent_by_source(db, sids=None) -> dict:
     jobs, done = {}, {}
     for i in range(0, len(jids), 500):
         part = jids[i:i + 500]
-        for jid, st_, comp, dest in db.query(models.Job.id, models.Job.status, models.Job.completed_at,
-                                             models.Job.dest_path).filter(models.Job.id.in_(part)).all():
-            jobs[int(jid)] = (st_, comp, dest)
-        for jid, at, name in db.query(models.PrepDone.job_id, models.PrepDone.done_at, models.PrepDone.out_name).filter(
-                models.PrepDone.job_id.in_(part)).all():
-            done[int(jid)] = (at, name)
+        for jid, st_, comp, dest, sp in db.query(models.Job.id, models.Job.status, models.Job.completed_at,
+                                                 models.Job.dest_path, models.Job.source_path).filter(
+                models.Job.id.in_(part)).all():
+            jobs[int(jid)] = (st_, comp, dest, sp)
+        for jid, at, name, key in db.query(models.PrepDone.job_id, models.PrepDone.done_at, models.PrepDone.out_name,
+                                           models.PrepDone.path_key).filter(models.PrepDone.job_id.in_(part)).all():
+            done[int(jid)] = (at, name, key)
+    # 2.16.0-dev.17: úloha patří zdroji jen se stejnou cestou zdroje – číslo zdroje po odebraném zdroji mohl dostat jiný
+    # zdroj (do dev.16 se odeslané úlohy odebraného zdroje neodpojovaly a SQLite číslo použilo znovu)
+    rels = {}
+    sid_set = sorted({int(r[1]) for r in rows if r[1] is not None and int(r[1]) > 0})
+    for i in range(0, len(sid_set), 500):
+        for sid_, rel_ in db.query(models.PrepSource.id, models.PrepSource.rel_path).filter(
+                models.PrepSource.id.in_(sid_set[i:i + 500])).all():
+            rels[int(sid_)] = _path_parts(rel_)
+    try:
+        root = _path_parts(inputs_root())
+    except Exception:
+        root = []
     out = {}
     for did, sid, title, pk, notes, jid in rows:
         jid = int(jid)
         j = jobs.get(jid)
+        if sid is None or int(sid) <= 0:
+            continue                                  # odeslaná úloha odebraného zdroje (dev.17)
+        jp = _path_parts(j[3]) if j and j[3] else (
+            [x for x in str((done.get(jid) or ("", "", ""))[2] or "").split("/") if x] if jid in done else None)
+        if jp and int(sid) in rels and not same_source(jp, rels[int(sid)], root):
+            continue
         st_ = j[0] if j else ""
         if st_ == "COMPLETED" or (st_ in ("", "DELETED") and jid in done):
             k = "done"
@@ -2953,6 +2995,88 @@ def rescan(ids, all_flag: bool = False) -> dict:
     return {"ok": True, "count": len(ids)}
 
 
+def _detach_sources(db, ids) -> int:
+    """Odebrané zdroje (2.16.0-dev.17): jejich odeslané úlohy a bonusové disky, které k nim patřily, si číslo zdroje
+    nechají záporně – stejně jako dosud se pak chovají jako úloha / bonusový disk bez zdroje, ale číslo už nepatří
+    žádnému jinému zdroji (dřív ho SQLite dalo dalšímu přidanému zdroji a ten ukázal cizí převody)."""
+    ids = [int(i) for i in ids if int(i) > 0]
+    if not ids:
+        return 0
+    n = 0
+    for i in range(0, len(ids), 500):
+        n += db.query(models.PrepItem).filter(models.PrepItem.source_id.in_(ids[i:i + 500])).update(
+            {models.PrepItem.source_id: models.PrepItem.source_id * -1}, synchronize_session=False)
+    gone = set(ids)
+    for r in db.query(models.PrepSource).filter(models.PrepSource.titles_sel.like('%"bonus_of"%')).all():
+        sel = _jdict(r.titles_sel)
+        try:
+            fid = int(sel.get("bonus_of") or 0)
+        except (TypeError, ValueError):
+            continue
+        if fid in gone:
+            sel["bonus_of"] = -fid                # bonusový disk filmu, který už v seznamu není (jako dosud)
+            r.titles_sel = json.dumps(sel, ensure_ascii=False)
+    return n
+
+
+def repair_source_links() -> int:
+    """Při startu (2.16.0-dev.17): odeslané úlohy, které k zdroji se svým číslem nepatří – zdroj odebraný (do dev.16 se
+    neodpojovaly), nebo jeho číslo po odebrání dostal jiný zdroj: úloha vznikla dřív, než byl zdroj přidán, nebo cesta
+    zdroje úlohy (Fronta / Dokončené, jinak záznam převedených) není cesta zdroje. Takové se odpojí (záporné číslo).
+    Vrátí počet odpojených."""
+    prev = set_tx_immediate(True)
+    db = SessionLocal()
+    bad = []
+    try:
+        srcs = {int(i): (rel, at) for i, rel, at in db.query(models.PrepSource.id, models.PrepSource.rel_path,
+                                                               models.PrepSource.added_at).all()}
+        items = db.query(models.PrepItem.id, models.PrepItem.source_id, models.PrepItem.job_id,
+                         models.PrepItem.created_at).filter(models.PrepItem.status != "draft",
+                                                            models.PrepItem.source_id > 0).all()
+        jids = sorted({int(j) for _i, _s, j, _c in items if j})
+        paths = {}
+        for k in range(0, len(jids), 500):
+            part = jids[k:k + 500]
+            for jid, sp in db.query(models.Job.id, models.Job.source_path).filter(models.Job.id.in_(part)).all():
+                if sp:
+                    paths[int(jid)] = _path_parts(sp)
+            for jid, key in db.query(models.PrepDone.job_id, models.PrepDone.path_key).filter(
+                    models.PrepDone.job_id.in_(part)).all():
+                if int(jid) not in paths and key:
+                    paths[int(jid)] = [x for x in str(key).split("/") if x]
+        try:
+            root = _path_parts(inputs_root())
+        except Exception:
+            root = []
+        for iid, sid, jid, cat in items:
+            src = srcs.get(int(sid))
+            if src is None:
+                bad.append(int(iid))
+                continue
+            rel, added = src
+            if cat is not None and added is not None and cat < added - datetime.timedelta(seconds=1):
+                bad.append(int(iid))              # úloha je starší než zdroj – patřila dřívějšímu zdroji s tímto číslem
+                continue
+            jp = paths.get(int(jid or 0))
+            if jp is not None and not same_source(jp, _path_parts(rel), root):
+                bad.append(int(iid))
+        for k in range(0, len(bad), 500):
+            db.query(models.PrepItem).filter(models.PrepItem.id.in_(bad[k:k + 500])).update(
+                {models.PrepItem.source_id: models.PrepItem.source_id * -1}, synchronize_session=False)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        mc.logger.warning(f"prep: source links: {e}")
+        bad = []
+    finally:
+        db.close()
+        set_tx_immediate(prev)
+    if bad:
+        mc.append_manager_log(mc.T("prep_log_links_fixed", len(bad)))
+        ENGINE.bump()
+    return len(bad)
+
+
 def remove(ids, all_flag: bool = False, log: bool = True) -> dict:
     """Odebere zdroje ze seznamu (mezipaměť zůstává – znovu přidaný zdroj naskočí hned). Zdroj na disku se nemění.
     Rozpracované úlohy odebraných zdrojů zmizí s nimi (odeslané úlohy jsou ve Frontě / Dokončených)."""
@@ -2967,6 +3091,7 @@ def remove(ids, all_flag: bool = False, log: bool = True) -> dict:
         n = db.query(models.PrepSource).filter(models.PrepSource.id.in_(ids)).delete(synchronize_session=False)
         db.query(models.PrepItem).filter(models.PrepItem.source_id.in_(ids),
                                           models.PrepItem.status == "draft").delete(synchronize_session=False)
+        _detach_sources(db, ids)
         db.commit()
     except Exception:
         db.rollback()

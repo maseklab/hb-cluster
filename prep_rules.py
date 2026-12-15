@@ -401,14 +401,74 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
     return rep
 
 
-def tracks_summary(task: dict, lpcm: dict = None) -> dict:
+def _dts_fam(st: dict, desc: str) -> str:
+    c = _codec(st)
+    if c & hc.AC_DCA_HD:
+        return "dtshd"
+    if c & hc.AC_DCA:
+        return "dts"
+    d = str(desc or "").lower()
+    if "dts-hd" in d or "dtshd" in d or "dts:x" in d or "dts-x" in d:
+        return "dtshd"
+    return "dts" if "dts" in d else ""
+
+
+def _desc_channels(desc: str) -> int:
+    d = str(desc or "")
+    return 6 if "5.1" in d else 8 if "7.1" in d else 2 if ("2.0" in d or "stereo" in d.lower()) else 5 if "5.0" in d else 0
+
+
+def dts_merged_cores(task: dict) -> dict:
+    """Stopy jádra DTS, které sloučení DTS-HD MA s jádrem vynechá (2.16.0-dev.17) – stejné pravidlo jako worker
+    (worker_core.find_redundant_dts_core_indices): jádro „copy:dts“ jde pryč, když úloha kopíruje DTS-HD MA (ze zdroje
+    DTS-HD) téhož jazyka se stejným počtem kanálů (jádro 5.1 i k 7.1). {index jádra: index stopy DTS-HD MA}."""
+    specs = []
+    for i, tr in enumerate((task or {}).get("AudioTracks") or []):
+        if not isinstance(tr, dict):
+            continue
+        st = tr.get("ScannedTrack") or tr.get("SourceTrack") or {}
+        desc = str(st.get("Description") or st.get("Name") or tr.get("Name") or "")
+        enc = tr.get("Encoder")
+        sn = str(enc.get("ShortName") if isinstance(enc, dict) else (enc or "copy")).strip().lower()
+        is_p = "copy" in sn or "pass" in sn
+        src = _dts_fam(st, desc)
+        tail = sn[5:].strip() if sn.startswith("copy:") else ""
+        out = (src if tail in ("", "auto") else ("dtshd" if tail == "dtshd" else "dts" if tail == "dts" else "x")) if is_p else "x"
+        specs.append({"i": i, "p": is_p, "src": src, "out": out, "lang": _lang_of(st), "ch": _desc_channels(desc)})
+    avail = {}
+    for sp in specs:
+        if sp["p"] and sp["out"] == "dtshd" and sp["src"] == "dtshd":
+            avail.setdefault(sp["lang"], []).append((sp["ch"], sp["i"]))
+    out = {}
+    for sp in specs:
+        if not (sp["p"] and sp["out"] == "dts"):
+            continue
+        hd = avail.get(sp["lang"]) or []
+        for k, (c_hd, j) in enumerate(hd):
+            c = sp["ch"]
+            if c == 0 or c_hd == 0 or c == c_hd or (c >= 5 and c_hd >= 5):
+                out[sp["i"]] = j
+                hd.pop(k)
+                break
+    return out
+
+
+def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None) -> dict:
     """Stručný přehled výsledných stop pro tabulku (sloupce Zvuk a Titulky ve výsledku).
     lpcm = doplněk LPCM 1:1 úlohy {"v": hodnota, "o": původ} (2.16.0-dev.14): u stopy LPCM s Auto Passthru „lpcm“ =
     keep (1:1) / drop (vynechá se – tentýž zdroj převádí záložní AC3) / conv (záložní kodér) / auto (podle Nastavení –
     rozhodne web podle dnešního Nastavení, „sib“ = tentýž zdroj převádí jiná stopa); ruční LPCM 1:1 u stopy = keep;
-    „role“ ac3 = záložní AC3 z pravidel stop."""
+    „role“ ac3 = záložní AC3 z pravidel stop.
+    dts = doplněk Sloučit DTS-HD MA s jádrem {"v": "merge" / "keep_both", "o": původ} (2.16.0-dev.17): jádro, které
+    sloučení vynechá, má „core“ = drop (vynechá se), auto (podle dnešního Nastavení – rozhodne web) a stopa DTS-HD MA,
+    ke které patří, „merged“ stejně – seznam pak neukáže jádro jako další stopu výsledku."""
     a_out = []
     tracks = [tr for tr in (task or {}).get("AudioTracks") or [] if isinstance(tr, dict)]
+    cores = dts_merged_cores({"AudioTracks": tracks}) if dts is not None else {}
+    if dts is not None and dts.get("o") in ("preset", "manual"):
+        core_flag = "drop" if dts.get("v") == "merge" else ""
+    else:
+        core_flag = "auto"
     mkv = int((task or {}).get("OutputFormat") if (task or {}).get("OutputFormat") is not None else 2) == 2
     for tr in tracks:
         st = tr.get("ScannedTrack") or {}
@@ -436,6 +496,12 @@ def tracks_summary(task: dict, lpcm: dict = None) -> dict:
                 row["lpcm"] = "auto"
                 row["sib"] = bool(sib)
         a_out.append(row)
+    if cores and core_flag:
+        for ci, hi in cores.items():
+            if ci < len(a_out):
+                a_out[ci]["core"] = core_flag
+            if hi < len(a_out):
+                a_out[hi]["merged"] = core_flag
     s_out = []
     for tr in (task or {}).get("SubtitleTracks") or []:
         st = tr.get("SourceTrack") or {}
@@ -884,3 +950,136 @@ def name_fields(film: dict, task: dict, sti: dict, kind: str, src_name: str, fol
             "resolution": resolution_label(ow or res.get("Width"), oh or res.get("Height")),
             "codec": codec_label(task), "hdr": str(hdr or ""),
             "source": source_label(kind, src_name, is_4k_sti(sti)), "folder": str(folder or "")}
+
+
+# ------------------------------------------------------------------------------ Upravit vybrané a výjimky presetu (2.16.0-dev.17)
+# Pole editoru Upravit vybrané (N1) – i zapamatované nastavení série nebo seriálu (Nastavení prep_group_opts), které
+# dostanou díly načtené později. Výška omezení rozměru → (šířka, výška) jako v editoru úlohy (ED_RES_LIMITS ve webu).
+JOB_OPT_RES = {"4320": (7680, 4320), "2160": (3840, 2160), "1440": (2560, 1440), "1080": (1920, 1080),
+               "720": (1280, 720), "576": (720, 576), "480": (720, 480)}
+JOB_OPT_ADDONS = ("lpcm", "dts", "forced", "clean")
+_OPT_RES = {
+    "enc_preset": re.compile(r"^[A-Za-z0-9_.-]{1,24}$"),
+    "deint": re.compile(r"^(off|(bwdif|yadif|decomb):[a-z0-9_]{1,24})$"),
+    "denoise": re.compile(r"^(off|nlmeans:[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?|hqdn3d:[a-z0-9_]{1,24})$"),
+    "sharpen": re.compile(r"^(off|(unsharp|lapsharp):[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?)$"),
+}
+PRESET_KEY_RE = re.compile(r"^(hbc|hb|user):.{1,190}$")
+
+
+def sanitize_job_opts(d) -> dict:
+    """Jen známá pole se známým tvarem: preset, quality (RF), enc_preset, deint / denoise / sharpen ("off" nebo
+    "filtr:předvolba[:ladění]"), crop (auto / loose / none), maxres ("" = rozlišení zdroje, jinak výška), rules (again
+    = vybrat stopy znovu podle pravidel / hb = přesně jako HandBrake), ad_<doplněk> (on / off / inherit), reviewed."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    pk = d.get("preset")
+    if isinstance(pk, str) and PRESET_KEY_RE.match(pk):
+        out["preset"] = pk
+    q = d.get("quality")
+    if q not in (None, "") and not isinstance(q, bool):
+        try:
+            qf = float(q)
+        except (TypeError, ValueError):
+            qf = None
+        if qf is not None and 0 <= qf <= 70:
+            out["quality"] = round(qf, 2)
+    for k, rx in _OPT_RES.items():
+        v = d.get(k)
+        if isinstance(v, str) and rx.match(v):
+            out[k] = v
+    if d.get("crop") in ("auto", "loose", "none"):
+        out["crop"] = d["crop"]
+    if "maxres" in d and (d["maxres"] in ("", None) or str(d["maxres"]) in JOB_OPT_RES):
+        out["maxres"] = "" if d["maxres"] in ("", None) else str(d["maxres"])
+    if d.get("rules") in ("again", "hb"):
+        out["rules"] = d["rules"]
+    for k in JOB_OPT_ADDONS:
+        v = d.get("ad_" + k)
+        if v in ("on", "off", "inherit"):
+            out["ad_" + k] = v
+    if d.get("reviewed") is True:
+        out["reviewed"] = True
+    return out
+
+
+def sanitize_group_opts(d) -> dict:
+    """Zapamatované nastavení dílů (Nastavení prep_group_opts): {klíč seriálu: {"*" nebo číslo série: pole}} – pro
+    díly načtené později. Výchozí hodnoty („podle pravidel“, doplněk „podle presetu / Nastavení“) se neukládají."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:500]:
+        ks = str(k or "").strip().lower()[:200]
+        if not ks or not isinstance(v, dict):
+            continue
+        m = {}
+        for sk, o in list(v.items())[:100]:
+            sk = str(sk)
+            if not (sk == "*" or sk.isdigit()):
+                continue
+            so = sanitize_job_opts(o)
+            if so.get("rules") == "again":
+                so.pop("rules")
+            for a in JOB_OPT_ADDONS:
+                if so.get("ad_" + a) == "inherit":
+                    so.pop("ad_" + a)
+            if so:
+                m[sk] = so
+        if m:
+            out[ks] = m
+    return out
+
+
+PRESET_RULE_FIELDS = ("langs", "others", "commentary", "audio_order", "sub_order", "ac3", "ac3_scope", "ac3_2ch", "ac3_dts",
+                      "ac3_reuse")
+
+
+def sanitize_preset_rules(d) -> dict:
+    """Pravidla stop jednoho presetu (okno presetu): {"mode": "hb"} = přesně jako HandBrake, {"mode": "custom", …} =
+    vlastní pravidla; „podle Nastavení“ = {} (neukládá se)."""
+    if not isinstance(d, dict):
+        return {}
+    if d.get("mode") == "hb":
+        return {"mode": "hb"}
+    if d.get("mode") != "custom":
+        return {}
+    r = sanitize_track_rules(d)
+    out = {"mode": "custom"}
+    for k in PRESET_RULE_FIELDS:
+        out[k] = r[k]
+    return out
+
+
+def sanitize_preset_addons(d) -> dict:
+    """Doplňky HB Clusteru jednoho presetu: lpcm / forced / clean = true / false, dts = merge / keep_both."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k in ("lpcm", "forced", "clean"):
+        if isinstance(d.get(k), bool):
+            out[k] = d[k]
+    if d.get("dts") in ("merge", "keep_both"):
+        out["dts"] = d["dts"]
+    return out
+
+
+def sanitize_preset_opts(d) -> dict:
+    """Výjimky presetů (Nastavení prep_preset_opts): {klíč presetu: {"addons": {...}, "rules": {...}}} – nejvýš 500."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:500]:
+        if not (isinstance(k, str) and len(k) <= 200 and PRESET_KEY_RE.match(k)) or not isinstance(v, dict):
+            continue
+        e = {}
+        a = sanitize_preset_addons(v.get("addons"))
+        if a:
+            e["addons"] = a
+        r = sanitize_preset_rules(v.get("rules"))
+        if r:
+            e["rules"] = r
+        if e:
+            out[k] = e
+    return out

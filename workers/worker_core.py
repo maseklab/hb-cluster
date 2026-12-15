@@ -11992,15 +11992,23 @@ class ServiceTaskRunner:
         self.done_count = 0
 
     def start(self):
-        if self._thread is not None:
+        if self._thread is not None and self._thread.is_alive():
             return
         self.running = True
         self._thread = threading.Thread(target=self._loop, name="hb-service-tasks", daemon=True)
         self._thread.start()
 
-    def stop(self):
+    def stop(self, wait_s: float = 0.0) -> bool:
+        """Zastaví vlákno. Běžící úloha se vrátí Manageru (nástroj se ukončí, složka svc_ v Temp se smaže).
+        wait_s > 0: počká na to nejvýš wait_s s – před ukončením procesu workeru (aktualizace Windows workeru:
+        po os._exit by nástroj bez Job Objectu běžel dál a Temp zůstal neuklizený – AUD-2.5b, 2.16.0-dev.17).
+        Vrátí True, když už žádná úloha neběží."""
         self.running = False
         self._wake.set()
+        t = self._thread
+        if wait_s > 0 and t is not None and t is not threading.current_thread():
+            t.join(wait_s)
+        return self.current is None
 
     def wake(self):
         self._wake.set()

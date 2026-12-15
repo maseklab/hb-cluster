@@ -2378,6 +2378,20 @@ if OTA_START_STATE == "updated":
 elif OTA_START_STATE == "stale":
     wc.clear_ota_attempt(APP_ROOT_PATH)
 
+# AUD-2.4 (2.16.0-dev.17): kořenový VERSION (Start_Worker.bat, odinstalace) = verze, která opravdu běží. Do 2.16.0-dev.16
+# ho synchronizace souborů balíčku přepisovala na verzi Manageru i bez aktualizace programu (např. během dlouhého převodu).
+if not SELFTEST and os.path.basename(APP_ROOT_PATH).lower() == "app":
+    try:
+        _root_ver_p = os.path.join(os.path.dirname(APP_ROOT_PATH), "VERSION")
+        _root_ver = ""
+        if os.path.isfile(_root_ver_p):
+            with open(_root_ver_p, encoding="utf-8", errors="replace") as _rvf:
+                _root_ver = _rvf.read().strip()
+        if _root_ver != CURRENT_VERSION and os.path.isfile(os.path.join(APP_ROOT_PATH, "VERSION")):
+            shutil.copyfile(os.path.join(APP_ROOT_PATH, "VERSION"), _root_ver_p)
+    except Exception:
+        pass
+
 # Složka Temp: důkladně se uklízí jen složka se značkou HB; vlastní Temp s cizími soubory → podsložka HB_Temp
 try:
     if not SELFTEST:
@@ -7958,7 +7972,12 @@ class HandBrakeWorkerApp:
                             res = wc.stage_windows_update(self.config['server_url'], sd, sp, api_request, CURRENT_VERSION,
                                                           selftest_fn=run_ota_selftest, log_fn=self.log)
                             if res.get("ok"):
+                                svc_r = getattr(self, "svc_runner", None)
                                 try:
+                                    # AUD-2.5b (2.16.0-dev.17): běžící servisní úloha (sken, náhledy) se před ukončením
+                                    # vrátí Manageru a uklidí – po vypnutí Job Objectu by HandBrakeCLI / FFmpeg běžel dál
+                                    if svc_r is not None and not svc_r.stop(wait_s=15):
+                                        self.log(wc.T('w_update_svc_still_running'))
                                     wc.flush_held_jobs_metadata(self.held_jobs, self.held_lock, LOCAL_TEMP_DIR)
                                     ota_win_state = self.get_current_window_state_for_ota()
                                     self.config["ota_restore_window_state"] = ota_win_state
@@ -7980,6 +7999,8 @@ class HandBrakeWorkerApp:
                                     os._exit(0)
                                 except Exception as e:
                                     self.log(f"Error starting update_worker.bat: {e}")
+                                    if svc_r is not None and self.is_running:
+                                        svc_r.start()          # aktualizace se nespustila – servisní úlohy běží dál
                                     wc.clear_ota_attempt(sd)
                                     for _n in wc.OTA_FILES_WINDOWS:
                                         try:

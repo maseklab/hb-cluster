@@ -1611,13 +1611,17 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     if os.path.isfile(orig_source) and orig_source.lower().endswith(".iso") and mpls_name:
         t_in, playlist_clips_bytes, extracted_clips = extract_iso_playlist_for_premux(job_id, orig_source, mpls_name, job_temp_dir, expected_bytes=expected_src_bytes)
     elif os.path.isdir(orig_source):
+        # AUD-2.5a (2.16.0-dev.17): Blu-ray složka s názvy malými písmeny (bdmv/playlist, bdmv/stream) – playlist a klipy
+        # se hledají ve zrcadle se správnými názvy jako u HandBrake (odkazy na původní soubory, zdroj se nemění).
+        # Surový playlist mkvmerge nepozná („could not be recognized“) a Pre-Mux by skončil převodem přímo z disku.
+        bd_src = hb_source_view(orig_source, job_temp_dir)
         if not mpls_name:
-            det_m, _, _, _ = wc.find_matching_mpls_in_bdmv(orig_source, target_duration_sec=job_dur_s)
+            det_m, _, _, _ = wc.find_matching_mpls_in_bdmv(bd_src, target_duration_sec=job_dur_s)
             if det_m:
                 mpls_name = det_m
                 log(wc.T('w_id_automatically_resolved_matching', job_id, mpls_name))
         if mpls_name:
-            t_in = wc.resolve_bdmv_mpls_path(orig_source, mpls_name, require_stream_dir=True) or wc.resolve_bdmv_mpls_path(orig_source, mpls_name, require_stream_dir=False)
+            t_in = wc.resolve_bdmv_mpls_path(bd_src, mpls_name, require_stream_dir=True) or wc.resolve_bdmv_mpls_path(bd_src, mpls_name, require_stream_dir=False)
             if t_in and os.path.isfile(t_in):
                 try:
                     with open(t_in, "rb") as mf:
