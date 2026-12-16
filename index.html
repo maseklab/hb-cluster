@@ -2599,7 +2599,7 @@ Core UI Architecture:
               <span v-if="workerCooldownMin(w) > 0" :title="w.cooldown_reason || t('wrk_cooldown_tip')" class="hb-chip hb-chip-amber cursor-help">{{ t('wrk_cooldown_badge', workerCooldownMin(w)) }}</span>
               <span v-if="!w.is_enabled && w.intake_off_reason" :title="w.intake_off_reason" class="hb-chip hb-chip-rose cursor-help">{{ t('wrk_intake_off_auto') }}</span>
               <span v-if="w.is_online && w.storage === 'wait'" :title="t('wrk_storage_wait_tip')" class="hb-chip hb-chip-amber cursor-help" data-wrk-storage>{{ t('wrk_storage_wait') }}</span>
-              <span v-else-if="w.storage === 'relay'" :title="t('wrk_bubble_relay')" class="hb-chip hb-chip-sky cursor-help" data-wrk-storage>{{ t('wrk_storage_relay') }}</span>
+              <span v-else-if="w.storage === 'relay'" :title="workerRelayTip(w)" :class="w.storage_lost ? 'hb-chip-amber' : 'hb-chip-sky'" class="hb-chip cursor-help" data-wrk-storage>{{ t('wrk_storage_relay') }}</span>
               <span v-if="workerBoundElsewhere(w)" :title="t('wk_bound_desc')" class="hb-chip hb-chip-amber cursor-help">{{ t('wk_bound_badge') }}</span>
               <span v-if="needsWorkerUpdate(w)" :title="workerUpdateBadgeTitle(w)" class="hb-chip hb-chip-violet font-mono whitespace-nowrap cursor-help" :class="(w.active_jobs_count > 0 || workerUpdateBlockedUntil(w)) ? '' : 'hb-sync-pulse'">{{ workerUpdateBadgeText(w) }}<template v-if="w.active_jobs_count > 0"> ⏳</template></span>
               <span v-else class="hb-chip hb-chip-indigo font-mono">v{{ w.version }}</span>

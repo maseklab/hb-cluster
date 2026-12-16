@@ -52,7 +52,7 @@
 
 <p align="center"><img src="docs/screenshots/how-it-works.png" alt="How HB Cluster works: HandBrake → HB Manager → Windows and Linux workers; the Manager and the workers access the NAS" width="900"></p>
 
-Workers read the source directly from your NAS (or through the Manager when they have no shared folders), encode on a fast local disk and upload the finished file back.
+Workers read the source directly from your NAS (or through the Manager when they cannot see the shared folders), encode on a fast local disk and upload the finished file back.
 
 ## How it started
 

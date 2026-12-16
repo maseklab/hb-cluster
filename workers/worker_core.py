@@ -1066,12 +1066,78 @@ def sweep_old_storage_probes(out_d: str, now: float | None = None) -> int:
 
 
 # WORKER BEZ SDÍLENÝCH SLOŽEK (2.16.0-dev.20): složka, kterou uživatel nezadal, jde sama přes Manager (HTTP relay) – dřív
-# takový worker nedostal žádnou úlohu, dokud se relay nezapnul ručně v konfiguraci. Zadaná složka, která není dostupná,
-# znamená dál čekání: uživatel chtěl přímý přístup a výpadek NASu nemá poslat desítky gigabajtů přes Manager.
-def storage_ready(hs, in_set: bool, out_set: bool) -> bool:
-    """Může worker dostávat úlohy? Každá ze složek Inputs a Outputs je ověřená, nebo není zadaná."""
+# takový worker nedostal žádnou úlohu, dokud se relay nezapnul ručně v konfiguraci.
+# ZADANÁ SLOŽKA, KTEROU WORKER NEVIDÍ (2.16.0-dev.21, přání autora): po SHARE_RELAY_AFTER_S jde sama přes Manager taky
+# a po návratu zase přímo. Kratší výpadek (restart NASu, probuzení počítače) worker jen přečká, ať kvůli němu nestahuje
+# celý film přes Manager. Když složku nevidí ani Manager, přenést ji nemá kdo a worker čeká.
+SHARE_RELAY_AFTER_S = 60
+SHARE_RECHECK_S = 30            # úloha, která by šla přes Manager, složku nejdřív znovu ověří, když je poslední pokus starší
+
+
+class ShareWatch:
+    """Od kdy worker nevidí zadanou složku; strana 0 = Inputs, 1 = Outputs. Plní ji ověření úložiště, čtou ji převody."""
+
+    def __init__(self):
+        self.lost = [0.0, 0.0]             # 0 = složku vidí, nebo není zadaná
+        self.mgr_ok = [True, True]         # vidí složku aspoň Manager?
+        self.checked = 0.0
+        self._told = (False, False)
+
+    def note(self, oks, is_set, mgr_ok=(True, True), now: float = None):
+        """Výsledek ověření složek, které opravdu proběhlo (výpadek spojení s Managerem o složkách nic neříká)."""
+        now = time.time() if now is None else now
+        self.checked = now
+        for i in (0, 1):
+            self.mgr_ok[i] = bool(mgr_ok[i])
+            if oks[i] or not is_set[i]:
+                self.lost[i] = 0.0
+            elif not self.lost[i]:
+                self.lost[i] = now
+
+    def reset(self):
+        """Probuzení počítače nebo nové nastavení: složky dostanou znovu čas na připojení."""
+        self.lost, self.mgr_ok, self._told = [0.0, 0.0], [True, True], (False, False)
+
+    def relay(self, side: int, now: float = None) -> bool:
+        """Jde tahle zadaná složka teď přes Manager?"""
+        t = self.lost[side]
+        return bool(t and self.mgr_ok[side] and (time.time() if now is None else now) - t >= SHARE_RELAY_AFTER_S)
+
+    def sides(self) -> str:
+        """Které zadané složky jdou přes Manager: '' | in | out | both (pro kartu workeru a okno)."""
+        return {(True, True): "both", (True, False): "in", (False, True): "out"}.get((self.relay(0), self.relay(1)), "")
+
+    def recheck_due(self, now: float = None) -> bool:
+        """Má se složka před úlohou ověřit znovu? (Mohla se mezitím vrátit a stahování přes Manager by bylo zbytečné.)"""
+        return any(self.lost) and (time.time() if now is None else now) - self.checked > SHARE_RECHECK_S
+
+    def switched(self):
+        """Změna od posledního volání: None, nebo které strany teď jdou přes Manager (Inputs, Outputs)."""
+        cur = (self.relay(0), self.relay(1))
+        if cur == self._told:
+            return None
+        self._told = cur
+        return cur
+
+
+def storage_ready(hs, in_set: bool, out_set: bool, watch: ShareWatch = None) -> bool:
+    """Může worker dostávat úlohy? Každá ze složek Inputs a Outputs je ověřená, nebo ji zastoupí Manager."""
     h = hs if isinstance(hs, dict) else {}
-    return (bool(h.get("inputs_ok")) or not in_set) and (bool(h.get("outputs_ok")) or not out_set)
+    return all(bool(h.get(k)) or not is_set or bool(watch is not None and watch.relay(i))
+               for i, (k, is_set) in enumerate((("inputs_ok", in_set), ("outputs_ok", out_set))))
+
+
+def shares_gone(hs, in_dir: str, out_dir: str) -> bool:
+    """Zmizela složka, která při posledním ověření fungovala? Zjišťuje se před úlohou a před uložením filmu – pravidelné
+    čtení by jen budilo disky NASu."""
+    h = hs if isinstance(hs, dict) else {}
+    return any(h.get(k) and d and not os.path.isdir(d) for k, d in (("inputs_ok", in_dir), ("outputs_ok", out_dir)))
+
+
+def share_switch_text(sw, in_dir: str, out_dir: str) -> str:
+    """Řádek logu, když worker přejde na přenos přes Manager kvůli nedostupné složce, nebo zpátky na přímý přístup."""
+    names = [f"{n} ({d})" for n, d, on in (("Inputs", in_dir, sw[0]), ("Outputs", out_dir, sw[1])) if on]
+    return T('w_sto_lost_relay', ", ".join(names)) if names else T('w_sto_direct_again')
 
 
 def storage_side_text(ok: bool, is_set: bool, relay: bool, ok_text: str = "OK") -> str:
@@ -1102,7 +1168,7 @@ def _mount_point_of(path: str, mountinfo: str = None) -> str:
 def linux_share_set(path: str, explicit: str = "", mountinfo: str = None) -> bool:
     """Zadal uživatel Linux workeru tuhle složku? Ano = vlastní cesta v proměnné, připojený svazek, odkaz jinam nebo složka
     s obsahem. Obraz workeru má /inputs a /outputs prázdné – bez připojeného svazku tam nic není a přenáší Manager.
-    Připojená, ale prázdná složka se bere jako zadaná: NAS na hostiteli nejspíš jen není připojený."""
+    Připojená, ale prázdná složka se bere jako zadaná: NAS na hostiteli nejspíš jen není připojený (viz ShareWatch)."""
     if str(explicit or "").strip() or os.path.islink(path):
         return True
     mp = _mount_point_of(path, mountinfo)

@@ -3429,14 +3429,18 @@ const HB_APP = createApp({
       if (this._forceReinstallTimer) { clearTimeout(this._forceReinstallTimer); this._forceReinstallTimer = null; }
       return this.toolsetAction('reinstall', 'toast_ts_reinstalling');
     },
-    // Jak se worker dostane ke zdrojům a výsledkům: přímo na NAS, přes Manager (nemá zadané složky), nebo vůbec – zadané
-    // složky nevidí a úlohy nedostává (2.16.0-dev.20)
+    // Jak se worker dostane ke zdrojům a výsledkům: přímo na NAS, přes Manager (složky nemá zadané, nebo je nevidí – pak
+    // oranžově, 2.16.0-dev.21), nebo vůbec (starší worker, nebo složku nevidí ani Manager)
+    workerRelayTip(w) {
+      return this.t(w?.storage_lost ? 'wrk_storage_lost_' + w.storage_lost : 'wrk_bubble_relay');
+    },
     workerStorageChip(w) {
       if (w?.storage === 'wait') {
         return { text: this.t('mon_storage_wait'), tip: this.t('wrk_storage_wait_tip'), cls: 'bg-amber-950 border-amber-700 text-amber-300 cursor-help' };
       }
       if (w?.storage === 'relay') {
-        return { text: this.t('mon_storage_relay'), tip: this.t('wrk_bubble_relay'), cls: 'bg-sky-950 border-sky-700 text-sky-300 cursor-help' };
+        return { text: this.t('mon_storage_relay'), tip: this.workerRelayTip(w),
+                 cls: (w.storage_lost ? 'bg-amber-950 border-amber-700 text-amber-300' : 'bg-sky-950 border-sky-700 text-sky-300') + ' cursor-help' };
       }
       if (!w?.storage) return { text: this.t('mon_storage_unknown'), tip: '', cls: 'bg-slate-800 border-slate-700 text-slate-400' };
       return { text: 'R/W OK ✓', tip: '', cls: 'bg-emerald-950 border-emerald-700 text-emerald-300' };
@@ -3929,7 +3933,9 @@ const HB_APP = createApp({
         out.push({ k: 'tools', icon: 'tool', cls: 'text-rose-300 hb-sync-pulse', monitoring: true,
                    tip: this.t('st_reason_missing_tools', missing.join(', ')), tipCls: 'rose' });
       }
-      if (w?.storage === 'relay') out.push({ k: 'relay', icon: 'relay', cls: 'text-sky-300', tip: this.t('wrk_bubble_relay'), tipCls: 'sky' });
+      if (w?.storage === 'relay') {
+        out.push({ k: 'relay', icon: 'relay', cls: w.storage_lost ? 'text-amber-200' : 'text-sky-300', tip: this.workerRelayTip(w), tipCls: w.storage_lost ? 'amber' : 'sky' });
+      }
       if (w?.is_online && w?.storage === 'wait') {
         out.push({ k: 'storage', icon: 'folder', cls: 'text-amber-200 hb-sync-pulse', tip: this.t('wrk_storage_wait_tip'), tipCls: 'amber' });
       }

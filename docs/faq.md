@@ -9,7 +9,7 @@ Check that the worker can reach the Manager address (`MANAGER_URL` for Linux, th
 If sign-in is on (worker approval goes with it), it waits for you – see the orange notice in the header or the top of the **Workers** tab. Also check that its **job intake** is on and that it has free slots. *Folders unavailable* on its card means that the worker cannot reach its Inputs and Outputs folders – see the next question.
 
 **A Windows worker cannot access the NAS folders.**
-Enter the SMB account in **Settings → Storage & Network** (*Set / Change SMB Account → Save & test*, or *Test SMB & Save Paths*). Folders are UNC paths, e.g. `\\nas\video\inputs` (a missing `\\` at the start is added automatically). When the computer has no access to the NAS at all, clear both folders in the worker window (**Settings → Connection**, *Save and check*): the source and the result then go through the Manager, just more slowly.
+Enter the SMB account in **Settings → Storage & Network** (*Set / Change SMB Account → Save & test*, or *Test SMB & Save Paths*). Folders are UNC paths, e.g. `\\nas\video\inputs` (a missing `\\` at the start is added automatically). A worker that cannot see its folders for a minute works through the Manager in the meantime, just more slowly – the card shows *Through the Manager* in orange. When the computer has no access to the NAS at all, clear both folders in the worker window (**Settings → Connection**, *Save and check*) and the worker stops looking for them.
 
 **My own network drives on the same NAS stop working (Windows error 85 or 1219).**
 Windows allows only one sign-in per server name. If you have drives mapped to the NAS (for example `Z:` → `\\nas\video`) and the worker signs in to the same server with the SMB account from the Manager, one of the two connections gets refused. Use a different name for the same NAS in each place: give HB Cluster the IP address (`\\192.168.1.10\video\inputs`) and keep the server name (`\\nas\...`) for your mapped drives, or the other way round. Windows treats them as two separate servers. The Windows worker does this on its own: when it finds your mapped drives to the same NAS name with a different account, it connects under another name of the NAS (the IP address, or the NAS name found in the network) and says so in its log.
@@ -39,7 +39,7 @@ In the **Live Logs** tab (Manager and all workers, in your browser's time zone).
 HandBrake reads the source only as fast as it encodes. Over a slow or distant connection (VPN, another building) the network is the limit, not the graphics card – a nearly idle video encoder in Monitoring shows it. Turn on **Copy source to local disk** for such a worker.
 
 **Can I use it without a NAS?**
-Yes. Workers without shared folders get the source and send the result through the Manager (HTTP relay) – just leave the folders of the worker empty.
+Yes. Workers without shared folders, and workers that cannot see theirs, get the source and send the result through the Manager (HTTP relay) – nothing has to be turned on. To keep a laptop from downloading films over a slow connection, switch off *Job intake* on it.
 
 **How do I show HB Cluster on my Homepage dashboard?**
 Add a service with Homepage's `customapi` widget. It reads `GET /api/stats` of the Manager – only the numbers of online workers and jobs, readable without sign-in (see the next question). Replace `<manager>` with the address of your Manager:

@@ -1172,6 +1172,7 @@ def worker_storage_handshake(req: HandshakeRequest, request: Request):
             if os.path.exists(out_root):
                 with open(p_mgr_out, "w", encoding="utf-8") as f:
                     f.write(tok)
+                mc.safe_chmod_777(p_mgr_out)       # worker ho čte jako jiný uživatel (NFS s root_squash, SMB účet) – umask Manageru je přísná
                 wrote_out = True
         except Exception:
             pass
@@ -1196,8 +1197,8 @@ def worker_storage_handshake(req: HandshakeRequest, request: Request):
     tok = req.token or (cur_tok["token"] if cur_tok else "")
     saw_wrk_out = False
     # S11 (2.16.0-dev.16): až 3 s (dřív 0,75 s) – Outputs Manageru může být síťová složka (NFS / SMB), která si obsah
-    # chvíli pamatuje; worker na odpověď čeká 8 s
-    for _ in range(12):
+    # chvíli pamatuje; worker na odpověď čeká 8 s. Když sám nenašel soubor Manageru, je výsledek jasný a nečeká se
+    for _ in range(12 if req.worker_saw_mgr_out else 0):
         try:
             if os.path.isfile(p_wrk_out):
                 with open(p_wrk_out, "r", encoding="utf-8") as f:
@@ -3380,6 +3381,8 @@ def _get_next_job_locked(
 
             if not pol.is_enabled or mc.AppState.maintenance_mode:
                 return idle_resp
+            if wait_all and mc.hold_jobs_without_inputs(worker_name):
+                return idle_resp                             # zdroj by posílal Manager, ale sám svou složku Inputs nevidí
             if mc.worker_cooldown_left(worker_name) > 0:     # pauza po chybě přístupu ke zdroji (S1)
                 return idle_resp
             if mc.note_worker_tools_wait(worker_name):   # nemá ještě nástroje ze sady pro svou platformu (2.15)
@@ -4627,6 +4630,7 @@ def api_v2_get_state(request: Request):
                 "telemetry": t_data,
                 "handshake": hs_data,
                 "storage": mc.worker_storage_view(w_name, t_data),
+                "storage_lost": mc.worker_storage_lost(t_data),
                 "history": list(mc.worker_telemetry_history.get(w_name, [])),
             })
 

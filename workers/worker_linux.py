@@ -579,14 +579,39 @@ def shares_set() -> tuple:
 
 def outputs_direct() -> bool:
     """Může worker výsledek zapsat sám? Bez připojeného svazku je /outputs jen prázdná složka uvnitř kontejneru – film by
-    v ní s další aktualizací zmizel, proto ho tam worker nikdy neuloží a pošle ho přes Manager."""
+    v ní s další aktualizací zmizel, proto ho tam worker nikdy neuloží a pošle ho přes Manager. Stejně tak ne do složky,
+    ve které Manager výsledky nevidí (na hostiteli není připojený NAS, /outputs je prázdná složka jeho disku)."""
     out_r = get_linux_outputs_dir()
+    if handshake_status.get("verified") and not handshake_status.get("outputs_ok"):
+        return False
     return shares_set()[1] and os.path.exists(out_r) and os.access(out_r, os.W_OK)
 
 
+SHARES = wc.ShareWatch()             # zadané složky, které worker nevidí → po chvíli přes Manager (2.16.0-dev.21)
+
+
 def storage_ready() -> bool:
-    """Může worker dostávat úlohy (složky ověřené, nezadané, nebo ručně zapnutý HTTP relay)?"""
-    return is_http_relay_active() or wc.storage_ready(handshake_status, *shares_set())
+    """Může worker dostávat úlohy (složky ověřené, zastoupené Managerem, nebo ručně zapnutý HTTP relay)?"""
+    return is_http_relay_active() or wc.storage_ready(handshake_status, *shares_set(), watch=SHARES)
+
+
+def share_diag() -> dict:
+    """Složky pro Manager (karta workeru, Monitoring): vidí je worker přímo? sto_lost = zadané, které teď zastupuje Manager."""
+    in_set, _ = shares_set()
+    if handshake_status.get("verified"):
+        in_ok, out_ok = bool(handshake_status.get("inputs_ok")), bool(handshake_status.get("outputs_ok"))
+    else:
+        in_ok, out_ok = in_set and os.path.exists(get_linux_inputs_dir()), outputs_direct()     # prázdné /inputs z obrazu nic neznamená
+    return {"inputs_ok": in_ok, "outputs_ok": out_ok, "nas_dl_ok": in_ok, "nas_out_ok": out_ok, "sto_lost": SHARES.sides()}
+
+
+def note_share_switch():
+    """Přechod na přenos přes Manager a zpět: řádek do logu a hned i karta workeru na Manageru."""
+    sw = SHARES.switched()
+    if sw is None:
+        return
+    log(wc.share_switch_text(sw, get_linux_inputs_dir(), get_linux_outputs_dir()))
+    cached_diagnostics.update(share_diag())
 
 
 CUSTOM_HB_PATH = os.path.join(BIN_DIR, "HandBrakeCLI")   # jen výchozí hodnota, dokud worker nemá sadu (diagnostika „CHYBÍ“)
@@ -804,6 +829,7 @@ def perform_storage_handshake(force_log=False):
         if not in_set and not out_set:
             # Bez sdílených složek není co ověřovat (a Manager by kvůli tomu pořád dokola zapisoval do Outputs)
             handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": True}
+            SHARES.reset()
             if force_log or last_logged_handshake_tuple != "relay":
                 last_logged_handshake_tuple = "relay"
                 log(wc.T('w_sto_all_relay'))
@@ -841,17 +867,26 @@ def perform_storage_handshake(force_log=False):
             in_ok = bool(vd.get("inputs_ok"))
             out_ok = bool(vd.get("outputs_ok"))
             handshake_status = {"inputs_ok": in_ok, "outputs_ok": out_ok, "verified": True}
+            SHARES.note((in_ok, out_ok), (in_set, out_set), (id_d.get("sample_inputs_files") != [], bool(m_out)))
             tup = (in_ok, out_ok, in_set, out_set)
             if force_log or tup != last_logged_handshake_tuple:
                 last_logged_handshake_tuple = tup
                 log(wc.T('w_storage_handshake_manager_inputs', wc.storage_side_text(in_ok, in_set, relay),
                          wc.storage_side_text(out_ok, out_set, relay, 'R/W OK')))
+            note_share_switch()
             return in_ok and out_ok
     except Exception:
         handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": False}
     finally:
         handshake_lock.release()
     return False
+
+
+def recheck_shares():
+    """Těsně před úlohou a před uložením filmu: nezmizela složka? A vidí už worker tu, kterou zatím zastupuje Manager?"""
+    if SHARES.recheck_due() or wc.shares_gone(handshake_status, get_linux_inputs_dir(), get_linux_outputs_dir()):
+        perform_storage_handshake(force_log=False)
+    note_share_switch()
 
 
 def resolve_worker_source_path(raw_path: str, verified_rel_source: str = "") -> str:
@@ -1238,8 +1273,6 @@ def collect_diagnostics():
     ok_mm, mkv_v = test_ff_binary(mm_p)
     ok_sz, sz_v = test_ff_binary(sz_p)
 
-    in_ok = shares_set()[0] and os.path.exists(get_linux_inputs_dir())      # prázdné /inputs z obrazu nic neznamená
-    out_ok = outputs_direct()
     t_free = 0.0
     try:
         os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
@@ -1279,10 +1312,7 @@ def collect_diagnostics():
         "sevenzip_ok": bool(sz_p and ok_sz),
         "sevenzip_version": sz_v if ok_sz else "",
         "sevenzip_md5": wc.compute_file_md5(cp.get("7z") or sz_p),
-        "inputs_ok": in_ok,
-        "outputs_ok": out_ok,
-        "nas_dl_ok": in_ok,
-        "nas_out_ok": out_ok,
+        **share_diag(),
         "temp_free_gb": t_free
     }
     return cached_diagnostics
@@ -1823,9 +1853,11 @@ def heartbeat_loop():
         with jobs_lock:
             snap = list(active_jobs.items())
         if not snap:
-            # Rychlé opakování handshake (každých 20 s) při nedostupném úložišti (parita s Windows)
+            # Rychlé opakování handshake (každých 20 s) při nedostupném úložišti (parita s Windows); když složku zatím
+            # zastupuje Manager, stačí po minutě – úlohy běží a před každou další se složka ověří sama (recheck_shares)
+            note_share_switch()
             st_ok = storage_ready()
-            if (not st_ok or not handshake_status.get("verified")) and (time.time() - last_hs_retry) >= 20.0:
+            if (time.time() - last_hs_retry) >= (60.0 if st_ok else 20.0) and (not st_ok or not handshake_status.get("verified") or SHARES.sides()):
                 last_hs_retry = time.time()
                 perform_storage_handshake(force_log=False)
                 st_ok = storage_ready()
@@ -2083,7 +2115,13 @@ def held_jobs_upload_loop():
                             pass
                         last_p_log[0] = nt
 
-                if use_relay_out or not outputs_direct():
+                if not use_relay_out:
+                    recheck_shares()
+                by_mgr = use_relay_out or not outputs_direct()
+                own_final = str(meta.get("final_d") or "")
+                if by_mgr and own_final:
+                    pass                               # film se uložil ještě před výpadkem složky, stačí ho potvrdit
+                elif by_mgr:
                     if not meta.get("relay_uploaded"):
                         rel_res = wc.relay_upload_output_to_manager(
                             MANAGER_URL, jid, WORKER_NAME, w_dest,
@@ -2097,7 +2135,6 @@ def held_jobs_upload_loop():
                     o_refuse = wc.output_target_refusal(orig_d, "", get_linux_inputs_dir())
                     if o_refuse:
                         raise RuntimeError(o_refuse)
-                    own_final = str(meta.get("final_d") or "")
                     if own_final and os.path.isfile(own_final) and wc.get_file_size(own_final) == o_sz:
                         final_d = own_final            # doručeno už při minulém pokusu (pád před potvrzením)
                     else:
@@ -2220,7 +2257,8 @@ def process_job_thread(
     pm_done = False
     bd_pl_checked, bd_title_fix = False, 0    # ověření playlistu Blu-ray (jednou na úlohu; oprava čísla titulu)
     pm_stat = ""
-    use_relay_mode = False
+    use_relay_mode = False       # výsledek odejde přes Manager
+    src_relay = False            # zdroj přišel přes Manager (leží v Temp, nikam dál se nekopíruje)
     shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
 
     def _check_cancel(remote_check: bool) -> bool:
@@ -2244,9 +2282,10 @@ def process_job_thread(
             r_src = str(it["Title"]["Path"])
         if not r_src and isinstance(it.get("uiSettings"), dict):
             r_src = str(it["uiSettings"].get("source") or "")
+        recheck_shares()
         orig_s = resolve_worker_source_path(r_src, verified_rel_source)
 
-        if not os.path.exists(orig_s):
+        if SHARES.relay(0) or not os.path.exists(orig_s):
             log(wc.T('w_id_source_not_locally', job_id, orig_s) if shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
             try:
                 api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/staging", timeout=5)
@@ -2273,7 +2312,7 @@ def process_job_thread(
                 orig_s = wc.relay_download_source_to_temp(
                     MANAGER_URL, job_id, WORKER_NAME, relay_s_dir, _check_cancel, _on_rel_dl, log_fn=log
                 )
-                use_relay_mode = True
+                src_relay = True
                 use_local_write = True
             except InterruptedError:
                 raise
@@ -2364,7 +2403,7 @@ def process_job_thread(
                     except Exception:
                         pass
             shutil.rmtree(os.path.join(j_tmp, "ISO_EXTRACT"), ignore_errors=True)
-            if not use_relay_mode:
+            if not src_relay:
                 shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
 
         for _pm_try in (0, 1):
@@ -2391,7 +2430,7 @@ def process_job_thread(
 
             do_stg = False
             s_low = orig_s.lower()
-            if not use_relay_mode:
+            if not src_relay:
                 if staging_mode == "Všechny formáty":
                     do_stg = True
                 elif staging_mode == "Jen ISO" and s_low.endswith(".iso"):
@@ -2410,7 +2449,7 @@ def process_job_thread(
 
             is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
             # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
-            shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
+            shared_hint = bool(do_stg and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
             sp_plan = wc.evaluate_disk_space_strategy(
                 LOCAL_TEMP_DIR, out_r, phys_sz, src_sz, is_4k_job,
                 use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
@@ -2808,7 +2847,7 @@ def process_job_thread(
             encode_completed_ok = True
 
             if not lpcm_tr:
-                if not use_relay_mode:
+                if not src_relay:
                     shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
                 wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
                 shared_src_e = None
@@ -2953,6 +2992,11 @@ def process_job_thread(
             }
 
             if use_local_write:
+                if not use_relay_mode:
+                    recheck_shares()
+                    if not outputs_direct():             # Outputs mezitím zmizelo: hotový film nečeká, odnese ho Manager
+                        use_relay_mode = True
+                        log(wc.T('w_id_outputs_by_manager', job_id))
                 slot_allowed = True
                 hold_reason = ""
                 try:

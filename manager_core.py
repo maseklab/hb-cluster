@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.20"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.21"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3158,7 +3158,7 @@ def worker_takes_job_resolution(pol, job) -> bool:
 
 worker_storage_state = {}   # worker → (úložiště OK podle posledního hlášení workeru, čas, od kdy to platí) – ping a jobs/next (2.15)
 WORKER_STORAGE_STATE_TTL_S = 120
-WORKER_STORAGE_GRACE_S = 30     # těsně po startu worker složky teprve ověřuje – do té doby na kartě nehlásit problém
+WORKER_STORAGE_GRACE_S = 90     # po startu worker složky teprve ověřuje a nedostupnou do minuty zastoupí Manager (2.16.0-dev.21) – do té doby na kartě nehlásit problém
 
 
 def note_worker_storage_ok(w_name: str, value):
@@ -3183,7 +3183,7 @@ def worker_storage_unavailable(w_name: str, now: float = None) -> bool:
 
 def worker_storage_view(w_name: str, telem: dict) -> str:
     """Jak se worker dostane ke zdrojům a výsledkům (karta workeru, Monitoring): ok = přímo, relay = přes Manager,
-    wait = zadanou složku nevidí a úlohy nedostává, '' = ještě se neví (2.16.0-dev.20; dřív web ukazoval „HTTP Relay“ i tehdy)."""
+    wait = zadanou složku nevidí a úlohy nedostává (worker ≤ 2.16.0-dev.20, nebo ji nevidí ani Manager), '' = ještě se neví."""
     if worker_storage_unavailable(w_name):
         return "wait" if time.time() - worker_storage_state[w_name][2] >= WORKER_STORAGE_GRACE_S else ""
     d = (telem or {}).get("diag")
@@ -3192,6 +3192,66 @@ def worker_storage_view(w_name: str, telem: dict) -> str:
     if "inputs_ok" not in d:
         return ""
     return "ok" if d.get("inputs_ok") and d.get("outputs_ok") else "relay"
+
+
+def worker_storage_lost(telem: dict) -> str:
+    """Zadané složky, které worker nevidí a zastupuje je Manager: in | out | both | '' (2.16.0-dev.21)."""
+    d = (telem or {}).get("diag")
+    v = str(d.get("sto_lost") or "") if isinstance(d, dict) else ""
+    return v if v in ("in", "out", "both") else ""
+
+
+# SLOŽKA INPUTS MANAGERU (2.16.0-dev.21): workerům, které své složky nevidí, posílá zdroje Manager. Když ji sám nevidí
+# (nepřipojil se NAS), úlohy pro ně počkají – jinak by jedna po druhé skončily chybou „zdroj nenalezen“. Čte se jen, když
+# se takový worker ptá na úlohu, a ve vlastním vlákně: odpojený NAS umí čtení složky zdržet i na minuty a přidělování
+# úloh na něj nesmí čekat. Dokud odpověď není, bere se složka jako nedostupná (worker se zeptá za pár sekund znovu).
+INPUTS_WATCH_S = 15
+_inputs_watch = {"ok": False, "ts": 0.0, "since": 0.0, "told": False}
+_inputs_watch_lock = threading.Lock()
+
+
+def _read_manager_inputs(done: threading.Event):
+    try:
+        with os.scandir(get_manager_inputs_dir()) as it:
+            ok = any(not e.name.startswith((".", "@", "#")) for e in it)
+    except OSError:
+        ok = False
+    _inputs_watch.update(ok=ok, ts=time.time(), since=0.0)
+    done.set()
+
+
+def manager_inputs_ready() -> bool:
+    """Vidí Manager ve své složce Inputs soubory?"""
+    w, done = _inputs_watch, None
+    with _inputs_watch_lock:
+        if not w["since"] and time.time() - w["ts"] > INPUTS_WATCH_S:
+            w["since"], done = time.time(), threading.Event()
+    if done:
+        threading.Thread(target=_read_manager_inputs, args=(done,), daemon=True).start()
+        done.wait(0.5)
+    return w["ok"] and time.time() - w["ts"] <= INPUTS_WATCH_S
+
+
+def hold_jobs_without_inputs(w_name: str) -> bool:
+    """Má worker počkat, protože by mu zdroj posílal Manager, ale sám svou složku Inputs nevidí? (Do logu jednou.)"""
+    if not worker_reads_via_manager(w_name):
+        return False
+    w = _inputs_watch
+    if manager_inputs_ready():
+        if w["told"]:
+            w["told"] = False
+            append_manager_log(T("api_inputs_back"))
+        return False
+    if not w["told"] and (not w["since"] or time.time() - w["since"] > 30):     # přečteno a nic tam není, nebo čtení vázne
+        w["told"] = True
+        append_manager_log(T("api_inputs_gone", get_manager_inputs_dir()))
+    return True
+
+
+def worker_reads_via_manager(w_name: str) -> bool:
+    """Dostává worker zdroje přes Manager? (Složku Inputs nemá zadanou, nebo ji nevidí.)"""
+    d = (worker_telemetry.get(w_name) or {}).get("diag")
+    return isinstance(d, dict) and d.get("inputs_ok") is False
 
 
 def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list:

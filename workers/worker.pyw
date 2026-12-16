@@ -5423,6 +5423,7 @@ class HandBrakeWorkerApp:
         self.remote_win_binaries = None
         self.remote_binary_gen = None
         self.handshake_state = {"verified": False, "inputs_ok": False, "outputs_ok": False}
+        self.shares = wc.ShareWatch()        # zadané složky, které worker nevidí → po chvíli přes Manager (2.16.0-dev.21)
         self.last_logged_handshake = None
         self.manager_reachable = True
         self.is_online_state = False
@@ -5655,23 +5656,27 @@ class HandBrakeWorkerApp:
 
     # ---- co okno ukazuje
     def storage_view(self) -> tuple:
-        """Úložiště pro okno a ikonu: (ok | relay | checking | problem, u problému co: in | out | both | diff_in | diff_out).
-        relay = složka není zadaná (nebo je relay zapnutý ručně) a přenáší Manager – není to chyba. Se zadanou, ale
-        nedostupnou složkou worker od Manageru nové úlohy nedostane."""
+        """Úložiště pro okno a ikonu: (ok | relay | checking | problem, co je špatně).
+        relay = přenáší Manager: složka není zadaná nebo je relay zapnutý ručně (bez poznámky), nebo ji worker nevidí
+        (2.16.0-dev.21; in | out | both = není dostupná, diff_in | diff_out = Manager vidí jinou složku).
+        problem = složku nevidí ani Manager (mgr_in | mgr_out), úlohy čekají."""
         hs = self.handshake_state or {}
         if not hs.get("verified"):
             return "checking", ""
         if self.is_storage_ok():
             return "ok", ""
-        if self.storage_ready():
-            return "relay", ""
-        in_set, out_set = self.shares_set()
+        ready, (in_set, out_set) = self.storage_ready(), self.shares_set()
         i, o = bool(hs.get("inputs_ok")) or not in_set, bool(hs.get("outputs_ok")) or not out_set
-        if (i and o) or time.time() - self._icon_start_ts < 90 or (hs.get("error") and not hs.get("local")):
-            return "checking", ""           # těsně po startu Windows složky teprve připojují; chyba na straně Manageru
-        if hs.get("local"):
-            return "problem", "both" if not i and not o else ("in" if not i else "out")
-        return "problem", "diff_in" if not i else "diff_out"
+        if (i and o) or not self._shares_checked():
+            return ("relay" if ready else "checking"), ""
+        bad = hs.get("local") or (False, False)     # které zadané složky nejsou z počítače dostupné (ostatní vidí Manager jinak)
+        what = {(True, True): "both", (True, False): "in", (False, True): "out"}.get(tuple(bad), "diff_in" if not i else "diff_out")
+        if ready:
+            return "relay", what if self.shares.sides() else ""
+        mgr = [n for n, seen, ok in (("mgr_in", i, self.shares.mgr_ok[0]), ("mgr_out", o, self.shares.mgr_ok[1])) if not seen and not ok]
+        if time.time() - self._icon_start_ts < 90 or not mgr:
+            return "checking", ""           # Windows složky teprve připojují, nebo je za chvíli zastoupí Manager
+        return "problem", mgr[0]
 
     def win_state(self) -> tuple:
         """Stav spojení v hlavičce okna: (barva štítku, text)."""
@@ -5720,10 +5725,11 @@ class HandBrakeWorkerApp:
             out.append({"id": "upd", "kind": "amber", "icon": "arrow-up-circle", "title": T("wnd_b_upd_fail", self.update_retry_state.get("target") or "?"),
                         "sub": T("wnd_b_upd_fail_d", wc.fmt_retry_time(self.update_blocked_until)), "btn": (T("wnd_upd_now"), "refresh", "sec", self.request_update_now)})
         st, what = self.storage_view()
-        if self.is_online_state and not ap and st == "problem":
+        if self.is_online_state and not ap and what:
             paths = {"in": self.get_cfg_share_dir("inputs_dir"), "out": self.get_cfg_share_dir("outputs_dir")}
             out.append({"id": "storage", "kind": "amber", "icon": "alert", "title": T("wnd_b_sto_" + what, paths.get(what.replace("diff_", ""), "")),
-                        "sub": T("wnd_b_sto_d"), "btn": (T("wnd_b_sto_btn"), "folder", "sec", lambda: self.win.show("set", "conn"))})
+                        "sub": T("wnd_b_sto_relay_d" if st == "relay" else "wnd_b_sto_d"),
+                        "btn": (T("wnd_b_sto_btn"), "folder", "sec", lambda: self.win.show("set", "conn"))})
         if self.is_online_state and not ap and self.tools_missing():
             out.append({"id": "tools", "kind": "sky", "icon": "download", "title": T("wnd_b_tools"), "sub": T("wnd_b_tools_d")})
         if self.any_running_job_paused():
@@ -5808,7 +5814,8 @@ class HandBrakeWorkerApp:
                 n["name"] = ("warn", T("wnd_n_name_bad"))
             elif norm != raw:
                 n["name"] = ("warn", T("wnd_n_name_adj", norm))
-        if hs.get("verified") and not (hs.get("error") and not hs.get("local")):
+        if self._shares_checked():
+            bad = dict(zip(("in", "out"), hs.get("local") or (False, False)))
             for k, ok_t in (("in", T("wnd_n_in_ok")), ("out", T("wnd_n_out_ok"))):
                 cfg_k, ok = ("inputs_dir", "outputs_dir")[k == "out"], hs.get("inputs_ok" if k == "in" else "outputs_ok")
                 if k in ch:
@@ -5817,7 +5824,8 @@ class HandBrakeWorkerApp:
                     free = hs.get("out_free_gb")
                     n[k] = ("ok", ok_t + (", " + T("wnd_disk_free", win_gb(free)) if k == "out" and free else ""))
                 elif self.get_cfg_share_dir(cfg_k):
-                    n[k] = ("warn", T("wnd_n_dir_bad" if hs.get("local") else "wnd_n_dir_diff"))
+                    t = T("wnd_n_dir_bad" if bad[k] else "wnd_n_dir_diff")
+                    n[k] = ("warn", f"{t}, {T('wnd_n_by_manager')}" if self.shares.relay(int(k == "out")) else t)
                 elif self._mgr_folders_seen:
                     n[k] = ("relay", T("wnd_n_in_relay" if k == "in" else "wnd_n_out_relay"))
         return n
@@ -6635,6 +6643,7 @@ class HandBrakeWorkerApp:
         if again:
             return
         self.log(wc.T('w_system_resumed_standby_reconnectin'))
+        self.shares.reset()                  # síťové disky se po probuzení teprve připojují
         threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
 
     def refresh_tray_and_window_icon(self, force: bool = False):
@@ -7560,12 +7569,52 @@ class HandBrakeWorkerApp:
         return bool(self.get_cfg_share_dir("inputs_dir")), bool(self.get_cfg_share_dir("outputs_dir"))
 
     def storage_ready(self) -> bool:
-        """Může worker dostávat úlohy? Složky jsou ověřené, nezadané, nebo je ručně zapnutý relay. Nový worker nejdřív
-        počká na výchozí složky z Manageru – bez nich by první úlohu zbytečně vzal přes Manager."""
+        """Může worker dostávat úlohy? Složky jsou ověřené, zastoupené Managerem (nezadané, nebo je worker delší dobu
+        nevidí), nebo je ručně zapnutý relay. Nový worker nejdřív počká na výchozí složky z Manageru – bez nich by první
+        úlohu zbytečně vzal přes Manager."""
         if self.is_storage_ok() or self.is_http_relay_active():
             return True
         hs = self.handshake_state or {}
-        return bool(self._mgr_folders_seen and hs.get("verified") and wc.storage_ready(hs, *self.shares_set()))
+        return bool(self._mgr_folders_seen and hs.get("verified") and wc.storage_ready(hs, *self.shares_set(), watch=self.shares))
+
+    def _shares_checked(self) -> bool:
+        """Proběhlo poslední ověření složek celé? (Výpadek spojení s Managerem o složkách nic neříká.)"""
+        hs = self.handshake_state or {}
+        return bool(hs.get("verified") and (hs.get("local") or not hs.get("error")))
+
+    def outputs_direct(self) -> bool:
+        """Může worker výsledek zapsat sám? Ne do složky, ve které Manager výsledky nevidí (jiná složka než jeho)."""
+        d, hs = self.get_outputs_dir(), self.handshake_state or {}
+        if not d or (self._shares_checked() and not hs.get("outputs_ok") and not (hs.get("local") or (False, False))[1]):
+            return False
+        return os.path.isdir(d)
+
+    def share_diag(self) -> dict:
+        """Složky pro Manager (karta workeru, Monitoring): vidí je worker přímo? sto_lost = zadané, které zastupuje Manager."""
+        hs = self.handshake_state or {}
+        if self._shares_checked():
+            in_ok, out_ok = bool(hs.get("inputs_ok")), bool(hs.get("outputs_ok"))
+        else:
+            d_in, d_out = self.get_inputs_dir(), self.get_outputs_dir()
+            in_ok, out_ok = bool(d_in and os.path.exists(d_in)), bool(d_out and os.path.exists(d_out))
+        return {"inputs_ok": in_ok, "outputs_ok": out_ok, "nas_dl_ok": in_ok, "nas_out_ok": out_ok, "sto_lost": self.shares.sides()}
+
+    def note_share_switch(self):
+        """Přechod na přenos přes Manager a zpět: řádek do logu, okno a hned i karta workeru na Manageru."""
+        sw = self.shares.switched()
+        if sw is None:
+            return
+        self.log(wc.share_switch_text(sw, self.get_cfg_share_dir("inputs_dir"), self.get_cfg_share_dir("outputs_dir")))
+        if self.cached_diag:
+            self.cached_diag.update(self.share_diag())
+        self._win_refresh()
+        self.refresh_tray_and_window_icon()
+
+    def recheck_shares(self):
+        """Těsně před úlohou a před uložením filmu: nezmizela složka? A vidí už worker tu, kterou zatím zastupuje Manager?"""
+        if self.shares.recheck_due() or wc.shares_gone(self.handshake_state, self.get_inputs_dir(), self.get_outputs_dir()):
+            self.perform_storage_handshake(force_log=False)
+        self.note_share_switch()
 
     def _folders_from_manager(self):
         """Složky doplněné z Manageru ukáže v polích Připojení (rozepsanou změnu nepřepíše)."""
@@ -7606,6 +7655,7 @@ class HandBrakeWorkerApp:
             relay = self.is_http_relay_active()
             if not in_set and not out_set:                        # bez složek není co ověřovat, všechno jde přes Manager
                 self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False}
+                self.shares.reset()
                 self.set_connection_status(self.is_online_state)
                 if self._mgr_folders_seen and (force_log or self.last_logged_handshake != "relay"):
                     self.last_logged_handshake = "relay"
@@ -7615,23 +7665,12 @@ class HandBrakeWorkerApp:
             st_check = wc.check_worker_storage_accessible(in_dir, out_dir)
             local_in_ok = bool(st_check.get("inputs_ok"))
             local_out_ok = bool(st_check.get("outputs_ok"))
+            bad = (in_set and not local_in_ok, out_set and not local_out_ok)
+            bad_state = {"error": st_check.get("reason") or "Storage path inaccessible",
+                         "local": bad} if any(bad) else {}        # zjistil to worker sám (složka není dostupná), ne Manager
 
-            if (in_set and not local_in_ok) or (out_set and not local_out_ok):
-                self.handshake_state = {
-                    "verified": True,
-                    "inputs_ok": local_in_ok,
-                    "outputs_ok": local_out_ok,
-                    "error": st_check.get("reason", "Storage path inaccessible"),
-                    "local": True                          # zjistil to worker sám (složka není dostupná), ne Manager
-                }
-                self.set_connection_status(self.is_online_state)
-                tup = ("local", local_in_ok, local_out_ok, in_set, out_set)
-                if force_log or tup != self.last_logged_handshake:
-                    self.last_logged_handshake = tup
-                    reason = st_check.get("reason") or "Inputs/Outputs path inaccessible"
-                    self.log(f"{wc.T('w_manager_online_storage_unreachable')}: {reason}")
-                return
-
+            # Manager se ptá i tehdy, když tu není dostupná žádná složka – řekne, jestli ji vidí aspoň on (jinak ji nemá kdo
+            # zastoupit), a bez spojení s ním se o složkách nic nesoudí (počítač nejspíš jen nemá síť)
             r_init = api_request("POST", f"{srv}/api/workers/handshake", json={"worker_name": w_name, "phase": "init"}, timeout=8)
             if r_init.status_code != 200:
                 self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False, "error": f"Manager handshake HTTP {r_init.status_code}"}
@@ -7643,19 +7682,20 @@ class HandBrakeWorkerApp:
             w_out = idat.get("wrk_out_probe_filename", "")
 
             saw_out = False
-            if m_out and out_dir and os.path.isdir(out_dir):
+            if m_out and local_out_ok:
                 # S11 (2.16.0-dev.16): až 12 s, když Outputs dosud fungovalo – Windows si obsah síťové složky pamatuje 10 s
                 # (dřív ~1 s → „HTTP RELAY“); při relay krátce
                 saw_out = wc.wait_probe_token(os.path.join(out_dir, m_out), token, wc.storage_probe_wait_s(self.handshake_state))
 
-            if w_out and out_dir and os.path.isdir(out_dir):
+            if w_out and local_out_ok:
                 try:
                     with open(os.path.join(out_dir, w_out), "w", encoding="utf-8") as f:
                         f.write(token)
                 except Exception:
                     pass
 
-            saw_in = wc.inputs_match_manager(in_dir, idat)    # jména + velikosti vzorku souborů (Manager do Inputs nic nepíše)
+            # jména + velikosti vzorku souborů (Manager do Inputs nic nepíše)
+            saw_in = local_in_ok and wc.inputs_match_manager(in_dir, idat)
 
             r_ver = api_request(
                 "POST", f"{srv}/api/workers/handshake",
@@ -7671,16 +7711,20 @@ class HandBrakeWorkerApp:
                 in_ok = bool(vd.get("inputs_ok"))
                 out_ok = bool(vd.get("outputs_ok"))
                 free = wc.get_disk_free_gb(out_dir) if out_ok else 0
-                self.handshake_state = {"verified": True, "inputs_ok": in_ok, "outputs_ok": out_ok, "out_free_gb": max(0.0, float(free or 0))}
+                self.handshake_state = {"verified": True, "inputs_ok": in_ok, "outputs_ok": out_ok, "out_free_gb": max(0.0, float(free or 0)), **bad_state}
+                self.shares.note((in_ok, out_ok), (in_set, out_set), (idat.get("sample_inputs_files") != [], bool(m_out)))
                 self.set_connection_status(self.is_online_state)
-                tup = (in_ok, out_ok, in_set, out_set)
+                tup = (in_ok, out_ok, in_set, out_set) + bad
                 if force_log or tup != self.last_logged_handshake:
                     self.last_logged_handshake = tup
-                    if in_ok and out_ok:
+                    if bad_state:
+                        self.log(f"{wc.T('w_manager_online_storage_unreachable')}: {bad_state['error']}")
+                    elif in_ok and out_ok:
                         self.log(wc.T('w_storage_handshake_ok_inputs'))
                     else:
                         self.log(wc.T('w_storage_handshake_inputs_outputs', wc.storage_side_text(in_ok, in_set, relay),
                                       wc.storage_side_text(out_ok, out_set, relay, 'R/W OK')))
+                self.note_share_switch()
             else:
                 self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False, "error": f"Verify HTTP {r_ver.status_code}"}
                 self.set_connection_status(self.is_online_state)
@@ -7736,10 +7780,6 @@ class HandBrakeWorkerApp:
         mkv_ver = probe_win_binary_version(mm_res, "--version", r"v(\d+\.\d+(?:\.\d+)?)", "OK") if mm_ok else ""
         sz_ver = probe_win_binary_version(sz_res, "i", r"7-Zip\s+(?:[\(\[][^\)\]]+[\)\]]\s+)?(\d+\.\d+)", "OK") if sz_ok else ""
 
-        in_dir = self.get_inputs_dir()
-        out_dir = self.get_outputs_dir()
-        in_ok = bool(in_dir and os.path.exists(in_dir))
-        out_ok = bool(out_dir and os.path.exists(out_dir))
         t_free = 0.0
         try:
             os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
@@ -7781,10 +7821,7 @@ class HandBrakeWorkerApp:
             "sevenzip_ok": sz_ok,
             "sevenzip_version": sz_ver,
             "sevenzip_md5": wc.compute_file_md5(cp.get("7z") or sz_res),
-            "inputs_ok": in_ok,
-            "outputs_ok": out_ok,
-            "nas_dl_ok": in_ok,
-            "nas_out_ok": out_ok,
+            **self.share_diag(),
             "temp_free_gb": t_free
         }
         return self.cached_diag
@@ -8225,10 +8262,16 @@ class HandBrakeWorkerApp:
                                 pass
                             last_p_ui[1] = nt
 
-                    st_dir = self.get_outputs_dir()
-                    if not use_relay_out and st_dir and st_dir.startswith("\\\\") and not os.path.isdir(st_dir):
-                        self.ensure_smb_shares_connected()
-                    if use_relay_out or not (st_dir and os.path.isdir(st_dir)):
+                    if not use_relay_out:
+                        st_dir = self.get_outputs_dir()
+                        if st_dir.startswith("\\\\") and not os.path.isdir(st_dir):
+                            self.ensure_smb_shares_connected()
+                        self.recheck_shares()
+                    by_mgr = use_relay_out or not self.outputs_direct()
+                    own_final = str(meta.get("final_d") or "")
+                    if by_mgr and own_final:
+                        pass                               # film se uložil ještě před výpadkem složky, stačí ho potvrdit
+                    elif by_mgr:
                         if not meta.get("relay_uploaded"):
                             rel_res = wc.relay_upload_output_to_manager(
                                 self.config["server_url"].rstrip("/"), jid, self.config["worker_name"],
@@ -8242,7 +8285,6 @@ class HandBrakeWorkerApp:
                         o_refuse = wc.output_target_refusal(orig_d, "", self.get_inputs_dir())
                         if o_refuse:
                             raise RuntimeError(o_refuse)
-                        own_final = str(meta.get("final_d") or "")
                         if own_final and os.path.isfile(own_final) and wc.get_file_size(own_final) == o_sz:
                             final_d = own_final            # doručeno už při minulém pokusu (pád před potvrzením)
                         else:
@@ -8449,6 +8491,7 @@ class HandBrakeWorkerApp:
         self.discard_conn()                    # pole ukážou, co se opravdu uložilo
         self.root.title(f"HB Worker [{self.config['worker_name']}] v{CURRENT_VERSION}")
         self.handshake_state = {"verified": False, "inputs_ok": False, "outputs_ok": False}
+        self.shares.reset()
         self._win_refresh()
         self.refresh_tray_and_window_icon()
         self.log(wc.T('w_settings_saved_running_bidirection'))
@@ -8538,9 +8581,11 @@ class HandBrakeWorkerApp:
             logs_sent = not new_logs   # audit 2.14.0, nález 8: neodeslané řádky logu se vrátí do fronty
             if not snap:
                 try:
-                    if not self.storage_ready():
+                    self.note_share_switch()
+                    ready = self.storage_ready()
+                    if not ready or self.shares.sides():       # když složku zastupuje Manager, úlohy běží – stačí po minutě
                         now_t = time.time()
-                        if now_t - getattr(self, "_last_storage_retry", 0) > 20:
+                        if now_t - getattr(self, "_last_storage_retry", 0) > (60 if ready else 20):
                             self._last_storage_retry = now_t
                             threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
 
@@ -9455,7 +9500,8 @@ class HandBrakeWorkerApp:
         bd_pl_checked, bd_title_fix = False, 0    # ověření playlistu Blu-ray (jednou na úlohu; oprava čísla titulu)
         pm_stat = ""
         keep_temp_for_disk_hold = False
-        use_relay_mode = False
+        use_relay_mode = False           # výsledek odejde přes Manager
+        src_relay = False                # zdroj přišel přes Manager (leží v Temp, nikam dál se nekopíruje)
         shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
         encode_completed_ok = False
         saved_meta_obj = None
@@ -9515,13 +9561,15 @@ class HandBrakeWorkerApp:
                 r_src = str(it["Title"]["Path"])
             if not r_src and isinstance(it.get("uiSettings"), dict):
                 r_src = str(it["uiSettings"].get("source") or "")
+            self.recheck_shares()
+            by_mgr = self.shares.relay(0)                         # složku Inputs worker delší dobu nevidí
             orig_s = self.resolve_worker_source_path(r_src, verified_rel_source)
             orig_disp = os.path.basename((orig_s or r_src).replace("\\", "/").rstrip("/")) or f"Job_{job_id}"
 
-            if orig_s and orig_s.startswith("\\\\") and not os.path.exists(orig_s):
+            if not by_mgr and orig_s and orig_s.startswith("\\\\") and not os.path.exists(orig_s):
                 self.ensure_smb_shares_connected()
 
-            if not orig_s or not os.path.exists(orig_s):
+            if by_mgr or not orig_s or not os.path.exists(orig_s):
                 self.log(wc.T('w_id_source_not_locally', job_id, orig_s) if self.shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
                 self.update_job_ui(job_id, "relay")
                 try:
@@ -9554,7 +9602,7 @@ class HandBrakeWorkerApp:
                         relay_s_dir, _check_cancel, _on_rel_dl, log_fn=self.log
                     )
                     orig_disp = os.path.basename(orig_s.rstrip("\\/"))
-                    use_relay_mode = True
+                    src_relay = True
                     use_local_write = True
                 except InterruptedError:
                     raise
@@ -9595,7 +9643,7 @@ class HandBrakeWorkerApp:
                 d_base = bn_only + ".mkv"
 
             st_p = self.get_outputs_dir()
-            if not st_p or not os.path.isdir(st_p):
+            if not st_p or not self.outputs_direct():
                 use_relay_mode = True
                 use_local_write = True
                 st_p = j_tmp
@@ -9648,7 +9696,7 @@ class HandBrakeWorkerApp:
                         except Exception:
                             pass
                 shutil.rmtree(os.path.join(j_tmp, "ISO_EXTRACT"), ignore_errors=True)
-                if not use_relay_mode:
+                if not src_relay:
                     shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
 
             for _pm_try in (0, 1):
@@ -9675,7 +9723,7 @@ class HandBrakeWorkerApp:
 
                 do_stg = False
                 s_low = orig_s.lower()
-                if not use_relay_mode:
+                if not src_relay:
                     if staging_mode == "Všechny formáty":
                         do_stg = True
                     elif staging_mode == "Jen ISO" and s_low.endswith(".iso"):
@@ -9694,7 +9742,7 @@ class HandBrakeWorkerApp:
 
                 is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
                 # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
-                shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
+                shared_hint = bool(do_stg and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
                 sp_plan = wc.evaluate_disk_space_strategy(
                     LOCAL_TEMP_DIR, st_p, phys_sz, src_sz, is_4k_job,
                     use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
@@ -10124,7 +10172,7 @@ class HandBrakeWorkerApp:
                 self.update_job_ui(job_id, "finish", 100.0)
 
                 if not lpcm_tr:
-                    if not use_relay_mode:
+                    if not src_relay:
                         shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
                     wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
                     shared_src_e = None
@@ -10275,6 +10323,13 @@ class HandBrakeWorkerApp:
 
                 # Koordinace volného místa na výstupu (Storage Guard) a přesun do Outputs
                 if use_local_write:
+                    if not use_relay_mode:
+                        if orig_d.startswith("\\\\") and not os.path.isdir(st_p):
+                            self.ensure_smb_shares_connected()
+                        self.recheck_shares()
+                        if not self.outputs_direct():    # Outputs mezitím zmizelo: hotový film nečeká, odnese ho Manager
+                            use_relay_mode = True
+                            self.log(wc.T('w_id_outputs_by_manager', job_id))
                     slot_allowed = True
                     hold_reason = ""
                     try:
@@ -10350,8 +10405,6 @@ class HandBrakeWorkerApp:
                                 complete_pl["final_dest_path"] = rel_res["final_dest_path"]
                             self.log(wc.T('w_id_http_relay_upload', job_id))
                         else:
-                            if orig_d.startswith("\\\\") and not os.path.isdir(st_p):
-                                self.ensure_smb_shares_connected()
                             self.log(wc.T('w_id_encoding_finished_moving', job_id))
                             os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                             wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _check_cancel, _on_cpy_prog)
