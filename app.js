@@ -2561,6 +2561,9 @@ const HB_APP = createApp({
     // „poskakoval“ po ~5 %. Mezi hlášeními se procenta, uplynulý čas a ETA dopočítávají rychlostí podle ETA z HandBrake
     // a plynule se dorovnávají k odhadu (bez zastavení u hlášení, nikdy zpět, nejvýš ~6 s dopředu). Jen zobrazení –
     // worker, Manager ani log se nemění. Přepočet jednou za tik (progTick), ať nezáleží na počtu volání v šabloně.
+    // Po návratu na stránku se nic nedorovnává (2.16.0-dev.22): skrytá záložka prohlížeče má stav starý až minutu, takže se
+    // hned ukáže odhad podle rychlosti převodu a s prvním novým stavem přesná hodnota – dřív procenta po návratu pár vteřin
+    // dojížděla třeba o dvacet. Stejně i po přepnutí z jiné záložky Manageru.
     _jobLive(job) {
       void this.progTick;                       // překreslení každých 500 ms (timer v mounted)
       if (!this._progSm) this._progSm = new Map();
@@ -2574,21 +2577,32 @@ const HB_APP = createApp({
       const eta = Math.max(0, Number(job.eta_sec) || 0);
       let s = this._progSm.get(job.id);
       if (!s || p < s.p - 1) {                  // nová úloha nebo spuštěná znovu od začátku
-        s = { p, tp: now, e, eta, te: now, shown: p, elShown: e, last: now, tick: this.progTick, now };
+        s = { p, tp: now, e, eta, te: now, shown: p, elShown: e, last: now, tick: this.progTick, now, lim: 6, seq: this._stateSeq, est: false };
         this._progSm.set(job.id, s);
         return s;
       }
       if (p !== s.p) { s.p = p; s.tp = now; }
       if (e !== s.e) { s.e = e; s.eta = eta; s.te = now; }
-      if (s.tick !== this.progTick) {
+      const back = now - s.last > 3000;           // stránka průběh mezitím nepočítala (byla skrytá nebo na jiné záložce)
+      const exact = s.est && s.seq !== this._stateSeq;   // po odhadu ze starého stavu přišel nový
+      if (s.tick !== this.progTick || back || exact) {
         const d = Math.max(0, Math.min(2, (now - s.last) / 1000));
         const age = (now - s.tp) / 1000;          // stáří posledního hlášení (normálně do ~7 s: 5 s worker + 2 s dotaz)
         const rate = s.eta > 0 ? (100 - s.p) / s.eta : (s.e > 5 && s.p > 0 ? s.p / s.e : 0);   // % za sekundu
-        const target = s.p + rate * Math.min(6, age);
-        const nat = s.shown + rate * Math.max(0, Math.min(1, (8 - age) / 2)) * d;   // bez hlášení se po 6–8 s zastaví
-        // dorovnání k odhadu: dopředu rychleji (0,5), při náskoku jen zpomalit (0,25) – nikdy zpět, bez skoků
-        s.shown = Math.min(99.9, Math.max(s.shown, nat + (target > nat ? 0.5 : 0.25) * (target - nat)));
-        s.elShown = Math.max(s.elShown, s.e + Math.min(6, (now - s.te) / 1000));
+        if (back || exact) {
+          const old = Math.max(0, (now - (this._stateAt || now)) / 1000 - 3);   // jak dlouho se stránka Manageru neptala
+          s.lim = 6 + Math.min(90, old);
+          s.est = old > 0;
+          s.shown = Math.min(99.9, s.p + rate * Math.min(s.lim, age));
+          s.elShown = s.e + Math.min(s.lim, (now - s.te) / 1000);
+        } else {
+          const target = s.p + rate * Math.min(6, age);
+          const nat = s.shown + rate * Math.max(0, Math.min(1, (8 - age) / 2)) * d;   // bez hlášení se po 6–8 s zastaví
+          // dorovnání k odhadu: dopředu rychleji (0,5), při náskoku jen zpomalit (0,25) – nikdy zpět, bez skoků
+          s.shown = Math.min(99.9, Math.max(s.shown, nat + (target > nat ? 0.5 : 0.25) * (target - nat)));
+          s.elShown = Math.max(s.elShown, s.e + Math.min(6, (now - s.te) / 1000));
+        }
+        s.seq = this._stateSeq;
         s.last = now;
         s.tick = this.progTick;
       }
@@ -2617,7 +2631,7 @@ const HB_APP = createApp({
     },
     jobEtaLive(job) {
       const s = this._jobLive(job);
-      return s ? Math.max(0, Math.ceil(s.eta - Math.min(6, (s.now - s.te) / 1000))) : (Number(job?.eta_sec) || 0);
+      return s ? Math.max(0, Math.ceil(s.eta - Math.min(s.lim, (s.now - s.te) / 1000))) : (Number(job?.eta_sec) || 0);
     },
     _progTickRun() {
       if (document.hidden || !['queue', 'monitoring'].includes(this.activeTab)) return;
@@ -2627,6 +2641,28 @@ const HB_APP = createApp({
         Array.from(this._progSm.keys()).forEach(id => { if (!ids.has(id)) this._progSm.delete(id); });
       }
       if (live.length) this.progTick++;
+    },
+    // Návrat na stránku (záložka prohlížeče byla skrytá nebo počítač spal): hned nový stav, a dokud se nevykreslí,
+    // ukazatele neanimovat (třída hb-snap) – jinak by viditelně dojížděly ze staré hodnoty na novou (2.16.0-dev.22).
+    onPageBack() {
+      document.documentElement.classList.add('hb-snap');
+      this._backAt = Date.now();
+      clearTimeout(this._backTimer);
+      this._backTimer = setTimeout(() => this.pageBackDone(true), 2500);   // Manager neodpovídá
+      this.progTick++;
+      // dotaz rozdělaný ještě před uspáním počítače už neodpoví a nový by čekal, až vyprší (8 s)
+      if (this.isFetchingState && Date.now() - (this._stateAskAt || 0) > 2000) this._stateCtrl?.abort();
+      this.fetchState(true);
+      if (this.activeTab === 'prep' || this.prepActiveCount > 0) {
+        this._backPrep = true;
+        this.prepFetch(false).finally(() => { this._backPrep = false; this.prepSchedule(); this.pageBackDone(); });
+      }
+    },
+    pageBackDone(force = false) {
+      if (!this._backAt || (!force && (this._backPrep || (this._stateAt || 0) < this._backAt))) return;   // ještě něco chybí
+      this._backAt = 0;
+      clearTimeout(this._backTimer);
+      this.$nextTick(() => requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('hb-snap'))));
     },
     isJobFrozenOrDiskPaused(job) {
       if (!job) return false;
@@ -8460,8 +8496,9 @@ const HB_APP = createApp({
         return;
       }
       this.isFetchingState = true;
+      this._stateAskAt = Date.now();
       const fetchSettingsSeq = this._settingsMutationSeq;
-      const ctrl = new AbortController();
+      const ctrl = this._stateCtrl = new AbortController();
       const tid = setTimeout(() => ctrl.abort(), 8000);
       try {
         const r = await this.apiFetch('/api/v2/state', { cache: 'no-store', signal: ctrl.signal });
@@ -8510,8 +8547,11 @@ const HB_APP = createApp({
             const nextW = d.workers.find(w => w.worker_name === focusedWorker);
             if (prevW && nextW) nextW.max_slots = prevW.max_slots;
           }
+          this._stateAt = Date.now();                // kdy a po kolikáté přišel stav (průběh po návratu na stránku)
+          this._stateSeq = (this._stateSeq || 0) + 1;
           this.state = d;
           this.stateLoaded = true;
+          this.pageBackDone();
           {
             // logo: jedno kolo animace po otevření Manageru a při každém nově spuštěném převodu
             const act = this.totalActiveCount;
@@ -10231,7 +10271,7 @@ const HB_APP = createApp({
     window.addEventListener('dragleave', this.onWindowDragLeave, false);
     window.addEventListener('drop', this.onWindowDrop, false);
     this.pollTimer = setInterval(() => this.fetchState(false), 2000);
-    this._onVisibility = () => { if (!document.hidden) this.fetchState(true); };
+    this._onVisibility = () => { if (!document.hidden) this.onPageBack(); };
     document.addEventListener('visibilitychange', this._onVisibility);
     this.ghcrTimer = setInterval(() => this.checkGhcrUpdate(false, true), 5 * 60 * 1000);
     this.kofiTimer = setInterval(() => { this.kofiHour = new Date().getHours(); }, 60000);
@@ -10243,6 +10283,7 @@ const HB_APP = createApp({
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.progTimer) clearInterval(this.progTimer);
     if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
+    if (this._backTimer) clearTimeout(this._backTimer);
     if (this.ghcrTimer) clearInterval(this.ghcrTimer);
     if (this.kofiTimer) clearInterval(this.kofiTimer);
     if (this.idlePanelTimer) clearInterval(this.idlePanelTimer);

@@ -44,6 +44,7 @@ import shutil
 import traceback
 import importlib
 import importlib.util
+import _tkinter
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox, filedialog
@@ -2439,6 +2440,73 @@ def apply_windows_dark_titlebar(tk_win):
         pass
 
 
+def _top_hwnd(tk_win):
+    return ctypes.windll.user32.GetParent(tk_win.winfo_id()) or tk_win.winfo_id()
+
+
+def window_cloak(tk_win, on: bool) -> bool:
+    """Skryje okno jen na obrazovce (DWM „cloak“, Windows 8+): pro Windows je dál otevřené a kreslí se, jen ho nikdo nevidí."""
+    try:
+        v = ctypes.c_int(1 if on else 0)
+        return ctypes.windll.dwmapi.DwmSetWindowAttribute(_top_hwnd(tk_win), 13, ctypes.byref(v), ctypes.sizeof(v)) == 0
+    except Exception:
+        return False
+
+
+def window_in_front(tk_win) -> bool:
+    try:
+        return ctypes.windll.user32.GetForegroundWindow() == _top_hwnd(tk_win)
+    except Exception:
+        return False
+
+
+def window_paint_now(tk_win):
+    """Dokreslí celé okno hned, ne až v hlavní smyčce: kreslicí zprávy všem prvkům a odložené kreslení Tk. Časovače a data
+    z jiných vláken počkají, takže se uprostřed nic dalšího nespustí. Nejdéle vteřinu – zbytek dokreslí hlavní smyčka."""
+    flags, end = _tkinter.WINDOW_EVENTS | _tkinter.DONT_WAIT, time.monotonic() + 1.0
+    while True:                                          # vykreslení může změnit rozměry a ty zase vykreslení (Nastavení 6×)
+        try:
+            ctypes.windll.user32.RedrawWindow(_top_hwnd(tk_win), None, None, 0x0180)      # RDW_UPDATENOW | RDW_ALLCHILDREN
+        except Exception:
+            pass
+        n = 0
+        while time.monotonic() < end and tk_win.tk.dooneevent(flags):
+            n += 1
+        tk_win.update_idletasks()
+        if not n or time.monotonic() > end:
+            break
+    try:
+        ctypes.windll.gdi32.GdiFlush()
+    except Exception:
+        pass
+
+
+class window_swap:
+    """with window_swap(rám): v rámu se postaví nový obsah, ale na obrazovce do konce zůstane starý (WM_SETREDRAW). Jinak byla
+    po kliknutí na záložku chvíli vidět prázdná plocha a pak prvky, které se teprve rovnaly na své místo (2.16.0-dev.22)."""
+
+    def __init__(self, frame):
+        self.frame, self.hwnd = frame, 0
+
+    def __enter__(self):
+        if self.frame.winfo_viewable():
+            self.hwnd = self.frame.winfo_id()
+            ctypes.windll.user32.SendMessageW(self.hwnd, 0x000B, 0, 0)                # WM_SETREDRAW vypnout
+        return self
+
+    def __exit__(self, *exc):
+        if not self.hwnd:
+            return False
+        try:
+            if exc[0] is None:
+                self.frame.update_idletasks()                                         # všechno na konečné místo, ještě neviditelně
+        finally:
+            ctypes.windll.user32.SendMessageW(self.hwnd, 0x000B, 1, 0)
+            ctypes.windll.user32.RedrawWindow(self.hwnd, None, None, 0x0085)          # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
+        window_paint_now(self.frame.winfo_toplevel())
+        return False
+
+
 class FILETIME(ctypes.Structure):
     _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
@@ -4327,6 +4395,11 @@ class WorkerWindow:
 
     # ------------------------------------------------------------------ stavba
     def build(self):
+        """Postaví celé okno (při změně jazyka znovu – staré zůstane na obrazovce, dokud není nové hotové)."""
+        with window_swap(self.root):
+            self._build()
+
+    def _build(self):
         old = list(self.root.winfo_children())
         self._dlg = None
         ui = self.ui = UiKit(self.root)
@@ -4593,15 +4666,16 @@ class WorkerWindow:
         self.tab = tab if tab in ("jobs", "set", "log") else "jobs"
         if section:
             self.section = section
-        old, self._ban, self._cards, self._logw = self.page, {}, None, None
-        self._notes, self._flash = {}, {}
-        self.page = tk.Frame(self.main, bg=TH.bg)
-        {"jobs": self._page_jobs, "set": self._page_set, "log": self._page_log}[self.tab](self.page)
-        if old is not None:
-            old.destroy()
-        self.page.pack(fill="both", expand=True)
-        self._sig.pop("tabs", None)
-        self.refresh()
+        with window_swap(self.main):
+            old, self._ban, self._cards, self._logw = self.page, {}, None, None
+            self._notes, self._flash = {}, {}
+            self.page = tk.Frame(self.main, bg=TH.bg)
+            {"jobs": self._page_jobs, "set": self._page_set, "log": self._page_log}[self.tab](self.page)
+            if old is not None:
+                old.destroy()
+            self.page.pack(fill="both", expand=True)
+            self._sig.pop("tabs", None)
+            self.refresh()
 
     def _wheel(self, e):
         d = {4: -60.0, 5: 60.0}.get(getattr(e, "num", 0), -getattr(e, "delta", 0) / 2.0)
@@ -5308,6 +5382,9 @@ class HandBrakeWorkerApp:
         self._ota_clear_at = 0.0
         self.is_in_tray = False
         self._win_zoomed = False
+        self._painting = False            # okno se právě kreslí skryté (_show_painted)
+        self._win_hidden = True           # okno nebylo vidět (start, lišta u hodin, minimalizace) – viz _on_root_state_event
+        self._paint_ms = 0.0              # nejdelší vykreslení okna od startu (do souboru s logem)
         self._smb_connect_lock = threading.Lock()
         self._smb_alias = {}            # "\\\\host\\share" (malými) -> "\\\\jiný-název\\share" (konflikt se síťovými disky uživatele)
         self._smb_alias_logged = set()
@@ -5481,7 +5558,6 @@ class HandBrakeWorkerApp:
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
-            self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
             if self.needs_manager_url_setup:
                 self.win.focus_url()
         elif ota_restore_state == "tray":
@@ -5491,19 +5567,16 @@ class HandBrakeWorkerApp:
             self._cached_win_state = "iconic"
             self.root.deiconify()        # a never-mapped Tk window has to be mapped first, otherwise iconify() only
             self.root.iconify()          # remembers the state and the window would not appear on the taskbar at all
-            self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
         elif ota_restore_state == "normal":
             # window was open before the update → open again (start_in_tray applies to starts with Windows only)
             self.is_in_tray = False
             self.root.deiconify()
-            self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
         else:
             if self.is_bg_boot or self.is_desktop_takeover or self.wait_session0_handover or (self.is_autostart_login and self.config.get("start_in_tray")):
                 self.hide_to_tray()
             else:
                 self.is_in_tray = False
                 self.root.deiconify()
-                self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
 
         raw_auto = str(self.config.get("autostart_mode") or "").strip().lower()
         if raw_auto == "before_login" or (not raw_auto and self.config.get("run_before_login")):
@@ -7216,11 +7289,43 @@ class HandBrakeWorkerApp:
             st = str(self.root.state() or "").lower()
             if st:
                 self._cached_win_state = st
-            if _event is not None and _event.type == tk.EventType.Map and self.win is not None:
-                self.win.refresh()
-                self.win.draw_load()
+            if _event is None or self.win is None:
+                return
+            if _event.type == tk.EventType.Unmap:
+                self._win_hidden = True
+            elif _event.type == tk.EventType.Map and st != "iconic":
+                hidden, self._win_hidden = self._win_hidden, False
+                if hidden and not self._painting:
+                    self._show_painted()
+                else:                                    # zvětšení a zmenšení okna hlásí Tk taky jako <Map>
+                    self.win.refresh()
+                    self.win.draw_load()
         except Exception:
             pass
+
+    def _show_painted(self, show=None):
+        """Ukáže okno, až když je celé vykreslené (2.16.0-dev.22). Windows otevřou okno hned, ale každý prvek se do něj kreslí
+        zvlášť a naposledy – po otevření z lišty u hodin nebo z hlavního panelu tak 0,1–0,3 s svítila jen černá plocha.
+        show = čím okno otevřít (z lišty u hodin); bez něj už ho otevřely samy Windows (hlavní panel, start programu)."""
+        self._painting, t0 = True, time.perf_counter()
+        front = show is None and window_in_front(self.root)
+        window_cloak(self.root, True)
+        try:
+            if show is not None:
+                show()
+            apply_windows_dark_titlebar(self.root)
+            self.win.refresh()
+            self.win.draw_load()
+            window_paint_now(self.root)
+        finally:
+            self._painting = False
+            window_cloak(self.root, False)
+        if front and not window_in_front(self.root):
+            self.root.focus_force()                      # kdyby Windows skryté okno mezitím přeskočily, klávesnice zůstane v něm
+        ms = (time.perf_counter() - t0) * 1000
+        if ms > self._paint_ms:                          # jen nejpomalejší otevření od startu, ať se log neplní
+            self._paint_ms = ms
+            write_file_log(wc.T("w_ui_painted", round(ms)))
 
     def hide_to_tray(self):
         try:
@@ -7234,19 +7339,23 @@ class HandBrakeWorkerApp:
     def restore_from_tray(self):
         self.is_in_tray = False
         self._cached_win_state = "normal"
-        self.root.deiconify()
-        try:
-            self.root.state("zoomed" if self._win_zoomed else "normal")
-        except Exception:
-            pass
-        self.root.lift()
+
+        def _open():
+            self.root.deiconify()
+            try:
+                self.root.state("zoomed" if self._win_zoomed else "normal")
+            except Exception:
+                pass
+            self.root.lift()
+        if str(self.root.state()) in ("normal", "zoomed") and self.root.winfo_viewable():
+            self.root.lift()                             # okno je otevřené, jen za jinými – velikost nechat, jak je
+        else:
+            self._show_painted(_open)
         self.root.focus_force()
-        apply_windows_dark_titlebar(self.root)
         # Windows 11 drží po skrytí do traye starou velkou ikonu v mezipaměti hlavního panelu → znovu nastavit
         # hned a ještě jednou po chvíli (až Explorer tlačítko okna znovu vytvoří).
-        self.refresh_tray_and_window_icon(force=True)
+        self.root.after(1, lambda: self.refresh_tray_and_window_icon(force=True))
         self.root.after(400, lambda: self.refresh_tray_and_window_icon(force=True))
-        self._win_refresh()
 
     def get_current_window_state_for_ota(self) -> str:
         # Thread-safe: nevolá self.root.state() z worker_loop vlákna.

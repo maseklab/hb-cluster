@@ -34,6 +34,9 @@ Core UI Architecture:
   <link rel="stylesheet" href="/static/vendor/hb-fonts.css">
   <style>
     [v-cloak] { display: none !important; }
+    /* návrat na stránku (záložka prohlížeče byla skrytá): první vykreslení bez animací – ukazatele by jinak viditelně dojížděly
+       ze staré hodnoty na novou (app.js: onPageBack; 2.16.0-dev.22) */
+    .hb-snap *, .hb-snap *::before, .hb-snap *::after { transition: none !important; }
     @font-face { font-family: 'HBDiscMask'; src: url('/static/hb-disc.ttf') format('truetype'); font-display: swap; }
     .hb-mask-input { -webkit-text-security: disc; }
     @supports not (-webkit-text-security: disc) { .hb-mask-input { font-family: 'HBDiscMask', sans-serif !important; } }

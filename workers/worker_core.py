@@ -20,6 +20,7 @@ import shutil
 import signal
 import ctypes
 from ctypes import wintypes
+import functools
 import glob
 import hashlib
 import threading
@@ -5411,6 +5412,7 @@ def render_tray_status_icon(bg_hex: str, border_hex: str, symbol_str: str, size:
 TITLE_DOT_COLORS = {"ok": "#10b981", "paused": "#f59e0b", "offline": "#ef4444"}
 
 
+@functools.lru_cache(maxsize=32)                   # tečka je v několika barvách pořád stejná a kreslí se při každém otevření okna
 def render_title_dot_icon(dot_hex: str = "#10b981", size: int = 16):
     """
     Malá ikona titulku okna (16–24 px): tmavý zaoblený čtvereček s tyrkysovým rámečkem #22d3ee
