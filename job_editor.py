@@ -234,8 +234,10 @@ def list_presets() -> dict:
         items.append(_meta("hb:" + b["name"], b["name"], b["folder"], "hb", bd.get(b["name"]), b.get("description") or "",
                            loaded=b["name"] in bd))
     popts = getattr(mc.AppState, "prep_preset_opts", {}) or {}
+    own = set(own_lang_presets())
     for it in items:                            # výjimky z okna presetu (2.16.0-dev.17) – tečka u ozubeného kolečka
         it["hbc_set"] = it["key"] in popts
+        it["own_langs"] = it["key"] in own      # jiné jazyky nebo pořadí zvuku než Nastavení (2.16.0-dev.24)
     return {"items": items, "builtin": BUILTINS.status(), "default": getattr(mc.AppState, "prep_default_preset", "auto"),
             "interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", False)), "hb_version": prep.hb_version()}
 
@@ -262,6 +264,8 @@ def _merge_preset_opts(key: str, d: dict):
         hbc["addons"] = {**(hbc.get("addons") if isinstance(hbc.get("addons"), dict) else {}), **o["addons"]}
     if o.get("rules"):
         hbc["rules"] = dict(o["rules"])
+        if key.startswith("hbc:") and o["rules"].get("mode") == "custom":
+            ps.set_languages(d, pr.sanitize_track_rules(o["rules"]))      # i export do HandBrake = vlastní jazyky presetu
     if hbc:
         d["HBCluster"] = hbc
 
@@ -286,7 +290,61 @@ def set_preset_opts(key: str, addons=None, rules=None) -> dict:
         allo.pop(k, None)
     mc.AppState.prep_preset_opts = pr.sanitize_preset_opts(allo)
     mc.save_manager_config()
-    return {"ok": True, "key": k, "opts": preset_opts_of(k)}
+    return {"ok": True, "key": k, "opts": preset_opts_of(k), "own_langs": own_lang_presets()}
+
+
+# Co se po změně v jednom presetu nabídne změnit i v ostatních (bod 8.33, 2.16.0-dev.24): jazyky a pořadí zvuku
+SHARED_RULE_KEYS = ("langs", "others", "audio_order")
+
+
+def _langs_differ(a: dict, b: dict) -> bool:
+    """Liší se pravidla v jazycích nebo v pořadí zvuku? Ostatní jazyky bez vybraných nic neznamenají (stejně web: ppxLangsDiffer)."""
+    return any(a[x] != b[x] for x in SHARED_RULE_KEYS if x != "others" or a["langs"])
+
+
+def own_lang_presets() -> list:
+    """Klíče presetů s vlastními pravidly stop, které mají jiné jazyky nebo pořadí zvuku než Nastavení."""
+    base = _rules_now()
+    out = []
+    for k, o in (getattr(mc.AppState, "prep_preset_opts", {}) or {}).items():
+        r = (o or {}).get("rules") or {}
+        if r.get("mode") == "custom" and _langs_differ(pr.sanitize_track_rules(r), base):
+            out.append(k)
+    return out
+
+
+def share_preset_langs(key: str) -> dict:
+    """„Ve všech presetech“ v okně presetu (2.16.0-dev.24): jazyky a pořadí zvuku z vlastních pravidel presetu do Nastavení →
+    Příprava a do vlastních pravidel ostatních presetů. Preset, kterému pak z výjimky nic nezbyde, se řídí zase Nastavením."""
+    k = str(key or "")
+    allo = {kk: copy.deepcopy(v) for kk, v in (getattr(mc.AppState, "prep_preset_opts", {}) or {}).items()}
+    mine = (allo.get(k) or {}).get("rules") or {}
+    if mine.get("mode") != "custom":
+        return {"ok": False, "error": "no_own_rules"}
+    src = pr.sanitize_track_rules(mine)
+    base = {**_rules_now(), **{x: src[x] for x in SHARED_RULE_KEYS}}
+    old_langs = _rules_now()["langs"]
+    mc.AppState.prep_track_rules = pr.sanitize_track_rules(base)
+    changed = []
+    for kk, o in list(allo.items()):
+        r = o.get("rules") or {}
+        if r.get("mode") != "custom":
+            continue
+        full = pr.sanitize_track_rules(r)
+        if kk != k and _langs_differ(full, src):
+            changed.append(kk)
+        full.update({x: copy.deepcopy(src[x]) for x in SHARED_RULE_KEYS})
+        if all(full[x] == mc.AppState.prep_track_rules[x] for x in full if x != "scope"):
+            o.pop("rules", None)                         # stejná pravidla jako Nastavení = žádná výjimka
+            if not o:
+                allo.pop(kk, None)
+        else:
+            o["rules"] = {"mode": "custom", **{x: v for x, v in full.items() if x != "scope"}}
+    mc.AppState.prep_preset_opts = pr.sanitize_preset_opts(allo)
+    mc.save_manager_config()
+    if old_langs != mc.AppState.prep_track_rules["langs"]:
+        mark_all_dirty()                                 # hlavní film a jazykové verze disků podle nových jazyků
+    return {"ok": True, "key": k, "opts": preset_opts_of(k), "rules": _rules_now(), "changed": changed, "own_langs": own_lang_presets()}
 
 
 def preset_rules_cfg(preset: dict) -> dict:
@@ -328,6 +386,7 @@ def _get_preset_raw(key: str):
         for x in ps.hbc_presets():
             if x["key"] == k:
                 d = copy.deepcopy(x["data"])
+                ps.set_languages(d, _rules_now())          # jazyky jen na jednom místě (Nastavení → Příprava, 2.16.0-dev.24)
                 d["PresetDescription"] = ps.hbc_description(x["desc_key"], _lang())
                 return d, _meta(x["key"], x["name"], x["folder"], "hbc", d, d["PresetDescription"], x["desc_key"],
                                 ver=x["gen"])
@@ -412,8 +471,9 @@ def _imported_as(db, name: str):
 
 
 def _same_as_hbc(data: dict, hbc: dict) -> bool:
-    """Preset HB Clusteru, který se vrátil z HandBrake beze změny parametrů (popis a název se nepočítají)."""
-    return all(data.get(k) == v for k, v in (hbc or {}).items() if k not in _PRESET_IGNORE_KEYS)
+    """Preset HB Clusteru, který se vrátil z HandBrake beze změny parametrů (popis, název a jazyky – ty má z Nastavení
+    v době exportu – se nepočítají)."""
+    return all(data.get(k) == v for k, v in (hbc or {}).items() if k not in _PRESET_IGNORE_KEYS + ps.LANGUAGE_KEYS)
 
 
 def _known_encoders():
@@ -1406,9 +1466,8 @@ def _tracks_sum(item: dict) -> dict:
 
 
 def _lang_present(task: dict, lang: str) -> tuple:
-    a = any(str(((t.get("ScannedTrack") or {}).get("LanguageCode")) or "und").lower() == lang
-            for t in task.get("AudioTracks") or [])
-    s = any(str(((t.get("SourceTrack") or {}).get("LanguageCode")) or (t.get("SrtLangCode") or "und")).lower() == lang
+    a = any(pr.lang_key((t.get("ScannedTrack") or {}).get("LanguageCode")) == lang for t in task.get("AudioTracks") or [])
+    s = any(pr.lang_key((t.get("SourceTrack") or {}).get("LanguageCode") or t.get("SrtLangCode")) == lang
             for t in task.get("SubtitleTracks") or [])
     return a, s
 
@@ -1422,9 +1481,9 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
     t = item.get("Task") or {}
     sti = item.get("SourceTitleInfo") or {}
     d = dflt if dflt is not None else prev.get("default")
-    # první jazyk pravidel: vlastní pravidla presetu (2.16.0-dev.17), jinak Nastavení
+    # první jazyk pravidel: vlastní pravidla presetu (2.16.0-dev.17; bez vybraných jazyků = nechává všechny), jinak Nastavení
     rl = (item.get("HBCluster") or {}).get("rules_langs")
-    langs = rl if isinstance(rl, list) and rl else _rules_now()["langs"]
+    langs = rl if isinstance(rl, list) else _rules_now()["langs"]
     first = langs[0] if langs else ""
     if reviewed is None and not prev and (d or {}).get("grp_rv"):
         reviewed = True                      # zapamatované nastavení dílů „zkontrolováno“ (2.16.0-dev.17, N1)
@@ -2447,10 +2506,16 @@ _cls_lock = threading.Lock()
 _dirty = set()
 _dirty_all = {"v": False}
 _dirty_lock = threading.Lock()
-LANG_NAMES_EN = {"ces": "Czech", "slk": "Slovak", "eng": "English", "deu": "German", "fra": "French", "spa": "Spanish",
-                 "ita": "Italian", "pol": "Polish", "hun": "Hungarian", "rus": "Russian", "jpn": "Japanese",
-                 "por": "Portuguese", "nld": "Dutch", "swe": "Swedish", "dan": "Danish", "nor": "Norwegian",
-                 "fin": "Finnish", "tur": "Turkish", "zho": "Chinese", "kor": "Korean", "ukr": "Ukrainian"}
+# stejné jazyky jako web (app.js PREP_LANG_NAMES) – název jazykové verze filmu
+LANG_NAMES_EN = {"ara": "Arabic", "bul": "Bulgarian", "cat": "Catalan", "ces": "Czech", "dan": "Danish",
+                 "deu": "German", "ell": "Greek", "eng": "English", "est": "Estonian", "eus": "Basque",
+                 "fas": "Persian", "fin": "Finnish", "fra": "French", "glg": "Galician", "heb": "Hebrew",
+                 "hin": "Hindi", "hrv": "Croatian", "hun": "Hungarian", "ind": "Indonesian", "isl": "Icelandic",
+                 "ita": "Italian", "jpn": "Japanese", "kor": "Korean", "lav": "Latvian", "lit": "Lithuanian",
+                 "msa": "Malay", "nld": "Dutch", "nor": "Norwegian", "pol": "Polish", "por": "Portuguese",
+                 "ron": "Romanian", "rus": "Russian", "slk": "Slovak", "slv": "Slovenian", "spa": "Spanish",
+                 "srp": "Serbian", "swe": "Swedish", "tam": "Tamil", "tel": "Telugu", "tha": "Thai", "tur": "Turkish",
+                 "ukr": "Ukrainian", "vie": "Vietnamese", "zho": "Chinese"}
 
 
 def mark_dirty(sids):
@@ -2614,9 +2679,9 @@ def default_edition(cls: dict, sel: dict, key: str) -> str:
     e = (cls.get("titles") or {}).get(key) or {}
     if e.get("label") == "lang":
         by = cls.get("by_key") or {}
-        mine = {str(a.get("lang") or "") for a in (by.get(key) or {}).get("audio") or []}
+        mine = [str(a.get("lang") or "") for a in (by.get(key) or {}).get("audio") or []]
         main_l = {str(a.get("lang") or "") for a in (by.get(cls.get("main")) or {}).get("audio") or []}
-        for lc in prep.rules_langs():
+        for lc in prep.rules_langs() or mine:             # bez vybraných jazyků první jazyk, který hlavní film nemá
             if lc in mine and lc not in main_l and lc in LANG_NAMES_EN:
                 return LANG_NAMES_EN[lc] + " Version"
         return "Language Version"

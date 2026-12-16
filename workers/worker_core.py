@@ -1236,37 +1236,57 @@ def check_worker_storage_accessible(inputs_dir: str, outputs_dir: str) -> dict:
     return res
 
 
-def sync_locales_from_manager(manager_url: str):
-    load_local_locales_file()
-    if not manager_url:
-        return
-    base_u = manager_url.rstrip("/")
+_locales_in_memory = ""      # proč texty nejde uložit vedle workeru (drží je jen v paměti); "" = jsou v souboru
+_locales_memory_noted = False
+
+
+def use_locales_text(txt: str) -> bool:
+    """Texty z Manageru použije hned a uloží je vedle workeru. Když soubor nejde přepsat (patří jinému uživateli, složka
+    jen pro čtení), zůstanou v paměti do konce běhu – dřív se zahodily a v logu byly jen názvy klíčů (2.16.0-dev.24)."""
+    global _locales_in_memory
+    parsed = parse_locales_js_text(txt)
+    if not parsed:
+        return False
+    WORKER_LOCALES.update(parsed)
+    tmp_l = LOCALES_JS_PATH + ".tmp"
     try:
-        need_dl = not os.path.isfile(LOCALES_JS_PATH) or not WORKER_LOCALES.get("en")
-        if not need_dl:
-            with open(LOCALES_JS_PATH, "r", encoding="utf-8-sig") as f:
-                hdr = f.read(256)
-            if f"(locales.js v{CURRENT_VERSION})" not in hdr:
-                need_dl = True
-        if need_dl:
+        with open(tmp_l, "w", encoding="utf-8", newline="\n") as wf:
+            wf.write(txt)
+        os.chmod(tmp_l, 0o644)       # číst je smí každý – worker může příště běžet pod jiným uživatelem
+        os.replace(tmp_l, LOCALES_JS_PATH)
+        _locales_in_memory = ""
+        load_local_locales_file(force=True)
+    except OSError as e:
+        _locales_in_memory = str(e.strerror or e)
+        try:
+            os.remove(tmp_l)
+        except OSError:
+            pass
+    return True
+
+
+def sync_locales_from_manager(manager_url: str, log_fn=None):
+    """Texty workeru (locales.js) patří k jeho verzi a přicházejí s ní – v balíčku, v obrazu nebo s aktualizací. Z Manageru
+    se berou, jen když soubor chybí, je poškozený nebo ho worker nemůže přečíst (2.16.0-dev.24). Dřív se stahovaly při každém
+    startu (hledalo se číslo verze v hlavičce souboru, kde už není) a worker novější než Manager si tím svoje texty přepsal
+    staršími."""
+    global _locales_memory_noted
+    load_local_locales_file()
+    if manager_url and not WORKER_LOCALES.get("en"):
+        base_u = manager_url.rstrip("/")
+        try:
             rl = http_request("GET", f"{base_u}/locales.js", timeout=8, retries=1)
-            if rl.status_code == 200 and len(rl.content) > 500:
-                l_txt = rl.content.decode("utf-8-sig").lstrip("\ufeff").replace("\r\n", "\n")
-                parsed = parse_locales_js_text(l_txt)
-                if parsed:
-                    tmp_l = LOCALES_JS_PATH + ".tmp"
-                    with open(tmp_l, "w", encoding="utf-8", newline="\n") as wf:
-                        wf.write(l_txt)
-                    os.replace(tmp_l, LOCALES_JS_PATH)
-                    load_local_locales_file(force=True)
-                    return
-        r = http_request("GET", f"{base_u}/api/locales", timeout=5, retries=1)
-        if r.status_code == 200:
-            d = r.json()
-            if isinstance(d, dict) and ("en" in d or "cs" in d):
-                WORKER_LOCALES.update(d)
-    except Exception:
-        pass
+            ok = rl.status_code == 200 and use_locales_text(rl.content.decode("utf-8-sig").lstrip("\ufeff").replace("\r\n", "\n"))
+            if not ok:
+                r = http_request("GET", f"{base_u}/api/locales", timeout=5, retries=1)
+                d = r.json() if r.status_code == 200 else None
+                if isinstance(d, dict) and ("en" in d or "cs" in d):
+                    WORKER_LOCALES.update(d)
+        except Exception:
+            pass
+    if _locales_in_memory and not _locales_memory_noted and log_fn:
+        _locales_memory_noted = True
+        log_fn(T('w_locales_in_memory', LOCALES_JS_PATH, _locales_in_memory))
 
 
 def T(key: str, *args, **kwargs) -> str:

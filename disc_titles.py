@@ -155,26 +155,35 @@ def _lang_score(t: dict, langs: list) -> tuple:
     return (1 if first and first in a else 0, sum(1 for x in want if x in a), sum(1 for x in want if x in s))
 
 
+def _lang_count(t: dict) -> tuple:
+    """Kolik jazyků titul má celkem (zvuk, zvukové stopy, titulky) – když uživatel žádné nevybral."""
+    a, s = _lang_list(t.get("audio")), _lang_list(t.get("subs"))
+    return (len(set(a)), len(a), len(set(s)))
+
+
 def _video_titles(titles: list) -> list:
     return [t for t in titles or [] if ((t.get("video") or {}).get("codec") or not t.get("video"))]
 
 
 def pick_main(titles: list, langs: list = None, limits: dict = None) -> dict:
     """Hlavní film: nejdelší titul s obrazem (při shodě víc kapitol, nižší číslo – jako dosud); mezi playlisty skoro
-    stejné délky se stejnými úseky přednost ten, který má jazyky z pravidel stop (čeština jen v jednom z nich)."""
+    stejné délky se stejnými úseky přednost ten, který má jazyky z pravidel stop (čeština jen v jednom z nich), bez
+    vybraných jazyků ten, který jich má nejvíc (zůstávají všechny, 2.16.0-dev.24)."""
     vt = _video_titles(titles)
     if not vt:
         return None
     vt = sorted(vt, key=lambda t: (-round(float(t.get("duration") or 0)), -int(t.get("chapters") or 0), int(t.get("hb") or 0)))
     best = vt[0]
     seq = _segs(best)
-    if not seq or not langs:
+    if not seq:
         return best
     ne = _lim(limits, "near_equal_frac")
     twins = [t for t in vt if float(t.get("duration") or 0) >= ne * float(best.get("duration") or 0) and _segs(t) == seq]
     if len(twins) < 2:
         return best
-    twins.sort(key=lambda t: tuple(-x for x in _lang_score(t, langs)) + (-int(t.get("chapters") or 0), int(t.get("hb") or 0)))
+    chosen = any(x and x != "und" for x in langs or [])
+    score = (lambda t: _lang_score(t, langs)) if chosen else _lang_count
+    twins.sort(key=lambda t: tuple(-x for x in score(t)) + (-int(t.get("chapters") or 0), int(t.get("hb") or 0)))
     return twins[0]
 
 

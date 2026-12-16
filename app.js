@@ -89,11 +89,38 @@ const PREP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity:
 const PREP_HAY_CACHE = new Map();
 const PREP_Q_DEBOUNCE_MS = 150;
 // Nové úlohy (2.16.0-dev.4): jazyky pro pravidla stop (ISO 639-2/T jako HandBrake; und = nezjištěný) a jejich názvy
-const PREP_LANG_CODES = ['ces', 'slk', 'eng', 'deu', 'fra', 'spa', 'ita', 'por', 'pol', 'hun', 'rus', 'ukr', 'nld', 'swe', 'dan', 'nor', 'fin', 'jpn', 'kor', 'zho', 'und'];
 const PREP_LANG_NAMES = {
-  cs: { ces: 'čeština', slk: 'slovenština', eng: 'angličtina', deu: 'němčina', fra: 'francouzština', spa: 'španělština', ita: 'italština', por: 'portugalština', pol: 'polština', hun: 'maďarština', rus: 'ruština', ukr: 'ukrajinština', nld: 'nizozemština', swe: 'švédština', dan: 'dánština', nor: 'norština', fin: 'finština', jpn: 'japonština', kor: 'korejština', zho: 'čínština', und: 'nezjištěný jazyk' },
-  en: { ces: 'Czech', slk: 'Slovak', eng: 'English', deu: 'German', fra: 'French', spa: 'Spanish', ita: 'Italian', por: 'Portuguese', pol: 'Polish', hun: 'Hungarian', rus: 'Russian', ukr: 'Ukrainian', nld: 'Dutch', swe: 'Swedish', dan: 'Danish', nor: 'Norwegian', fin: 'Finnish', jpn: 'Japanese', kor: 'Korean', zho: 'Chinese', und: 'undetermined' }
+  cs: {
+    ara: 'arabština', bul: 'bulharština', cat: 'katalánština', ces: 'čeština', dan: 'dánština', deu: 'němčina',
+    ell: 'řečtina', eng: 'angličtina', est: 'estonština', eus: 'baskičtina', fas: 'perština', fin: 'finština',
+    fra: 'francouzština', glg: 'galicijština', heb: 'hebrejština', hin: 'hindština', hrv: 'chorvatština', hun: 'maďarština',
+    ind: 'indonéština', isl: 'islandština', ita: 'italština', jpn: 'japonština', kor: 'korejština', lav: 'lotyština',
+    lit: 'litevština', msa: 'malajština', nld: 'nizozemština', nor: 'norština', pol: 'polština', por: 'portugalština',
+    ron: 'rumunština', rus: 'ruština', slk: 'slovenština', slv: 'slovinština', spa: 'španělština', srp: 'srbština',
+    swe: 'švédština', tam: 'tamilština', tel: 'telugština', tha: 'thajština', tur: 'turečtina', ukr: 'ukrajinština',
+    vie: 'vietnamština', zho: 'čínština', und: 'bez uvedeného jazyka'
+  },
+  en: {
+    ara: 'Arabic', bul: 'Bulgarian', cat: 'Catalan', ces: 'Czech', dan: 'Danish', deu: 'German', ell: 'Greek',
+    eng: 'English', est: 'Estonian', eus: 'Basque', fas: 'Persian', fin: 'Finnish', fra: 'French', glg: 'Galician',
+    heb: 'Hebrew', hin: 'Hindi', hrv: 'Croatian', hun: 'Hungarian', ind: 'Indonesian', isl: 'Icelandic', ita: 'Italian',
+    jpn: 'Japanese', kor: 'Korean', lav: 'Latvian', lit: 'Lithuanian', msa: 'Malay', nld: 'Dutch', nor: 'Norwegian',
+    pol: 'Polish', por: 'Portuguese', ron: 'Romanian', rus: 'Russian', slk: 'Slovak', slv: 'Slovenian', spa: 'Spanish',
+    srp: 'Serbian', swe: 'Swedish', tam: 'Tamil', tel: 'Telugu', tha: 'Thai', tur: 'Turkish', ukr: 'Ukrainian',
+    vie: 'Vietnamese', zho: 'Chinese', und: 'no language given'
+  }
 };
+const PREP_LANG_CODES = Object.keys(PREP_LANG_NAMES.en);
+// jazyk prohlížeče (dvě písmena) → jazyk stopy; jazyky prohlížeče jsou ve výběru první (průvodce, 2.16.0-dev.24)
+const PREP_LANG_2 = {
+  ar: 'ara', bg: 'bul', ca: 'cat', cs: 'ces', da: 'dan', de: 'deu', el: 'ell', en: 'eng', et: 'est', eu: 'eus', fa: 'fas',
+  fi: 'fin', fr: 'fra', gl: 'glg', he: 'heb', hi: 'hin', hr: 'hrv', hu: 'hun', id: 'ind', it: 'ita', ja: 'jpn', ko: 'kor',
+  lv: 'lav', lt: 'lit', ms: 'msa', nl: 'nld', no: 'nor', nb: 'nor', nn: 'nor', pl: 'pol', pt: 'por', ro: 'ron', ru: 'rus',
+  sk: 'slk', sl: 'slv', es: 'spa', sr: 'srp', sv: 'swe', ta: 'tam', te: 'tel', th: 'tha', tr: 'tur', uk: 'ukr', vi: 'vie',
+  zh: 'zho', is: 'isl'
+};
+// Okno presetu: změna těchto pravidel se nabídne i ostatním presetům (stejně job_editor.SHARED_RULE_KEYS)
+const PPX_SHARED = ['langs', 'others', 'audio_order'];
 // Editor (2.16.0-dev.4): změna proti presetu (klíče presetu HandBrake z presets.modified_keys) → záložka editoru (tečka)
 const ED_MOD_TAB = {
   PictureWidth: 'dimensions', PictureHeight: 'dimensions', PictureCropMode: 'dimensions', PictureKeepRatio: 'dimensions',
@@ -321,7 +348,7 @@ const HB_APP = createApp({
       // 2.16.0-dev.17 (N1): Převést znovu u disku se seriálem – výběr dílů a bonusů
       again: { open: false, src: null, items: [], sel: [], busy: false },
       // 2.16.0-dev.17 (R14): okno presetu – doplňky HB Clusteru a pravidla stop jednoho presetu
-      ppx: { open: false, key: '', p: null, addons: {}, mode: 'settings', rules: null, saved: '' },
+      ppx: { open: false, key: '', p: null, addons: {}, mode: 'settings', rules: null, saved: '', ask: false, busy: false },
       progTick: 0,                   // plynulý průběh běžících úloh – zvyšuje se po 500 ms (_progTickRun)
       pulseAddBtn: false,
       pulseAddWorkerBtn: false,      // „+“ Přidat worker na záložce Workery (bez workerů chvíli pulzuje)
@@ -476,7 +503,7 @@ const HB_APP = createApp({
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
           auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, write_encoding_tags: true, prep_interlace_auto: true, lpcm_passthru: true,
           prep_scan_parallel: 2, prep_scan_where: 'auto', prep_frames_cache_mb: 500, prep_film_folder: 'bonus', prep_folder_tpl: '{title} ({year})', prep_default_preset: 'auto', prep_add_1080p: 'never', prep_auto_clean: true, prep_auto_clean_days: 7,
-          prep_track_rules: { scope: 'hbc_user', langs: ['ces', 'eng', 'und'], others: 'drop', commentary: 'drop', ac3: '448', sub_order: true },
+          prep_track_rules: { scope: 'hbc_user', langs: [], others: 'drop', commentary: 'keep', ac3: '448', sub_order: true },
           prep_naming: { profile: 'off', template: '{title} ({year})< - {edition}>' },
           gpu_hw_decode: true, qsv_low_power: true,
           smart_premux: false, ineffective_action: 'both', ineffective_prefix: '[HIGHER_BITRATE]_',
@@ -1297,22 +1324,28 @@ const HB_APP = createApp({
         Number(t.PixelAspectX || 1) !== Number(t.PixelAspectY || 1);
     },
     // Nastavení → Nové úlohy (2.16.0-dev.4)
-    prepRules() { return (this.state.settings && this.state.settings.prep_track_rules) || { scope: 'hbc_user', langs: [], others: 'drop', commentary: 'drop', ac3: '448', ac3_scope: 'each', ac3_dts: true, ac3_reuse: true, sub_order: true }; },
-    // Záložní AC3 (2.16.0-dev.14, R3): pro každý jazyk / jen první jazyk / vypnuto; dřívější „ac3: off“ = vypnuto
-    prepAc3Scope() {
-      const r = this.prepRules;
-      if (['each', 'first', 'off'].includes(r.ac3_scope)) return r.ac3_scope;
-      return String(r.ac3) === 'off' ? 'off' : 'each';
-    },
+    prepRules() { return (this.state.settings && this.state.settings.prep_track_rules) || { scope: 'hbc_user', langs: [], others: 'drop', commentary: 'keep', ac3: '448', ac3_scope: 'auto', ac3_dts: true, ac3_reuse: true, sub_order: true }; },
+    prepAc3Scope() { return this.ac3ScopeOf(this.prepRules); },
     prepAc3Br() { return String(this.prepRules.ac3) === '640' ? '640' : '448'; },
     prepAc3Br2() { const v = String(this.prepRules.ac3_2ch || ''); return ['224', '256', '320', '384', '448'].includes(v) ? v : '320'; },
     // Zdroj úlohy má stopu LPCM / PCM (lišta Doplňky HB Clusteru ukáže LPCM 1:1 jen tehdy)
     edHasPcmSrc() { return (this.edSti.AudioTracks || []).some(s => this.edIsPcmSrc(s)); },
     prepNaming() { return (this.state.settings && this.state.settings.prep_naming) || { profile: 'off', template: '' }; },
-    prepLangChoices() {
-      const have = new Set(this.prepRules.langs || []);
-      return PREP_LANG_CODES.filter(c => !have.has(c));
+    // Jazyky k výběru (2.16.0-dev.24): nejdřív jazyky prohlížeče a webu, pak podle abecedy, „nezjištěný jazyk“ poslední
+    prepLangAll() {
+      const nav = typeof navigator !== 'undefined' ? (navigator.languages || [navigator.language]) : [];
+      const top = [...new Set([...nav, this.uiLang, 'en'].map(x => PREP_LANG_2[String(x || '').toLowerCase().split('-')[0]]).filter(Boolean))].slice(0, 4);
+      const rest = PREP_LANG_CODES.filter(c => c !== 'und' && !top.includes(c)).sort((a, b) => this.prepLangFull(a).localeCompare(this.prepLangFull(b), this.uiLang));
+      return { top, rest };
     },
+    prepLangChoices() { return this.prepLangLeft(this.prepRules.langs); },
+    // Jazyky zvuku a titulků v průvodci: první = jazyk uživatele, ostatní za ním; stopy bez uvedeného jazyka se drží na konci samy
+    onbLangMine() { const l = this.prepRules.langs || []; return l.find(c => c !== 'und') || ''; },
+    onbLangMore() { const m = this.onbLangMine; return (this.prepRules.langs || []).filter(c => c !== 'und' && c !== m); },
+    // Presety, které mají vlastní jazyky nebo pořadí zvuku (okno presetu → Vlastní pravidla) – Nastavení na ně upozorní
+    prepOwnLangPresets() { return (this.presets.items || []).filter(p => p.own_langs); },
+    ppxShareOwn() { return this.prepOwnLangPresets.filter(p => p.key !== this.ppx.key).map(p => p.name); },
+    ppLangsText() { return this.t('pp_langs_now', (this.prepRules.langs || []).map(c => this.prepLangFull(c)).join(', ') || this.t('langs_all_short')); },
     edIsVariant() { return Boolean(this.ed.m && this.ed.m.variant && this.ed.m.variant !== 'main'); },
     // titul disku (další verze filmu, bonus, díl) – Odebrat ho odškrtne trvale, Vrátit výchozí je zvlášť (R7)
     edIsTitleVariant() { return Boolean(this.ed.m && ['cut', 'extra', 'episode'].includes(this.ed.m.variant)); },
@@ -5322,6 +5355,30 @@ const HB_APP = createApp({
       return c === 'und' ? this.t('prep_lang_und') : c;
     },
     // Celý název jazyka (důvody stavu a upozornění; neznámý kód zůstane kódem)
+    // Jazyky, které v seznamu ještě nejsou, po skupinách pro <select>
+    prepLangLeft(have) {
+      const h = new Set(have || []);
+      const a = this.prepLangAll;
+      return { top: a.top.filter(c => !h.has(c)), rest: [...a.rest, 'und'].filter(c => !h.has(c)) };
+    },
+    // Přidat jazyk na konec, ale před „bez uvedeného jazyka“, když je poslední; první vybraný jazyk si ho přidá s sebou
+    prepLangPut(list, code) {
+      const l = (list || []).slice();
+      if (code !== 'und' && l[l.length - 1] === 'und') l.splice(l.length - 1, 0, code); else l.push(code);
+      if (!(list || []).length && code !== 'und') l.push('und');
+      return l;
+    },
+    onbSetLangs(mine, more) {
+      const had = this.prepRules.langs || [];
+      const l = mine ? [mine, ...(more || []).filter(c => c && c !== mine)] : [];
+      if (l.length && (!had.length || had.includes('und'))) l.push('und');
+      this.setPrepRule('langs', l, false);
+    },
+    onbLangAdd(ev) {
+      const v = ev && ev.target ? ev.target.value : '';
+      if (ev && ev.target) ev.target.value = '';
+      if (v && this.onbLangMine) this.onbSetLangs(this.onbLangMine, [...this.onbLangMore, v]);
+    },
     prepLangFull(code) {
       const c = String(code || 'und').toLowerCase();
       return (PREP_LANG_NAMES[this.uiLang] || PREP_LANG_NAMES.en)[c] || c;
@@ -6345,7 +6402,7 @@ const HB_APP = createApp({
     // ---------------------------------------------------------------- okno presetu (2.16.0-dev.17, R14)
     async ppxOpen(p) {
       if (!p) return;
-      this.ppx = { open: true, key: p.key, p, addons: {}, mode: 'settings', rules: null, saved: '', dirty: {} };
+      this.ppx = { open: true, key: p.key, p, addons: {}, mode: 'settings', rules: null, saved: '', dirty: {}, ask: false, busy: false };
       this.pushModalHistory();
       const r = await this.apiFetch('/api/v2/presets/item?key=' + encodeURIComponent(p.key), { cache: 'no-store' }, 30000).catch(() => null);
       const d = r && r.ok ? await r.json().catch(() => ({})) : {};
@@ -6363,27 +6420,73 @@ const HB_APP = createApp({
       this.ppx.addons = a;
       this.ppxSave('addons');
     },
-    ppxSetMode(m) { this.ppx.mode = m; this.ppxSave('rules'); },
-    ppxSetRule(k, v) { this.ppx.rules = { ...this.ppx.rules, [k]: v }; this.ppxSave('rules'); },
+    ppxSetMode(m) { this.ppx.mode = m; this.ppx.ask = false; this.ppxSave('rules'); },
+    ppxSetRule(k, v) {
+      this.ppx.rules = { ...this.ppx.rules, [k]: v };
+      // jazyky a pořadí zvuku: nabídnout změnu i v ostatních presetech (bod 8.33, 2.16.0-dev.24); zpátky jako Nastavení = není co
+      if (PPX_SHARED.includes(k)) {
+        const was = this.ppx.ask;
+        this.ppx.ask = this.ppxLangsDiffer();
+        // v nízkém okně je otázka pod okrajem – posunout, aby byla vidět
+        if (this.ppx.ask && !was) this.$nextTick(() => { const e = document.querySelector('[data-ppx-share]'); if (e) e.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); });
+      }
+      this.ppxSave('rules');
+    },
+    ppxLangsDiffer() {
+      const a = this.ppx.rules || {}, b = this.prepRules;
+      const n = (r, k) => JSON.stringify(k === 'langs' ? (r.langs || []) : (r[k] || { others: 'drop', audio_order: 'quality' }[k]));
+      return PPX_SHARED.some(k => (k !== 'others' || (a.langs || []).length) && n(a, k) !== n(b, k));
+    },
     ppxSave(what) {
       // ukládá se hned (krátká pauza – víc kliknutí za sebou = jeden zápis); platí pro nové úlohy a Vrátit výchozí
       const x = this.ppx;
       x.saved = '';
       x.dirty = { ...(x.dirty || {}), [what]: true };
       clearTimeout(this._ppxTimer);
-      this._ppxTimer = setTimeout(async () => {
-        const key = x.key, dirty = x.dirty || {};
-        x.dirty = {};
-        const body = { key };
-        if (dirty.addons) body.addons = { ...x.addons };
-        if (dirty.rules) body.rules = x.mode === 'custom' ? { mode: 'custom', ...(x.rules || {}) } : { mode: x.mode };
-        const r = await this.edPost('/api/v2/presets/opts', body, 30000);
-        if (this.ppx.key !== key) return;
-        if (!r.ok) { this.toast(this.t('ppx_err_save', this.edErrText(r.d.error || r.d.detail)), 'error'); return; }
-        this.ppx.saved = 'ok';
-        const it = (this.presets.items || []).find(p => p.key === key);
-        if (it) it.hbc_set = Boolean(r.d.opts && Object.keys(r.d.opts).length);
-      }, 350);
+      this._ppxTimer = setTimeout(() => this.ppxSaveNow(x), 350);
+    },
+    async ppxSaveNow(x) {
+      clearTimeout(this._ppxTimer);
+      const key = x.key, dirty = x.dirty || {};
+      x.dirty = {};
+      if (!dirty.addons && !dirty.rules) return true;
+      const body = { key };
+      if (dirty.addons) body.addons = { ...x.addons };
+      if (dirty.rules) body.rules = x.mode === 'custom' ? { mode: 'custom', ...(x.rules || {}) } : { mode: x.mode };
+      const r = await this.edPost('/api/v2/presets/opts', body, 30000);
+      this._ppxSeq = (this._ppxSeq || 0) + 1;
+      if (!r.ok) { if (this.ppx.key === key) this.toast(this.t('ppx_err_save', this.edErrText(r.d.error || r.d.detail)), 'error'); return false; }
+      if (this.ppx.key === key) this.ppx.saved = 'ok';
+      this.ppxMarkOwn(key, r.d);
+      return true;
+    },
+    ppxMarkOwn(key, d) {
+      // tečka u ozubeného kolečka a „vlastní jazyky má …“ bez nového načtení seznamu presetů
+      const own = new Set(d.own_langs || []);
+      for (const p of this.presets.items || []) {
+        if (p.key === key) p.hbc_set = Boolean(d.opts && Object.keys(d.opts).length);
+        if (d.own_langs) p.own_langs = own.has(p.key);
+      }
+    },
+    async ppxShareAll() {
+      // „Ve všech presetech“: uložit, co je v okně, a pak převzít do Nastavení a do vlastních pravidel ostatních presetů
+      const x = this.ppx;
+      if (x.busy) return;
+      x.busy = true;
+      const r = await this.ppxSaveNow(x) ? await this.edPost('/api/v2/presets/share_langs', { key: x.key }, 30000) : null;
+      x.busy = false;
+      if (!r) return;
+      if (!r.ok) { this.toast(this.t('ppx_err_save', this.edErrText(r.d.error || r.d.detail)), 'error'); return; }
+      if (this.state.settings) this.state.settings.prep_track_rules = r.d.rules;
+      this._settingsSnapMerge({ prep_track_rules: r.d.rules });
+      this.ppxMarkOwn(x.key, r.d);
+      const ru = (r.d.opts || {}).rules || {};
+      x.ask = false;
+      x.saved = 'ok';
+      x.mode = ['custom', 'hb'].includes(ru.mode) ? ru.mode : 'settings';
+      x.rules = ru.mode === 'custom' ? { ...this.prepRules, ...ru } : JSON.parse(JSON.stringify(this.prepRules || {}));
+      this.toast(this.t('ppx_share_done'), 'success');
+      this.presetsLoad();
     },
     ppxLangMove(i, d) {
       const l = (this.ppx.rules.langs || []).slice();
@@ -6397,7 +6500,7 @@ const HB_APP = createApp({
       const v = ev && ev.target ? ev.target.value : '';
       if (ev && ev.target) ev.target.value = '';
       if (!v || (this.ppx.rules.langs || []).includes(v)) return;
-      this.ppxSetRule('langs', [...(this.ppx.rules.langs || []), v]);
+      this.ppxSetRule('langs', this.prepLangPut(this.ppx.rules.langs, v));
     },
     ppxSettingsVal(k) {
       // hodnota doplňku z Nastavení (text u „Podle Nastavení“)
@@ -6462,20 +6565,22 @@ const HB_APP = createApp({
       this.$nextTick(() => this.setSettingsSection('prep'));
     },
     // ---------------------------------------------------------------- Nastavení → Nové úlohy (2.16.0-dev.4)
-    prepLangLabel(code) {
-      const c = String(code || 'und').toLowerCase();
-      const n = (PREP_LANG_NAMES[this.uiLang] || PREP_LANG_NAMES.en)[c];
-      return n ? `${n} (${c})` : c;
+    // Záložní AC3: pro každý jazyk / jen první jazyk / vypnuto. Nenastavená volba (auto, 2.16.0-dev.24) = pro každý jazyk,
+    // bez vybraných jazyků jen pro první (prep_rules.ac3_scope_now); dřívější „ac3: off“ = vypnuto
+    ac3ScopeOf(r) {
+      if (['each', 'first', 'off'].includes((r || {}).ac3_scope)) return r.ac3_scope;
+      return String((r || {}).ac3) === 'off' ? 'off' : ((r || {}).langs || []).length ? 'each' : 'first';
     },
+    ac3ScopeText(r) { const s = this.ac3ScopeOf(r); return this.t(s === 'off' ? 'set_prep_ac3_off' : 'set_prep_ac3_scope_' + s); },
     setPrepSetting(key, val) {
       if (!this.state.settings) return;
       this.state.settings[key] = val;
       this.saveGlobalSettings();
     },
-    setPrepRule(key, val) {
+    setPrepRule(key, val, toastIt = true) {
       if (!this.state.settings) return;
       this.state.settings.prep_track_rules = { ...this.prepRules, [key]: val };
-      this.saveGlobalSettings();
+      this.saveGlobalSettings(toastIt);
     },
     prepRuleLangMove(i, d) {
       const l = (this.prepRules.langs || []).slice();
@@ -6493,7 +6598,7 @@ const HB_APP = createApp({
       const v = ev && ev.target ? ev.target.value : '';
       if (ev && ev.target) ev.target.value = '';
       if (!v || (this.prepRules.langs || []).includes(v)) return;
-      this.setPrepRule('langs', [...(this.prepRules.langs || []), v]);
+      this.setPrepRule('langs', this.prepLangPut(this.prepRules.langs, v));
     },
     async setPrepNaming(key, val) {
       if (!this.state.settings) return;
@@ -6675,9 +6780,11 @@ const HB_APP = createApp({
       this.edEnc = { ...this.edEnc, [k]: { presets: d.presets || [], tunes: d.tunes || [], profiles: d.profiles || [], levels: d.levels || [] } };
     },
     async presetsLoad() {
+      const seq = this._ppxSeq || 0;
       const r = await this.apiFetch('/api/v2/presets', { cache: 'no-store' }, 30000);
       if (!r.ok) return;
       const d = await r.json().catch(() => ({}));
+      if (seq !== (this._ppxSeq || 0)) return this.presetsLoad();      // výjimky presetu se mezitím uložily – seznam je starší
       this.presets.items = Array.isArray(d.items) ? d.items : [];
       this.presets.builtin = d.builtin || {};
       this.presets.def = d.default || 'auto';

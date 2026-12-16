@@ -62,7 +62,7 @@ Filmy převádím v HandBrake přímo na procesoru, protože tak dostanu nejlep�
 ## Rychlý start (asi 5 minut)
 
 1. **Spusťte Manager** v Dockeru (NAS, domácí server nebo jakýkoli Linux) – compose níže.
-2. Otevřete **`http://<server>:8383`** – 4krokový úvodní průvodce nastaví jazyk, přihlášení do webu (doporučené, v důvěryhodné LAN jde vypnout) a sdílené složky, pomůže přidat první worker a umožní nastavit zpracování videa (HandBrake vs. post-processing).
+2. Otevřete **`http://<server>:8383`** – 4krokový úvodní průvodce nastaví jazyk, přihlášení do webu (doporučené, v důvěryhodné LAN jde vypnout) a sdílené složky, pomůže přidat první worker, zeptá se, které jazyky zvuku a titulků chcete nechat, a umožní nastavit zpracování videa (HandBrake vs. post-processing).
 3. **Přidejte worker** – v Manageru **Workery → +** (nebo 2. krok průvodce): stáhněte předvyplněný balíček pro Windows, nebo zkopírujte vygenerovaný Docker compose pro Linux (může obsahovat i řádky pro grafiku NVIDIA nebo Intel).
 4. V desktopovém **HandBrake** připravte filmy, přidejte je do fronty a vyexportujte ji jako `.json` (okno Fronta → **Exportovat frontu**).
 5. **Přetáhněte `.json` kamkoli na stránku Manageru** (nebo klepněte na **+** nad frontou) – převod začne.

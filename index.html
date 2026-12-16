@@ -87,6 +87,7 @@ Core UI Architecture:
     .hb-btn.is-done { background: #059669; border-color: #34d399; color: #fff; }
     .hb-btn.is-on { background: #0369a1; border-color: #38bdf8; color: #fff; }
     /* volba z několika (dlaždice s popisem), přepínač ve skupině, filtr, položka nabídky, odkaz */
+    .hb-lang-chip { display: inline-flex; align-items: center; gap: 0.25rem; background: #0f172a; border: 1px solid #475569; color: #f1f5f9; border-radius: 0.5rem; padding: 0.25rem 0.25rem 0.25rem 0.5rem; font-size: 0.75rem; line-height: 1rem; font-weight: 700; }
     .hb-choice { display: block; text-align: left; border: 1px solid #334155; background: rgba(15, 23, 42, 0.6); color: #cbd5e1; border-radius: 0.5rem; padding: 0.5rem 0.75rem; cursor: pointer; transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s; }
     .hb-choice:hover:not(:disabled):not(.is-on):not(.is-off) { border-color: #475569; background: #1e293b; color: #f1f5f9; }
     .hb-choice.is-on { border-color: #38bdf8; background: rgba(14, 165, 233, 0.12); color: #e0f2fe; box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35); }
@@ -1722,6 +1723,7 @@ Core UI Architecture:
             <span class="ico-box text-sky-400 shrink-0 mt-0.5" v-html="ico('info', 'w-4 h-4')"></span>
             <div class="flex-1 min-w-0 text-xs text-slate-300 leading-relaxed">
               <span>{{ t('prep_intro') }}</span>
+              <span v-if="state.settings && !(prepRules.langs || []).length" data-prep-intro-langs> {{ t('prep_intro_langs') }} <button type="button" @click="prepOpenSettings()" class="hb-link">{{ t('prep_intro_langs_btn') }}</button></span>
               <button type="button" @click="prepHelpOpen = !prepHelpOpen" class="hb-link ml-1" data-prep-help-toggle>{{ prepHelpOpen ? t('prep_help_hide') : t('prep_help_show') }}</button>
             </div>
             <button type="button" @click="prepIntroDone()" class="hb-btn hb-btn-sec hb-btn-s shrink-0" data-prep-intro-ok>{{ t('prep_intro_ok') }}</button>
@@ -3578,8 +3580,45 @@ Core UI Architecture:
               <hb-help k="set_prep_desc" class="text-xs mt-1"></hb-help>
             </div>
 
+            <!-- jazyky zvuku a titulků (2.16.0-dev.24, bod 8.33): jediné místo pro presety HB Clusteru i pravidla stop -->
+            <div class="space-y-2" data-set-prep-lang-box>
+              <div>
+                <div class="text-sm font-bold text-slate-100">{{ t('set_prep_langs_title') }}</div>
+                <hb-help k="set_prep_langs_desc" class="text-xs mt-0.5"></hb-help>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5" data-set-prep-langs>
+                <span v-for="(lc, i) in prepRules.langs" :key="'pl' + lc" class="hb-lang-chip">
+                  <span class="text-slate-500 font-mono">{{ i + 1 }}.</span><span>{{ prepLangFull(lc) }}</span>
+                  <button type="button" @click="prepRuleLangMove(i, -1)" :disabled="i === 0" :aria-label="t('set_prep_lang_up')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↑</button>
+                  <button type="button" @click="prepRuleLangMove(i, 1)" :disabled="i === prepRules.langs.length - 1" :aria-label="t('set_prep_lang_down')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↓</button>
+                  <button type="button" @click="prepRuleLangRemove(i)" :aria-label="t('set_prep_lang_remove')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico hover:!text-rose-300"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
+                </span>
+                <select name="set_prep_lang_add" :aria-label="t('set_prep_lang_add')" @change="prepRuleLangAdd($event)" class="hb-field font-bold">
+                  <option value="">+ {{ t('set_prep_lang_add') }}</option>
+                  <option v-for="lc in prepLangChoices.top" :key="'lt' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
+                  <option v-if="prepLangChoices.top.length" value="" disabled>──────────</option>
+                  <option v-for="lc in prepLangChoices.rest" :key="'lr' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
+                </select>
+                <label v-if="(prepRules.langs || []).length" class="flex items-center gap-2 sm:ml-3 text-xs">
+                  <span class="text-slate-400 font-bold whitespace-nowrap">{{ t('set_prep_others_title') }}</span>
+                  <select name="set_prep_others" :value="prepRules.others" @change="setPrepRule('others', $event.target.value)" class="hb-field font-bold">
+                    <option value="drop">{{ t('set_prep_others_drop') }}</option>
+                    <option value="keep">{{ t('set_prep_others_keep') }}</option>
+                  </select>
+                </label>
+              </div>
+              <div v-if="!(prepRules.langs || []).length" class="text-[11px] text-emerald-300 flex items-start gap-1.5" data-set-prep-langs-result>
+                <span class="ico-box shrink-0 mt-px" v-html="ico('check', 'w-3.5 h-3.5')"></span><span>{{ t('langs_res_all') }}</span>
+              </div>
+              <div v-if="prepOwnLangPresets.length" class="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5" data-set-prep-own-langs>
+                <span class="hb-orig hb-orig-preset"><span class="ico-box" v-html="ico('stack', 'w-3 h-3')"></span>{{ t('orig_preset') }}</span>
+                <span>{{ t('set_prep_own_langs') }}</span>
+                <button v-for="p in prepOwnLangPresets" :key="'ol' + p.key" type="button" @click="ppxOpen(p)" class="hb-link">{{ p.name }}</button>
+              </div>
+            </div>
+
             <!-- výchozí preset pro filmy -->
-            <div data-set-prep-default>
+            <div class="pt-4 border-t border-slate-800" data-set-prep-default>
               <div class="text-sm font-bold text-slate-100">{{ t('pp_default_title') }}</div>
               <select name="set_prep_default_preset" :aria-label="t('pp_default_title')" v-model="ppDefaultSel" class="w-full md:max-w-md hb-field font-bold mt-1">
                 <option value="auto">{{ t('pp_default_auto') }}</option>
@@ -3761,30 +3800,7 @@ Core UI Architecture:
                 </button>
               </div>
               <template v-if="prepRules.scope !== 'off'">
-                <div>
-                  <div class="text-xs font-bold text-slate-200">{{ t('set_prep_langs_title') }}</div>
-                  <hb-help k="set_prep_langs_desc" class="text-[11px] mt-0.5"></hb-help>
-                  <div class="flex flex-wrap items-center gap-1.5 mt-1.5" data-set-prep-langs>
-                    <span v-for="(lc, i) in prepRules.langs" :key="'pl' + lc" class="bg-slate-900 border border-slate-600 text-slate-100 rounded-lg pl-2 pr-1 py-1 flex items-center gap-1 text-xs font-bold">
-                      <span class="text-slate-500 font-mono">{{ i + 1 }}.</span><span>{{ prepLangLabel(lc) }}</span>
-                      <button type="button" @click="prepRuleLangMove(i, -1)" :disabled="i === 0" :aria-label="t('set_prep_lang_up')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↑</button>
-                      <button type="button" @click="prepRuleLangMove(i, 1)" :disabled="i === prepRules.langs.length - 1" :aria-label="t('set_prep_lang_down')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↓</button>
-                      <button type="button" @click="prepRuleLangRemove(i)" :aria-label="t('set_prep_lang_remove')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico hover:!text-rose-300"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
-                    </span>
-                    <select name="set_prep_lang_add" :aria-label="t('set_prep_lang_add')" @change="prepRuleLangAdd($event)" class="hb-field font-bold">
-                      <option value="">+ {{ t('set_prep_lang_add') }}</option>
-                      <option v-for="lc in prepLangChoices" :key="'pla' + lc" :value="lc">{{ prepLangLabel(lc) }}</option>
-                    </select>
-                  </div>
-                </div>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <label class="block">
-                    <span class="text-xs font-bold text-slate-200">{{ t('set_prep_others_title') }}</span>
-                    <select name="set_prep_others" :value="prepRules.others" @change="setPrepRule('others', $event.target.value)" class="w-full hb-field font-bold mt-1">
-                      <option value="drop">{{ t('set_prep_others_drop') }}</option>
-                      <option value="keep">{{ t('set_prep_others_keep') }}</option>
-                    </select>
-                  </label>
                   <label class="block">
                     <span class="text-xs font-bold text-slate-200">{{ t('set_prep_comm_title') }}</span>
                     <select name="set_prep_commentary" :value="prepRules.commentary" @change="setPrepRule('commentary', $event.target.value)" class="w-full hb-field font-bold mt-1" data-set-prep-commentary>
@@ -5939,6 +5955,48 @@ Core UI Architecture:
 
       <!-- KROK 3: ZPRACOVÁNÍ VIDEA A VYLEPŠENÍ OPROTI HANDBRAKE -->
       <div v-if="onboardingStep === 3" class="space-y-3.5">
+        <!-- Jazyky zvuku a titulků (bod 8.33, 2.16.0-dev.24): ukládají se rovnou do Nastavení → Příprava (pravidla stop); nic
+             nevybráno = zůstanou všechny. První je jazyk uživatele, stopy bez uvedeného jazyka se drží na konci samy. -->
+        <div class="hb-well p-3.5 border-sky-700/60 space-y-3" data-onb-langs>
+          <div class="space-y-1">
+            <div class="flex items-center gap-2 text-sky-300 font-black text-sm">
+              <span class="ico-box text-sky-400" v-html="ico('audio', 'w-4 h-4')"></span>
+              <span>{{ t('onb_langs_title') }}</span>
+            </div>
+            <hb-help k="onb_langs_desc" class="text-[11px]"></hb-help>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-[14rem_minmax(0,1fr)] gap-x-4 gap-y-3">
+            <label class="block">
+              <span class="block text-slate-300 mb-1 font-semibold">{{ t('onb_langs_mine') }}</span>
+              <select name="onb_lang_mine" :value="onbLangMine" @change="onbSetLangs($event.target.value, onbLangMore)" class="w-full hb-field font-bold" data-onb-lang-mine>
+                <option value="">{{ t('onb_langs_none') }}</option>
+                <option v-for="lc in prepLangLeft([]).top" :key="'lt' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
+                <option v-if="prepLangLeft([]).top.length" value="" disabled>──────────</option>
+                <option v-for="lc in prepLangLeft([]).rest" :key="'lr' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
+              </select>
+            </label>
+            <div :class="onbLangMine ? '' : 'opacity-50'">
+              <span class="block text-slate-300 mb-1 font-semibold">{{ t('onb_langs_more') }}</span>
+              <div class="flex flex-wrap items-center gap-1.5" data-onb-lang-more>
+                <span v-for="lc in onbLangMore" :key="'om' + lc" class="hb-lang-chip">
+                  <span>{{ prepLangFull(lc) }}</span>
+                  <button type="button" @click="onbSetLangs(onbLangMine, onbLangMore.filter(c => c !== lc))" :aria-label="t('set_prep_lang_remove')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico hover:!text-rose-300"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
+                </span>
+                <select name="onb_lang_add" :aria-label="t('set_prep_lang_add')" :disabled="!onbLangMine" @change="onbLangAdd($event)" class="hb-field font-bold" data-onb-lang-add>
+                  <option value="">+ {{ t('set_prep_lang_add') }}</option>
+                  <option v-for="lc in prepLangLeft([...(prepRules.langs || []), 'und']).top" :key="'lt' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
+                  <option v-if="prepLangLeft([...(prepRules.langs || []), 'und']).top.length" value="" disabled>──────────</option>
+                  <option v-for="lc in prepLangLeft([...(prepRules.langs || []), 'und']).rest" :key="'lr' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="text-[11px] flex items-start gap-1.5" :class="onbLangMine ? 'text-slate-300' : 'text-emerald-300'" data-onb-langs-result>
+            <span class="ico-box shrink-0 mt-px" v-html="ico('check', 'w-3.5 h-3.5')"></span>
+            <span>{{ t(!onbLangMine ? 'langs_res_all' : prepRules.others === 'keep' ? 'langs_res_others_keep' : 'langs_res_others_drop') }}</span>
+          </div>
+        </div>
+
         <div class="hb-well p-3.5 border-sky-700/60 bg-sky-950/20 space-y-1">
           <div class="flex items-center gap-2 text-sky-300 font-black text-sm">
             <span class="ico-box text-sky-400" v-html="ico('film', 'w-4 h-4')"></span>
@@ -7291,12 +7349,11 @@ Core UI Architecture:
               <option v-for="p in g.items" :key="'dp' + p.key" :value="p.key">{{ p.name }}</option>
             </optgroup>
           </select>
-          <div class="text-[11px] text-slate-500 leading-snug">{{ t('pp_default_tip') }}</div>
-          <div class="text-[11px] text-slate-400 pt-1">{{ t('pp_more_settings') }} <button type="button" @click="pp.open = false; prepOpenSettings()" class="hb-link" data-pp-to-settings>{{ t('pp_to_settings') }}</button></div>
+          <hb-help k="pp_default_win" class="text-[11px]"></hb-help>
+          <div class="text-[11px] text-slate-400" data-pp-langs>{{ ppLangsText }} <button type="button" @click="pp.open = false; prepOpenSettings()" class="hb-link whitespace-nowrap" data-pp-to-settings>{{ t('pp_to_settings') }}</button></div>
         </div>
         <div class="hb-well p-3 space-y-2">
           <div class="font-bold text-slate-200">{{ t('pp_import_title') }}</div>
-          <div class="text-[11px] text-slate-500 leading-snug">{{ t('pp_import_tip') }}</div>
           <div class="flex flex-wrap items-center gap-2">
             <label :class="pp.importing ? 'opacity-50 cursor-wait' : 'cursor-pointer'" class="bg-sky-600 hover:bg-sky-500 text-white font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5">
               <span class="ico-box" v-html="ico('upload', 'w-4 h-4')"></span><span>{{ pp.importing ? t('pp_importing') : t('pp_import_btn') }}</span>
@@ -7307,6 +7364,7 @@ Core UI Architecture:
               <span class="ico-box" v-html="ico('download', 'w-4 h-4')"></span><span>{{ t('pp_export_btn', pp.sel.length) }}</span>
             </button>
           </div>
+          <hb-help k="pp_import_tip" class="text-[11px]"></hb-help>
           <div v-if="pp.result" class="space-y-0.5 text-[11px]" data-pp-result>
             <div v-if="pp.result.added.length" class="text-emerald-300">✓ {{ t('pp_res_added', pp.result.added.join(', ')) }}</div>
             <div v-if="pp.result.replaced.length" class="text-sky-300">↻ {{ t('pp_res_replaced', pp.result.replaced.join(', ')) }}</div>
@@ -7410,7 +7468,7 @@ Core UI Architecture:
           </button>
         </div>
         <div v-if="ppx.mode === 'settings'" class="text-[11px] text-slate-400" data-ppx-settings-now>
-          {{ t('ppx_settings_now', (prepRules.langs || []).map(prepLangLabel).join(', ') || '—', t('set_prep_ac3_scope_' + (prepRules.ac3_scope || 'each'))) }}
+          {{ t('ppx_settings_now', (prepRules.langs || []).map(prepLangFull).join(', ') || t('langs_all_short'), ac3ScopeText(prepRules)) }}
           <button type="button" @click="ppx.open = false; pp.open = false; prepOpenSettings()" class="hb-link ml-1">{{ t('pp_to_settings') }}</button>
         </div>
         <div v-else-if="ppx.mode === 'hb'" class="text-[11px] text-slate-400">{{ t('ppx_mode_hb_note') }}</div>
@@ -7418,17 +7476,20 @@ Core UI Architecture:
           <div>
             <div class="text-xs font-bold text-slate-200">{{ t('set_prep_langs_title') }}</div>
             <div class="flex flex-wrap items-center gap-1.5 mt-1.5" data-ppx-langs>
-              <span v-for="(lc, i) in (ppx.rules.langs || [])" :key="'ppl' + lc" class="bg-slate-900 border border-slate-600 text-slate-100 rounded-lg pl-2 pr-1 py-1 flex items-center gap-1 text-xs font-bold">
-                <span class="text-slate-500 font-mono">{{ i + 1 }}.</span><span>{{ prepLangLabel(lc) }}</span>
+              <span v-for="(lc, i) in (ppx.rules.langs || [])" :key="'ppl' + lc" class="hb-lang-chip">
+                <span class="text-slate-500 font-mono">{{ i + 1 }}.</span><span>{{ prepLangFull(lc) }}</span>
                 <button type="button" @click="ppxLangMove(i, -1)" :disabled="i === 0" :aria-label="t('set_prep_lang_up')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↑</button>
                 <button type="button" @click="ppxLangMove(i, 1)" :disabled="i === ppx.rules.langs.length - 1" :aria-label="t('set_prep_lang_down')" class="text-slate-400 hover:text-white px-1 cursor-pointer disabled:opacity-30">↓</button>
                 <button type="button" @click="ppxLangRemove(i)" :aria-label="t('set_prep_lang_remove')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico hover:!text-rose-300"><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
               </span>
               <select name="ppx_lang_add" :aria-label="t('set_prep_lang_add')" @change="ppxLangAdd($event)" class="hb-field font-bold">
                 <option value="">+ {{ t('set_prep_lang_add') }}</option>
-                <option v-for="lc in prepLangChoices" :key="'ppla' + lc" :value="lc">{{ prepLangLabel(lc) }}</option>
+                <option v-for="lc in prepLangLeft(ppx.rules.langs).top" :key="'lt' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
+                <option v-if="prepLangLeft(ppx.rules.langs).top.length" value="" disabled>──────────</option>
+                <option v-for="lc in prepLangLeft(ppx.rules.langs).rest" :key="'lr' + lc" :value="lc">{{ prepLangFull(lc) }}</option>
               </select>
             </div>
+            <div v-if="!(ppx.rules.langs || []).length" class="text-[11px] text-emerald-300 mt-1" data-ppx-langs-result>{{ t('langs_res_all') }}</div>
           </div>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
             <label class="block"><span class="text-xs font-bold text-slate-200">{{ t('set_prep_others_title') }}</span>
@@ -7444,9 +7505,20 @@ Core UI Architecture:
                 <option value="quality">{{ t('set_prep_aorder_quality') }}</option><option value="source">{{ t('set_prep_aorder_source') }}</option>
               </select></label>
             <label class="block"><span class="text-xs font-bold text-slate-200">{{ t('set_prep_ac3_title') }}</span>
-              <select name="ppx_ac3" :value="ppx.rules.ac3_scope || 'each'" @change="ppxSetRule('ac3_scope', $event.target.value)" class="w-full hb-field font-bold mt-1">
+              <select name="ppx_ac3" :value="ac3ScopeOf(ppx.rules)" @change="ppxSetRule('ac3_scope', $event.target.value)" class="w-full hb-field font-bold mt-1">
                 <option value="each">{{ t('set_prep_ac3_scope_each') }}</option><option value="first">{{ t('set_prep_ac3_scope_first') }}</option><option value="off">{{ t('set_prep_ac3_off') }}</option>
               </select></label>
+          </div>
+          <!-- jazyky nebo pořadí zvuku jen tady, nebo i v ostatních presetech (bod 8.33, 2.16.0-dev.24)? -->
+          <div v-if="ppx.ask" class="rounded-lg border border-sky-600/70 bg-sky-950/40 p-3 flex flex-col sm:flex-row sm:items-center gap-x-4 gap-y-2.5" role="group" :aria-label="t('ppx_share_q')" data-ppx-share>
+            <div class="flex-1 min-w-0">
+              <div class="font-bold text-slate-100">{{ t('ppx_share_q') }}</div>
+              <div v-if="ppxShareOwn.length" class="text-[11px] text-slate-400 mt-0.5 leading-snug">{{ t('ppx_share_desc_own', ppxShareOwn.join(', ')) }}</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button type="button" @click="ppx.ask = false" class="hb-btn hb-btn-sec hb-btn-s" data-ppx-share-no>{{ t('ppx_share_only') }}</button>
+              <button type="button" @click="ppxShareAll()" :disabled="ppx.busy" :title="t('ppx_share_desc')" class="hb-btn hb-btn-pri hb-btn-s" data-ppx-share-all>{{ t('ppx_share_all') }}</button>
+            </div>
           </div>
           <!-- titulky a podrobnosti záložní AC3 (autor 15. 12.: i do vlastních pravidel presetu) -->
           <div class="border-t border-slate-800 pt-2.5 space-y-2.5" data-ppx-more>

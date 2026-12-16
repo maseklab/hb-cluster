@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.23"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.24"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3249,9 +3249,21 @@ def hold_jobs_without_inputs(w_name: str) -> bool:
 
 
 def worker_reads_via_manager(w_name: str) -> bool:
-    """Dostává worker zdroje přes Manager? (Složku Inputs nemá zadanou, nebo ji nevidí.)"""
+    """Dostává worker zdroje přes Manager? (Složku Inputs nemá zadanou, nebo ji nevidí.) Podle pravidelného hlášení workeru
+    i podle posledního ověření složek – to je čerstvější, worker ho dělá těsně před úlohou."""
     d = (worker_telemetry.get(w_name) or {}).get("diag")
-    return isinstance(d, dict) and d.get("inputs_ok") is False
+    h = worker_handshakes.get(w_name) or {}
+    return (isinstance(d, dict) and d.get("inputs_ok") is False) or h.get("inputs_ok") is False
+
+
+def sources_gone(w_name: str) -> bool:
+    """Vypadl celý NAS – zdroje nevidí worker ani Manager (2.16.0-dev.24)? Složka Managera se čte hned znovu: až 15 s stará
+    odpověď by výpadek ještě neukázala."""
+    if not worker_reads_via_manager(w_name):
+        return False
+    with _inputs_watch_lock:
+        _inputs_watch["ts"] = 0.0
+    return not manager_inputs_ready()
 
 
 def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list:

@@ -2392,6 +2392,13 @@ def api_v2_presets_opts(data: PresetOptsData):
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
+@fastapi_app.post("/api/v2/presets/share_langs")
+def api_v2_presets_share_langs(data: PresetKeyData):
+    """Okno presetu (2.16.0-dev.24): jazyky a pořadí zvuku tohoto presetu do Nastavení a do všech ostatních presetů."""
+    res = je.share_preset_langs(str(data.key or "")[:220])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
 @fastapi_app.post("/api/v2/presets/import")
 def api_v2_presets_import(file: UploadFile = File(...), replace: bool = False):
     raw = file.file.read(je.ps.MAX_IMPORT_BYTES + 1)
@@ -4288,6 +4295,12 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 if found_mgr:
                     # zdroj na Manageru je → chyba je na straně workeru: úloha zpět, worker pauza / po 3× vypnout příjem
                     mc.note_worker_file_error(db, w_name)
+                    mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
+                    job.error_code = "ERR_NAS_UNREACHABLE"
+                    job.error_detail = w_name or ""
+                elif mc.sources_gone(w_name):
+                    # vypadl NAS i pro Manager: úloha, kterou si worker vzal těsně předtím, počká ve frontě jako ostatní
+                    # (hold_jobs_without_inputs) a pokus se nepočítá; do 2.16.0-dev.23 skončila chybou „zdroj nenalezen“
                     mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
                     job.error_code = "ERR_NAS_UNREACHABLE"
                     job.error_detail = w_name or ""

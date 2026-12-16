@@ -44,7 +44,8 @@ HBC_FOLDER = "HB Cluster"
 # ------------------------------------------------------------------------------
 # Presety HB Clusteru (sada x265): presety autora (export 8. 12. 2026) s rozhodnutými úpravami
 #   - u 1080p anamorfní rozměry Žádné (8. 12. 10:23) – 1080p ze 4K jinak vychází 1920 × 1080 s nečtvercovými body,
-#   - titulky ve všech presetech v pořadí čeština, angličtina, neurčený jazyk (u 4K bylo und, ces, eng),
+#   - jazyky zvuku a titulků presety nemají (2.16.0-dev.24, bod 8.33): platí jazyky z Nastavení → Příprava a doplní je
+#     set_languages, i do exportu pro HandBrake; do dev.23 měly všechny češtinu, angličtinu a neurčený jazyk,
 #   - ořez automaticky (hodnoty ořezu v presetu se nepoužijí – GUI je u filmu počítá znovu),
 #   - 4K Purist (8. 12. 10:33): RF 17, slower, psy-rd 2.0, psy-rdoq 1.5, ostatní jako 4K Analog.
 #   - SD Analog / SD Digital (2.16.0-dev.9, autor 10. 12.): DVD a zdroje pod 700 řádků – jako 1080p, ale RF o 2 nižší
@@ -55,7 +56,7 @@ HBC_FOLDER = "HB Cluster"
 _HBC_BASE = {
     "AlignAVStart": False, "AudioAutomaticNamingBehavior": "unnamed",
     "AudioCopyMask": ["copy:aac", "copy:ac3", "copy:eac3", "copy:truehd", "copy:dts", "copy:dtshd", "copy:opus", "copy:flac"],
-    "AudioEncoderFallback": "ac3", "AudioLanguageList": ["ces", "eng", "und"],
+    "AudioEncoderFallback": "ac3", "AudioLanguageList": ["any"],
     "AudioList": [{"AudioBitrate": 448, "AudioCompressionLevel": 0, "AudioEncoder": "copy", "AudioMixdown": "5point1",
                    "AudioNormalizeMixLevel": False, "AudioSamplerate": "auto", "AudioTrackDRCSlider": 0,
                    "AudioTrackGainSlider": 0, "AudioTrackQuality": -1, "AudioTrackQualityEnable": False}],
@@ -76,7 +77,7 @@ _HBC_BASE = {
     "PictureUseMaximumSize": True, "PictureWidth": 3840, "PresetDescription": "", "PresetDisabled": False,
     "PresetName": "", "SubtitleAddCC": True, "SubtitleAddForeignAudioSearch": False,
     "SubtitleAddForeignAudioSubtitle": False, "SubtitleBurnBDSub": False, "SubtitleBurnBehavior": "none",
-    "SubtitleBurnDVDSub": False, "SubtitleLanguageList": ["ces", "eng", "und"], "SubtitleTrackNamePassthru": True,
+    "SubtitleBurnDVDSub": False, "SubtitleLanguageList": ["any"], "SubtitleTrackNamePassthru": True,
     "SubtitleTrackSelectionBehavior": "all", "Type": 1, "VideoAvgBitrate": 0, "VideoColorMatrixCode": 0,
     "VideoColorRange": "auto", "VideoEncoder": "x265_10bit", "VideoFramerateMode": "vfr", "VideoGrayScale": False,
     "VideoLevel": "auto", "VideoMultiPass": True, "VideoOptionExtra": "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1",
@@ -95,9 +96,9 @@ _PSD = {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "auto"}
 # Analog je dvakrát:
 #   „Analog“ – kodér zrno z obrazu odstraní a přehrávač ho podle popisu v souboru přidá zpátky (syntéza zrna, film-grain).
 #   Soubor je poloviční až třetinový, zrno ale není to původní a je o něco slabší. Síla podle měření: 4K 15 (od 20 výš
-#   dělá u King Konga v zrnu šikmé pruhy), 1080p 20; SD neměřené, opatrně 10.
+#   dělá v silném zrnu šikmé pruhy), 1080p 20; SD neměřené, opatrně 10.
 #   „Analog Original Grain“ – obraz i se zrnem. Časový filtr kodéru, který zrno vyhlazuje, je vypnutý (ladění vq): při
-#   stejné velikosti a kvalitě zůstalo u King Konga 86 % zrna místo 73 %.
+#   stejné velikosti a kvalitě zůstalo ve zkoušce 86 % zrna místo 73 %.
 # ------------------------------------------------------------------------------
 _AV1_OPTS = "enable-variance-boost=1:enable-qm=1:ac-bias=1:tf-strength=1:qp-scale-compress-strength=1:sharpness=1:keyint=10s"
 AV1_FILM_GRAIN = {"4k": 15, "1080p": 20, "sd": 10}          # síla syntézy zrna (0–50)
@@ -200,6 +201,20 @@ def hbc_presets() -> list:
         out.append({"key": "hbc:" + name, "name": name, "folder": HBC_FOLDER, "kind": "hbc", "desc_key": dkey,
                     "data": p, "set": "av1" if p["VideoEncoder"].startswith("svt_av1") else "x265", "gen": HBC_GEN.get(name, 1)})
     return out
+
+
+LANGUAGE_KEYS = ("AudioLanguageList", "SubtitleLanguageList")
+
+
+def set_languages(p: dict, rules: dict):
+    """Jazyky presetu HB Clusteru podle pravidel stop (langs, others): vybrané v pořadí; nic nevybráno nebo ostatní
+    ponechat = „any“ (HandBrake: všechny jazyky)."""
+    r = rules or {}
+    lst = list(r.get("langs") or [])
+    if not lst or r.get("others") == "keep":
+        lst.append("any")
+    for k in LANGUAGE_KEYS:
+        p[k] = list(lst)
 
 
 def hbc_description(desc_key: str, lang: str = "cs") -> str:

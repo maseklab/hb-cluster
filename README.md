@@ -62,7 +62,7 @@ I encode my movies in HandBrake on the CPU, because that gives the best picture 
 ## Quick start (about 5 minutes)
 
 1. **Start the Manager** in Docker (NAS, home server or any Linux machine) – compose below.
-2. Open **`http://<server>:8383`** – the 4-step first-run wizard sets the language, web sign-in (recommended, can be turned off for a trusted LAN) and shared folders, helps add your first worker, and lets you configure Video Processing (HandBrake vs. post-processing).
+2. Open **`http://<server>:8383`** – the 4-step first-run wizard sets the language, web sign-in (recommended, can be turned off for a trusted LAN) and shared folders, helps add your first worker, asks which audio and subtitle languages to keep, and lets you configure Video Processing (HandBrake vs. post-processing).
 3. **Add a worker** – in the Manager open **Workers → +** (or step 2 of the wizard): download the pre-configured Windows package, or copy the generated Docker compose for Linux (it can include the lines for an NVIDIA or Intel graphics card).
 4. In desktop **HandBrake** prepare your movies, add them to the queue and export it as `.json` (Queue window → **Export Queue**).
 5. **Drop the `.json` anywhere on the Manager page** (or click **+** above the queue) – encoding starts.

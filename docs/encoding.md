@@ -27,6 +27,17 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 
 All of this is set in **Settings → Video Processing**.
 
+## Audio and subtitle languages
+
+Jobs prepared in the web interface follow your languages. Choose them in the first-run wizard or any time in **Settings → Prepare** – the only place for the HB Cluster presets (also when you export them to HandBrake) and for your own ones.
+
+- **No language chosen** – all audio tracks and subtitles stay, with the languages in the order of the source.
+- **Languages chosen** – they stay in your order, the first one is yours, and tracks without a language come after them. The other languages are left out, or kept at the end. A film that has none of your languages keeps its first audio track.
+- **Commentaries** – kept at the end of their language, or left out. They are recognized by the name of the track, which Blu-ray discs do not have.
+- **Fallback AC3** – for devices that cannot play TrueHD, DTS-HD MA, LPCM or FLAC: for every language, only for the first one, or off. Until you set it, every language you chose gets one; with no languages chosen only the first language of the film.
+
+A preset can have its own rules (the cog next to it in *Presets*) – for example Japanese first for anime. When you change its languages or the audio order, HB Cluster asks whether to change the other presets too.
+
 ## H.265 or AV1
 
 The HB Cluster presets come in both codecs. *Settings → Prepare → Which preset when → Codec* switches the whole table at once; every cell can still get any other preset, and a job can always use another one.

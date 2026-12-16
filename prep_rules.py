@@ -4,9 +4,10 @@
 """Společná pravidla stop a šablony názvů pro úlohy z Nových úloh. Jen čisté funkce nad úlohou ve tvaru HandBrake GUI
 (job_builder) – nic nečtou z disku ani nezapisují.
 
-Pravidla stop (Nastavení → Nové úlohy) se uplatní po výběru stop podle presetu (job_builder = přesně jako HandBrake
+Pravidla stop (Nastavení → Příprava) se uplatní po výběru stop podle presetu (job_builder = přesně jako HandBrake
 GUI) a nahradí jazyky presetu společným seznamem:
-- jazyky v nastaveném pořadí (výchozí čeština, angličtina, nezjištěný jazyk – pořadí autora z jeho front);
+- jazyky uživatele v pořadí, ve kterém je vybral (průvodce prvním spuštěním nebo Nastavení, 2.16.0-dev.24); bez výběru
+  zůstanou všechny zvukové stopy i titulky v pořadí zdroje – co se do MKV nedostane, vrátí jen nový převod;
   v jazyce od nejvyšší kvality (2.16.0-dev.5: bezztrátové TrueHD, DTS-HD MA … nahoře, pak DTS, E-AC3, AC3 podle
   datového toku), nebo jako zdroj (HandBrake); ostatní jazyky vynechat / ponechat za nimi;
 - komentáře (podle názvu stopy „Commentary“, „Komentář“ …) vynechat / ponechat na konci jazyka – Blu-ray stopy názvy
@@ -34,18 +35,20 @@ import job_builder as jb
 LANG_RE = re.compile(r"^[a-z]{3}$")
 DEFAULT_TRACK_RULES = {
     "scope": "hbc_user",          # hbc_user = presety HB Clusteru a vlastní; all = i vestavěné HandBrake; off = jen preset
-    "langs": ["ces", "eng", "und"],
-    "others": "drop",             # ostatní jazyky: drop / keep
-    "commentary": "drop",         # komentáře: drop / keep
+    # jazyky zvuku a titulků – jediné místo pro všechny presety (2.16.0-dev.24; presety HB Clusteru vlastní nemají,
+    # job_editor._get_preset_raw je doplní odtud); první = jazyk uživatele, [] = nic nevybráno = zůstanou všechny stopy
+    "langs": [],
+    "others": "drop",             # ostatní jazyky, když je nějaký vybraný: drop / keep
+    "commentary": "keep",         # komentáře: drop / keep (výchozí se nic neodebírá, 2.16.0-dev.24)
     "ac3": "448",                 # záložní AC3 5.1: 448 / 640 kb/s (do 2.16.0-dev.13 i „off“ – teď ac3_scope)
-    "ac3_scope": "each",          # záložní AC3 (2.16.0-dev.14, R3): each = pro každý jazyk / first = jen první / off
+    "ac3_scope": "auto",          # záložní AC3 (R3): each = pro každý jazyk / first = jen první / off; auto = nenastaveno
     "ac3_2ch": "320",             # záložní AC3 2.0 (autor 14. 12.: aspoň 320 kb/s); mono polovina
     "ac3_dts": True,              # ztrátové DTS počítat jako „nepřehraje se všude“ (některé televize DTS neumí)
     "ac3_reuse": True,            # existující AC3 / E-AC3 / AAC jazyka se stejným počtem kanálů stačí
     "sub_order": True,            # titulky v jazyce: vynucené → plné → SDH → ostatní
     "audio_order": "quality",     # zvuk v jazyce: quality = od nejvyšší kvality (2.16.0-dev.5), source = jako zdroj
 }
-AC3_SCOPES = ("each", "first", "off")
+AC3_SCOPES = ("auto", "each", "first", "off")
 AC3_2CH_RATES = ("224", "256", "320", "384", "448")
 COMMENTARY_RE = re.compile(r"comment|koment|kommentar|commentaire|commento|audio.?descri|popis.?pro.?nevid|"
                            r"descriptive|director.?s.?track", re.I)
@@ -99,6 +102,16 @@ def rules_apply_to(rules: dict, preset_key: str) -> bool:
     return str(preset_key or "").startswith(("hbc:", "user:"))
 
 
+# Kdo vybere norštinu, chce i bokmål a nynorsk – HandBrake je ve zdroji hlásí jako zvláštní jazyky
+_LANG_BASE = {"nob": "nor", "nno": "nor"}
+
+
+def lang_key(code) -> str:
+    """Jazyk stopy pro pravidla (2.16.0-dev.24): kód HandBrake, varianta jazyka = jazyk, prázdný = und."""
+    c = str(code or "").strip().lower() or "und"
+    return _LANG_BASE.get(c, c)
+
+
 def _codec(track: dict) -> int:
     return int((track or {}).get("Codec") or 0)
 
@@ -121,12 +134,29 @@ def _plays_everywhere(tr: dict) -> bool:
 
 
 def _lang_of(track: dict) -> str:
+    return lang_key((track or {}).get("LanguageCode"))
+
+
+def _lang_raw(track: dict) -> str:
+    """Jazyk stopy, jak bude v MKV (plán výsledku se porovnává se skutečnými stopami – „nob“ zůstane „nob“)."""
     return str((track or {}).get("LanguageCode") or "und").strip().lower() or "und"
 
 
+def _source_codes(langs: list, tracks, key: str = "LanguageCode") -> list:
+    """Kódy jazyků přesně tak, jak je zdroj hlásí, k jazykům pravidel a v jejich pořadí (norština → nob, nno)."""
+    out = []
+    for lc in langs:
+        for t in tracks or []:
+            raw = str((t or {}).get(key) or "")
+            if raw and raw not in out and lang_key(raw) == lc:
+                out.append(raw)
+    return out
+
+
 def _ordered_langs(rules: dict, tracks) -> list:
+    """Jazyky výsledku v pořadí: vybrané, za nimi ostatní (jen s volbou ponechat); nic nevybráno = všechny jazyky zdroje."""
     langs = list(rules.get("langs") or [])
-    if rules.get("others") == "keep":
+    if not langs or rules.get("others") == "keep":
         for t in tracks or []:
             lc = _lang_of(t)
             if lc not in langs:
@@ -271,10 +301,19 @@ def fallback_bitrate(rules: dict, cls: int) -> int:
     return max(b for b in hc.AUDIO_BITRATES if b <= max(half, 64))
 
 
+def ac3_scope_now(rules: dict) -> str:
+    """Pro které jazyky záložní AC3 vznikne: each / first / off. Nastavená volba platí vždy; nenastavená (auto, 2.16.0-dev.24)
+    = pro každý jazyk, bez vybraných jazyků jen pro první – zůstávají všechny a disk s osmi jazyky v DTS by dostal osm stop
+    navíc (přes 3 GB na dvouhodinový film). Stejně to ukazuje web (app.js ac3ScopeOf)."""
+    r = rules or {}
+    sc = r.get("ac3_scope") or "auto"
+    return sc if sc != "auto" else ("each" if r.get("langs") else "first")
+
+
 def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str = "settings") -> int:
     """Záložní AC3 po jazycích (R2 + R3, 2.16.0-dev.14). Upraví seznam stop audio na místě, vrátí počet přidaných."""
     rules = rules or {}
-    scope = rules.get("ac3_scope", "each")
+    scope = ac3_scope_now(rules)
     if scope == "off" or not audio:
         return 0
     enc = hc.audio_encoder("ac3")
@@ -308,7 +347,8 @@ def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str
                                   v["AudioNamePassthru"])
         new["Bitrate"] = tmpl["bitrate"]          # make_audio_track sníží AC3 u stereo zdroje na výchozí 224
         new["HBC"] = {"role": "ac3", "o": origin if origin in ("settings", "preset", "manual") else "settings"}
-        last = max((i for i, t in enumerate(audio) if _lang_of(t.get("ScannedTrack")) == lc), default=len(audio) - 1)
+        ids = {id(t) for t in own}                # za hlavní stopy jazyka, před komentáře (ty jsou na konci jazyka)
+        last = max((i for i, t in enumerate(audio) if id(t) in ids), default=len(audio) - 1)
         audio.insert(last + 1, new)
         added += 1
     return added
@@ -330,8 +370,7 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
     v2 = dict(v)
     # jen jazyky, které zdroj má: první stopa (hlavní) je pak z prvního jazyka pravidel, který ve filmu je – ne první
     # stopa zdroje v jazyce mimo pravidla; když zdroj nemá žádný z jazyků, zůstane první stopa zdroje (jako GUI)
-    present = [lc for lc in langs_a if any(_lang_of(t) == lc for t in src_a)]
-    v2["AudioLanguages"] = present or langs_a or ["und"]
+    v2["AudioLanguages"] = _source_codes(langs_a, src_a) or langs_a or ["und"]
     v2["AudioAll"] = True
     audio = jb.select_audio(sti, v2) if langs_a else []
     if not langs_a:
@@ -361,7 +400,7 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
     task["AudioTracks"] = audio
     # --- titulky: jazyky z pravidel, všechny stopy; v jazyce vynucené → plné → SDH → ostatní (komentáře)
     v3 = dict(v)
-    v3["SubLanguages"] = langs_s or ["und"]
+    v3["SubLanguages"] = _source_codes(langs_s, src_s, "LanguageCodeClean") or langs_s or ["und"]
     v3["SubMode"] = "all" if langs_s else "none"
     subs = jb.select_subtitles(sti, v3)
 
@@ -476,7 +515,7 @@ def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None) -> dict:
         sn = str(enc.get("ShortName") or "")
         e = hc.audio_encoder(sn) or {}
         is_pass = bool(enc.get("IsPassthru")) if "IsPassthru" in enc else bool(e.get("IsPassthru"))
-        row = {"lang": _lang_of(st), "src": _src_codec_label(st), "ch": str(st.get("ChannelLayout") or ""),
+        row = {"lang": _lang_raw(st), "src": _src_codec_label(st), "ch": str(st.get("ChannelLayout") or ""),
                "copy": is_pass, "enc": "" if is_pass else (enc.get("CodecName") or e.get("CodecName") or sn),
                "br": int(tr.get("Bitrate") or 0) if not is_pass else 0,
                "mix": str(tr.get("MixDown") or "") if not is_pass else ""}
@@ -509,7 +548,7 @@ def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None) -> dict:
             s_out.append({"lang": "fas", "forced": True})
             continue
         nm = str(st.get("Name") or tr.get("Name") or "")
-        s_out.append({"lang": _lang_of(st), "forced": bool(tr.get("Forced")) or bool(nm and FORCED_RE.search(nm)),
+        s_out.append({"lang": _lang_raw(st), "forced": bool(tr.get("Forced")) or bool(nm and FORCED_RE.search(nm)),
                       "sdh": bool(nm and SDH_RE.search(nm)), "burn": bool(tr.get("Burned")),
                       "srt": bool(tr.get("IsSrtSubtitle"))})
     return {"audio": a_out[:30], "subs": s_out[:40]}

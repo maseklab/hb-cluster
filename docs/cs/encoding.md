@@ -27,6 +27,17 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 
 Vše se nastavuje v **Nastavení → Zpracování videa**.
 
+## Jazyky zvuku a titulků
+
+Úlohy připravené ve webu se řídí vašimi jazyky. Vyberete je v průvodci prvním spuštěním nebo kdykoli v **Nastavení → Příprava** – je to jediné místo pro presety HB Clusteru (i při exportu do HandBrake) a pro vlastní presety.
+
+- **Nic nevybráno** – zůstanou všechny zvukové stopy i titulky, jazyky v pořadí zdroje.
+- **Vybrané jazyky** – zůstanou ve vašem pořadí, první je váš, za nimi stopy bez uvedeného jazyka. Ostatní jazyky se vynechají, nebo zůstanou na konci. Film, který nemá žádný z vašich jazyků, si nechá první zvukovou stopu.
+- **Komentáře** – zůstanou na konci svého jazyka, nebo se vynechají. Poznají se podle názvu stopy, který disky Blu-ray nemají.
+- **Záložní AC3** – pro zařízení, která nepřehrají TrueHD, DTS-HD MA, LPCM nebo FLAC: pro každý jazyk, jen pro první, nebo vypnuto. Dokud to nenastavíte, dostane ji každý vybraný jazyk; bez vybraných jazyků jen první jazyk filmu.
+
+Preset může mít vlastní pravidla (ozubené kolečko u presetu v okně *Presety*) – např. japonština první pro anime. Když změníte jeho jazyky nebo pořadí zvuku, HB Cluster se zeptá, jestli je změnit i v ostatních presetech.
+
 ## H.265, nebo AV1
 
 Presety HB Clusteru jsou v obou kodecích. *Nastavení → Příprava → Který preset kdy → Kodek* přepne celou tabulku najednou; do každého políčka jde dál dát jakýkoli jiný preset a u každé úlohy ho jde změnit.

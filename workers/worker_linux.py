@@ -425,6 +425,14 @@ WORKER_ARCH = wc.normalize_cpu_arch()
 WORKER_LINUX_SET = {"amd64": "linux", "arm64": "linux_arm64"}.get(WORKER_ARCH, "")
 _arch_skip_logged = False
 
+if not SELFTEST and not wc.WORKER_LOCALES.get("en"):
+    # Vlastní texty (locales.js) nejdou přečíst: vzít je z Manageru dřív, než se cokoli zapíše do logu (2.16.0-dev.24).
+    # Nejde-li zrovna spojení, zkusí to po jeho obnovení sync_locales_from_manager.
+    try:
+        wc.use_locales_text(_bootstrap_fetch_text(f"{MANAGER_URL}/locales.js"))
+    except Exception:
+        pass
+
 if not SELFTEST:
     # Vlastní klíč workeru (/data/worker_identity.json). Až PO importu worker_core (dev.27 to volal dřív → pád při startu).
     # Chyba tady nesmí nikdy zastavit worker – bez klíče worker běží dál jako dřív.
@@ -496,10 +504,9 @@ def get_worker_image() -> str:
     return GHCR_WORKER_REPO + ":latest"
 
 wc.set_worker_lang(INITIAL_LANG)
-if not SELFTEST:
-    wc.sync_locales_from_manager(MANAGER_URL)
 log_buffer = wc.WorkerLogBuffer(maxlen=250)
 if not SELFTEST:
+    wc.sync_locales_from_manager(MANAGER_URL, log)
     save_local_worker_config()
 
 
@@ -3459,7 +3466,7 @@ def worker_loop():
                         # další úlohu, který worker čekající na konec převodu nevolá, takže v logu „obnoveno“ chybělo;
                         # totéž co po obnovení spojení dotazem na úlohu (překlady, ověření úložiště)
                         manager_reachable = True
-                        wc.sync_locales_from_manager(MANAGER_URL)
+                        wc.sync_locales_from_manager(MANAGER_URL, log)
                         log(wc.T('w_connection_hb_cluster_manager', MANAGER_URL))
                         perform_storage_handshake(force_log=False)
                     vd = rv.json()
@@ -3568,7 +3575,7 @@ def worker_loop():
             if resp.status_code == 200:
                 if not manager_reachable:
                     manager_reachable = True
-                    wc.sync_locales_from_manager(MANAGER_URL)
+                    wc.sync_locales_from_manager(MANAGER_URL, log)
                     log(wc.T('w_connection_hb_cluster_manager', MANAGER_URL))
                     perform_storage_handshake(force_log=False)
                 d = resp.json()

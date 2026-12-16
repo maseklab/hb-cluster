@@ -5444,7 +5444,7 @@ class HandBrakeWorkerApp:
         self.config["ui_lang"] = cfg_lang
         wc.set_worker_lang(cfg_lang)
         self.pending_lang_override = cfg_lang
-        wc.sync_locales_from_manager(self.config.get("server_url"))
+        wc.sync_locales_from_manager(self.config.get("server_url"), self.log)
 
         is_first_run_boot = bool(self.config.pop("first_run_just_completed", False))
         if is_first_run_boot:
@@ -9297,7 +9297,7 @@ class HandBrakeWorkerApp:
                             # se na další úlohu neptá, a okno pak hodiny ukazovalo „Odpojeno“
                             if not self.manager_reachable:
                                 self.manager_reachable = True
-                                wc.sync_locales_from_manager(self.config.get("server_url"))
+                                wc.sync_locales_from_manager(self.config.get("server_url"), self.log)
                                 self.log(wc.T('w_connection_hb_cluster_manager', self.config['server_url']))
                                 threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
                             self.set_connection_status(True, mark_checked=True)
@@ -9441,7 +9441,7 @@ class HandBrakeWorkerApp:
                 if resp.status_code == 200:
                     if not self.manager_reachable:
                         self.manager_reachable = True
-                        wc.sync_locales_from_manager(self.config.get("server_url"))
+                        wc.sync_locales_from_manager(self.config.get("server_url"), self.log)
                         self.log(wc.T('w_connection_hb_cluster_manager', self.config['server_url']))
                         threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
                     self.set_connection_status(True, mark_checked=True)
