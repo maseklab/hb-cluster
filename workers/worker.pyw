@@ -4900,9 +4900,10 @@ class WorkerWindow:
                 c.config(width=1)
                 continue
             f = ui.font(11)
+            ico, col, col_t = {"ok": ("check", TH.ok, TH.ok_t), "relay": ("relay", TH.accent, TH.accent_t)}.get(tone, ("alert", TH.warn, TH.warn_t))
             c.config(width=px(17) + f.measure(text) + 2)
-            c.create_image(0, px(9), image=ui.icon("check" if tone == "ok" else "alert", TH.ok if tone == "ok" else TH.warn, 13), anchor="w")
-            c.create_text(px(17), px(9), text=text, fill=TH.ok_t if tone == "ok" else TH.warn_t, font=f, anchor="w")
+            c.create_image(0, px(9), image=ui.icon(ico, col, 13), anchor="w")
+            c.create_text(px(17), px(9), text=text, fill=col_t, font=f, anchor="w")
         if self.section == "conn":
             self._refresh_unsaved()
         elif self.section == "start":
@@ -5336,6 +5337,11 @@ class HandBrakeWorkerApp:
             "custom_cores": []
         }
         self.needs_manager_url_setup = False
+        self._mgr_folders_seen = False      # Manager už poslal výchozí složky (i prázdné); do té doby se neví, jestli nějaké jsou
+        self._last_udp_discovery_ts = 0.0   # kdy worker naposledy hledal Manager, který neodpovídal
+        self._url_check = False             # po uložení se právě ověřuje nová adresa Manageru
+        self._url_in_use = ""               # adresa, se kterou worker pracoval naposledy (rozdělané přenosy)
+        self._ping_fail_n = 0               # nepovedená hlášení nečinného workeru po sobě
         self.load_config()
         self._start_tray_val = bool(self.config.get("start_in_tray", self.config.get("tray_minimize", False)))
         self._skip_prompt_val = bool(self.config.get("skip_tray_prompt", False))
@@ -5348,10 +5354,12 @@ class HandBrakeWorkerApp:
         try:
             # navázání na Manager (app/manager_binding.json): od Manageru s jiným ID worker nic nepřijme
             wc.manager_bind_log_fn = lambda m: self.log(m)
+            wc.manager_moved_fn = self._manager_moved        # proxy před Managerem přesměrovává (http → https)
             wc.init_manager_binding(APP_ROOT_PATH)
         except Exception:
             pass
         self.auto_sync_zero_config_from_manager()
+        self._url_in_use = str(self.config.get("server_url") or "")
         _lang_default = wc.default_ui_lang()                    # no language in config.json yet → language of Windows
         cfg_lang = str(self.config.get("ui_lang") or self.config.get("lang") or _lang_default).strip().lower()
         if cfg_lang not in ("cs", "en"):
@@ -5647,20 +5655,20 @@ class HandBrakeWorkerApp:
 
     # ---- co okno ukazuje
     def storage_view(self) -> tuple:
-        """Úložiště pro okno: (ok | relay | checking | problem, u problému co: none | in | out | both | diff_in | diff_out).
-        Bez přímého přístupu ke složkám (a bez zapnutého HTTP relay) worker od Manageru nové úlohy nedostane."""
+        """Úložiště pro okno a ikonu: (ok | relay | checking | problem, u problému co: in | out | both | diff_in | diff_out).
+        relay = složka není zadaná (nebo je relay zapnutý ručně) a přenáší Manager – není to chyba. Se zadanou, ale
+        nedostupnou složkou worker od Manageru nové úlohy nedostane."""
         hs = self.handshake_state or {}
         if not hs.get("verified"):
             return "checking", ""
         if self.is_storage_ok():
             return "ok", ""
-        if self.is_http_relay_active():
+        if self.storage_ready():
             return "relay", ""
-        i, o = bool(hs.get("inputs_ok")), bool(hs.get("outputs_ok"))
-        if time.time() - self._icon_start_ts < 90 or (hs.get("error") and not hs.get("local")):
+        in_set, out_set = self.shares_set()
+        i, o = bool(hs.get("inputs_ok")) or not in_set, bool(hs.get("outputs_ok")) or not out_set
+        if (i and o) or time.time() - self._icon_start_ts < 90 or (hs.get("error") and not hs.get("local")):
             return "checking", ""           # těsně po startu Windows složky teprve připojují; chyba na straně Manageru
-        if not (self.get_cfg_share_dir("inputs_dir") or self.get_cfg_share_dir("outputs_dir")):
-            return "problem", "none"
         if hs.get("local"):
             return "problem", "both" if not i and not o else ("in" if not i else "out")
         return "problem", "diff_in" if not i else "diff_out"
@@ -5785,7 +5793,7 @@ class HandBrakeWorkerApp:
         return out
 
     def win_notes(self) -> dict:
-        """Poznámky u polí Připojení: pole → (ok | warn, text); u rozepsané změny nic."""
+        """Poznámky u polí Připojení: pole → (ok | warn | relay, text); u rozepsané změny nic."""
         T, hs, ch = wc.T, self.handshake_state or {}, self._conn_diff()
         n = {"url": ("", ""), "name": ("", ""), "in": ("", ""), "out": ("", "")}
         if "url" not in ch and not self.needs_manager_url_setup:
@@ -5810,6 +5818,8 @@ class HandBrakeWorkerApp:
                     n[k] = ("ok", ok_t + (", " + T("wnd_disk_free", win_gb(free)) if k == "out" and free else ""))
                 elif self.get_cfg_share_dir(cfg_k):
                     n[k] = ("warn", T("wnd_n_dir_bad" if hs.get("local") else "wnd_n_dir_diff"))
+                elif self._mgr_folders_seen:
+                    n[k] = ("relay", T("wnd_n_in_relay" if k == "in" else "wnd_n_out_relay"))
         return n
 
     def _conn_diff(self) -> set:
@@ -6661,12 +6671,10 @@ class HandBrakeWorkerApp:
         any_io = any((d.get("speed_mbps") or 0) > 0 and (d.get("fps_current") or 0) == 0 for d in act_list)
 
         init_checked = bool(getattr(self, "_initial_conn_checked", False))
-        # Upozornění [!] jen při skutečném problému s úložištěm:
-        #  - „error“ = složky Inputs/Outputs nejsou dostupné nebo kontrola selhala (bez něj Manager jen přepnul na
-        #    HTTP relay – úlohy fungují, není důvod k varování),
-        #  - a ne v prvních 90 s po startu: první kontrola po startu / aktualizaci často proběhne dřív, než Windows
-        #    dokončí SMB připojení, a hned další projde (hlášení 2.12.1 a 2.12.3-dev.2 – ikona zbytečně svítila).
-        storage_failed = bool(self.storage_mode() == "problem" and time.time() - getattr(self, "_icon_start_ts", 0) > 90)
+        # Upozornění [!] jen při skutečném problému s úložištěm = zadaná složka není dostupná a worker nedostává úlohy.
+        # Worker bez složek pracuje přes Manager, to problém není. A ne v prvních 90 s po startu (viz storage_view): první
+        # kontrola často proběhne dřív, než Windows připojí sdílené složky, a hned další projde (hlášení 2.12.1, 2.12.3-dev.2).
+        storage_failed = self.storage_view()[0] == "problem"
 
         if not init_checked and not self.is_online_state:
             # Při startu aplikace (dokud ještě neproběhl první test spojení s Managerem)
@@ -7344,6 +7352,64 @@ class HandBrakeWorkerApp:
         except Exception:
             return False
 
+    def _use_manager_url(self, new: str, msg: str):
+        """Nová adresa Manageru, kterou worker zjistil sám: uloží ji a ukáže v poli Připojení (rozepsanou změnu nepřepíše)."""
+        old = str(self.config.get("server_url") or "").rstrip("/")
+        self.config["server_url"] = self.config["manager_url"] = new
+        wc.note_manager_url_change(old, new)
+        self._url_in_use = new
+        self._atomic_save_config()
+        self.log(msg)
+
+        def _ui():
+            if wc.sanitize_manager_url(self.url_var.get()) == old:
+                self.url_var.set(new)
+            self._win_refresh()
+        if getattr(self, "url_var", None) is not None:
+            self.run_in_main_thread(_ui)
+
+    def _note_manager_url(self):
+        """Manager na téhle adrese odpověděl – zapamatovat si ji (viz _look_for_manager)."""
+        cur = str(self.config.get("server_url") or "").rstrip("/")
+        known = self.config.get("known_manager_urls") or []
+        if cur and cur not in known[:1]:
+            self.config["known_manager_urls"] = wc.remember_manager_url(known, cur)
+            self._atomic_save_config()
+
+    def _manager_moved(self, old: str, new: str):
+        """Proxy před Managerem tuhle adresu přesměrovává jinam (wc.http_request novou ověřil) – příště rovnou tam."""
+        cur = str(self.config.get("server_url") or "").rstrip("/")
+        if wc.url_base(cur) == old:
+            self._use_manager_url(new, wc.T('w_mgr_moved', cur, new))
+
+    def _check_manager_url(self):
+        """Po uložení: když na zadané adrese Manager neodpovídá, zkusí totéž jméno za reverse proxy (https bez portu 8383)
+        nebo naopak přímo port 8383 a použije adresu, která funguje."""
+        cur = str(self.config.get("server_url") or "").rstrip("/")
+        real, msg = wc.probe_manager_url(cur), 'w_mgr_moved'
+        if not real:
+            real, msg = next((r for r in map(wc.probe_manager_url, wc.manager_url_variants(cur)) if r), ""), 'w_mgr_url_other'
+        if real and real != cur and str(self.config.get("server_url") or "").rstrip("/") == cur:
+            self._use_manager_url(real, wc.T(msg, cur, real))
+
+    def _look_for_manager(self):
+        """Manager neodpovídá: nejvýš jednou za minutu ho zkusí najít v síti (UDP, chráněno manager_binding.json), a když
+        tam není (notebook jinde než doma), pod stejným jménem za reverse proxy a na adresách, přes které už odpovídal."""
+        if self._url_check or time.time() - self._last_udp_discovery_ts <= 60.0:
+            return
+        self._last_udp_discovery_ts = time.time()
+        try:
+            cur = str(self.config.get("server_url") or "").rstrip("/")
+            disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True)
+            bound_id = wc.bound_manager_id()
+            resp_mid = str((disc_resp or {}).get("manager_id") or "").strip()
+            new = wc.probe_manager_url(disc_url) if disc_url and (not bound_id or not resp_mid or resp_mid == bound_id) else ""
+            new = new or ("" if wc.other_manager_answers() else wc.find_manager_url(cur, self.config.get("known_manager_urls")))
+            if new and new != cur and str(self.config.get("server_url") or "").rstrip("/") == cur:
+                self._use_manager_url(new, wc.T('w_mgr_url_other', cur, new))
+        except Exception:
+            pass
+
     def auto_sync_zero_config_from_manager(self):
         srv = wc.sanitize_manager_url(self.config.get("server_url") or self.config.get("manager_url") or "")
         is_local_default = (not srv or "localhost" in srv.lower() or "127.0.0.1" in srv.lower())
@@ -7383,13 +7449,7 @@ class HandBrakeWorkerApp:
                 if r.status_code == 200:
                     cd = r.json() or {}
                     self.apply_telemetry_prefs_from_server(cd)
-                    changed = False
-                    if not self.config.get("inputs_dir") and cd.get("win_default_inputs_dir"):
-                        self.config["inputs_dir"] = wc.sanitize_path(cd["win_default_inputs_dir"])
-                        changed = True
-                    if not self.config.get("outputs_dir") and cd.get("win_default_outputs_dir"):
-                        self.config["outputs_dir"] = wc.sanitize_path(cd["win_default_outputs_dir"])
-                        changed = True
+                    changed = self._adopt_manager_folders(cd)
                     if cd.get("smb_username") is not None and not (self.config.get("smb_user") or self.config.get("smb_username")):
                         su = str(cd.get("smb_username") or "").strip()
                         self.config["smb_username"] = su
@@ -7491,28 +7551,38 @@ class HandBrakeWorkerApp:
                     self._smb_log_once("noalias:" + key, wc.T("w_smb_alias_none", share_root), log_events)
 
     def is_http_relay_active(self) -> bool:
+        """HTTP relay ručně zapnutý v config.json (platí i se zadanými složkami)."""
         cfg = getattr(self, "config", {}) or {}
         return bool(cfg.get("http_relay_enabled") or cfg.get("use_http_relay") or cfg.get("relay_mode"))
 
-    def storage_mode(self) -> str:
-        """Stav úložiště pro okno a ikonu:
-        'ok'      – složky na NASu dostupné přímo (R/W OK),
-        'relay'   – úlohy jedou přes HTTP relay Manageru: zapnutý v nastavení, worker nemá zadané složky NASu,
-                    nebo na relay přepnul Manager. Není to chyba (vzdálené PC, PC bez přístupu k NASu) → modrá, bez [!],
-        'problem' – složky NASu jsou zadané, ale nejsou dostupné (špatná cesta / účet / NAS) – úlohy sice jedou přes
-                    relay, ale uživatel chtěl přímý přístup → oranžové upozornění,
-        'unknown' – kontrola ještě neproběhla."""
-        hs = getattr(self, "handshake_state", {}) or {}
-        if not hs.get("verified"):
-            return "unknown"
-        if self.is_storage_ok():
-            return "ok"
-        if self.is_http_relay_active():
-            return "relay"
-        paths_set = bool(self.get_cfg_share_dir("inputs_dir") or self.get_cfg_share_dir("outputs_dir"))
-        if not hs.get("error") or not paths_set:
-            return "relay"
-        return "problem"
+    def shares_set(self) -> tuple:
+        """(Inputs, Outputs) – má worker složku zadanou? Nezadaná jde sama přes Manager (2.16.0-dev.20)."""
+        return bool(self.get_cfg_share_dir("inputs_dir")), bool(self.get_cfg_share_dir("outputs_dir"))
+
+    def storage_ready(self) -> bool:
+        """Může worker dostávat úlohy? Složky jsou ověřené, nezadané, nebo je ručně zapnutý relay. Nový worker nejdřív
+        počká na výchozí složky z Manageru – bez nich by první úlohu zbytečně vzal přes Manager."""
+        if self.is_storage_ok() or self.is_http_relay_active():
+            return True
+        hs = self.handshake_state or {}
+        return bool(self._mgr_folders_seen and hs.get("verified") and wc.storage_ready(hs, *self.shares_set()))
+
+    def _folders_from_manager(self):
+        """Složky doplněné z Manageru ukáže v polích Připojení (rozepsanou změnu nepřepíše)."""
+        for var, k in ((self.in_var, "inputs_dir"), (self.out_var, "outputs_dir")):
+            if not str(var.get() or "").strip():
+                var.set(self.get_cfg_share_dir(k))
+
+    def _adopt_manager_folders(self, d: dict) -> bool:
+        """Nezadané složky doplní výchozími z Manageru – kromě těch, které uživatel schválně smazal. True = změna."""
+        off, changed = self.config.get("folders_cleared") or [], False
+        for k, src in (("inputs_dir", "win_default_inputs_dir"), ("outputs_dir", "win_default_outputs_dir")):
+            v = wc.sanitize_path(d.get(src))
+            if v and not self.config.get(k) and k not in off:
+                self.config[k] = v
+                changed = True
+        self._mgr_folders_seen = True
+        return changed
 
     def is_storage_ok(self) -> bool:
         hs = getattr(self, "handshake_state", {}) or {}
@@ -7532,11 +7602,21 @@ class HandBrakeWorkerApp:
             if not srv or not w_name:
                 return
 
+            in_set, out_set = bool(in_dir), bool(out_dir)
+            relay = self.is_http_relay_active()
+            if not in_set and not out_set:                        # bez složek není co ověřovat, všechno jde přes Manager
+                self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False}
+                self.set_connection_status(self.is_online_state)
+                if self._mgr_folders_seen and (force_log or self.last_logged_handshake != "relay"):
+                    self.last_logged_handshake = "relay"
+                    self.log(wc.T('w_sto_all_relay'))
+                return
+
             st_check = wc.check_worker_storage_accessible(in_dir, out_dir)
             local_in_ok = bool(st_check.get("inputs_ok"))
             local_out_ok = bool(st_check.get("outputs_ok"))
 
-            if not local_in_ok or not local_out_ok:
+            if (in_set and not local_in_ok) or (out_set and not local_out_ok):
                 self.handshake_state = {
                     "verified": True,
                     "inputs_ok": local_in_ok,
@@ -7545,7 +7625,7 @@ class HandBrakeWorkerApp:
                     "local": True                          # zjistil to worker sám (složka není dostupná), ne Manager
                 }
                 self.set_connection_status(self.is_online_state)
-                tup = (local_in_ok, local_out_ok)
+                tup = ("local", local_in_ok, local_out_ok, in_set, out_set)
                 if force_log or tup != self.last_logged_handshake:
                     self.last_logged_handshake = tup
                     reason = st_check.get("reason") or "Inputs/Outputs path inaccessible"
@@ -7593,13 +7673,14 @@ class HandBrakeWorkerApp:
                 free = wc.get_disk_free_gb(out_dir) if out_ok else 0
                 self.handshake_state = {"verified": True, "inputs_ok": in_ok, "outputs_ok": out_ok, "out_free_gb": max(0.0, float(free or 0))}
                 self.set_connection_status(self.is_online_state)
-                tup = (in_ok, out_ok)
+                tup = (in_ok, out_ok, in_set, out_set)
                 if force_log or tup != self.last_logged_handshake:
                     self.last_logged_handshake = tup
                     if in_ok and out_ok:
                         self.log(wc.T('w_storage_handshake_ok_inputs'))
                     else:
-                        self.log(wc.T('w_storage_handshake_inputs_outputs', 'OK' if in_ok else 'HTTP RELAY', 'R/W OK' if out_ok else 'HTTP RELAY'))
+                        self.log(wc.T('w_storage_handshake_inputs_outputs', wc.storage_side_text(in_ok, in_set, relay),
+                                      wc.storage_side_text(out_ok, out_set, relay, 'R/W OK')))
             else:
                 self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False, "error": f"Verify HTTP {r_ver.status_code}"}
                 self.set_connection_status(self.is_online_state)
@@ -8151,7 +8232,7 @@ class HandBrakeWorkerApp:
                         if not meta.get("relay_uploaded"):
                             rel_res = wc.relay_upload_output_to_manager(
                                 self.config["server_url"].rstrip("/"), jid, self.config["worker_name"],
-                                w_dest, disp_fn, relay_sub, _chk_c, _on_p
+                                w_dest, disp_fn, relay_sub, _chk_c, _on_p, log_fn=self.log
                             )
                             if rel_res.get("final_dest_path"):
                                 meta["complete_payload"]["final_dest_path"] = rel_res["final_dest_path"]
@@ -8342,15 +8423,25 @@ class HandBrakeWorkerApp:
         mgr_u = wc.sanitize_manager_url(self.url_var.get())
         self.config["server_url"] = mgr_u
         self.config["manager_url"] = mgr_u
+        wc.note_manager_url_change(self._url_in_use, mgr_u)
         if mgr_u:
+            self._url_in_use = mgr_u
             self.needs_manager_url_setup = False
         self.config["worker_name"] = new_wname
         try:
             wc.set_worker_identity(name=self.config["worker_name"])
         except Exception:
             pass
-        self.config["inputs_dir"] = wc.normalize_win_share_path(self.in_var.get())   # NAS\Video -> \\NAS\Video
-        self.config["outputs_dir"] = wc.normalize_win_share_path(self.out_var.get())
+        # Složka, kterou uživatel smazal, zůstane prázdná a přenáší ji Manager – dřív se z Manageru hned doplnila zpátky
+        off = set(self.config.get("folders_cleared") or [])
+        for k, var in (("inputs_dir", self.in_var), ("outputs_dir", self.out_var)):
+            v = wc.normalize_win_share_path(var.get())                               # NAS\Video -> \\NAS\Video
+            if v:
+                off.discard(k)
+            elif self.get_cfg_share_dir(k):
+                off.add(k)
+            self.config[k] = v
+        self.config["folders_cleared"] = sorted(off)
         self.config["inputs_path"] = self.config["inputs_dir"]
         self.config["outputs_path"] = self.config["outputs_dir"]
         self.config["lang"] = self.config["ui_lang"] = wc.get_worker_lang()
@@ -8362,7 +8453,13 @@ class HandBrakeWorkerApp:
         self.refresh_tray_and_window_icon()
         self.log(wc.T('w_settings_saved_running_bidirection'))
 
+        self._url_check = True
+
         def _check():
+            try:
+                self._check_manager_url()
+            finally:
+                self._url_check = False
             self.collect_diagnostics()
             self.perform_storage_handshake(force_log=True)
         threading.Thread(target=_check, daemon=True).start()
@@ -8441,7 +8538,7 @@ class HandBrakeWorkerApp:
             logs_sent = not new_logs   # audit 2.14.0, nález 8: neodeslané řádky logu se vrátí do fronty
             if not snap:
                 try:
-                    if not self.is_storage_ok() and not self.is_http_relay_active():
+                    if not self.storage_ready():
                         now_t = time.time()
                         if now_t - getattr(self, "_last_storage_retry", 0) > 20:
                             self._last_storage_retry = now_t
@@ -8453,7 +8550,7 @@ class HandBrakeWorkerApp:
                             "worker_name": self.config["worker_name"],
                             "version": CURRENT_VERSION,
                             "telemetry": st_data,
-                            "storage_ok": bool(self.is_storage_ok() or self.is_http_relay_active()),
+                            "storage_ok": self.storage_ready(),
                             "power_mode_override": self.pending_power_override,
                             "custom_cores_override": self.pending_custom_cores_override,
                             "ui_lang_override": self.pending_lang_override,
@@ -8464,7 +8561,10 @@ class HandBrakeWorkerApp:
                         },
                         timeout=5
                     )
+                    if new_logs and global_log_buffer and not wc.logs_delivered(rp):
+                        global_log_buffer.requeue(new_logs)
                     logs_sent = True
+                    self._ping_fail_n = 0
                     if rp.status_code == 200:
                         self.set_connection_status(True, mark_checked=True)
                         rd = rp.json()
@@ -8538,13 +8638,8 @@ class HandBrakeWorkerApp:
                                 self.config["smb_pass"] = new_p
                                 self.save_tray_prefs()
                                 self.ensure_smb_shares_connected()
-                        if not self.config.get("inputs_dir") and rd.get("win_default_inputs_dir"):
-                            self.config["inputs_dir"] = str(rd["win_default_inputs_dir"]).strip()
-                            self.run_in_main_thread(lambda: self.in_var.set(self.config["inputs_dir"]))
-                            self.save_tray_prefs()
-                        if not self.config.get("outputs_dir") and rd.get("win_default_outputs_dir"):
-                            self.config["outputs_dir"] = str(rd["win_default_outputs_dir"]).strip()
-                            self.run_in_main_thread(lambda: self.out_var.set(self.config["outputs_dir"]))
+                        if self._adopt_manager_folders(rd):
+                            self.run_in_main_thread(self._folders_from_manager)
                             self.save_tray_prefs()
                         rg = rd.get("binary_generation")
                         if rg and int(rg) != TOOLS.current_gen():
@@ -8552,6 +8647,9 @@ class HandBrakeWorkerApp:
                 except Exception as e:
                     if not logs_sent and global_log_buffer and wc.request_not_delivered(e):
                         global_log_buffer.requeue(new_logs)
+                    self._ping_fail_n += 1
+                    if self._ping_fail_n >= 3:
+                        self._look_for_manager()
                 continue
 
             prog_ok = None                    # bod 8.36: stav spojení i z hlášení průběhu převodu
@@ -8591,6 +8689,8 @@ class HandBrakeWorkerApp:
                         timeout=5
                     )
                     if idx_s == 0:
+                        if new_logs and global_log_buffer and not wc.logs_delivered(r):
+                            global_log_buffer.requeue(new_logs)
                         logs_sent = True
                     if r.status_code == 200:
                         prog_ok = True
@@ -8670,6 +8770,7 @@ class HandBrakeWorkerApp:
                 self._prog_fail_n = int(getattr(self, "_prog_fail_n", 0) or 0) + 1
                 if self._prog_fail_n >= 3:
                     self.set_connection_status(False, mark_checked=True)
+                    self._look_for_manager()
 
     def flush_logs_now(self, timeout_s: float = 3.0):
         """Před ukončením kvůli aktualizaci odešle zbylé řádky logu hned (audit 2.14.0, nález 8) – jinak by se řádky
@@ -9169,7 +9270,7 @@ class HandBrakeWorkerApp:
                     "running": json.dumps(r_ids),
                     "held": json.dumps(held_ids),
                     "telemetry": json.dumps(st_data),
-                    "storage_ok": "true" if (self.is_storage_ok() or self.is_http_relay_active()) else "false"
+                    "storage_ok": "true" if self.storage_ready() else "false"
                 }
                 if time.time() < self.update_blocked_until:
                     prms["update_blocked"] = "true"
@@ -9190,6 +9291,7 @@ class HandBrakeWorkerApp:
                         self.log(wc.T('w_connection_hb_cluster_manager', self.config['server_url']))
                         threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
                     self.set_connection_status(True, mark_checked=True)
+                    self._note_manager_url()
                     d = resp.json()
                     if d.get("pending_windows_settings"):
                         self.apply_remote_windows_settings(d.get("pending_windows_settings"))
@@ -9239,8 +9341,8 @@ class HandBrakeWorkerApp:
                             self.run_in_main_thread(self._refresh_custom_cpu_core_buttons_ui)
                             self.apply_current_power_state_now()
                     if d.get("job_id"):
-                        if not self.is_storage_ok() and not self.is_http_relay_active():
-                            # Úložiště není dostupné a není zapnut HTTP relay -> novou úlohu nepřijímat
+                        if not self.storage_ready():
+                            # zadaná složka mezitím přestala být dostupná -> novou úlohu nepřijímat
                             jid_rej = d["job_id"]
                             try:
                                 api_request("POST", f"{self.config['server_url']}/api/jobs/{jid_rej}/cancel", json={"worker_name": self.config["worker_name"], "reason": "Storage unreachable"}, timeout=5)
@@ -9290,23 +9392,7 @@ class HandBrakeWorkerApp:
                     self.manager_reachable = False
                     self.log(wc.T('w_hb_cluster_manager_temporarily', self.config.get('server_url')))
                 self.set_connection_status(False, mark_checked=True)
-                # Parita s Linuxem: při delším výpadku zkusit každých 60 s UDP objev Manageru (chráněno manager_binding.json)
-                now_d = time.time()
-                if (now_d - float(getattr(self, "_last_udp_discovery_ts", 0.0) or 0.0)) > 60.0:
-                    self._last_udp_discovery_ts = now_d
-                    try:
-                        disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True)
-                        bound_id = wc.bound_manager_id()
-                        resp_mid = str((disc_resp or {}).get("manager_id") or "").strip()
-                        if disc_url and disc_url != self.config.get("server_url"):
-                            if (not bound_id or not resp_mid or resp_mid == bound_id) and self._probe_manager_reachable(disc_url, timeout=3.0):
-                                self.config["server_url"] = disc_url
-                                self.config["manager_url"] = disc_url
-                                self._atomic_save_config()
-                                self.run_in_main_thread(lambda _u=disc_url: self.url_var.set(_u))
-                                self.log(f"[UDP-DISCOVERY] Manager relocated to {disc_url}")
-                    except Exception:
-                        pass
+                self._look_for_manager()
             time.sleep(5)
 
     def check_job_status(self, job_id):
@@ -9436,7 +9522,7 @@ class HandBrakeWorkerApp:
                 self.ensure_smb_shares_connected()
 
             if not orig_s or not os.path.exists(orig_s):
-                self.log(wc.T('w_id_source_not_locally', job_id, orig_s))
+                self.log(wc.T('w_id_source_not_locally', job_id, orig_s) if self.shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
                 self.update_job_ui(job_id, "relay")
                 try:
                     api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/staging", timeout=5)
@@ -9465,7 +9551,7 @@ class HandBrakeWorkerApp:
                 try:
                     orig_s = wc.relay_download_source_to_temp(
                         self.config["server_url"].rstrip("/"), job_id, self.config["worker_name"],
-                        relay_s_dir, _check_cancel, _on_rel_dl
+                        relay_s_dir, _check_cancel, _on_rel_dl, log_fn=self.log
                     )
                     orig_disp = os.path.basename(orig_s.rstrip("\\/"))
                     use_relay_mode = True
@@ -10258,7 +10344,7 @@ class HandBrakeWorkerApp:
                             self.log(wc.T('w_id_uploading_finished_video', job_id))
                             rel_res = wc.relay_upload_output_to_manager(
                                 self.config["server_url"].rstrip("/"), job_id, self.config["worker_name"],
-                                w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog
+                                w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog, log_fn=self.log
                             )
                             if rel_res.get("final_dest_path"):
                                 complete_pl["final_dest_path"] = rel_res["final_dest_path"]

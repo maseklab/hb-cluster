@@ -10,6 +10,7 @@ from contextlib import contextmanager, asynccontextmanager
 from collections import OrderedDict
 import os
 import re
+import errno
 import sys
 import time
 import json
@@ -74,6 +75,7 @@ if os.path.isdir(mc.STATIC_DIR):
 # D1: komprese (gzip) jen pro web a JSON API – stav fronty má u tisíce úloh přes 1 MB. Nikdy ne pro relay (filmy),
 # binárky, balíčky (.zip) ani OTA soubory: komprimovat 30GB proud za běhu by zbytečně zatěžovalo CPU.
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import ClientDisconnect
 
 GZIP_EXACT = {"/", "/app.js", "/locales.js", "/login", "/api/locales"}
 GZIP_PREFIX = ("/api/v2/", "/static/vendor/")
@@ -990,6 +992,10 @@ def maintenance_loop():
         except Exception as e:
             mc.logger.warning(f"maintenance_loop: {e}")
         try:
+            relay_parts_cleanup()                    # nedokončená nahrávání přes HTTP relay
+        except Exception as e:
+            mc.logger.warning(f"relay uploads cleanup: {e}")
+        try:
             mc.maybe_daily_backup()                  # D2: denní záloha databáze (posledních 7)
         except Exception as e:
             mc.logger.warning(f"daily backup: {e}")
@@ -1692,6 +1698,7 @@ class WindowsPackageRequest(BaseModel):
     manager_url: str = ""
     inputs_dir: str = ""
     outputs_dir: str = ""
+    folders_cleared: List[str] = []         # předvyplněné složky, které uživatel v okně Přidat worker smazal (2.16.0-dev.20)
     temp_dir: str = ""
     smb_server: str = ""
     smb_username: str = ""
@@ -1733,6 +1740,7 @@ def _build_windows_package_response(
     lang: str,
     dl: str,
     allow_side_effects: bool = False,
+    folders_cleared=(),
 ):
     eff_lang = str(lang or mc.AppState.ui_lang or "en").strip().lower()
     if eff_lang not in ("cs", "en"):
@@ -1747,8 +1755,10 @@ def _build_windows_package_response(
         manager_url = f"{scheme}://{host_hdr}"
     manager_url = manager_url.rstrip("/")
 
-    in_d = mc.normalize_win_share_path(eff_in if eff_in != "" else mc.AppState.win_default_inputs_dir)
-    out_d = mc.normalize_win_share_path(eff_out if eff_out != "" else mc.AppState.win_default_outputs_dir)
+    # Prázdná složka = výchozí z Nastavení; smazaná schválně zůstane prázdná a přenáší ji Manager (HTTP relay)
+    cleared = sorted(k for k, v in (("inputs_dir", eff_in), ("outputs_dir", eff_out)) if k in folders_cleared and v == "")
+    in_d = mc.normalize_win_share_path(eff_in if eff_in != "" or "inputs_dir" in cleared else mc.AppState.win_default_inputs_dir)
+    out_d = mc.normalize_win_share_path(eff_out if eff_out != "" or "outputs_dir" in cleared else mc.AppState.win_default_outputs_dir)
     tmp_d = mc.sanitize_path(eff_tmp)
     smb_u = (smb_username if smb_username != "" else mc.AppState.smb_username) or ""
     smb_p = (smb_password if smb_password not in ("", mc.SECRET_MASK) else mc.AppState.smb_password) or ""
@@ -1767,6 +1777,7 @@ def _build_windows_package_response(
         "outputs_dir": out_d,
         "inputs_path": in_d,
         "outputs_path": out_d,
+        "folders_cleared": cleared,
         "temp_dir": tmp_d,
         "local_temp_dir": tmp_d,
         "smb_server": smb_srv,
@@ -1824,8 +1835,8 @@ def _build_windows_package_response(
         f" - Worker Name:  {safe_w}",
         f" - Manager URL:  {manager_url}",
         f" - Language:     {eff_lang.upper()}",
-        f" - Inputs Dir:   {in_d or '(ze serveru / from server)'}",
-        f" - Outputs Dir:  {out_d or '(ze serveru / from server)'}",
+        f" - Inputs Dir:   {in_d or '(přes Manager / through the Manager)'}",
+        f" - Outputs Dir:  {out_d or '(přes Manager / through the Manager)'}",
     ]
 
     if eff_bins and allow_side_effects and not mc.toolsets.platform_ready("windows"):
@@ -1914,6 +1925,7 @@ def api_v2_post_windows_package(req: WindowsPackageRequest, request: Request):
         lang=req.lang,
         dl=req.dl,
         allow_side_effects=True,
+        folders_cleared=req.folders_cleared,
     )
 
 
@@ -1944,6 +1956,8 @@ def api_v2_download_windows_package(
     binaries: bool = False,
     lang: str = "",
     dl: str = "",
+    no_inputs: bool = False,
+    no_outputs: bool = False,
 ):
     return _build_windows_package_response(
         request=request,
@@ -1965,6 +1979,7 @@ def api_v2_download_windows_package(
         lang=lang,
         dl=dl,
         allow_side_effects=False,
+        folders_cleared=[k for k, v in (("inputs_dir", no_inputs), ("outputs_dir", no_outputs)) if v],
     )
 
 
@@ -2706,6 +2721,18 @@ def _verify_relay_source_owner(job, request: Request, worker_name: str):
         raise HTTPException(status_code=403, detail="relay_download_not_allowed")
 
 
+def _relay_subtitles(job, src_file: str) -> dict:
+    """Titulky ze souboru přidané v editoru: cesta vůči složce filmu → soubor. Worker bez složek si je musí stáhnout
+    s filmem (2.16.0-dev.20, dřív je vynechal); u disku leží uvnitř jeho složky a stáhnou se s ním."""
+    root, out = os.path.dirname(src_file), {}
+    for t in mc.unwrap_job_payload_nodes(job.hb_json_payload)[1].get("SubtitleTracks") or []:
+        rel = str(t.get("SrtRel") or "") if isinstance(t, dict) else ""
+        p = os.path.normpath(os.path.join(root, rel))
+        if rel and not os.path.isabs(rel) and mc.is_path_within(root, p) and os.path.isfile(p) and p != src_file:
+            out[os.path.relpath(p, root).replace(os.sep, "/")] = p
+    return out
+
+
 @fastapi_app.get("/api/jobs/{job_id}/relay_source_info")
 def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
     _guard_worker_name(request, worker_name)
@@ -2725,7 +2752,8 @@ def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
         if os.path.isfile(full_p):
             sz = os.path.getsize(full_p)
             bn = os.path.basename(full_p)
-            return {"ok": True, "is_dir": False, "base_name": bn, "total_bytes": sz, "files": [{"rel_path": bn, "size": sz}]}
+            return {"ok": True, "is_dir": False, "base_name": bn, "total_bytes": sz, "files": [{"rel_path": bn, "size": sz}],
+                    "subtitles": [{"rel_path": r, "size": os.path.getsize(p)} for r, p in _relay_subtitles(job, full_p).items()]}
 
         files_out, tot_b = [], 0
         for root_d, _, fns in os.walk(full_p):
@@ -2745,8 +2773,9 @@ def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
         }
 
 
-def _iter_large_file_16mb(filepath: str, job_id: int, worker_name: str = ""):
+def _iter_large_file_16mb(filepath: str, job_id: int, worker_name: str = "", start: int = 0):
     with open(filepath, "rb", buffering=16 * 1024 * 1024) as rf:
+        rf.seek(start)
         while True:
             chunk = rf.read(16 * 1024 * 1024)
             if not chunk:
@@ -2756,6 +2785,18 @@ def _iter_large_file_16mb(filepath: str, job_id: int, worker_name: str = ""):
             if worker_name:
                 mc.active_workers[worker_name] = now_t
             yield chunk
+
+
+def _range_start(request: Request, size: int, etag: str) -> int:
+    """„Range: bytes=N-“: worker po výpadku pokračuje od bajtu N (2.16.0-dev.20). Jiný tvar worker neposílá → celý soubor;
+    celý i tehdy, když se zdroj mezitím vyměnil (If-Range) – dvě půlky různých filmů se nikdy nespojí."""
+    m = re.fullmatch(r"\s*bytes=(\d+)-\s*", request.headers.get("range") or "")
+    n = int(m.group(1)) if m else 0
+    if (request.headers.get("if-range") or etag).removeprefix("W/") != etag:
+        return 0
+    if n and n >= size:
+        raise HTTPException(status_code=416, detail="source_changed")     # zdroj je mezitím kratší
+    return n
 
 
 @fastapi_app.get("/api/jobs/{job_id}/relay_download")
@@ -2775,7 +2816,9 @@ def relay_download_source_file(job_id: int, request: Request, rel_path: Optional
             raise HTTPException(status_code=404, detail="Source not found on Manager")
 
         if os.path.isfile(full_p):
-            target_p = full_p
+            target_p = _relay_subtitles(job, full_p).get(rel_path) if rel_path else full_p
+            if not target_p:
+                raise HTTPException(status_code=404, detail="Requested relative file not found")
         else:
             if not rel_path:
                 raise HTTPException(status_code=400, detail="rel_path required for directory source")
@@ -2787,22 +2830,225 @@ def relay_download_source_file(job_id: int, request: Request, rel_path: Optional
                     or not os.path.isfile(target_p)):
                 raise HTTPException(status_code=404, detail="Requested relative file not found")
 
-        f_sz = os.path.getsize(target_p)
+        st = os.stat(target_p)
+        f_sz, etag = st.st_size, f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
+        start = _range_start(request, f_sz, etag)
         headers = {
-            "Content-Length": str(f_sz),
+            "ETag": etag,
+            "Content-Length": str(f_sz - start),
             "Content-Disposition": _safe_content_disposition(os.path.basename(target_p))
         }
+        if start:
+            headers["Content-Range"] = f"bytes {start}-{f_sz - 1}/{f_sz}"
         return StreamingResponse(
-            _iter_large_file_16mb(target_p, job_id, worker_name),
+            _iter_large_file_16mb(target_p, job_id, worker_name, start),
+            status_code=206 if start else 200,
             media_type="application/octet-stream",
             headers=headers
         )
 
 
 RELAY_UPLOAD_STATUSES = ("IN_PROGRESS", "COPYING", "WAITING_DISK")
-_relay_final_paths = OrderedDict()   # job_id → (požadovaná cesta, uložená cesta) – LRU (nikdy .clear())
+_relay_final_paths = OrderedDict()   # job_id → (požadovaná cesta, uložená cesta, označení nahrávání, velikost) – LRU (nikdy .clear())
 _relay_final_lock = threading.Lock()
 _RELAY_FINAL_PATHS_MAX = 1000
+# Nahrávání po částech (2.16.0-dev.20): rozdělaný soubor leží vedle budoucího výsledku a kolik z něj už Manager má, říká jeho
+# velikost – platí to i po restartu Manageru. Seznam rozdělaných souborů slouží jen k úklidu těch, ke kterým se worker nevrátí.
+_RELAY_UPLOAD_ID_RE = re.compile(r"[0-9a-f]{8}")
+_RELAY_PARTS_FILE = os.path.join(DATA_DIR, "relay_uploads.json")
+RELAY_PARTS_KEEP_S = 24 * 3600
+_relay_parts = None                  # cesta rozdělaného souboru → id úlohy (None = ještě nenačteno z disku)
+_relay_busy = set()                  # rozdělané soubory, do kterých se právě zapisuje
+_relay_parts_lock = threading.Lock()
+
+
+def _relay_parts_update(add: dict = None, drop=()) -> dict:
+    """Seznam rozdělaných nahrávání (v /data, ať úklid funguje i po restartu Manageru); vrací jeho kopii."""
+    global _relay_parts
+    with _relay_parts_lock:
+        if _relay_parts is None:
+            _relay_parts = {}
+            try:
+                with open(_RELAY_PARTS_FILE, "r", encoding="utf-8") as f:
+                    _relay_parts = {str(k): int(v) for k, v in (json.load(f) or {}).items() if str(k).endswith(".relay.tmp")}
+            except Exception:
+                pass
+        new = {k: v for k, v in {**_relay_parts, **(add or {})}.items() if k not in drop}
+        if new != _relay_parts:
+            _relay_parts = new
+            try:
+                mc.atomic_write_json(_RELAY_PARTS_FILE, new)
+            except Exception as e:
+                mc.logger.warning(f"relay_uploads.json: {e}")
+        return dict(new)
+
+
+def _relay_drop_parts(paths) -> bool:
+    """Smaže rozdělaná nahrávání, do kterých se právě nezapisuje. True = něco se opravdu smazalo."""
+    gone, removed = [], False
+    for p in paths:
+        if p in _relay_busy:
+            continue
+        try:
+            os.remove(p)
+            removed = True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue                               # úložiště teď není dostupné – zkusí se příště
+        gone.append(p)
+    if gone:
+        _relay_parts_update(drop=gone)
+    return removed
+
+
+def relay_parts_cleanup():
+    """Rozdělané nahrávání, ke kterému se worker nevrátí (úloha zrušená, hotová nebo jinde, den bez dat), v Outputs nezůstane."""
+    parts = _relay_parts_update()
+    if not parts or not os.path.isdir(mc.get_manager_outputs_dir()):
+        return
+    with db_scope() as db:
+        live = {i for (i,) in db.query(models.Job.id).filter(models.Job.id.in_(set(parts.values())),
+                                                             models.Job.status.in_(RELAY_UPLOAD_STATUSES)).all()}
+    old = []
+    for p, jid in parts.items():
+        try:
+            age = time.time() - os.path.getmtime(p)
+        except OSError:
+            age = RELAY_PARTS_KEEP_S + 1
+        if age > RELAY_PARTS_KEEP_S or (jid not in live and age > 300):
+            old.append(p)
+    _relay_drop_parts(old)
+
+
+def _relay_target(job_id: int, request: Request, worker_name: str, dest_filename: str, subfolder: str) -> tuple:
+    """Kam výstup z HTTP relay patří: (název, cesta v Outputs). Přijme ho jen pro úlohu, která se právě převádí / ukládá,
+    a jen od workeru, který ji má."""
+    hdr_name = urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80]
+    with db_scope() as db:
+        job = db.query(models.Job).filter(models.Job.id == job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if (
+            job.status not in RELAY_UPLOAD_STATUSES
+            or not job.worker_name
+            or job.worker_name != worker_name
+            or (hdr_name and hdr_name != worker_name)
+        ):
+            mc.append_manager_log(
+                mc.T("sec_log_relay_out", job_id, hdr_name or worker_name or '?', job.status, job.worker_name or '-')
+            )
+            raise HTTPException(status_code=409, detail="relay_upload_not_allowed")
+        mc.job_heartbeats[job_id] = time.time()
+        d_fn = os.path.basename((dest_filename or job.dest_path or f"job_{job_id}.mkv").replace("\\", "/"))
+        src_orig = job.source_path or mc.extract_orig_source_from_payload(job.hb_json_payload)
+
+    out_root = mc.get_manager_outputs_dir()
+    target_dir = out_root
+    sub_parts = mc.relay_subfolder_parts(subfolder)
+    if sub_parts:
+        # Podsložka nejvýš 3 úrovně („ke kontrole“ / složka filmu / podsložka bonusu, 2.16.0-dev.5); každá část
+        # bez lomítek a teček na krajích -> "..", "." ani "..\\" nevyjdou z Outputs.
+        target_dir = os.path.join(out_root, *sub_parts)
+    if d_fn in ("", ".", ".."):
+        d_fn = f"job_{job_id}.mkv"
+    out_real = os.path.realpath(out_root)
+    want_p = os.path.normpath(os.path.join(target_dir, d_fn))
+    if os.path.commonpath([out_real, os.path.realpath(want_p)]) != out_real:
+        raise HTTPException(status_code=400, detail="Invalid destination path.")
+    # Pojistka: do Inputs (zdroje jsou jen pro čtení) ani přes zdroj úlohy se nikdy nezapisuje.
+    in_root = mc.get_manager_inputs_dir()
+    src_full, _, src_found = mc.resolve_input_path_smart(src_orig, in_root)
+    if mc.is_path_within(in_root, want_p) or (src_found and os.path.realpath(src_full) == os.path.realpath(want_p)):
+        mc.append_manager_log(mc.T("api_relay_target_in_inputs", job_id, want_p))
+        raise HTTPException(status_code=409, detail="output_target_in_inputs")
+    mc.ensure_shared_subdirs(out_root, sub_parts)   # podsložky v Outputs: každá nová úroveň otevřená jako dřív
+    return d_fn, want_p
+
+
+def _relay_finalize(job_id: int, worker_name: str, want_p: str, tmp_p: str, size: int, upload_id: str) -> str:
+    """Celý přijatý soubor dostane konečné jméno. Existující soubor v Outputs se nikdy nepřepíše → „Název [ID 1234].mkv“;
+    opakovaný pokus téže úlohy (ztracená odpověď, nový pokus workeru) použije stejné jméno – je to její vlastní soubor."""
+    # Před finálním přejmenováním ověřit, že úloha nebyla mezitím zrušena ani předána jinému workeru
+    with db_scope() as db:
+        j_chk = (
+            db.query(models.Job)
+            .options(defer(models.Job.hb_json_payload))
+            .filter(models.Job.id == job_id)
+            .first()
+        )
+        if not j_chk or j_chk.status not in RELAY_UPLOAD_STATUSES or j_chk.worker_name != worker_name:
+            raise HTTPException(status_code=409, detail="relay_upload_aborted_stale")
+    with _relay_final_lock:
+        rec = _relay_final_paths.get(job_id)
+        final_p = rec[1] if rec and rec[0] == want_p else mc.free_output_path(want_p, job_id)
+        os.replace(tmp_p, final_p)
+        mc._lru_set(_relay_final_paths, job_id, (want_p, final_p, upload_id, size), _RELAY_FINAL_PATHS_MAX)
+    try:
+        os.chmod(final_p, 0o666)
+    except Exception:
+        pass
+    return final_p
+
+
+async def _relay_receive(request: Request, path: str, offset: int, job_id: int, worker_name: str) -> int:
+    """Tělo požadavku zapíše do souboru od daného místa; vrací počet přijatých bajtů."""
+    wf = await anyio.to_thread.run_sync(lambda: open(path, "r+b" if offset else "wb", buffering=16 * 1024 * 1024))
+    written, pending = 0, bytearray()
+    try:
+        if offset:
+            await anyio.to_thread.run_sync(wf.seek, offset)
+        async for chunk in request.stream():
+            if chunk:
+                pending.extend(chunk)
+                written += len(chunk)
+                if len(pending) >= 4 * 1024 * 1024:
+                    buf_out = bytes(pending)
+                    pending.clear()
+                    await anyio.to_thread.run_sync(wf.write, buf_out)
+                now_u = time.time()
+                mc.job_heartbeats[job_id] = now_u
+                if worker_name:
+                    mc.active_workers[worker_name] = now_u
+        if pending:
+            await anyio.to_thread.run_sync(wf.write, bytes(pending))
+    finally:
+        with anyio.CancelScope(shield=True):        # přerušené spojení: co už přišlo, se na disk uložit stihne
+            await anyio.to_thread.run_sync(wf.close)
+    return written
+
+
+def _relay_part_file(want_p: str, job_id: int, upload_id: str) -> str:
+    return f"{want_p}.{job_id}.{upload_id}.relay.tmp"
+
+
+def _file_size_or_0(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+@fastapi_app.get("/api/jobs/{job_id}/relay_upload")
+def relay_upload_state(job_id: int, request: Request, worker_name: str = "", dest_filename: str = "", subfolder: str = "",
+                       expected_size: int = 0, upload_id: str = ""):
+    """Kolik z hotového filmu už Manager má – worker podle toho po výpadku (nebo po restartu) pokračuje."""
+    _guard_worker_name(request, worker_name)
+    if not _RELAY_UPLOAD_ID_RE.fullmatch(upload_id) or expected_size <= 0:
+        raise HTTPException(status_code=400, detail="upload_id")
+    if worker_name:
+        mc.active_workers[worker_name] = time.time()
+    _, want_p = _relay_target(job_id, request, worker_name, dest_filename, subfolder)
+    with _relay_final_lock:
+        rec = _relay_final_paths.get(job_id)
+    if rec and rec[0] == want_p and rec[2:] == (upload_id, expected_size) and _file_size_or_0(rec[1]) == expected_size:
+        return {"ok": True, "done": True, "received": expected_size, "final_dest_path": rec[1], "size": expected_size}
+    tmp_p = _relay_part_file(want_p, job_id, upload_id)
+    have = _file_size_or_0(tmp_p)
+    if have > expected_size:
+        _relay_drop_parts([tmp_p])
+        have = 0
+    return {"ok": True, "received": have}
 
 
 @fastapi_app.put("/api/jobs/{job_id}/relay_upload")
@@ -2812,154 +3058,71 @@ async def relay_upload_output_file(
     worker_name: str = "",
     dest_filename: str = "",
     subfolder: str = "",
-    expected_size: int = 0
+    expected_size: int = 0,
+    upload_id: str = "",
+    offset: int = 0
 ):
+    """Hotový film od workeru, který do Outputs nevidí. S upload_id po částech (worker ≥ 2.16.0-dev.20): část musí navázat
+    na to, co už Manager má. Bez upload_id celý film jedním požadavkem (starší worker, který právě dokončuje úlohu)."""
     _guard_worker_name(request, worker_name)
-    now_t = time.time()
     if worker_name:
-        mc.active_workers[worker_name] = now_t
-
-    hdr_name = urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80]
-
-    def _prepare_relay_target():
-        with db_scope() as db:
-            job = db.query(models.Job).filter(models.Job.id == job_id).first()
-            if not job:
-                raise HTTPException(status_code=404, detail="Job not found")
-            # Výstup přijmout jen pro úlohu, která se právě převádí / ukládá, a jen od workeru, který ji má.
-            if (
-                job.status not in RELAY_UPLOAD_STATUSES
-                or not job.worker_name
-                or job.worker_name != worker_name
-                or (hdr_name and hdr_name != worker_name)
-            ):
-                mc.append_manager_log(
-                    mc.T("sec_log_relay_out", job_id, hdr_name or worker_name or '?', job.status, job.worker_name or '-')
-                )
-                raise HTTPException(status_code=409, detail="relay_upload_not_allowed")
-            mc.job_heartbeats[job_id] = time.time()
-            d_fn_l = os.path.basename((dest_filename or job.dest_path or f"job_{job_id}.mkv").replace("\\", "/"))
-            src_orig_l = job.source_path or mc.extract_orig_source_from_payload(job.hb_json_payload)
-
-        out_root = mc.get_manager_outputs_dir()
-        target_dir = out_root
-        sub_parts = mc.relay_subfolder_parts(subfolder)
-        if sub_parts:
-            # Podsložka nejvýš 3 úrovně („ke kontrole“ / složka filmu / podsložka bonusu, 2.16.0-dev.5); každá část
-            # bez lomítek a teček na krajích -> "..", "." ani "..\\" nevyjdou z Outputs.
-            target_dir = os.path.join(out_root, *sub_parts)
-        if d_fn_l in ("", ".", ".."):
-            d_fn_l = f"job_{job_id}.mkv"
-        out_real = os.path.realpath(out_root)
-        want_p_l = os.path.normpath(os.path.join(target_dir, d_fn_l))
-        if os.path.commonpath([out_real, os.path.realpath(want_p_l)]) != out_real:
-            raise HTTPException(status_code=400, detail="Invalid destination path.")
-        # Pojistka: do Inputs (zdroje jsou jen pro čtení) ani přes zdroj úlohy se nikdy nezapisuje.
-        in_root = mc.get_manager_inputs_dir()
-        src_full, _, src_found = mc.resolve_input_path_smart(src_orig_l, in_root)
-        if mc.is_path_within(in_root, want_p_l) or (src_found and os.path.realpath(src_full) == os.path.realpath(want_p_l)):
-            mc.append_manager_log(mc.T("api_relay_target_in_inputs", job_id, want_p_l))
-            raise HTTPException(status_code=409, detail="output_target_in_inputs")
-
-        mc.ensure_shared_subdirs(out_root, sub_parts)   # podsložky v Outputs: každá nová úroveň otevřená jako dřív
-        # Existující soubor v Outputs se nikdy nepřepíše → „Název [ID 1234].mkv“. Opakovaný pokus téže úlohy
-        # (ztracená odpověď, nový pokus workeru) použije stejné jméno – je to její vlastní soubor.
-        with _relay_final_lock:
-            rec = _relay_final_paths.get(job_id)
-            own_l = bool(rec and rec[0] == want_p_l)
-            final_p_l = rec[1] if own_l else mc.free_output_path(want_p_l, job_id)
-        tmp_p_l = f"{final_p_l}.{job_id}.{secrets.token_hex(4)}.relay.tmp"
-        return d_fn_l, want_p_l, own_l, final_p_l, tmp_p_l
-
-    d_fn, want_p, own, final_p, tmp_p = await anyio.to_thread.run_sync(_prepare_relay_target)
-
-    def _finalize_relay_file():
-        # Před finálním přejmenováním ověřit, že úloha nebyla mezitím zrušena ani předána jinému workeru
-        with db_scope() as db:
-            j_chk = (
-                db.query(models.Job)
-                .options(defer(models.Job.hb_json_payload))
-                .filter(models.Job.id == job_id)
-                .first()
-            )
-            if not j_chk or j_chk.status not in RELAY_UPLOAD_STATUSES or j_chk.worker_name != worker_name:
-                raise HTTPException(status_code=409, detail="relay_upload_aborted_stale")
-        with _relay_final_lock:
-            eff_final = final_p
-            if not own and os.path.lexists(eff_final):  # mezitím vznikl jiný soubor stejného jména → další volné jméno
-                eff_final = mc.free_output_path(eff_final, job_id)
-            os.replace(tmp_p, eff_final)
-            mc._lru_set(_relay_final_paths, job_id, (want_p, eff_final), _RELAY_FINAL_PATHS_MAX)
-        try:
-            os.chmod(eff_final, 0o666)
-        except Exception:
-            pass
-        return eff_final
-
-    written = 0
-    wf = None
+        mc.active_workers[worker_name] = time.time()
+    parts = bool(upload_id)
+    if parts and not (_RELAY_UPLOAD_ID_RE.fullmatch(upload_id) and expected_size > 0 and 0 <= offset <= expected_size):
+        raise HTTPException(status_code=400, detail="upload_id")
+    d_fn, want_p = await anyio.to_thread.run_sync(_relay_target, job_id, request, worker_name, dest_filename, subfolder)
+    tmp_p = _relay_part_file(want_p, job_id, upload_id if parts else secrets.token_hex(4))
+    keep = False                                   # rozdělaný soubor po chybě nechat (nahrávání po částech na něj naváže)
+    if parts:
+        with _relay_parts_lock:
+            if tmp_p in _relay_busy:
+                raise HTTPException(status_code=503, detail="relay_part_busy")     # předchozí pokus ještě doběhne
+            _relay_busy.add(tmp_p)
     try:
-        wf = await anyio.to_thread.run_sync(lambda: open(tmp_p, "wb", buffering=16 * 1024 * 1024))
-        pending = bytearray()
-        flush_threshold = 4 * 1024 * 1024
-        try:
-            async for chunk in request.stream():
-                if chunk:
-                    pending.extend(chunk)
-                    written += len(chunk)
-                    if len(pending) >= flush_threshold:
-                        buf_out = bytes(pending)
-                        pending.clear()
-                        await anyio.to_thread.run_sync(wf.write, buf_out)
-                    now_u = time.time()
-                    mc.job_heartbeats[job_id] = now_u
-                    if worker_name:
-                        mc.active_workers[worker_name] = now_u
-            if pending:
-                await anyio.to_thread.run_sync(wf.write, bytes(pending))
-                pending.clear()
-        finally:
-            await anyio.to_thread.run_sync(wf.close)
-            wf = None
-
-        if expected_size > 0 and written != expected_size:
-            raise RuntimeError(f"Incomplete relay upload ({written} != expected {expected_size} bytes)")
-
-        eff_final_p = await anyio.to_thread.run_sync(_finalize_relay_file)
-        f_name = os.path.basename(eff_final_p)
+        if parts:
+            keep = True
+            if await anyio.to_thread.run_sync(_file_size_or_0, tmp_p) != offset:
+                raise HTTPException(status_code=503, detail="relay_offset")        # worker se zeptá, kolik Manager má
+            if offset == 0:
+                await anyio.to_thread.run_sync(_relay_parts_update, {tmp_p: job_id})
+        total = offset + await _relay_receive(request, tmp_p, offset, job_id, worker_name)
+        if parts and total < expected_size:
+            return {"ok": True, "received": total}
+        if expected_size > 0 and total != expected_size:
+            keep = False
+            raise RuntimeError(f"Incomplete relay upload ({total} != expected {expected_size} bytes)")
+        final_p = await anyio.to_thread.run_sync(_relay_finalize, job_id, worker_name, want_p, tmp_p, total, upload_id)
+        if parts:
+            await anyio.to_thread.run_sync(lambda: _relay_parts_update(drop=[tmp_p]))
+        f_name = os.path.basename(final_p)
         if f_name != d_fn:
             mc.append_manager_log(mc.T("api_relay_saved_new_name", job_id, d_fn, f_name))
         mc.append_manager_log(
-            mc.T("api_http_relay_received_verified", job_id, f_name, f'{written / 1024 ** 3:.2f}', worker_name)
+            mc.T("api_http_relay_received_verified", job_id, f_name, f'{total / 1024 ** 3:.2f}', worker_name)
         )
-        return {"ok": True, "final_dest_path": eff_final_p, "size": written}
-    except HTTPException:
-        try:
-            if wf is not None:
-                await anyio.to_thread.run_sync(wf.close)
-        except Exception:
-            pass
-        try:
-            if os.path.exists(tmp_p):
-                await anyio.to_thread.run_sync(os.remove, tmp_p)
-        except Exception:
-            pass
-        raise
+        return {"ok": True, "done": True, "final_dest_path": final_p, "size": total}
     except BaseException as e:
-        try:
-            if wf is not None:
-                await anyio.to_thread.run_sync(wf.close)
-        except Exception:
-            pass
-        try:
-            if os.path.exists(tmp_p):
-                await anyio.to_thread.run_sync(os.remove, tmp_p)
-        except Exception:
-            pass
-        if isinstance(e, Exception):
+        full = isinstance(e, OSError) and e.errno == errno.ENOSPC
+        if parts:
+            _relay_busy.discard(tmp_p)
+        if not keep or full:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(_relay_drop_parts, [tmp_p])
+            except Exception:
+                pass
+        if full:
+            mc.logger.error(f"Relay upload failed for job {job_id}: {e}")
+            raise HTTPException(status_code=507, detail="no_space")
+        if isinstance(e, ClientDisconnect):            # běžný výpadek, worker naváže; bez výpisu chyby v logu serveru
+            raise HTTPException(status_code=503, detail="interrupted")
+        if isinstance(e, Exception) and not isinstance(e, HTTPException):
             mc.logger.error(f"Relay upload failed for job {job_id}: {e}")
             raise HTTPException(status_code=500, detail="relay_upload_failed")
         raise
+    finally:
+        if parts:
+            _relay_busy.discard(tmp_p)
 
 
 # ==============================================================================
@@ -3791,6 +3954,9 @@ def job_request_upload_slot(job_id: int, req: UploadSlotRequest, request: Reques
 
             mc.job_heartbeats[job_id] = time.time()
             res = mc.request_output_upload_slot(job_id, req.worker_name, req.out_size_bytes, force_override=req.force)
+            if not res.get("allowed") and _relay_drop_parts([p for p, j in _relay_parts_update().items() if j == job_id]):
+                # místo zabírá vlastní rozdělané nahrávání téhle úlohy → smazat ho a zeptat se znovu
+                res = mc.request_output_upload_slot(job_id, req.worker_name, req.out_size_bytes, force_override=req.force)
             slot_reserved = bool(res.get("allowed"))
 
             # i úloha ve stavu ERROR / WAITING (worker po výpadku vypadl z fronty) se hotovým převodem „oživí“
@@ -4132,8 +4298,12 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 mc.mark_held_disk_job_lost(db, job, w_name or "")
                 return {"success": True}
             else:
-                job.attempt_count += 1
                 err_code = data.error_code if (data and data.error_code) else "ERR_HB_FAILED"
+                # Zdroj se nevejde na disk workeru (bez sdílených složek ho stahuje celý): není to chyba úlohy – když ji může
+                # vzít jiný worker, kterému se to ještě nestalo, pokus se nepočítá (2.16.0-dev.20)
+                if not (err_code == "ERR_WORKER_DISK_FULL" and w_name
+                        and any(not mc.job_avoids_worker(job, x) for x in mc.job_other_candidates(db, job, exclude={w_name}))):
+                    job.attempt_count += 1
                 raw_det = data.error_detail if (data and data.error_detail) else ""
                 err_det = f"[{w_name}] {raw_det}".strip() if w_name else raw_det
                 # Fáze chyby (2.14): worker hlásí, jestli selhal samotný HandBrake (encode), kontrola výstupu (audit),
@@ -4456,6 +4626,7 @@ def api_v2_get_state(request: Request):
                 "windows_settings": mc.get_worker_windows_settings_view(w_name) if is_win is True else None,
                 "telemetry": t_data,
                 "handshake": hs_data,
+                "storage": mc.worker_storage_view(w_name, t_data),
                 "history": list(mc.worker_telemetry_history.get(w_name, [])),
             })
 

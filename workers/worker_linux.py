@@ -173,6 +173,7 @@ def load_initial_worker_settings():
 
 
 MANAGER_URL, WORKER_NAME, LOCAL_TEMP_DIR, INITIAL_LANG = load_initial_worker_settings()
+START_MANAGER_URL = MANAGER_URL       # adresa z nastavení kontejneru; za běhu ji může nahradit ta, na které Manager našel
 
 # One worker per data folder. Two containers sharing /data would share the worker key, the config and the
 # Temp folder – the start-up cleanup of the second one would delete the files of the job the first one encodes.
@@ -435,6 +436,7 @@ if not SELFTEST:
     # Navázání na Manager (/data/manager_binding.json). HB_MANAGER_REBIND=1 vazbu při startu zapomene.
     try:
         wc.manager_bind_log_fn = lambda m: log(m)
+        wc.manager_moved_fn = lambda old, new: log(wc.T('w_mgr_moved', old, new))     # proxy před Managerem (http → https)
         _rebind = str(os.getenv("HB_MANAGER_REBIND", "")).strip().lower() in ("1", "true", "yes", "on")
         if wc.init_manager_binding(WORKER_DATA_DIR, rebind=_rebind):
             log(wc.T('w_mgr_bind_loaded', wc.bound_manager_id()))
@@ -543,12 +545,48 @@ def try_auto_discover_manager() -> bool:
     return False
 
 
+def look_for_manager():
+    """Manager neodpovídá: nejvýš jednou za minutu ho zkusí najít v síti (UDP), a když tam není (worker jinde než Manager),
+    pod stejným jménem za reverse proxy – https místo portu 8383 (2.16.0-dev.20)."""
+    global MANAGER_URL, last_udp_discovery_ts
+    if time.time() - last_udp_discovery_ts <= 60.0:
+        return
+    last_udp_discovery_ts = time.time()
+    cur = MANAGER_URL
+    if not try_auto_discover_manager() and not wc.other_manager_answers():
+        real = wc.find_manager_url(cur, (START_MANAGER_URL,))
+        if real and real != cur:
+            MANAGER_URL = real
+            save_local_worker_config()
+            log(wc.T('w_mgr_url_other', cur, real))
+    if MANAGER_URL != cur:
+        wc.note_manager_url_change(cur, MANAGER_URL)
+
+
 def get_linux_inputs_dir() -> str:
     return wc.sanitize_path(os.getenv("INPUTS_DIR")) or "/inputs"
 
 
 def get_linux_outputs_dir() -> str:
     return wc.sanitize_path(os.getenv("OUTPUTS_DIR")) or "/outputs"
+
+
+def shares_set() -> tuple:
+    """(Inputs, Outputs) – má worker složku zadanou (připojený svazek nebo vlastní cesta)? Nezadaná jde přes Manager."""
+    return (wc.linux_share_set(get_linux_inputs_dir(), os.getenv("INPUTS_DIR", "")),
+            wc.linux_share_set(get_linux_outputs_dir(), os.getenv("OUTPUTS_DIR", "")))
+
+
+def outputs_direct() -> bool:
+    """Může worker výsledek zapsat sám? Bez připojeného svazku je /outputs jen prázdná složka uvnitř kontejneru – film by
+    v ní s další aktualizací zmizel, proto ho tam worker nikdy neuloží a pošle ho přes Manager."""
+    out_r = get_linux_outputs_dir()
+    return shares_set()[1] and os.path.exists(out_r) and os.access(out_r, os.W_OK)
+
+
+def storage_ready() -> bool:
+    """Může worker dostávat úlohy (složky ověřené, nezadané, nebo ručně zapnutý HTTP relay)?"""
+    return is_http_relay_active() or wc.storage_ready(handshake_status, *shares_set())
 
 
 CUSTOM_HB_PATH = os.path.join(BIN_DIR, "HandBrakeCLI")   # jen výchozí hodnota, dokud worker nemá sadu (diagnostika „CHYBÍ“)
@@ -761,6 +799,15 @@ def perform_storage_handshake(force_log=False):
     try:
         in_d = get_linux_inputs_dir()
         out_d = get_linux_outputs_dir()
+        in_set, out_set = shares_set()
+        relay = is_http_relay_active()
+        if not in_set and not out_set:
+            # Bez sdílených složek není co ověřovat (a Manager by kvůli tomu pořád dokola zapisoval do Outputs)
+            handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": True}
+            if force_log or last_logged_handshake_tuple != "relay":
+                last_logged_handshake_tuple = "relay"
+                log(wc.T('w_sto_all_relay'))
+            return True
         r_init = api_request("POST", f"{MANAGER_URL}/api/workers/handshake", json={"worker_name": WORKER_NAME, "phase": "init"}, timeout=8)
         if r_init.status_code != 200:
             return False
@@ -770,12 +817,12 @@ def perform_storage_handshake(force_log=False):
         w_out = id_d.get("wrk_out_probe_filename", "")
 
         saw_out = False
-        if m_out and os.path.isdir(out_d):
+        if m_out and out_set and os.path.isdir(out_d):
             # S11 (2.16.0-dev.16): až 12 s, když Outputs dosud fungovalo – NFS / SMB si obsah síťové složky chvíli
             # pamatuje (dřív ~1 s → „HTTP RELAY“); při relay krátce (ověření se opakuje)
             saw_out = wc.wait_probe_token(os.path.join(out_d, m_out), tok, wc.storage_probe_wait_s(handshake_status))
 
-        if w_out and os.path.isdir(out_d):
+        if w_out and out_set and os.path.isdir(out_d):
             try:
                 with open(os.path.join(out_d, w_out), "w", encoding="utf-8") as f:
                     f.write(tok)
@@ -794,10 +841,11 @@ def perform_storage_handshake(force_log=False):
             in_ok = bool(vd.get("inputs_ok"))
             out_ok = bool(vd.get("outputs_ok"))
             handshake_status = {"inputs_ok": in_ok, "outputs_ok": out_ok, "verified": True}
-            tup = (in_ok, out_ok)
+            tup = (in_ok, out_ok, in_set, out_set)
             if force_log or tup != last_logged_handshake_tuple:
                 last_logged_handshake_tuple = tup
-                log(wc.T('w_storage_handshake_manager_inputs', 'OK' if in_ok else 'HTTP RELAY', 'R/W OK' if out_ok else 'HTTP RELAY'))
+                log(wc.T('w_storage_handshake_manager_inputs', wc.storage_side_text(in_ok, in_set, relay),
+                         wc.storage_side_text(out_ok, out_set, relay, 'R/W OK')))
             return in_ok and out_ok
     except Exception:
         handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": False}
@@ -1190,10 +1238,8 @@ def collect_diagnostics():
     ok_mm, mkv_v = test_ff_binary(mm_p)
     ok_sz, sz_v = test_ff_binary(sz_p)
 
-    in_d = get_linux_inputs_dir()
-    out_d = get_linux_outputs_dir()
-    in_ok = os.path.exists(in_d)
-    out_ok = os.path.exists(out_d) and os.access(out_d, os.W_OK)
+    in_ok = shares_set()[0] and os.path.exists(get_linux_inputs_dir())      # prázdné /inputs z obrazu nic neznamená
+    out_ok = outputs_direct()
     t_free = 0.0
     try:
         os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
@@ -1764,7 +1810,10 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
 def heartbeat_loop():
     global is_running, force_update_check
     last_hs_retry = 0.0
+    fails = 0                        # nepovedená hlášení po sobě; hlavní smyčka se Manageru někdy neptá (čeká na aktualizaci)
     while is_running:
+        if fails >= 3:
+            look_for_manager()
         time.sleep(5)
         if not is_running:
             break
@@ -1775,17 +1824,21 @@ def heartbeat_loop():
             snap = list(active_jobs.items())
         if not snap:
             # Rychlé opakování handshake (každých 20 s) při nedostupném úložišti (parita s Windows)
-            if not (handshake_status.get("inputs_ok") and handshake_status.get("outputs_ok")) and (time.time() - last_hs_retry) >= 20.0:
+            st_ok = storage_ready()
+            if (not st_ok or not handshake_status.get("verified")) and (time.time() - last_hs_retry) >= 20.0:
                 last_hs_retry = time.time()
                 perform_storage_handshake(force_log=False)
-            st_ok = bool(handshake_status.get("inputs_ok") and handshake_status.get("outputs_ok")) or is_http_relay_active()
+                st_ok = storage_ready()
             try:
                 rp = api_request(
                     "POST", f"{MANAGER_URL}/api/workers/ping",
                     json={"worker_name": WORKER_NAME, "version": CURRENT_VERSION, "telemetry": st_data, "log_lines": new_logs, "held_job_ids": get_held_job_ids(), "storage_ok": st_ok},
                     timeout=5
                 )
+                if new_logs and log_buffer and not wc.logs_delivered(rp):
+                    log_buffer.requeue(new_logs)
                 logs_sent = True
+                fails = 0
                 if rp.status_code == 200:
                     rd = rp.json()
                     if rd.get("cleanup_held_job_ids"):
@@ -1808,6 +1861,7 @@ def heartbeat_loop():
                     if rg and rg != TOOLS.current_gen():
                         force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
             except Exception as e:
+                fails += 1
                 if not logs_sent and log_buffer and wc.request_not_delivered(e):
                     log_buffer.requeue(new_logs)
             continue
@@ -1841,7 +1895,10 @@ def heartbeat_loop():
                     }, timeout=5
                 )
                 if idx_s == 0:
+                    if new_logs and log_buffer and not wc.logs_delivered(r):
+                        log_buffer.requeue(new_logs)
                     logs_sent = True
+                fails = 0
                 if r.status_code == 200:
                     rd = r.json()
                     if rd.get("ui_lang"):
@@ -1865,6 +1922,7 @@ def heartbeat_loop():
                         if jd.get("process"):
                             wc.kill_process_tree(jd["process"])
             except Exception as e:
+                fails += 1 if idx_s == 0 else 0
                 if idx_s == 0 and not logs_sent and log_buffer and wc.request_not_delivered(e):
                     log_buffer.requeue(new_logs)
 
@@ -2025,12 +2083,11 @@ def held_jobs_upload_loop():
                             pass
                         last_p_log[0] = nt
 
-                out_r_dir = get_linux_outputs_dir()
-                if use_relay_out or not (os.path.exists(out_r_dir) and os.access(out_r_dir, os.W_OK)):
+                if use_relay_out or not outputs_direct():
                     if not meta.get("relay_uploaded"):
                         rel_res = wc.relay_upload_output_to_manager(
                             MANAGER_URL, jid, WORKER_NAME, w_dest,
-                            os.path.basename(orig_d), relay_sub, _chk_c, _on_p
+                            os.path.basename(orig_d), relay_sub, _chk_c, _on_p, log_fn=log
                         )
                         if rel_res.get("final_dest_path"):
                             meta["complete_payload"]["final_dest_path"] = rel_res["final_dest_path"]
@@ -2190,7 +2247,7 @@ def process_job_thread(
         orig_s = resolve_worker_source_path(r_src, verified_rel_source)
 
         if not os.path.exists(orig_s):
-            log(wc.T('w_id_source_not_locally', job_id, orig_s))
+            log(wc.T('w_id_source_not_locally', job_id, orig_s) if shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
             try:
                 api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/staging", timeout=5)
             except Exception:
@@ -2214,7 +2271,7 @@ def process_job_thread(
 
             try:
                 orig_s = wc.relay_download_source_to_temp(
-                    MANAGER_URL, job_id, WORKER_NAME, relay_s_dir, _check_cancel, _on_rel_dl
+                    MANAGER_URL, job_id, WORKER_NAME, relay_s_dir, _check_cancel, _on_rel_dl, log_fn=log
                 )
                 use_relay_mode = True
                 use_local_write = True
@@ -2255,7 +2312,7 @@ def process_job_thread(
             d_base = bn_only + ".mkv"
 
         out_r = get_linux_outputs_dir()
-        if not (os.path.exists(out_r) and os.access(out_r, os.W_OK)):
+        if not outputs_direct():
             use_relay_mode = True
             use_local_write = True
 
@@ -2959,7 +3016,7 @@ def process_job_thread(
                     if use_relay_mode:
                         log(wc.T('w_job_uploading_finished_video', job_id))
                         rel_res = wc.relay_upload_output_to_manager(
-                            MANAGER_URL, job_id, WORKER_NAME, w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog
+                            MANAGER_URL, job_id, WORKER_NAME, w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog, log_fn=log
                         )
                         if rel_res.get("final_dest_path"):
                             complete_pl["final_dest_path"] = rel_res["final_dest_path"]
@@ -3306,14 +3363,14 @@ def start_service_tasks():
 
 
 def worker_loop():
-    global is_running, force_update_check, manager_reachable, last_udp_discovery_ts, update_blocked_until, update_block_reason
+    global is_running, force_update_check, manager_reachable, update_blocked_until, update_block_reason
     global update_attempt_clear_at
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
     evaluate_update_attempt_on_start()
     sync_and_resolve_hb_binary()
     collect_diagnostics()
     sample_telemetry()
-    perform_storage_handshake(force_log=True)
+    perform_storage_handshake()                      # výsledek zapíše do logu ten, kdo ho zjistí první (nebo už heartbeat_loop)
     restore_held_jobs_on_startup()
     log(wc.T('w_hb_cluster_worker_linux', CURRENT_VERSION, wc.CURRENT_VERSION, cached_diagnostics.get('hb_version'), HB_BINARY_SOURCE, cached_diagnostics.get('x265_version'), get_effective_cpu_cores(), LOCAL_TEMP_DIR))
     l_clean = time.time()
@@ -3451,7 +3508,7 @@ def worker_loop():
             st_data = sample_telemetry()
             with jobs_lock:
                 r_ids = list(active_jobs.keys())
-            st_ok = bool(handshake_status.get("inputs_ok") and handshake_status.get("outputs_ok")) or is_http_relay_active()
+            st_ok = storage_ready()
             prms = {
                 "worker_name": WORKER_NAME,
                 "version": CURRENT_VERSION,
@@ -3533,9 +3590,7 @@ def worker_loop():
             if manager_reachable:
                 manager_reachable = False
                 log(wc.T('w_hb_cluster_manager_temporarily', MANAGER_URL))
-            if (ct - last_udp_discovery_ts) > 60.0:
-                last_udp_discovery_ts = ct
-                try_auto_discover_manager()
+            look_for_manager()
         time.sleep(5)
 
 

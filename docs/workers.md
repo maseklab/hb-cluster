@@ -9,7 +9,7 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 ## Windows worker
 
 **From the Manager (recommended)**
-1. **Workers → +** → *Windows*: set the worker name, shared folders (UNC paths, e.g. `\\nas\video\inputs`) and when the worker should start:
+1. **Workers → +** → *Windows*: set the worker name, shared folders (UNC paths, e.g. `\\nas\video\inputs`; leave them empty on a computer without access to the NAS, the transfer then goes through the Manager) and when the worker should start:
    - **Manually** – double-click `HBWorker.exe` when you want to encode.
    - **After sign-in** – starts after you sign in to Windows and runs in the system tray.
    - **Before sign-in – temporarily unavailable (since 2.12.3).** It ran as a Task Scheduler job of the "S4U" type (no stored Windows password). Windows has a known bug that deletes the user's saved passwords while such a task exists: apps and browsers sign you out and mapped network drives stop reconnecting. Workers that used this mode switch to *After sign-in* on their own after the update and remove the task (Windows asks for permission once). It will come back once there is a safe replacement without S4U.
@@ -26,6 +26,8 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 - **Log** – the same log as *Live logs* in the Manager, with a filter for encodes and errors.
 
 **When the computer shuts down, goes to sleep or you quit the worker**, the worker tells the Manager first. Its jobs go back to the top of the queue right away, another worker can take them, and no failed attempt is counted; the worker card shows the reason. After waking up the worker continues the encode if nobody has taken the job in the meantime. A finished film that the worker has not saved to Outputs yet stays on its disk and is saved after the next start. The same applies to a Linux worker when its container stops. A power cut or a lost network cannot be reported – there the Manager waits 5 minutes as before.
+
+**Address of the Manager.** At home, the address with the IP works best: `http://<server IP>:8383`. Through a domain (a reverse proxy, Cloudflare) enter it as in the browser: `https://hb.example.com`, without port 8383 – the proxy listens on its own port. When the Manager does not answer at the address you entered, the worker tries the other form of it itself, and it also remembers the addresses that worked before: a laptop then switches between home and elsewhere, or past a proxy that is down. It only ever accepts your own Manager (by its ID).
 
 ## Linux worker (Docker)
 
@@ -45,8 +47,8 @@ services:
       - TZ=UTC                                 # set your timezone (used for NIGHT power mode 22:00-06:00)
     volumes:
       - ./data:/data                           # temp, tools and log of the worker (NAS/Portainer: absolute path)
-      - /mnt/nas/inputs:/inputs:ro
-      - /mnt/nas/outputs:/outputs
+      - /mnt/nas/inputs:/inputs:ro             # without access to the NAS leave out both lines –
+      - /mnt/nas/outputs:/outputs              # the transfer then goes through the Manager
       # - /mnt/nvme/hb_temp:/temp              # optional: separate fast disk for temporary files
       - /var/run/docker.sock:/var/run/docker.sock  # optional: automatic worker updates
     labels:

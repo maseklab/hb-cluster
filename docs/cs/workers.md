@@ -9,7 +9,7 @@
 ## Windows worker
 
 **Z Manageru (doporučeno)**
-1. **Workery → +** → *Windows*: zadejte jméno workeru, sdílené složky (UNC cesty, např. `\\nas\video\inputs`) a kdy se má worker spouštět:
+1. **Workery → +** → *Windows*: zadejte jméno workeru, sdílené složky (UNC cesty, např. `\\nas\video\inputs`; na počítači bez přístupu k NASu je nechte prázdné, přenos pak jde přes Manager) a kdy se má worker spouštět:
    - **Ručně** – poklepáním na `HBWorker.exe`, když chcete převádět.
    - **Po přihlášení** – spustí se po přihlášení do Windows a běží v oznamovací oblasti u hodin.
    - **Před přihlášením – dočasně nedostupné (od 2.12.3).** Běželo jako naplánovaná úloha typu „S4U“ (bez uloženého hesla k Windows). Windows mají známou chybu, kvůli které při takové úloze mizí uživateli uložená hesla: aplikace a prohlížeče vás odhlásí a síťové disky se přestanou připojovat. Workery, které tento režim používaly, se po aktualizaci samy přepnou na *Po přihlášení* a úlohu odstraní (Windows se jednou zeptají na povolení). Vrátí se, až bude bezpečná náhrada bez S4U.
@@ -26,6 +26,8 @@
 - **Log** – stejný log jako *Živé logy* v Manageru, s filtrem na převody a chyby.
 
 **Když počítač vypínáte nebo uspáváte a když worker ukončíte**, řekne to worker nejdřív Manageru. Jeho úlohy se hned vrátí na začátek fronty, může je převzít jiný worker a neúspěšný pokus se nepočítá; karta workeru ukáže důvod. Po probuzení počítače worker v převodu pokračuje, pokud si úlohu mezitím nikdo nevzal. Hotový film, který worker ještě nestihl uložit do Outputs, zůstane na jeho disku a uloží se po příštím spuštění. Stejně se chová Linux worker při zastavení kontejneru. Výpadek proudu nebo sítě worker ohlásit nemůže – tam Manager čeká 5 minut jako dřív.
+
+**Adresa Manageru.** Doma je nejlepší adresa s IP: `http://<IP serveru>:8383`. Přes doménu (reverse proxy, Cloudflare) ji zadejte jako v prohlížeči: `https://hb.example.com`, bez portu 8383 – proxy poslouchá na svém. Když na zadané adrese Manager neodpovídá, worker sám zkusí její druhou podobu a pamatuje si i adresy, přes které už fungoval: notebook tak přejde mezi domovem a jiným místem a worker obejde proxy, která zrovna neběží. Přijme vždy jen váš vlastní Manager (podle jeho ID).
 
 ## Linux worker (Docker)
 
@@ -45,8 +47,8 @@ services:
       - TZ=Europe/Prague
     volumes:
       - ./data:/data                           # temp, nástroje a log workeru (NAS/Portainer: absolutní cesta)
-      - /mnt/nas/inputs:/inputs:ro
-      - /mnt/nas/outputs:/outputs
+      - /mnt/nas/inputs:/inputs:ro             # bez přístupu k NASu oba řádky vynechte –
+      - /mnt/nas/outputs:/outputs              # přenos pak jde přes Manager
       # - /mnt/nvme/hb_temp:/temp              # volitelné: samostatný rychlý disk pro dočasné soubory
       - /var/run/docker.sock:/var/run/docker.sock  # volitelné: automatické aktualizace workeru
     labels:

@@ -672,22 +672,178 @@ def check_manager_identity(resp) -> bool:
     return not (bound and mid != bound)
 
 
+# ------------------------------------------------------------------------------
+# ADRESA MANAGERU ZA REVERSE PROXY (2.16.0-dev.20): http:// proxy často jen přesměruje na https://. Knihovna requests při
+# přesměrování udělá z POST dotaz GET – worker se pak uměl dál ptát (vypadal připojený), ale nic neodeslal: průběh, log ani
+# hotovou úlohu (hlášení autora 15. 12. 2026). Přesměrování proto nesleduje knihovna, ale worker: ověří, že na nové adrese
+# je tentýž Manager, a od té chvíle mluví rovnou s ní.
+# ------------------------------------------------------------------------------
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+_mgr_moved = {}               # adresa (schéma://jméno:port) → adresa, na kterou z ní proxy přesměrovává
+_mgr_moved_told = set()
+_mgr_moved_lock = threading.Lock()
+manager_moved_fn = None       # worker nastaví svou funkci (původní, nová adresa): log a uložení do nastavení
+
+
+def url_base(url: str) -> str:
+    """schéma://jméno:port malými písmeny, '' u neúplné adresy."""
+    try:
+        p = urllib.parse.urlsplit(str(url or ""))
+        return f"{p.scheme}://{p.netloc}".lower() if p.scheme and p.netloc else ""
+    except ValueError:
+        return ""
+
+
+def manager_url_now(url: str) -> str:
+    """Tatáž adresa na Manageru po přesměrování, o kterém už worker ví."""
+    url = str(url or "")
+    for _ in range(4):
+        b = url_base(url)
+        new = _mgr_moved.get(b)
+        if not new:
+            break
+        url = new + url[len(b):]
+    return url
+
+
+def note_manager_url_change(old: str, new: str):
+    """Worker přešel na jinou adresu Manageru (změna v okně, nalezený Manager): rozdělaný přenos, který má ještě tu
+    původní, pokračuje na nové; na novou se od teď chodí přímo."""
+    a, b = url_base(old), url_base(new)
+    if b:
+        with _mgr_moved_lock:
+            _mgr_moved.pop(b, None)
+            if a and a != b:
+                _mgr_moved[a] = b
+
+
+def _redirect_base(url: str, resp) -> str:
+    """Kam proxy přesměrovala tentýž dotaz: nová adresa Manageru. '' = jiná cesta (přihlašovací stránka apod.),
+    táž adresa, nebo z https zpátky na nešifrované http."""
+    try:
+        loc = urllib.parse.urljoin(url, str(resp.headers.get("Location") or ""))
+        a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(loc)
+    except ValueError:
+        return ""
+    if b.scheme not in ("http", "https") or not b.netloc or b.path.rstrip("/") != a.path.rstrip("/") or (a.scheme == "https" and b.scheme == "http"):
+        return ""
+    new = url_base(loc)
+    return "" if new == url_base(url) else new
+
+
+def probe_manager_url(url: str, timeout: float = 3.0) -> str:
+    """Je na téhle adrese náš Manager (u nenavázaného workeru jakýkoli)? Vrátí adresu, na které opravdu odpovídá (i po
+    přesměrování), jinak ''. Klíč workeru se neposílá – na neověřenou adresu nepatří."""
+    cur = sanitize_manager_url(url)
+    for _ in range(4):
+        if not cur:
+            return ""
+        q = f"{cur}/api/update/version"
+        try:
+            with get_http_session().get(q, headers={"Connection": "close"}, timeout=timeout, allow_redirects=False) as r:
+                if r.status_code in REDIRECT_CODES:
+                    cur = _redirect_base(q, r)
+                    continue
+                mid = str(r.headers.get("X-HB-Manager-Id") or "").strip()
+                ok = r.status_code == 200 and bool(_MGR_ID_RE.match(mid)) and bound_manager_id() in ("", mid)
+                return cur if ok else ""
+        except Exception:
+            return ""
+    return ""
+
+
+def manager_url_variants(url: str) -> list:
+    """Kde jinde může být Manager téhož jména, když na zadané adrese neodpovídá: za reverse proxy (https nebo http bez
+    portu), nebo naopak přímo na svém portu. U IP adresy jen ten port – https k ní proxy nemívá."""
+    cur = sanitize_manager_url(url)
+    try:
+        host = urllib.parse.urlsplit(cur).hostname or ""
+    except ValueError:
+        return []
+    if not host or ":" in host:
+        return []
+    direct = f"http://{host}:{UDP_DISCOVERY_PORT}"
+    out = [direct] if re.match(r"^[0-9.]+$", host) else [f"https://{host}", direct, f"http://{host}"]
+    return [u for u in out if u != url_base(cur)]
+
+
+def find_manager_url(url: str, known=(), timeout: float = 3.0) -> str:
+    """První adresa, na které náš Manager opravdu odpovídá – zadaná, její obdoba, nebo jiná, přes kterou už dřív
+    odpovídal (notebook doma a v práci). '' = žádná."""
+    tried = set()
+    for u in [url] + manager_url_variants(url) + list(known or ()):
+        u = sanitize_manager_url(u)
+        if u and u not in tried:
+            tried.add(u)
+            real = probe_manager_url(u, timeout)
+            if real:
+                return real
+    return ""
+
+
+def other_manager_answers() -> bool:
+    """Na zadané adrese odpovídá jiný HB Manager – o tom rozhoduje uživatel („Navázat na tento Manager“), worker před ním
+    neuteče na adresu toho původního."""
+    return foreign_manager_id() not in ("", "-")
+
+
+def remember_manager_url(known, url: str, limit: int = 4) -> list:
+    """Adresy, přes které už Manager odpověděl, nejnovější první – worker je zkusí, když ta současná přestane fungovat."""
+    u = sanitize_manager_url(url)
+    old = [x for x in (sanitize_manager_url(k) for k in (known if isinstance(known, (list, tuple)) else ())) if x and x != u]
+    return ([u] if u else []) + old[:limit - 1]
+
+
+def _learn_manager_redirect(url: str, resp) -> bool:
+    """Proxy přesměrovala dotaz na Manager jinam: ověří novou adresu a zapamatuje si ji. False = není to náš Manager."""
+    new = _redirect_base(url, resp)
+    new = probe_manager_url(new) if new else ""
+    old = url_base(url)
+    if not new or new == old:
+        return False
+    with _mgr_moved_lock:
+        _mgr_moved.pop(new, None)
+        _mgr_moved[old] = new
+        tell = (old, new) not in _mgr_moved_told
+        _mgr_moved_told.add((old, new))
+    if tell and manager_moved_fn:
+        try:
+            manager_moved_fn(old, new)
+        except Exception:
+            pass
+    return True
+
+
 def http_request(method: str, url: str, retries: int = 2, **kwargs):
     extra_hdrs = dict(kwargs.pop("headers", None) or {})
     if kwargs.get("timeout") is None:
         kwargs["timeout"] = DEFAULT_HTTP_TIMEOUT
+    kwargs["allow_redirects"] = False
     last_exc = None
-    for attempt in range(max(1, int(retries))):
+    hops = 0
+    attempt = -1
+    while attempt < max(1, int(retries)) - 1:
+        attempt += 1
         hdrs = worker_auth_headers()
         hdrs.update(extra_hdrs)
         hdrs.setdefault("Connection", "close")
+        real_url = manager_url_now(url)
         try:
-            resp = get_http_session().request(method, url, headers=hdrs, **kwargs)
+            resp = get_http_session().request(method, real_url, headers=hdrs, **kwargs)
         except Exception as e:
             last_exc = e
+            _mgr_moved.pop(url_base(url), None)      # příště zase původní adresa – proxy se mohla změnit
             if attempt < retries - 1:
                 time.sleep(0.5)
             continue
+        if resp.status_code in REDIRECT_CODES and resp.headers.get("Location"):
+            resp.close()
+            if hops < 3 and _learn_manager_redirect(real_url, resp):
+                hops += 1
+                attempt -= 1                         # týž dotaz (i POST s obsahem) znovu, rovnou na správnou adresu
+                continue
+            # přihlašovací brána (Cloudflare Access), jiný server… → brát jako nedostupný Manager
+            raise requests.exceptions.ConnectionError("Redirected away from the HB Manager: " + str(resp.headers.get("Location")).split("?")[0][:120])
         if not check_manager_identity(resp):
             # cizí Manager: odpověď zahodit a neopakovat (volající to bere jako nedostupný Manager)
             raise ManagerMismatchError(T('w_mgr_bind_refused', foreign_manager_id() or "-"))
@@ -909,24 +1065,75 @@ def sweep_old_storage_probes(out_d: str, now: float | None = None) -> int:
     return removed
 
 
+# WORKER BEZ SDÍLENÝCH SLOŽEK (2.16.0-dev.20): složka, kterou uživatel nezadal, jde sama přes Manager (HTTP relay) – dřív
+# takový worker nedostal žádnou úlohu, dokud se relay nezapnul ručně v konfiguraci. Zadaná složka, která není dostupná,
+# znamená dál čekání: uživatel chtěl přímý přístup a výpadek NASu nemá poslat desítky gigabajtů přes Manager.
+def storage_ready(hs, in_set: bool, out_set: bool) -> bool:
+    """Může worker dostávat úlohy? Každá ze složek Inputs a Outputs je ověřená, nebo není zadaná."""
+    h = hs if isinstance(hs, dict) else {}
+    return (bool(h.get("inputs_ok")) or not in_set) and (bool(h.get("outputs_ok")) or not out_set)
+
+
+def storage_side_text(ok: bool, is_set: bool, relay: bool, ok_text: str = "OK") -> str:
+    """Stav jedné složky do řádku logu o ověření úložiště."""
+    return ok_text if ok else ("HTTP RELAY" if relay or not is_set else T('w_sto_unreachable'))
+
+
+def _mount_point_of(path: str, mountinfo: str = None) -> str:
+    """Připojený svazek, na kterém cesta leží („/“ = kořen kontejneru). Jen podle textu /proc/self/mountinfo – nesahá na
+    složku samotnou, takže nezamrzne na odpojeném NFS. '' = nejde zjistit."""
+    try:
+        if mountinfo is None:
+            with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
+                mountinfo = f.read()
+    except OSError:
+        return ""
+    p, best = os.path.normpath(path), ""
+    for ln in mountinfo.splitlines():
+        f = ln.split(" ")
+        if len(f) < 5:
+            continue
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
+        if (p == mp or p.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best):
+            best = mp
+    return best
+
+
+def linux_share_set(path: str, explicit: str = "", mountinfo: str = None) -> bool:
+    """Zadal uživatel Linux workeru tuhle složku? Ano = vlastní cesta v proměnné, připojený svazek, odkaz jinam nebo složka
+    s obsahem. Obraz workeru má /inputs a /outputs prázdné – bez připojeného svazku tam nic není a přenáší Manager.
+    Připojená, ale prázdná složka se bere jako zadaná: NAS na hostiteli nejspíš jen není připojený."""
+    if str(explicit or "").strip() or os.path.islink(path):
+        return True
+    mp = _mount_point_of(path, mountinfo)
+    if mp and mp != "/":
+        return True
+    if not mp and os.path.ismount(path):
+        return True
+    try:
+        with os.scandir(path) as it:
+            return any(not e.name.startswith(".") for e in it)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def check_worker_storage_accessible(inputs_dir: str, outputs_dir: str) -> dict:
     """
-    Ověří lokální / SMB dostupnost složek Inputs a Outputs na straně workera.
-    Vrací dict: {'inputs_ok': bool, 'outputs_ok': bool, 'all_ok': bool, 'reason': str}
+    Ověří lokální / SMB dostupnost složek Inputs a Outputs na straně workera. Nezadaná složka není chyba (viz storage_ready).
+    Vrací dict: {'inputs_ok': bool, 'outputs_ok': bool, 'reason': str}
     """
     res = {
         "inputs_ok": False,
         "outputs_ok": False,
-        "all_ok": False,
         "reason": ""
     }
     in_d = sanitize_path(inputs_dir)
     out_d = sanitize_path(outputs_dir)
 
     # 1. Kontrola Inputs
-    if not in_d:
-        res["reason"] = "Inputs dir not configured"
-    else:
+    if in_d:
         try:
             if os.path.isdir(in_d):
                 res["inputs_ok"] = True
@@ -936,9 +1143,7 @@ def check_worker_storage_accessible(inputs_dir: str, outputs_dir: str) -> dict:
             res["reason"] = f"Inputs path error: {e}"
 
     # 2. Kontrola Outputs (čtení i zápis)
-    if not out_d:
-        res["reason"] = (res["reason"] + "; " if res["reason"] else "") + "Outputs dir not configured"
-    else:
+    if out_d:
         try:
             if os.path.isdir(out_d):
                 # Fixed name per computer: if deleting the probe ever fails (file briefly held by an antivirus or
@@ -961,7 +1166,6 @@ def check_worker_storage_accessible(inputs_dir: str, outputs_dir: str) -> dict:
         except Exception as e:
             res["reason"] = (res["reason"] + "; " if res["reason"] else "") + f"Outputs path error: {e}"
 
-    res["all_ok"] = bool(res["inputs_ok"] and res["outputs_ok"])
     return res
 
 
@@ -3028,21 +3232,98 @@ def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, p
     return None, None
 
 
-def relay_download_source_to_temp(manager_url: str, job_id: int, worker_name: str, dst_dir: str, is_cancelled_fn, on_progress_fn) -> str:
+# PŘENOS PŘES MANAGER (HTTP relay). Od 2.16.0-dev.20 se zapíná sám u workeru bez sdílených složek, proto musí přežít výpadek
+# sítě i restart Manageru: stahování naváže tam, kde skončilo (Range), a hotový film se nahrává po částech. Část má i druhý
+# důvod – proxy před Managerem omezuje velikost jednoho požadavku (Cloudflare 100 MB, nginx ve výchozím nastavení 1 MB)
+# a celý film by nikdy nepustila. Když část neprojde, zkusí se menší.
+RELAY_PART_SIZES = (64 * 1024 ** 2, 16 * 1024 ** 2, 4 * 1024 ** 2, 1024 ** 2)
+RELAY_CHUNK = 1024 ** 2
+RELAY_STALL_S = 300               # tak dlouho bez jediného přeneseného bajtu se přenos zkouší znovu (Manager na worker čeká stejně)
+RELAY_TIMEOUT = (15, 90)          # navázání spojení, čekání na další data
+RELAY_REMOTE_CHECK_S = 12         # jak často se ptát Manageru, jestli úlohu mezitím nikdo nezrušil
+_RELAY_TODO = {}                  # id úlohy → kolik zdroje se ještě stáhne; s tímhle místem v Temp už další úloha počítat nesmí
+_relay_todo_lock = threading.Lock()
+
+
+class RelayRefused(RuntimeError):
+    """Náš Manager přenos odmítl (úloha patří jinému workeru, zdroj zmizel) – opakovat nemá smysl."""
+
+
+def _relay_error_text(e) -> str:
+    """Důvod přerušeného přenosu do logu – výjimky knihovny requests jsou dlouhé a pro uživatele nesrozumitelné."""
+    if isinstance(e, requests.exceptions.Timeout):
+        return T('w_relay_err_timeout')
+    t = str(e)
+    if t.startswith("HTTP "):                         # odpověď proxy nebo startujícího Manageru
+        return t[:40]
+    return T('w_relay_err_conn') if isinstance(e, requests.exceptions.RequestException) else t[:160]
+
+
+class _RelayRetry:
+    """Opakování přenosu po výpadku s rostoucí pauzou; po RELAY_STALL_S bez pokroku pustí poslední chybu dál."""
+
+    def __init__(self, job_id, is_cancelled_fn, log_fn=None):
+        self.job_id, self.cancelled, self.log = job_id, is_cancelled_fn, log_fn
+        self.progress()
+
+    def progress(self):
+        self.last, self.n = time.time(), 0
+
+    def again(self, err):
+        if time.time() - self.last > RELAY_STALL_S:
+            raise err
+        if self.n == 0 and self.log:
+            self.log(T('w_relay_retry', self.job_id, _relay_error_text(err)))
+        self.n += 1
+        t_end = time.time() + min(15.0, 2.0 ** self.n)
+        while time.time() < t_end:
+            if self.cancelled(False):
+                raise InterruptedError("Cancelled")
+            time.sleep(0.25)
+
+
+def _relay_check(resp, is_cancelled_fn, ok=(200, 206)):
+    """Odpověď Manageru na přenos: v pořádku → nic; odmítnutí od našeho Manageru → RelayRefused (zrušená úloha →
+    InterruptedError); cokoli jiného (chyba proxy, restart Manageru) → chyba, po které se přenos zkusí znovu."""
+    if resp.status_code in REDIRECT_CODES:
+        _learn_manager_redirect(str(resp.url).split("?")[0], resp)       # příští pokus půjde rovnou na novou adresu
+        raise requests.exceptions.ConnectionError(f"HTTP {resp.status_code}")
+    if not check_manager_identity(resp):
+        raise ManagerMismatchError(T('w_mgr_bind_refused', foreign_manager_id() or "-"))
+    if resp.status_code in ok:
+        if not str(resp.headers.get("X-HB-Manager-Id") or "").strip() and _is_gateway_html_response(resp):
+            raise requests.exceptions.ConnectionError("Gateway/login HTML response instead of HB Manager API")
+        return
+    if is_own_manager_refusal(resp, (400, 403, 404, 409, 410, 416)):
+        if is_cancelled_fn(True):
+            raise InterruptedError("Cancelled")
+        raise RelayRefused(f"HTTP Relay refused by the Manager ({resp.status_code}): {resp.text[:160]}")
+    raise requests.exceptions.ConnectionError(f"HTTP {resp.status_code}")
+
+
+def _is_disk_full(e) -> bool:
+    return isinstance(e, OSError) and (getattr(e, "errno", None) == errno.ENOSPC or getattr(e, "winerror", None) == 112)
+
+
+def relay_download_source_to_temp(manager_url: str, job_id: int, worker_name: str, dst_dir: str, is_cancelled_fn, on_progress_fn, log_fn=None) -> str:
+    """Stáhne zdroj úlohy od Manageru (soubor, nebo celou složku disku) do dst_dir a vrátí jeho cestu."""
     sess = requests.Session()
     sess.headers.update(worker_auth_headers())
+    retry = _RelayRetry(job_id, is_cancelled_fn, log_fn)
+    base = f"{manager_url}/api/jobs/{job_id}"
     try:
-        r_info = sess.get(
-            f"{manager_url}/api/jobs/{job_id}/relay_source_info",
-            params={"worker_name": worker_name},
-            timeout=20
-        )
-        if not check_manager_identity(r_info):
-            raise ManagerMismatchError(T('w_mgr_bind_refused', foreign_manager_id() or "-"))
-        if r_info.status_code != 200:
-            raise RuntimeError(f"HTTP Relay source_info failed ({r_info.status_code})")
+        while True:
+            try:
+                r_info = sess.get(manager_url_now(f"{base}/relay_source_info"), params={"worker_name": worker_name}, timeout=RELAY_TIMEOUT, allow_redirects=False)
+                _relay_check(r_info, is_cancelled_fn)
+                info = r_info.json()
+                break
+            except (InterruptedError, ManagerMismatchError, RelayRefused):
+                raise
+            except Exception as e:
+                retry.again(e)
+        retry.progress()
 
-        info = r_info.json()
         is_dir = bool(info.get("is_dir"))
         # jména z odpovědi nikdy nesmí vést mimo dočasnou složku úlohy
         base_name = os.path.basename(str(info.get("base_name") or "").replace("\\", "/")).strip(" .") or f"job_{job_id}_src"
@@ -3053,113 +3334,221 @@ def relay_download_source_to_temp(manager_url: str, job_id: int, worker_name: st
 
         os.makedirs(dst_dir, exist_ok=True)
         if tot_bytes > 0:
-            try:
-                free_b = shutil.disk_usage(dst_dir).free
-                if free_b < tot_bytes + 512 * 1024 * 1024:
-                    raise OSError(
-                        errno.ENOSPC,
-                        f"Not enough local temp space for HTTP Relay download ({free_b / (1024**3):.1f} GB free, need {tot_bytes / (1024**3):.1f} GB)"
-                    )
-            except OSError as _derr:
-                if _derr.errno == errno.ENOSPC:
-                    raise
-        copied = 0
-        t0 = time.time()
+            gb = 1024 ** 3
+            need_b = tot_bytes + min(10 * gb, tot_bytes // 4) + gb // 2     # zdroj a místo na převod
+            with _relay_todo_lock:
+                try:
+                    free_b = shutil.disk_usage(dst_dir).free - sum(v for k, v in _RELAY_TODO.items() if k != job_id)
+                except OSError:
+                    free_b = need_b
+                if free_b < need_b:
+                    raise OSError(errno.ENOSPC, T('w_relay_no_space', f'{max(0, free_b) / gb:.1f}', f'{need_b / gb:.1f}', f'{tot_bytes / gb:.1f}'))
+                _RELAY_TODO[job_id] = tot_bytes
+        done_b = 0                                    # bajty hotových souborů
+        t0 = last_remote = time.time()
 
-        def _dl_one(rel_p: str, local_dst: str):
-            nonlocal copied
+        def _inside(root: str, rel) -> str:
+            rp = str(rel or "").lstrip("\\/")
+            p = os.path.normpath(os.path.join(root, rp))
+            if not rp or not path_is_within(root, p):
+                raise RuntimeError(f"HTTP Relay: invalid file path in source list: {rp[:120]}")
+            return p
+
+        def _dl_one(rel_p: str, local_dst: str, size: int):
+            nonlocal done_b, last_remote
             os.makedirs(os.path.dirname(local_dst), exist_ok=True)
             prms = {"worker_name": worker_name}
-            if is_dir:
+            if rel_p:
                 prms["rel_path"] = rel_p
-            with sess.get(
-                f"{manager_url}/api/jobs/{job_id}/relay_download",
-                params=prms,
-                stream=True,
-                timeout=(15, 300)
-            ) as resp:
-                if not check_manager_identity(resp):
-                    raise ManagerMismatchError(T('w_mgr_bind_refused', foreign_manager_id() or "-"))
-                resp.raise_for_status()
-                last_remote_chk = time.time()
-                with open(local_dst, "wb", buffering=16 * 1024 * 1024) as wf:
-                    for chunk in resp.iter_content(chunk_size=16 * 1024 * 1024):
-                        now_c = time.time()
-                        chk_r = (now_c - last_remote_chk) >= 12.0
-                        if chk_r:
-                            last_remote_chk = now_c
-                        if is_cancelled_fn(chk_r):
-                            raise InterruptedError("Cancelled")
-                        if not chunk:
-                            continue
-                        wf.write(chunk)
-                        copied += len(chunk)
-                        now_t = time.time()
-                        elap = max(0.001, now_t - t0)
-                        spd = (copied / elap) / (1024 * 1024)
-                        prog = (copied / tot_bytes) * 100.0 if tot_bytes > 0 else 0.0
-                        on_progress_fn(prog, spd, copied, int(elap), now_t)
+            got, etag = 0, ""
+            while True:
+                try:
+                    with sess.get(manager_url_now(f"{base}/relay_download"), params=prms, stream=True, timeout=RELAY_TIMEOUT, allow_redirects=False,
+                                  headers={"Range": f"bytes={got}-", "If-Range": etag} if got and etag else None) as resp:
+                        _relay_check(resp, is_cancelled_fn)
+                        if resp.status_code != 206:
+                            got = 0                   # zdroj se mezitím vyměnil, nebo starší Manager navázat neumí – znovu od začátku
+                        etag = str(resp.headers.get("ETag") or "")
+                        with open(local_dst, "r+b" if got else "wb", buffering=16 * 1024 * 1024) as wf:
+                            wf.seek(got)
+                            for chunk in resp.iter_content(chunk_size=RELAY_CHUNK * 4):
+                                now_t = time.time()
+                                chk_r = (now_t - last_remote) >= RELAY_REMOTE_CHECK_S
+                                if chk_r:
+                                    last_remote = now_t
+                                if is_cancelled_fn(chk_r):
+                                    raise InterruptedError("Cancelled")
+                                if not chunk:
+                                    continue
+                                wf.write(chunk)
+                                got += len(chunk)
+                                retry.progress()
+                                elap = max(0.001, now_t - t0)
+                                copied = done_b + got
+                                _RELAY_TODO[job_id] = max(0, tot_bytes - copied)
+                                on_progress_fn((copied / tot_bytes) * 100.0 if tot_bytes > 0 else 0.0,
+                                               (copied / elap) / (1024 * 1024), copied, int(elap), now_t)
+                    if got >= size:
+                        done_b += got
+                        return
+                    raise requests.exceptions.ConnectionError(f"incomplete download ({got} of {size} bytes)")
+                except (InterruptedError, ManagerMismatchError, RelayRefused):
+                    raise
+                except Exception as e:
+                    if _is_disk_full(e):
+                        raise
+                    retry.again(e)
 
         if not is_dir:
             target_f = os.path.join(dst_dir, base_name)
-            _dl_one(files_list[0]["rel_path"], target_f)
+            _dl_one("", target_f, int(files_list[0].get("size") or 0))
+            for f_entry in info.get("subtitles") or []:   # titulky ze souboru z editoru – najde je remap_external_subtitles
+                _dl_one(str(f_entry.get("rel_path") or ""), _inside(dst_dir, f_entry.get("rel_path")), int(f_entry.get("size") or 0))
             return target_f
 
         target_root = os.path.join(dst_dir, base_name)
         os.makedirs(target_root, exist_ok=True)
         for f_entry in files_list:
-            rp = str(f_entry.get("rel_path") or "").lstrip("\\/")
-            if rp:
-                loc_p = os.path.normpath(os.path.join(target_root, rp))
-                if not path_is_within(target_root, loc_p):
-                    raise RuntimeError(f"HTTP Relay: invalid file path in source list: {rp[:120]}")
-                _dl_one(rp, loc_p)
+            _dl_one(str(f_entry.get("rel_path") or ""), _inside(target_root, f_entry.get("rel_path")), int(f_entry.get("size") or 0))
         return target_root
+    finally:
+        with _relay_todo_lock:
+            _RELAY_TODO.pop(job_id, None)
+        sess.close()
+
+
+class _RelayPart:
+    """Část souboru jako tělo požadavku. Délka jde v hlavičce předem (proxy část hned přijme, nebo odmítne), data po 1 MB."""
+
+    def __init__(self, path: str, offset: int, length: int, is_cancelled_fn, on_bytes_fn):
+        self.path, self.offset, self.length = path, offset, length
+        self._cancelled_fn, self._on_bytes = is_cancelled_fn, on_bytes_fn
+        self.cancelled = False
+
+    def __len__(self):
+        return self.length
+
+    def __iter__(self):
+        left = self.length
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            while left > 0:
+                if self._cancelled_fn(False):
+                    self.cancelled = True          # requests by z výjimky udělaly chybu spojení
+                    raise InterruptedError("Cancelled")
+                buf = f.read(min(RELAY_CHUNK, left))
+                if not buf:
+                    raise EOFError(f"file is shorter than expected: {self.path}")
+                left -= len(buf)
+                yield buf
+                self._on_bytes(len(buf))
+
+
+def relay_upload_output_to_manager(manager_url: str, job_id: int, worker_name: str, local_file: str, dest_filename: str, subfolder: str, is_cancelled_fn, on_progress_fn, log_fn=None) -> dict:
+    """Nahraje hotový film do Outputs Manageru po částech. Po výpadku (i po restartu workeru nebo Manageru) pokračuje od
+    místa, které Manager opravdu má uložené. Vrací {"final_dest_path": …}."""
+    size = os.path.getsize(local_file) if local_file and os.path.isfile(local_file) else 0
+    if size <= 0:
+        raise RuntimeError(f"Relay upload source missing: {local_file}")
+    st = os.stat(local_file)
+    # stejný soubor = stejné označení, takže se dá navázat; znovu převedený film dostane jiné a začne od nuly
+    uid = hashlib.sha256(f"{worker_name}|{job_id}|{size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:8]
+    url = f"{manager_url}/api/jobs/{job_id}/relay_upload"
+    prms = {"worker_name": worker_name, "dest_filename": dest_filename, "subfolder": subfolder or "", "expected_size": size,
+            "upload_id": uid}
+    sess = requests.Session()
+    sess.headers.update(worker_auth_headers())
+    retry = _RelayRetry(job_id, is_cancelled_fn, log_fn)
+    got = None                                        # kolik bajtů Manager má; None = zeptat se
+    best = -1                                         # nejvíc, co kdy měl (pokrok)
+    first = None                                      # odkud se začínalo (rychlost jen z toho, co se opravdu poslalo)
+    sent = 0                                          # poslané bajty rozdělané části
+    lvl = 0
+    t0 = last_remote = time.time()
+
+    def _on_bytes(n: int):
+        nonlocal sent
+        sent += n
+        now_t = time.time()
+        elap = max(0.001, now_t - t0)
+        pos = min(size, got + sent)
+        on_progress_fn(pos * 100.0 / size, ((pos - first) / elap) / (1024 * 1024), pos, int(elap), now_t)
+
+    try:
+        while True:
+            now_t = time.time()
+            chk_r = now_t - last_remote >= RELAY_REMOTE_CHECK_S
+            if chk_r:
+                last_remote = now_t
+            if is_cancelled_fn(chk_r):
+                raise InterruptedError("Cancelled")
+            body = None
+            try:
+                if got is None:
+                    r = sess.get(manager_url_now(url), params=prms, timeout=RELAY_TIMEOUT, allow_redirects=False)
+                    if r.status_code == 405 and check_manager_identity(r):
+                        return _relay_upload_whole(sess, manager_url_now(url), prms, local_file, size, is_cancelled_fn, on_progress_fn)
+                    _relay_check(r, is_cancelled_fn)
+                    d = r.json()
+                    if d.get("done"):
+                        return d                      # minule se ztratila jen odpověď, film už v Outputs je
+                    got = int(d.get("received") or 0)
+                    if got > best:                    # část se sice přerušila, ale kus z ní Manager uložil
+                        best = got
+                        retry.progress()
+                    first = got if first is None else min(first, got)
+                sent = 0
+                # všechno už Manager má (přerušilo se až dokončení) → prázdný požadavek, jen ať soubor pojmenuje
+                body = _RelayPart(local_file, got, min(RELAY_PART_SIZES[lvl], size - got), is_cancelled_fn, _on_bytes)
+                r = sess.put(manager_url_now(url), params=dict(prms, offset=got), data=body if body.length else b"", timeout=(RELAY_TIMEOUT[0], 300), allow_redirects=False,
+                             headers={"Content-Type": "application/octet-stream"})
+                if r.status_code == 413 and lvl < len(RELAY_PART_SIZES) - 1:
+                    lvl += 1                          # proxy takhle velký požadavek nepustí
+                    continue
+                if r.status_code == 507:
+                    raise OSError(errno.ENOSPC, "No space left in Outputs of the Manager")
+                _relay_check(r, is_cancelled_fn)
+                d = r.json()
+                if d.get("done") or d.get("final_dest_path"):
+                    return d
+                got = best = int(d["received"])
+                retry.progress()
+            except (InterruptedError, ManagerMismatchError, RelayRefused):
+                raise
+            except Exception as e:
+                if body is not None and body.cancelled:
+                    raise InterruptedError("Cancelled") from None
+                if _is_disk_full(e) or isinstance(e, EOFError):
+                    raise
+                # Některé proxy velký požadavek neodmítnou slovy, ale rovnou zavřou spojení – podruhé proto menší část.
+                if body is not None and retry.n >= 1 and lvl < len(RELAY_PART_SIZES) - 1:
+                    lvl += 1
+                got = None
+                retry.again(e)
     finally:
         sess.close()
 
 
-def relay_upload_output_to_manager(manager_url: str, job_id: int, worker_name: str, local_file: str, dest_filename: str, subfolder: str, is_cancelled_fn, on_progress_fn) -> dict:
-    if not local_file or not os.path.isfile(local_file):
-        raise RuntimeError(f"Relay upload source missing: {local_file}")
+def _relay_upload_whole(sess, url: str, prms: dict, local_file: str, size: int, is_cancelled_fn, on_progress_fn) -> dict:
+    """Manager starší než 2.16.0-dev.20 (po návratu na předchozí verzi): celý film jedním požadavkem jako dřív."""
+    t0, sent = time.time(), 0
 
-    tot_bytes = os.path.getsize(local_file)
-    sent = 0
-    t0 = time.time()
-
-    def _stream_gen():
+    def _on_bytes(n: int):
         nonlocal sent
-        last_remote_chk = time.time()
-        with open(local_file, "rb", buffering=16 * 1024 * 1024) as rf:
-            while True:
-                now_c = time.time()
-                chk_r = (now_c - last_remote_chk) >= 12.0
-                if chk_r:
-                    last_remote_chk = now_c
-                if is_cancelled_fn(chk_r):
-                    raise InterruptedError("Cancelled")
-                buf = rf.read(16 * 1024 * 1024)
-                if not buf:
-                    break
-                sent += len(buf)
-                now_t = time.time()
-                elap = max(0.001, now_t - t0)
-                spd = (sent / elap) / (1024 * 1024)
-                prog = (sent / tot_bytes) * 100.0 if tot_bytes > 0 else 100.0
-                on_progress_fn(prog, spd, sent, int(elap), now_t)
-                yield buf
+        sent += n
+        now_t = time.time()
+        elap = max(0.001, now_t - t0)
+        on_progress_fn(sent * 100.0 / size, (sent / elap) / (1024 * 1024), sent, int(elap), now_t)
 
-    r = requests.put(
-        f"{manager_url}/api/jobs/{job_id}/relay_upload",
-        params={"worker_name": worker_name, "dest_filename": dest_filename, "subfolder": subfolder or "", "expected_size": tot_bytes},
-        data=_stream_gen(),
-        headers={"Content-Type": "application/octet-stream", **worker_auth_headers()},
-        timeout=(15, 600)
-    )
-    if not check_manager_identity(r):
-        raise ManagerMismatchError(T('w_mgr_bind_refused', foreign_manager_id() or "-"))
-    if r.status_code != 200:
-        raise RuntimeError(f"HTTP Relay upload failed ({r.status_code}): {r.text[:160]}")
+    body = _RelayPart(local_file, 0, size, is_cancelled_fn, _on_bytes)
+    try:
+        r = sess.put(url, params={k: v for k, v in prms.items() if k != "upload_id"}, data=body, timeout=(15, 600), allow_redirects=False,
+                     headers={"Content-Type": "application/octet-stream"})
+    except Exception:
+        if body.cancelled:
+            raise InterruptedError("Cancelled") from None
+        raise
+    _relay_check(r, is_cancelled_fn)
     return r.json()
 
 
@@ -3375,6 +3764,15 @@ class WorkerLogBuffer:
             mx = self._pending.maxlen
             merged = lines + list(self._pending)
             self._pending = deque(merged[-mx:] if mx else merged, maxlen=mx)
+
+
+def logs_delivered(resp) -> bool:
+    """Dostal řádky logu z tohoto požadavku Manager? Odpověď od proxy (502, stránka s chybou) ani odmítnutí workeru, který
+    čeká na schválení, se nepočítá – řádky se pošlou znovu. Jiná odpověď Manageru ano, i chybová: kdyby ji způsobil
+    sám některý řádek, posílal by se pořád dokola a worker by se Manageru už nikdy neohlásil."""
+    if resp.status_code == 200:
+        return True
+    return bool(str(resp.headers.get("X-HB-Manager-Id") or "").strip()) and resp.status_code != 403
 
 
 def request_not_delivered(exc) -> bool:

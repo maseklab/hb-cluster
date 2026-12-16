@@ -52,7 +52,7 @@
 
 <p align="center"><img src="docs/screenshots/how-it-works.cs.png" alt="Jak HB Cluster funguje: HandBrake → HB Manager → Windows a Linux workery; Manager i workery mají přístup k NASu" width="900"></p>
 
-Workery čtou zdroj přímo z NASu (nebo přes HTTP relay Manageru, když k NASu nemají přístup), převádějí na rychlém lokálním disku a hotový soubor nahrají zpět.
+Workery čtou zdroj přímo z NASu (nebo přes Manager, když nemají sdílené složky), převádějí na rychlém lokálním disku a hotový soubor nahrají zpět.
 
 ## Jak projekt vznikl
 

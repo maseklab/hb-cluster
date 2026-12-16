@@ -48,7 +48,8 @@ Sources can be single video files, **Blu-ray folders (`BDMV`)** or **`.iso` imag
 ## Storage: NAS paths and HTTP relay
 
 - Workers with access to the shared `/inputs` and `/outputs` read the source directly from the NAS, encode on a fast local disk (temp) and upload the finished file.
-- A worker without NAS access (e.g. a laptop elsewhere) streams the source and the result **through the Manager (HTTP relay)** – no extra setup.
+- A worker without shared folders (e.g. a laptop elsewhere) gets the source and sends the result **through the Manager (HTTP relay)**. There is nothing to turn on: leave its Inputs and Outputs folders empty (Linux: no `/inputs` and `/outputs` volumes). After a network outage the transfer continues where it stopped, and the result is sent in parts, so a reverse proxy that limits the size of a request does not matter.
+- A worker that has the folders set but cannot reach them (NAS off, wrong path) waits and gets no jobs until they work again; its card says *Folders unavailable*.
 - Two worker settings decide what uses the worker's local disk: **Output to local disk first** (the finished video is written locally and copied to Outputs at the end; Smart Pre-Mux needs it) and **Copy source to local disk** (*Never*, *ISO only*, *ISO & BDMV*, *All formats* – the whole source is copied before encoding). Jobs on one worker with the same source share one copy: the source is copied only once and the other jobs wait for it. A job that encodes only part of a film (seconds, frames or some chapters) never copies the whole source; HandBrake reads just that part from the shared folder.
 - When the local temp disk is too small for a job, the worker reads or writes directly over the network instead.
 - **Storage guard** – when the output disk gets below the minimum free space, workers keep finished movies on their own disk (as long as they have at least 25 GB free in temp) and upload them once you free up space.

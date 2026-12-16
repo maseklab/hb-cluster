@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.19"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.20"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3156,16 +3156,19 @@ def worker_takes_job_resolution(pol, job) -> bool:
     return True
 
 
-worker_storage_state = {}   # worker → (úložiště OK podle posledního hlášení workeru, čas) – ping a jobs/next (2.15)
+worker_storage_state = {}   # worker → (úložiště OK podle posledního hlášení workeru, čas, od kdy to platí) – ping a jobs/next (2.15)
 WORKER_STORAGE_STATE_TTL_S = 120
+WORKER_STORAGE_GRACE_S = 30     # těsně po startu worker složky teprve ověřuje – do té doby na kartě nehlásit problém
 
 
 def note_worker_storage_ok(w_name: str, value):
     """Hlášení workeru „úložiště dostupné“ (storage_ok z ping / jobs/next). None = worker ho neposlal (starší verze)."""
     if not w_name or value is None:
         return
-    v = value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "0", "no")
-    worker_storage_state[w_name] = (bool(v), time.time())
+    v = bool(value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "0", "no"))
+    now, st = time.time(), worker_storage_state.get(w_name)
+    same = st and st[0] == v and now - st[1] <= WORKER_STORAGE_STATE_TTL_S
+    worker_storage_state[w_name] = (v, now, st[2] if same else now)
 
 
 def worker_storage_unavailable(w_name: str, now: float = None) -> bool:
@@ -3176,6 +3179,19 @@ def worker_storage_unavailable(w_name: str, now: float = None) -> bool:
         return False
     now = time.time() if now is None else now
     return (not st[0]) and (now - st[1]) <= WORKER_STORAGE_STATE_TTL_S
+
+
+def worker_storage_view(w_name: str, telem: dict) -> str:
+    """Jak se worker dostane ke zdrojům a výsledkům (karta workeru, Monitoring): ok = přímo, relay = přes Manager,
+    wait = zadanou složku nevidí a úlohy nedostává, '' = ještě se neví (2.16.0-dev.20; dřív web ukazoval „HTTP Relay“ i tehdy)."""
+    if worker_storage_unavailable(w_name):
+        return "wait" if time.time() - worker_storage_state[w_name][2] >= WORKER_STORAGE_GRACE_S else ""
+    d = (telem or {}).get("diag")
+    if not isinstance(d, dict) or "inputs_ok" not in d:
+        d = worker_handshakes.get(w_name) or {}
+    if "inputs_ok" not in d:
+        return ""
+    return "ok" if d.get("inputs_ok") and d.get("outputs_ok") else "relay"
 
 
 def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list:

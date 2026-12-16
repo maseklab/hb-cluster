@@ -50,6 +50,9 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Short help in Settings:** every option shows one sentence, and *?* next to it opens the full description; *Detailed help* in the left column shows all full descriptions.
 - **New window of the Windows worker:** it looks like the web interface and has three tabs – *Jobs* with one card per job (the film, its source, what the worker is doing, speed and remaining time), *Settings* and *Log*. A bar at the top says when something needs you (folders not available, waiting for approval, an update) and has the right button; the window can be resized and stays readable at 100–200 % display scaling.
 - **Shutting down, sleep and quitting a worker:** the worker tells the Manager before the computer shuts down or goes to sleep, before you quit it and when its container stops. Its jobs go back to the top of the queue right away without counting a failed attempt (before, they waited 5 minutes and three shutdowns ended a job with an error), and the worker card shows the reason instead of *Offline*. After waking up the worker continues the jobs nobody has taken.
+
+- **Workers without shared folders:** leave the *Inputs* and *Outputs* folders of a worker empty (a laptop without access to the NAS; on Linux without the two volumes) and it works through the Manager by itself, nothing has to be turned on – before, the documentation promised that, but such a worker got no jobs. The source (a film, a whole disc folder, external subtitles added in the job editor) comes from the Manager and the result goes back; one folder can be set and the other left empty. Folders cleared in the worker window or in *Add worker* stay empty even when the Manager has default folders.
+
 ### Changed
 - **The *Recommended* profile** in Settings → Video Processing no longer turns off the DTS-HD MA merge (beta); *Exactly like HandBrake* still does.
 - **Job editor:** a larger window on large screens with text that grows with the window, and *Dimensions* shows the preview next to the settings.
@@ -97,8 +100,13 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Search** counts the results in Prepare too, and previews appear sooner (the page asks for finished frames after 0.35, 0.5 and 0.8 seconds, then every 1.5 seconds).
 - **Windows worker settings** are saved right away, only the connection (Manager address, name, folders) has *Save and check*; uninstalling asks in the window and says what happens to running jobs and to finished films not saved yet. The *Show log* option is gone – the log has its own tab.
 
+- **Transfers through the Manager** resume where they stopped after a network outage or a restart of the Manager or of the worker, instead of starting again or failing the job. The result is sent in parts, so a reverse proxy that limits the size of a request (100 MB at Cloudflare, 1 MB in nginx by default) no longer breaks them.
+- **Address of the Manager in a worker:** when the Manager does not answer at the address set in the worker, the worker tries the same name behind a reverse proxy (`https://` without port 8383) or directly on port 8383, and the addresses that worked before – a laptop switches between home and elsewhere by itself, and a worker gets past a proxy that is down.
+- **Storage of a worker:** the worker card and Monitoring tell *Through the Manager* from *Folders unavailable* – a worker that cannot reach the folders it has set gets no jobs until they work again, and the card says what to check; before, both showed *HTTP Relay*.
+
 ### Removed
 - ***Browse* in Add worker → Linux:** it listed folders inside the Manager container, not on the computer of the new worker, so the generated docker-compose could point to folders that do not exist; type the paths on the worker's computer instead (an example is under the fields). The Manager no longer lists its own folders to the web interface.
+
 ### Fixed
 - **Blu-ray title numbers:** before encoding a Blu-ray, the worker checks that its HandBrake has the job's playlist under the job's title number; when HandBrake numbers the titles differently, or lists the job's playlist only as an identical copy of another playlist, the title with the same content is used, otherwise the job stops with a clear error instead of encoding a different title.
 - **Picture size set by hand** (*Optimal size* off in the HandBrake GUI) is kept; before, the job was encoded at the largest size the resolution limit allowed.
@@ -157,6 +165,9 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Quitting the Windows worker** during an encode deletes the copy of the film in Temp right away; it used to stay there until the next start.
 - **Stopping a Linux worker** while the Manager does not answer takes a few seconds – the worker used to wait for the answer and Docker killed it before it could clean up.
 - **First-run wizard of the Windows worker:** the choice to start with Windows only as an icon next to the clock is used; the worker ignored it until it was set again in the window.
+
+- **Worker behind a reverse proxy:** when the Manager address starts with `http://` and the proxy redirects it to `https://`, the worker takes over the new address. Before, it looked connected, but nothing it sent arrived – progress, log lines or the finished job.
+- **Linux worker without the `/outputs` volume** sends the result through the Manager; before, with HTTP relay turned on, the film could stay inside the container and disappear with its next update.
 
 ## [2.15.0] - 2026-12-07
 ### Added

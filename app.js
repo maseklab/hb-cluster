@@ -2197,6 +2197,13 @@ const HB_APP = createApp({
       }
       return { total: Math.round(maxCompletionSec), jobs: simJobs };
     },
+    // Předvyplněné složky, které uživatel v okně Přidat worker → Windows smazal: worker pojede přes Manager a Manager mu je
+    // nedoplní (2.16.0-dev.20)
+    winFoldersCleared() {
+      const m = this.addWorkerModal || {}, s = this.state.settings || {};
+      return [['inputs_dir', m.winInputsDir, s.win_default_inputs_dir], ['outputs_dir', m.winOutputsDir, s.win_default_outputs_dir]]
+        .filter(([, v, def]) => !(v || '').trim() && (def || '').trim()).map(([k]) => k);
+    },
     generatedWinInstallPsCmd() {
       const m = this.addWorkerModal || {};
       const baseUrl = (m.managerUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://192.168.1.100:8383')).trim().replace(/\/+$/, '');
@@ -2204,6 +2211,7 @@ const HB_APP = createApp({
       qs.set('name', (m.workerName || 'Win-Worker-1').trim() || 'Win-Worker-1');
       if ((m.winInputsDir || '').trim()) qs.set('inputs', m.winInputsDir.trim());
       if ((m.winOutputsDir || '').trim()) qs.set('outputs', m.winOutputsDir.trim());
+      for (const k of this.winFoldersCleared) qs.set(k === 'inputs_dir' ? 'no_inputs' : 'no_outputs', '1');
       if (m.winUseCustomTemp && (m.winTempDir || '').trim()) qs.set('temp', m.winTempDir.trim());
       qs.set('autostart', m.winAutostartMode || 'after_login');
       qs.set('sleep_mode', m.winSleepMode || 'encoding');
@@ -2231,8 +2239,12 @@ const HB_APP = createApp({
       const envTmpLine = m.linUseCustomTemp
         ? `\n      - LOCAL_TEMP_DIR=/temp                                # ${cs ? 'Vlastní složka pro dočasné soubory (Staging)' : 'Custom directory for temporary staging files'}`
         : '';
-      const volInLine = `      - ${inDir || '/mnt/nas/inputs'}:/inputs:ro          # ${cs ? 'Sdílený vstupní adresář se zdrojovými videi (jen pro čtení)' : 'Shared input directory with source videos (read-only)'}`;
-      const volOutLine = `      - ${outDir || '/mnt/nas/outputs'}:/outputs          # ${cs ? 'Sdílený výstupní adresář pro hotová videa' : 'Shared output directory for encoded videos'}`;
+      const volInLine = inDir
+        ? `      - ${inDir}:/inputs:ro          # ${cs ? 'Sdílený vstupní adresář se zdrojovými videi (jen pro čtení)' : 'Shared input directory with source videos (read-only)'}`
+        : `      # - /mnt/nas/inputs:/inputs:ro          # ${cs ? 'Nezadáno: zdroj přijde přes Manager (pomalejší)' : 'Not set: the source comes through the Manager (slower)'}`;
+      const volOutLine = outDir
+        ? `      - ${outDir}:/outputs          # ${cs ? 'Sdílený výstupní adresář pro hotová videa' : 'Shared output directory for encoded videos'}`
+        : `      # - /mnt/nas/outputs:/outputs          # ${cs ? 'Nezadáno: výsledek půjde přes Manager (pomalejší)' : 'Not set: the result goes through the Manager (slower)'}`;
       const volDataLine = `      - ${dataDir}:/data                                  # ${cs ? 'Sjednocené úložiště workeru (/data/temp, /data/binaries, /data/worker.log)' : 'Unified worker storage (/data/temp, /data/binaries, /data/worker.log)'}`;
       const volTmpLine = m.linUseCustomTemp
         ? `      - ${tmpDir}:/temp                                     # ${cs ? 'Rychlé lokální NVMe/SSD úložiště pro dočasné soubory' : 'Fast local NVMe/SSD storage for temp encoding files'}`
@@ -2267,8 +2279,8 @@ const HB_APP = createApp({
       const wName = (m.linWorkerName || 'Linux-Worker-1').trim() || 'Linux-Worker-1';
       const cName = `hb-worker-${wName.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`;
       const mgrUrl = (m.managerUrl || window.location.origin).trim().replace(/\/+$/, '');
-      const inDir = (m.linInputsDir || '/mnt/nas/inputs').trim();
-      const outDir = (m.linOutputsDir || '/mnt/nas/outputs').trim();
+      const inDir = (m.linInputsDir || '').trim();
+      const outDir = (m.linOutputsDir || '').trim();
       const rawDataDir = (m.linDataDir || this.linuxAutoDataDir(wName)).trim() || this.linuxAutoDataDir(wName);
       const cliDataDir = rawDataDir.startsWith('./') ? `$(pwd)/${rawDataDir.slice(2)}` : (rawDataDir === '.' ? '$(pwd)' : rawDataDir);
       const tmpDir = this.linuxWorkerTempDir(m.linTempDir, wName);
@@ -2283,7 +2295,8 @@ const HB_APP = createApp({
       if (m.linUseCustomTemp) {
         parts.push(`-e LOCAL_TEMP_DIR="/temp"`, `-v "${tmpDir}:/temp"`);
       }
-      parts.push(`-v "${inDir}:/inputs:ro"`, `-v "${outDir}:/outputs"`);
+      if (inDir) parts.push(`-v "${inDir}:/inputs:ro"`);      // bez složek jde všechno přes Manager
+      if (outDir) parts.push(`-v "${outDir}:/outputs"`);
       if (m.linMountDockerSock) {
         parts.push(`-v /var/run/docker.sock:/var/run/docker.sock`);
       }
@@ -3416,20 +3429,17 @@ const HB_APP = createApp({
       if (this._forceReinstallTimer) { clearTimeout(this._forceReinstallTimer); this._forceReinstallTimer = null; }
       return this.toolsetAction('reinstall', 'toast_ts_reinstalling');
     },
-    workerStorageDirectOk(w) {
-      const d = w?.telemetry?.diag;
-      if (d) {
-        const inOk = d.inputs_ok !== undefined ? d.inputs_ok : d.nas_dl_ok;
-        const outOk = d.outputs_ok !== undefined ? d.outputs_ok : d.nas_out_ok;
-        return Boolean(inOk && outOk);
+    // Jak se worker dostane ke zdrojům a výsledkům: přímo na NAS, přes Manager (nemá zadané složky), nebo vůbec – zadané
+    // složky nevidí a úlohy nedostává (2.16.0-dev.20)
+    workerStorageChip(w) {
+      if (w?.storage === 'wait') {
+        return { text: this.t('mon_storage_wait'), tip: this.t('wrk_storage_wait_tip'), cls: 'bg-amber-950 border-amber-700 text-amber-300 cursor-help' };
       }
-      if (w?.handshake?.verified_at) {
-        return Boolean(w.handshake.inputs_ok && w.handshake.outputs_ok);
+      if (w?.storage === 'relay') {
+        return { text: this.t('mon_storage_relay'), tip: this.t('wrk_bubble_relay'), cls: 'bg-sky-950 border-sky-700 text-sky-300 cursor-help' };
       }
-      return true;
-    },
-    hasStorageIssue(w) {
-      return !this.workerStorageDirectOk(w);
+      if (!w?.storage) return { text: this.t('mon_storage_unknown'), tip: '', cls: 'bg-slate-800 border-slate-700 text-slate-400' };
+      return { text: 'R/W OK ✓', tip: '', cls: 'bg-emerald-950 border-emerald-700 text-emerald-300' };
     },
     needsWorkerUpdate(w) {
       const t = this.state.worker_target_version;
@@ -3827,7 +3837,8 @@ const HB_APP = createApp({
       // pozastavené všechny jeho převody: nepracuje, čeká na pokyn – oranžově (2.15.0-dev.9)
       const frozen = this.workerFrozenJobsCount(w);
       const frozenAll = frozen > 0 && frozen >= Number(w?.active_jobs_count || 0);
-      const warn = intakeOff || heldDisk || premuxNotReady || frozenAll;
+      const noStorage = w?.storage === 'wait';      // zadané složky nevidí, úlohy nedostává (2.16.0-dev.20)
+      const warn = intakeOff || heldDisk || premuxNotReady || frozenAll || noStorage;
       const enc = (w?.active_jobs_count || 0) > 0;
       const needsUpd = this.needsWorkerUpdate(w);
       const updSuffix = needsUpd ? ' · ' + this.t('st_reason_update') : '';
@@ -3853,7 +3864,7 @@ const HB_APP = createApp({
       }
       if (warn) {
         const reason = heldDisk ? this.t('st_reason_held_disk') : (frozenAll ? this.t('st_reason_frozen')
-          : (intakeOff ? this.t('st_reason_intake_off') : this.t('st_reason_premux')));
+          : (intakeOff ? this.t('st_reason_intake_off') : (noStorage ? this.t('st_reason_storage') : this.t('st_reason_premux'))));
         return { boxCls: 'bg-amber-900/90 border-amber-700', dotCls: 'bg-amber-400 hb-sync-pulse', lineCls: 'text-amber-200', updateGlowCls: needsUpd ? 'hb-bubble-upd-amber' : '',
                  cardCls: 'border-amber-700/80', stripeCls: 'border-l-4 border-l-amber-400', reason: reason + updSuffix };
       }
@@ -3918,7 +3929,10 @@ const HB_APP = createApp({
         out.push({ k: 'tools', icon: 'tool', cls: 'text-rose-300 hb-sync-pulse', monitoring: true,
                    tip: this.t('st_reason_missing_tools', missing.join(', ')), tipCls: 'rose' });
       }
-      if (this.hasStorageIssue(w)) out.push({ k: 'relay', icon: 'relay', cls: 'text-sky-300', tip: this.t('wrk_bubble_relay'), tipCls: 'sky' });
+      if (w?.storage === 'relay') out.push({ k: 'relay', icon: 'relay', cls: 'text-sky-300', tip: this.t('wrk_bubble_relay'), tipCls: 'sky' });
+      if (w?.is_online && w?.storage === 'wait') {
+        out.push({ k: 'storage', icon: 'folder', cls: 'text-amber-200 hb-sync-pulse', tip: this.t('wrk_storage_wait_tip'), tipCls: 'amber' });
+      }
       const held = Number(w?.held_disk_jobs_count || 0);
       if (held > 0) {
         out.push({ k: 'disk', icon: 'disk-hold', cls: 'text-amber-200 hb-sync-pulse', n: held,
@@ -9348,6 +9362,7 @@ const HB_APP = createApp({
       if (sv.task) return this.t(sv.kind === 'frames' ? 'wrk_svc_now_frames' : 'wrk_svc_now');
       if (sv.ok && sv.why) return this.t('wrk_svc_why_' + sv.why);   // jiná verze HandBrake: jen náhledy (2.16.0-dev.7)
       if (sv.ok) return this.t('wrk_svc_ready');
+      if (sv.why === 'relay' && w.storage === 'wait') return this.t('wrk_svc_why_noaccess');   // zadané složky nevidí
       return sv.why ? this.t('wrk_svc_why_' + sv.why) : '';
     },
     async saveWorkerPolicy(w, extra = null) {
@@ -9844,6 +9859,7 @@ const HB_APP = createApp({
         manager_url: (m.managerUrl || window.location.origin).trim(),
         inputs_dir: (m.winInputsDir || '').trim(),
         outputs_dir: (m.winOutputsDir || '').trim(),
+        folders_cleared: this.winFoldersCleared,
         temp_dir: m.winUseCustomTemp ? (m.winTempDir || '').trim() : '',
         smb_username: (m.smbUsername || '').trim(),
         smb_password: m.smbPassword || '',
