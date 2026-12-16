@@ -27,6 +27,27 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 
 All of this is set in **Settings → Video Processing**.
 
+## H.265 or AV1
+
+The HB Cluster presets come in both codecs. *Settings → Prepare → Which preset when → Codec* switches the whole table at once; every cell can still get any other preset, and a job can always use another one.
+
+| | H.265 presets | AV1 presets |
+|---|---|---|
+| Encoder | x265 10-bit, *slow* | SVT-AV1 10-bit, preset 3 |
+| Picture at the preset quality | reference | slightly better |
+| File size | reference | about a fifth smaller; for films shot on film it depends on the grain (below) |
+| Encoding time | reference | about the same, often shorter |
+| Playback | practically every TV and player | newer devices only – for the others the media server has to transcode the film |
+
+The numbers come from measuring short scenes of real films (VMAF NEG, XPSNR and SSIMULACRA2); a particular film can differ a lot in both directions.
+
+**Film grain – two Analog presets.** Grain is random, so it takes most of the space in a film shot on film. AV1 offers two ways:
+
+- ***AV1 … Analog*** (recommended): the encoder removes the grain, stores only a description of it and the player adds it back during playback (*film grain synthesis*). The file is usually half to a third of the H.265 size. The grain looks alike, but it is not the original one and is a bit weaker in 4K films with coarse grain; a player that ignores the description shows the picture smoothed.
+- ***AV1 … Analog Original Grain***: the grain is encoded with the picture, so it is the real grain from the film, only slightly softened by the compression. The file is 10 to 20 % smaller than H.265.
+
+For the most faithful grain stay with the H.265 presets – they keep it best of the three.
+
 ## Graphics card encoding (beta)
 
 Jobs prepared in HandBrake with a graphics card encoder – **NVIDIA NVENC**, **Intel Quick Sync (QSV)** or **AMD (VCE / VCN)** – run in the cluster as well. Graphics card encoders are many times faster than x265 on the CPU, but at the same file size the picture is usually worse; they suit quick or compatibility encodes more than archiving.

@@ -540,7 +540,8 @@ def _src_codec_label(st: dict) -> str:
 
 # ------------------------------------------------------------------------------ verze 1080p ze 4K
 _HBC_1080 = {"hbc:4K Analog": "hbc:1080p Analog", "hbc:4K Digital": "hbc:1080p Digital",
-             "hbc:4K Purist": "hbc:1080p Analog"}
+             "hbc:4K Purist": "hbc:1080p Analog", "hbc:AV1 4K Analog": "hbc:AV1 1080p Analog",
+             "hbc:AV1 4K Analog Original Grain": "hbc:AV1 1080p Analog Original Grain", "hbc:AV1 4K Digital": "hbc:AV1 1080p Digital"}
 
 
 def is_4k_sti(sti: dict) -> bool:

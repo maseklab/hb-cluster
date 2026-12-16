@@ -75,6 +75,14 @@ const PREP_TABLE_DEFAULT = {
   sd: { analog: 'hbc:SD Analog', digital: 'hbc:SD Digital', unknown: 'manual' }
 };
 const PREP_YEARS_DEFAULT = { analog_until: 2001, verify_until: 2012 };
+// Presety HB Clusteru, které mají podobu H.265 i AV1 (2.16.0-dev.23): přepínač kodeku v tabulce mění jen je
+const PREP_CODEC_RE = /^hbc:(AV1 )?(4K|1080p|SD) (Analog|Digital)( Original Grain)?$/;
+function prepCodecPreset(key, codec, grain) {
+  const m = PREP_CODEC_RE.exec(String(key || ''));
+  if (!m) return key;
+  const g = m[3] === 'Analog' && codec === 'av1' && (grain || (m[4] ? 'original' : 'player')) === 'original';
+  return 'hbc:' + (codec === 'av1' ? 'AV1 ' : '') + m[2] + ' ' + m[3] + (g ? ' Original Grain' : '');
+}
 // S10 (2.16.0-dev.16, REV-R2): Příprava se stovkami zdrojů – řazení jedním připraveným porovnávačem (stejné výsledky jako
 // localeCompare s týmiž volbami) a text pro hledání normalizovaný jen jednou pro stejný obsah (dřív při každém znaku)
 const PREP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -264,7 +272,7 @@ const HB_APP = createApp({
       prepPresetAll: {},        // řádky, kde výběr presetu ukazuje všechny presety („Další presety…“)
       prepConfirm: '',
       prepQueueAsk: null,       // 2.16.0-dev.15 (R13): Do fronty s úlohami Zkontrolovat – {ready, review, why}
-      prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '', q: '', sort: 'new' },
+      prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '', q: '', sort: 'changed', dir: 'desc' },
       // Nové úlohy (2.16.0-dev.4): filtr podle stavu práce a řazení (prohlížeč si je pamatuje), vysvětlení, rozbalené
       // úlohy filmů a díly seriálů, potvrzení úklidu a odebrání jednoho řádku, hledání v presetech
       prepFilter: 'all',
@@ -764,7 +772,17 @@ const HB_APP = createApp({
     },
     prepTlistOnN() { const tl = this.prepTlist; return tl ? (tl.titles || []).filter(x => x.on).length : 0; },
     // ---------------------------------------------------------------- Nové úlohy: výběr zdrojů (2.16.0-dev.4)
-    // Tabulka se sloupci Obsah / Stav / Velikost / Změněno: hledání, řazení (pamatuje si), ukázky na konci
+    // Tabulka se sloupci Obsah / Stav / Velikost / Změněno: hledání, řazení kliknutím na záhlaví jako v tabulce Přípravy
+    // (2.16.0-dev.23; směr ukazuje šipka, pamatuje si), ukázky vždy na konci
+    prepPickCols() {
+      return [
+        { k: 'name', label: this.t('prep_picker_col_name') },
+        { k: 'content', label: this.t('prep_picker_col_content') },
+        { k: 'state', label: this.t('prep_picker_col_state') },
+        { k: 'size', label: this.t('prep_th_size'), right: true },
+        { k: 'changed', label: this.t('prep_picker_col_changed'), right: true }
+      ];
+    },
     prepPickerRows() {
       const p = this.prepPicker;
       const q = String(p.q || '').trim().toLowerCase();
@@ -772,15 +790,31 @@ const HB_APP = createApp({
       for (const d of p.dirs || []) rows.push({ src: d, isDir: true, kindRow: this.prepPickRowKind(d) });
       for (const f of p.files || []) rows.push({ src: f, isDir: false, kindRow: f.sample ? 'sample' : (f.kind === 'iso' ? 'disc' : 'film') });
       let out = q ? rows.filter(r => r.src.name.toLowerCase().includes(q)) : rows;
-      const size = r => Number(r.isDir ? ((r.src.info && r.src.info.size) || 0) : (r.src.size || 0));
-      const byName = (a, b) => a.src.name.localeCompare(b.src.name, undefined, { numeric: true, sensitivity: 'base' });
-      const sorters = {
-        name: byName,
-        new: (a, b) => (Number(b.src.mtime || 0) - Number(a.src.mtime || 0)) || byName(a, b),
-        size: (a, b) => (size(b) - size(a)) || byName(a, b)
+      const txt = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+      const val = {
+        content: r => this.prepPickContentKey(r),
+        state: r => [this.prepPickStateKey(r)],
+        size: r => { const n = Number(r.isDir ? (r.src.info && r.src.info.size) : r.src.size); return n ? [n] : null; },
+        changed: r => (Number(r.src.mtime) ? [Number(r.src.mtime)] : null)
+      }[p.sort];
+      const dir = p.dir === 'asc' ? 1 : -1;
+      const cmp = (x, y) => {
+        for (let i = 0; i < x.length; i++) {
+          const c = typeof x[i] === 'number' ? x[i] - y[i] : txt(x[i], y[i]);
+          if (c) return c;
+        }
+        return 0;
       };
-      out = out.slice().sort(sorters[p.sort] || sorters.new);
+      out = out.map(r => ({ r, v: val ? val(r) : [r.src.name] }));
+      // co se ještě neví (velikost a obsah složky se počítají na pozadí), je vždy dole; shodné hodnoty podle názvu
+      out.sort((a, b) => ((a.v === null) - (b.v === null)) || (a.v && b.v && dir * cmp(a.v, b.v)) || txt(a.r.src.name, b.r.src.name));
+      out = out.map(x => x.r);
       return out.filter(r => r.kindRow !== 'sample').concat(out.filter(r => r.kindRow === 'sample'));
+    },
+    prepPickFound() { return this.prepPickerRows.filter(r => r.kindRow !== 'sample').map(r => r.src.rel); },
+    prepPickAllOn() {
+      const sel = new Set(this.prepPicker.sel);
+      return this.prepPickFound.length > 0 && this.prepPickFound.every(x => sel.has(x));
     },
     prepPickAllCount() {
       // kolik filmů a disků přidá „Přidat vše v této složce“ (složky se počítají na pozadí – dokud nejsou, „…“)
@@ -907,6 +941,19 @@ const HB_APP = createApp({
       }
       return out;
     },
+    // Kodek tabulky: h265 / av1, '' = políčka jsou různě; zrno (jen AV1, sloupce s presetem Analog): player / original
+    prepTableCodec() {
+      const c = this.prepTableHbc.map(m => (m[1] ? 'av1' : 'h265'));
+      return c.length && c.every(x => x === c[0]) ? c[0] : '';
+    },
+    prepTableGrain() {
+      const c = this.prepTableHbc.filter(m => m[1] && m[3] === 'Analog').map(m => (m[4] ? 'original' : 'player'));
+      return c.length && c.every(x => x === c[0]) ? c[0] : '';
+    },
+    prepTableHbc() {
+      const t = this.prepTable;
+      return PREP_TABLE_RES.flatMap(r => PREP_TABLE_KINDS.map(k => PREP_CODEC_RE.exec(t[r][k]))).filter(Boolean);
+    },
     prepTableIsDefault() {
       const t = this.prepTable, y = this.prepYears;
       return PREP_TABLE_RES.every(r => PREP_TABLE_KINDS.every(k => t[r][k] === PREP_TABLE_DEFAULT[r][k]))
@@ -1009,7 +1056,8 @@ const HB_APP = createApp({
         if (it.length) groups.push({ label, items: it });
       };
       grp(this.t('prep_preset_grp_fav'), Object.keys((this.state.settings && this.state.settings.prep_preset_favs) || {}));
-      grp('HB Cluster', items.filter(p => p.kind === 'hbc').map(p => p.key));
+      grp('HB Cluster', items.filter(p => p.kind === 'hbc' && p.set !== 'av1').map(p => p.key));
+      grp('HB Cluster AV1', items.filter(p => p.kind === 'hbc' && p.set === 'av1').map(p => p.key));
       const tbl = this.prepTable || {};
       grp(this.t('prep_preset_grp_table'), Object.values(tbl).flatMap(r => Object.values(r || {})).filter(k => k && k !== 'manual'));
       this.t('prep_preset_grp_cur');          // závislost na jazyku i pro skupinu „současný preset“
@@ -1274,7 +1322,7 @@ const HB_APP = createApp({
       // výběr presetu: HB Cluster, vlastní (podle složek), vestavěné HandBrake (podle složek)
       const order = [], by = {};
       const add = (label, p) => { if (!by[label]) { by[label] = []; order.push(label); } by[label].push(p); };
-      for (const p of this.presets.items || []) if (p.kind === 'hbc') add('HB Cluster', p);
+      for (const p of this.presets.items || []) if (p.kind === 'hbc') add(p.set === 'av1' ? 'HB Cluster AV1' : 'HB Cluster', p);
       for (const p of this.presets.items || []) if (p.kind === 'user') add(this.t('pp_group_user', p.folder), p);
       for (const p of this.presets.items || []) if (p.kind === 'hb') add(this.t('pp_group_hb', p.folder), p);
       return order.map(label => ({ label, items: by[label] }));
@@ -4866,7 +4914,8 @@ const HB_APP = createApp({
       // poslední složka a řazení si okno pamatuje i po obnovení stránky (výchozí řazení: nejnovější nahoře)
       try {
         if (!p.rel) p.rel = localStorage.getItem('hb_prep_picker_last') || '';
-        p.sort = localStorage.getItem('hb_prep_picker_sort') || p.sort || 'new';
+        const s = String(localStorage.getItem('hb_prep_picker_sort') || '').split(':');
+        if (this.prepPickCols.some(c => c.k === s[0]) && s[1]) { p.sort = s[0]; p.dir = s[1] === 'asc' ? 'asc' : 'desc'; }
       } catch (e) { /* jen pohodlí */ }
       this.pushModalHistory();
       await this.prepBrowse(p.rel || '');
@@ -4924,8 +4973,9 @@ const HB_APP = createApp({
     },
     prepDirSingle(d) {
       // složka s jediným zdrojem uvnitř (disk o úroveň níž, jedno ISO nebo jedno video – typicky stažený film)
+      // a od 2.16.0-dev.23 i stažený díl seriálu (Show.S02E01.…/soubor.mkv)
       const i = d && d.info;
-      if (!i || d.kind || d.sample || i.series) return false;
+      if (!i || d.kind || d.sample || (i.series && Number(i.videos) !== 1)) return false;
       return (Number(i.n_discs || 0) + Number(i.isos || 0) + Number(i.videos || 0)) === 1;
     },
     prepDirClick(d) {
@@ -4965,7 +5015,7 @@ const HB_APP = createApp({
         out.push({ k: 'disc', text: `${label} ×${i.n_discs}`, cls: violet, tip: (i.discs || []).map(x => x.rel).slice(0, 12).join('\n') });
       }
       if (Number(i.isos) > 0) out.push({ k: 'iso', text: Number(i.isos) > 1 ? `ISO ×${i.isos}` : 'ISO', cls: violet, tip: i.iso_name || '' });
-      if (Number(i.videos) > 0 && !i.series) {
+      if (Number(i.videos) > 0 && (!i.series || this.prepDirSingle(d))) {
         const ext = String((i.ext || [])[0] || '').toUpperCase();
         if (ext) out.push({ k: 'ext', text: ext + (Number(i.videos) > 1 ? ` ×${i.videos}` : ''), cls: 'bg-sky-950/60 border-sky-700/70 text-sky-200',
                             tip: i.biggest ? `${i.biggest.name} (${this.prepFmtSize(i.biggest.size)})` : '' });
@@ -5008,14 +5058,20 @@ const HB_APP = createApp({
       if (p.adding) return;
       p.adding = true;
       try {
-        const r = await this.apiFetch('/api/v2/prep/add', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paths: (paths || []).slice(0, 500), recursive: Boolean(p.recursive) })
-        }, 180000);
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok || !d.ok) { this.toast(this.t('toast_prep_failed'), 'error'); return; }
-        if (!d.added && !d.existing) { this.toast(this.t('toast_prep_nothing'), 'warn'); return; }
-        this.toast(this.t('toast_prep_added', d.added, d.existing), 'info');
+        // Manager bere nejvýš 500 cest najednou
+        let added = 0, existing = 0;
+        for (let i = 0; i < (paths || []).length; i += 500) {
+          const r = await this.apiFetch('/api/v2/prep/add', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paths: paths.slice(i, i + 500), recursive: Boolean(p.recursive) })
+          }, 180000);
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || !d.ok) { this.toast(this.t('toast_prep_failed'), 'error'); return; }
+          added += Number(d.added || 0);
+          existing += Number(d.existing || 0);
+        }
+        if (!added && !existing) { this.toast(this.t('toast_prep_nothing'), 'warn'); return; }
+        this.toast(this.t('toast_prep_added', added, existing), 'info');
         p.open = false;
         p.sel = [];
         await this.prepFetch(true);
@@ -5383,9 +5439,23 @@ const HB_APP = createApp({
       if (r.kindRow === 'folder') this.prepBrowse(r.src.rel);
       else this.prepTogglePick(r.src.rel);
     },
-    prepFilmsText(n) {
-      const k = n === 1 ? 'prep_films_1' : (n >= 2 && n <= 4 ? 'prep_films_2' : 'prep_films_5');
-      return this.t(k, n);
+    prepFilmsText(n, eps) {
+      const k = n === 1 ? '1' : (n >= 2 && n <= 4 ? '2' : '5');
+      return this.t((eps ? 'prep_eps_' : 'prep_films_') + k, n);
+    },
+    prepPickContentKey(r) {
+      // pořadí ve sloupci Obsah: disky, filmy, díly a seriály, složky podle počtu filmů; null = neví se nebo nic uvnitř
+      const i = r.isDir ? r.src.info : null;
+      if (r.isDir && !r.src.kind && !i) return null;
+      const n = r.isDir && !r.src.kind ? Number(i.videos || 0) + Number(i.isos || 0) + Number(i.n_discs || 0) : 1;
+      if (!n) return null;
+      const tags = this.prepPickContent(r).tags;
+      const serial = tags.some(g => g.k === 'series' || g.k === 'ep');
+      return [serial ? 2 : (r.kindRow === 'disc' ? 0 : (r.kindRow === 'film' ? 1 : 3)), n, tags.length ? tags[0].text : ''];
+    },
+    prepPickStateKey(r) {
+      // pořadí ve sloupci Stav: nic, neúspěšné, v seznamu, ve frontě, převedeno
+      return Math.max(0, ...this.prepPickState(r).map(s => ({ f: 1, l: 2, q: 3, d: 4 }[s.k] || 0)));
     },
     prepPickContent(r) {
       // sloupec Obsah: počet filmů u složky + štítky
@@ -5403,8 +5473,10 @@ const HB_APP = createApp({
       }
       let lead = '';
       if (r.kindRow === 'folder' && d.info) {
-        const n = Number(d.info.videos || 0) + Number(d.info.isos || 0) + Number(d.info.n_discs || 0);
-        lead = n ? this.prepFilmsText(n) : this.t('prep_no_films');
+        const discs = Number(d.info.isos || 0) + Number(d.info.n_discs || 0), n = Number(d.info.videos || 0) + discs;
+        // seriál: díly; seriál na discích počet dílů nezná – počet disků je ve štítku
+        if (d.info.series && n) lead = discs ? '' : this.prepFilmsText(n, true);
+        else lead = n ? this.prepFilmsText(n) : this.t('prep_no_films');
       }
       return { lead, tags };
     },
@@ -5429,9 +5501,18 @@ const HB_APP = createApp({
       const s = String(rel || '');
       return s.includes('/') ? s.slice(s.lastIndexOf('/') + 1) : (s || 'Inputs');
     },
-    prepPickSetSort(v) {
-      this.prepPicker.sort = v;
-      try { localStorage.setItem('hb_prep_picker_sort', v); } catch (e) { /* jen pohodlí */ }
+    prepPickSetSort(k) { if (this.prepPicker.sort !== k) this.prepPickSortBy(k); },
+    prepPickSortBy(k) {
+      const p = this.prepPicker;
+      if (p.sort === k) p.dir = p.dir === 'asc' ? 'desc' : 'asc';
+      else { p.sort = k; p.dir = k === 'size' || k === 'changed' ? 'desc' : 'asc'; }
+      try { localStorage.setItem('hb_prep_picker_sort', p.sort + ':' + p.dir); } catch (e) { /* jen pohodlí */ }
+    },
+    prepPickToggleAll(on) {
+      // zaškrtávátko v záhlaví: všechny zobrazené řádky (po hledání jen nalezené), výběr z jiných složek zůstane
+      const found = new Set(this.prepPickFound);
+      const rest = this.prepPicker.sel.filter(x => !found.has(x));
+      this.prepPicker.sel = on ? rest.concat(this.prepPickFound) : rest;
     },
     // ---------------------------------------------------------------- Nové úlohy: seznam (2.16.0-dev.4)
     prepSetFilter(k) {
@@ -5642,6 +5723,11 @@ const HB_APP = createApp({
       if (!PREP_TABLE_RES.includes(r) || !PREP_TABLE_KINDS.includes(k)) return;
       const t = JSON.parse(JSON.stringify(this.prepTable));
       t[r][k] = String(v || 'manual');
+      this.setPrepSetting('prep_preset_table', t);
+    },
+    setPrepTableCodec(codec, grain) {
+      const t = JSON.parse(JSON.stringify(this.prepTable));
+      for (const r of PREP_TABLE_RES) for (const k of PREP_TABLE_KINDS) t[r][k] = prepCodecPreset(t[r][k], codec, grain);
       this.setPrepSetting('prep_preset_table', t);
     },
     // Pole s okamžitým uložením při opuštění (:value + @change – Nastavení → Nové úlohy, tituly disku, sloty grafiky):
@@ -10552,11 +10638,12 @@ HB_APP.mount('#app');
       st.raf = 0;
       if (!g.isConnected) { finish(); return; }
       let p;
+      const dt = Math.max(0, now - t0);      // čas snímku může být i starší než t0 (vytížený počítač) – tvar by měl zápornou výšku
       if (st.closing) {
-        p = Math.max(0, pStart * (1 - (now - t0) / T_CLOSE));
+        p = Math.max(0, pStart * (1 - dt / T_CLOSE));
         if (p <= 0) { finish(); return; }
       } else {
-        p = instant ? 1 : Math.min(1, (now - t0) / T_OPEN);
+        p = instant ? 1 : Math.min(1, dt / T_OPEN);
       }
       st.p = p;
       if (p !== lastP) { draw(p); lastP = p; }

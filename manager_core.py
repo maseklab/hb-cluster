@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.22"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.23"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -5322,7 +5322,7 @@ def _eta_base_rt(enc: str) -> float:
     if "x264" in e:
         return 4.0
     if "svt" in e:
-        return 1.2
+        return 3.7      # předvolba 3 = 1,0–1,7× rychlost x265 slow (měření na filmech autora, 12/2026; dřív 1.2 = trojnásobný odhad)
     return 6.0
 
 

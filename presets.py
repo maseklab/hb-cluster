@@ -4,8 +4,9 @@
 """
 Presety v záložce Nové úlohy. Tři druhy (klíč presetu = druh:název / číslo):
 
-  hbc:<název>  presety HB Clusteru – sada x265 autora (4K / 1080p / SD Analog / Digital a 4K Purist). Jsou v kódu,
-               nejdou přepsat ani smazat (jde z nich udělat vlastní). Popis bere web z locales (cs / en).
+  hbc:<název>  presety HB Clusteru – sada x265 autora (4K / 1080p / SD Analog / Digital a 4K Purist) a sada AV1
+               (od 2.16.0-dev.23). Jsou v kódu, nejdou přepsat ani smazat (jde z nich udělat vlastní). Popis bere web
+               z locales (cs / en).
   hb:<název>   vestavěné presety HandBrake. Manager je bere za běhu ze svého HandBrakeCLI (--preset-list,
                --preset-export) a ukládá do mezipaměti podle verze – do repozitáře se z HandBrake nic nekopíruje.
   user:<číslo> vlastní presety v databázi (tabulka presets): import z HandBrake nebo uložené z editoru.
@@ -85,6 +86,31 @@ _HBC_BASE = {
 }
 _ANALOG_X265 = "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1:qcomp=0.65"
 _PURIST_X265 = "no-sao=1:aq-mode=3:psy-rd=2.0:psy-rdoq=1.5:deblock=-1,-1:qcomp=0.65"
+_P1080 = {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "off"}
+_PSD = {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "auto"}
+# ------------------------------------------------------------------------------
+# Sada AV1 (2.16.0-dev.23, hodnoty odsouhlasil autor 16. 12. 2026): SVT-AV1 10 bit, předvolba 3, volby jako vestavěné AV1
+# presety HandBrake. CRF z měření na skutečných filmech (12/2026): malinko lepší kvalita než H.265
+# téže třídy a soubor o 10–22 % menší. SD neměřené – CRF o 2 nižší než 1080p jako u H.265.
+# Analog je dvakrát:
+#   „Analog“ – kodér zrno z obrazu odstraní a přehrávač ho podle popisu v souboru přidá zpátky (syntéza zrna, film-grain).
+#   Soubor je poloviční až třetinový, zrno ale není to původní a je o něco slabší. Síla podle měření: 4K 15 (od 20 výš
+#   dělá u King Konga v zrnu šikmé pruhy), 1080p 20; SD neměřené, opatrně 10.
+#   „Analog Original Grain“ – obraz i se zrnem. Časový filtr kodéru, který zrno vyhlazuje, je vypnutý (ladění vq): při
+#   stejné velikosti a kvalitě zůstalo u King Konga 86 % zrna místo 73 %.
+# ------------------------------------------------------------------------------
+_AV1_OPTS = "enable-variance-boost=1:enable-qm=1:ac-bias=1:tf-strength=1:qp-scale-compress-strength=1:sharpness=1:keyint=10s"
+AV1_FILM_GRAIN = {"4k": 15, "1080p": 20, "sd": 10}          # síla syntézy zrna (0–50)
+_AV1 = {"VideoEncoder": "svt_av1_10bit", "VideoPreset": "3", "VideoTune": "psnr", "VideoProfile": "main", "VideoMultiPass": False,
+        "VideoTurboMultiPass": False, "VideoOptionExtra": _AV1_OPTS}
+_AV1_KEEP = {**_AV1, "VideoTune": "vq", "VideoOptionExtra": "keyint=10s:enable-tf=0"}
+
+
+def _av1_grain(res):
+    """Syntéza zrna o síle podle rozlišení."""
+    return {**_AV1, "VideoOptionExtra": f"{_AV1_OPTS}:film-grain={AV1_FILM_GRAIN[res]}:film-grain-denoise=1:adaptive-film-grain=1"}
+
+
 # (název, klíč popisu v locales, změny proti základu)
 _HBC_DEFS = [
     ("4K Analog", "preset_desc_hbc_4k_analog", {"VideoQualitySlider": 19, "VideoOptionExtra": _ANALOG_X265}),
@@ -98,11 +124,22 @@ _HBC_DEFS = [
                                                   "PicturePAR": "auto"}),
     ("4K Purist", "preset_desc_hbc_4k_purist", {"VideoQualitySlider": 17, "VideoPreset": "slower",
                                                 "VideoOptionExtra": _PURIST_X265}),
+    ("AV1 4K Analog", "preset_desc_hbc_av1_analog", {**_av1_grain("4k"), "VideoQualitySlider": 21.5}),
+    ("AV1 4K Analog Original Grain", "preset_desc_hbc_av1_analog_grain", {**_AV1_KEEP, "VideoQualitySlider": 17}),
+    ("AV1 4K Digital", "preset_desc_hbc_av1_digital", {**_AV1, "VideoQualitySlider": 25}),
+    ("AV1 1080p Analog", "preset_desc_hbc_av1_analog", {**_av1_grain("1080p"), **_P1080, "VideoQualitySlider": 15}),
+    ("AV1 1080p Analog Original Grain", "preset_desc_hbc_av1_analog_grain", {**_AV1_KEEP, **_P1080, "VideoQualitySlider": 14}),
+    ("AV1 1080p Digital", "preset_desc_hbc_av1_digital", {**_AV1, **_P1080, "VideoQualitySlider": 18.5}),
+    ("AV1 SD Analog", "preset_desc_hbc_av1_analog", {**_av1_grain("sd"), **_PSD, "VideoQualitySlider": 13}),
+    ("AV1 SD Analog Original Grain", "preset_desc_hbc_av1_analog_grain", {**_AV1_KEEP, **_PSD, "VideoQualitySlider": 12}),
+    ("AV1 SD Digital", "preset_desc_hbc_av1_digital", {**_AV1, **_PSD, "VideoQualitySlider": 16.5}),
 ]
 # Generace presetů HB Clusteru – zapisuje se do výsledného MKV (tag ENCODING_PRESET_VER). Při změně parametrů
 # presetu zvýšit o 1 (t43 hlídá otisk parametrů každé generace).
 HBC_GEN = {"4K Analog": 1, "4K Digital": 1, "1080p Analog": 1, "1080p Digital": 1, "SD Analog": 1, "SD Digital": 1,
-           "4K Purist": 1}
+           "4K Purist": 1, "AV1 4K Analog": 1, "AV1 4K Analog Original Grain": 1, "AV1 4K Digital": 1, "AV1 1080p Analog": 1,
+           "AV1 1080p Analog Original Grain": 1, "AV1 1080p Digital": 1, "AV1 SD Analog": 1, "AV1 SD Analog Original Grain": 1,
+           "AV1 SD Digital": 1}
 # Popisy pro export a pro případ, že web locales nemá (česky / anglicky)
 HBC_DESC = {
     "preset_desc_hbc_4k_analog": (
@@ -133,6 +170,24 @@ HBC_DESC = {
     "preset_desc_hbc_4k_purist": (
         "Nekompromisní srdcovky. Nejvyšší kvalita pro nejoblíbenější filmy – větší soubor a mnohem delší převod.",
         "Uncompromising favourites. Top quality for your most beloved films – bigger files and much longer encodes."),
+    "preset_desc_hbc_av1_analog": (
+        "Filmy natočené na film, zrno přidá přehrávač: kodér ho z obrazu odstraní, uloží si jeho popis a při "
+        "přehrávání se přidá zpátky. Soubor bývá poloviční až třetinový proti H.265; zrno vypadá podobně, není ale "
+        "původní a bývá o něco slabší. Přehrávač nebo televize musí AV1 umět.",
+        "Films shot on film, the player adds the grain: the encoder removes it, stores its description and it is "
+        "added back during playback. Files are usually half to a third of the H.265 size; the grain looks alike, but "
+        "is not the original one and tends to be a bit weaker. The player or TV must support AV1."),
+    "preset_desc_hbc_av1_analog_grain": (
+        "Filmy natočené na film s původním zrnem: převádí se s obrazem, je to tedy skutečné zrno z filmu, jen "
+        "kompresí trochu zjemní. Soubor je o 10 až 20 % menší než H.265. Přehrávač nebo televize musí AV1 umět.",
+        "Films shot on film with the original grain: it is encoded with the picture, so it is the real grain from "
+        "the film, only slightly softened by the compression. Files are 10 to 20 % smaller than H.265. The player or "
+        "TV must support AV1."),
+    "preset_desc_hbc_av1_digital": (
+        "Filmy natočené digitálně a animované. Malinko lepší obraz než H.265 a soubor asi o pětinu menší. "
+        "Přehrávač nebo televize musí AV1 umět.",
+        "Films shot digitally and animated films. Slightly better picture than H.265 and files about a fifth "
+        "smaller. The player or TV must support AV1."),
 }
 
 
@@ -143,7 +198,7 @@ def hbc_presets() -> list:
         p.update(copy.deepcopy(chg))
         p["PresetName"] = name
         out.append({"key": "hbc:" + name, "name": name, "folder": HBC_FOLDER, "kind": "hbc", "desc_key": dkey,
-                    "data": p, "set": "x265", "gen": HBC_GEN.get(name, 1)})
+                    "data": p, "set": "av1" if p["VideoEncoder"].startswith("svt_av1") else "x265", "gen": HBC_GEN.get(name, 1)})
     return out
 
 

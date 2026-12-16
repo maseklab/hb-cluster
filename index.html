@@ -3602,6 +3602,27 @@ Core UI Architecture:
                     <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ prepTableResetArmed ? t('set_ptab_reset_confirm') : t('set_ptab_reset') }}</span>
                   </button>
                 </div>
+                <!-- H.265 / AV1 pro celou tabulku (2.16.0-dev.23): mění jen políčka s presety HB Clusteru; u AV1 navíc, odkud je zrno -->
+                <div class="grid gap-x-8 gap-y-3 sm:grid-cols-2" data-set-codec>
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span class="text-xs font-bold text-slate-300 whitespace-nowrap">{{ t('set_codec_lbl') }}</span>
+                      <div class="hb-seg" role="group" :aria-label="t('set_codec_lbl')">
+                        <button v-for="c in ['h265', 'av1']" :key="'cod' + c" type="button" :aria-pressed="prepTableCodec === c" :class="prepTableCodec === c ? 'is-on' : ''" @click="setPrepTableCodec(c)" :data-set-codec-btn="c">{{ t('set_codec_' + c) }}</button>
+                      </div>
+                    </div>
+                    <hb-help k="set_codec_desc" class="text-[11px] mt-1"></hb-help>
+                  </div>
+                  <div v-if="prepTableCodec === 'av1'" class="min-w-0" data-set-grain>
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span class="text-xs font-bold text-slate-300 whitespace-nowrap">{{ t('set_grain_lbl') }}</span>
+                      <div class="hb-seg" role="group" :aria-label="t('set_grain_lbl')">
+                        <button v-for="g in ['player', 'original']" :key="'gr' + g" type="button" :aria-pressed="prepTableGrain === g" :class="prepTableGrain === g ? 'is-on' : ''" @click="setPrepTableCodec('av1', g)" :data-set-grain-btn="g">{{ t('set_grain_' + g) }}</button>
+                      </div>
+                    </div>
+                    <hb-help k="set_grain_desc" class="text-[11px] mt-1"></hb-help>
+                  </div>
+                </div>
                 <div class="hb-ptab" role="table" :aria-label="t('set_ptab_title')">
                   <div class="hb-ptab-row hb-ptab-head" role="row">
                     <div role="columnheader"></div>
@@ -7472,7 +7493,8 @@ Core UI Architecture:
   </div>
 
   <!-- VÝBĚR ZDROJŮ (2.16.0-dev.4): větší okno, sloupce Obsah / Stav / Velikost / Změněno,
-       cesta jako navigace (Zpět + klikací části), hledání a řazení, vybrané položky dole -->
+       cesta jako navigace (Zpět + klikací části), hledání, řazení kliknutím na záhlaví (dev.23, na mobilu výběrem),
+       vybrané položky dole -->
   <div v-if="prepPicker.open" v-cloak role="dialog" aria-modal="true" @click.self="prepPicker.open = false" class="hb-modal-ov z-[60] items-stretch md:items-center p-0 md:p-4">
     <div class="hb-card w-full md:max-w-6xl h-full md:h-[90vh] md:max-h-[60rem] flex flex-col p-3 md:p-4 gap-2.5 text-xs border-sky-500/80 shadow-2xl rounded-none md:rounded-xl" data-prep-picker>
       <div class="flex items-center justify-between gap-2">
@@ -7480,7 +7502,7 @@ Core UI Architecture:
         <button type="button" @click="prepPicker.open = false" :aria-label="t('aria_close_modal')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-s hb-btn-ico shrink-0"><span class="ico-box" v-html="ico('x', 'w-4 h-4')"></span></button>
       </div>
 
-      <!-- navigace: Zpět + cesta jako tlačítka | hledání | řazení -->
+      <!-- navigace: Zpět + cesta jako tlačítka | hledání | na mobilu řazení (na počítači záhlaví sloupců) -->
       <div class="flex flex-col md:flex-row md:items-center gap-2">
         <div class="flex items-center gap-1.5 min-w-0 flex-1">
           <button type="button" @click="prepBrowse(prepPicker.parent)" :disabled="prepPicker.parent === null || prepPicker.parent === undefined"
@@ -7504,25 +7526,37 @@ Core UI Architecture:
             <span class="ico-box absolute left-2 top-1/2 -translate-y-1/2 text-slate-500" v-html="ico('search', 'w-3.5 h-3.5')"></span>
             <input type="search" name="prep_picker_q" v-model="prepPicker.q" :placeholder="t('prep_picker_search')" :aria-label="t('prep_picker_search')" class="hb-field w-full pl-7">
           </div>
-          <select name="prep_picker_sort" :value="prepPicker.sort" @change="prepPickSetSort($event.target.value)" :aria-label="t('prep_picker_sort')" class="hb-field font-bold">
-            <option value="new">{{ t('prep_picker_sort_new') }}</option>
-            <option value="name">{{ t('prep_picker_sort_name') }}</option>
-            <option value="size">{{ t('prep_picker_sort_size') }}</option>
-          </select>
+          <div class="flex md:hidden items-center gap-2 shrink-0">
+            <select name="prep_picker_sort" :value="prepPicker.sort" @change="prepPickSetSort($event.target.value)" :aria-label="t('prep_picker_sort')" class="hb-field font-bold">
+              <option v-for="c in prepPickCols" :key="'po' + c.k" :value="c.k">{{ c.label }}</option>
+            </select>
+            <button type="button" @click="prepPickSortBy(prepPicker.sort)" :aria-label="t(prepPicker.dir === 'asc' ? 'prep_sort_asc' : 'prep_sort_desc')" class="hb-btn-sq text-sky-300" data-prep-pick-dir>
+              <span class="ico-box" v-html="ico(prepPicker.dir === 'asc' ? 'chevron-up' : 'chevron-down', 'w-4 h-4')"></span>
+            </button>
+          </div>
         </div>
       </div>
 
       <!-- seznam: na počítači sloupce, na mobilu název nahoře a pod ním obsah, stav a velikost -->
       <div class="bg-slate-950 border border-slate-800 rounded-xl flex-1 min-h-0 overflow-y-auto">
-        <div class="hidden md:grid grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_13rem_10rem_5rem_6.5rem_4.5rem] gap-x-2 items-center px-2.5 py-2 border-b border-slate-800 text-[10px] uppercase tracking-wider font-bold text-slate-500 sticky top-0 bg-slate-950 z-10">
-          <span></span><span></span><span>{{ t('prep_picker_col_name') }}</span><span>{{ t('prep_picker_col_content') }}</span><span>{{ t('prep_picker_col_state') }}</span>
-          <span class="text-right">{{ t('prep_th_size') }}</span><span class="text-right">{{ t('prep_picker_col_changed') }}</span><span></span>
+        <div class="hidden md:grid grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_13rem_10rem_6rem_6.5rem_4.5rem] gap-x-2 items-center px-2.5 py-2 border-b border-slate-800 text-[10px] uppercase tracking-wider font-bold text-slate-500 sticky top-0 bg-slate-950 z-10">
+          <input type="checkbox" :checked="prepPickAllOn" :disabled="!prepPickFound.length" @change="prepPickToggleAll($event.target.checked)" :title="t('prep_picker_sel_all')" :aria-label="t('prep_picker_sel_all')" class="accent-sky-500 cursor-pointer disabled:cursor-not-allowed" data-prep-pick-all>
+          <span></span>
+          <span v-for="c in prepPickCols" :key="'pt' + c.k" :class="c.right ? 'text-right' : ''">
+            <button type="button" @click="prepPickSortBy(c.k)" :class="prepPicker.sort === c.k ? 'is-on' : ''" class="hb-th-sort" :title="t('prep_picker_sort_tip')" :aria-label="c.label + (prepPicker.sort === c.k ? ' – ' + t(prepPicker.dir === 'asc' ? 'prep_sort_dir_asc' : 'prep_sort_dir_desc') : '')" :data-prep-pick-th="c.k">
+              <span>{{ c.label }}</span><span class="hb-sort-ico ico-box" v-html="ico(prepPicker.sort === c.k && prepPicker.dir === 'asc' ? 'chevron-up' : 'chevron-down', 'w-3 h-3')"></span>
+            </button>
+          </span>
+          <span></span>
         </div>
+        <label v-if="prepPickFound.length" class="md:hidden flex items-center gap-2 px-2.5 py-2 border-b border-slate-800 text-[11px] font-bold text-slate-300 sticky top-0 bg-slate-950 z-10">
+          <input type="checkbox" :checked="prepPickAllOn" @change="prepPickToggleAll($event.target.checked)" class="accent-sky-500 cursor-pointer" data-prep-pick-all-m> {{ t('prep_picker_sel_all') }}
+        </label>
         <div v-if="prepPicker.loading && !prepPicker.dirs.length && !prepPicker.files.length" class="text-slate-500 italic py-6 text-center">{{ t('prep_loading') }}</div>
         <div v-for="r in prepPickerRows" :key="'pk' + r.src.rel" :data-prep-dir="r.isDir ? r.src.rel : null" :data-prep-file="r.isDir ? null : r.src.rel"
              @click="prepPickRowClick(r)" @dblclick="r.isDir && !r.src.kind && r.kindRow !== 'sample' && prepBrowse(r.src.rel)"
              :class="[r.kindRow === 'sample' ? 'opacity-45 cursor-default' : 'cursor-pointer hover:bg-slate-800/70', prepPicker.sel.includes(r.src.rel) ? 'bg-sky-950/50' : '']"
-             class="grid grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_auto] md:grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_13rem_10rem_5rem_6.5rem_4.5rem] gap-x-2 gap-y-1 items-center px-2.5 py-2 border-b border-slate-900">
+             class="grid grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_auto] md:grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_13rem_10rem_6rem_6.5rem_4.5rem] gap-x-2 gap-y-1 items-center px-2.5 py-2 border-b border-slate-900">
           <input type="checkbox" :value="r.src.rel" v-model="prepPicker.sel" @click.stop :disabled="r.kindRow === 'sample'" :aria-label="r.src.name" class="accent-sky-500 cursor-pointer disabled:cursor-not-allowed">
           <span class="ico-box" :class="r.kindRow === 'folder' ? 'text-amber-300' : (r.kindRow === 'disc' ? 'text-violet-300' : (r.kindRow === 'sample' ? 'text-slate-500' : 'text-sky-300'))"
                 v-html="ico(r.kindRow === 'folder' ? 'folder' : (r.kindRow === 'disc' ? 'disc' : 'film'), 'w-4 h-4')"></span>
@@ -7566,7 +7600,7 @@ Core UI Architecture:
       <div v-if="prepPicker.error" class="text-rose-300 font-bold">{{ prepPicker.error }}</div>
 
       <!-- vybrané (i z jiných složek) -->
-      <div v-if="prepPicker.sel.length" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/60 rounded-lg px-2.5 py-1.5" data-prep-tray>
+      <div v-if="prepPicker.sel.length" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/60 rounded-lg px-2.5 py-1.5 shrink-0 max-h-[4.75rem] overflow-y-auto" data-prep-tray>
         <span class="font-bold text-sky-200 mr-1">{{ t('prep_picker_selected', prepPicker.sel.length) }}</span>
         <span v-for="s in prepPicker.sel" :key="'sel' + s" class="bg-slate-900 border border-slate-700 text-slate-200 rounded px-1.5 py-0.5 flex items-center gap-1 max-w-[18rem]">
           <span class="truncate" :title="s">{{ prepSelName(s) }}</span>
@@ -7577,7 +7611,8 @@ Core UI Architecture:
       <div class="flex flex-col-reverse md:flex-row md:items-center justify-between gap-2 pt-2 border-t border-slate-800">
         <label class="flex items-center gap-2 text-slate-300 cursor-pointer w-fit" :title="t('prep_picker_recursive_tip')"><input type="checkbox" v-model="prepPicker.recursive" class="accent-sky-500"> {{ t('prep_picker_recursive') }}</label>
         <div class="flex flex-wrap items-center justify-end gap-2">
-          <button type="button" :disabled="prepPicker.adding || prepPicker.loading" @click="prepAddPaths([prepPicker.rel])" class="hb-btn hb-btn-sec">{{ t('prep_picker_add_all', prepPickAllCount) }}</button>
+          <button v-if="prepPicker.q.trim()" type="button" :disabled="prepPicker.adding || prepPicker.loading || !prepPickFound.length" @click="prepAddPaths(prepPickFound)" class="hb-btn hb-btn-sec" data-prep-pick-found>{{ t('prep_picker_add_found', prepPickAllCount) }}</button>
+          <button v-else type="button" :disabled="prepPicker.adding || prepPicker.loading" @click="prepAddPaths([prepPicker.rel])" class="hb-btn hb-btn-sec" data-prep-pick-folder>{{ t('prep_picker_add_all', prepPickAllCount) }}</button>
           <button type="button" @click="prepPicker.open = false" class="hb-btn hb-btn-sec">{{ t('dup_cancel_btn') }}</button>
           <button type="button" :disabled="!prepPicker.sel.length || prepPicker.adding" @click="prepAddPaths(prepPicker.sel)" class="hb-btn hb-btn-pri">{{ t('prep_picker_add_sel', prepPicker.sel.length) }}</button>
         </div>

@@ -27,6 +27,27 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 
 Vše se nastavuje v **Nastavení → Zpracování videa**.
 
+## H.265, nebo AV1
+
+Presety HB Clusteru jsou v obou kodecích. *Nastavení → Příprava → Který preset kdy → Kodek* přepne celou tabulku najednou; do každého políčka jde dál dát jakýkoli jiný preset a u každé úlohy ho jde změnit.
+
+| | Presety H.265 | Presety AV1 |
+|---|---|---|
+| Kodér | x265 10 bitů, *slow* | SVT-AV1 10 bitů, předvolba 3 |
+| Obraz v kvalitě presetu | základ | malinko lepší |
+| Velikost souboru | základ | asi o pětinu menší; u filmů natočených na film podle zrna (níže) |
+| Doba převodu | základ | zhruba stejná, často kratší |
+| Přehrávání | prakticky každá televize a přehrávač | jen novější zařízení – pro ostatní musí film převádět mediální server |
+
+Čísla jsou z měření krátkých scén skutečných filmů (VMAF NEG, XPSNR a SSIMULACRA2); u konkrétního filmu se výsledek může hodně lišit oběma směry.
+
+**Filmové zrno – dva presety Analog.** Zrno je náhodné, proto zabírá u filmů natočených na film většinu místa. AV1 umí dvě cesty:
+
+- ***AV1 … Analog*** (doporučeno): kodér zrno z obrazu odstraní, uloží jen jeho popis a přehrávač ho při přehrávání přidá zpátky (*film grain synthesis*). Soubor bývá poloviční až třetinový proti H.265. Zrno vypadá podobně, není to ale to původní a u 4K filmů s hrubým zrnem je o něco slabší; přehrávač, který popis přeskočí, ukáže obraz vyhlazený.
+- ***AV1 … Analog Original Grain***: zrno se převádí s obrazem, je to tedy skutečné zrno z filmu, jen kompresí trochu zjemní. Soubor je o 10 až 20 % menší než H.265.
+
+Kdo chce zrno co nejvěrnější, ať zůstane u presetů H.265 – drží ho ze všech tří nejlépe.
+
 ## Převod na grafické kartě (beta)
 
 V clusteru běží i úlohy připravené v HandBrake s kodérem grafické karty – **NVIDIA NVENC**, **Intel Quick Sync (QSV)** nebo **AMD (VCE / VCN)**. Kodéry grafiky jsou mnohonásobně rychlejší než x265 na procesoru, ale při stejné velikosti souboru mají obvykle horší obraz; hodí se spíš na rychlé nebo kompatibilní převody než do archivu.

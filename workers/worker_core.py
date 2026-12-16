@@ -3040,6 +3040,9 @@ def estimate_output_bytes(job_node: dict, stream_bytes: int, dur_s: float = 0.0)
             rf = float(jn.get("Quality") if jn.get("Quality") is not None else 20.0)
         except (TypeError, ValueError):
             rf = 20.0
+        ve = jn.get("VideoEncoder")
+        if "av1" in str(ve.get("ShortName") if isinstance(ve, dict) else ve or "").lower():
+            rf -= 5.0             # CRF AV1 má jinou stupnici (4K: CRF 25 je proti RF 20 u x265 menší jen o pětinu) – raději víc místa
         est = int(sb * max(0.1, min(0.6, 0.6 * (2.0 ** ((18.0 - rf) / 6.0)))))
     if sb > 0 and est > 0:
         est = min(est, int(sb * 0.6))
