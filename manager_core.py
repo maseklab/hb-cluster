@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.27"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.28"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1820,7 +1820,8 @@ LEAVE_REASONS = ("quit", "shutdown", "logoff", "sleep", "stop", "uninstall")
 LEAVE_LATE_S = 15.0
 ERR_WORKER_LEFT = "ERR_WORKER_LEFT"            # úloha vrácená po odhlášení workeru; error_detail = "důvod|worker"
 ERR_PAUSED_WORKER_GONE = "ERR_PAUSED_GONE"     # pozastavená úloha, jejíž worker zmizel bez odhlášení; error_detail = worker
-JOB_INFO_CODES = (ERR_WORKER_LEFT, ERR_PAUSED_WORKER_GONE)     # vrácení do fronty, které není chyba převodu
+ERR_NO_DV = "ERR_NO_DV"                        # film s Dolby Vision dostal worker, který ho neumí; error_detail = "profil|lib|worker"
+JOB_INFO_CODES = (ERR_WORKER_LEFT, ERR_PAUSED_WORKER_GONE, ERR_NO_DV)     # vrácení do fronty, které není chyba převodu
 worker_left = {}                               # worker → {"ts": čas, "reason": důvod}
 left_jobs = OrderedDict()                      # id úlohy → {"worker", "ts", "paused"} (do dalšího převzetí úlohy)
 worker_left_lock = threading.Lock()
@@ -3303,10 +3304,38 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
             continue
         if job_needs_premux_worker(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
             continue
-        if job_avoids_worker(job, w_name, now) == 2:
+        if job_avoids_worker(job, w_name, now) == 2 or (worker_no_dv(w_name) and job_wants_dv(job)):
             continue
         out.append(w_name)
     return out
+
+
+# DOLBY VISION (2.16.0-dev.28): HandBrakeCLI pro Linux ze sady nástrojů je bez knihovny libdovi a Dolby Vision ve výsledku
+# mlčky vynechá – u zdroje bez základu HDR10 (profil 5) pak film se špatnými barvami. Worker to pozná hned na začátku
+# převodu, úlohu vrátí a Manager si zapamatuje MD5 toho HandBrakeCLI: filmy s Dolby Vision pak workery se stejným
+# souborem nedostanou (nová sada = jiné MD5 = zkusí se znovu). Po restartu Manageru se to zjistí znovu první úlohou.
+no_dv_hb_md5 = set()
+no_dv_lock = threading.Lock()
+
+
+def _worker_hb_md5(w_name: str) -> str:
+    d = (worker_telemetry.get(w_name) or {}).get("diag")
+    return str(d.get("hb_md5") or "").lower() if isinstance(d, dict) else ""
+
+
+def note_worker_no_dv(w_name: str):
+    with no_dv_lock:
+        no_dv_hb_md5.add(_worker_hb_md5(w_name) or f"worker:{w_name}")
+
+
+def worker_no_dv(w_name: str) -> bool:
+    """Neumí HandBrakeCLI tohoto workeru zachovat Dolby Vision (už se to ukázalo)?"""
+    return bool(no_dv_hb_md5) and ((_worker_hb_md5(w_name) or f"worker:{w_name}") in no_dv_hb_md5)
+
+
+def job_wants_dv(job) -> bool:
+    """Má film Dolby Vision, které má zůstat? Podle skenu zdroje (plán úlohy), nebo to zjistil worker."""
+    return getattr(job, "error_code", None) == ERR_NO_DV or '"dv":' in str(getattr(job, "hbc_plan", None) or "")
 
 
 worker_gpu_seen = {}   # worker → poslední ověřené kodéry grafiky (jen kvůli záznamu změny do logu)

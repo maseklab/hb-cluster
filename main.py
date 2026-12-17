@@ -3476,6 +3476,8 @@ def _get_next_job_locked(
                     return False
                 return a == 2 or bool(mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t))
             wait_list = [j for j in wait_list if not _skip_failed_here(j)]
+            if mc.worker_no_dv(worker_name):               # 2.16.0-dev.28: bez Dolby Vision film nepřevádět
+                wait_list = [j for j in wait_list if not mc.job_wants_dv(j)]
 
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
@@ -4317,6 +4319,21 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                     job.error_code = "ERR_SOURCE_MISSING"
                     mc.job_heartbeats.pop(job.id, None)
                     mc.job_assigned_time.pop(job.id, None)
+            elif data and data.error_code == mc.ERR_NO_DV:
+                # HandBrake na workeru by vynechal Dolby Vision (2.16.0-dev.28): „lib“ = jiný worker ho umět může, úloha
+                # na něj počká a pokus se nepočítá; „enc“ = neumí ho kodér úlohy a barvy by byly špatné všude
+                prof, why = (str(data.error_detail or "").split("|") + ["", ""])[:2]
+                if why == "enc":
+                    job.status = "ERROR"
+                    mc.job_heartbeats.pop(job.id, None)
+                    mc.job_assigned_time.pop(job.id, None)
+                else:
+                    mc.note_worker_no_dv(w_name or "")
+                    mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
+                job.error_code = mc.ERR_NO_DV
+                job.error_detail = f"{prof}|{why}|{w_name or ''}"
+                mc.append_manager_log(mc.T("api_job_no_dv_enc" if why == "enc" else "api_job_no_dv", job_id, job.original_filename, w_name or "?", prof))
+                return {"success": True}
             elif data and data.error_code == "ERR_HELD_OUTPUT_LOST":
                 mc.mark_held_disk_job_lost(db, job, w_name or "")
                 return {"success": True}
@@ -4628,6 +4645,7 @@ def api_v2_get_state(request: Request):
                 "max_slots": int(pol.max_slots if pol else def_ms),
                 "capability": cap_v,
                 "allow_4k": a4k_v,
+                "no_dv": mc.worker_no_dv(w_name),
                 "staging_mode": (getattr(pol, "staging_mode", mc.AppState.default_staging_mode) if pol else mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
                 "power_mode": (getattr(pol, "power_mode", mc.AppState.default_power_mode) if pol else mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
                 "custom_cores": mc.parse_custom_cores_list(getattr(pol, "custom_cores", "")) if pol else [],

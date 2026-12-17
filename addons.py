@@ -25,6 +25,7 @@ Jen čisté funkce nad daty úlohy; Nastavení čte z manager_core.AppState."""
 import json
 
 import manager_core as mc
+import hb_encoders as hbe  # po manager_core – ten přidá složku workers do cesty
 import prep_rules as pr
 
 KEYS = ("lpcm", "dts", "forced", "clean")
@@ -270,6 +271,7 @@ def static_devs(payload) -> list:
 
 # ------------------------------------------------------------------------------ plán výsledku (2.16.0-dev.18, N9)
 PLAN_FORMAT = 1
+DV_ENCODERS = ("x265_10bit", "svt_av1_10bit", "vt_h265_10bit")     # stejné jako HB_DV_ENCODERS workeru
 
 
 def plan_of(payload) -> str:
@@ -293,6 +295,10 @@ def plan_of(payload) -> str:
         n = 0
     if n > 0:
         d["title"] = n
+    # Dolby Vision ve zdroji (sken HandBrake, i fronta z HandBrake GUI) a kodér, který ho umí zapsat (2.16.0-dev.28)
+    if (sti.get("ColorInformation") if isinstance(sti.get("ColorInformation"), dict) else {}).get("DBV") \
+            and str(hbe.canonical_encoder_id(t.get("VideoEncoder")) or "") in DV_ENCODERS:
+        d["dv"] = 1
     pl = str(sti.get("Playlist") or "").strip().lower()
     if pl:
         d["pl"] = pl[:24]
@@ -302,7 +308,7 @@ def plan_of(payload) -> str:
 def plan_view(raw) -> dict:
     """Uložený plán pro web ({} = není)."""
     d = _store(raw)
-    return {k: d[k] for k in ("audio", "subs", "title", "pl") if k in d} if int(d.get("f") or 0) == PLAN_FORMAT else {}
+    return {k: d[k] for k in ("audio", "subs", "title", "pl", "dv") if k in d} if int(d.get("f") or 0) == PLAN_FORMAT else {}
 
 
 def lpcm_kept(lpcm_muxed, devs_raw) -> int:

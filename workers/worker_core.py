@@ -8236,7 +8236,45 @@ def resolve_ass_srt_mode(job_data: dict):
     return "keep_both" if str(job_data.get("ass_srt_mode") or "").strip().lower() == "keep_both" else True
 
 
-def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_path: str, do_clean: bool = True, convert_ass: bool = False):
+def _pgs_signatures(ffmpeg_path: str, file_path: str, s_idxs) -> dict:
+    """Otisk obrázkových titulků PGS bez čísel, která na obraz nemají vliv: pořadí obrázku (composition_number) a verze palety
+    a objektu. Titulky vytažené z plných si nechají čísla z celého filmu, samostatná stopa má vlastní – bajt po bajtu se proto
+    lišily, i když jde o tytéž obrázky ve stejných časech (2.16.0-dev.28). → {pořadí titulkové stopy: otisk}, {} při chybě."""
+    tmp_d = tempfile.mkdtemp(prefix="hbw_pgs_")
+    try:
+        cmd = [ffmpeg_path, "-v", "error", "-y", "-i", file_path]
+        for i in s_idxs:
+            cmd += ["-map", f"0:s:{i}", "-c", "copy", "-f", "sup", os.path.join(tmp_d, f"{i}.sup")]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=SubprocFlags())
+        if res.returncode != 0:
+            return {}
+        out = {}
+        for i in s_idxs:
+            with open(os.path.join(tmp_d, f"{i}.sup"), "rb") as f:
+                d = f.read()
+            h, o = hashlib.md5(), 0
+            while o + 13 <= len(d) and d[o:o + 2] == b"PG":            # PG, PTS (4), DTS (4), druh (1), délka (2)
+                kind, ln = d[o + 10], int.from_bytes(d[o + 11:o + 13], "big")
+                seg = bytearray(d[o + 13:o + 13 + ln])
+                for a, b in {0x16: ((5, 7),), 0x14: ((1, 2),), 0x15: ((2, 3),)}.get(kind, ()):
+                    seg[a:b] = bytes(len(seg[a:b]))
+                h.update(d[o + 2:o + 6] + bytes((kind,)) + len(seg).to_bytes(2, "big") + seg)
+                o += 13 + ln
+            if not d or o != len(d):
+                return {}
+            out[i] = h.hexdigest()
+        return out
+    except Exception:
+        return {}
+    finally:
+        shutil.rmtree(tmp_d, ignore_errors=True)
+
+
+def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_path: str, do_clean: bool = True, convert_ass: bool = False,
+                                    kinds: list = None):
+    """Prázdné a duplicitní titulky hotového souboru. kinds = druh každé stopy z mark_forced_subtitles: přidaná kopie jen
+    s vynucenými titulky („copy“) zmizí i tehdy, když má zdroj vynucené obrázkové titulky téhož jazyka ve stejných časech
+    jako samostatnou stopu, třeba jinak uložené (2.16.0-dev.28)."""
     p_cmd = [
         ffprobe_path, "-v", "error", "-select_streams", "s",
         "-show_entries", "stream=index,codec_name:stream_disposition=default,forced:stream_tags=language,title,NUMBER_OF_BYTES,NUMBER_OF_BYTES-eng,NUMBER_OF_FRAMES",
@@ -8332,6 +8370,7 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
             is_bmp = any(k in codec for k in ("pgs", "dvd", "vobsub"))
             is_emp = (tot_b == 0 or len(p_lines) == 0 or (is_bmp and tot_b < 64)) if do_clean else False
 
+        pics = [(int(x[1]), int(x[3])) for x in (ln_.split(",") for ln_ in p_lines) if x[1].lstrip("-").isdigit()]
         if do_clean and not is_emp and s_idx not in scan_failed_subs and codec in ("srt", "ass", "ssa", "subrip", "text"):
             if is_text_sub_empty(ffmpeg_path, file_path, s_idx):
                 is_emp = True
@@ -8342,6 +8381,7 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
             "s_idx": s_idx, "codec": codec, "lang": lang, "title": title,
             "is_forced": is_f, "total_bytes": tot_b, "content_sig": c_sig, "is_empty": is_emp,
             "disp_default": bool(disp.get("default")), "disp_forced": bool(disp.get("forced")),
+            "pics": [] if s_idx in scan_failed_subs else pics,          # (čas v ms, velikost) každého paketu
         })
 
     to_rem = set()
@@ -8349,6 +8389,30 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
         for m in m_list:
             if m["is_empty"]:
                 to_rem.add(m["s_idx"])
+
+        # stejný jazyk, časy i velikosti všech obrázků, ale jiný otisk → porovnat bez čísel, která na obraz nemají vliv
+        like = {}
+        for m in m_list:
+            if m["s_idx"] not in to_rem and "pgs" in m["codec"] and m["pics"]:
+                like.setdefault((m["lang"], tuple(m["pics"])), []).append(m)
+        like = [g for g in like.values() if len({m["content_sig"] for m in g}) > 1]
+        if like:
+            sigs = _pgs_signatures(ffmpeg_path, file_path, [m["s_idx"] for g in like for m in g])
+            for g in like:
+                for m in g:
+                    m["content_sig"] = sigs.get(m["s_idx"], m["content_sig"])
+
+        kd = kinds if kinds and len(kinds) == len(m_list) else [""] * len(m_list)
+        shown = lambda m: [t for t, sz in m["pics"] if sz >= 64]        # 64 B = jen vymazání obrázku  # noqa: E731
+        is_bm = lambda m: any(k in m["codec"] for k in ("pgs", "dvd", "vobsub"))  # noqa: E731
+        for m in m_list:
+            if kd[m["s_idx"]] != "copy" or m["s_idx"] in to_rem or not is_bm(m) or not shown(m):
+                continue
+            for x in m_list:
+                if x["s_idx"] not in to_rem and kd[x["s_idx"]] in ("src", "only") and x["lang"] == m["lang"] and is_bm(x) \
+                        and all(any(abs(a - b) <= 100 for b in shown(x)) for a in shown(m)):
+                    to_rem.add(m["s_idx"])
+                    break
 
         max_b_lang = {}
         for m in m_list:
@@ -8366,7 +8430,7 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
                 continue
             is_sm_f = (max_b_lang.get(lg, 0) > grp[0]["total_bytes"] * 1.5)
             cands = [x for x in grp if x["is_forced"]] if is_sm_f else [x for x in grp if not x["is_forced"]]
-            keeper = cands[0] if cands else grp[0]
+            keeper = next((x for x in cands if kd[x["s_idx"]] != "copy"), cands[0]) if cands else grp[0]
             for x in grp:
                 if x["s_idx"] != keeper["s_idx"]:
                     to_rem.add(x["s_idx"])
@@ -9811,6 +9875,19 @@ class OutputCheckFailure(RuntimeError):
     """Hotový výstup neprošel kontrolou stop / délky (2.14) – není to chyba kodéru, Manager úlohu zkusí jinde."""
 
 
+class DolbyVisionLost(RuntimeError):
+    """HandBrake by ze zdroje s Dolby Vision udělal film bez něj (2.16.0-dev.28). why: "lib" = HandBrakeCLI na tomto workeru
+    Dolby Vision neumí (úlohu převede jiný), "enc" = neumí to kodér úlohy a zdroj nemá základ HDR10 (špatné barvy všude)."""
+
+    def __init__(self, profile: str, why: str):
+        super().__init__(f"{profile}|{why}")
+        self.profile, self.why = profile, why
+
+
+def job_error_code(exc) -> str:
+    return "ERR_NO_DV" if isinstance(exc, DolbyVisionLost) else "ERR_HB_FAILED"
+
+
 def job_error_phase(exc) -> str:
     """Fáze, ve které úloha selhala, pro hlášení Manageru (pole error_phase): encode / audit / other."""
     if isinstance(exc, HandBrakeFailure):
@@ -9836,6 +9913,9 @@ _HB_ERR_PREFIX_RE = re.compile(r"^ERROR:\s*")
 _HB_PROGRESS_RE = re.compile(r"Encoding: task \d+ of \d+, (\d+(?:\.\d+)?) %")
 _HB_ZERO_FRAMES_RE = re.compile(r"decoder done: 0 frames|sync: got 0 frames")
 _HB_WORK_RESULT_RE = re.compile(r"work result = (\d+)")
+_HB_DV_RE = re.compile(r"(scan: |\+ )dolby vision configuration record: .*?profile: (\d+).*?compatibility id: (\d+)")
+_HB_LAST_TASK_RE = re.compile(r"Encoding: task (\d+) of \1, (\d+\.\d+) %")
+HB_DV_ENCODERS = ("x265_10bit", "svt_av1_10bit", "vt_h265_10bit")    # jen tyhle kodéry HandBrake Dolby Vision zapíšou
 _HB_HWDEV_ERR_RE = re.compile(r"hwdevice|hwaccel|No VA display|MFX|qsv|nvdec|cuvid", re.I)
 
 # Pád HandBrake (2.15.0-dev.16): na Windows vrátí proces kód výjimky (NTSTATUS; Python ho hlásí jako kladné číslo,
@@ -9904,14 +9984,47 @@ class HbOutput:
         self.tail = []
         self.errors = []
         self._err_keys = set()
+        self._started = False
         self.max_pct = 0.0
         self.zero_frames = False
         self.work_result = None
+        self.dv_src = None          # Dolby Vision ve zdroji: (profil, kompatibilita) podle skenu HandBrake
+        self._dv_out = self._dv_off = self._dv_checked = self._dv_info = False
+
+    def dv_lost(self, cmd):
+        """Přijde převod o Dolby Vision? (2.16.0-dev.28) Ptá se po každém řádku; odpoví jednou, když začne samotný převod –
+        HandBrake do té doby vypíše, co je ve zdroji a co zapíše. Sestavení bez knihovny libdovi ho vynechá bez jediného
+        slova. → None, nebo výjimka DolbyVisionLost. Zdroj bez základu HDR10 (profil 5) by bez něj měl špatné barvy,
+        proto se zastaví i u kodéru, který Dolby Vision neumí; jinak u něj zůstane HDR10 jako dřív."""
+        if self._dv_checked or not self.dv_src or not self._started:
+            return None
+        self._dv_checked = True
+        prof, compat = self.dv_src
+        if self._dv_out or prof not in (5, 7, 8, 10):
+            return None
+        enc = next((str(cmd[i + 1]) for i, a in enumerate(cmd[:-1]) if a in ("-e", "--encoder")), "")
+        name = f"{prof}.{compat}" if prof in (8, 10) else str(prof)
+        if enc in HB_DV_ENCODERS and not self._dv_off and not any(str(a) in ("--no-hdr-dynamic-metadata", "--hdr-dynamic-metadata=hdr10plus") for a in cmd):
+            return DolbyVisionLost(name, "lib")
+        return DolbyVisionLost(name, "enc") if prof == 5 or (prof == 10 and compat == 0) else None
 
     def feed(self, line):
         cln = str(line or "").strip()
         if not cln:
             return
+        m = _HB_DV_RE.search(cln)
+        if m and m.group(1) == "+ ":
+            self._dv_out = True
+        elif m and self.dv_src is None:
+            self.dv_src = (int(m.group(2)), int(m.group(3)))
+        elif "+ color profile:" in cln:
+            self._dv_info, self._dv_out = True, False         # popis výstupu; u dalšího kroku (druhý průchod) znovu
+        elif "disabling Dolby Vision" in cln and "libdovi" not in cln:
+            self._dv_off = True                     # vypnul ho sám HandBrake (zdroj nemá údaje o mastering displeji)
+        else:
+            m = _HB_LAST_TASK_RE.search(cln)
+            if m and self._dv_info and float(m.group(2)) > 0:
+                self._started = True                # první snímky jsou hotové → popis výstupu je už celý vypsaný
         self.tail.append(cln)
         if len(self.tail) > HB_TAIL_LINES:
             self.tail.pop(0)

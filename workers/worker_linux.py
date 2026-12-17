@@ -2723,6 +2723,7 @@ def process_job_thread(
                 l_pct = -1
                 hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
                 hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
+                dv_err = None
                 with jobs_lock:
                     if job_id in active_jobs:
                         active_jobs[job_id]["hb_task"] = {}
@@ -2740,6 +2741,10 @@ def process_job_thread(
                         wc.kill_process_tree(hb_p)
                         break
                     hbo.feed(ln)
+                    dv_err = hbo.dv_lost(cmd)
+                    if dv_err:
+                        wc.kill_process_tree(hb_p)          # bez Dolby Vision nepřevádět (2.16.0-dev.28)
+                        break
                     if hbt.feed(ln):
                         # jiný krok HandBrake (2.15.0-dev.17): Manager ukáže který, do logu jeden řádek
                         hb_task = hbt.info()
@@ -2808,6 +2813,8 @@ def process_job_thread(
 
                 if _check_cancel(True):
                     raise InterruptedError("Cancelled")
+                if dv_err:
+                    raise dv_err
 
                 # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned znovu
                 # s dekódováním na procesoru; worker si to pamatuje (do nového testu grafiky), kodér se neblokuje
@@ -2873,7 +2880,7 @@ def process_job_thread(
                 try:
                     do_cln = auto_clean_empty_subs or auto_extract_forced_subs
                     sub_kinds, f_set = wc.mark_forced_subtitles(w_dest, fp_p, jt.get("mkvpropedit"))
-                    m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
+                    m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass, kinds=sub_kinds)
                     if f_set - set(to_rem):
                         log(wc.T('w_id_forced_flag', job_id, len(f_set - set(to_rem))))
 
@@ -3204,9 +3211,12 @@ def process_job_thread(
                     pass
                 keep_temp_for_disk_hold = True
             else:
-                log(wc.T('w_critical_error_job', job_id, e))
+                if isinstance(e, wc.DolbyVisionLost):
+                    log(wc.T('w_id_no_dv_' + e.why, job_id, e.profile))
+                else:
+                    log(wc.T('w_critical_error_job', job_id, e))
                 try:
-                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": wc.job_error_code(e), "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                 except Exception:
                     pass
     finally:

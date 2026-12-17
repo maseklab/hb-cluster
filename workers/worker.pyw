@@ -10143,6 +10143,7 @@ class HandBrakeWorkerApp:
                     l_pct = -1
                     hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
                     hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
+                    dv_err = None
                     with self.jobs_lock:
                         if job_id in self.active_jobs:
                             self.active_jobs[job_id]["hb_task"] = {}
@@ -10168,6 +10169,10 @@ class HandBrakeWorkerApp:
                             break
 
                         hbo.feed(ln)
+                        dv_err = hbo.dv_lost(cmd)
+                        if dv_err:
+                            wc.kill_process_tree(hb_p, wait_s=2.0)          # bez Dolby Vision nepřevádět (2.16.0-dev.28)
+                            break
                         if hbt.feed(ln):
                             # jiný krok HandBrake (2.15.0-dev.17): Manager a okno ukážou který, do logu jeden řádek
                             hb_task = hbt.info()
@@ -10252,6 +10257,8 @@ class HandBrakeWorkerApp:
 
                     if _check_cancel(True):
                         raise InterruptedError("Cancelled")
+                    if dv_err:
+                        raise dv_err
 
                     # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned
                     # znovu s dekódováním na procesoru; počítač si to pamatuje (do nového testu grafiky), kodér se neblokuje
@@ -10317,7 +10324,7 @@ class HandBrakeWorkerApp:
                     try:
                         do_cln = auto_clean_empty_subs or auto_extract_forced_subs
                         sub_kinds, f_set = wc.mark_forced_subtitles(w_dest, fp_p, jt.get("mkvpropedit"))
-                        m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
+                        m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass, kinds=sub_kinds)
                         if f_set - set(to_rem):
                             self.log(wc.T('w_id_forced_flag', job_id, len(f_set - set(to_rem))))
 
@@ -10682,9 +10689,12 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_job_ended_by_windows', job_id))
                     self.report_leaving("shutdown")
                 else:
-                    self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
+                    if isinstance(e, wc.DolbyVisionLost):
+                        self.log(wc.T('w_id_no_dv_' + e.why, job_id, e.profile))
+                    else:
+                        self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
                     try:
-                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": wc.job_error_code(e), "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                     except Exception:
                         pass
         finally:

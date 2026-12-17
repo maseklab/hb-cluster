@@ -303,6 +303,7 @@ const HB_APP = createApp({
       // Nové úlohy (2.16.0-dev.4): filtr podle stavu práce a řazení (prohlížeč si je pamatuje), vysvětlení, rozbalené
       // úlohy filmů a díly seriálů, potvrzení úklidu a odebrání jednoho řádku, hledání v presetech
       prepFilter: 'all',
+      flashJob: 0,                   // úloha, na kterou vedl štítek z Přípravy – krátce pulzuje (2.16.0-dev.28)
       prepQ: '',                     // Nové úlohy: hledání textem (2.16.0-dev.7) – jen v paměti stránky
       prepQLive: '',                 // hledaný text, podle kterého se filtruje (S10: 150 ms po posledním znaku, smazání hned)
       prepSortKey: 'added',          // 2.16.0-dev.8: řazení = klíč + směr (záhlaví sloupců i výběr Řadit)
@@ -883,24 +884,33 @@ const HB_APP = createApp({
       }
       return out;
     },
+    // Ve frontě × Převádí se (2.16.0-dev.28): podle stavu Fronty, který přichází po pár vteřinách – seznam Přípravy se
+    // obnovuje méně často. Klíč je text, ať se seznam nepřekresluje, dokud se nic nezmění.
+    prepQueueKey() { return (this.state.queue || []).map(j => j.id + (RUNNING_STATES.includes(j.status) ? 'r' : '')).join(','); },
+    prepQueueRun() {
+      const m = new Map();
+      for (const x of this.prepQueueKey.split(',')) if (x) m.set(parseInt(x, 10), x.endsWith('r'));
+      return m;
+    },
     // Stavy, pod kterými zdroj najde filtr STAV: stav zdroje a k tomu stavy jeho úloh (zdroj s díly ve frontě
     // a dalšími připravenými je ve filtru Ve frontě i Připraveno); nenalezený zdroj jen pod Nenalezené (jeho
     // rozpracované úlohy do fronty nejdou)
     prepRowKinds() {
       const out = {};
       for (const r of (this.prep.items || [])) {
-        const ks = new Set([(r.state && r.state.k) || 'loading']);
-        if ((r.state || {}).k === 'missing') { out[r.id] = ks; continue; }
+        const k0 = (r.state && r.state.k) || 'loading';
+        const ks = new Set(k0 === 'queued' ? this.prepQueuedKinds(r) : [k0]);
+        if (k0 === 'missing') { out[r.id] = ks; continue; }
         for (const j of (this.prepJobsMap[r.id] || [])) {
           if (j.kind === 'draft') ks.add(j.k);
-          else ks.add(j.k === 'running' ? 'queued' : (j.k === 'failed' ? 'queued_err' : j.k));
+          else ks.add(j.k === 'failed' ? 'queued_err' : this.prepSentKind(j));
         }
         out[r.id] = ks;
       }
       return out;
     },
     prepCounts() {
-      const c = { all: 0, review: 0, ready: 0, queued: 0, done: 0, missing: 0, loading: 0, error: 0 };
+      const c = { all: 0, review: 0, ready: 0, queued: 0, running: 0, done: 0, missing: 0, loading: 0, error: 0 };
       for (const r of this.prepQItems) {
         c.all += 1;
         for (const k of (this.prepRowKinds[r.id] || [(r.state && r.state.k) || 'loading'])) if (k in c && k !== 'all') c[k] += 1;
@@ -914,12 +924,13 @@ const HB_APP = createApp({
         { k: 'review', label: this.t('prep_f_review'), cls: 'amber' },
         { k: 'ready', label: this.t('prep_f_ready'), cls: 'slate' },
         { k: 'queued', label: this.t('prep_f_queued'), cls: 'sky' },
+        { k: 'running', label: this.t('prep_f_running'), cls: 'sky' },
         { k: 'done', label: this.t('prep_f_done'), cls: 'emerald' },
         { k: 'missing', label: this.t('prep_f_missing'), cls: 'slate' },
         { k: 'loading', label: this.t('prep_f_loading'), cls: 'sky' },
         { k: 'error', label: this.t('prep_f_error'), cls: 'rose' }
       ];
-      return all.filter(x => !['loading', 'error'].includes(x.k) || c[x.k] > 0).map(x => ({ ...x, n: c[x.k] || 0 }));
+      return all.filter(x => !['loading', 'error', 'running'].includes(x.k) || c[x.k] > 0 || this.prepFilter === x.k).map(x => ({ ...x, n: c[x.k] || 0 }));
     },
     prepCleanCount() {
       // Uklidit převedené a nenalezené platí pro celý seznam (ne jen pro nalezené hledáním)
@@ -1009,10 +1020,11 @@ const HB_APP = createApp({
         if (v === undefined) { v = Date.parse(r.added_at || '') || 0; addC.set(r, v); }
         return v;
       };
-      const stOrder = { review: 0, ready: 1, loading: 2, error: 3, queued: 4, done: 5, missing: 6 };
+      const stOrder = { review: 0, ready: 1, loading: 2, error: 3, running: 4, queued: 5, done: 6, missing: 7 };
+      const stK = r => { const k = r.state?.k; return stOrder[k === 'queued' && this.prepQueuedKinds(r).includes('running') ? 'running' : k] ?? 9; };
       const byName = (a, b) => PREP_COLLATOR.compare(ttl(a), ttl(b)) || (a.id - b.id);
       const main = r => (r.info && r.info.main) || {};
-      const job0 = r => (r.jobs || [])[0] || {};
+      const job0 = r => this.prepAllJobs(r)[0] || {};         // i odeslaná úloha (2.16.0-dev.28, dřív jen rozpracovaná)
       const txt = (a, b) => PREP_COLLATOR.compare(String(a || ''), String(b || ''));
       // vzestupné porovnání podle klíče; směr se násobí, při shodě vždy název A–Z (stabilní pořadí)
       const asc = {
@@ -1023,7 +1035,7 @@ const HB_APP = createApp({
         res: (a, b) => ((main(a).width || 0) * (main(a).height || 0) - (main(b).width || 0) * (main(b).height || 0)) || ((main(a).duration || 0) - (main(b).duration || 0)),
         preset: (a, b) => txt(job0(a).preset, job0(b).preset),
         out: (a, b) => txt(job0(a).out || a.name, job0(b).out || b.name),
-        state: (a, b) => (stOrder[a.state?.k] ?? 9) - (stOrder[b.state?.k] ?? 9)
+        state: (a, b) => stK(a) - stK(b)
       };
       const cmp = asc[key] || asc.added;
       items.sort((a, b) => (dir * cmp(a, b)) || byName(a, b));
@@ -2506,7 +2518,7 @@ const HB_APP = createApp({
         if (x.st === 'wait') {
           const eta = this.sysWorkerEta(x.worker);
           r.title = this.t('sys_upd_wait', to);
-          r.text = this.t('sys_upd_wait_sub');
+          r.tip = this.t('sys_upd_wait_sub');
           r.right = eta > 0 ? this.t('sys_upd_wait_eta', x.jobs, this.formatSecondsHM(eta)) : this.t('sys_upd_wait_n', x.jobs);
         } else if (x.st === 'run') {
           r.title = this.t('sys_upd_run', to);
@@ -2515,7 +2527,7 @@ const HB_APP = createApp({
           r.right = r.pct != null ? r.pct + ' %' : this.formatSecondsHMS(x.age || 0);
         } else if (x.st === 'restart') {
           r.title = this.t('sys_upd_restart', to);
-          r.text = this.t('sys_upd_restart_sub');
+          r.tip = this.t('sys_upd_restart_sub');
           r.right = this.formatSecondsHMS(x.age || 0);
         } else { r.title = this.t('sys_upd_done', to); r.text = ''; }
         out.push(r);
@@ -2523,7 +2535,7 @@ const HB_APP = createApp({
       for (const w of (this.state.workers || [])) {
         if (!w.is_online || !w.waits_for_tools) continue;
         out.push({ key: 't' + w.worker_name, worker: w.worker_name, st: 'tools', tone: 'tools', icon: 'download', tag: this.t('sys_tools_tag'),
-          title: this.t('sys_tools_title'), text: this.t('sys_tools_sub'), busy: Boolean(w.tools_syncing), pct: null, right: '' });
+          title: this.t('sys_tools_title'), tip: this.t('sys_tools_sub'), busy: Boolean(w.tools_syncing), pct: null, right: '' });
       }
       return out;
     },
@@ -5633,7 +5645,25 @@ const HB_APP = createApp({
         error: 'bg-rose-950/60 border-rose-600/70 text-rose-300'
       }[k] || 'bg-slate-900 border-slate-600 text-slate-300';
       const label = (k === 'error' && row.status === 'cancelled') ? this.t('prep_st_cancelled') : this.t('prep_state_' + k);
-      return { k, label, cls };
+      // 2.16.0-dev.28: „Převádí se“ místo „Ve frontě“ a číslo úlohy, na kterou štítek vede (job)
+      if (k === 'queued') {
+        const ids = row.state.queued_ids || [], run = ids.find(i => this.prepQueueRun.get(Number(i)));
+        return run ? { k, run: true, job: run, ...this.prepRunLook(), label: this.t('prep_state_running') } : { k, label, cls, job: ids[0] || 0 };
+      }
+      return { k, label, cls, job: (k === 'done' && row.state.done_job) || 0 };
+    },
+    prepRunLook() { return { cls: 'hb-chip-run' }; },
+    // Odeslaná úloha: queued / running / done / failed – Fronta ví o začátku převodu dřív než seznam Přípravy
+    prepSentKind(j) {
+      if (!['queued', 'running'].includes(j.k)) return j.k;
+      const r = this.prepQueueRun.get(Number(j.job));
+      return (r === undefined ? j.k === 'running' : r) ? 'running' : 'queued';
+    },
+    prepQueuedKinds(row) {
+      const ids = (row.state || {}).queued_ids || [];
+      const sent = new Map(this.prepAllJobs(row).filter(j => j.kind === 'sent').map(j => [Number(j.job), j]));
+      const ks = ids.map(i => this.prepSentKind(sent.get(Number(i)) || { k: 'queued', job: i }));
+      return ks.length ? [...new Set(ks)] : ['queued'];
     },
     prepJobState(j) {
       return j.k === 'review'
@@ -5885,41 +5915,53 @@ const HB_APP = createApp({
       this.prepConfirmRow = 0;
       this.prepRemoveIds([row.id]);
     },
-    prepGoQueue(row, jobId) {
-      // Ve frontě (2.16.0-dev.15, P1): na Frontu, posunout na úlohu a krátce ji zvýraznit – bez filtru (dřív hledání
-      // „#ID“, které nic nenašlo a vypnulo přetahování)
-      const id = Number(jobId || (((row || {}).state || {}).queued_ids || [])[0] || 0);
-      this.switchTab('queue');
-      if (id) this.queueReveal(id);
+    // Štítek stavu v Přípravě (2.16.0-dev.28): Ve frontě / Převádí se / Chyba → Fronta, Převedeno → Dokončené; úloha tam
+    // několikrát zapulzuje. Mezitím doběhlou úlohu najde v Dokončených.
+    prepGo(st) { if (st && st.job) { this.prepDetail.open = false; this.jobReveal(st.job, st.k === 'done'); } },
+    prepGoTip(st) { return st && st.job ? this.t(st.k === 'done' ? 'prep_act_open_done' : 'prep_act_open_job') + ' (#' + st.job + ')' : ''; },
+    async jobReveal(id, done) {
+      id = Number(id || 0);
+      if (!id) { this.switchTab('queue'); return; }
+      if (!done && (this.state.queue || []).some(j => Number(j.id) === id)) { this.switchTab('queue'); this.queueReveal(id); return; }
+      const has = () => (this.historyList || []).some(h => Number(h.id) === id);
+      this.switchTab('history');
+      if (!has()) await this.fetchHistory();
+      if (!has()) { this.toast(this.t('toast_prep_job_gone', id), 'info'); return; }
+      this.historyReveal(id);
+    },
+    jobFiltersOff() {
+      // filtr by úlohu schoval – zrušit ho (jinak není kam posunout)
+      this.searchQuery = '';
+      this.filterStatus = 'ALL';
+      ['filterPreset', 'filterWorker', 'filterVersion', 'filterRes', 'filterPremux', 'filterEncDev'].forEach(k => { this[k] = ''; });
+      this.filterNetFallback = false;
+      this.filterIneffective = false;
     },
     queueReveal(id) {
-      const q = this.state.queue || [];
-      const job = q.find(j => Number(j.id) === Number(id));
-      if (!job) { this.toast(this.t('toast_prep_job_gone', id), 'info'); return; }
-      if (!this.filteredQueue.some(j => j.id === job.id)) {
-        // filtr by úlohu schoval – zrušit ho (jinak není kam posunout)
-        this.searchQuery = '';
-        this.filterStatus = 'ALL';
-        ['filterPreset', 'filterWorker', 'filterVersion', 'filterRes', 'filterPremux', 'filterEncDev'].forEach(k => { this[k] = ''; });
-        this.filterNetFallback = false;
-        this.filterIneffective = false;
-      }
-      const i = this.otherJobs.findIndex(j => j.id === job.id);
+      if (!this.filteredQueue.some(j => Number(j.id) === id)) this.jobFiltersOff();
+      const i = this.otherJobs.findIndex(j => Number(j.id) === id);
       if (i >= 0 && this.enablePagination && this.perPage < 10000) this.queuePage = Math.floor(i / this.perPage) + 1;
-      const go = (n) => this.$nextTick(() => {
-        const el = document.querySelector(`[data-id="${job.id}"], [data-act-job="${job.id}"]`);
-        if (!el) { if (n > 0) setTimeout(() => go(n - 1), 150); return; }
+      this.jobFlash(`[data-id="${id}"], [data-act-job="${id}"]`, id);
+    },
+    historyReveal(id) {
+      if (!this.filteredHistory.some(h => Number(h.id) === id)) this.jobFiltersOff();
+      const i = this.sortedHistory.findIndex(h => Number(h.id) === id);
+      if (i >= 0) this.historyPage = Math.floor(i / this.historyPerPage) + 1;
+      this.jobFlash(`[data-hist-row="${id}"]`, id);
+    },
+    jobFlash(sel, id, n = 12) {
+      this.flashJob = 0;
+      this.$nextTick(() => {
+        const el = document.querySelector(sel);
+        if (!el) { if (n > 0) setTimeout(() => this.jobFlash(sel, id, n - 1), 150); return; }
         el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        el.classList.remove('hb-flash');
-        void el.offsetWidth;
-        el.classList.add('hb-flash');
-        setTimeout(() => el.classList.remove('hb-flash'), 2600);
+        this.flashJob = id;
+        clearTimeout(this._flashJobTimer);
+        this._flashJobTimer = setTimeout(() => { this.flashJob = 0; }, 4200);
       });
-      go(8);
     },
     // 2.16.0-dev.17 (N1): disk se seriálem nabídne všechny díly (againOpen), jinak nová úloha v editoru jako dřív
     prepAgain(row) { if (row && row.tsum && row.tsum.series) this.againOpen(row); else this.edOpenDraft(row, { isNew: true }); },
-    prepDetailGoQueue(src) { this.prepDetail.open = false; this.prepGoQueue(src); },
     // Detail zdroje → editor / hromadné úpravy / Převést znovu (2.16.0-dev.17): po zavření okna zpět do detailu zdroje
     prepDetailLeave(src) {
       this.prepDetailBack = src ? src.id : null;
@@ -5963,25 +6005,27 @@ const HB_APP = createApp({
     prepOne(row) { const a = this.prepAllJobs(row); return a.length === 1 ? a[0] : null; },
     prepSentState(j) {
       // stav odeslané úlohy ve stromu: Ve frontě #12, Převádí se #12, Převedeno 14. 12., Chyba #12
-      if (j.k === 'running') return { label: this.t('prep_job_st_running', j.job), cls: 'bg-sky-900/60 border-sky-400/80 text-sky-100 hb-sync-pulse' };
-      if (j.k === 'done') return { label: j.done_at ? this.t('prep_job_st_done_at', this.prepFmtDate(j.done_at)) : this.t('prep_state_done'), cls: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200' };
-      if (j.k === 'failed') return { label: this.t('prep_job_st_failed', j.job), cls: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
-      return { label: this.t('prep_job_st_queued', j.job), cls: 'bg-sky-950/60 border-sky-600/70 text-sky-200' };
+      const k = this.prepSentKind(j);
+      if (k === 'running') return { k, job: j.job, label: this.t('prep_job_st_running', j.job), ...this.prepRunLook() };
+      if (k === 'done') return { k, job: j.job, label: j.done_at ? this.t('prep_job_st_done_at', this.prepFmtDate(j.done_at)) : this.t('prep_state_done'), cls: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200' };
+      if (k === 'failed') return { k, job: j.job, label: this.t('prep_job_st_failed', j.job), cls: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
+      return { k, job: j.job, label: this.t('prep_job_st_queued', j.job), cls: 'bg-sky-950/60 border-sky-600/70 text-sky-200' };
     },
     prepAnyJobState(j) { return j.kind === 'sent' ? this.prepSentState(j) : this.prepJobState(j); },
     prepRowSummary(row) {
       // souhrn zdroje s víc úlohami (N8): „Ve frontě 3 · Zkontrolovat 1 · Připraveno 1 · Převedeno 1“
       const all = this.prepAllJobs(row);
       if (all.length < 2) return [];
-      const c = {};
+      const c = {}, job = {};
       for (const j of all) {
-        const k = j.kind === 'sent' ? (j.k === 'running' ? 'queued' : j.k) : j.k;
+        const k = j.kind === 'sent' ? this.prepSentKind(j) : j.k;
         c[k] = (c[k] || 0) + 1;
+        if (j.kind === 'sent' && !job[k]) job[k] = j.job;                 // štítek vede na první úlohu v tom stavu
       }
-      const cls = { queued: 'bg-sky-950/60 border-sky-600/70 text-sky-200', review: 'bg-amber-950/60 border-amber-500/80 text-amber-200',
+      const cls = { running: this.prepRunLook().cls, queued: 'bg-sky-950/60 border-sky-600/70 text-sky-200', review: 'bg-amber-950/60 border-amber-500/80 text-amber-200',
         ready: 'bg-slate-900 border-slate-400 text-slate-100', done: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200',
         failed: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
-      return ['queued', 'review', 'ready', 'done', 'failed'].filter(k => c[k]).map(k => ({ k, n: c[k], label: this.t('prep_sum_' + k, c[k]), cls: cls[k] }));
+      return ['running', 'queued', 'review', 'ready', 'done', 'failed'].filter(k => c[k]).map(k => ({ k, n: c[k], job: job[k] || 0, label: this.t('prep_sum_' + k, c[k]), cls: cls[k] }));
     },
     prepToggleSeries(g) { this.prepOpenSeries = { ...this.prepOpenSeries, [g.key]: !this.prepOpenSeries[g.key] }; },
     prepSeriesSel(g) { const sel = this.prepSelSet; return g.rows.length > 0 && g.rows.every(r => sel.has(r.id)); },
@@ -5992,14 +6036,21 @@ const HB_APP = createApp({
     },
     prepSeriesSummary(g) {
       const c = {};
-      for (const r of g.rows) { const k = (r.state || {}).k || 'loading'; c[k] = (c[k] || 0) + 1; }
-      const order = ['review', 'loading', 'error', 'ready', 'queued', 'done', 'missing'];
+      const job = {};
+      for (const r of g.rows) {
+        const st = this.prepState(r), k = st.run ? 'running' : st.k;
+        c[k] = (c[k] || 0) + 1;
+        if (!job[k]) job[k] = st.job;
+      }
+      const order = ['review', 'loading', 'error', 'ready', 'running', 'queued', 'done', 'missing'];
       const k = order.find(x => c[x]) || 'loading';
-      return { k, label: this.t('prep_state_' + k) + ' ' + c[k] + '/' + g.rows.length, cls: this.prepState({ state: { k } }).cls };
+      return { k, job: job[k] || 0, label: this.t('prep_state_' + k) + ' ' + c[k] + '/' + g.rows.length,
+        cls: k === 'running' ? this.prepRunLook().cls : this.prepState({ state: { k } }).cls };
     },
     prepSeriesPresetKey(g) {
       // společný preset dílů ve skupině (nebo '' – různé / bez presetu)
-      const keys = new Set(g.rows.map(r => (this.prepMainJob(r) || {}).preset_key || ''));
+      // i z odeslaných úloh (2.16.0-dev.28 – po Do fronty zůstalo jen „Preset pro sérii…“)
+      const keys = new Set(g.rows.map(r => (this.prepMainJob(r) || this.prepAllJobs(r)[0] || {}).preset_key || ''));
       return keys.size === 1 ? [...keys][0] : '';
     },
     async prepSeriesSetPreset(g, key, whole) {
@@ -10494,13 +10545,39 @@ const HB_APP = createApp({
     },
     // Vrácení do fronty, které není chyba převodu (worker se odhlásil, pozastavená úloha bez workeru) – neutrální barvou
     jobErrInfo(j) {
-      return j?.error_code === 'ERR_WORKER_LEFT' || j?.error_code === 'ERR_PAUSED_GONE';
+      return j?.error_code === 'ERR_WORKER_LEFT' || j?.error_code === 'ERR_PAUSED_GONE' || (j?.error_code === 'ERR_NO_DV' && j?.status !== 'ERROR');
+    },
+    // Proč je úloha zase ve frontě nebo skončila (2.16.0-dev.28): krátký štítek, celá věta po najetí myší / klepnutí
+    // (v detailu úlohy zůstává celá)
+    jobErrNote(j) {
+      // film s Dolby Vision (2.16.0-dev.28): worker ho neumí zachovat – čeká na jiný; i předem, když ho neumí žádný připojený
+      if (j?.error_code === 'ERR_NO_DV' && j.status === 'ERROR') return { t: this.t('q_n_dv_enc'), ico: 'alert', tone: 'rose', tip: this.translateError(j) };
+      const on = j?.status === 'WAITING' && (j.error_code === 'ERR_NO_DV' || (!j.error_code && j.plan?.dv)) ? (this.state.workers || []).filter(w => w.is_online && w.is_enabled) : null;
+      if (on && (j.error_code === 'ERR_NO_DV' || (on.length && on.every(w => w.no_dv)))) return { t: this.t('q_n_dv'), ico: 'alert', tone: 'amber', tip: this.t(on.some(w => !w.no_dv) ? 'q_n_dv_tip' : 'q_n_dv_tip_none') };
+      const full = j && j.error_code ? this.translateError(j) : '';
+      if (!full) return null;
+      if (this.jobErrInfo(j)) {
+        const why = full.replace(/^[^–]*–\s*/, '');
+        return { t: this.t('q_n_back'), ico: 'refresh', tone: 'slate', tip: why.charAt(0).toUpperCase() + why.slice(1) };
+      }
+      const k = { ERR_SOURCE_MISSING: 'src', ERR_NAS_UNREACHABLE: 'nas', ERR_NETWORK_LOST: 'net', ERR_LOST_CONNECTION: 'lost', ERR_ZOMBIE_TIMEOUT: 'zombie', ERR_HELD_OUTPUT_LOST: 'held' }[j.error_code] || 'fail';
+      return { t: this.t('q_n_' + k), ico: 'alert', tone: 'rose', tip: full };
+    },
+    // Převod, který čeká na místo nebo je pozastavený: důvod v popisku stavu
+    jobHoldTip(j) {
+      const frozen = this.isJobFrozenOrDiskPaused(j);
+      if (!frozen && j.status !== 'WAITING_DISK') return null;
+      return { head: frozen ? this.t('frozen_lbl') : this.statusLabel(j.status), rows: [], note: j.disk_hold_reason || this.t(frozen ? 'frozen_default_msg' : 'waiting_disk_default_msg') };
     },
     translateError(j) {
       if (j.error_code === 'ERR_WORKER_LEFT') {
         const [why, ...rest] = String(j.error_detail || '').split('|');
         const known = ['quit', 'shutdown', 'logoff', 'sleep', 'stop', 'uninstall'].includes(why);
         return this.t('err_left_' + (known ? why : 'quit'), (known ? rest.join('|') : j.error_detail) || 'worker');
+      }
+      if (j.error_code === 'ERR_NO_DV') {
+        const [prof, why, w] = String(j.error_detail || '').split('|');
+        return this.t(why === 'enc' ? 'err_no_dv_enc' : 'err_no_dv', w || 'worker', prof || '?');
       }
       if (j.error_code === 'ERR_PAUSED_GONE') return this.t('err_paused_gone', j.error_detail || 'worker');
       if (j.error_code === 'ERR_SOURCE_MISSING') return this.t('err_source_missing');
@@ -10700,6 +10777,20 @@ HB_APP.component('hb-help', {
     last() { return this.short.slice(this.short.lastIndexOf(' ') + 1); }          // poslední slovo a „?“ se nerozdělí
   },
   template: `<div class="hb-help" :data-help="k"><template v-if="!short || R.helpDetailed">{{ full }}</template><template v-else><span>{{ head }}<span class="whitespace-nowrap">{{ last }}<button type="button" class="hb-help-q" :class="open ? 'is-on' : ''" :aria-expanded="open" :aria-label="R.t('help_more')" :title="open ? null : full" @click.stop.prevent="open = !open">?</button></span></span><div v-if="open" class="hb-help-more">{{ full }}</div></template></div>`
+});
+
+// Štítek stavu v Přípravě (2.16.0-dev.28): má-li úlohu (st.job), vede kliknutím na ni do Fronty nebo do Dokončených
+HB_APP.component('hb-go-chip', {
+  props: { st: { type: Object, required: true } },
+  computed: { R() { return this.$root; } },
+  template: `<button v-if="st.job" type="button" @click.stop="R.prepGo(st)" :title="R.prepGoTip(st)" :class="st.cls" class="hb-chip hb-chip-go" :data-prep-go="st.job">{{ st.label }}<span class="ico-box" v-html="R.ico('chevron-right', 'w-3 h-3')"></span></button>
+    <span v-else :class="st.cls" class="hb-chip">{{ st.label }}</span>`
+});
+
+// Krátký štítek s vysvětlením po najetí myší / klepnutí (2.16.0-dev.28): n = { t, ico, tone, tip }, bez n nic
+HB_APP.component('hb-note', {
+  props: { n: { type: Object, default: null } },
+  template: `<button v-if="n" type="button" class="hb-chip cursor-help" :class="'hb-chip-' + n.tone" data-hb-tip-rich :hbTip.prop="() => ({ head: n.t, rows: [], note: n.tip })" :aria-label="n.t + ': ' + n.tip" @click.stop><span class="ico-box" v-html="$root.ico(n.ico, 'w-3.5 h-3.5')"></span>{{ n.t }}</button>`
 });
 
 HB_APP.component('hb-job-tech', {
