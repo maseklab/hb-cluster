@@ -991,9 +991,17 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
         if src is None:
             continue
         enc = hc.audio_encoder(_short(a.get("Encoder"))) or hc.audio_encoder("copy")
-        # převod bez zvoleného mixu (např. LPCM → Převést): výchozí mix kodéru podle zdroje, ne Dolby Pro Logic II
-        mix_in = a.get("MixDown") or (hc.default_mixdown(enc, src.get("ChannelLayout")) if not enc.get("IsPassthru") else None)
-        tmpl = {"encoder": enc["ShortName"], "mixdown": mix_in or None, "bitrate": _int(a.get("Bitrate"), 0),
+        lay = src.get("ChannelLayout") or (re.search(r"(\d\.\d) ch", str(src.get("Description") or "")) or [None, ""])[1]
+        pcm_ = hc.is_pcm_source(src)
+        if enc.get("IsPassthru") and not hc.passthru_compatible(int(src.get("Codec") or 0), enc) and not (pcm_ and enc["ShortName"] == "copy:pcm"):
+            enc = hc.audio_encoder("copy")          # kopie jiného kodeku (změněný zdroj stopy) = pořád kopírovat (2.16.0-dev.27)
+        hb_in = a.get("HBC") if isinstance(a.get("HBC"), dict) else {}
+        # převod bez zvoleného mixu: výchozí mix kodéru podle zdroje („none“ u kopie = totéž pro případný náhradní kodér),
+        # AC3 bez datového toku: jako záložní AC3 v pravidlech stop (2.16.0-dev.27) – nikdy Dolby Pro Logic II a 224 kb/s
+        mix_in, br_in = a.get("MixDown") or hc.default_mixdown(enc, lay), _int(a.get("Bitrate"), 0)
+        if enc["ShortName"] == "ac3" and br_in <= 0:
+            br_in = pr.fallback_bitrate(mc.AppState.prep_track_rules, pr.ch_class(min(pr._MIX_CH.get(mix_in, 6), hc.layout_channels(lay))))
+        tmpl = {"encoder": enc["ShortName"], "mixdown": mix_in, "bitrate": br_in,
                 "samplerate": _num(a.get("SampleRate"), 0), "quality_mode": _int(a.get("EncoderRateType")) == 1,
                 "quality": a.get("Quality"), "gain": _int(a.get("Gain")), "drc": _num(a.get("DRC"), 0)}
         fb = _short(t.get("AudioFallbackEncoder")) or "ac3"
@@ -1001,7 +1009,8 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
         tr = jb.make_audio_track(src, tmpl, copy_mask, fb, mux, False)
         if a.get("MixDown") and not tr["Encoder"]["IsPassthru"] and any(a["MixDown"] == s for _, s in hc.MIXDOWNS):
             tr["MixDown"] = a["MixDown"]
-        hb_in = a.get("HBC") if isinstance(a.get("HBC"), dict) else {}
+        if not tr["Encoder"]["IsPassthru"] and enc["ShortName"] == "ac3" and _int(a.get("Bitrate"), 0) <= 0:
+            tr["Bitrate"] = br_in                   # make_audio_track sníží AC3 u stereo zdroje na 224
         if hb_in.get("role") == "ac3" and not tr["Encoder"]["IsPassthru"]:   # záložní AC3 z pravidel stop (2.16.0-dev.14)
             tr["HBC"] = {"role": "ac3", "o": hb_in.get("o") if hb_in.get("o") in ad.ORIGINS else "settings"}
         name = _safe_text(a.get("TrackName"), TRACK_NAME_MAX)
@@ -1162,6 +1171,23 @@ def preview(item: dict, dts_hd_mode: str = "") -> dict:
         return {"cli": [], "dts_drop": [], "error": str(e)[:300]}
 
 
+def dts_core_map(sti: dict, duration_s: float = 0) -> dict:
+    """Blu-ray: DTS-HD MA / HRA → její jádro DTS: {"4": {"core": 3, "bytes": velikost jádra}} (2.16.0-dev.27). Na disku je to
+    jedna stopa, HandBrake z ní dělá dvě a jádro dává těsně před ni; editor je ukazuje jako jednu. U souboru (MKV) nic –
+    DTS vedle DTS-HD MA je tam opravdu samostatná stopa."""
+    if (sti or {}).get("Type") != jb.BD_TYPE:
+        return {}
+    src = sti.get("AudioTracks") or []
+    out = {}
+    for a, b in zip(src, src[1:]):
+        if int(a.get("Codec") or 0) & hc.AC_DCA and int(b.get("Codec") or 0) & hc.AC_DCA_HD \
+                and str(a.get("LanguageCode") or "") == str(b.get("LanguageCode") or ""):
+            out[str(int(b.get("TrackNumber") or 0))] = {
+                "core": int(a.get("TrackNumber") or 0),
+                "bytes": int(int(a.get("Bitrate") or 1536000) / 8 * float(duration_s or 0))}
+    return out
+
+
 def dts_info(task: dict, sti: dict, drop: list, mode: str, duration_s: float) -> dict:
     """Dvojice jádro DTS + DTS-HD MA téže stopy: které stopy sloučení vynechá a kolik místa ušetří (jádro × délka).
     2.16.0-dev.5: u každého jádra i stopa DTS-HD MA, ke které patří (full) – editor je ukáže jako jeden řádek
@@ -1201,7 +1227,7 @@ def dts_info(task: dict, sti: dict, drop: list, mode: str, duration_s: float) ->
         if full is not None:
             used.add(full)
         pairs.append({"index": i, "full": full, "track": sc.get("TrackNumber"), "lang": sc.get("LanguageCode"), "bitrate": br})
-    return {"pairs": pairs, "mode": mode, "save_bytes": save}
+    return {"pairs": pairs, "mode": mode, "save_bytes": save, "src": dts_core_map(sti, duration_s)}
 
 
 # ==============================================================================
@@ -1457,7 +1483,8 @@ def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant
 # nová verze ukazuje – např. prokládání z dev.13) se při startu přepočítají z uložené úlohy (úloha sama se nemění).
 # 3 = 2.16.0-dev.17: jádra DTS, která sloučení vynechá (sloupec Zvuk ve výsledku) – přepočítá i stopy odeslaných úloh
 # 4 = 2.16.0-dev.18: Dolby Atmos a DTS:X v názvu stopy (TrueHD Atmos)
-DRAFT_SUM_FORMAT = 4
+# 5 = 2.16.0-dev.27: u každé kopírované DTS-HD MA je vidět, že má jádro uvnitř
+DRAFT_SUM_FORMAT = 5
 
 
 def _tracks_sum(item: dict) -> dict:
@@ -2068,9 +2095,26 @@ def _base_task_of(source_id: int, key: str = ""):
     return None
 
 
+def tracks_by_rules(sti: dict, preset_key: str, container, rules_mode: str = "") -> tuple:
+    """Stopy zdroje vybrané znovu podle presetu a pravidel stop – jako Reload v HandBrake GUI (2.16.0-dev.27).
+    → (stopy, (pravidla, platí, původ, kdo vypnul záložní AC3), počet přidaných záložních AC3)"""
+    key = preset_key if preset_key and get_preset(preset_key)[0] is not None else DISPLAY_PRESET
+    preset = get_preset(key)[0]
+    v = jb.preset_view(preset)
+    t = {"OutputFormat": container, "AudioTracks": jb.select_audio(sti, v), "SubtitleTracks": jb.select_subtitles(sti, v)}
+    how = rules_for(key, preset, rules_mode)
+    n = pr.apply_track_rules(t, sti, preset, how[0], how[2]).get("ac3_added", 0) if how[1] else 0
+    return t, how, int(n)
+
+
 def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, changed: str, preset_key: str,
                  addons: dict = None) -> dict:
     sti = item.get("SourceTitleInfo") or {}
+    again = {"rules_audio": "AudioTracks", "rules_subs": "SubtitleTracks"}.get(changed)
+    if again and isinstance(task_in, dict):
+        rm = str((item.get("HBCluster") or {}).get("rules_mode") or "")      # „přesně jako HandBrake“ u úlohy platí dál
+        fresh, how, ac3_n = tracks_by_rules(sti, preset_key, task_in.get("OutputFormat", 2), rm)
+        task_in = dict(task_in, **{again: fresh[again]})
     src = str((item.get("Task") or {}).get("Source") or "")
     srt_root = src if os.path.isdir(src) else os.path.dirname(src)
     t = normalize_task(item.get("Task") or {}, task_in, sti, changed, srt_root)
@@ -2088,6 +2132,11 @@ def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, change
         t["Destination"] = dest_dir.replace("/", sep) + sep + stem + cont["ext"]
     item["Task"] = t
     hbo = item.setdefault("HBCluster", {})
+    if again == "AudioTracks" and hbo.get("origin") == "web":
+        hbo["ac3_n"] = ac3_n
+        _rules_hbc(hbo, how[0], how[1], how[2], how[3], rm)
+        if not ac3_n:
+            hbo.pop("ac3_n")
     if dts_mode in mc.VALID_DTS_HD_MODES:
         # ruční volba shodná se zděděnou hodnotou (preset, jinak Nastavení) se neukládá – úloha dál sleduje Nastavení
         if dts_mode == ad.inherited(item, "dts"):

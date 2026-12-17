@@ -329,7 +329,7 @@ const HB_APP = createApp({
       framesClearConfirm: false,
       // Nové úlohy (2.16.0-dev.3): editor úlohy (nová úloha ze zdroje i čekající úloha ve frontě) a presety
       ed: { open: false, mode: '', id: 0, token: '', loading: false, busy: false, error: '', m: null, task: null, outName: '',
-            presetKey: '', dtsMode: '', addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '', checks: [],
+            presetKey: '', dtsMode: '', dtsWas: {}, addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '', checks: [],
             lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, timer: null,
             save: { open: false, name: '', desc: '', replace: false, busy: false },
             queued: [],
@@ -1150,6 +1150,7 @@ const HB_APP = createApp({
         .sort((x, y) => (x.a - y.a) || (y.b - x.b))
         .map((p, k) => ({ ...p, k, color: PAL[k % PAL.length] }));
     },
+    edDtsSrc() { return (this.ed.m && this.ed.m.dts && this.ed.m.dts.src) || {}; },
     edDtsLanes() {
       if (this.ed.dtsMode === 'merge') return [];
       const ps = this.edDtsPairsAll;
@@ -1174,7 +1175,7 @@ const HB_APP = createApp({
         const m = String(s.Description || '').match(/\(([^,()]+?)(?:,\s*([\d.]+)\s*ch)?(?:,|\))/) || [];
         const src = [s.LanguageCode || 'und', m[1] || '', m[2] || ''].filter(Boolean).join(' ');
         const pass = this.edAudioIsPass(a);
-        const merged = Boolean(this.edDtsFullOf(i) && this.ed.dtsMode === 'merge');
+        const merged = this.edDtsState(i) === 'in';
         let dst = pass ? this.t('prep_audio_copy') : (((a.Encoder && a.Encoder.DisplayName) || '') + (a.Bitrate ? ' ' + a.Bitrate : ''));
         // 2.16.0-dev.14: LPCM 1:1 a záložní AC3 (doplňky HB Clusteru) i v Souhrnu
         if (this.edIsPcm(a) && this.edTrackRole(a) !== 'ac3' && pass) {
@@ -6844,7 +6845,7 @@ const HB_APP = createApp({
       clearTimeout(this.ed.timer);
       clearInterval(this._edKeepTimer);
       Object.assign(this.ed, { sess: (this.ed.sess || 0) + 1, open: true, mode, id, token: '', loading: true, busy: false, error: '', m: null, task: null,
-        outName: '', presetKey: '', dtsMode: '', addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '',
+        outName: '', presetKey: '', dtsMode: '', dtsWas: {}, addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '',
         checks: [], lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, queued: [],
         // 2.16.0-dev.17 (N2): další varianta po Do fronty – needFork = první změna založí novou rozpracovanou úlohu,
         // forkOf = id varianty, která ještě není ve frontě; název podle rozdílu proti první odeslané úloze (qTask)
@@ -7715,10 +7716,20 @@ const HB_APP = createApp({
       this.edChanged('');
     },
     // --- zvuk
-    edAudioEncoders() {
+    // Nabídka kodeků; se stopou a (2.16.0-dev.27): kopírování, které pro její zdroj nejde, je šedé, a u DTS-HD MA z disku
+    // jde místo celé stopy zkopírovat jen její jádro DTS (pro HandBrake je to jiné číslo stopy – řeší edSetAudioEncoder)
+    edAudioEncoders(a = null) {
       const fmt = Number(this.ed.task?.OutputFormat ?? 2);
       const key = fmt === 0 ? 'SupportsMP4' : (fmt === 3 ? 'SupportsWebM' : 'SupportsMkv');
-      return (this.edOpts?.audio || []).filter(a => a[key] !== false);
+      const list = (this.edOpts?.audio || []).filter(x => x[key] !== false);
+      if (!a) return list;
+      const tn = this.edAudioTn(a), s = this.edAudioSrcTrack({ ScannedTrack: { TrackNumber: tn } });
+      return list.map(x => {
+        if (!x.IsPassthru || x.ShortName === 'copy') return x;
+        if (x.ShortName === 'copy:dts' && this.edDtsSrc[tn]) return { ...x, DisplayName: this.t('ed_aud_core_only') };
+        const ok = (Number(x.Id) & 0x3fffffff & Number(s.Codec || 0)) || (x.ShortName === 'copy:pcm' && this.edIsPcmSrc(s));
+        return ok ? x : { ...x, off: true };
+      });
     },
     edAudioIsPass(tr) { return Boolean(tr && tr.Encoder && tr.Encoder.IsPassthru); },
     // --- 2.16.0-dev.14 (R14): doplňky HB Clusteru – úloha → preset → Nastavení, u každé stopy a kroku značka původu
@@ -7798,8 +7809,9 @@ const HB_APP = createApp({
         const a0 = pcm[0];
         out.push({ k: 'lpcm', text: this.t('ed_addon_lpcm') + ': ' + (keep ? this.t('ed_addon_lpcm_n', keep) : yes(false)), o: this.edLpcmOrigin(a0) });
       }
-      if ((this.ed.m?.dts?.pairs || []).length) {
-        out.push({ k: 'dts', text: this.t('ed_addon_dts') + ': ' + yes(this.ed.dtsMode === 'merge'), o: this.ed.dtsMode === this.ed.m.dts_setting && !(this.ed.addonsSet || {}).dts ? (this.edAddon('dts').o === 'preset' ? 'preset' : 'settings') : 'manual' });
+      const dts = (this.ed.task.AudioTracks || []).map((_, i) => this.edDtsState(i)).filter(Boolean);
+      if (dts.length) {
+        out.push({ k: 'dts', text: this.t('ed_addon_dts') + ': ' + yes(!dts.includes('split')), o: (dts.includes('split') ? 'keep_both' : 'merge') === this.ed.m.dts_setting && !(this.ed.addonsSet || {}).dts ? (this.edAddon('dts').o === 'preset' ? 'preset' : 'settings') : 'manual' });
       }
       const fb = (this.ed.task.AudioTracks || []).filter(a => this.edTrackRole(a) === 'ac3');
       out.push({ k: 'ac3', text: this.t('ed_addon_ac3') + ': ' + (fb.length ? this.t('ed_addon_ac3_n', fb.length) : yes(false)), o: fb.length ? this.edTrackRoleOrigin(fb[0]) : ((this.ed.m || {}).ac3_origin || 'settings') });
@@ -7832,10 +7844,12 @@ const HB_APP = createApp({
       await this.jobAction(j.id, on ? 'no_premux' : 'premux_on');
     },
     edAudioAdd() {
-      const src = this.edSti.AudioTracks || [];
+      const src = this.edAudioMenu();
       if (!src.length) return;
-      this.ed.task.AudioTracks.push({ ScannedTrack: { TrackNumber: src[0].TrackNumber }, Encoder: { ShortName: 'copy' }, MixDown: '', Bitrate: 0,
-        SampleRate: 0, EncoderRateType: 0, Quality: null, Gain: 0, DRC: 0 });
+      const used = this.ed.task.AudioTracks.map(a => this.edAudioTn(a));       // první stopa zdroje, která v úloze ještě není
+      const tn = (src.find(s => !used.includes(s.tn)) || src[0]).tn;
+      this.ed.task.AudioTracks.push({ ScannedTrack: { TrackNumber: tn }, Encoder: { ShortName: 'copy', IsPassthru: true }, MixDown: '', Bitrate: 0,
+        SampleRate: 0, EncoderRateType: 0, Quality: null, Gain: 0, DRC: 0, TrackName: (this.edSti.AudioTracks.find(x => Number(x.TrackNumber) === tn) || {}).Name || '' });
       this.edChanged('');
     },
     edTrackRemove(list, i) {
@@ -7846,14 +7860,20 @@ const HB_APP = createApp({
         const p = ((this.ed.m?.dts?.pairs) || []).find(q => q.full === i && q.index !== i);
         if (p) rm.push(p.index);
       }
-      rm.sort((x, y) => y - x).forEach(k => list.splice(k, 1));
-      if (audio) {
-        const d = this.ed.m && this.ed.m.dts;
-        if (d && Array.isArray(d.pairs)) d.pairs = d.pairs.filter(q => !rm.includes(q.index) && !(q.full != null && rm.includes(q.full)));
-        const left = [...Array(list.length + rm.length).keys()].filter(k => !rm.includes(k));
-        this.edRemapDts(left);
-      }
+      if (audio) this.edAudioDrop(rm); else list.splice(i, 1);
       this.edChanged('');
+    },
+    // Vyřadí řádky zvuku a přečísluje dvojice DTS (ty, kterým řádek zmizel, končí)
+    edAudioDrop(rm) {
+      const list = this.ed.task.AudioTracks;
+      const left = [...list.keys()].filter(k => !rm.includes(k));
+      [...rm].sort((x, y) => y - x).forEach(k => list.splice(k, 1));
+      const d = this.ed.m && this.ed.m.dts;
+      if (d && Array.isArray(d.pairs)) {
+        d.pairs = d.pairs.filter(q => !rm.includes(q.index) && !(q.full != null && rm.includes(q.full)));
+        if (!d.pairs.some(q => q.full != null)) this.ed.dtsMode = this.ed.m.dts_setting || this.ed.dtsMode;    // nic zvlášť = zase podle Nastavení
+      }
+      this.edRemapDts(left);
     },
     edTrackMove(list, i, d) {
       let j = i + d;
@@ -7890,15 +7910,130 @@ const HB_APP = createApp({
     },
     edAudioSrcLabel(a) {
       if (!a) return '';
-      return `${a.TrackNumber}: ${a.Description || a.Language || ''}` + (a.Name ? ` – ${a.Name}` : '');
+      let d = String(a.Description || a.Language || '');
+      if (this.edDtsSrc[String(a.TrackNumber)]) d = d.replace(/\((DTS[^,)]*)/, '($1 + Core');     // na disku i s jádrem (2.16.0-dev.27)
+      return `${a.TrackNumber}: ${d}` + (a.Name ? ` – ${a.Name}` : '');
     },
     edSetAudioEncoder(tr, id) {
-      tr.Encoder = { ShortName: id };
+      const src = this.edDtsSrc[this.edAudioTn(tr)];
+      if (src) {
+        // DTS-HD MA z disku: „jen jádro“ je v HandBrake jiná stopa, všechno ostatní se dělá z celé bezztrátové
+        const list = this.ed.task.AudioTracks, full = this.edAudioTn(tr), p = this.edDtsFullOf(list.indexOf(tr));
+        if (p && !['copy', 'copy:dtshd'].includes(id) && (id === 'copy:dts' || this.ed.dtsMode === 'merge')) this.edAudioDrop([p.index]);
+        // sloučení by samotné jádro vyřadilo, když úloha kopíruje jinou DTS-HD MA téhož jazyka
+        if (id === 'copy:dts' && list.some((a, k) => a !== tr && this.edDtsState(k))) this.edDtsExplicit(list.indexOf(tr));
+        tr.ScannedTrack = { TrackNumber: id === 'copy:dts' ? src.core : full };
+      }
+      tr.Encoder = { ShortName: id, IsPassthru: id.startsWith('copy') };
       tr.Bitrate = 0;
       tr.MixDown = '';
       this.edChanged('');
     },
-    edSetAudioSrc(tr, tn) { tr.ScannedTrack = { TrackNumber: Number(tn) }; this.edChanged(''); },
+    // Jiná stopa zdroje (2.16.0-dev.27): kopírovaná se kopíruje dál, převáděná dostane mix a datový tok podle nového zdroje,
+    // název převzatý ze zdroje se vymění a s hlavní stopou jdou i její zvlášť uložené jádro a záložní AC3
+    edSetAudioSrc(tr, value) {
+      const list = this.ed.task.AudioTracks;
+      const tn = Number(value), old = this.edAudioTn(tr);
+      const was = this.edAudioSrcTrack(tr), now = (this.edSti.AudioTracks || []).find(x => Number(x.TrackNumber) === tn) || {};
+      const row = list.indexOf(tr), fb = this.edTrackRole(tr) === 'ac3';
+      const move = (a, n) => {
+        a.ScannedTrack = { TrackNumber: n };
+        if (this.edAudioIsPass(a)) a.Encoder = { ShortName: 'copy', IsPassthru: true };
+        else if (was.ChannelLayout !== now.ChannelLayout) { a.MixDown = ''; a.Bitrate = 0; }
+      };
+      const pair = this.edDtsFullOf(row);
+      if (!fb && !list.some((a, k) => k !== row && this.edTrackRole(a) !== 'ac3' && (!pair || k !== pair.index) && this.edAudioTn(a) === old)) {
+        list.filter(a => a !== tr && this.edTrackRole(a) === 'ac3' && this.edAudioTn(a) === old).forEach(a => move(a, tn));
+      }
+      if ((tr.TrackName || '') === (was.Name || '')) tr.TrackName = now.Name || '';
+      const core = (this.edDtsSrc[tn] || {}).core;
+      if (pair && core) { list[pair.index].ScannedTrack = { TrackNumber: core }; list[pair.index].Encoder = { ShortName: 'copy:dts', IsPassthru: true }; }
+      move(tr, tn);
+      if (pair && !core) this.edAudioDrop([pair.index]);
+      this.edChanged('');
+    },
+    // --- 2.16.0-dev.27: DTS-HD MA a její jádro DTS = na disku jedna stopa. HandBrake z ní dělá dvě čísla (m.dts.src:
+    // číslo DTS-HD MA → {core, bytes}); nabídka ukazuje jednu a co s ní, říká kodek.
+    edAudioTn(a) {
+      // číslo stopy pro nabídku: jádro se ukáže pod svou DTS-HD MA
+      const tn = Number(((a && a.ScannedTrack) || {}).TrackNumber);
+      return Number(Object.keys(this.edDtsSrc).find(k => this.edDtsSrc[k].core === tn)) || tn;
+    },
+    edAudioMenu(a = null) {
+      const core = Object.values(this.edDtsSrc).map(x => x.core), cur = Number(((a && a.ScannedTrack) || {}).TrackNumber);
+      // jádro jako zdroj převodu (úloha z HandBrake GUI) – nabídka ho ukáže jen u té stopy, ať je vidět, z čeho se dělá
+      const own = a && core.includes(cur) && (a.Encoder || {}).ShortName !== 'copy:dts';
+      return (this.edSti.AudioTracks || []).filter(s => !core.includes(Number(s.TrackNumber)) || (own && Number(s.TrackNumber) === cur))
+        .map(s => ({ tn: Number(s.TrackNumber), label: this.edAudioSrcLabel(s) }));
+    },
+    edAudioSrcValue(a) {
+      const cur = Number(((a && a.ScannedTrack) || {}).TrackNumber);
+      return (a.Encoder || {}).ShortName === 'copy:dts' ? this.edAudioTn(a) : cur;
+    },
+    // Co bude s jádrem: 'in' = jedna stopa a jádro v ní, 'split' = jádro navíc jako další stopa, '' = netýká se
+    edDtsState(i) {
+      const a = (this.ed.task.AudioTracks || [])[i];
+      if (this.edDtsFullOf(i)) return this.ed.dtsMode === 'merge' ? 'in' : 'split';
+      const sn = ((a || {}).Encoder || {}).ShortName;
+      return ['copy', 'copy:dtshd'].includes(sn) && (this.edDtsSrc[this.edAudioTn(a)] || /DTS(-HD|:X)/i.test(this.edAudioSrcTrack(a).Description || '')) ? 'in' : '';
+    },
+    edDtsCanSplit(i) { return this.edDtsState(i) === 'in' && Boolean(this.edDtsFullOf(i) || this.edDtsCoreTn(this.ed.task.AudioTracks[i])); },
+    // číslo stopy s jádrem: na disku podle struktury, v MKV jádro, které uživatel před chvílí sloučil (dtsWas)
+    edDtsCoreTn(a) { const tn = this.edAudioTn(a); return (this.edDtsSrc[tn] || {}).core || this.ed.dtsWas[tn] || 0; },
+    edDtsBytes(i) {
+      const s = this.edDtsSrc[this.edAudioTn(this.ed.task.AudioTracks[i])], p = this.edDtsFullOf(i);
+      const n = (s && s.bytes) || (p ? (this.ed.m.dts.save_bytes || 0) / Math.max(1, this.ed.m.dts.pairs.length) : 0);
+      return n ? this.edFmtBytes(n) : '';
+    },
+    // Sloučení platí pro celou úlohu (worker jádra vynechá sám). Když má být u některé stopy jádro zvlášť, musí v seznamu
+    // být vidět přesně to, co vznikne: skrytá jádra ostatních stop z úlohy pryč a režim „zvlášť“
+    edDtsExplicit(i) {
+      const list = this.ed.task.AudioTracks, tr = list[i];
+      if (this.ed.dtsMode === 'merge') {
+        const rm = ((this.ed.m?.dts?.pairs) || []).filter(q => q.full != null && q.full !== i).map(q => q.index);
+        this.edAudioDrop(rm);
+        this.ed.dtsMode = 'keep_both';
+      }
+      return list.indexOf(tr);
+    },
+    edDtsSplit(i) {
+      const list = this.ed.task.AudioTracks, tr = list[i], core = this.edDtsCoreTn(tr);
+      i = this.edDtsExplicit(i);
+      if (!this.edDtsFullOf(i) && core) {
+        list.splice(i + 1, 0, { ScannedTrack: { TrackNumber: core }, Encoder: { ShortName: 'copy:dts', IsPassthru: true }, MixDown: '', Bitrate: 0,
+          SampleRate: 0, EncoderRateType: 0, Quality: null, Gain: 0, DRC: 0, TrackName: tr.TrackName || '' });
+        const d = this.ed.m.dts;
+        d.pairs = (d.pairs || []).map(q => ({ ...q, index: q.index > i ? q.index + 1 : q.index, full: q.full > i ? q.full + 1 : q.full })).concat([{ index: i + 1, full: i, track: core }]);
+      }
+      this.edChanged('');
+    },
+    edDtsMerge(i) {
+      const p = this.edDtsFullOf(i), list = this.ed.task.AudioTracks;
+      if (p) {
+        this.ed.dtsWas = { ...this.ed.dtsWas, [this.edAudioTn(list[i])]: Number((list[p.index].ScannedTrack || {}).TrackNumber) };
+        this.edAudioDrop([p.index]);
+      }
+      this.edChanged('');
+    },
+    // Záložní AC3 jedním kliknutím (2.16.0-dev.27): jen u stopy, kterou každá televize nepřehraje a která AC3 ještě nemá
+    edNeedsAc3(a, i) {
+      const sn = ((a || {}).Encoder || {}).ShortName || '';
+      if (this.edTrackRole(a) === 'ac3' || !/^(copy|copy:(dts|dtshd|truehd|flac|alac|pcm)|flac\d*|alac\d*|pcm\d*|truehd)$/.test(sn)) return false;
+      const p = this.edDtsPairOf(i);
+      if (p && p.full != null) return false;
+      const tn = this.edAudioTn(a), mate = ((this.edSti.HBC || {}).AudioCore) || {};
+      return !this.ed.task.AudioTracks.some(b => b !== a && /^(ac3|eac3|copy:ac3|copy:eac3|\w*aac|copy:aac)$/.test((b.Encoder || {}).ShortName || '')
+        && (this.edAudioTn(b) === tn || (mate[String(tn - 1)] === 'truehd' && this.edAudioTn(b) === tn - 1)));
+    },
+    edAddAc3(a, i) {
+      const p = this.edDtsFullOf(i), at = Math.max(i, p ? p.index : i) + 1;
+      const list = this.ed.task.AudioTracks;
+      list.splice(at, 0, { ScannedTrack: { TrackNumber: this.edAudioTn(a) }, Encoder: { ShortName: 'ac3' }, MixDown: '', Bitrate: 0, SampleRate: 0,
+        EncoderRateType: 0, Quality: null, Gain: 0, DRC: 0, TrackName: 'Compatibility Track', HBC: { role: 'ac3', o: 'manual' } });
+      const d = this.ed.m && this.ed.m.dts;
+      if (d && Array.isArray(d.pairs)) d.pairs = d.pairs.map(q => ({ ...q, index: q.index >= at ? q.index + 1 : q.index, full: q.full >= at ? q.full + 1 : q.full }));
+      this.edChanged('');
+    },
     edPassthruOn(short) { return (this.ed.task.AudioPassthruOptions || []).some(x => (x.ShortName || x) === short); },
     edTogglePassthru(short) {
       const t = this.ed.task;
@@ -8030,8 +8165,8 @@ const HB_APP = createApp({
     edAudioCoreOf(a) {
       // Blu-ray z Nových úloh: na disku jedna stopa, HandBrake z ní dělá dvě (AC3 + TrueHD, DTS + DTS-HD MA)
       const m = ((this.edSti.HBC || {}).AudioCore) || {};
-      const k = m[String((a && a.ScannedTrack || {}).TrackNumber)];
-      return k ? this.t('ed_aud_core_' + k) : '';
+      const tn = String((a && a.ScannedTrack || {}).TrackNumber);
+      return m[tn] && this.edAudioTn(a) === Number(tn) ? this.t('ed_aud_core_' + m[tn]) : '';       // DTS řekne nabídka kodeků
     },
     edAudioSrcVals(a) {
       // passthru: mix, vzorkování a datový tok zůstanou jako ve zdroji – ukázat je (jen pro čtení)
@@ -8041,10 +8176,6 @@ const HB_APP = createApp({
       const kb = Number((desc.match(/(\d+)\s*kbps/i) || [])[1] || 0) || Math.round(Number(s.Bitrate || 0) / 1000);
       const sr = Number(s.SampleRate || 0);
       return { mix: ch, sr: sr ? String(sr / 1000).replace('.', this.uiLang === 'cs' ? ',' : '.') : '', br: kb ? String(kb) : this.t('ed_aud_br_variable') };
-    },
-    edDtsToggle() {
-      this.ed.dtsMode = this.ed.dtsMode === 'merge' ? 'keep_both' : 'merge';
-      this.edChanged('');
     },
     edFmtBytes(b) {
       const n = Number(b || 0);
@@ -8072,6 +8203,29 @@ const HB_APP = createApp({
       const list = this.ed.task.SubtitleTracks || (this.ed.task.SubtitleTracks = []);
       if (v === 'fas') list.push({ SourceTrack: { IsFakeForeignAudioScanTrack: true, TrackNumber: 0 }, Forced: true, Burned: false, Default: false });
       else list.push({ SourceTrack: { TrackNumber: Number(v) }, Forced: false, Burned: false, Default: false });
+      this.edChanged('');
+    },
+    // Přidání víc stop najednou a výběr znovu podle pravidel – jako nabídka Tracks a Reload v HandBrake GUI (2.16.0-dev.27).
+    // kind 'audio' | 'subs', what 'all' | 'langs' (jazyky z Nastavení → Příprava) | 'cc' (skryté titulky)
+    edLeft(kind, what = 'all') {
+      const a = kind === 'audio', t = this.ed.task || {};
+      const used = a ? (t.AudioTracks || []).map(x => this.edAudioTn(x)) : (t.SubtitleTracks || []).filter(x => !x.IsSrtSubtitle).map(x => Number((x.SourceTrack || {}).TrackNumber));
+      const langs = ((this.state.settings || {}).prep_track_rules || {}).langs || [];
+      const menu = a ? this.edAudioMenu().map(x => x.tn) : null;
+      return ((a ? this.edSti.AudioTracks : this.edSti.Subtitles) || []).filter(s => {
+        const n = Number(s.TrackNumber), lc = String(s.LanguageCode || s.LanguageCodeClean || 'und').toLowerCase();
+        return !used.includes(n) && (!menu || menu.includes(n))
+          && (what !== 'langs' || langs.includes(['nob', 'nno'].includes(lc) ? 'nor' : lc)) && (what !== 'cc' || /^(CC|EIA)/i.test(s.TypeString || ''));
+      });
+    },
+    edAddLeft(kind, what = 'all') {
+      for (const s of this.edLeft(kind, what)) {
+        const tn = Number(s.TrackNumber);
+        if (kind === 'audio') {
+          this.ed.task.AudioTracks.push({ ScannedTrack: { TrackNumber: tn }, Encoder: { ShortName: 'copy', IsPassthru: true }, MixDown: '', Bitrate: 0,
+            SampleRate: 0, EncoderRateType: 0, Quality: null, Gain: 0, DRC: 0, TrackName: s.Name || '' });
+        } else this.ed.task.SubtitleTracks.push({ SourceTrack: { TrackNumber: tn }, Forced: false, Burned: false, Default: false, Name: s.Name || '' });
+      }
       this.edChanged('');
     },
     edSrtAdd(path) {

@@ -204,7 +204,7 @@ def meta_of(payload) -> str:
     """Souhrn dat úlohy pro odchylky (Job.hbc_meta) – počítá se, když se úloha změní (import, úprava, dokončení),
     karta úlohy pak nemusí číst celé zadání: {"m": ruční doplňky, "p": z presetu, "pcm": má LPCM, "pc": stop LPCM
     převedených na jiný kodek (volba u stopy), "an": záložních AC3 podle pravidel, "ac": záložních AC3 teď, "ao": preset
-    záložní AC3 vypnul (True) nebo úloha „Přesně jako HandBrake“ ("manual"), "di": prokládaný bez filtru}."""
+    záložní AC3 vypnul (True) nebo úloha „Přesně jako HandBrake“ ("manual"), "di": prokládaný bez filtru, "dn": není co slučovat}."""
     it = item_of(payload)
     if not it:
         return ""
@@ -221,6 +221,8 @@ def meta_of(payload) -> str:
          "ao": "manual" if hbc.get("ac3_off_job") else bool(hbc.get("ac3_off_preset")),
          "di": bool((sti.get("HBC") or {}).get("InterlaceDetected") and not int(t.get("DeinterlaceFilter") or 0)
                     and hbc.get("origin") == "web")}
+    if "dts" in m["m"] and not pr.dts_merged_cores({"AudioTracks": tracks}):
+        m["dn"] = True                          # úloha žádné jádro DTS vedle DTS-HD MA nemá – volba nic nemění (2.16.0-dev.27)
     return json.dumps(m, separators=(",", ":"))
 
 
@@ -244,7 +246,7 @@ def static_devs_from_meta(meta) -> list:
             v, o = pre[k], "preset"
         else:
             continue
-        if v == s[k] or (k == "lpcm" and not d.get("pcm")):
+        if v == s[k] or (k == "lpcm" and not d.get("pcm")) or (k == "dts" and d.get("dn")):
             continue
         code = ("dts_merge" if v == "merge" else "dts_split") if k == "dts" else "%s_%s" % (k, "on" if v else "off")
         out.append({"k": code, "o": o})

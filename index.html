@@ -212,7 +212,8 @@ Core UI Architecture:
     .hb-tbl .hb-col-act { padding-left: 0.5rem; }
     /* Zvukové stopy v editoru (2.16.0-dev.25): dlouhý název stopy zkrátí výběr zdroje, ne celou tabulku – sloupec Název je vidět;
        když se tabulka přesto nevejde (malé okno, mobil), tlačítka vpravo mají podklad a nepřekrývají hodnoty pod sebou */
-    .hb-aud-src { width: 100%; max-width: 0; min-width: 17em; }
+    .hb-aud-src { width: 64%; max-width: 0; min-width: 17em; }
+    .hb-aud-name { width: 36%; max-width: 0; min-width: 11em; }
     .hb-aud-src > div { flex-wrap: wrap; }
     .hb-aud-src select { flex: 1 1 13em; }
     .hb-tbl[data-ed-aud-tbl] .hb-col-act { background: #090d16; }
@@ -7056,20 +7057,25 @@ Core UI Architecture:
                       <td class="font-mono text-slate-500">{{ edAudioNo(i) }}</td>
                       <td class="hb-aud-src">
                         <div class="flex items-center gap-1.5">
-                          <select :name="'ed_asrc' + i" :aria-label="t('ed_aud_source')" :value="a.ScannedTrack && a.ScannedTrack.TrackNumber" :title="edAudioSrcLabel(a.ScannedTrack)" @change="edSetAudioSrc(a, $event.target.value)" class="hb-field flex-1 min-w-0">
-                            <option v-for="s in (edSti.AudioTracks || [])" :key="'as' + s.TrackNumber" :value="s.TrackNumber">{{ edAudioSrcLabel(s) }}</option>
+                          <select :name="'ed_asrc' + i" :aria-label="t('ed_aud_source')" :value="edAudioSrcValue(a)" :title="(edAudioMenu(a).find(s => s.tn === edAudioSrcValue(a)) || {}).label" @change="edSetAudioSrc(a, $event.target.value)" class="hb-field flex-1 min-w-0">
+                            <option v-for="s in edAudioMenu(a)" :key="'as' + s.tn" :value="s.tn">{{ s.label }}</option>
                           </select>
-                          <template v-if="edDtsFullOf(i)">
-                            <span v-if="edDtsColorOf(i)" class="hb-dts-dot" :style="{ background: edDtsColorOf(i) }" :title="t('ed_dts_pair_tip')"></span>
-                            <span v-if="ed.dtsMode === 'merge'" class="hb-chip" :style="edDtsChipStyle(i)" :title="t('ed_dts_save_tip', edFmtBytes(ed.m.dts.save_bytes))">{{ t('ed_dts_plus_core') }}</span>
-                            <button type="button" @click="edDtsToggle()" @mouseenter="edDtsHot = true" @mouseleave="edDtsHot = false" @focus="edDtsHot = true" @blur="edDtsHot = false"
-                                    :title="t(ed.dtsMode === 'merge' ? 'ed_dts_split_tip' : 'ed_dts_merge_tip', edFmtBytes(ed.m.dts.save_bytes))" class="hb-btn hb-btn-xs hb-btn-sec shrink-0" data-ed-dts>
-                              <span class="ico-box text-violet-300" v-html="ico(ed.dtsMode === 'merge' ? 'x' : 'plus', 'w-3 h-3')"></span>{{ ed.dtsMode === 'merge' ? t('ed_dts_split_btn') : t('ed_dts_merge_btn') }}
+                          <!-- 2.16.0-dev.27: DTS-HD MA z disku je jedna stopa i s jádrem DTS; Rozdělit přidá jádro jako další stopu -->
+                          <template v-if="edDtsState(i)">
+                            <span v-if="edDtsState(i) === 'in'" class="hb-chip shrink-0" style="color: #a78bfa; border-color: #a78bfa; background: #a78bfa22" :title="t('ed_dts_in_tip')" data-ed-dts-in>{{ t('ed_dts_in') }}</span>
+                            <span v-else-if="edDtsColorOf(i)" class="hb-dts-dot" :style="{ background: edDtsColorOf(i) }" :title="t('ed_dts_pair_tip')"></span>
+                            <button v-if="edDtsCanSplit(i) || edDtsState(i) === 'split'" type="button" @click="edDtsState(i) === 'in' ? edDtsSplit(i) : edDtsMerge(i)"
+                                    @mouseenter="edDtsHot = true" @mouseleave="edDtsHot = false" @focus="edDtsHot = true" @blur="edDtsHot = false"
+                                    :title="t(edDtsState(i) === 'in' ? 'ed_dts_split_tip' : 'ed_dts_merge_tip', edDtsBytes(i))" class="hb-btn hb-btn-xs hb-btn-sec shrink-0" data-ed-dts>
+                              <span class="ico-box text-violet-300" v-html="ico(edDtsState(i) === 'in' ? 'x' : 'plus', 'w-3 h-3')"></span>{{ t(edDtsState(i) === 'in' ? 'ed_dts_split_btn' : 'ed_dts_merge_btn') }}
                             </button>
                           </template>
-                          <span v-else-if="edDtsPairOf(i) && edDtsPairOf(i).full != null" class="hb-chip shrink-0" :style="edDtsChipStyle(i)" :title="t('ed_dts_save_tip', edFmtBytes(ed.m.dts.save_bytes))">{{ t('ed_dts_core_of', edAudioNo(edDtsPairOf(i).full)) }}</span>
+                          <span v-else-if="edDtsPairOf(i) && edDtsPairOf(i).full != null" class="hb-chip shrink-0" :style="edDtsChipStyle(i)" :title="t('ed_dts_pair_tip')">{{ t('ed_dts_core_of', edAudioNo(edDtsPairOf(i).full)) }}</span>
                           <span v-else-if="edDtsPairOf(i)" class="hb-chip hb-chip-slate shrink-0">{{ t('ed_dts_core_short') }}</span>
                           <span v-else-if="edAudioCoreOf(a)" class="hb-chip hb-chip-slate shrink-0" :title="t('ed_aud_core_tip')" data-ed-core>{{ edAudioCoreOf(a) }}</span>
+                          <button v-if="edNeedsAc3(a, i)" type="button" @click="edAddAc3(a, i)" :title="t('ed_add_ac3_tip')" class="hb-btn hb-btn-xs hb-btn-sec shrink-0" data-ed-add-ac3>
+                            <span class="ico-box text-teal-300" v-html="ico('plus', 'w-3 h-3')"></span>{{ t('ed_addon_ac3') }}
+                          </button>
                           <template v-if="edTrackRole(a) === 'ac3'">
                             <span class="hb-chip hb-chip-teal shrink-0" :title="t('ed_role_ac3_tip')" data-ed-role-ac3>{{ t('ed_role_ac3') }}</span>
                             <span v-for="ob in [origBadge(edTrackRoleOrigin(a))]" :key="'ro' + i" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
@@ -7094,7 +7100,7 @@ Core UI Architecture:
                           <span v-if="edLpcmResult(a, i)" class="text-[11px] text-slate-400" data-ed-lpcm-res>→ {{ edLpcmResult(a, i) }}</span>
                         </div>
                         <select v-else :name="'ed_aenc' + i" :aria-label="t('ed_aud_codec')" :value="a.Encoder && a.Encoder.ShortName" @change="edSetAudioEncoder(a, $event.target.value)" class="hb-field">
-                          <option v-for="e in edAudioEncoders()" :key="'ae' + e.ShortName" :value="e.ShortName">{{ e.DisplayName }}</option>
+                          <option v-for="e in edAudioEncoders(a)" :key="'ae' + e.ShortName" :value="e.ShortName" :disabled="e.off && e.ShortName !== (a.Encoder || {}).ShortName">{{ e.DisplayName }}</option>
                         </select>
                       </td>
                       <template v-if="edAudioIsPass(a)">
@@ -7124,7 +7130,7 @@ Core UI Architecture:
                         <td><input type="number" min="-20" max="20" :name="'ed_again' + i" :aria-label="t('ed_aud_gain')" v-model.number="a.Gain" @change="edChanged('')" class="hb-field font-mono w-14"></td>
                         <td><input type="number" min="0" max="4" step="0.1" :name="'ed_adrc' + i" aria-label="DRC" v-model.number="a.DRC" @change="edChanged('')" class="hb-field font-mono w-14"></td>
                       </template>
-                      <td><input type="text" :name="'ed_aname' + i" :aria-label="t('ed_aud_name')" v-model="a.TrackName" @change="edChanged('')" class="hb-field w-40"></td>
+                      <td class="hb-aud-name"><input type="text" :name="'ed_aname' + i" :aria-label="t('ed_aud_name')" :title="a.TrackName || ''" v-model="a.TrackName" @change="edChanged('')" class="hb-field w-full"></td>
                       <td class="hb-col-act">
                         <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, -1)" :disabled="!edAudioCanMove(i, -1)" :aria-label="t('ed_move_up')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span></button>
                         <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, 1)" :disabled="!edAudioCanMove(i, 1)" :aria-label="t('ed_move_down')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-down', 'w-3.5 h-3.5')"></span></button>
@@ -7135,15 +7141,21 @@ Core UI Architecture:
                   </tbody>
                 </table>
               </div>
-              <div v-if="edDtsLanes.length || ed.dtsMode === 'merge' && (ed.m.dts && ed.m.dts.pairs || []).length" class="flex flex-wrap items-center gap-2 text-slate-400" data-ed-dts-legend>
-                <span class="inline-flex items-center gap-1"><span v-for="p in edDtsLanes" :key="'lg' + p.a" class="hb-dts-dot" :style="{ background: p.color }"></span></span>
-                <span>{{ t(ed.dtsMode === 'merge' ? 'ed_dts_legend_merged' : 'ed_dts_legend', (ed.m.dts.pairs || []).length, edFmtBytes(ed.m.dts.save_bytes)) }}</span>
-                <span v-for="ob in [origBadge(ed.dtsMode === ed.m.dts_setting ? (edAddon('dts').o === 'preset' ? 'preset' : 'settings') : 'manual')]" :key="'dob'" class="hb-orig" :class="ob.cls" :title="ob.tip"><span class="ico-box" v-html="ico(ob.ico, 'w-3 h-3')"></span>{{ ob.label }}</span>
-              </div>
               <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-2">
                 <button type="button" @click="edAudioAdd()" :disabled="!(edSti.AudioTracks || []).length" class="hb-btn hb-btn-sec hb-btn-s">
                   <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('ed_aud_add') }}</span>
                 </button>
+                <button type="button" @click="edAddLeft('audio')" :disabled="!edLeft('audio').length" class="hb-btn hb-btn-sec hb-btn-s" data-ed-left-audio>
+                  <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('ed_trk_left', edLeft('audio').length) }}</span>
+                </button>
+                <button v-if="(((state.settings || {}).prep_track_rules || {}).langs || []).length" type="button" @click="edAddLeft('audio', 'langs')" :disabled="!edLeft('audio', 'langs').length" :title="t('ed_trk_left_langs_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-ed-left-langs-audio>
+                  <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('ed_trk_left_langs', edLeft('audio', 'langs').length) }}</span>
+                </button>
+                <button type="button" @click="edChanged('rules_audio')" :title="t('ed_trk_rules_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-ed-rules-audio>
+                  <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('ed_trk_rules') }}</span>
+                </button>
+                </div>
                 <details class="hb-well p-2.5 max-w-xl">
                   <summary class="cursor-pointer font-bold text-slate-300">{{ t('ed_aud_autopass') }}</summary>
                   <div class="text-[11px] text-slate-500 mt-1">{{ t('ed_aud_autopass_tip') }}</div>
@@ -7178,10 +7190,10 @@ Core UI Architecture:
                       <th class="w-7"></th>
                       <th class="w-7">#</th>
                       <th>{{ t('ed_sub_source') }}</th>
-                      <th class="px-2 py-1.5 text-center">{{ t('ed_sub_forced') }}</th>
-                      <th class="px-2 py-1.5 text-center">{{ t('ed_sub_burn') }}</th>
-                      <th class="px-2 py-1.5 text-center">{{ t('ed_sub_default') }}</th>
-                      <th class="px-2 py-1.5 text-left">{{ t('ed_aud_name') }}</th>
+                      <th class="w-32" style="text-align: center">{{ t('ed_sub_forced') }}</th>
+                      <th class="w-32" style="text-align: center">{{ t('ed_sub_burn') }}</th>
+                      <th class="w-32" style="text-align: center">{{ t('ed_sub_default') }}</th>
+                      <th class="hb-aud-name">{{ t('ed_aud_name') }}</th>
                       <th class="px-2 py-1.5"></th>
                     </tr>
                   </thead>
@@ -7205,7 +7217,7 @@ Core UI Architecture:
                       <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Forced" @change="edSubFlag(s, 'Forced')" :aria-label="t('ed_sub_forced')" class="accent-sky-500 cursor-pointer"></td>
                       <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Burned" @change="edSubFlag(s, 'Burned')" :disabled="s.CanBeBurned === false" :aria-label="t('ed_sub_burn')" class="accent-sky-500 cursor-pointer disabled:opacity-30"></td>
                       <td class="px-2 py-1 text-center"><input type="checkbox" :checked="s.Default" @change="edSubFlag(s, 'Default')" :aria-label="t('ed_sub_default')" class="accent-sky-500 cursor-pointer"></td>
-                      <td class="px-2 py-1"><input type="text" :name="'ed_sname' + i" :aria-label="t('ed_aud_name')" v-model="s.Name" @change="edChanged('')" class="hb-field w-40"></td>
+                      <td class="hb-aud-name"><input type="text" :name="'ed_sname' + i" :aria-label="t('ed_aud_name')" :title="s.Name || ''" v-model="s.Name" @change="edChanged('')" class="hb-field w-full"></td>
                       <td class="px-2 py-1 whitespace-nowrap">
                         <button type="button" @click="edTrackMove(ed.task.SubtitleTracks, i, -1)" :disabled="i === 0" :aria-label="t('ed_move_up')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span></button>
                         <button type="button" @click="edTrackMove(ed.task.SubtitleTracks, i, 1)" :disabled="i === ed.task.SubtitleTracks.length - 1" :aria-label="t('ed_move_down')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-down', 'w-3.5 h-3.5')"></span></button>
@@ -7222,6 +7234,18 @@ Core UI Architecture:
                   <option value="fas">{{ t('ed_sub_fas') }}</option>
                   <option v-for="s in edSubSources" :key="'ss' + s.TrackNumber" :value="s.TrackNumber">{{ edSubSrcLabel(s) }}</option>
                 </select>
+                <button type="button" @click="edAddLeft('subs')" :disabled="!edLeft('subs').length" class="hb-btn hb-btn-sec hb-btn-s" data-ed-left-subs>
+                  <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('ed_trk_left', edLeft('subs').length) }}</span>
+                </button>
+                <button v-if="(((state.settings || {}).prep_track_rules || {}).langs || []).length" type="button" @click="edAddLeft('subs', 'langs')" :disabled="!edLeft('subs', 'langs').length" :title="t('ed_trk_left_langs_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-ed-left-langs-subs>
+                  <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('ed_trk_left_langs', edLeft('subs', 'langs').length) }}</span>
+                </button>
+                <button v-if="edLeft('subs', 'cc').length" type="button" @click="edAddLeft('subs', 'cc')" class="hb-btn hb-btn-sec hb-btn-s" data-ed-left-cc>
+                  <span class="ico-box" v-html="ico('plus', 'w-3.5 h-3.5')"></span><span>{{ t('ed_trk_left_cc', edLeft('subs', 'cc').length) }}</span>
+                </button>
+                <button type="button" @click="edChanged('rules_subs')" :title="t('ed_trk_rules_tip')" class="hb-btn hb-btn-sec hb-btn-s" data-ed-rules-subs>
+                  <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span><span>{{ t('ed_trk_rules') }}</span>
+                </button>
                 <select v-if="ed.m.srt_files && ed.m.srt_files.length" name="ed_srt_add" :aria-label="t('ed_sub_add_file')" value="" @change="edSrtAdd($event.target.value); $event.target.value = ''" class="hb-field">
                   <option value="">{{ t('ed_sub_add_file') }}</option>
                   <option v-for="f in ed.m.srt_files" :key="'sf' + f.path" :value="f.path">{{ f.name }} ({{ f.lang || 'und' }})</option>

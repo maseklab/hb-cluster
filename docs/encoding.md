@@ -32,7 +32,7 @@ All of this is set in **Settings → Video Processing**.
 Jobs prepared in the web interface follow your languages. Choose them in the first-run wizard or any time in **Settings → Prepare** – the only place for the HB Cluster presets (also when you export them to HandBrake) and for your own ones.
 
 - **No language chosen** – all audio tracks and subtitles stay, with the languages in the order of the source.
-- **Languages chosen** – they stay in your order, the first one is yours, and tracks without a language come after them. The other languages are left out, or kept at the end. A film that has none of your languages keeps its first audio track.
+- **Languages chosen** – they stay in your order, the first one is yours, and tracks without a language come after them. The other languages are left out, or kept at the end. A film that has none of your languages keeps the best audio track of each language it has and waits for a check.
 - **Commentaries** – kept at the end of their language, or left out. They are recognized by the name of the track, which Blu-ray discs do not have.
 - **Fallback AC3** – for devices that cannot play TrueHD, DTS-HD MA, LPCM or FLAC: for every language, only for the first one, or off. Until you set it, every language you chose gets one; with no languages chosen only the first language of the film. The track is named *Compatibility Track*; you can change the name in the job editor (*Audio → Name*).
 

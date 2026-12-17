@@ -359,6 +359,20 @@ def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str
     return added
 
 
+def _best_per_lang(audio: list) -> list:
+    """Z každého jazyka nejlepší stopa, její jádro DTS (Sloučit / Rozdělit platí jako jindy) a hotová AC3 / E-AC3 / AAC se
+    stejným počtem kanálů, která poslouží jako záložní."""
+    out = []
+    for lc in dict.fromkeys(_lang_of(t.get("ScannedTrack")) for t in audio):
+        own = [t for t in audio if _lang_of(t.get("ScannedTrack")) == lc]
+        best = min(own, key=lambda t: audio_quality_key(t.get("ScannedTrack") or {}))
+        cls = ch_class(out_channels(best))
+        more = [next((t for t in own if t is not best and ch_class(out_channels(t)) == cls and ok(t)), None) for ok in
+                ((lambda t: str(out_family(best)).startswith("dtshd") and out_family(t) == "dts"), _plays_everywhere)]
+        out += [t for t in own if t is best or any(t is m for m in more)]
+    return out
+
+
 def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_origin: str = "settings") -> dict:
     """Upraví AudioTracks a SubtitleTracks úlohy podle pravidel. Vrátí zprávu
     {"langs": [...], "missing_first": bool, "no_audio_first": bool, "commentary": n, "ac3_added": počet}.
@@ -369,12 +383,17 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
     src_s = sti.get("Subtitles") or []
     langs_a = _ordered_langs(rules, src_a)
     langs_s = _ordered_langs(rules, src_s)
+    # Film nemá zvuk v žádném z vybraných jazyků (2.16.0-dev.27): nejlepší stopa z každého, který má, ať nezmizí původní
+    # znění. Dřív zůstala jen první stopa zdroje – u Blu-ray ztrátové jádro DTS prvního dabingu.
+    foreign = bool(src_a) and bool(rules.get("langs")) and not any(_lang_of(t) in langs_a for t in src_a)
+    if foreign:
+        langs_a = list(dict.fromkeys(_lang_of(t) for t in src_a))
     rep = {"langs": list(rules["langs"]), "missing_first": False, "no_audio_first": False, "commentary": 0,
            "ac3_added": 0}
     # --- zvuk: výběr jako HandBrake GUI, ale s jazyky z pravidel a všemi stopami v nich
     v2 = dict(v)
     # jen jazyky, které zdroj má: první stopa (hlavní) je pak z prvního jazyka pravidel, který ve filmu je – ne první
-    # stopa zdroje v jazyce mimo pravidla; když zdroj nemá žádný z jazyků, zůstane první stopa zdroje (jako GUI)
+    # stopa zdroje v jazyce mimo pravidla
     v2["AudioLanguages"] = _source_codes(langs_a, src_a) or langs_a or ["und"]
     v2["AudioAll"] = True
     audio = jb.select_audio(sti, v2) if langs_a else []
@@ -389,6 +408,8 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
             comm.append(tr)
         else:
             keep.append(tr)
+    if foreign:
+        keep = _best_per_lang(keep)
     rep["commentary"] = len(comm)
     if rules["commentary"] == "keep" and comm:
         # komentáře na konec svého jazyka
@@ -553,6 +574,13 @@ def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None, forced_src=(
                 a_out[ci]["core"] = core_flag
             if hi < len(a_out):
                 a_out[hi]["merged"] = core_flag
+    if dts is not None:
+        # kopírovaná DTS-HD MA bez samostatného jádra v úloze ho má v sobě vždy (2.16.0-dev.27)
+        for k, tr in enumerate(tracks):
+            st = tr.get("ScannedTrack") or {}
+            if a_out[k]["copy"] and k not in cores.values() and _dts_fam(st, st.get("Description")) == "dtshd" \
+                    and str((tr.get("Encoder") or {}).get("ShortName") or "") in ("copy", "copy:dtshd"):
+                a_out[k]["merged"] = "drop"
     s_out = []
     for tr in (task or {}).get("SubtitleTracks") or []:
         st = tr.get("SourceTrack") or {}

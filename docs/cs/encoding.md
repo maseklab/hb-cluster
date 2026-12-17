@@ -32,7 +32,7 @@ Vše se nastavuje v **Nastavení → Zpracování videa**.
 Úlohy připravené ve webu se řídí vašimi jazyky. Vyberete je v průvodci prvním spuštěním nebo kdykoli v **Nastavení → Příprava** – je to jediné místo pro presety HB Clusteru (i při exportu do HandBrake) a pro vlastní presety.
 
 - **Nic nevybráno** – zůstanou všechny zvukové stopy i titulky, jazyky v pořadí zdroje.
-- **Vybrané jazyky** – zůstanou ve vašem pořadí, první je váš, za nimi stopy bez uvedeného jazyka. Ostatní jazyky se vynechají, nebo zůstanou na konci. Film, který nemá žádný z vašich jazyků, si nechá první zvukovou stopu.
+- **Vybrané jazyky** – zůstanou ve vašem pořadí, první je váš, za nimi stopy bez uvedeného jazyka. Ostatní jazyky se vynechají, nebo zůstanou na konci. Film, který nemá žádný z vašich jazyků, si nechá nejlepší zvukovou stopu z každého jazyka, který má, a čeká na kontrolu.
 - **Komentáře** – zůstanou na konci svého jazyka, nebo se vynechají. Poznají se podle názvu stopy, který disky Blu-ray nemají.
 - **Záložní AC3** – pro zařízení, která nepřehrají TrueHD, DTS-HD MA, LPCM nebo FLAC: pro každý jazyk, jen pro první, nebo vypnuto. Dokud to nenastavíte, dostane ji každý vybraný jazyk; bez vybraných jazyků jen první jazyk filmu. Stopa se jmenuje *Compatibility Track*, název jde změnit v editoru úlohy (*Zvuk → Název*).
 
