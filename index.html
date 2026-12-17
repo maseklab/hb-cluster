@@ -210,6 +210,12 @@ Core UI Architecture:
     .hb-tbl .hb-col-act { position: sticky; right: 0; text-align: right; white-space: nowrap; }
     /* Sloupec akcí (2.16.0-dev.13): ikonová tlačítka 32 px s popiskem jako ve Frontě – sloupec má pevnou šířku */
     .hb-tbl .hb-col-act { padding-left: 0.5rem; }
+    /* Zvukové stopy v editoru (2.16.0-dev.25): dlouhý název stopy zkrátí výběr zdroje, ne celou tabulku – sloupec Název je vidět;
+       když se tabulka přesto nevejde (malé okno, mobil), tlačítka vpravo mají podklad a nepřekrývají hodnoty pod sebou */
+    .hb-aud-src { width: 100%; max-width: 0; min-width: 17em; }
+    .hb-aud-src > div { flex-wrap: wrap; }
+    .hb-aud-src select { flex: 1 1 13em; }
+    .hb-tbl[data-ed-aud-tbl] .hb-col-act { background: #090d16; }
     /* Strom úloh zdroje (2.16.0-dev.13, bod 8.45): úlohy filmu a díly seriálu odsazené pod zdrojem a spojené čarou jako
        v prohlížeči souborů. Šipka rozbalení (.hb-tree-caret, 20 px) stojí ve sloupci Film vlevo; řádky bez šipky mají stejné
        místo prázdné (.hb-tree-slot), takže názvy jsou pod sebou. Čára vede ze středu šipky (12 px buňka + 10 px) dolů
@@ -7028,7 +7034,7 @@ Core UI Architecture:
                   <thead>
                     <tr>
                       <th class="w-7"></th>
-                      <th v-if="edDtsLanes.length" class="hb-dts-gut" :style="{ width: edDtsGutW }"></th>
+                      <th v-if="edDtsLanes.length" class="hb-dts-gut" :style="{ width: edDtsGutW, minWidth: edDtsGutW }"></th>
                       <th class="w-7">#</th>
                       <th>{{ t('ed_aud_source') }}</th>
                       <th>{{ t('ed_aud_codec') }}</th>
@@ -7048,9 +7054,9 @@ Core UI Architecture:
                         <span v-for="g in edDtsGut(i)" :key="g.k" :class="g.cls" :style="g.style">{{ g.t || '' }}</span>
                       </td>
                       <td class="font-mono text-slate-500">{{ edAudioNo(i) }}</td>
-                      <td class="min-w-[17em]">
+                      <td class="hb-aud-src">
                         <div class="flex items-center gap-1.5">
-                          <select :name="'ed_asrc' + i" :aria-label="t('ed_aud_source')" :value="a.ScannedTrack && a.ScannedTrack.TrackNumber" @change="edSetAudioSrc(a, $event.target.value)" class="hb-field flex-1 min-w-0">
+                          <select :name="'ed_asrc' + i" :aria-label="t('ed_aud_source')" :value="a.ScannedTrack && a.ScannedTrack.TrackNumber" :title="edAudioSrcLabel(a.ScannedTrack)" @change="edSetAudioSrc(a, $event.target.value)" class="hb-field flex-1 min-w-0">
                             <option v-for="s in (edSti.AudioTracks || [])" :key="'as' + s.TrackNumber" :value="s.TrackNumber">{{ edAudioSrcLabel(s) }}</option>
                           </select>
                           <template v-if="edDtsFullOf(i)">
@@ -7118,7 +7124,7 @@ Core UI Architecture:
                         <td><input type="number" min="-20" max="20" :name="'ed_again' + i" :aria-label="t('ed_aud_gain')" v-model.number="a.Gain" @change="edChanged('')" class="hb-field font-mono w-14"></td>
                         <td><input type="number" min="0" max="4" step="0.1" :name="'ed_adrc' + i" aria-label="DRC" v-model.number="a.DRC" @change="edChanged('')" class="hb-field font-mono w-14"></td>
                       </template>
-                      <td><input type="text" :name="'ed_aname' + i" :aria-label="t('ed_aud_name')" v-model="a.TrackName" @change="edChanged('')" class="hb-field w-32"></td>
+                      <td><input type="text" :name="'ed_aname' + i" :aria-label="t('ed_aud_name')" v-model="a.TrackName" @change="edChanged('')" class="hb-field w-40"></td>
                       <td class="hb-col-act">
                         <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, -1)" :disabled="!edAudioCanMove(i, -1)" :aria-label="t('ed_move_up')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span></button>
                         <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, 1)" :disabled="!edAudioCanMove(i, 1)" :aria-label="t('ed_move_down')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-down', 'w-3.5 h-3.5')"></span></button>

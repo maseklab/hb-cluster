@@ -468,7 +468,7 @@ def frames_key(spec: dict, fset: str, positions: list) -> str:
     w = SETS[fset]["width"]
     raw = "|".join(str(x) for x in (FRAMES_FORMAT, spec["rel"], spec.get("fp", ""), spec["src_kind"], spec["title"],
                                     spec["playlist"], fset, ",".join(f"{p:.3f}" for p in positions), w,
-                                    int(bool(spec["hdr"])), int(bool(spec["interlaced"]))))
+                                    int(bool(spec["hdr"])), 2 * int(bool(spec["interlaced"]))))     # 2 = Bwdif se sousedními snímky
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:32]
 
 

@@ -225,6 +225,7 @@ _worker_locales_lock = threading.RLock()
 local_md5_cache = {}
 _pending_audio_titles = {}
 _pending_audio_titles_lock = threading.Lock()
+_pending_sub_forced = {}           # vynucené titulky výstupu HandBrake (mark_forced_subtitles), stejný zámek jako názvy zvuku
 _x265_ver_cache = {}
 
 
@@ -233,6 +234,7 @@ def clear_pending_audio_titles(working_dest: str):
         return
     with _pending_audio_titles_lock:
         _pending_audio_titles.pop(os.path.abspath(working_dest), None)
+        _pending_sub_forced.pop(os.path.abspath(working_dest), None)
 
 
 def rekey_pending_audio_titles(old_dest: str, new_dest: str):
@@ -2604,6 +2606,89 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         return True, f"Audio:{len(act_audio)}/{len(exp_audio)} OK, Sub:{len(act_subs)} OK"
     except Exception:
         return True, STREAM_AUDIT_SKIPPED
+
+
+# Vynucené titulky podle názvu stopy („Czech Forced“, „vynucené“, „Forcés“…), ne „non-forced“
+SUB_FORCED_NAME_RE = re.compile(r"(?<!non-)(?<!non )(?<!not )\bforced\b|vynucen|nur.?erzwungen|\bforcés?\b", re.I)
+# Titulky ze souboru: „forced“ až na konci názvu („Film.cs.forced.srt“) – ne film, který se tak jmenuje. Stejné jako
+# prep_rules.SUB_FILE_FORCED_RE (plán úlohy).
+SUB_FILE_FORCED_RE = re.compile(r".[^a-z]forced(?:[^a-z0-9]{1,3}[a-z0-9-]{2,5}){0,2}[^a-z0-9]*$", re.I)
+
+
+def source_forced_subtitles(s_info: dict, src_path: str = "", ffprobe_bin: str = "") -> set:
+    """Čísla titulků zdroje (TrackNumber HandBrake), které mají ve zdroji příznak „vynucené“. Úloha z Přípravy je nese
+    v SourceTitleInfo.HBC.SubForced; u fronty z HandBrake GUI se přečtou ze souboru (src_path), když počet titulků sedí."""
+    hbc = s_info.get("HBC") if isinstance(s_info, dict) and isinstance(s_info.get("HBC"), dict) else {}
+    if isinstance(hbc.get("SubForced"), list):
+        return {int(x) for x in hbc["SubForced"] if str(x).isdigit()}
+    # bez Foreign Audio Scan a skrytých titulků z obrazu (CC608, CC708) – ty v souboru jako stopa nejsou
+    subs = s_info.get("Subtitles") if isinstance(s_info, dict) else None
+    nums = [x["TrackNumber"] for x in (subs if isinstance(subs, list) else []) if isinstance(x, dict) and isinstance(x.get("TrackNumber"), int)
+            and not x.get("IsFakeForeignAudioScanTrack") and x["TrackNumber"] != 0 and x.get("SubtitleType") not in (1, 2)]
+    if not nums or not ffprobe_bin or not os.path.isfile(src_path or "") or str(src_path).lower().endswith(".iso"):
+        return set()
+    sts = _ffprobe_subtitles(src_path, ffprobe_bin)
+    return {n for n, x in zip(nums, sts) if x["forced"]} if len(sts) == len(nums) else set()
+
+
+def subtitle_forced_in_source(t: dict, forced_nums: set) -> bool:
+    """Je titulek úlohy ve zdroji celý vynucený? Příznak zdroje (forced_nums, libhb „Attributes“), jinak název stopy."""
+    so = t.get("SourceTrack") or t.get("ScannedTrack") or {}
+    at = so.get("Attributes") if isinstance(so.get("Attributes"), dict) else {}
+    if at.get("Forced") or (so.get("TrackNumber") or t.get("Track")) in (forced_nums or ()):
+        return True
+    return any(SUB_FORCED_NAME_RE.search(str(x)) for x in (so.get("Name"), job_subtitle_track_name(t)) if x)
+
+
+def _ffprobe_subtitles(path: str, ffprobe_bin: str) -> list:
+    """Titulkové stopy souboru v pořadí: [{"lang", "title", "forced"}] ([] i při chybě)."""
+    try:
+        res = subprocess.run([ffprobe_bin, "-v", "error", "-select_streams", "s", "-show_entries",
+                              "stream=index:stream_disposition=forced:stream_tags=language,title", "-of", "json", path],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                             creationflags=SubprocFlags())
+        sts = json.loads(res.stdout or "{}").get("streams") or [] if res.returncode == 0 else []
+    except Exception:
+        return []
+    return [{"lang": str((x.get("tags") or {}).get("language") or "und"), "title": str((x.get("tags") or {}).get("title") or ""),
+             "forced": bool((x.get("disposition") or {}).get("forced"))} for x in sts]
+
+
+def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bin: str = None) -> tuple:
+    """Vynucené titulky dostanou v MKV příznak „vynucené“ (2.16.0-dev.25). HandBrake ho ze zdroje nepřenáší, zůstane jen
+    název a pořadí stopy, a přehrávač (Plex, Kodi…) je pak sám nezapne. Volá se hned po HandBrake – post-processing už
+    příznaky jen opíše. → (druh každé titulkové stopy výstupu: "" běžná / "src" vynucená už ve zdroji / "only" jen vynucené
+    podle úlohy / "copy" přidaná kopie jen vynucených / "fas" Foreign Audio Scan, pořadí stop, kterým se příznak doplnil);
+    ([], prázdné) = stopy výstupu nejde s jistotou přiřadit, nic se nemění."""
+    if not mkv_path:
+        return [], set()
+    with _pending_audio_titles_lock:
+        exp = _pending_sub_forced.pop(os.path.abspath(mkv_path), None)
+    if not exp or not ffprobe_bin or not os.path.isfile(mkv_path) or not output_is_mkv(mkv_path):
+        return [], set()
+    act = _ffprobe_subtitles(mkv_path, ffprobe_bin)
+    if len(exp) != len(act):                       # Foreign Audio Scan nemusí nic najít
+        exp = [x for x in exp if x["k"] != "fas"]
+    if len(exp) != len(act):
+        return [], set()
+    for x, a in zip(exp, act):
+        lg = _norm_lang_group(a["lang"], a["title"])
+        if x["k"] != "fas" and "und" not in (x["lang"], lg) and x["lang"] != lg:
+            return [], set()
+    kinds = [x["k"] for x in exp]
+    todo = [i for i, (k, a) in enumerate(zip(kinds, act)) if k and not a["forced"]]
+    mp_b = mkvpropedit_bin or shutil.which("mkvpropedit") or shutil.which("mkvpropedit.exe")
+    if not todo or not mp_b:
+        return kinds, set()
+    cmd = [mp_b, mkv_path]
+    for i in todo:
+        cmd += ["--edit", f"track:s{i + 1}", "--set", "flag-forced=1"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                             creationflags=SubprocFlags())
+        return kinds, set(todo) if res.returncode in (0, 1) else set()      # 1 = jen varování mkvpropedit
+    except Exception:
+        return kinds, set()
 
 
 def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
@@ -8057,7 +8142,9 @@ def count_user_forced_subtitles_in_job(job_node: dict, exclude_burned: bool = Fa
 
 
 def compute_subtitle_postproc_status(m_list: list, to_rem: set, job_node: dict = None, auto_extract_forced_subs: bool = False,
-                                     burn_in_respected: bool = False):
+                                     burn_in_respected: bool = False, kinds: list = None):
+    """kinds = druh každé titulkové stopy výstupu HandBrake z mark_forced_subtitles (2.16.0-dev.25): „extrahováno“ se pak počítá
+    jen u přidaných kopií – titulky vynucené už ve zdroji se dřív počítaly taky."""
     orig_forced_cnt = count_user_forced_subtitles_in_job(job_node, exclude_burned=burn_in_respected)
     removed_regular = sum(1 for m in (m_list or []) if m["s_idx"] in to_rem and not m.get("is_forced"))
     removed_forced = sum(1 for m in (m_list or []) if m["s_idx"] in to_rem and m.get("is_forced"))
@@ -8065,6 +8152,9 @@ def compute_subtitle_postproc_status(m_list: list, to_rem: set, job_node: dict =
 
     if auto_extract_forced_subs:
         newly_extracted_forced = max(0, kept_forced - orig_forced_cnt)
+        if kinds and len(kinds) == len(m_list or []):
+            newly_extracted_forced = sum(1 for m in m_list if kinds[m["s_idx"]] == "copy" and m["s_idx"] not in to_rem
+                                         and not m.get("is_empty"))
         if newly_extracted_forced > 0:
             return newly_extracted_forced, "FORCED_OK"
         if removed_regular > 0:
@@ -9380,6 +9470,9 @@ def build_hb_cmd_from_windows_json(
             continue
         r_subs.append(t)
 
+    # Titulky vynucené už ve zdroji (2.16.0-dev.25); v náhledu příkazu v editoru (marker_dir "") se soubor nečte
+    src_forced = source_forced_subtitles(s_info, "" if (is_premux_src or marker_dir == "") else str(orig_source or ""),
+                                         sibling_fp) if r_subs else set()
     used_premux_subs = set()
     orig_to_premux_sub = {}
     fallback_sub_lang_ord = {}
@@ -9395,6 +9488,7 @@ def build_hb_cmd_from_windows_json(
                 t["CanBeForced"] = ("bitmap" in sf or "pgs" in sf or "vobsub" in sf or bool(t["SourceTrack"].get("CanForce", False)))
             elif "CanBeForced" not in t:
                 t["CanBeForced"] = True
+        t["_src_forced"] = subtitle_forced_in_source(t, src_forced)
 
         if is_premux_src and premux_subs:
             so = t.get("SourceTrack") or t.get("ScannedTrack") or {}
@@ -9442,9 +9536,10 @@ def build_hb_cmd_from_windows_json(
         st_n = t.get("Track") or so.get("TrackNumber") or 1
         cf = t.get("CanBeForced") or so.get("CanForce", False)
 
-        if auto_extract_forced_subs and cf and not t.get("Forced", False) and st_n not in ex_f_nums:
+        # Kopie jen s vynucenými titulky; stopa vynucená už ve zdroji ji nepotřebuje (2.16.0-dev.25)
+        if auto_extract_forced_subs and cf and not t.get("Forced", False) and st_n not in ex_f_nums and not t["_src_forced"]:
             tf = copy.deepcopy(t)
-            tf["Forced"] = True
+            tf["Forced"] = tf["_auto_forced"] = True
             tf["Default"] = False
             tf["Burned"] = False        # přidaná kopie jen-forced se nikdy nevypaluje
             on = job_subtitle_track_name(t)
@@ -9517,6 +9612,25 @@ def build_hb_cmd_from_windows_json(
         if any(n != "" for n in all_s_nm):
             cli.extend(["--subname", ",".join(all_s_nm)])
         cli.append("--no-keep-subname")
+
+    if working_dest:
+        # Druh titulků ve výstupu v pořadí HandBrake: vložené, pak SRT, pak SSA; vypálené jako stopa nevzniknou
+        sub_kinds = []
+        for t in srt_subs:
+            if t.get("Burned"):
+                continue
+            so = t.get("SourceTrack") or t.get("ScannedTrack") or {}
+            k = ("fas" if t.get("_is_fas") else "copy" if t.get("_auto_forced") else "only" if t.get("Forced")
+                 else "src" if t.get("_src_forced") else "")
+            sub_kinds.append({"k": k, "lang": _norm_lang_group(str(so.get("LanguageCode") or so.get("Language") or ""),
+                                                               str(so.get("Name") or so.get("Language") or ""))})
+        for x in ext_srt_tracks + ext_ssa_tracks:
+            if not x["burn"]:
+                k = "src" if (SUB_FORCED_NAME_RE.search(x["name"] or "") or SUB_FILE_FORCED_RE.search(
+                    os.path.splitext(os.path.basename(x["path"]))[0])) else ""
+                sub_kinds.append({"k": k, "lang": _norm_lang_group(x["lang"], "")})
+        with _pending_audio_titles_lock:
+            _pending_sub_forced[os.path.abspath(working_dest)] = sub_kinds
 
     if ext_srt_tracks:
         cli.extend(["--srt-file", ",".join(x["path"] for x in ext_srt_tracks)])
@@ -12508,12 +12622,10 @@ def frames_dvd_spots(reader, title: int, positions) -> tuple:
 
 
 # ------------------------------------------------------------------------------ FFmpeg: snímky jedním během
-def frames_vf(fset: str, width: int, hdr: bool, interlaced: bool) -> str:
-    """Řetězec filtrů pro jeden snímek: prokládání pryč, čtvercové body (u „full“ ne – rozměr jako zdroj kvůli ořezu),
-    zmenšení (nikdy nezvětšit), HDR → běžné barvy filtrem scale (bez zscale), plný rozsah pro JPEG."""
+def frames_vf(fset: str, width: int, hdr: bool) -> str:
+    """Řetězec filtrů pro jeden snímek: čtvercové body (u „full“ ne – rozměr jako zdroj kvůli ořezu), zmenšení (nikdy
+    nezvětšit), HDR → běžné barvy filtrem scale (bez zscale), plný rozsah pro JPEG."""
     v = []
-    if interlaced:
-        v.append("bwdif=mode=send_frame:deint=all")
     if fset != "full":
         v.append("scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1")
         if width:
@@ -12526,21 +12638,31 @@ def frames_vf(fset: str, width: int, hdr: bool, interlaced: bool) -> str:
     return ",".join(v)
 
 
-def frames_ffmpeg_cmd(ffmpeg: str, inputs: list, out_pattern: str, vf: str, quality: int = 4) -> list:
+# Prokládaný zdroj (2.16.0-dev.25): Bwdif pozná pohyb jen ze sousedních snímků – nad jedním samostatným snímkem nechal
+# řádky, jak byly. Proto tři snímky po sobě a z nich prostřední (kratší úsek se doplní posledním snímkem).
+FRAMES_DEINT = ("trim=end_frame=3,setpts=N/(25*TB),tpad=stop=2:stop_mode=clone,bwdif=mode=send_frame:deint=all,"
+                "select=eq(n\\,1),setpts=PTS-STARTPTS")
+
+
+def frames_ffmpeg_cmd(ffmpeg: str, inputs: list, out_pattern: str, vf: str, quality: int = 4,
+                      interlaced: bool = False) -> list:
     """inputs = [{"path", "fmt" ("mpegts" / "mpeg" / None), "ss" (sekundy – soubor se skokem) nebo None}].
-    Všechny vstupy → první snímek každého → jeden řetězec filtrů (concat) → out_pattern (%02d = 01, 02 …)."""
+    Všechny vstupy → první snímek každého (prokládaný bez prokládání) → jeden řetězec filtrů (concat) → out_pattern
+    (%02d = 01, 02 …)."""
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
     for inp in inputs:
         if inp.get("ss") is not None:                             # soubor: skok na klíčový snímek před polohou
             cmd += ["-ss", f"{float(inp['ss']):.3f}", "-noaccurate_seek", "-probesize", "1000000",
                     "-analyzeduration", "0", "-threads", "1"]
-        else:                                                      # úsek disku: dekódovat jen snímky I
-            cmd += ["-skip_frame", "nointra", "-threads", "2", "-probesize", "1000000", "-analyzeduration", "0"]
+        else:                                                      # úsek disku: jen snímky I (prokládaný všechny)
+            cmd += ["-skip_frame", "default" if interlaced else "nointra", "-threads", "2", "-probesize", "1000000",
+                    "-analyzeduration", "0"]
         if inp.get("fmt"):
             cmd += ["-f", inp["fmt"]]
         cmd += ["-i", inp["path"]]
     n = len(inputs)
-    parts = [f"[{i}:v:0]trim=end_frame=1,setpts=PTS-STARTPTS[s{i}]" for i in range(n)]
+    pick = FRAMES_DEINT if interlaced else "trim=end_frame=1,setpts=PTS-STARTPTS"
+    parts = [f"[{i}:v:0]{pick}[s{i}]" for i in range(n)]
     chain = "".join(f"[s{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0,setpts=N/(25*TB),{vf}[out]"
     return cmd + ["-filter_complex", ";".join(parts + [chain]), "-map", "[out]", "-fps_mode", "passthrough",
                   "-frames:v", str(n), "-q:v", str(int(quality)), "-y", out_pattern]
@@ -12610,19 +12732,19 @@ def frames_extract(ffmpeg: str, inputs: list, work_dir: str, fset: str, width: i
                    should_stop=None, cpus=None, popen_kw=None, tag: str = "f") -> tuple:
     """Snímky z vstupů jedním během FFmpeg; když jich vyjde méně (některý úsek se nepovedl), každý vstup zvlášť,
     aby bylo jasné, který snímek chybí. → ([JPEG nebo b""], poslední chyba)"""
-    vf = frames_vf(fset, width, hdr, interlaced)
+    vf = frames_vf(fset, width, hdr)
     q = FRAMES_QUALITY.get(fset, 4)
     live = [i for i, x in enumerate(inputs) if x]
     res = [b""] * len(inputs)
     if not live:
         return res, "no_input"
     rc, err = frames_run(frames_ffmpeg_cmd(ffmpeg, [inputs[i] for i in live], os.path.join(work_dir, f"{tag}_%02d.jpg"),
-                                           vf, q), should_stop, cpus=cpus, popen_kw=popen_kw)
+                                           vf, q, interlaced), should_stop, cpus=cpus, popen_kw=popen_kw)
     if rc != 0 and hdr and ("out_transfer" in err or "out_primaries" in err):
         # starší FFmpeg (záloha Manageru bez sady nástrojů) filtr scale bez převodu HDR nezná → snímky bez převodu
-        vf = frames_vf(fset, width, False, interlaced)
+        vf = frames_vf(fset, width, False)
         rc, err = frames_run(frames_ffmpeg_cmd(ffmpeg, [inputs[i] for i in live], os.path.join(work_dir, f"{tag}_%02d.jpg"),
-                                               vf, q), should_stop, cpus=cpus, popen_kw=popen_kw)
+                                               vf, q, interlaced), should_stop, cpus=cpus, popen_kw=popen_kw)
     got = _frames_collect(work_dir, f"{tag}_", len(live))
     if rc == 0 and all(got):
         for i, d in zip(live, got):
@@ -12634,8 +12756,8 @@ def frames_extract(ffmpeg: str, inputs: list, work_dir: str, fset: str, width: i
     for i in live:                                                 # záloha: po jednom (převod HDR pak u každého)
         if should_stop is not None and should_stop():
             return res, "cancelled"
-        rc1, err1 = frames_run(frames_ffmpeg_cmd(ffmpeg, [inputs[i]], os.path.join(work_dir, f"{tag}{i}_%02d.jpg"), vf, q),
-                               should_stop, cpus=cpus, popen_kw=popen_kw)
+        rc1, err1 = frames_run(frames_ffmpeg_cmd(ffmpeg, [inputs[i]], os.path.join(work_dir, f"{tag}{i}_%02d.jpg"), vf, q,
+                                                 interlaced), should_stop, cpus=cpus, popen_kw=popen_kw)
         d = _frames_collect(work_dir, f"{tag}{i}_", 1)[0]
         res[i] = d
         if not d:

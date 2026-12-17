@@ -19,7 +19,7 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 - **LPCM** – bezztrátově zkopírovat původní LPCM zvuk.
 - **DTS-HD MA a DTS jádro** – ve výchozím stavu ponechá stopy přesně podle HandBrake (v Pre-Muxu vyextrahuje DTS jádro); volitelně sloučí duplicitní dvojici DTS jádro + DTS-HD MA téhož jazyka do jedné DTS-HD MA stopy (beta; úspora ~1,3 GB na dvouhodinový film, Plex si jádro vytáhne za běhu).
 - **Čištění titulků** – analyzovat pakety titulků a odstranit prázdné nebo duplicitní stopy.
-- **Vynucené titulky** – při kódování vytvořit samostatnou stopu forced a odstranit ji, pokud zůstane prázdná.
+- **Vynucené titulky** – při kódování vytvořit samostatnou stopu forced a odstranit ji, pokud zůstane prázdná. Vynucené titulky mají v MKV vždy příznak *vynucené* – i ty, které ho mají ve zdroji nebo jsou v souboru s názvem `Film.cs.forced.srt` –, takže je přehrávač zapne sám; samotný HandBrake ho nezapisuje.
 - **ASS / SSA → SRT** – pro přehrávače, které ASS neumí a vypalují ho do obrazu (např. Plex na televizi). *Ponechat ASS a přidat SRT* dá SRT na první místo a převezme původní příznaky výchozí / vynucené; *Nahradit* ponechá jen SRT.
 - **Statistiky MKV** – zapsat přesné statistiky stop do hlavičky MKV (`mkvpropedit`).
 
@@ -34,7 +34,7 @@ Vše se nastavuje v **Nastavení → Zpracování videa**.
 - **Nic nevybráno** – zůstanou všechny zvukové stopy i titulky, jazyky v pořadí zdroje.
 - **Vybrané jazyky** – zůstanou ve vašem pořadí, první je váš, za nimi stopy bez uvedeného jazyka. Ostatní jazyky se vynechají, nebo zůstanou na konci. Film, který nemá žádný z vašich jazyků, si nechá první zvukovou stopu.
 - **Komentáře** – zůstanou na konci svého jazyka, nebo se vynechají. Poznají se podle názvu stopy, který disky Blu-ray nemají.
-- **Záložní AC3** – pro zařízení, která nepřehrají TrueHD, DTS-HD MA, LPCM nebo FLAC: pro každý jazyk, jen pro první, nebo vypnuto. Dokud to nenastavíte, dostane ji každý vybraný jazyk; bez vybraných jazyků jen první jazyk filmu.
+- **Záložní AC3** – pro zařízení, která nepřehrají TrueHD, DTS-HD MA, LPCM nebo FLAC: pro každý jazyk, jen pro první, nebo vypnuto. Dokud to nenastavíte, dostane ji každý vybraný jazyk; bez vybraných jazyků jen první jazyk filmu. Stopa se jmenuje *Compatibility Track*, název jde změnit v editoru úlohy (*Zvuk → Název*).
 
 Preset může mít vlastní pravidla (ozubené kolečko u presetu v okně *Presety*) – např. japonština první pro anime. Když změníte jeho jazyky nebo pořadí zvuku, HB Cluster se zeptá, jestli je změnit i v ostatních presetech.
 

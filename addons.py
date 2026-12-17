@@ -280,7 +280,7 @@ def plan_of(payload) -> str:
     if not isinstance(t.get("AudioTracks"), list):
         return ""
     eff = effective(it)
-    ts = pr.tracks_summary(t, eff["lpcm"], eff["dts"])
+    ts = pr.tracks_summary(t, eff["lpcm"], eff["dts"], pr.forced_numbers(it.get("SourceTitleInfo")))
     # jen vyplněné údaje (plán jde do webu s každou úlohou fronty)
     d = {k: [{a: b for a, b in x.items() if b not in ("", 0, False, None)} for x in ts[k]] for k in ("audio", "subs")}
     d["f"] = PLAN_FORMAT

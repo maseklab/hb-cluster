@@ -2871,7 +2871,10 @@ def process_job_thread(
             if ff_p and fp_p and wc.output_is_mkv(w_dest):
                 try:
                     do_cln = auto_clean_empty_subs or auto_extract_forced_subs
+                    sub_kinds, f_set = wc.mark_forced_subtitles(w_dest, fp_p, jt.get("mkvpropedit"))
                     m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
+                    if f_set - set(to_rem):
+                        log(wc.T('w_id_forced_flag', job_id, len(f_set - set(to_rem))))
 
                     if to_rem or n_ass or (lpcm_tr and os.path.exists(orig_s)):
                         log(wc.T('w_id_post_processing_ffmpeg', job_id, len(to_rem), *wc.ffmpeg_audio_track_counts(lpcm_tr)))
@@ -2896,7 +2899,7 @@ def process_job_thread(
                                 wc.rekey_pending_audio_titles(w_dest, t_mkv)
                                 w_dest = t_mkv
                                 use_local_write = False
-                            s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
+                            s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, kinds=sub_kinds, burn_in_respected=(burn_in_mode == "respect"))
                             lpcm_c = wc.ffmpeg_audio_track_counts(lpcm_tr)[0]   # štítek „LPCM 1:1“ jen pro LPCM/PCM, ne jádro DTS
                         else:
                             try:
@@ -2906,7 +2909,7 @@ def process_job_thread(
                                 pass
                             s_stat = "ERROR"
                     else:
-                        s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, set(), job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
+                        s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, set(), job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, kinds=sub_kinds, burn_in_respected=(burn_in_mode == "respect"))
                 except Exception:
                     s_stat = "ANALYZE_ERR"
 

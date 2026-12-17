@@ -4719,16 +4719,34 @@ const HB_APP = createApp({
         how: [(j.enc_quality || 'RF') + ' ' + (j.video_rf ?? '?'), j.video_preset].filter(Boolean).join(' · '),
         out: [this.jobEncShort(j) || j.video_encoder, j.res_out].filter(Boolean).join(' · '), real: done ? br(j.v_bitrate_out_kbps) : '', ok: done && j.v_bitrate_out_kbps > 0 ? true : null });
       this.planChecked(j).forEach(r => rows.push({ k: 'a' + r.i, ico: 'audio', kind: r.kind, lang: r.lang, src: r.src, how: r.how, out: r.out, real: r.real, ok: r.ok }));
-      const subs = ((j.plan || {}).subs) || [];
-      const rs = Array.isArray((j.out || {}).subs) ? j.out.subs : null;
+      const rs = Array.isArray((j.out || {}).subs);
       const fl = (x) => [x.forced ? this.t('prep_sub_forced') : '', x.sdh ? 'SDH' : '', x.burn ? this.t('prep_sub_burn') : ''].filter(Boolean).join(' ');
-      const n = Math.max(subs.length, rs ? rs.length : 0);
-      for (let i = 0; i < n; i++) {
-        const p = subs[i], t = rs && rs[i];
+      this.planSubPairs(j).forEach(({ p, t }, i) => {
         rows.push({ k: 's' + i, ico: 'subs', lang: p ? (p.lang === 'fas' ? this.t('prep_sub_fas') : p.lang || 'und') : (t && t.lang) || '', src: p ? this.t('plan_sub_src') : '–', how: p ? (p.burn ? this.t('prep_sub_burn') : this.t('plan_how_copy')) : this.t('plan_sub_added'),
-          out: p ? (fl(p) || this.t('plan_sub_full')) : '–', real: t ? [t.codec, t.forced ? this.t('prep_sub_forced') : ''].filter(Boolean).join(' ') : (rs ? this.t('plan_sub_none') : ''), ok: t ? true : null });
-      }
+          out: p ? (fl(p) || this.t('plan_sub_full')) : '–', real: t ? [t.codec, t.forced ? this.t('prep_sub_forced') : ''].filter(Boolean).join(' ') : (rs && !(p && p.burn) ? this.t('plan_sub_none') : ''), ok: t ? true : null });
+      });
       return rows;
+    },
+    // Titulky plánu a hotového souboru vedle sebe (2.16.0-dev.25) – podle jazyka a „vynucené“, ne podle pořadí: přidaná kopie
+    // jen s vynucenými stojí před svou celou stopou, prázdné stopy v souboru nejsou a vypálené také ne
+    planSubPairs(j) {
+      const plan = ((j.plan || {}).subs) || [];
+      const rs = Array.isArray((j.out || {}).subs) ? j.out.subs : null;
+      if (!rs) return plan.map(p => ({ p, t: null }));
+      const isF = (t) => !!t.forced || /\bforced\b|vynucen/i.test(t.title || '');     // do dev.24 příznak v souboru nebyl, jen název
+      const flags = rs.some(isF);
+      const same = (p, t) => !p.burn && (p.lang === t.lang || p.lang === 'fas' || [p.lang, t.lang].includes('und')) && (!flags || !!p.forced === isF(t));
+      const S = Array.from({ length: plan.length + 1 }, () => Array(rs.length + 1).fill(0));     // nejdelší společné pořadí
+      for (let a = plan.length - 1; a >= 0; a--) for (let b = rs.length - 1; b >= 0; b--) S[a][b] = same(plan[a], rs[b]) ? Math.max(1 + S[a + 1][b + 1], S[a + 1][b], S[a][b + 1]) : Math.max(S[a + 1][b], S[a][b + 1]);
+      const out = [];
+      let a = 0, b = 0;
+      while (a < plan.length || b < rs.length) {
+        const p = plan[a], t = rs[b];
+        if (!t || (p && S[a + 1][b] === S[a][b] && (p.burn || p.forced || !same(p, t)))) { out.push({ p, t: null }); a++; }
+        else if (!p || !same(p, t) || 1 + S[a + 1][b + 1] < S[a][b]) { out.push({ p: null, t }); b++; }
+        else { out.push({ p, t }); a++; b++; }
+      }
+      return out;
     },
     getTechBadges(j) {
       if (j.video_encoder) {
@@ -7963,7 +7981,7 @@ const HB_APP = createApp({
       if (st.IsFakeForeignAudioScanTrack) return this.t('ed_sub_fas');
       const base = s.IsSrtSubtitle ? ((s.SrtPath || '').split(/[\\/]/).pop()) : (st.LanguageCode || st.Language || 'und');
       const nm = s.Name || st.Name || '';
-      return base + (nm ? ' · ' + nm : '') + (s.Forced ? ' · ' + this.t('ed_sub_forced') : '') + (s.Burned ? ' · ' + this.t('ed_sub_burn') : '');
+      return base + (nm ? ' · ' + nm : '') + (s.Forced ? ' · ' + this.t('ed_sub_forced') : (s.IsSrtSubtitle ? '' : this.edSubSrcForced({ ...st, Name: nm }))) + (s.Burned ? ' · ' + this.t('ed_sub_burn') : '');
     },
     // 2.16.0-dev.5: DTS-HD MA a jeho jádro jako jeden řádek „DTS-HD MA + Core“ (Rozdělit / Sloučit platí pro celou úlohu)
     edDtsFullOf(i) { return ((this.ed.m?.dts?.pairs) || []).find(p => p.full === i) || null; },
@@ -8031,7 +8049,12 @@ const HB_APP = createApp({
     edSubSrcLabel(s) {
       if (!s) return '';
       if (s.IsFakeForeignAudioScanTrack) return this.t('ed_sub_fas');
-      return `${s.TrackNumber}: ${s.Language || s.LanguageCode || ''}` + (s.Name ? ` – ${s.Name}` : '');
+      return `${s.TrackNumber}: ${s.Language || s.LanguageCode || ''}` + (s.Name ? ` – ${s.Name}` : '') + this.edSubSrcForced(s);
+    },
+    // Titulky s příznakem „vynucené“ ve zdroji (2.16.0-dev.25) – když to neříká už název stopy
+    edSubSrcForced(st) {
+      const f = ((this.edSti.HBC || {}).SubForced || []).includes(Number((st || {}).TrackNumber)) && !/forced|vynucen/i.test(st.Name || '');
+      return f ? ' · ' + this.t('prep_sub_forced') : '';
     },
     edSubLabel(tr) {
       const st = tr.SourceTrack || {};

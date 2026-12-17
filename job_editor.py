@@ -1462,7 +1462,8 @@ DRAFT_SUM_FORMAT = 4
 
 def _tracks_sum(item: dict) -> dict:
     eff = ad.effective(item)
-    return pr.tracks_summary((item or {}).get("Task") or {}, eff["lpcm"], eff["dts"])
+    return pr.tracks_summary((item or {}).get("Task") or {}, eff["lpcm"], eff["dts"],
+                             pr.forced_numbers((item or {}).get("SourceTitleInfo")))
 
 
 def _lang_present(task: dict, lang: str) -> tuple:

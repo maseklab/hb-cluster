@@ -52,7 +52,10 @@ AC3_SCOPES = ("auto", "each", "first", "off")
 AC3_2CH_RATES = ("224", "256", "320", "384", "448")
 COMMENTARY_RE = re.compile(r"comment|koment|kommentar|commentaire|commento|audio.?descri|popis.?pro.?nevid|"
                            r"descriptive|director.?s.?track", re.I)
+AC3_TRACK_NAME = "Compatibility Track"      # název záložní AC3 – tak se doplňková AC3 značí i v remuxech
 FORCED_RE = re.compile(r"forced|vynucen|nur.?erzwungen|forc[ée]s?", re.I)
+# Titulky ze souboru: „forced“ na konci názvu („Film.cs.forced.srt“); stejné jako worker_core.SUB_FILE_FORCED_RE
+SUB_FILE_FORCED_RE = re.compile(r".[^a-z]forced(?:[^a-z0-9]{1,3}[a-z0-9-]{2,5}){0,2}[^a-z0-9]*$", re.I)
 SDH_RE = re.compile(r"(?<![a-z])(?:sdh|cc|hi|hoh)(?![a-z])|hearing.?impaired|neslyš|hörgeschädigt", re.I)
 
 
@@ -346,6 +349,8 @@ def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str
         new = jb.make_audio_track(src, tmpl, v["AudioCopyMask"], v["AudioFallback"], v["container"]["mux"],
                                   v["AudioNamePassthru"])
         new["Bitrate"] = tmpl["bitrate"]          # make_audio_track sníží AC3 u stereo zdroje na výchozí 224
+        # vlastní název (2.16.0-dev.25): s převzatým se AC3 jmenovala třeba „DTS-HD Master Audio / 3876 kbps“
+        new["TrackName"] = AC3_TRACK_NAME
         new["HBC"] = {"role": "ac3", "o": origin if origin in ("settings", "preset", "manual") else "settings"}
         ids = {id(t) for t in own}                # za hlavní stopy jazyka, před komentáře (ty jsou na konci jazyka)
         last = max((i for i, t in enumerate(audio) if id(t) in ids), default=len(audio) - 1)
@@ -404,7 +409,7 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
     v3["SubMode"] = "all" if langs_s else "none"
     subs = jb.select_subtitles(sti, v3)
 
-    forced_src = {int(x) for x in ((sti.get("HBC") or {}).get("SubForced") or []) if str(x).isdigit()}
+    forced_src = forced_numbers(sti)
 
     def s_kind(tr):
         st = tr.get("SourceTrack") or {}
@@ -492,7 +497,13 @@ def dts_merged_cores(task: dict) -> dict:
     return out
 
 
-def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None) -> dict:
+def forced_numbers(sti: dict) -> set:
+    """Čísla titulků, které mají příznak „vynucené“ ve zdroji (sken HandBrake, SourceTitleInfo.HBC.SubForced)."""
+    hbc = sti.get("HBC") if isinstance(sti, dict) and isinstance(sti.get("HBC"), dict) else {}
+    return {int(x) for x in (hbc.get("SubForced") or []) if str(x).isdigit()}
+
+
+def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None, forced_src=()) -> dict:
     """Stručný přehled výsledných stop pro tabulku (sloupce Zvuk a Titulky ve výsledku).
     lpcm = doplněk LPCM 1:1 úlohy {"v": hodnota, "o": původ} (2.16.0-dev.14): u stopy LPCM s Auto Passthru „lpcm“ =
     keep (1:1) / drop (vynechá se – tentýž zdroj převádí záložní AC3) / conv (záložní kodér) / auto (podle Nastavení –
@@ -500,7 +511,8 @@ def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None) -> dict:
     „role“ ac3 = záložní AC3 z pravidel stop.
     dts = doplněk Sloučit DTS-HD MA s jádrem {"v": "merge" / "keep_both", "o": původ} (2.16.0-dev.17): jádro, které
     sloučení vynechá, má „core“ = drop (vynechá se), auto (podle dnešního Nastavení – rozhodne web) a stopa DTS-HD MA,
-    ke které patří, „merged“ stejně – seznam pak neukáže jádro jako další stopu výsledku."""
+    ke které patří, „merged“ stejně – seznam pak neukáže jádro jako další stopu výsledku.
+    forced_src = čísla titulků vynucených už ve zdroji (forced_numbers) – název „forced“ mít nemusí."""
     a_out = []
     tracks = [tr for tr in (task or {}).get("AudioTracks") or [] if isinstance(tr, dict)]
     cores = dts_merged_cores({"AudioTracks": tracks}) if dts is not None else {}
@@ -548,7 +560,10 @@ def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None) -> dict:
             s_out.append({"lang": "fas", "forced": True})
             continue
         nm = str(st.get("Name") or tr.get("Name") or "")
-        s_out.append({"lang": _lang_raw(st), "forced": bool(tr.get("Forced")) or bool(nm and FORCED_RE.search(nm)),
+        s_out.append({"lang": _lang_raw(st), "forced": bool(tr.get("Forced")) or bool(nm and FORCED_RE.search(nm))
+                      or int(st.get("TrackNumber") or 0) in forced_src
+                      or bool(tr.get("IsSrtSubtitle") and SUB_FILE_FORCED_RE.search(
+                          str(tr.get("SrtFileName") or "").rsplit(".", 1)[0])),
                       "sdh": bool(nm and SDH_RE.search(nm)), "burn": bool(tr.get("Burned")),
                       "srt": bool(tr.get("IsSrtSubtitle"))})
     return {"audio": a_out[:30], "subs": s_out[:40]}

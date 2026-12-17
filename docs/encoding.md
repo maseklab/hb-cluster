@@ -19,7 +19,7 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 - **LPCM** – copy the original LPCM audio losslessly.
 - **DTS-HD MA & DTS core** – by default keeps tracks exactly as selected in HandBrake (extracting the DTS core when Pre-Mux is enabled); optionally merges duplicate DTS Core + DTS-HD MA pairs of the same language into a single DTS-HD MA track (beta; ~1.3 GB saved per 2h movie, Plex extracts the core on the fly).
 - **Clean subtitles** – analyse subtitle packets and drop empty or duplicate tracks.
-- **Forced subtitles** – create a separate forced track during encoding and remove it again if it stays empty.
+- **Forced subtitles** – create a separate forced track during encoding and remove it again if it stays empty. Forced subtitles always get the *forced* flag in the MKV – also those that are forced in the source or in a file named `Film.en.forced.srt` – so players turn them on by themselves; HandBrake alone does not write it.
 - **ASS / SSA → SRT** – for players that cannot render ASS and burn it in (e.g. Plex on a TV). *Keep ASS and add SRT* puts SRT first and keeps the original default / forced flags; *Replace* keeps only SRT.
 - **MKV statistics** – write exact track statistics into the MKV header (`mkvpropedit`).
 
@@ -34,7 +34,7 @@ Jobs prepared in the web interface follow your languages. Choose them in the fir
 - **No language chosen** – all audio tracks and subtitles stay, with the languages in the order of the source.
 - **Languages chosen** – they stay in your order, the first one is yours, and tracks without a language come after them. The other languages are left out, or kept at the end. A film that has none of your languages keeps its first audio track.
 - **Commentaries** – kept at the end of their language, or left out. They are recognized by the name of the track, which Blu-ray discs do not have.
-- **Fallback AC3** – for devices that cannot play TrueHD, DTS-HD MA, LPCM or FLAC: for every language, only for the first one, or off. Until you set it, every language you chose gets one; with no languages chosen only the first language of the film.
+- **Fallback AC3** – for devices that cannot play TrueHD, DTS-HD MA, LPCM or FLAC: for every language, only for the first one, or off. Until you set it, every language you chose gets one; with no languages chosen only the first language of the film. The track is named *Compatibility Track*; you can change the name in the job editor (*Audio → Name*).
 
 A preset can have its own rules (the cog next to it in *Presets*) – for example Japanese first for anime. When you change its languages or the audio order, HB Cluster asks whether to change the other presets too.
 
