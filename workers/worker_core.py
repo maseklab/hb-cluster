@@ -676,6 +676,66 @@ def check_manager_identity(resp) -> bool:
 
 
 # ------------------------------------------------------------------------------
+# AKTUALIZACE MANAGERU (2.16.0-dev.26): Manager ji workerům ohlásí v odpovědích, ještě když novou verzi stahuje (hlavička
+# X-HB-Manager-Update). Když se pak na chvíli odmlčí, worker ví proč – žádný vykřičník ani „Manager neodpovídá“ – a po
+# návratu podle verze v odpovědi (X-HB-Manager-Version) napíše, jestli se aktualizace povedla.
+# ------------------------------------------------------------------------------
+MGR_UPDATE_GRACE_S = 300.0     # od posledního ohlášení; výměna trvá desítky sekund, s vrácením staré verze asi 2 minuty
+
+
+class ManagerUpdate:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.log_fn = None             # worker nastaví svou funkci pro log
+        self.reset()
+
+    def reset(self):
+        self.to = self.old = ""        # ohlášená verze a verze, ze které se aktualizuje
+        self.ts = 0.0                  # kdy ji Manager ohlásil naposled
+        self.lost = False              # Manager se od ohlášení odmlčel
+
+    def active(self) -> bool:
+        """Manager se aktualizuje a má ještě čas naběhnout."""
+        return bool(self.to) and time.time() - self.ts < MGR_UPDATE_GRACE_S
+
+    def note(self, resp):
+        """Volá http_request u každé odpovědi Manageru."""
+        ver = str(resp.headers.get("X-HB-Manager-Version") or "").strip()[:40]
+        to = str(resp.headers.get("X-HB-Manager-Update") or "").strip()[:40]
+        if not ver:
+            return                                   # starší Manager, nebo odpověď od proxy
+        with self.lock:
+            if to:
+                self.to, self.old, self.ts = to, ver, time.time()
+                return
+            if not self.to:
+                return
+            msg = ""                                 # nic nevypadlo (stažení se nepovedlo), nebo nové sestavení téže verze
+            if ver != self.old:
+                msg = T("w_mgr_upd_done", ver)
+            elif self.lost and self.to != self.old:
+                msg = T("w_mgr_upd_failed", self.to, ver)
+            self.reset()
+        if msg and self.log_fn:
+            self.log_fn(msg)
+
+    def lost_text(self, url: str, first: bool) -> str:
+        """Řádek do logu, když se Manager neozval: poprvé (first), nebo když už na aktualizaci trvá moc dlouho. '' = nic."""
+        with self.lock:
+            upd = self.active()
+            if first:
+                self.lost = upd
+                return T("w_mgr_upd_lost", self.to) if upd else T("w_hb_cluster_manager_temporarily", url)
+            if self.lost and not upd:
+                self.lost = False
+                return T("w_hb_cluster_manager_temporarily", url)
+        return ""
+
+
+MGR_UPDATE = ManagerUpdate()
+
+
+# ------------------------------------------------------------------------------
 # ADRESA MANAGERU ZA REVERSE PROXY (2.16.0-dev.20): http:// proxy často jen přesměruje na https://. Knihovna requests při
 # přesměrování udělá z POST dotaz GET – worker se pak uměl dál ptát (vypadal připojený), ale nic neodeslal: průběh, log ani
 # hotovou úlohu (hlášení autora 15. 12. 2026). Přesměrování proto nesleduje knihovna, ale worker: ověří, že na nové adrese
@@ -854,6 +914,7 @@ def http_request(method: str, url: str, retries: int = 2, **kwargs):
             # Cloudflare Access / Zero Trust login nebo captive portál místo API Manageru → brát jako nedostupný Manager
             raise requests.exceptions.ConnectionError("Gateway/login HTML response instead of HB Manager API")
         _note_approval_state(resp)
+        MGR_UPDATE.note(resp)
         return resp
     raise last_exc
 

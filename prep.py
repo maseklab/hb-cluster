@@ -180,16 +180,24 @@ def _kind_of_file(name: str) -> str:
 
 
 # ------------------------------------------------------------------------------ procházení (výběr zdroje)
-def browse(rel: str = "") -> dict:
+def browse(rel: str = "", nearest: bool = False) -> dict:
     """Obsah složky v Inputs pro výběr zdroje: složky (u disků druh; velikost a obsah z mezipaměti – počítá se na
     pozadí) a video soubory / ISO (u dílu seriálu štítek S01E02). Ukázky (sample) jsou vidět, ale nejdou vybrat.
-    Nic nečte uvnitř souborů."""
+    Nic nečte uvnitř souborů.
+    nearest (2.16.0-dev.26) = složka mezitím zmizela (převedený film už někdo smazal nebo přesunul) → nejbližší
+    nadřazená, která existuje; „missing“ = cesta, která chybí."""
     root = inputs_root()
     if not os.path.isdir(root):
         return {"ok": False, "detail": "inputs_missing", "root": root}
-    cur = resolve_rel(rel)
+    cur, missing = resolve_rel(rel), ""
     if not os.path.isdir(cur):
-        raise ValueError("not_a_folder")
+        if not nearest:
+            raise ValueError("not_a_folder")
+        missing = to_rel(cur)
+        while len(cur) > len(root) and not os.path.isdir(cur):
+            cur = os.path.dirname(cur)
+        if not os.path.isdir(cur) or not mc.is_path_within(root, cur):
+            cur = root
     cur_rel = to_rel(cur)
     kind_here, _ = _kind_of_dir(cur)
     own_seasons = mn.seasons_of_name(os.path.basename(cur))
@@ -260,7 +268,7 @@ def browse(rel: str = "") -> dict:
     parent = None
     if cur_rel:
         parent = cur_rel.rsplit("/", 1)[0] if "/" in cur_rel else ""
-    return {"ok": True, "rel": cur_rel, "parent": parent, "root_name": os.path.basename(os.path.normpath(root)) or root,
+    return {"ok": True, "rel": cur_rel, "missing": missing, "parent": parent, "root_name": os.path.basename(os.path.normpath(root)) or root,
             "kind": kind_here, "dirs": dirs, "files": files, "hidden": hidden,
             "truncated": len(dirs) + len(files) >= MAX_BROWSE_ENTRIES}
 

@@ -4969,20 +4969,25 @@ const HB_APP = createApp({
         if (this.prepPickCols.some(c => c.k === s[0]) && s[1]) { p.sort = s[0]; p.dir = s[1] === 'asc' ? 'asc' : 'desc'; }
       } catch (e) { /* jen pohodlí */ }
       this.pushModalHistory();
-      await this.prepBrowse(p.rel || '');
+      await this.prepBrowse(p.rel || '', true);
     },
-    async prepBrowse(rel) {
+    // Složka, která mezitím zmizela, otevře nejbližší nadřazenou (2.16.0-dev.26) – dřív zůstalo okno viset na chybě a do
+    // Inputs se nešlo dostat. opening = poslední složka při otevření okna: tam se o tom nic nepíše
+    async prepBrowse(rel, opening = false) {
       const p = this.prepPicker;
+      const no = this._prepBrowseNo = (this._prepBrowseNo || 0) + 1;
       p.loading = true;
       p.error = '';
-      const r = await this.apiFetch('/api/v2/prep/browse?path=' + encodeURIComponent(rel || ''), { cache: 'no-store' });
+      const r = await this.apiFetch('/api/v2/prep/browse?nearest=1&path=' + encodeURIComponent(rel || ''), { cache: 'no-store' });
       const d = await r.json().catch(() => ({}));
+      if (no !== this._prepBrowseNo) return;                                     // mezitím kliknutí na jinou složku
+      if (opening && rel && r.status === 400) return this.prepBrowse('');        // poslední složka nejde otevřít vůbec
       p.loading = false;
-      if (!r.ok || !d.ok) {
+      if (!r.ok || !d.ok) {                                                      // okno zůstane ve složce, kterou ukazuje
         p.error = this.prepErrorText(d.detail || 'failed');
-        if (rel) { p.rel = ''; }
         return;
       }
+      if (d.missing && !opening) p.error = this.t('prep_err_not_a_folder');
       p.rel = d.rel || '';
       p.q = '';
       try { localStorage.setItem('hb_prep_picker_last', p.rel); } catch (e) { /* jen pohodlí */ }
@@ -5710,7 +5715,8 @@ const HB_APP = createApp({
         return { text: j.variant === '1080p' ? this.t('prep_preset_why_1080p') : this.t('prep_preset_why_chosen'), warn: false };
       }
       const r = w.reason || '';
-      if (r === 'year') return { text: this.t(w.verify ? 'prep_preset_why_year_verify' : 'prep_preset_why_year', w.year || ''), warn: Boolean(w.verify) };
+      const ver = Boolean(w.verify) && j.k === 'review';                                  // po potvrzení už neupozorňovat (dev.26)
+      if (r === 'year') return { text: this.t(ver ? 'prep_preset_why_year_verify' : 'prep_preset_why_year', w.year || ''), warn: ver };
       if (r === 'table') return { text: this.t('prep_preset_why_table'), warn: false };     // bez roku – preset z tabulky (2.16.0-dev.9)
       if (r === 'series') return { text: this.t('prep_preset_why_series'), warn: false };
       if (r === 'setting') return { text: this.t('prep_preset_why_setting'), warn: false };
@@ -5719,9 +5725,10 @@ const HB_APP = createApp({
       return { text: '', warn: false };
     },
     // Zvuk a titulky ve výsledku úlohy jako štítky (2.16.0-dev.9): štítek na stopu, výsledek („→ passthru“ – výraz HandBrake,
-    // od 2.16.0-dev.10; „→ AC3 448 5.1“) slabší barvou; upozornění „chybí zvuk“ zvlášť nad štítky
+    // od 2.16.0-dev.10; „→ AC3 448 5.1“) slabší barvou; upozornění „chybí zvuk“ zvlášť nad štítky – jen dokud úloha čeká na
+    // kontrolu, po potvrzení nebo odeslání do fronty zmizí (2.16.0-dev.26)
     prepAudioWarn(j) {
-      return (j && j.no_audio_first && j.lang) ? this.t('prep_audio_no_lang', this.prepLangFull(j.lang)) : '';
+      return (j && j.k === 'review' && j.no_audio_first && j.lang) ? this.t('prep_audio_no_lang', this.prepLangFull(j.lang)) : '';
     },
     // Kanály stopy výsledku jako u štítků zdroje a ve výsledku („2.0“, „5.1“): HandBrake hlásí rozložení slovy (stereo,
     // mono, quad …) – kratší popis se do štítku vejde i s „→ passthru“ (2.16.0-dev.10)
@@ -5784,9 +5791,19 @@ const HB_APP = createApp({
       if (inter) return { label: this.t('prep_warn_interlaced'), cls: 'hb-chip-amber', tip: this.t('prep_warn_interlaced_tip') };
       return null;
     },
+    // Do fronty rovnou z řádku (2.16.0-dev.26): i úloha Zkontrolovat s mírným důvodem (chybí čeština, ověřit preset) – kliknutí
+    // je souhlas. Bez presetu a u disku, který čeká na rozhodnutí o titulech, ne (Manager by ji přeskočil)
+    prepJobCanQueue(j) {
+      return Boolean(j) && (j.k === 'ready' || (j.k === 'review' && !(j.reasons || []).some(r => PREP_HARD_REVIEW.includes(r.code))));
+    },
+    prepRowQueue(row) {
+      if (!row || !['ready', 'review'].includes((row.state || {}).k) || this.prepSrcBlocked(row)) return [];
+      return (row.jobs || []).filter(j => this.prepJobCanQueue(j));
+    },
     prepQueueRowLabel(row) {
-      const n = (row.jobs || []).filter(j => j.k === 'ready').length;
-      return (row.jobs || []).length > 1 ? this.t('prep_act_queue_n', n) : this.t('prep_act_queue');
+      const q = (row.jobs || []).filter(j => this.prepJobCanQueue(j)), force = q.some(j => j.k === 'review');
+      if ((row.jobs || []).length > 1) return this.t(force ? 'prep_queue_force' : 'prep_act_queue_n', q.length);
+      return this.t(force ? 'prep_act_queue_force' : 'prep_act_queue');
     },
     prepTableMissing(key) {
       // preset v buňce tabulky, který už v seznamu presetů není (smazaný, nebo vestavěný z jiné verze HandBrake)
@@ -6050,12 +6067,13 @@ const HB_APP = createApp({
         this.prepFetch(true);
       }
     },
-    async prepQueueDrafts(ids) {
-      // Do fronty: jen úlohy ve stavu Připraveno, v pořadí tabulky; úlohy s varováním se přeskočí (řeší je editor)
+    async prepQueueDrafts(ids, force = false) {
+      // Do fronty v pořadí tabulky: úlohy Připraveno, s force i Zkontrolovat s mírným důvodem (uživatel je tím potvrdil);
+      // úlohy s varováním (stejný název…) se přeskočí, řeší je editor
       if (!ids.length || this.prepBulkBusy) return;
       this.prepBulkBusy = 'queue';
       try {
-        const d = await this.prepPost('/api/v2/prep/bulk', { action: 'queue', draft_ids: ids });
+        const d = await this.prepPost('/api/v2/prep/bulk', { action: 'queue', draft_ids: ids, ...(force ? { value: 'force' } : {}) });
         if (d) {
           const sk = (d.skipped || []).length;
           this.toast(this.t('toast_prep_queued_n', d.done || 0) + (sk ? ' ' + this.t('toast_prep_queue_skipped', sk) : ''), (sk && !d.done) ? 'warn' : 'success');
@@ -6076,7 +6094,8 @@ const HB_APP = createApp({
       }
       return n;
     },
-    prepQueueRow(row) { this.prepQueueDrafts((row.jobs || []).filter(j => j.k === 'ready').map(j => j.draft)); },
+    prepQueueJobs(jobs) { this.prepQueueDrafts(jobs.map(j => j.draft), jobs.some(j => j.k === 'review')); },
+    prepQueueRow(row) { this.prepQueueJobs(this.prepRowQueue(row)); },
     // Do fronty z lišty výběru (2.16.0-dev.15, R13): úlohy Zkontrolovat se dřív tiše přeskočily – teď se nabídne
     // „Jen připravené“ nebo „Přesto do fronty“ (mírné důvody, např. chybí čeština; bez presetu nikdy)
     prepQueueSel() {
@@ -6087,25 +6106,12 @@ const HB_APP = createApp({
       const why = [...new Set(rev.flatMap(j => (j.reasons || []).map(r => this.prepReasonText(r))))].slice(0, 3).join(', ');
       this.prepQueueAsk = { ready, review: rev.map(j => j.draft), why };
     },
-    async prepQueueAskGo(force) {
+    prepQueueAskGo(force) {
       const a = this.prepQueueAsk;
       this.prepQueueAsk = null;
       if (!a) return;
       if (!force) { this.prepQueueDrafts(a.ready); return; }
-      const order = this.prepSelJobRows.map(j => j.draft).filter(d => a.ready.includes(d) || a.review.includes(d));
-      if (!order.length || this.prepBulkBusy) return;
-      this.prepBulkBusy = 'queue';
-      try {
-        const d = await this.prepPost('/api/v2/prep/bulk', { action: 'queue', draft_ids: order, value: 'force' });
-        if (d) {
-          const sk = (d.skipped || []).length;
-          this.toast(this.t('toast_prep_queued_n', d.done || 0) + (sk ? ' ' + this.t('toast_prep_queue_skipped', sk) : ''), (sk && !d.done) ? 'warn' : 'success');
-          this.fetchState?.(true);
-        }
-      } finally {
-        this.prepBulkBusy = '';
-        this.prepFetch(true);
-      }
+      this.prepQueueDrafts(this.prepSelJobRows.map(j => j.draft).filter(d => a.ready.includes(d) || a.review.includes(d)), true);
     },
     prepSelClear() { this.prepSel = []; this.prepSelJobs = []; },
     prepIntroDone() {
@@ -6566,7 +6572,7 @@ const HB_APP = createApp({
     },
     prepDetailQueue(src) {
       if (this.prepSrcBlocked(src)) { this.toast(this.t('prep_queue_blocked_tip'), 'warn'); return; }
-      this.prepQueueDrafts(((src && src.jobs) || []).filter(j => j.k === 'ready').map(j => j.draft));
+      this.prepQueueJobs(((src && src.jobs) || []).filter(j => this.prepJobCanQueue(j)));
     },
     prepDetailRemove(src) {
       if (!src) return;

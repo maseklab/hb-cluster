@@ -141,6 +141,8 @@ The Manager offers a new version (or installs it automatically) only when both t
 
 Before switching, the new version is test-loaded in a separate process (Linux and Manager: a temporary container without network or volumes). After switching it has to start: the Manager must answer on port 8383 within 60 s, a Linux worker must report that it runs (or run for 60 s without crashing), a Windows worker must open its window within 2 minutes. Otherwise the previous version comes back automatically (Windows from the `app\*.prev` backups) and the next automatic attempt waits 6 hours. After a successful update the previous HB image is removed if no other container uses it.
 
+While the Manager updates itself, it does not answer for a moment (usually under a minute). It tells the workers beforehand: running encodes go on, the Windows worker shows *Manager is updating* instead of an error, and the worker log says which version the Manager came back with. Without an answer for 5 minutes the worker reports an outage as usual.
+
 If an update fails for another reason (no newer image, download error), the next attempt follows in 5–15 minutes; after a second failure of the same version it waits 6 hours. **Update now** on the worker card skips the wait (a busy worker first finishes its jobs). A manual Manager update in Settings → About & Updates works right away as well.
 
 A Linux worker downloads images only from its own channel (`:latest` or `:dev`) and never switches it on its own. If its channel differs from the Manager's, the worker card shows **Different channel than Manager**; to switch, change the image tag in your stack. Use `:latest` (stable releases); `:dev` is built from every change on the `dev` branch and is meant only for testing.

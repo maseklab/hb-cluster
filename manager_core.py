@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.25"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.26"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1619,6 +1619,16 @@ def maintain_manager_update_attempt():
     f = github_update_state.get("failure") or {}
     if f.get("kind") == "rollback" and float(f.get("until") or 0) <= time.time():
         dsu.clear_update_attempt(DATA_DIR)
+
+
+def manager_update_to() -> str:
+    """Verze, na kterou se Manager právě aktualizuje ('' = neaktualizuje se). Posílá se workerům v každé odpovědi už od
+    stahování (2.16.0-dev.26), takže o krátkém výpadku vědí předem a neukážou ho jako chybu."""
+    st = github_update_state
+    if not st.get("updating"):
+        return ""
+    v = str((st.get("progress") or {}).get("target_version") or st.get("remote_version") or "")
+    return re.sub(r"[^0-9A-Za-z.+-]", "", v)[:40] or "?"
 
 
 def perform_cluster_self_update(reason: str = "manual") -> dict:
@@ -3303,8 +3313,12 @@ worker_gpu_seen = {}   # worker → poslední ověřené kodéry grafiky (jen kv
 
 
 def _note_worker_gpu_change(w_name: str):
-    """Do logu Manageru jen při změně: worker nově umí / už neumí nějaký kodér grafiky."""
+    """Do logu Manageru jen při změně: worker nově umí / už neumí nějaký kodér grafiky. Hned po startu worker o grafice
+    ještě nic nehlásí – to není změna (2.16.0-dev.26; po aktualizaci se psalo „nemá žádný funkční kodér“)."""
     try:
+        diag = (worker_telemetry.get(w_name) or {}).get("diag")
+        if not isinstance(diag, dict) or not isinstance(diag.get("gpu"), dict):
+            return
         cur = frozenset(worker_verified_encoders(w_name))
     except Exception:
         return

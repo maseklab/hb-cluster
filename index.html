@@ -1941,9 +1941,9 @@ Core UI Architecture:
                     </td>
                     <td class="hb-col-act" @click.stop>
                       <div data-hb-pop="end" class="inline-flex items-center justify-end gap-1.5">
-                        <button v-if="prepState(row).k === 'ready' && (row.jobs || []).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri" data-prep-queue>
+                        <button v-if="prepRowQueue(row).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri" data-prep-queue>
                           <span class="ico-box" v-html="ico('queue-add')"></span>
-                          <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ (row.jobs || []).filter(j => j.k === 'ready').length }}</span>
+                          <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ prepRowQueue(row).length }}</span>
                           <span class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
                         </button>
                         <button v-if="['ready', 'review'].includes(prepState(row).k) && prepOne(row) && prepOne(row).kind === 'draft'" type="button" @click="edOpenDraft(row, { draft: prepOne(row).draft })" :aria-label="t('prep_act_edit')"
@@ -2017,8 +2017,8 @@ Core UI Architecture:
                       <td class="hb-col-act">
                         <div data-hb-pop="end" class="inline-flex items-center justify-end gap-1.5">
                           <template v-if="j.kind === 'draft'">
-                            <button v-if="j.k === 'ready'" type="button" @click="prepQueueDrafts([j.draft])" :disabled="Boolean(prepBulkBusy)" :aria-label="t('prep_act_queue')" class="group hb-btn-sq hb-sq-pri" data-prep-subjob-queue>
-                              <span class="ico-box" v-html="ico('queue-add')"></span><span class="hb-btn-expand">{{ t('prep_act_queue') }}</span>
+                            <button v-if="prepJobCanQueue(j) && !prepSrcBlocked(row)" type="button" @click="prepQueueDrafts([j.draft], j.k === 'review')" :disabled="Boolean(prepBulkBusy)" :aria-label="t(j.k === 'review' ? 'prep_act_queue_force' : 'prep_act_queue')" class="group hb-btn-sq hb-sq-pri" data-prep-subjob-queue>
+                              <span class="ico-box" v-html="ico('queue-add')"></span><span class="hb-btn-expand">{{ t(j.k === 'review' ? 'prep_act_queue_force' : 'prep_act_queue') }}</span>
                             </button>
                             <button type="button" @click="edOpenDraft(row, { draft: j.draft })" :aria-label="t('prep_act_edit')" :class="j.k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq" data-prep-subjob-edit>
                               <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
@@ -2102,8 +2102,8 @@ Core UI Architecture:
                     <button type="button" @click="edOpenDraft(row, { draft: j.draft })" :aria-label="t('prep_act_edit')" :class="j.k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq ml-auto" data-prep-card-job-edit>
                       <span class="ico-box" v-html="ico('pencil')"></span><span class="hb-btn-expand">{{ t('prep_act_edit') }}</span>
                     </button>
-                    <button type="button" @click="prepQueueDrafts([j.draft])" :disabled="j.k !== 'ready' || Boolean(prepBulkBusy)" :aria-label="t('prep_act_queue')" class="group hb-btn-sq hb-sq-pri" data-prep-card-job-queue>
-                      <span class="ico-box" v-html="ico('queue-add')"></span><span class="hb-btn-expand">{{ t('prep_act_queue') }}</span>
+                    <button type="button" @click="prepQueueDrafts([j.draft], j.k === 'review')" :disabled="!prepJobCanQueue(j) || prepSrcBlocked(row) || Boolean(prepBulkBusy)" :aria-label="t(j.k === 'review' ? 'prep_act_queue_force' : 'prep_act_queue')" class="group hb-btn-sq hb-sq-pri" data-prep-card-job-queue>
+                      <span class="ico-box" v-html="ico('queue-add')"></span><span class="hb-btn-expand">{{ t(j.k === 'review' ? 'prep_act_queue_force' : 'prep_act_queue') }}</span>
                     </button>
                   </template>
                 </div>
@@ -2132,9 +2132,9 @@ Core UI Architecture:
               <div v-if="prepLive(row)" class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
               <div v-for="ln in prepStateLines(row)" :key="'ml' + ln.k" :class="ln.cls" class="text-[11px] break-words hb-clamp2" :title="ln.text">{{ ln.text }}</div>
               <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-2 pt-1" @click.stop data-prep-card-acts>
-                <button v-if="prepState(row).k === 'ready'" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri">
+                <button v-if="prepRowQueue(row).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri" data-prep-card-queue>
                   <span class="ico-box" v-html="ico('queue-add')"></span>
-                  <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ (row.jobs || []).filter(j => j.k === 'ready').length }}</span>
+                  <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ prepRowQueue(row).length }}</span>
                   <span class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
                 </button>
                 <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length" type="button" @click="prepCardEdit(row)" :aria-label="prepEditLabel(row)"
@@ -7591,8 +7591,8 @@ Core UI Architecture:
           <nav class="flex items-center gap-0.5 min-w-0 overflow-x-auto bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-1 flex-1" :aria-label="t('prep_picker_path')" data-prep-crumbs>
             <template v-for="(c, i) in prepCrumbs" :key="'cr' + i">
               <span v-if="i > 0" class="text-slate-500 px-0.5 shrink-0">›</span>
-              <button type="button" @click="prepBrowse(c.rel)" :disabled="i === prepCrumbs.length - 1"
-                      :class="i === prepCrumbs.length - 1 ? 'text-white font-black cursor-default' : 'text-sky-300 hover:text-sky-100 hover:bg-slate-800 underline decoration-sky-700 underline-offset-2 cursor-pointer'"
+              <button type="button" @click="prepBrowse(c.rel)" :disabled="i === prepCrumbs.length - 1 && !prepPicker.error"
+                      :class="i === prepCrumbs.length - 1 && !prepPicker.error ? 'text-white font-black cursor-default' : 'text-sky-300 hover:text-sky-100 hover:bg-slate-800 underline decoration-sky-700 underline-offset-2 cursor-pointer'"
                       class="shrink-0 px-1.5 py-0.5 rounded flex items-center gap-1 whitespace-nowrap">
                 <span v-if="i === 0" class="ico-box" v-html="ico('folder', 'w-3.5 h-3.5')"></span>{{ c.name }}
               </button>
@@ -7690,7 +7690,7 @@ Core UI Architecture:
         <label class="flex items-center gap-2 text-slate-300 cursor-pointer w-fit" :title="t('prep_picker_recursive_tip')"><input type="checkbox" v-model="prepPicker.recursive" class="accent-sky-500"> {{ t('prep_picker_recursive') }}</label>
         <div class="flex flex-wrap items-center justify-end gap-2">
           <button v-if="prepPicker.q.trim()" type="button" :disabled="prepPicker.adding || prepPicker.loading || !prepPickFound.length" @click="prepAddPaths(prepPickFound)" class="hb-btn hb-btn-sec" data-prep-pick-found>{{ t('prep_picker_add_found', prepPickAllCount) }}</button>
-          <button v-else type="button" :disabled="prepPicker.adding || prepPicker.loading" @click="prepAddPaths([prepPicker.rel])" class="hb-btn hb-btn-sec" data-prep-pick-folder>{{ t('prep_picker_add_all', prepPickAllCount) }}</button>
+          <button v-else type="button" :disabled="prepPicker.adding || prepPicker.loading || !prepPickerRows.length" @click="prepAddPaths([prepPicker.rel])" class="hb-btn hb-btn-sec" data-prep-pick-folder>{{ t('prep_picker_add_all', prepPickAllCount) }}</button>
           <button type="button" @click="prepPicker.open = false" class="hb-btn hb-btn-sec">{{ t('dup_cancel_btn') }}</button>
           <button type="button" :disabled="!prepPicker.sel.length || prepPicker.adding" @click="prepAddPaths(prepPicker.sel)" class="hb-btn hb-btn-pri">{{ t('prep_picker_add_sel', prepPicker.sel.length) }}</button>
         </div>
@@ -8009,7 +8009,7 @@ Core UI Architecture:
               <span class="ico-box" v-html="ico('dots', 'w-5 h-5')"></span>
             </button>
             <button type="button" @click="prepDetail.open = false" class="hb-btn hb-btn-sec max-md:hidden">{{ t('prep_close_btn') }}</button>
-            <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).some(j => j.k === 'ready')" type="button" @click="prepDetailQueue(prepDetail.src)" :disabled="Boolean(prepBulkBusy) || prepSrcBlocked(prepDetail.src)"
+            <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).some(prepJobCanQueue)" type="button" @click="prepDetailQueue(prepDetail.src)" :disabled="Boolean(prepBulkBusy) || prepSrcBlocked(prepDetail.src)"
                     :title="prepSrcBlocked(prepDetail.src) ? t('prep_queue_blocked_tip') : ''"
                     class="hb-btn hb-btn-pri" data-prep-detail-queue>
               <span class="ico-box" v-html="ico('queue-add', 'w-4 h-4')"></span><span>{{ prepQueueRowLabel(prepDetail.src) }}</span>

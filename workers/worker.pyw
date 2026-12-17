@@ -4974,7 +4974,7 @@ class WorkerWindow:
                 c.config(width=1)
                 continue
             f = ui.font(11)
-            ico, col, col_t = {"ok": ("check", TH.ok, TH.ok_t), "relay": ("relay", TH.accent, TH.accent_t)}.get(tone, ("alert", TH.warn, TH.warn_t))
+            ico, col, col_t = {"ok": ("check", TH.ok, TH.ok_t), "relay": ("relay", TH.accent, TH.accent_t), "upd": ("arrow-up-circle", TH.accent, TH.accent_t)}.get(tone, ("alert", TH.warn, TH.warn_t))
             c.config(width=px(17) + f.measure(text) + 2)
             c.create_image(0, px(9), image=ui.icon(ico, col, 13), anchor="w")
             c.create_text(px(17), px(9), text=text, fill=col_t, font=f, anchor="w")
@@ -5431,6 +5431,7 @@ class HandBrakeWorkerApp:
         try:
             # navázání na Manager (app/manager_binding.json): od Manageru s jiným ID worker nic nepřijme
             wc.manager_bind_log_fn = lambda m: self.log(m)
+            wc.MGR_UPDATE.log_fn = lambda m: self.log(m)
             wc.manager_moved_fn = self._manager_moved        # proxy před Managerem přesměrovává (http → https)
             wc.init_manager_binding(APP_ROOT_PATH)
         except Exception:
@@ -5760,6 +5761,8 @@ class HandBrakeWorkerApp:
         if wc.approval_state and self.manager_reachable:
             return ("amber", wc.T("wnd_st_pending")) if wc.approval_state == "worker_pending" else ("rose", wc.T("wnd_st_refused"))
         if not self.is_online_state:
+            if wc.MGR_UPDATE.active():
+                return "indigo", wc.T("wnd_st_mgr_upd")          # výpadek, o kterém worker věděl předem (2.16.0-dev.26)
             return ("rose", wc.T("wnd_st_offline")) if self._initial_conn_checked else ("sky", wc.T("wnd_st_connecting"))
         return {"ok": ("emerald", wc.T("wnd_st_ok")), "relay": ("sky", wc.T("wnd_st_relay")),
                 "checking": ("sky", wc.T("wnd_st_checking"))}.get(self.storage_view()[0], ("amber", wc.T("wnd_st_storage")))
@@ -5786,8 +5789,12 @@ class HandBrakeWorkerApp:
         elif not self.is_online_state and self._initial_conn_checked:
             with self.jobs_lock:
                 busy = bool(self.active_jobs)
-            out.append({"id": "offline", "kind": "rose", "icon": "alert", "title": T("wnd_b_offline", url),
-                        "sub": T("wnd_b_offline_run" if busy else "wnd_b_offline_d"), "btn": (T("wnd_change_url"), "cog", "sec", lambda: self.win.show("set", "conn"))})
+            if wc.MGR_UPDATE.active():
+                out.append({"id": "offline", "kind": "violet", "icon": "arrow-up-circle", "title": T("wnd_b_mgr_upd", wc.MGR_UPDATE.to),
+                            "sub": T("wnd_b_mgr_upd_run" if busy else "wnd_b_mgr_upd_d")})
+            else:
+                out.append({"id": "offline", "kind": "rose", "icon": "alert", "title": T("wnd_b_offline", url),
+                            "sub": T("wnd_b_offline_run" if busy else "wnd_b_offline_d"), "btn": (T("wnd_change_url"), "cog", "sec", lambda: self.win.show("set", "conn"))})
         if self.update_in_progress:
             ph, pct = wc.OTA_PROGRESS["phase"] or "check", wc.OTA_PROGRESS["pct"]
             out.append({"id": "upd", "kind": "violet", "icon": "arrow-up-circle", "title": T("sys_upd_run", self.update_target or "?"), "sub": T("sys_upd_ph_" + ph),
@@ -5878,6 +5885,8 @@ class HandBrakeWorkerApp:
         if "url" not in ch and not self.needs_manager_url_setup:
             if self.is_online_state:
                 n["url"] = ("ok", T("wnd_n_url_ok", self.manager_version) if self.manager_version else T("wnd_st_ok"))
+            elif wc.MGR_UPDATE.active():
+                n["url"] = ("upd", T("wnd_st_mgr_upd"))
             elif self._initial_conn_checked:
                 n["url"] = ("warn", T("wnd_st_offline"))
         if "name" in ch:
@@ -6475,7 +6484,7 @@ class HandBrakeWorkerApp:
             if busy:
                 self._last_job_activity_ts = now_t
             recent = (now_t - float(getattr(self, "_last_job_activity_ts", 0) or 0)) < SLEEP_GRACE_SEC
-            queued = bool(getattr(self, "accept_jobs", True) and getattr(self, "is_online_state", False)
+            queued = bool(getattr(self, "accept_jobs", True) and (getattr(self, "is_online_state", False) or wc.MGR_UPDATE.active())
                           and int(getattr(self, "manager_waiting_jobs", 0) or 0) > 0)
             keep = busy or recent or queued
         now_t = time.time()
@@ -6757,6 +6766,7 @@ class HandBrakeWorkerApp:
         # Worker bez složek pracuje přes Manager, to problém není. A ne v prvních 90 s po startu (viz storage_view): první
         # kontrola často proběhne dřív, než Windows připojí sdílené složky, a hned další projde (hlášení 2.12.1, 2.12.3-dev.2).
         storage_failed = self.storage_view()[0] == "problem"
+        mgr_upd = not self.is_online_state and wc.MGR_UPDATE.active()      # ikona zůstane, jaká byla; proč, je v popisku
 
         if not init_checked and not self.is_online_state:
             # Při startu aplikace (dokud ještě neproběhl první test spojení s Managerem)
@@ -6764,7 +6774,7 @@ class HandBrakeWorkerApp:
             bg_h, brd_h, sym = "#0b1626", "#22d3ee", "HBW"
             dot_h = wc.TITLE_DOT_COLORS["ok"]
             st_tip = wc.T('w_ready_awaiting_manager')
-        elif not self.is_online_state:
+        elif not self.is_online_state and not mgr_upd:
             bg_h, brd_h, sym = "#e11d48", "#fda4af", "!"
             dot_h = wc.TITLE_DOT_COLORS["offline"]
             st_tip = wc.T('w_offline')
@@ -6803,6 +6813,8 @@ class HandBrakeWorkerApp:
             bg_h, brd_h, sym = "#0b1626", "#22d3ee", "HBW"
             dot_h = wc.TITLE_DOT_COLORS["ok"]
             st_tip = wc.T('w_online_idle')
+        if mgr_upd:
+            st_tip = wc.T('wnd_st_mgr_upd')
 
         w_name = self.config.get("worker_name", "Worker")
         tip_full = f"HB Worker [{w_name}] v{CURRENT_VERSION} — {st_tip}"
@@ -7310,22 +7322,26 @@ class HandBrakeWorkerApp:
         self._painting, t0 = True, time.perf_counter()
         front = show is None and window_in_front(self.root)
         window_cloak(self.root, True)
+        t1 = t2 = t0
         try:
             if show is not None:
                 show()
             apply_windows_dark_titlebar(self.root)
+            t1 = time.perf_counter()
             self.win.refresh()
             self.win.draw_load()
+            t2 = time.perf_counter()
             window_paint_now(self.root)
         finally:
             self._painting = False
             window_cloak(self.root, False)
         if front and not window_in_front(self.root):
             self.root.focus_force()                      # kdyby Windows skryté okno mezitím přeskočily, klávesnice zůstane v něm
-        ms = (time.perf_counter() - t0) * 1000
+        end = time.perf_counter()
+        ms = (end - t0) * 1000
         if ms > self._paint_ms:                          # jen nejpomalejší otevření od startu, ať se log neplní
             self._paint_ms = ms
-            write_file_log(wc.T("w_ui_painted", round(ms)))
+            write_file_log(wc.T("w_ui_painted", round(ms), *(round(x * 1000) for x in (t1 - t0, t2 - t1, end - t2))))
 
     def hide_to_tray(self):
         try:
@@ -7513,8 +7529,8 @@ class HandBrakeWorkerApp:
     def _look_for_manager(self):
         """Manager neodpovídá: nejvýš jednou za minutu ho zkusí najít v síti (UDP, chráněno manager_binding.json), a když
         tam není (notebook jinde než doma), pod stejným jménem za reverse proxy a na adresách, přes které už odpovídal."""
-        if self._url_check or time.time() - self._last_udp_discovery_ts <= 60.0:
-            return
+        if self._url_check or wc.MGR_UPDATE.active() or time.time() - self._last_udp_discovery_ts <= 60.0:
+            return                       # Manager se jen aktualizuje – za chvíli je zpátky na téže adrese
         self._last_udp_discovery_ts = time.time()
         try:
             cur = str(self.config.get("server_url") or "").rstrip("/")
@@ -9542,9 +9558,10 @@ class HandBrakeWorkerApp:
                     self.set_connection_status(False, mark_checked=True)
 
             except Exception:
-                if self.manager_reachable:
-                    self.manager_reachable = False
-                    self.log(wc.T('w_hb_cluster_manager_temporarily', self.config.get('server_url')))
+                lost = wc.MGR_UPDATE.lost_text(self.config.get('server_url'), self.manager_reachable)
+                self.manager_reachable = False
+                if lost:
+                    self.log(lost)
                 self.set_connection_status(False, mark_checked=True)
                 self._look_for_manager()
             time.sleep(5)

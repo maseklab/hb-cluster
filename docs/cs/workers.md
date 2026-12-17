@@ -141,6 +141,8 @@ Manager nabídne novou verzi (nebo ji sám nainstaluje), až jsou vydané obrazy
 
 Před přepnutím se nová verze zkusmo načte v samostatném procesu (Linux a Manager: dočasný kontejner bez sítě a svazků). Po přepnutí musí naběhnout: Manager do 60 s odpovídat na portu 8383, Linux worker ohlásit, že běží (nebo 60 s běžet bez pádu), Windows worker do 2 minut otevřít okno. Jinak se automaticky vrátí předchozí verze (Windows ze záloh `app\*.prev`) a další automatický pokus přijde až za 6 hodin. Po úspěšné aktualizaci se smaže předchozí obraz HB, pokud ho nepoužívá jiný kontejner.
 
+Když se aktualizuje Manager, chvíli neodpovídá (obvykle do minuty). Workerům to řekne předem: rozdělané převody běží dál, Windows worker místo chyby ukáže *Manager se aktualizuje* a do logu pak napíše, s jakou verzí se Manager vrátil. Když se Manager neozve ani do 5 minut, worker to hlásí jako výpadek.
+
 Když se aktualizace nepovede z jiného důvodu (žádný novější obraz, chyba stažení), další pokus přijde za 5–15 minut; po druhém neúspěchu stejné verze až za 6 hodin. **Aktualizovat teď** na kartě workeru čekání přeskočí (pracující worker nejdřív dokončí převody). Ruční aktualizace Manageru v Nastavení → O aplikaci a aktualizace funguje také hned.
 
 Linux worker stahuje obrazy jen ze svého kanálu (`:latest` nebo `:dev`) a sám ho nikdy nepřepne. Když se jeho kanál liší od Manageru, karta workeru ukáže **Jiný kanál než Manager**; pro přepnutí změňte tag obrazu ve svém stacku. Používejte `:latest` (stabilní vydání); `:dev` se sestavuje z každé změny ve větvi `dev` a je jen na testování.

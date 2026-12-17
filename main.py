@@ -729,6 +729,12 @@ async def disable_api_keepalive(request: Request, call_next):
     resp = await call_next(request)
     resp.headers["X-HB-Manager-Id"] = MANAGER_ID       # workery podle něj poznají „svůj“ Manager
     path = request.url.path
+    if path.startswith(("/api/jobs/", "/api/workers/", "/api/update/")):
+        # Workery: na jaké verzi Manager běží a jestli se právě aktualizuje – krátký výpadek pak není chyba (2.16.0-dev.26)
+        resp.headers["X-HB-Manager-Version"] = mc.MANAGER_VERSION
+        upd_to = mc.manager_update_to()
+        if upd_to:
+            resp.headers["X-HB-Manager-Update"] = upd_to
     # Webové rozhraní (/api/v2/*, /api/auth/*, /api/stats) smí používat HTTP keep-alive (méně TCP/TLS handshaků).
     # Krátké worker endpointy mimo relay drží Connection: close kvůli rychlému uvolnění socketů po restartu.
     if path.startswith(("/api/jobs/", "/api/workers/", "/api/update/")) and not path.endswith(("/relay_download", "/relay_upload", "/relay_source_info")):
@@ -2088,10 +2094,11 @@ class PrepFoldersData(BaseModel):
 
 
 @fastapi_app.get("/api/v2/prep/browse")
-def api_v2_prep_browse(path: str = ""):
-    """Obsah složky v Inputs pro výběr zdroje (jen uvnitř Inputs, soubory i složky disků)."""
+def api_v2_prep_browse(path: str = "", nearest: bool = False):
+    """Obsah složky v Inputs pro výběr zdroje (jen uvnitř Inputs, soubory i složky disků). nearest = když složka už
+    neexistuje, nejbližší nadřazená (2.16.0-dev.26)."""
     try:
-        return prep.browse(path)
+        return prep.browse(path, nearest)
     except ValueError as e:
         return JSONResponse({"ok": False, "detail": str(e)[:200]}, status_code=400)
 

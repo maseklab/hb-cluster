@@ -444,6 +444,7 @@ if not SELFTEST:
     # Navázání na Manager (/data/manager_binding.json). HB_MANAGER_REBIND=1 vazbu při startu zapomene.
     try:
         wc.manager_bind_log_fn = lambda m: log(m)
+        wc.MGR_UPDATE.log_fn = lambda m: log(m)
         wc.manager_moved_fn = lambda old, new: log(wc.T('w_mgr_moved', old, new))     # proxy před Managerem (http → https)
         _rebind = str(os.getenv("HB_MANAGER_REBIND", "")).strip().lower() in ("1", "true", "yes", "on")
         if wc.init_manager_binding(WORKER_DATA_DIR, rebind=_rebind):
@@ -556,8 +557,8 @@ def look_for_manager():
     """Manager neodpovídá: nejvýš jednou za minutu ho zkusí najít v síti (UDP), a když tam není (worker jinde než Manager),
     pod stejným jménem za reverse proxy – https místo portu 8383 (2.16.0-dev.20)."""
     global MANAGER_URL, last_udp_discovery_ts
-    if time.time() - last_udp_discovery_ts <= 60.0:
-        return
+    if wc.MGR_UPDATE.active() or time.time() - last_udp_discovery_ts <= 60.0:
+        return                       # Manager se jen aktualizuje – za chvíli je zpátky na téže adrese
     last_udp_discovery_ts = time.time()
     cur = MANAGER_URL
     if not try_auto_discover_manager() and not wc.other_manager_answers():
@@ -3641,9 +3642,10 @@ def worker_loop():
                     time.sleep(1)
                     continue
         except Exception:
-            if manager_reachable:
-                manager_reachable = False
-                log(wc.T('w_hb_cluster_manager_temporarily', MANAGER_URL))
+            lost = wc.MGR_UPDATE.lost_text(MANAGER_URL, manager_reachable)
+            manager_reachable = False
+            if lost:
+                log(lost)
             look_for_manager()
         time.sleep(5)
 
