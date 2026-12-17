@@ -27,7 +27,10 @@ import json
 import lzma
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -41,6 +44,10 @@ NAMES = {"handbrake": "HandBrake", "ffmpeg": "FFmpeg", "mkvtoolnix": "MKVToolNix
 DEBIAN_SUITES = ("bullseye", "bookworm", "trixie", "forky", "duke")
 SET_PREFIX = "tools-"
 BUILD_REF = "refs/heads/dev"
+VERSION_RE = re.compile(r"\d+(\.\d+){1,2}")      # verze jdou do příkazů a adres – nic jiného než čísla a tečky
+# Klíč, kterým FFmpeg podepisuje vydání (https://ffmpeg.org/download.html, „Release Verification“)
+FFMPEG_KEY_URL = "https://ffmpeg.org/ffmpeg-devel.asc"
+FFMPEG_KEY_FPR = "FCF986EA15E6E293A5644F10B4322F04D67658D8"
 
 
 def vtuple(v: str) -> tuple:
@@ -48,19 +55,25 @@ def vtuple(v: str) -> tuple:
 
 
 def http_bytes(url: str, timeout: int = 60) -> bytes:
-    with fetch._request(url, timeout=timeout) as r:
-        return r.read()
+    return fetch.http_get(url, timeout=timeout)
 
 
 def url_exists(url: str) -> bool:
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": fetch.USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return 200 <= r.status < 400
-    except urllib.error.HTTPError as e:
-        if e.code in (404, 410):
-            return False
-        raise
+    for attempt in range(1, 5):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return 200 <= r.status < 400
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                return False
+            if e.code < 500 and e.code != 429 or attempt == 4:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == 4:
+                raise
+        time.sleep(5 * attempt)
+    return False     # sem se nedostane
 
 
 # ------------------------------------------------------------------------------
@@ -94,6 +107,40 @@ def latest_ffmpeg() -> dict:
     return {"version": max(vers, key=vtuple), "missing": [], "digests": {}}
 
 
+def gpg_verify(data: bytes, signature: bytes, key: bytes, fingerprint: str) -> None:
+    """Ověří oddělený podpis PGP klíčem s daným otiskem (program gpg je na strojích GitHubu). Neplatí => výjimka."""
+    if fingerprint not in fetch.pgp_key_fingerprints(key):
+        raise RuntimeError(f"the key {fingerprint} is not in the key file")
+    with tempfile.TemporaryDirectory() as d:
+        os.chmod(d, 0o700)
+        paths = {}
+        for name, blob in (("key", key), ("sig", signature), ("data", data)):
+            paths[name] = os.path.join(d, name)
+            with open(paths[name], "wb") as f:
+                f.write(blob)
+        gpg = ["gpg", "--batch", "--no-tty", "--homedir", d]
+        subprocess.run(gpg + ["--import", paths["key"]], check=True, capture_output=True, timeout=120)
+        r = subprocess.run(gpg + ["--status-fd", "1", "--verify", paths["sig"], paths["data"]],
+                           capture_output=True, text=True, timeout=120)
+        # VALIDSIG … <otisk hlavního klíče> (poslední údaj; podepsat smí i podklíč)
+        ok = any(ln.startswith("[GNUPG:] VALIDSIG ") and ln.split()[-1] == fingerprint for ln in r.stdout.splitlines())
+        if r.returncode != 0 or not ok:
+            raise RuntimeError("bad signature: " + (r.stderr.strip() or r.stdout.strip())[-400:])
+
+
+def ffmpeg_digest(version: str) -> dict:
+    """Archiv zdrojů FFmpeg ověřený podpisem → {název: SHA-256}. Všechna sestavení i archiv zdrojů pak berou přesně
+    tenhle soubor (HBT_DIGESTS, fetch.py; 2.16.0-dev.29, AUD-6.4b)."""
+    name = f"ffmpeg-{version}.tar.xz"
+    url = "https://ffmpeg.org/releases/" + name
+    data = http_bytes(url, timeout=300)
+    try:
+        gpg_verify(data, http_bytes(url + ".asc"), http_bytes(FFMPEG_KEY_URL), FFMPEG_KEY_FPR)
+    except (RuntimeError, subprocess.SubprocessError, OSError) as e:
+        raise RuntimeError(f"{name}: signature not verified ({e})") from e
+    return {name: hashlib.sha256(data).hexdigest()}
+
+
 def _mkv_packages_version(suite: str, arch: str) -> str:
     base = f"https://mkvtoolnix.download/debian/dists/{suite}/main/binary-{arch}/"
     data = None
@@ -109,7 +156,7 @@ def _mkv_packages_version(suite: str, arch: str) -> str:
     best = ""
     for stanza in data.split("\n\n"):
         if re.search(r"^Package: mkvtoolnix$", stanza, re.M):
-            m = re.search(r"^Version: (?:\d+:)?([^-\s]+)", stanza, re.M)
+            m = re.search(r"^Version: (?:\d+:)?(\d+(?:\.\d+){1,2})-", stanza, re.M)
             if m and (not best or vtuple(m.group(1)) > vtuple(best)):
                 best = m.group(1)
     if not best:
@@ -142,8 +189,12 @@ def latest_7zip() -> dict:
 
 
 def latest_all(suite: str) -> dict:
-    return {"handbrake": latest_handbrake(), "ffmpeg": latest_ffmpeg(),
-            "mkvtoolnix": latest_mkvtoolnix(suite), "7zip": latest_7zip()}
+    out = {"handbrake": latest_handbrake(), "ffmpeg": latest_ffmpeg(),
+           "mkvtoolnix": latest_mkvtoolnix(suite), "7zip": latest_7zip()}
+    for k, d in out.items():
+        if not VERSION_RE.fullmatch(d["version"]):
+            raise RuntimeError(f"{NAMES[k]}: unexpected version {d['version']!r}")
+    return out
 
 
 # ------------------------------------------------------------------------------
@@ -271,6 +322,8 @@ def cmd_plan(a) -> int:
             reasons.append(f"Debian {prev_m.get('debian') or '?'} -> {suite}")
 
     build = bool(reasons) and not blocked
+    if build:
+        latest["ffmpeg"]["digests"] = ffmpeg_digest(versions["ffmpeg"])
     tag = next_tag(repo, sets, datetime.datetime.now(datetime.timezone.utc).date()) if build else ""
 
     rows = "\n".join(f"| {NAMES[k]} | {prev_v.get(k) or '–'} | {versions[k]} |" for k in PRODUCTS)

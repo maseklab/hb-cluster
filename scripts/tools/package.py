@@ -85,8 +85,8 @@ def licenses_md(platform: str, versions: dict, tag: str, build: dict) -> str:
         lines += [
             f"| HandBrakeCLI.exe | {v['handbrake']} | GPL-2.0-only | official HandBrake release, unmodified |",
             f"| ffmpeg.exe, ffprobe.exe | {v['ffmpeg']} | LGPL-2.1-or-later | built from the FFmpeg release source with "
-            "MinGW-w64, no external libraries except zlib (Zlib license), bzip2 (bzip2 license) and GNU libiconv "
-            "(LGPL-2.1-or-later), all built from source and linked statically |",
+            "MinGW-w64, no external libraries except dav1d (AV1 decoder, BSD-2-Clause), zlib (Zlib license), bzip2 (bzip2 "
+            "license) and GNU libiconv (LGPL-2.1-or-later), all built from source and linked statically |",
             f"| mkvmerge.exe, mkvpropedit.exe | {v['mkvtoolnix']} | GPL-2.0 | official MKVToolNix portable release, unmodified |",
             f"| 7z.exe, 7z.dll | {v['7zip']} | LGPL-2.1-or-later with the unRAR restriction; parts BSD-3-Clause | "
             "official 7-Zip release, unmodified |",
@@ -95,11 +95,13 @@ def licenses_md(platform: str, versions: dict, tag: str, build: dict) -> str:
         feats = build.get("handbrake_features") or {}
         hw = [n for k, n in (("qsv", "Intel QSV"), ("nvenc", "NVIDIA NVENC"), ("nvdec", "NVIDIA NVDEC"), ("vce", "AMD VCE"))
               if feats.get(k)]
+        dovi = (build.get("libdovi") or {}) if feats.get("libdovi") else {}
+        with_ = hw + (["Dolby Vision metadata"] if dovi else [])
         lines += [
             f"| HandBrakeCLI | {v['handbrake']} | GPL-2.0-only | built from the HandBrake release source on Debian "
-            f"{build.get('debian', '')}" + (f" ({', '.join(hw)})" if hw else "") + ", packed with staticx |",
+            f"{build.get('debian', '')}" + (f" ({', '.join(with_)})" if with_ else "") + ", packed with staticx |",
             f"| ffmpeg, ffprobe | {v['ffmpeg']} | LGPL-2.1-or-later | built from the FFmpeg release source, no external "
-            "libraries except zlib and bzip2 (linked statically); needs only glibc |",
+            "libraries except dav1d (AV1 decoder, BSD-2-Clause), zlib and bzip2 (linked statically); needs only glibc |",
             f"| mkvmerge, mkvpropedit | {v['mkvtoolnix']} | GPL-2.0 | official MKVToolNix package for Debian "
             "(mkvtoolnix.download), packed with staticx |",
             f"| 7zz | {v['7zip']} | LGPL-2.1-or-later with the unRAR restriction; parts BSD-3-Clause | official static "
@@ -109,6 +111,12 @@ def licenses_md(platform: str, versions: dict, tag: str, build: dict) -> str:
             "into self-contained files: its small bootloader and the Debian libraries listed below are inside them "
             "(each under its own license, see `/usr/share/doc/<package>/copyright` in Debian).",
         ]
+        if dovi:
+            lines += ["", f"**libdovi** {dovi.get('version', '')} (MIT) writes Dolby Vision metadata and is built into "
+                      "`HandBrakeCLI`. It is written in Rust and contains the packages anyhow, bitstream-io, bitvec, "
+                      "bitvec_helpers, crc, crc-catalog, funty, libc, radium, tap, tinyvec and wyz (MIT; some also "
+                      f"Apache-2.0 or Zlib) and the Rust standard library {dovi.get('rust', '')} (MIT or Apache-2.0). Their "
+                      "source code is in the libdovi archive in the sources (`handbrake/contrib`)."]
         libs = ((build.get("debian_libs") or {}).get("libraries")) or []
         if libs:
             lines += ["", "| Bundled library | Debian package | Version | Source package |", "|---|---|---|---|"]
@@ -119,7 +127,7 @@ def licenses_md(platform: str, versions: dict, tag: str, build: dict) -> str:
         "", "## Source code", "",
         f"The complete corresponding source code is published next to this archive in the same GitHub release "
         f"(`{src}`): HandBrake with all libraries it downloads while building, FFmpeg (with the libraries built into "
-        "the Windows build), MKVToolNix, 7-Zip, staticx and the Debian source packages of the bundled libraries. "
+        "it), MKVToolNix, 7-Zip, staticx and the Debian source packages of the bundled libraries. "
         "The build scripts are in the HB Cluster repository, folder "
         "`scripts/tools/` (https://github.com/maseklab/hb-cluster).", "",
     ]
@@ -240,7 +248,8 @@ def cmd_set(a) -> int:
         f"Tool set for HB Cluster workers and the Manager, built and tested by GitHub Actions"
         + (f" ([run]({a.run_url}))" if a.run_url else "") + ". This is not an HB Cluster release.", "",
         "| Tool | Version | Linux (amd64, arm64) | Windows (x64) |", "|---|---|---|---|",
-        f"| HandBrakeCLI | {versions['handbrake']} | built from source" + (f" (amd64: {hw})" if hw else "") + " | official release |",
+        f"| HandBrakeCLI | {versions['handbrake']} | built from source" + (", with Dolby Vision" if feats.get("libdovi") else "")
+        + (f" (amd64: {hw})" if hw else "") + " | official release |",
         f"| FFmpeg, FFprobe | {versions['ffmpeg']} | own LGPL build | own LGPL build |",
         f"| MKVToolNix (mkvmerge, mkvpropedit) | {versions['mkvtoolnix']} | official Debian package | official portable release |",
         f"| 7-Zip | {versions['7zip']} | official static build | official release |",

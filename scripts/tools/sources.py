@@ -11,7 +11,7 @@ Zdrojové kódy všeho, co sada nástrojů obsahuje (licence GPL / LGPL – zdro
 
   python3 sources.py collect --dest DIR --versions '{"handbrake": …}' --build-info build-info.json…
       Stáhne zdroje: HandBrake (+ všechny knihovny, které si HandBrake při sestavení stahuje – contrib), FFmpeg
-      (+ knihovny přeložené do FFmpeg pro Windows), MKVToolNix, 7-Zip, staticx a zdrojové balíčky Debianu ze seznamů
+      (+ knihovny přeložené do FFmpeg: dav1d, pro Windows i zlib, bzip2 a libiconv), MKVToolNix, 7-Zip, staticx a zdrojové balíčky Debianu ze seznamů
       v build-info.json (apt-get source).
       Běží jako root v kontejneru debian:<suite> (kvůli apt). Na konec zapíše DIR/SOURCES.md.
 """
@@ -28,10 +28,20 @@ sys.path.insert(0, HERE)
 import fetch  # noqa: E402
 
 STATICX_SDIST_INDEX = "https://pypi.org/pypi/staticx/{v}/json"
+PINS = os.path.join(HERE, "pins.sh")
 
 
 def run(cmd, **kw) -> str:
     return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw).stdout
+
+
+def pin(name: str) -> str:
+    """Hodnota z pins.sh (NÁZEV="hodnota")."""
+    with open(PINS, encoding="utf-8") as f:
+        m = re.search(rf'^{name}="([^"]*)"$', f.read(), re.M)
+    if not m:
+        raise RuntimeError(f"{name} is not in pins.sh")
+    return m.group(1)
 
 
 # ------------------------------------------------------------------------------
@@ -106,7 +116,8 @@ FETCH_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\.FETCH\.(url|sha256|basename)\s*(\
 def handbrake_contribs(hb_tarball: str) -> list:
     """Knihovny, které si HandBrake při sestavení stahuje (contrib/*/module.defs v archivu zdrojů HandBrake):
     [{"name", "urls", "sha256"}]. Bere se každé přiřazení „X.FETCH.url = …“ (i podmíněné varianty – např. libdovi
-    s přibalenými knihovnami Rustu i bez nich), takže výsledek pokrývá sestavení pro Linux i pro Windows."""
+    s přibalenými balíčky Rustu, ze které se staví HandBrakeCLI pro Linux, i bez nich), takže výsledek pokrývá
+    sestavení pro Linux i pro Windows."""
     entries = []
     with tarfile.open(hb_tarball, "r:*") as tf:
         for m in sorted(tf.getmembers(), key=lambda x: x.name):
@@ -176,6 +187,7 @@ def add_mkvtoolnix_deb_src() -> None:
     key = "/etc/apt/keyrings/gpg-pub-moritzbunkus.gpg"
     os.makedirs(os.path.dirname(key), exist_ok=True)
     fetch.download("https://mkvtoolnix.download/gpg-pub-moritzbunkus.gpg", key)
+    fetch.check_pgp_key(key, pin("MKVTOOLNIX_KEY_FPR"))
     os.chmod(key, 0o644)
     with open("/etc/apt/sources.list.d/mkvtoolnix.download-src.list", "w", encoding="utf-8") as f:
         f.write(f"deb-src [signed-by={key}] https://mkvtoolnix.download/debian/ {suite} main\n")
@@ -215,20 +227,20 @@ def cmd_collect(a) -> int:
             info = json.load(f)
         if info.get("staticx"):
             sx_vers.add(info["staticx"])
-        for d in info.get("ffmpeg_deps") or []:     # knihovny přeložené do FFmpeg pro Windows (build_windows.sh)
+        for d in info.get("ffmpeg_deps") or []:     # knihovny přeložené do FFmpeg (dav1d; pro Windows i zlib, bzip2…)
             ff_deps[d["name"]] = d
         for sp in ((info.get("debian_libs") or {}).get("source_packages") or []):
             pkgs[(sp["name"], sp["version"])] = True
     for sxv in sorted(sx_vers):
-        with fetch._request(STATICX_SDIST_INDEX.format(v=sxv)) as r:
-            meta = json.loads(r.read().decode("utf-8"))
+        meta = json.loads(fetch.http_get(STATICX_SDIST_INDEX.format(v=sxv)).decode("utf-8"))
         sd = [u for u in meta.get("urls") or [] if u.get("packagetype") == "sdist"]
         if not sd:
             raise RuntimeError(f"staticx {sxv}: no sdist on PyPI")
-        get("staticx", sd[0]["url"], name=sd[0]["filename"], sha256=sd[0]["digests"]["sha256"])
+        sha = pin("STATICX_SHA256") if sxv == pin("STATICX_VERSION") else sd[0]["digests"]["sha256"]
+        get("staticx", sd[0]["url"], name=sd[0]["filename"], sha256=sha)
     for name in sorted(ff_deps):
         d = ff_deps[name]
-        get("ffmpeg/windows-libs", d["url"], name=name, sha256=d["sha256"])
+        get("ffmpeg/libs", d["url"], name=name, sha256=d["sha256"])
     deb_rows = []
     if pkgs:
         enable_deb_src()

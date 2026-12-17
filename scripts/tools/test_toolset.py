@@ -8,6 +8,9 @@ Vyzkouší sadu nástrojů jedné platformy stejnými úkony, jaké dělá HB Cl
   - FFmpeg vyrobí 10 s testovacího videa se dvěma zvukovými stopami (AC3, FLAC) a titulky SRT,
   - HandBrakeCLI z něj převede x265 10-bit (zvuk i titulky beze změny) a x264 + AAC; kontrola výstupu ffprobe,
   - FFmpeg: PCM do MKV (jako dodatečné úpravy zvuku), ASS -> SRT, framemd5, bsf dca_core, ukázka pro test grafiky,
+  - HDR: z vlastního vzorku HDR10 s vloženými metadaty Dolby Vision a HDR10+ převede HandBrakeCLI film a ve výsledku
+    musí být všechno, co bylo ve zdroji (HandBrake bez knihovny libdovi Dolby Vision potichu zahodí),
+  - FFmpeg přečte AV1 (dekodér dav1d),
   - mkvmerge přidá titulky, mkvpropedit změní název souboru a stopy,
   - 7-Zip zabalí a rozbalí soubory (shoda SHA-256).
 Grafiku (QSV / NVENC / VCE) vyzkoušet nejde – stroje GitHubu ji nemají; že je v HandBrake zakompilovaná,
@@ -45,6 +48,22 @@ TOOL_PRODUCT = {"hbcli": "handbrake", "ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "
 SUB_TEXT = "Příliš žluťoučký kůň úpěl ďábelské ódy"   # diakritika: titulky musí projít jako UTF-8
 SRT = ("1\n00:00:01,000 --> 00:00:03,000\n" + SUB_TEXT + "\n\n"
        "2\n00:00:05,000 --> 00:00:07,500\nHB Cluster test\n\n")
+
+
+# Metadata, která se vkládají do vzorku HEVC: jedna NAL jednotka na snímek, bez úvodního kódu. Syntetická (nejsou
+# z žádného filmu), vyrobená knihovnami dolby_vision (profil 8.1 a 5) a hdr10plus.
+DV_RPU_81 = bytes.fromhex(
+    "7c0119080908406136506f003ff801ffc00fffd0000008000006800000400000340000030200000301a2566000035ea2566f9fceb1c256644ca0"
+    "0000100000030080000003008000000301c36224301860a5e308e0514000001a63e5affff000000300000300000300060200f80e1530100a00"
+    "00030000030000030024180fa000040000030000a0301c004004000209007fc000450b01000003000f9a1fa980")
+DV_RPU_5 = bytes.fromhex(
+    "7c01190809004061b6506f003ff801ffc00fffd0000008000006800000400000340000030200000301a2000031f06912000fc5b04432000010b"
+    "ea57000000300008000000300800000042b9fea3fea3fea342b9fea3fea3fea342b9ffff000000300000300000300064200f80e1530100a000"
+    "0030000030000030024180fa000040000030000a0301c004004000209007fc000450b01000003006d1d41ef80")
+HDR10PLUS_SEI = bytes.fromhex(
+    "4e010431b5003c0001040140000c8271011170753004e2240800282801905007d0c81f41904e22588ca2d13882fa71031ba980000080")
+HDR10_X265 = ("aud=1:repeat-headers=1:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
+              "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400")
 
 
 class Result:
@@ -178,7 +197,7 @@ def check_ffmpeg_parts(res: Result, ff: str) -> None:
     print("ffmpeg parts used by HB Cluster:", flush=True)
     need = {
         "-encoders": ["pcm_s16le", "pcm_s24le", "srt", "ass", "mpeg4", "flac", "ac3"],
-        "-decoders": ["h264", "hevc", "ac3", "eac3", "dca", "truehd", "flac", "pcm_bluray", "subrip", "ass", "hdmv_pgs_subtitle"],
+        "-decoders": ["libdav1d", "h264", "hevc", "ac3", "eac3", "dca", "truehd", "flac", "pcm_bluray", "subrip", "ass", "hdmv_pgs_subtitle"],
         "-bsfs": ["dca_core"],
         "-filters": ["testsrc2", "sine"],
         "-muxers": ["matroska", "srt", "framemd5"],
@@ -293,6 +312,83 @@ def check_media(res: Result, t: dict, w: str) -> None:
     res.check("7-Zip: pack + unpack (SHA-256 match)", rc == 0 and rc2 == 0 and same, (out + out2)[-400:])
 
 
+def hevc_with_metadata(src: str, dst: str, rpu: bytes = b"", sei: bytes = b"") -> int:
+    """Surové HEVC (jeden řez na snímek): před obraz vloží SEI HDR10+, za něj RPU Dolby Vision. Vrátí počet snímků."""
+    with open(src, "rb") as f:
+        data = f.read()
+    units = [u.rstrip(b"\0") for u in data.split(b"\0\0\1") if u.rstrip(b"\0")]
+    frames = 0
+    with open(dst, "wb") as f:
+        for u in units:
+            picture = (u[0] >> 1) & 0x3F < 32
+            frames += picture
+            for x in ([sei] if picture and sei else []) + [u] + ([rpu] if picture and rpu else []):
+                f.write(b"\0\0\0\1" + x)
+    return frames
+
+
+def hdr_facts(ffprobe: str, path: str) -> dict:
+    """Co je v obrazu: kodek, 10 bitů, barvy, HDR10, Dolby Vision (profil a kompatibilita; počet snímků s RPU), HDR10+."""
+    rc, out = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-print_format", "json", "-show_streams", "-show_frames",
+                   "-show_entries", "stream=codec_name,pix_fmt,color_space,color_transfer,color_primaries:stream_side_data:"
+                   "frame=pts:frame_side_data=side_data_type", path], timeout=300)
+    try:
+        d = json.loads(out) if rc == 0 else {}
+    except ValueError:
+        d = {}
+    v = (d.get("streams") or [{}])[0]
+    frames = [[str(x.get("side_data_type") or "") for x in f.get("side_data_list") or []] for f in d.get("frames") or []]
+    dv = next((x for x in v.get("side_data_list") or [] if "DOVI" in str(x.get("side_data_type"))), {})
+
+    def count(word: str) -> int:
+        return sum(any(word in x for x in f) for f in frames)
+    return {"codec": v.get("codec_name"), "bits10": "10" in str(v.get("pix_fmt")),
+            "colors": (v.get("color_primaries"), v.get("color_transfer"), v.get("color_space")),
+            "dv": f"{dv['dv_profile']}.{dv.get('dv_bl_signal_compatibility_id', 0)}" if dv else "",
+            "frames": len(frames), "rpu": count("Dolby Vision"), "hdr10plus": count("2094-40"), "mastering": count("Mastering")}
+
+
+def check_hdr(res: Result, t: dict, w: str) -> None:
+    ff, fp, hb = t["ffmpeg"], t["ffprobe"], t["hbcli"]
+    print("HDR and Dolby Vision (HandBrakeCLI):", flush=True)
+    plain, base, raw = os.path.join(w, "hdr_plain.mkv"), os.path.join(w, "hdr_base.mkv"), os.path.join(w, "hdr_base.hevc")
+    rc, out = run([ff, "-hide_banner", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=1",
+                   "-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", plain])
+    rc2, out2 = run([hb, "-i", plain, "-o", base, "-f", "av_mkv", "-e", "x265_10bit", "-q", "30", "--encoder-preset", "ultrafast",
+                     "-a", "none", "-x", HDR10_X265], timeout=600)
+    rc3, out3 = run([ff, "-hide_banner", "-nostdin", "-v", "error", "-y", "-i", base, "-map", "0:v", "-c", "copy", "-f", "hevc", raw])
+    hdr10 = ("bt2020", "smpte2084", "bt2020nc")
+    b = hdr_facts(fp, base)
+    if not res.check("HDR10 sample", rc == rc2 == rc3 == 0 and b["bits10"] and b["colors"] == hdr10 and b["mastering"] > 0 and not b["dv"],
+                     f"{b} " + (out + out2 + out3)[-400:]):
+        return
+    # zdroj -> co musí zůstat ve výsledku: (kodér, kodek, vložená metadata, Dolby Vision, HDR10+)
+    cases = [("Dolby Vision 8.1 + HDR10+ -> x265", "x265_10bit", "hevc", DV_RPU_81, HDR10PLUS_SEI, "8.1", True),
+             ("Dolby Vision 5 -> x265", "x265_10bit", "hevc", DV_RPU_5, b"", "5.0", False),
+             ("Dolby Vision 8.1 + HDR10+ -> SVT-AV1", "svt_av1_10bit", "av1", DV_RPU_81, HDR10PLUS_SEI, "10.1", True)]
+    av1 = ""
+    for i, (name, enc, codec, rpu, sei, want_dv, want_plus) in enumerate(cases):
+        h, src, dst = (os.path.join(w, f"hdr_{i}.hevc"), os.path.join(w, f"hdr_{i}_src.mkv"), os.path.join(w, f"hdr_{i}_out.mkv"))
+        n = hevc_with_metadata(raw, h, rpu, sei)
+        rc, out = run([t["mkvmerge"], "-q", "-o", src, "--default-duration", "0:24p", h], timeout=120)
+        s = hdr_facts(fp, src)
+        if not res.check(f"sample for {name}", rc in (0, 1) and s["frames"] == s["rpu"] == n > 0 and bool(s["dv"])
+                         and (s["hdr10plus"] == n) == bool(sei), f"{n} {s} {out[-300:]}"):
+            continue
+        rc, out = run([hb, "-i", src, "-o", dst, "-f", "av_mkv", "-e", enc, "-q", "30", "--encoder-preset",
+                       "ultrafast" if codec == "hevc" else "10", "-a", "none", "--hdr-dynamic-metadata", "all"], timeout=900)
+        o = hdr_facts(fp, dst)
+        ok = rc == 0 and o["codec"] == codec and o["bits10"] and o["frames"] > 0 and o["dv"] == want_dv and o["rpu"] == o["frames"] \
+            and (o["hdr10plus"] == o["frames"]) == want_plus and (want_dv == "5.0" or o["colors"] == hdr10)
+        res.check(f"HandBrakeCLI: {name}", ok, f"rc={rc} {o} " + out[-600:])
+        if ok and codec == "av1":
+            av1 = dst
+    if av1:
+        rc, out = run([ff, "-hide_banner", "-nostdin", "-v", "error", "-i", av1, "-map", "0:v", "-f", "framemd5", "-"], timeout=300)
+        res.check("ffmpeg: decode AV1 (dav1d)", rc == 0 and len([ln for ln in out.splitlines() if ln and not ln.startswith("#")]) >= 20,
+                  out[-400:])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Test one platform of an HB Cluster tool set.")
     ap.add_argument("--platform", required=True, choices=sorted(TOOL_FILES))
@@ -322,6 +418,7 @@ def main() -> int:
         shutil.rmtree(media, ignore_errors=True)
         os.makedirs(media)
         check_media(res, t, media)
+        check_hdr(res, t, media)
     bad = res.failed
     print(f"\n{len(res.items) - len(bad)}/{len(res.items)} checks passed in {time.time() - t0:.0f} s", flush=True)
     for b in bad:
