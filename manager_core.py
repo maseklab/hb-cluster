@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.29"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.30"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -326,11 +326,12 @@ RELAY_SUBFOLDER_MAX_DEPTH = 3
 def relay_subfolder_parts(subfolder: str) -> list:
     """Podsložka výstupu z HTTP relay → bezpečné části cesty: zakázané znaky pryč, bez teček a mezer na krajích
     (".." ani "." nevyjdou z Outputs), nejvýš 3 úrovně (víc = jen první tři). Starší workery posílají jednu úroveň."""
+    import prep_rules                       # rezervované názvy Windows (CON, NUL, COM1 …) – Outputs bývá sdílená složka (2.16.0-dev.30)
     out = []
     for x in str(subfolder or "").replace("\\", "/").split("/"):
         p = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', x.strip()).strip(" .")
         if p:
-            out.append(p[:120])
+            out.append(prep_rules.fix_win_reserved(p[:120]))
     return out[:RELAY_SUBFOLDER_MAX_DEPTH]
 
 
@@ -3333,9 +3334,25 @@ def worker_no_dv(w_name: str) -> bool:
     return bool(no_dv_hb_md5) and ((_worker_hb_md5(w_name) or f"worker:{w_name}") in no_dv_hb_md5)
 
 
+dv_jobs = set()            # úlohy, u kterých worker zjistil Dolby Vision (ERR_NO_DV) – i po převzetí jiným workerem (2.16.0-dev.30)
+
+
+def note_job_dv(job_id):
+    """Zapamatovat úlohu s Dolby Vision, kterou worker vrátil: chybový kód zmizí, když ji vezme jiný worker, a kdyby se
+    vrátila do fronty (odhlášení, výpadek), dostal by ji zase worker bez Dolby Vision. Do restartu, jako no_dv_hb_md5."""
+    try:
+        with no_dv_lock:
+            dv_jobs.add(int(job_id))
+    except (TypeError, ValueError):
+        pass
+
+
 def job_wants_dv(job) -> bool:
-    """Má film Dolby Vision, které má zůstat? Podle skenu zdroje (plán úlohy), nebo to zjistil worker."""
-    return getattr(job, "error_code", None) == ERR_NO_DV or '"dv":' in str(getattr(job, "hbc_plan", None) or "")
+    """Má film Dolby Vision, které má zůstat? Podle skenu zdroje (plán úlohy; u UHD disku „ddv“), nebo to zjistil worker."""
+    if getattr(job, "error_code", None) == ERR_NO_DV or getattr(job, "id", None) in dv_jobs:
+        return True
+    pl = str(getattr(job, "hbc_plan", None) or "")
+    return '"dv":' in pl or '"ddv":' in pl
 
 
 worker_gpu_seen = {}   # worker → poslední ověřené kodéry grafiky (jen kvůli záznamu změny do logu)

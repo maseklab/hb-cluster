@@ -1494,11 +1494,17 @@ def client_ip_of(request: Request) -> str:
 
 def _eligible_waiting_count(db, pol, worker_name: str) -> int:
     """Počet čekajících úloh, které by si worker mohl vzít (stejná pravidla jako /api/jobs/next, bez ohledu na volné sloty):
-    rozlišení / 4K podle nastavení workeru, Pre-Mux disků jen u schopného workeru, bez systémových sestavení a pozastavených."""
+    rozlišení / 4K podle nastavení workeru, Pre-Mux disků jen u schopného workeru, bez systémových sestavení a pozastavených.
+    2.16.0-dev.30: ani úlohy, které worker teď stejně nedostane (úložiště nevidí, zdroje nevidí ani Manager, úloha je
+    otevřená v editoru, film s Dolby Vision u workeru, který ji neumí) – jinak by Windows worker nenechal počítač usnout."""
     try:
         if not pol.is_enabled or mc.AppState.maintenance_mode:
             return 0
+        if mc.worker_storage_unavailable(worker_name):
+            return 0
         can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
+        ed_locked = je.locked_ids()
+        no_dv = mc.worker_no_dv(worker_name)
         n = 0
         for j in (
             db.query(models.Job)
@@ -1506,7 +1512,9 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             .filter(models.Job.status == "WAITING")
             .all()
         ):
-            if getattr(j, "is_paused", False):
+            if getattr(j, "is_paused", False) or j.id in ed_locked:
+                continue
+            if no_dv and mc.job_wants_dv(j):
                 continue
             if not can_premux and mc.job_needs_premux_worker(j):
                 continue
@@ -1517,6 +1525,8 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             if mc.job_avoids_worker(j, worker_name) == 2:          # tady neprošla kontrola výstupu (2.14)
                 continue
             n += 1
+        if n and mc.hold_jobs_without_inputs(worker_name):          # zdroj by posílal Manager, ale svou Inputs nevidí
+            return 0
         return n
     except Exception:
         return 0
@@ -2867,6 +2877,11 @@ RELAY_UPLOAD_STATUSES = ("IN_PROGRESS", "COPYING", "WAITING_DISK")
 _relay_final_paths = OrderedDict()   # job_id → (požadovaná cesta, uložená cesta, označení nahrávání, velikost) – LRU (nikdy .clear())
 _relay_final_lock = threading.Lock()
 _RELAY_FINAL_PATHS_MAX = 1000
+# Hotové soubory se pamatují i na disku (2.16.0-dev.30): restart Manageru mezi pojmenováním a odpovědí workeru by jinak
+# vedl k druhé kopii „Název [ID 1234].mkv“ – worker by se zeptal, Manager by o souboru nevěděl a worker by poslal celý film znovu.
+_RELAY_FINALS_FILE = os.path.join(DATA_DIR, "relay_finals.json")
+_RELAY_FINALS_KEEP = 200
+_relay_finals_loaded = False
 # Nahrávání po částech (2.16.0-dev.20): rozdělaný soubor leží vedle budoucího výsledku a kolik z něj už Manager má, říká jeho
 # velikost – platí to i po restartu Manageru. Seznam rozdělaných souborů slouží jen k úklidu těch, ke kterým se worker nevrátí.
 _RELAY_UPLOAD_ID_RE = re.compile(r"[0-9a-f]{8}")
@@ -2875,6 +2890,38 @@ RELAY_PARTS_KEEP_S = 24 * 3600
 _relay_parts = None                  # cesta rozdělaného souboru → id úlohy (None = ještě nenačteno z disku)
 _relay_busy = set()                  # rozdělané soubory, do kterých se právě zapisuje
 _relay_parts_lock = threading.Lock()
+
+
+def _relay_finals_load_locked():
+    """Načte zapamatované hotové soubory z /data (jen jednou, pod _relay_final_lock); novější záznamy v paměti mají přednost."""
+    global _relay_finals_loaded
+    if _relay_finals_loaded:
+        return
+    _relay_finals_loaded = True
+    try:
+        with open(_RELAY_FINALS_FILE, "r", encoding="utf-8") as f:
+            rows = json.load(f) or []
+    except Exception:
+        return
+    old = []
+    for r in rows[-_RELAY_FINALS_KEEP:] if isinstance(rows, list) else []:
+        try:
+            jid, want_p, final_p, upload_id, size = r
+            old.append((int(jid), (str(want_p), str(final_p), str(upload_id), int(size))))
+        except Exception:
+            continue
+    for jid, rec in reversed(old):
+        if jid not in _relay_final_paths:
+            _relay_final_paths[jid] = rec
+            _relay_final_paths.move_to_end(jid, last=False)
+
+
+def _relay_finals_save_locked():
+    try:
+        rows = [[k, *v] for k, v in list(_relay_final_paths.items())[-_RELAY_FINALS_KEEP:]]
+        mc.atomic_write_json(_RELAY_FINALS_FILE, rows, indent=None)
+    except Exception as e:
+        mc.logger.warning(f"relay_finals.json: {e}")
 
 
 def _relay_parts_update(add: dict = None, drop=()) -> dict:
@@ -2957,6 +3004,9 @@ def _relay_target(job_id: int, request: Request, worker_name: str, dest_filename
         mc.job_heartbeats[job_id] = time.time()
         d_fn = os.path.basename((dest_filename or job.dest_path or f"job_{job_id}.mkv").replace("\\", "/"))
         src_orig = job.source_path or mc.extract_orig_source_from_payload(job.hb_json_payload)
+    if re.search(r"[\x00-\x1f]", d_fn):         # řídicí znaky v názvu souboru nikdy (2.16.0-dev.30)
+        raise HTTPException(status_code=400, detail="Invalid destination name.")
+    d_fn = prep_rules.fix_win_reserved(d_fn)    # „CON.mkv“ by na sdílené složce z Windows nešel otevřít
 
     out_root = mc.get_manager_outputs_dir()
     target_dir = out_root
@@ -2995,10 +3045,13 @@ def _relay_finalize(job_id: int, worker_name: str, want_p: str, tmp_p: str, size
         if not j_chk or j_chk.status not in RELAY_UPLOAD_STATUSES or j_chk.worker_name != worker_name:
             raise HTTPException(status_code=409, detail="relay_upload_aborted_stale")
     with _relay_final_lock:
+        _relay_finals_load_locked()
         rec = _relay_final_paths.get(job_id)
         final_p = rec[1] if rec and rec[0] == want_p else mc.free_output_path(want_p, job_id)
-        os.replace(tmp_p, final_p)
+        # záznam nejdřív na disk, pak přejmenovat: po pádu mezi tím zná Manager jméno, ne naopak
         mc._lru_set(_relay_final_paths, job_id, (want_p, final_p, upload_id, size), _RELAY_FINAL_PATHS_MAX)
+        _relay_finals_save_locked()
+        os.replace(tmp_p, final_p)
     try:
         os.chmod(final_p, 0o666)
     except Exception:
@@ -3055,6 +3108,7 @@ def relay_upload_state(job_id: int, request: Request, worker_name: str = "", des
         mc.active_workers[worker_name] = time.time()
     _, want_p = _relay_target(job_id, request, worker_name, dest_filename, subfolder)
     with _relay_final_lock:
+        _relay_finals_load_locked()
         rec = _relay_final_paths.get(job_id)
     if rec and rec[0] == want_p and rec[2:] == (upload_id, expected_size) and _file_size_or_0(rec[1]) == expected_size:
         return {"ok": True, "done": True, "received": expected_size, "final_dest_path": rec[1], "size": expected_size}
@@ -4329,6 +4383,7 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                     mc.job_assigned_time.pop(job.id, None)
                 else:
                     mc.note_worker_no_dv(w_name or "")
+                    mc.note_job_dv(job.id)
                     mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
                 job.error_code = mc.ERR_NO_DV
                 job.error_detail = f"{prof}|{why}|{w_name or ''}"

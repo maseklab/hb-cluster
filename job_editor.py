@@ -2145,8 +2145,10 @@ def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, change
         rm = str((item.get("HBCluster") or {}).get("rules_mode") or "")      # „přesně jako HandBrake“ u úlohy platí dál
         fresh, how, ac3_n = tracks_by_rules(sti, preset_key, task_in.get("OutputFormat", 2), rm)
         task_in = dict(task_in, **{again: fresh[again]})
-    src = str((item.get("Task") or {}).get("Source") or "")
-    srt_root = src if os.path.isdir(src) else os.path.dirname(src)
+    # titulky ze souboru jen ze složky zdroje v Inputs Manageru – u úlohy z HandBrake GUI je zdroj cesta z Windows
+    # (W:\…), kterou je třeba najít v Inputs stejně jako při otevření editoru (_job_src, 2.16.0-dev.30)
+    src, src_ok = _job_src(item)
+    srt_root = (src if os.path.isdir(src) else os.path.dirname(src)) if src_ok else ""
     t = normalize_task(item.get("Task") or {}, task_in, sti, changed, srt_root)
     cont = hc.CONTAINER_BY_ID.get(t.get("OutputFormat"), hc.CONTAINERS[0])
     if out_name is not None:
@@ -4720,7 +4722,13 @@ def _job_base_item(j, rebuilt: bool = False, preset_key: str = "", out_name=None
     if rebuilt and preset_key and isinstance(item.get("Task"), dict):
         rb, _meta = _rebuild_item(j, preset_key, out_name)
         if rb is not None and isinstance(rb.get("Task"), dict):
-            item["Task"] = {**rb["Task"], "Source": item["Task"].get("Source"), "Title": item["Task"].get("Title")}
+            old_t = item["Task"]
+            item["Task"] = {**rb["Task"], "Source": old_t.get("Source"), "Title": old_t.get("Title")}
+            # volba HDR v úloze před změnou presetu – hdr_mark v _apply_edits pozná, že ji nový preset změnil (2.16.0-dev.30)
+            if "PasshtruHDRDynamicMetadata" in old_t:
+                item["Task"]["PasshtruHDRDynamicMetadata"] = old_t["PasshtruHDRDynamicMetadata"]
+            else:
+                item["Task"].pop("PasshtruHDRDynamicMetadata", None)
             item["SelectedPresetKey"] = rb.get("SelectedPresetKey") or item.get("SelectedPresetKey")
     return item
 

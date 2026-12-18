@@ -186,6 +186,10 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Progress after coming back to the page:** when you return to the browser tab, or to the Queue from another tab of the Manager, the percentages, bars and times are right at once. Before, they ran from the old value to the new one for a few seconds and the bar could jump by 20 %.
 - **Worker log with names of texts instead of sentences:** a worker that can neither read nor replace its file with texts uses the texts of the Manager from memory, and it downloads them only when its own are missing – before, at every start, even over newer ones.
 - **NAS outage:** a job a worker had just taken when the source folder disappeared for the Manager too waits in the queue again; before, it ended with *source missing*.
+- **Subtitle files with a comma in the path** (for example *Lock, Stock and Two Smoking Barrels*): HandBrake split the path at the comma and the conversion ended with an error; the path is now passed so that HandBrake reads it whole.
+- **Two burned-in subtitle tracks:** HandBrake burns in only one, so the first is burned in and the others stay ordinary subtitle tracks, which the output check and the forced-subtitle flags now count correctly.
+- **Results saved through the Manager:** reserved Windows names (CON, NUL, COM1…) in folder and file names get an underscore, a name with control characters is refused, and a Manager restart right after saving no longer leaves a second copy *[ID …]*.
+- **Keeping the computer awake:** a Windows worker keeps its computer awake only for jobs it would really get – not for a job open in the editor, a Dolby Vision film it cannot keep, or while it cannot reach its folders.
 
 ## [2.15.0] - 2026-12-07
 ### Added

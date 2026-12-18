@@ -4746,7 +4746,9 @@ const HB_APP = createApp({
       const name = { dv: 'Dolby Vision', h10p: 'HDR10+' };
       const how = Object.keys(name).filter(k => why[k]).map(k => this.t('plan_pic_' + why[k], name[k]));
       const warn = (v.warn || []).filter(w => !/_(enc|meta|lib|disc)$/.test(w) && w !== '8bit');   // jen to, co v souboru chybí proti slibu
-      return { k: 'pic', ico: 'eye', lang: this.t('insp_pic'), src: this.picLabel(v.src) || '?', how: how.join(' · ') || this.t('plan_pic_keep'),
+      const s0 = v.src || {};
+      const hdrSrc = s0.t === 'pq' || s0.t === 'hlg' || !!s0.dv || !!s0.h10p;   // SDR zdroj: „beze změny“, ne „zachovat HDR“ (2.16.0-dev.30)
+      return { k: 'pic', ico: 'eye', lang: this.t('insp_pic'), src: this.picLabel(v.src) || '?', how: how.join(' · ') || this.t(hdrSrc ? 'plan_pic_keep' : 'plan_pic_same'),
         out: this.picLabel(v.exp) || '?', real: this.picLabel(v.out), ok: !warn.length };
     },
     // Detail úlohy (2.16.0-dev.18, N9): řádky „Co vznikne / Co vzniklo“ – obraz, zvuk, titulky
@@ -7907,6 +7909,12 @@ const HB_APP = createApp({
     },
     // Stopa zdroje je LPCM / PCM (Blu-ray LPCM hlásí HandBrake 1.11 jako kodek 0x20000 „BD LPCM“, DVD 0x1000, MKV „PCM“)
     edIsPcm(a) { return this.edIsPcmSrc(this.edAudioSrcTrack(a)); },
+    // Zdrojová stopa, kterou přehraje skoro každá televize (AC3, E-AC3, AAC) – záložní AC3 k ní netřeba (2.16.0-dev.30)
+    edIsCompatSrc(s) {
+      const c = Number((s || {}).Codec || 0);
+      if (c & (0x800 | 0x1000000 | 0x4000 | 0x8000 | 0x10000 | 0x400000 | 0x800000)) return !(c & (0x2000 | 0x40000 | 0x2000000));   // = worker_core.HB_ACODEC_FAMILIES
+      return /\((AC3|E-?AC3|AAC[^)]*)\)/i.test(String((s || {}).Description || ''));
+    },
     edIsPcmSrc(s) {
       const c = Number((s || {}).Codec || 0);
       return Boolean((c & 0x1000) || (c & 0x10000000) || /\bL?PCM\b/i.test(String((s || {}).Description || '')));
@@ -8166,6 +8174,7 @@ const HB_APP = createApp({
     edNeedsAc3(a, i) {
       const sn = ((a || {}).Encoder || {}).ShortName || '';
       if (this.edTrackRole(a) === 'ac3' || !/^(copy|copy:(dts|dtshd|truehd|flac|alac|pcm)|flac\d*|alac\d*|pcm\d*|truehd)$/.test(sn)) return false;
+      if (sn === 'copy' && this.edIsCompatSrc(this.edAudioSrcTrack(a))) return false;   // AC3 / E-AC3 / AAC zkopíruje tak, jak je (2.16.0-dev.30)
       const p = this.edDtsPairOf(i);
       if (p && p.full != null) return false;
       const tn = this.edAudioTn(a), mate = ((this.edSti.HBC || {}).AudioCore) || {};

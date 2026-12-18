@@ -1474,6 +1474,25 @@ def job_subtitle_track_name(t: dict) -> str:
     return str(raw or "").strip()
 
 
+def hb_cli_path_item(path: str, tmp_dir=None, n: int = 0) -> str:
+    """Cesta v seznamu souborů HandBrakeCLI (--srt-file, --ssa-file, 2.16.0-dev.30): HandBrake seznam dělí podle čárek
+    a čárku uvnitř cesty chrání uvozovky (libhb hb_str_vsplit) – bez nich se z „Lock, Stock (1998)/film.srt“ stane soubor
+    „Lock“ a převod skončí chybou 3 (ověřeno s HandBrakeCLI 1.11.2). Cestu s čárkou i uvozovkou (jen Linux) nejde zapsat
+    – soubor se zkopíruje do složky úlohy (tmp_dir), v náhledu příkazu (bez složky) zůstane v uvozovkách."""
+    s = str(path or "")
+    if "," not in s:
+        return s
+    if '"' in s and tmp_dir:
+        try:
+            os.makedirs(tmp_dir, exist_ok=True)
+            dst = os.path.join(tmp_dir, f"ext_sub_{n}{os.path.splitext(s)[1].replace(',', '').replace(chr(34), '')}")
+            shutil.copyfile(s, dst)
+            return dst if "," not in dst else '"' + dst + '"'
+        except OSError:
+            pass
+    return '"' + s.replace('"', "") + '"'
+
+
 def hb_cli_list_item(name: str) -> str:
     """Položka seznamu HandBrakeCLI (-A, --subname). HandBrake dělí seznam podle čárek a čárku uvnitř názvu chrání
     uvozovky (libhb hb_str_vsplit); uvozovky samotné zapsat nejde a koncové zpětné lomítko by schovalo oddělovač.
@@ -2512,6 +2531,7 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             "hd_ok": bool(is_p and out_fam == "dts" and src_fam == "dts" and "dts-hd" in desc.lower())
         })
 
+    keep_one_burned_subtitle(job_node)
     raw_s = job_node.get("SubtitleTracks")
     is_libhb_s = not isinstance(raw_s, list)
     if is_libhb_s:
@@ -3495,6 +3515,9 @@ def _relay_error_text(e) -> str:
     return T('w_relay_err_conn') if isinstance(e, requests.exceptions.RequestException) else t[:160]
 
 
+RELAY_RESTARTS_MAX = 5                         # pokusy po sobě bez nových bajtů, pak chyba přenosu (2.16.0-dev.30)
+
+
 class _RelayRetry:
     """Opakování přenosu po výpadku s rostoucí pauzou; po RELAY_STALL_S bez pokroku pustí poslední chybu dál."""
 
@@ -3596,14 +3619,21 @@ def relay_download_source_to_temp(manager_url: str, job_id: int, worker_name: st
             prms = {"worker_name": worker_name}
             if rel_p:
                 prms["rel_path"] = rel_p
-            got, etag = 0, ""
+            got, etag, best, stuck = 0, "", 0, 0
             while True:
+                recv = 0
                 try:
                     with sess.get(manager_url_now(f"{base}/relay_download"), params=prms, stream=True, timeout=RELAY_TIMEOUT, allow_redirects=False,
                                   headers={"Range": f"bytes={got}-", "If-Range": etag} if got and etag else None) as resp:
                         _relay_check(resp, is_cancelled_fn)
                         if resp.status_code != 206:
                             got = 0                   # zdroj se mezitím vyměnil, nebo starší Manager navázat neumí – znovu od začátku
+                            # celý soubor jiné velikosti = zdroj se změnil (třeba se teprve kopíruje): chyba hned, jako když
+                            # Manager navázání odmítne (416). Za proxy bez ETag by se jinak stahoval pořád dokola (2.16.0-dev.30)
+                            cl = str(resp.headers.get("Content-Length") or "").strip()
+                            if cl.isdigit() and size > 0 and int(cl) != size and \
+                                    str(resp.headers.get("Content-Encoding") or "identity").strip().lower() == "identity":
+                                raise RelayRefused(f"HTTP Relay: source changed size ({size} -> {cl} bytes)")
                         etag = str(resp.headers.get("ETag") or "")
                         with open(local_dst, "r+b" if got else "wb", buffering=16 * 1024 * 1024) as wf:
                             wf.seek(got)
@@ -3618,6 +3648,7 @@ def relay_download_source_to_temp(manager_url: str, job_id: int, worker_name: st
                                     continue
                                 wf.write(chunk)
                                 got += len(chunk)
+                                recv += len(chunk)
                                 retry.progress()
                                 elap = max(0.001, now_t - t0)
                                 copied = done_b + got
@@ -3633,6 +3664,14 @@ def relay_download_source_to_temp(manager_url: str, job_id: int, worker_name: st
                 except Exception as e:
                     if _is_disk_full(e):
                         raise
+                    # pokus, který data dostal, ale nedošel dál než ty předchozí (stále znovu od začátku), se počítá – jinak
+                    # by stahování stejných bajtů pořád dokola nikdy neskončilo; výpadek bez dat hlídá RELAY_STALL_S (2.16.0-dev.30)
+                    if got > best:
+                        best, stuck = got, 0
+                    elif recv:
+                        stuck += 1
+                        if stuck >= RELAY_RESTARTS_MAX:
+                            raise
                     retry.again(e)
 
         if not is_dir:
@@ -8192,9 +8231,36 @@ def subtitle_is_burned(t: dict) -> bool:
     return isinstance(t, dict) and bool(t.get("Burned") or t.get("Burn"))
 
 
+def keep_one_burned_subtitle(job_node: dict) -> bool:
+    """HandBrake vypálí do obrazu jen jednu titulkovou stopu (2.16.0-dev.30). Když jich má úloha víc (ruční fronta, editor),
+    platí první – Foreign Audio Scan (Subtitle.Search), pak pořadí stop v úloze – a ostatní zůstanou jako běžná stopa.
+    Mění úlohu na místě, ať překladač, kontrola výstupu i počet vynucených vidí totéž. True = něco se změnilo."""
+    if not isinstance(job_node, dict):
+        return False
+    sub = job_node.get("Subtitle") if isinstance(job_node.get("Subtitle"), dict) else None
+    srch = sub.get("Search") if sub else None
+    seen = bool(isinstance(srch, dict) and srch.get("Enable") and srch.get("Burn"))
+    lst = job_node.get("SubtitleTracks")
+    if not isinstance(lst, list):
+        lst = (sub or {}).get("SubtitleList") if sub else []
+    changed = False
+    for t in lst or []:
+        if not subtitle_is_burned(t):
+            continue
+        if not seen:
+            seen = True
+            continue
+        for k in ("Burned", "Burn"):
+            if k in t:
+                t[k] = False
+        changed = True
+    return changed
+
+
 def count_user_forced_subtitles_in_job(job_node: dict, exclude_burned: bool = False) -> int:
     if not isinstance(job_node, dict):
         return 0
+    keep_one_burned_subtitle(job_node)
     r_ssrc = job_node.get("SubtitleTracks")
     if not isinstance(r_ssrc, list):
         r_ssrc = (job_node.get("Subtitle") or {}).get("SubtitleList") if isinstance(job_node.get("Subtitle"), dict) else []
@@ -8826,11 +8892,12 @@ def remap_external_subtitles(job_node: dict, source_path: str) -> list:
         if cur and os.path.isfile(cur):
             continue
         parts = [x for x in rel.split("/") if x not in ("", ".")]
-        if not parts or ".." in parts or re.match(r"^[A-Za-z]:", rel) or rel.startswith("/"):
+        # „C:…“ uprostřed cesty by na Windows os.path.join přeskočil na jiný disk – dvojtečka v části nikdy (2.16.0-dev.30)
+        if not parts or ".." in parts or any(":" in x for x in parts) or rel.startswith("/"):
             missing.append(rel)
             continue
         cand = os.path.normpath(os.path.join(base, *parts))
-        if os.path.isfile(cand):
+        if os.path.isfile(cand) and path_is_within(base, cand):
             t["SrtPath"] = cand
         else:
             missing.append(rel)
@@ -9541,6 +9608,7 @@ def build_hb_cmd_from_windows_json(
 
     t_slist = t_meta.get("SubtitleList") or s_info.get("Subtitles") or []
     src_sub_ord_map = _build_source_sub_ord_map(t_slist)
+    keep_one_burned_subtitle(job_node)
     r_ssrc = job_node.get("SubtitleTracks")
     is_libhb_s = not isinstance(r_ssrc, list)
     if is_libhb_s:
@@ -9762,7 +9830,7 @@ def build_hb_cmd_from_windows_json(
             _pending_sub_forced[os.path.abspath(working_dest)] = sub_kinds
 
     if ext_srt_tracks:
-        cli.extend(["--srt-file", ",".join(x["path"] for x in ext_srt_tracks)])
+        cli.extend(["--srt-file", ",".join(hb_cli_path_item(x["path"], marker_dir, i) for i, x in enumerate(ext_srt_tracks, 1))])
         cli.extend(["--srt-codeset", ",".join(x["codeset"] for x in ext_srt_tracks)])
         cli.extend(["--srt-lang", ",".join(x["lang"] for x in ext_srt_tracks)])
         if any(x["offset"] != 0 for x in ext_srt_tracks):
@@ -9777,7 +9845,7 @@ def build_hb_cmd_from_windows_json(
                 break
 
     if ext_ssa_tracks:
-        cli.extend(["--ssa-file", ",".join(x["path"] for x in ext_ssa_tracks)])
+        cli.extend(["--ssa-file", ",".join(hb_cli_path_item(x["path"], marker_dir, 100 + i) for i, x in enumerate(ext_ssa_tracks, 1))])
         cli.extend(["--ssa-lang", ",".join(x["lang"] for x in ext_ssa_tracks)])
         if any(x["offset"] != 0 for x in ext_ssa_tracks):
             cli.extend(["--ssa-offset", ",".join(str(x["offset"]) for x in ext_ssa_tracks)])

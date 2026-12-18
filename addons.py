@@ -296,10 +296,17 @@ def plan_of(payload) -> str:
         n = 0
     if n > 0:
         d["title"] = n
-    # Dolby Vision ve zdroji (sken HandBrake, i fronta z HandBrake GUI) a kodér, který ho umí zapsat (2.16.0-dev.28)
-    if (sti.get("ColorInformation") if isinstance(sti.get("ColorInformation"), dict) else {}).get("DBV") \
-            and str(hbe.canonical_encoder_id(t.get("VideoEncoder")) or "") in DV_ENCODERS:
-        d["dv"] = 1
+    # Dolby Vision ve zdroji (sken HandBrake, i fronta z HandBrake GUI) a kodér, který ho umí zapsat (2.16.0-dev.28);
+    # ne, když ji uživatel v editoru vypnul (Video → HDR: Žádná / jen HDR10+, 2.16.0-dev.30)
+    hbc = it.get("HBCluster") if isinstance(it.get("HBCluster"), dict) else {}
+    hdr = hbc.get("hdr")
+    dv_off = isinstance(hdr, int) and not isinstance(hdr, bool) and hdr in (0, 2)
+    if not dv_off and str(hbe.canonical_encoder_id(t.get("VideoEncoder")) or "") in DV_ENCODERS:
+        if (sti.get("ColorInformation") if isinstance(sti.get("ColorInformation"), dict) else {}).get("DBV"):
+            d["dv"] = 1
+        elif hbc.get("disc_dv"):
+            # UHD disk: Dolby Vision uvidí HandBrake až po Pre-Muxu – jen pro přidělení úlohy, web ho nevidí (plan_view)
+            d["ddv"] = 1
     pl = str(sti.get("Playlist") or "").strip().lower()
     if pl:
         d["pl"] = pl[:24]
