@@ -77,6 +77,17 @@ A fast graphics card encoder often waits for the source: HandBrake reads the fil
 
 Sources can be single video files, **Blu-ray folders (`BDMV`)** or **`.iso` images**. The worker reads the selected playlist (`.MPLS`). With **Smart Pre-Mux** (beta, off by default) the worker first extracts the selected playlist and its clip info (from an `.iso` with 7-Zip), joins it with `mkvmerge` on its local disk and then encodes the result.
 
+On a UHD Blu-ray, Dolby Vision is in a second video stream. HandBrake does not see it when it converts straight from the disc, so the film gets only HDR10. Smart Pre-Mux joins both streams into one, and HandBrake turns it into Dolby Vision profile 8.1, which every TV with Dolby Vision plays. A disc job converted without Pre-Mux says so on its card.
+
+## HDR and Dolby Vision
+
+After every conversion the worker compares the picture of the finished file with the source and with what HandBrake promised: HDR10, HLG, HDR10+, Dolby Vision, color space and bit depth. The result is in the *Picture* row of the job details.
+
+- **The film is not saved** when HDR turned into SDR, the color space changed or bits were lost, or when a Dolby Vision profile 5 film (no HDR10 base, for example some WEB-DL releases) lost its metadata – it would have wrong colors on every TV. Another worker then gets the job.
+- **The film is saved with a label** when it lost Dolby Vision or HDR10+ but its HDR10 is fine, or when HDR was encoded by an encoder that writes only 8 bits (H.264, some graphics cards). Hovering the label says why.
+- Only x265 and SVT-AV1 in 10 bits write Dolby Vision and HDR10+. The tool sets from version 2.16.0 keep them on Windows and on Linux.
+- *Video → HDR* in the job editor turns off HDR10+, Dolby Vision or both. The HandBrake GUI stores this option in its queue but does not use it when converting, so a job from the HandBrake GUI converts like in the GUI until you change the option in the editor.
+
 ## Storage: NAS paths and HTTP relay
 
 - Workers with access to the shared `/inputs` and `/outputs` read the source directly from the NAS, encode on a fast local disk (temp) and upload the finished file.

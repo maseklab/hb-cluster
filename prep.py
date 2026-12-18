@@ -2407,15 +2407,21 @@ def _merge_pre_scan(m: dict, pre: dict, st: dict, kind: str):
     if not isinstance(m, dict):
         return
     pre = pre or {}
-    il_by = ""
+    il_by, t_bd = "", None
     if st.get("disc") == "bd":
         hb_i = m.get("hb")
-        t = next((x for x in st.get("titles") or [] if (x.get("hb") is not None and hb_i is not None and int(x["hb"]) == int(hb_i))
-                  or (m.get("mpls") and x.get("mpls") == m.get("mpls"))), None)
-        if t is not None and str((t.get("video") or {}).get("format") or "").endswith("i"):
+        t_bd = next((x for x in st.get("titles") or [] if (x.get("hb") is not None and hb_i is not None and int(x["hb"]) == int(hb_i))
+                     or (m.get("mpls") and x.get("mpls") == m.get("mpls"))), None)
+        if t_bd is not None and str((t_bd.get("video") or {}).get("format") or "").endswith("i"):
             il_by = "structure"
     elif kind == "file" and pre.get("interlaced"):
         il_by = "probe"
+    if st.get("disc") == "bd" and t_bd is not None and str((t_bd.get("video") or {}).get("hdr") or "") == "dv" \
+            and m.get("hdr") in ("HDR10", "HDR10+"):
+        # Dolby Vision UHD Blu-ray je ve druhé obrazové stopě – sken HandBrake ji nevidí, struktura disku ano (2.16.0-dev.29).
+        # Zůstane jen s Pre-Muxem (mkvmerge spojí obě stopy) – web to při vypnutém Smart Pre-Muxu řekne (hdr_warn)
+        base = m["hdr"]
+        m.update(hdr="DV", hdr_base=base, hdr_label="DV · " + base, dv_name="7", hdr_warn="dv_premux")
     if il_by and not m.get("interlaced"):
         m["interlaced"], m["interlaced_by"] = True, il_by
     elif m.get("interlaced") and not m.get("interlaced_by"):

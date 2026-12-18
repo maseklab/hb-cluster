@@ -5101,6 +5101,7 @@ Core UI Architecture:
           </div>
         </div>
         <template v-else>
+          <div v-if="planPicRow(j)" class="text-slate-300" data-inspect-pic><b class="text-slate-200">{{ t('insp_pic') }}:</b> {{ planPicRow(j).src }} → <span :class="planPicRow(j).ok ? 'text-emerald-300' : 'text-amber-300 font-bold'">{{ planPicRow(j).real }}</span></div>
           <div v-if="(inspectModal.data.audio_tracks || []).length">
             <div class="font-bold text-slate-300 mb-1">Audio ({{ inspectModal.data.audio_tracks.length }}):</div>
             <div class="hb-well divide-y divide-slate-800"><div v-for="a in inspectModal.data.audio_tracks" :key="a.index" class="px-3 py-1.5 flex flex-wrap justify-between gap-2 font-mono"><span class="break-words">#{{ a.track }} {{ a.name }}</span><span class="text-sky-300 shrink-0">{{ a.encoder }} ({{ a.bitrate }})</span></div></div>

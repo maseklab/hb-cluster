@@ -4708,7 +4708,7 @@ const HB_APP = createApp({
     // k: a = zvuk, s = titulky, d = obojí (štítek „Liší se od plánu“)
     planTip(j, k) {
       const has = this.planHas(j);
-      const rows = has ? this.planTable(j).filter(r => (k === 'd' ? r.k !== 'v' : r.k[0] === k)) : [];
+      const rows = has ? this.planTable(j).filter(r => (k === 'd' ? r.k !== 'v' && !(r.k === 'pic' && r.ok) : r.k[0] === k)) : [];
       const n = k === 'd' ? 0 : ((k === 'a' ? this.planAudioSum(j) : this.planSubsSum(j)) || {}).n || 0;
       return {
         head: k === 'd' ? this.t('plan_differs') : this.t(k === 'a' ? 'plan_tip_audio' : 'plan_tip_subs', n),
@@ -4722,6 +4722,31 @@ const HB_APP = createApp({
         note: !has ? this.t('plan_tip_unknown') : (!rows.length ? this.t(k === 's' ? 'plan_no_subs' : 'plan_tip_unknown') : '')
       };
     },
+    // Obraz (2.16.0-dev.29): stejný text jako picture_label workeru – „Dolby Vision 8.1 · HDR10 · HDR10+ · 10 bit“
+    picLabel(x) {
+      if (!x) return '';
+      const dv = String(x.dv || '');
+      const base5 = /^(5|10)\.0$/.test(dv);
+      const parts = [];
+      if (dv) parts.push('Dolby Vision ' + dv.replace(/\.0$/, ''));
+      if (x.t === 'pq' && !base5) parts.push(x.md || !dv ? 'HDR10' : 'PQ');
+      else if (x.t === 'hlg') parts.push('HLG');
+      else if (x.t === 'sdr') parts.push('SDR');
+      if (x.h10p) parts.push('HDR10+');
+      if (x.b) parts.push(x.b + ' bit');
+      return parts.join(' · ');
+    },
+    // Řádek „Obraz“ v detailu: zdroj → co HandBrake slíbil → co je v souboru; null = worker obraz nekontroloval (≤ dev.28)
+    planPicRow(j) {
+      const v = ((j || {}).out || {}).video;
+      if (!v || !v.out) return null;
+      const why = v.why || {};
+      const name = { dv: 'Dolby Vision', h10p: 'HDR10+' };
+      const how = Object.keys(name).filter(k => why[k]).map(k => this.t('plan_pic_' + why[k], name[k]));
+      const warn = (v.warn || []).filter(w => !/_(enc|meta|lib|disc)$/.test(w) && w !== '8bit');   // jen to, co v souboru chybí proti slibu
+      return { k: 'pic', ico: 'eye', lang: this.t('insp_pic'), src: this.picLabel(v.src) || '?', how: how.join(' · ') || this.t('plan_pic_keep'),
+        out: this.picLabel(v.exp) || '?', real: this.picLabel(v.out), ok: !warn.length };
+    },
     // Detail úlohy (2.16.0-dev.18, N9): řádky „Co vznikne / Co vzniklo“ – obraz, zvuk, titulky
     planTable(j) {
       if (!j) return [];
@@ -4731,6 +4756,8 @@ const HB_APP = createApp({
       rows.push({ k: 'v', ico: 'film', lang: '', src: [j.res_in, this.hasValidInputBitrate(j) ? br(j.v_bitrate_in_kbps) : ''].filter(Boolean).join(' · '),
         how: [(j.enc_quality || 'RF') + ' ' + (j.video_rf ?? '?'), j.video_preset].filter(Boolean).join(' · '),
         out: [this.jobEncShort(j) || j.video_encoder, j.res_out].filter(Boolean).join(' · '), real: done ? br(j.v_bitrate_out_kbps) : '', ok: done && j.v_bitrate_out_kbps > 0 ? true : null });
+      const pic = done ? this.planPicRow(j) : null;
+      if (pic) rows.push(pic);
       this.planChecked(j).forEach(r => rows.push({ k: 'a' + r.i, ico: 'audio', kind: r.kind, lang: r.lang, src: r.src, how: r.how, out: r.out, real: r.real, ok: r.ok }));
       const rs = Array.isArray((j.out || {}).subs);
       const fl = (x) => [x.forced ? this.t('prep_sub_forced') : '', x.sdh ? 'SDH' : '', x.burn ? this.t('prep_sub_burn') : ''].filter(Boolean).join(' ');
@@ -5479,7 +5506,8 @@ const HB_APP = createApp({
       if (m.width && m.height) parts.push(`${m.width}×${m.height}`);
       else if (m.res) parts.push(m.res);
       if (m.fps) parts.push(`${Number(m.fps).toFixed(3).replace(/\.?0+$/, '')} fps`);
-      if (m.hdr_label || m.hdr) parts.push((m.hdr_label || m.hdr) + (m.hdr_warn === 'dv_no_base' ? ' (' + this.t('prep_hdr_nobase') + ')' : ''));
+      if (m.hdr_label || m.hdr) parts.push((m.hdr_label || m.hdr) + (m.hdr_warn === 'dv_no_base' ? ' (' + this.t('prep_hdr_nobase') + ')'
+        : (this.prepDvPremuxOff(m) ? ' (' + this.t('prep_hdr_premux') + ')' : '')));
       if (m.bit_depth) parts.push(`${m.bit_depth}bit`);
       if (m.par && (m.par[0] !== m.par[1])) parts.push(`PAR ${m.par[0]}:${m.par[1]}`);
       if (m.interlaced) parts.push(this.t('prep_warn_interlaced'));
@@ -5500,10 +5528,16 @@ const HB_APP = createApp({
       if (!m || !(m.hdr_label || m.hdr)) return [];
       const out = [{ k: 'hdr', label: m.hdr_label || m.hdr, cls: 'hb-chip-violet', tip: this.prepHdrTip(m) }];
       if (m.hdr_warn === 'dv_no_base') out.push({ k: 'warn', label: this.t('prep_hdr_nobase'), cls: 'hb-chip-amber', tip: this.t('prep_hdr_nobase_tip') });
+      if (this.prepDvPremuxOff(m)) out.push({ k: 'warn', label: this.t('prep_hdr_premux'), cls: 'hb-chip-amber', tip: this.t('prep_hdr_premux_tip') });
       return out;
+    },
+    // Dolby Vision z UHD Blu-ray (2.16.0-dev.29): je ve druhé obrazové stopě, zachová ji jen Pre-Mux – bez Smart Pre-Muxu upozornit
+    prepDvPremuxOff(m) {
+      return !!m && m.hdr_warn === 'dv_premux' && !this.state?.settings?.smart_premux;
     },
     prepHdrTip(m) {
       if (!m) return '';
+      if (m.hdr_warn === 'dv_premux') return this.t('prep_hdr_disc_tip', m.hdr_base) + ' ' + this.t(this.prepDvPremuxOff(m) ? 'prep_hdr_premux_tip' : 'prep_hdr_premux_on');
       if (m.dv_name && m.hdr_base) return this.t('prep_hdr_dv_tip', m.dv_name, m.hdr_base);
       if (m.hdr_warn === 'dv_no_base') return this.t('prep_hdr_nobase_tip');
       if ((m.hdr_label || m.hdr) === 'HDR10+') return this.t('prep_hdr_10p_tip');

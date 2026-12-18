@@ -23,6 +23,7 @@ karta úlohy ve Frontě i v Dokončených (serialize_job → devs); „Převést
 Jen čisté funkce nad daty úlohy; Nastavení čte z manager_core.AppState."""
 
 import json
+import re
 
 import manager_core as mc
 import hb_encoders as hbe  # po manager_core – ten přidá složku workers do cesty
@@ -350,7 +351,8 @@ def freeze_plan(raw, lpcm_n=None) -> str:
 
 
 def out_tracks(d) -> str:
-    """Skutečné stopy výsledku, jak je worker přečetl z hotového souboru (ffprobe při kontrole výstupu) – jen známé tvary."""
+    """Skutečné stopy výsledku, jak je worker přečetl z hotového souboru (ffprobe při kontrole výstupu), a od 2.16.0-dev.29
+    obraz (video: src = zdroj, exp = co HandBrake slíbil, out = soubor, why, warn) – jen známé tvary."""
     if not isinstance(d, dict):
         return ""
     def _s(x, n):
@@ -371,7 +373,23 @@ def out_tracks(d) -> str:
     b = [{"lang": _lg(x.get("lang")), "codec": _s(x.get("codec"), 24), "title": _s(x.get("title"), 80),
           "forced": bool(x.get("forced")), "def": bool(x.get("def"))}
          for x in (d.get("subs") or [])[:60] if isinstance(x, dict)]
-    return json.dumps({"audio": a, "subs": b}, ensure_ascii=False, separators=(",", ":")) if (a or b) else ""
+    # obraz (2.16.0-dev.29): zdroj, slib HandBrake a hotový soubor z kontroly obrazu workeru (picture_check)
+    def _pic(x):
+        x = x if isinstance(x, dict) else {}
+        o = {k: _s(x.get(k), 8) for k in ("t", "p", "dv") if x.get(k)}
+        if x.get("b"):
+            o["b"] = min(_i(x.get("b")), 16)
+        o.update({k: 1 for k in ("md", "cll", "h10p") if x.get(k)})
+        return o
+    v = d.get("video") if isinstance(d.get("video"), dict) else {}
+    vid = {k: _pic(v.get(k)) for k in ("src", "exp", "out") if isinstance(v.get(k), dict)}
+    if vid:
+        why = {k: _s(x, 8) for k, x in (v.get("why") if isinstance(v.get("why"), dict) else {}).items() if k in ("dv", "h10p")}
+        warn = list(dict.fromkeys(x for x in (v.get("warn") if isinstance(v.get("warn"), list) else [])
+                                  if isinstance(x, str) and re.fullmatch(r"[a-z0-9_]{1,12}", x)))[:8]
+        vid.update({k: x for k, x in (("why", why), ("warn", warn), ("frames", _i(v.get("frames")))) if x})
+    out = {"audio": a, "subs": b, **({"video": vid} if vid else {})}
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if (a or b or vid) else ""
 
 
 def runtime_devs(lst) -> list:

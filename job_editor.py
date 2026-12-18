@@ -1466,7 +1466,10 @@ def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant
         version = "1080p"                     # 4K zdroj s presetem 1080p (konvence autora: „Název (ROK) - 1080p“)
     parts = [x for x in str(row.rel_path or "").split("/") if x]
     folder = parts[-2] if len(parts) >= 2 else ""
-    hdr = str(((_row_info(row).get("main") or {}).get("hdr")) or "")
+    m_ = _row_info(row).get("main") or {}
+    hdr = str(m_.get("hdr") or "")
+    if m_.get("hdr_warn") == "dv_premux" and not getattr(mc.AppState, "smart_premux", False):
+        hdr = str(m_.get("hdr_base") or hdr)  # Dolby Vision disku zůstane jen s Pre-Muxem – bez něj název bez DV (2.16.0-dev.29)
     fields = pr.name_fields(film, task, sti, row.kind, row.name, folder, hdr)
     naming = _naming_now()
     if film.get("ep_label"):
@@ -1601,6 +1604,13 @@ def _title_interlaced(data: dict, title: int) -> bool:
     """Prokládaný obraz podle struktury disku (1080i, 480i, 576i)."""
     t = _struct_title(data, title)
     return bool(t and str((t.get("video") or {}).get("format") or "").endswith("i"))
+
+
+def _title_disc_dv(data: dict, title: int) -> int:
+    """Dolby Vision titulu disku podle struktury (2.16.0-dev.29): UHD Blu-ray ji má ve druhé obrazové stopě (profil 7,
+    PID 0x1015). HandBrake ji při převodu přímo z disku nevidí a nepřenese – zachová ji jen Pre-Mux. → 7, jinak 0."""
+    t = _struct_title(data, title)
+    return 7 if t and str((t.get("video") or {}).get("hdr") or "") == "dv" else 0
 
 
 def _file_interlaced(row) -> bool:
@@ -1751,6 +1761,9 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     pv_add = ad.preset_values(preset)
     if pv_add:
         hbc["addons_preset"] = pv_add           # výjimky presetu se do úlohy zkopírují (pozdější změna presetu ji nezmění)
+    hdr_mark(hbc, task, None, True)
+    if _title_disc_dv(data, title):
+        hbc["disc_dv"] = 7                      # worker: Dolby Vision zůstane jen s Pre-Muxem (kontrola obrazu)
     item = jb.build_item(sti, task, name, abs_src, hbc)
     if preset_key:
         _set_preset_ref(item, preset_key, meta)
@@ -2107,6 +2120,23 @@ def tracks_by_rules(sti: dict, preset_key: str, container, rules_mode: str = "")
     return t, how, int(n)
 
 
+HDR_DYN_VALUES = (0, 2, 4)                     # bez HDR10+ a Dolby Vision, jen HDR10+, jen Dolby Vision; 6 = vše (výchozí)
+
+
+def hdr_mark(hbc: dict, task: dict, old=None, own: bool = False):
+    """Volba Video → HDR (HDR10+ a Dolby Vision) do bloku HBCluster úlohy (2.16.0-dev.29). HandBrake GUI ji ve frontě
+    ukládá (Task.PasshtruHDRDynamicMetadata), ale do převodu nepředá – úloha z GUI proto zůstane, jak by ji převedlo GUI.
+    Platí u úloh z Přípravy a editoru (own) a u úlohy z GUI, jen když volbu v editoru někdo změnil. Worker čte hbc["hdr"]."""
+    v = task.get("PasshtruHDRDynamicMetadata") if isinstance(task, dict) else None
+    v = int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 6
+    if not own and "hdr" not in hbc and v == (int(old) if isinstance(old, (int, float)) and not isinstance(old, bool) else 6):
+        return
+    if v in HDR_DYN_VALUES:
+        hbc["hdr"] = v
+    else:
+        hbc.pop("hdr", None)
+
+
 def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, changed: str, preset_key: str,
                  addons: dict = None) -> dict:
     sti = item.get("SourceTitleInfo") or {}
@@ -2130,8 +2160,10 @@ def _apply_edits(item: dict, task_in: dict, out_name: str, dts_mode: str, change
     else:                                        # úloha z GUI: složka cíle jako v GUI (worker bere jen název)
         sep = "\\" if "\\" in str((item.get("Task") or {}).get("Destination") or "") else "/"
         t["Destination"] = dest_dir.replace("/", sep) + sep + stem + cont["ext"]
+    old_hdr = (item.get("Task") or {}).get("PasshtruHDRDynamicMetadata")
     item["Task"] = t
     hbo = item.setdefault("HBCluster", {})
+    hdr_mark(hbo, t, old_hdr, hbo.get("origin") == "web")
     if again == "AudioTracks" and hbo.get("origin") == "web":
         hbo["ac3_n"] = ac3_n
         _rules_hbc(hbo, how[0], how[1], how[2], how[3], rm)

@@ -9209,7 +9209,11 @@ def build_hb_cmd_from_windows_json(
     #   (EncodeTaskFactory.CreateVideo ji nepoužije) -> GUI vždy zachová vše, co zdroj má. Stejně se chová CLI
     #   bez přepínače, proto nic nepřidáváme ("none" CLI nezná a bere jako "all"; 0 by naopak HDR10+/DV zahodila).
     # • libhb JSON (Job.Video.PasshtruHDRDynamicMetadata, bitová maska 0/2/4/6, -1 = výchozí) libhb respektuje -> přeložit.
+    # • úloha z Přípravy a editoru HB Clusteru (2.16.0-dev.29): volbu z editoru nese blok HBCluster ("hdr", stejná maska) –
+    #   úloha z GUI ho má, jen když volbu někdo změnil v editoru HB Clusteru (job_editor.hdr_mark)
     hdr_dyn = vid_d.get("PasshtruHDRDynamicMetadata")
+    if hdr_dyn is None and isinstance(r_item.get("HBCluster"), dict):
+        hdr_dyn = r_item["HBCluster"].get("hdr")
     if isinstance(hdr_dyn, (int, float)) and not isinstance(hdr_dyn, bool) and int(hdr_dyn) >= 0:
         hdr_i = int(hdr_dyn)
         if hdr_i == 0:
@@ -9916,6 +9920,7 @@ _HB_WORK_RESULT_RE = re.compile(r"work result = (\d+)")
 _HB_DV_RE = re.compile(r"(scan: |\+ )dolby vision configuration record: .*?profile: (\d+).*?compatibility id: (\d+)")
 _HB_LAST_TASK_RE = re.compile(r"Encoding: task (\d+) of \1, (\d+\.\d+) %")
 HB_DV_ENCODERS = ("x265_10bit", "svt_av1_10bit", "vt_h265_10bit")    # jen tyhle kodéry HandBrake Dolby Vision zapíšou
+_HB_COLOR_RE = re.compile(r"color profile: (\d+)-(\d+)-(\d+)")
 _HB_HWDEV_ERR_RE = re.compile(r"hwdevice|hwaccel|No VA display|MFX|qsv|nvdec|cuvid", re.I)
 
 # Pád HandBrake (2.15.0-dev.16): na Windows vrátí proces kód výjimky (NTSTATUS; Python ho hlásí jako kladné číslo,
@@ -9990,6 +9995,9 @@ class HbOutput:
         self.work_result = None
         self.dv_src = None          # Dolby Vision ve zdroji: (profil, kompatibilita) podle skenu HandBrake
         self._dv_out = self._dv_off = self._dv_checked = self._dv_info = False
+        # Obraz (2.16.0-dev.29): co HandBrake ve zdroji našel (řádky „scan: …“) a co do výsledku zapíše („+ …“)
+        self.pic_src, self.pic_exp, self.pic_enc = {}, {}, ""
+        self.dv_nolib = False
 
     def dv_lost(self, cmd):
         """Přijde převod o Dolby Vision? (2.16.0-dev.28) Ptá se po každém řádku; odpoví jednou, když začne samotný převod –
@@ -10008,10 +10016,40 @@ class HbOutput:
             return DolbyVisionLost(name, "lib")
         return DolbyVisionLost(name, "enc") if prof == 5 or (prof == 10 and compat == 0) else None
 
+    def _feed_picture(self, cln):
+        """Údaje o obraze z výpisu HandBrake (2.16.0-dev.29, kontrola obrazu po převodu – picture_check)."""
+        if "+ encoder: " in cln:
+            self.pic_enc = cln.split("+ encoder: ", 1)[1].strip()
+            return
+        out = "+ " in cln and "scan: " not in cln
+        if not out and "scan: " not in cln:
+            return
+        m = _HB_COLOR_RE.search(cln)
+        if m:
+            if out:
+                self.pic_exp = {}                   # popis výstupu začíná barvami; další průchod ho vypíše znovu
+            (self.pic_exp if out else self.pic_src)["cp"] = [int(m.group(1)), int(m.group(2)), int(m.group(3))]
+            return
+        d = self.pic_exp if out else self.pic_src
+        if "mastering display metadata" in cln:
+            d["md"] = 1
+        elif "content light level:" in cln:
+            m = re.search(r"max_cll=(\d+)", cln)
+            if m and int(m.group(1)) > 0:
+                d["cll"] = 1
+        elif "hdr10+ dynamic metadata" in cln:
+            d["h10p"] = 1
+        else:
+            m = _HB_DV_RE.search(cln)
+            if m:
+                d["dv"] = [int(m.group(2)), int(m.group(3))]
+
     def feed(self, line):
         cln = str(line or "").strip()
         if not cln:
             return
+        if "+ " in cln or "scan: " in cln:
+            self._feed_picture(cln)
         m = _HB_DV_RE.search(cln)
         if m and m.group(1) == "+ ":
             self._dv_out = True
@@ -10021,6 +10059,8 @@ class HbOutput:
             self._dv_info, self._dv_out = True, False         # popis výstupu; u dalšího kroku (druhý průchod) znovu
         elif "disabling Dolby Vision" in cln and "libdovi" not in cln:
             self._dv_off = True                     # vypnul ho sám HandBrake (zdroj nemá údaje o mastering displeji)
+        elif "libdovi not available" in cln:
+            self.dv_nolib = True                    # HandBrakeCLI bez knihovny libdovi (kontrola obrazu: důvod „lib“)
         else:
             m = _HB_LAST_TASK_RE.search(cln)
             if m and self._dv_info and float(m.group(2)) > 0:
@@ -10063,6 +10103,251 @@ class HbOutput:
         if self.max_pct > 0.0:
             return False
         return bool(self.zero_frames or self.work_result == 3 or any(_HB_HWDEV_ERR_RE.search(e) for e in self.errors))
+
+
+# ==============================================================================
+# KONTROLA OBRAZU PO PŘEVODU (2.16.0-dev.29)
+# ==============================================================================
+# Do 2.16.0-dev.28 kontrola výstupu hlídala jen stopy – Linux workery tak měsíc potichu zahazovaly Dolby Vision. Teď se po
+# každém převodu porovná: zdroj (sken HandBrake, řádky „scan: …“) → co HandBrake slíbil zapsat (popis výstupu „+ …“)
+# → co v hotovém souboru opravdu je (ffprobe, i RPU a HDR10+ v několika snímcích).
+#   Chyba (film se neuloží, úlohu zkusí jiný worker): zmizelo HDR, jiná přenosová křivka nebo barevný prostor, méně bitů,
+#     než kodér zapisuje, Dolby Vision bez základu HDR10 (profil 5) bez RPU – špatné barvy na každém zařízení.
+#   Upozornění (film se uloží, štítek na kartě a v detailu): chybí Dolby Vision nebo HDR10+ a základ HDR10 je v pořádku,
+#     chybí údaje o mastering displeji nebo MaxCLL, HDR v 8 bitech.
+# Výsledek jde Manageru v out_tracks["video"] (detail úlohy: Obraz) a upozornění jako odchylky za běhu „pic“.
+PIC_SPOTS = (0.05, 0.5, 0.9)        # kde se hledají RPU a HDR10+ ve snímcích (podíl délky filmu), u každého místa 3 snímky
+PIC_FRAMES_EACH = 3
+_FF_TRC = {"smpte2084": 16, "arib-std-b67": 18, "bt709": 1, "smpte170m": 6, "bt2020-10": 14, "bt2020-12": 15,
+           "bt470bg": 5, "bt470m": 4, "smpte240m": 7, "linear": 8, "iec61966-2-1": 13}
+_FF_PRIM = {"bt709": 1, "bt470m": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "bt2020": 9, "smpte431": 11, "smpte432": 12}
+_FF_MAT = {"bt709": 1, "bt470bg": 5, "smpte170m": 6, "bt2020nc": 9, "bt2020c": 10, "ictcp": 14, "ipt-c2": 15}
+
+
+def pic_trc_class(cp) -> str:
+    """Přenosová křivka z barevného profilu [primaries, transfer, matrix] (čísla podle H.273): pq / hlg / sdr, "" = neuvedeno."""
+    if not cp or len(cp) < 2 or cp[1] in (0, 2):
+        return ""
+    return {16: "pq", 18: "hlg"}.get(int(cp[1]), "sdr")
+
+
+def pic_prim_class(cp) -> str:
+    """Barevný prostor: 2020 (HDR a UHD) / 709 (ostatní, i SD – HandBrake je převádí jako HD), "" = neuvedeno."""
+    if not cp or cp[0] in (0, 2):
+        return ""
+    return "2020" if int(cp[0]) == 9 else "709"
+
+
+def encoder_bit_depth(encoder: str, label: str = "") -> int:
+    """Kolik bitů kodér zapisuje: z jména kodéru HandBrakeCLI (x265_10bit, svt_av1_10bit, nvenc_h265_10bit…), jinak z popisu
+    výstupu HandBrake („H.265 10-bit (x265)“); ostatní 8."""
+    for t in (str(encoder or ""), str(label or "")):
+        m = re.search(r"(\d{2})-?bit", t)
+        if m:
+            return int(m.group(1))
+    return 8
+
+
+def picture_facts(path: str, ffprobe_bin: str = None, spots=PIC_SPOTS) -> dict:
+    """Obraz hotového souboru: kodek, bity, barevný profil, HDR10 (mastering display, MaxCLL) a Dolby Vision v kontejneru
+    a ve vybraných snímcích počet snímků s RPU Dolby Vision a s HDR10+. {} = soubor nejde přečíst. frames = 0: snímky
+    nejde dekódovat (např. AV1 s FFmpeg bez dav1d) – RPU a HDR10+ pak nejde ověřit."""
+    fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
+    if not fp_b or not path or not os.path.isfile(path):
+        return {}
+    try:
+        r = subprocess.run([fp_b, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space:stream_side_data:format=duration",
+                            "-of", "json", path], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60, creationflags=SubprocFlags())
+        d = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+    except Exception:
+        return {}
+    v = (d.get("streams") or [None])[0]
+    if not isinstance(v, dict):
+        return {}
+    pf = str(v.get("pix_fmt") or "")
+    m = re.search(r"p(\d{2})(?:le|be)?$", pf) or re.search(r"^p0(\d{2})", pf)      # yuv420p10le, p010le; yuv420p = 8
+    out = {"codec": str(v.get("codec_name") or ""), "bits": int(m.group(1)) if m else 8,
+           "cp": [_FF_PRIM.get(str(v.get("color_primaries") or ""), 2), _FF_TRC.get(str(v.get("color_transfer") or ""), 2),
+                  _FF_MAT.get(str(v.get("color_space") or ""), 2)],
+           "frames": 0, "rpu": 0, "h10p": 0}
+    for sd in v.get("side_data_list") or []:
+        t = str(sd.get("side_data_type") or "")
+        if "Mastering display" in t:
+            out["md"] = 1
+        elif "Content light level" in t and int(float(sd.get("max_content") or 0)) > 0:
+            out["cll"] = 1
+        elif "DOVI" in t or "Dolby Vision configuration" in t:
+            try:
+                out["dv"] = [int(sd.get("dv_profile") or 0), int(sd.get("dv_bl_signal_compatibility_id") or 0)]
+            except (TypeError, ValueError):
+                out["dv"] = [0, 0]
+    try:
+        dur = float((d.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    iv = ",".join(f"{max(0.0, dur * f):.2f}%+#{PIC_FRAMES_EACH}" for f in spots) if dur > 0 else f"%+#{PIC_FRAMES_EACH}"
+    try:
+        r = subprocess.run([fp_b, "-v", "error", "-select_streams", "v:0", "-read_intervals", iv,
+                            "-show_entries", "frame=pts:frame_side_data=side_data_type", "-of", "json", path],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                           creationflags=SubprocFlags())
+        frames = json.loads(r.stdout or "{}").get("frames") or [] if r.returncode == 0 else []
+    except Exception:
+        frames = []
+    for f in frames:
+        types = [str(x.get("side_data_type") or "") for x in f.get("side_data_list") or [] if isinstance(x, dict)]
+        out["frames"] += 1
+        out["rpu"] += any("Dolby Vision" in t for t in types)
+        out["h10p"] += any("2094-40" in t or "HDR10+" in t for t in types)
+    return out
+
+
+def _pic_short(d: dict, bits: int = 0) -> dict:
+    """Krátký popis obrazu pro Managera a web: t = pq / hlg / sdr, p = 2020 / 709, b = bity, md, cll, dv = „8.1“, h10p."""
+    if not d:
+        return {}
+    o = {"t": pic_trc_class(d.get("cp")), "p": pic_prim_class(d.get("cp"))}
+    if bits or d.get("bits"):
+        o["b"] = int(bits or d.get("bits"))
+    for k in ("md", "cll", "h10p"):
+        if d.get(k):
+            o[k] = 1
+    if d.get("dv"):                              # profil 7 (UHD Blu-ray, dvě obrazové stopy) se jmenuje jen číslem
+        o["dv"] = "7" if int(d["dv"][0]) == 7 else f"{d['dv'][0]}.{d['dv'][1]}"
+    return {k: v for k, v in o.items() if v not in ("", None)}
+
+
+def picture_label(sh: dict) -> str:
+    """„Dolby Vision 8.1 · HDR10 · HDR10+ · 10 bit“, „HLG · 10 bit“, „SDR · 8 bit“ – stejný text ukazuje web."""
+    if not sh:
+        return ""
+    parts = []
+    dv = str(sh.get("dv") or "")
+    if dv:
+        parts.append("Dolby Vision " + (dv[:-2] if dv.endswith(".0") else dv))
+    if sh.get("t") == "pq" and not (dv.split(".")[0] in ("5", "10") and dv.endswith(".0")):
+        parts.append("HDR10" if sh.get("md") or not dv else "PQ")
+    elif sh.get("t") == "hlg":
+        parts.append("HLG")
+    elif sh.get("t") == "sdr":
+        parts.append("SDR")
+    if sh.get("h10p"):
+        parts.append("HDR10+")
+    if sh.get("b"):
+        parts.append(f"{sh['b']} bit")
+    return " · ".join(parts)
+
+
+def job_disc_dv(root_item) -> int:
+    """Profil Dolby Vision titulu disku ze struktury (Manager, Příprava – HBCluster.disc_dv), jinak 0 (2.16.0-dev.29)."""
+    h = (root_item or {}).get("HBCluster") if isinstance(root_item, dict) else None
+    try:
+        return max(0, int((h or {}).get("disc_dv") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def picture_check(hbo, cmd, out_path: str, ffprobe_bin: str = None, disc_dv: int = 0) -> dict:
+    """Porovná zdroj, slib HandBrake a hotový soubor (viz začátek oddílu). Vrátí {"level": ok / warn / error / skip,
+    "err": [...], "warn": [...], "why": {"dv": off / enc / meta, "h10p": off / enc}, "src", "exp", "out" (krátké popisy),
+    "frames"}. skip = HandBrake o obrazu nic nevypsal nebo soubor nejde přečíst – nic se nehlásí.
+    disc_dv = převod přímo z disku, který má Dolby Vision ve druhé obrazové stopě (UHD Blu-ray, profil 7): HandBrake ji
+    nevidí, ve zdroji je jen HDR10 – zachová ji Pre-Mux (2.16.0-dev.29)."""
+    src, exp = dict(getattr(hbo, "pic_src", {}) or {}), dict(getattr(hbo, "pic_exp", {}) or {})
+    from_disc = bool(disc_dv) and not src.get("dv") and pic_trc_class(src.get("cp") or exp.get("cp")) == "pq"
+    if from_disc:
+        src["dv"] = (int(disc_dv), 6)
+    if not exp.get("cp"):
+        return {"level": "skip"}
+    args = [str(a) for a in (cmd or [])]
+    enc = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-e", "--encoder")), "")
+    depth = encoder_bit_depth(enc, getattr(hbo, "pic_enc", ""))
+    out = picture_facts(out_path, ffprobe_bin)
+    if not out:
+        return {"level": "skip"}
+    dyn_off = {"dv": "--no-hdr-dynamic-metadata" in args or "--hdr-dynamic-metadata=hdr10plus" in args,
+               "h10p": "--no-hdr-dynamic-metadata" in args or "--hdr-dynamic-metadata=dolbyvision" in args}
+    recolor = any(a.startswith("--colorspace") for a in args)
+    err, warn, why = [], [], {}
+    # 1) HDR a barvy: přesně podle slibu HandBrake (ten už zahrnuje i převod barev filtrem v úloze)
+    et, ot = pic_trc_class(exp["cp"]), pic_trc_class(out.get("cp"))
+    ep, op = pic_prim_class(exp["cp"]), pic_prim_class(out.get("cp"))
+    if et in ("pq", "hlg") and ot != et:
+        err.append("hdr")
+    elif et == "sdr" and ot in ("pq", "hlg"):
+        err.append("trc")
+    if ep and op != ep and (ep == "2020" or op == "2020"):
+        err.append("prim")
+    # 2) bity
+    if int(out.get("bits") or 8) < depth:
+        err.append("bits")
+    elif depth < 10 and pic_trc_class(src.get("cp") or exp["cp"]) in ("pq", "hlg"):
+        warn.append("8bit")
+    # 3) HDR10: údaje o mastering displeji a MaxCLL (zapíše je každý kodér, píše je do MKV HandBrake sám)
+    if (exp.get("md") and not out.get("md")) or (exp.get("cll") and not out.get("cll")):
+        warn.append("meta")
+    # 4) Dolby Vision. Zdroj bez základu HDR10 (profil 5, AV1 10.0) má bez RPU špatné barvy na každém zařízení → chyba,
+    #    i když ho HandBrake zapsat ani neslíbil (pojistka před převodem z dev.28 takový převod zastaví už na začátku)
+    sdv, edv = src.get("dv"), exp.get("dv")
+    dv_ok = bool(out.get("dv")) and (out["frames"] == 0 or out["rpu"] == out["frames"])
+    if sdv and not dv_ok and (sdv[0] == 5 or (sdv[0] == 10 and sdv[1] == 0)) and not recolor:
+        err.append("dv5")
+    elif sdv and edv and not dv_ok:
+        warn.append("dv_lost")
+    elif sdv and not edv:
+        if dyn_off["dv"] or recolor:
+            why["dv"] = "off"
+        elif from_disc and enc in HB_DV_ENCODERS:
+            why["dv"] = "disc"
+            warn.append("dv_disc")
+        else:
+            why["dv"] = ("lib" if getattr(hbo, "dv_nolib", False) else "enc" if enc not in HB_DV_ENCODERS
+                         else "meta" if getattr(hbo, "_dv_off", False) else "lost")
+            warn.append("dv_" + why["dv"])
+    # 5) HDR10+
+    if src.get("h10p"):
+        if exp.get("h10p"):
+            if out["frames"] and not out["h10p"]:
+                warn.append("h10p_lost")
+        elif dyn_off["h10p"] or recolor:
+            why["h10p"] = "off"
+        else:
+            why["h10p"] = "enc"
+            warn.append("h10p_enc")
+    return {"level": "error" if err else ("warn" if warn else "ok"), "err": err, "warn": warn, "why": why,
+            "src": _pic_short(src), "exp": _pic_short(exp, depth), "out": _pic_short(out), "frames": out["frames"],
+            "rpu": out["rpu"]}
+
+
+def picture_problem_text(res: dict) -> str:
+    """Věty pro log a hlášení chyby: co s obrazem nesedí."""
+    exp, out = res.get("exp") or {}, res.get("out") or {}
+    words = []
+    for c in (res.get("err") or []) + (res.get("warn") or []):
+        if c == "prim":
+            a, b = (f"BT.{x['p']}" if x.get("p") else "?" for x in (exp, out))
+        elif c == "bits":
+            a, b = (f"{x.get('b') or '?'} bit" for x in (exp, out))
+        else:
+            a, b = picture_label(exp) or "?", picture_label(out) or "?"
+        words.append(T("pic_issue_" + c, a, b))
+    return "; ".join(words)
+
+
+def with_picture(tracks, res: dict):
+    """Skutečné stopy hotového souboru (output_tracks) + výsledek kontroly obrazu pro detail úlohy (out_tracks["video"])."""
+    if not isinstance(res, dict) or res.get("level") in (None, "skip"):
+        return tracks
+    d = dict(tracks) if isinstance(tracks, dict) else {"audio": [], "subs": []}
+    d["video"] = {k: res[k] for k in ("src", "exp", "out", "why", "warn", "frames") if res.get(k) not in (None, {}, [])}
+    return d
+
+
+def picture_devs(res: dict) -> list:
+    """Upozornění z kontroly obrazu jako odchylky za běhu (štítek na kartě úlohy a v detailu)."""
+    return [{"k": "pic", "p": {"why": c}} for c in (res.get("warn") or [])]
 
 
 def job_error_detail(exc, limit: int = HB_ERROR_DETAIL_MAX) -> str:

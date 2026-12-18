@@ -2393,6 +2393,7 @@ def process_job_thread(
         )
         s_rem, s_stat, lpcm_c = 0, "OK", 0
         job_devs = []                                  # odchylky od Nastavení za běhu (2.16.0-dev.14, R5) → Manager
+        hbo, pic = None, {"level": "skip"}               # výpis HandBrake a kontrola obrazu (2.16.0-dev.29)
 
         def _set_devs():
             with jobs_lock:
@@ -2947,6 +2948,19 @@ def process_job_thread(
                 log(wc.T('w_id_stream_audit_skipped', job_id))
             else:
                 log(wc.T('w_id_output_stream_contract', job_id, audit_detail))
+            # Obraz proti zdroji a slibu HandBrake (2.16.0-dev.29): HDR, barvy, bity, Dolby Vision, HDR10+
+            pic = wc.picture_check(hbo, cmd, w_dest, ffprobe_bin=jt.get("ffprobe"),
+                                   disc_dv=wc.job_disc_dv(it) if (is_disc and not pm_done) else 0)
+            if pic["level"] == "error":
+                encode_completed_ok = False
+                err_pic_msg = wc.T('w_picture_failed_output', wc.picture_problem_text(pic))
+                log(f"ID {job_id}: {err_pic_msg}")
+                raise wc.OutputCheckFailure(err_pic_msg)
+            if pic["level"] == "warn":
+                job_devs.extend(wc.picture_devs(pic))
+                log(wc.T('w_id_picture_warn', job_id, wc.picture_label(pic["out"]), wc.picture_problem_text(pic)))
+            elif pic["level"] == "ok":
+                log(wc.T('w_id_picture_ok', job_id, wc.picture_label(pic["out"])))
             break
 
         if encode_completed_ok and is_running:
@@ -3006,7 +3020,7 @@ def process_job_thread(
                 "premux_status": pm_stat,
                 "final_dest_path": f_dest_rep,
                 "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
-                "out_tracks": wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")),   # skutečné stopy (2.16.0-dev.18, N9)
+                "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
             }
 
             if use_local_write:

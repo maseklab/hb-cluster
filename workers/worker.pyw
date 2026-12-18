@@ -2460,6 +2460,33 @@ def window_in_front(tk_win) -> bool:
         return False
 
 
+def own_process_counters():
+    """(výpadky stránek, paměť procesu v RAM v bajtech, čas procesoru v s) tohoto procesu, mimo Windows nebo při chybě None.
+    Rozbor pomalého otevření okna (2.16.0-dev.29): po hodině v liště u hodin se okno občas kreslí 3–4 s. Kolik stránek
+    paměti se při tom muselo načíst zpátky a kolik procesoru kreslení opravdu stálo, řekne, jestli čekalo na disk."""
+    if os.name != "nt":
+        return None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)          # vlastní kopie – argtypes nesdílet s telemetrií
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(FILETIME)] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        hp = k32.GetCurrentProcess()
+        pmc = PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+        fts = [FILETIME() for _ in range(4)]
+        if not psapi.GetProcessMemoryInfo(hp, ctypes.byref(pmc), pmc.cb):
+            return None
+        if not k32.GetProcessTimes(hp, *(ctypes.byref(x) for x in fts)):
+            return None
+        return int(pmc.PageFaultCount), int(pmc.WorkingSetSize), (ft_to_int(fts[2]) + ft_to_int(fts[3])) / 1e7
+    except Exception:
+        return None
+
+
 def window_paint_now(tk_win):
     """Dokreslí celé okno hned, ne až v hlavní smyčce: kreslicí zprávy všem prvkům a odložené kreslení Tk. Časovače a data
     z jiných vláken počkají, takže se uprostřed nic dalšího nespustí. Nejdéle vteřinu – zbytek dokreslí hlavní smyčka."""
@@ -5385,6 +5412,7 @@ class HandBrakeWorkerApp:
         self._painting = False            # okno se právě kreslí skryté (_show_painted)
         self._win_hidden = True           # okno nebylo vidět (start, lišta u hodin, minimalizace) – viz _on_root_state_event
         self._paint_ms = 0.0              # nejdelší vykreslení okna od startu (do souboru s logem)
+        self._hidden_at = time.monotonic()  # od kdy okno není vidět (rozbor pomalého otevření, 2.16.0-dev.29)
         self._smb_connect_lock = threading.Lock()
         self._smb_alias = {}            # "\\\\host\\share" (malými) -> "\\\\jiný-název\\share" (konflikt se síťovými disky uživatele)
         self._smb_alias_logged = set()
@@ -7304,6 +7332,8 @@ class HandBrakeWorkerApp:
             if _event is None or self.win is None:
                 return
             if _event.type == tk.EventType.Unmap:
+                if not self._win_hidden:
+                    self._hidden_at = time.monotonic()
                 self._win_hidden = True
             elif _event.type == tk.EventType.Map and st != "iconic":
                 hidden, self._win_hidden = self._win_hidden, False
@@ -7320,6 +7350,7 @@ class HandBrakeWorkerApp:
         zvlášť a naposledy – po otevření z lišty u hodin nebo z hlavního panelu tak 0,1–0,3 s svítila jen černá plocha.
         show = čím okno otevřít (z lišty u hodin); bez něj už ho otevřely samy Windows (hlavní panel, start programu)."""
         self._painting, t0 = True, time.perf_counter()
+        c0, hid = own_process_counters(), time.monotonic() - self._hidden_at
         front = show is None and window_in_front(self.root)
         window_cloak(self.root, True)
         t1 = t2 = t0
@@ -7339,9 +7370,15 @@ class HandBrakeWorkerApp:
             self.root.focus_force()                      # kdyby Windows skryté okno mezitím přeskočily, klávesnice zůstane v něm
         end = time.perf_counter()
         ms = (end - t0) * 1000
-        if ms > self._paint_ms:                          # jen nejpomalejší otevření od startu, ať se log neplní
-            self._paint_ms = ms
-            write_file_log(wc.T("w_ui_painted", round(ms), *(round(x * 1000) for x in (t1 - t0, t2 - t1, end - t2))))
+        if ms > self._paint_ms or ms >= 1000:          # nejpomalejší otevření od startu a každé pomalé, ať se log neplní
+            self._paint_ms = max(self._paint_ms, ms)
+            parts = [round(ms)] + [round(x * 1000) for x in (t1 - t0, t2 - t1, end - t2)]
+            c1 = own_process_counters()
+            if c0 and c1:                                # skryté (min), výpadky stránek, paměť předtím (MB), procesor (ms)
+                write_file_log(wc.T("w_ui_painted_mem", *parts, max(0, round(hid / 60)), c1[0] - c0[0],
+                                    round(c0[1] / 1048576), round((c1[2] - c0[2]) * 1000)))
+            else:
+                write_file_log(wc.T("w_ui_painted", *parts))
 
     def hide_to_tray(self):
         try:
@@ -9804,6 +9841,7 @@ class HandBrakeWorkerApp:
             )
             s_rem, s_stat, lpcm_c = 0, "OK", 0
             job_devs = []                              # odchylky od Nastavení za běhu (2.16.0-dev.14, R5) → Manager
+            hbo, pic = None, {"level": "skip"}               # výpis HandBrake a kontrola obrazu (2.16.0-dev.29)
 
             def _set_devs():
                 with self.jobs_lock:
@@ -10393,6 +10431,19 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_stream_audit_skipped', job_id))
                 else:
                     self.log(wc.T('w_id_output_stream_contract', job_id, audit_detail))
+                # Obraz proti zdroji a slibu HandBrake (2.16.0-dev.29): HDR, barvy, bity, Dolby Vision, HDR10+
+                pic = wc.picture_check(hbo, cmd, w_dest, ffprobe_bin=jt.get("ffprobe"),
+                                       disc_dv=wc.job_disc_dv(it) if (is_disc and not pm_done) else 0)
+                if pic["level"] == "error":
+                    encode_completed_ok = False
+                    err_pic_msg = wc.T('w_picture_failed_output', wc.picture_problem_text(pic))
+                    self.log(f"ID {job_id}: {err_pic_msg}")
+                    raise wc.OutputCheckFailure(err_pic_msg)
+                if pic["level"] == "warn":
+                    job_devs.extend(wc.picture_devs(pic))
+                    self.log(wc.T('w_id_picture_warn', job_id, wc.picture_label(pic["out"]), wc.picture_problem_text(pic)))
+                elif pic["level"] == "ok":
+                    self.log(wc.T('w_id_picture_ok', job_id, wc.picture_label(pic["out"])))
                 break
 
             if encode_completed_ok and self.is_running:
@@ -10454,7 +10505,7 @@ class HandBrakeWorkerApp:
                     "premux_status": pm_stat,
                     "final_dest_path": f_dest_rep,
                     "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
-                    "out_tracks": wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")),   # skutečné stopy (2.16.0-dev.18, N9)
+                    "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
                 }
 
                 # Koordinace volného místa na výstupu (Storage Guard) a přesun do Outputs

@@ -77,6 +77,17 @@ Rychlý kodér grafiky často čeká na zdroj: HandBrake čte film z NASu jen ta
 
 Zdrojem může být jeden video soubor, **Blu-ray složka (`BDMV`)** nebo **obraz `.iso`**. Worker čte vybraný playlist (`.MPLS`). Se **Smart Pre-Mux** (beta, ve výchozím stavu vypnuté) worker nejdřív vyjme vybraný playlist a jeho informace o klipech (z `.iso` přes 7-Zip), spojí je přes `mkvmerge` na svém lokálním disku a teprve výsledek převede.
 
+Dolby Vision je na UHD Blu-ray ve druhé obrazové stopě. HandBrake ji při převodu přímo z disku nevidí, film tak má jen HDR10. Smart Pre-Mux obě stopy spojí do jedné a HandBrake z ní udělá Dolby Vision profil 8.1, který přehraje každá televize s Dolby Vision. Disková úloha převedená bez Pre-Muxu to má na kartě napsané.
+
+## HDR a Dolby Vision
+
+Worker po každém převodu porovná obraz hotového souboru se zdrojem a s tím, co HandBrake slíbil: HDR10, HLG, HDR10+, Dolby Vision, barevný prostor a bitovou hloubku. Výsledek je v detailu úlohy v řádku *Obraz*.
+
+- **Film se neuloží**, když z HDR vzniklo SDR, změnil se barevný prostor nebo ubyly bity, nebo když film s Dolby Vision profil 5 (bez základu HDR10, např. některé WEB-DL) přišel o její metadata – měl by špatné barvy na každé televizi. Úlohu pak dostane jiný worker.
+- **Film se uloží se štítkem**, když přišel o Dolby Vision nebo HDR10+, ale HDR10 má v pořádku, nebo když HDR převedl kodér, který zapisuje jen 8 bitů (H.264, část grafických karet). Štítek po najetí myší řekne proč.
+- Dolby Vision a HDR10+ zapíše jen x265 a SVT-AV1 v 10 bitech. Sady nástrojů od verze 2.16.0 je zachovají na Windows i na Linuxu.
+- Volba *Video → HDR* v editoru úlohy vypne HDR10+, Dolby Vision nebo obojí. HandBrake GUI tuto volbu do fronty uloží, ale při převodu ji nepoužije – úloha z HandBrake GUI se proto převede jako v GUI, dokud volbu v editoru nezměníte.
+
 ## Úložiště: cesty na NAS a HTTP relay
 
 - Workery s přístupem ke sdíleným `/inputs` a `/outputs` čtou zdroj přímo z NASu, převádějí na rychlém lokálním disku (temp) a hotový soubor nahrají zpět.
