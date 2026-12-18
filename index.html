@@ -1801,7 +1801,7 @@ Core UI Architecture:
               <template v-for="e in prepView" :key="e.key">
                 <!-- seriál: hlavička série (šipka rozbalí díly) -->
                 <tr v-if="e.type === 'series'" class="bg-teal-950/20 align-top" :data-prep-series="e.show + '|' + (e.season == null ? '' : e.season)">
-                  <td><input type="checkbox" :checked="prepSeriesSel(e)" @change="prepSeriesToggleSel(e, $event.target.checked)" :aria-label="e.show" class="accent-sky-500 cursor-pointer mt-0.5"></td>
+                  <td><input type="checkbox" :checked="prepSeriesSel(e)" @click="prepSeriesSelClick(e, $event)" :aria-label="e.show" class="accent-sky-500 cursor-pointer mt-0.5"></td>
                   <td colspan="4" :class="prepOpenSeries[e.key] ? 'hb-tree-open' : ''">
                     <div class="flex items-start gap-1.5 min-w-0">
                       <button type="button" @click="prepToggleSeries(e)" :aria-expanded="Boolean(prepOpenSeries[e.key])" :aria-label="t('prep_series_episodes')" :title="t('prep_series_episodes')" class="hb-tree-caret" data-prep-series-toggle>
@@ -1841,9 +1841,9 @@ Core UI Architecture:
                 </tr>
                 <!-- film (nebo díl rozbalené série – pod hlavičkou série jako větev stromu) -->
                 <template v-for="(row, ri) in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'r' + row.id">
-                  <tr :data-prep-row="row.id" @click="prepOpenDetail(row)"
+                  <tr :data-prep-row="row.id" @click="prepRowClick(row, $event)"
                       :class="[prepSelSet.has(row.id) ? 'bg-sky-950/30' : '', prepRowDim(row) ? 'opacity-70' : '']" class="hover:bg-slate-800/40 cursor-pointer align-top">
-                    <td @click.stop><input type="checkbox" :value="row.id" v-model="prepSel" @change="prepRowCheck(row, $event)" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer mt-0.5"></td>
+                    <td @click.stop><input type="checkbox" :checked="prepSelSet.has(row.id)" @click="prepRowSelClick(row, $event)" :aria-label="t('aria_prep_select_row', row.name)" class="accent-sky-500 cursor-pointer mt-0.5"></td>
                     <td :class="prepTreeCls(e, ri, row)">
                       <div class="flex items-start gap-1.5 min-w-0">
                         <button v-if="prepAllJobs(row).length > 1" type="button" @click.stop="prepToggleJobs(row)" :aria-expanded="prepJobsOpen(row)"
@@ -1972,7 +1972,7 @@ Core UI Architecture:
                   <template v-if="prepAllJobs(row).length > 1 && prepJobsOpen(row)">
                     <tr v-for="(j, ji) in prepAllJobs(row)" :key="'j' + j.kind + j.draft" :class="[j.kind === 'draft' && prepJobChecked(row, j) ? 'bg-sky-950/30' : 'bg-slate-950/30', j.kind === 'sent' && j.k === 'done' ? 'opacity-75' : '']" class="align-top"
                         :data-prep-subjob="j.kind === 'draft' ? j.draft : null" :data-prep-sentjob="j.kind === 'sent' ? j.job : null">
-                      <td @click.stop><input v-if="j.kind === 'draft'" type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer mt-0.5" data-prep-job-check></td>
+                      <td @click.stop><input v-if="j.kind === 'draft'" type="checkbox" :checked="prepJobChecked(row, j)" @click="prepJobSelClick(row, j, $event)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer mt-0.5" data-prep-job-check></td>
                       <td :class="prepTreeJobCls(e, ri, ji, row)">
                         <div class="font-bold text-slate-200 text-[12px]">{{ prepJobLabel(row, j) }}</div>
                         <div v-if="j.variant === '1080p'" class="text-[11px] text-slate-500">{{ t('prep_job_1080p_sub') }}</div>
@@ -2040,7 +2040,7 @@ Core UI Architecture:
           <template v-for="e in prepView" :key="'m' + e.key">
             <div v-if="e.type === 'series'" class="hb-card p-3 space-y-1.5 border-teal-800/70" :data-prep-series="e.show + '|' + (e.season == null ? '' : e.season)">
               <div class="flex items-start gap-2">
-                <input type="checkbox" :checked="prepSeriesSel(e)" @change="prepSeriesToggleSel(e, $event.target.checked)" :aria-label="e.show" class="mt-1 accent-sky-500 cursor-pointer">
+                <input type="checkbox" :checked="prepSeriesSel(e)" @click="prepSeriesSelClick(e, $event)" :aria-label="e.show" class="mt-1 accent-sky-500 cursor-pointer">
                 <button type="button" @click="prepToggleSeries(e)" :aria-expanded="Boolean(prepOpenSeries[e.key])" :aria-label="t('prep_series_episodes')" class="hb-tree-caret mt-0.5" data-prep-series-toggle-m>
                   <span class="ico-box" v-html="ico(prepOpenSeries[e.key] ? 'chevron-down' : 'chevron-right', 'w-4 h-4')"></span>
                 </button>
@@ -2059,10 +2059,10 @@ Core UI Architecture:
                 </select>
               </div>
             </div>
-            <div v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'pm' + row.id" @click="prepOpenDetail(row)" :data-prep-card="row.id"
+            <div v-for="row in (e.type === 'series' ? (prepOpenSeries[e.key] ? e.rows : []) : [e.row])" :key="'pm' + row.id" @click="prepRowClick(row, $event)" :data-prep-card="row.id"
                  :class="[prepSelSet.has(row.id) ? 'border-sky-600' : '', prepRowDim(row) ? 'opacity-70' : '', e.type === 'series' ? 'hb-card-branch' : '']" class="hb-card p-3 space-y-1.5 cursor-pointer">
               <div class="flex items-start gap-2">
-                <input type="checkbox" @click.stop :value="row.id" v-model="prepSel" @change="prepRowCheck(row, $event)" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
+                <input type="checkbox" @click.stop="prepRowSelClick(row, $event)" :checked="prepSelSet.has(row.id)" :aria-label="t('aria_prep_select_row', row.name)" class="mt-1 accent-sky-500 cursor-pointer">
                 <div class="min-w-0 flex-1">
                   <div class="font-bold text-slate-50 text-sm truncate">{{ prepFilmTitle(row) }}</div>
                   <div class="text-[11px] text-slate-500 font-mono truncate">{{ row.name }}</div>
@@ -2086,7 +2086,7 @@ Core UI Architecture:
                   <hb-go-chip :st="prepSentState(j)"></hb-go-chip>
                 </div>
                 <div v-else class="flex flex-wrap items-center gap-1.5 min-w-0" @click.stop>
-                  <input v-if="prepAllJobs(row).length > 1" type="checkbox" :checked="prepJobChecked(row, j)" @change="prepToggleJob(row, j, $event.target.checked)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer" data-prep-card-job-check>
+                  <input v-if="prepAllJobs(row).length > 1" type="checkbox" :checked="prepJobChecked(row, j)" @click="prepJobSelClick(row, j, $event)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer" data-prep-card-job-check>
                   <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-violet-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] flex-1 min-w-0" data-prep-preset-sel>
                           <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
                           <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
@@ -7650,10 +7650,10 @@ Core UI Architecture:
         </label>
         <div v-if="prepPicker.loading && !prepPicker.dirs.length && !prepPicker.files.length" class="text-slate-500 italic py-6 text-center">{{ t('prep_loading') }}</div>
         <div v-for="r in prepPickerRows" :key="'pk' + r.src.rel" :data-prep-dir="r.isDir ? r.src.rel : null" :data-prep-file="r.isDir ? null : r.src.rel"
-             @click="prepPickRowClick(r)" @dblclick="r.isDir && !r.src.kind && r.kindRow !== 'sample' && prepBrowse(r.src.rel)"
+             @click="prepPickRowClick(r, $event)" @dblclick="r.isDir && !r.src.kind && r.kindRow !== 'sample' && prepBrowse(r.src.rel)"
              :class="[r.kindRow === 'sample' ? 'opacity-45 cursor-default' : 'cursor-pointer hover:bg-slate-800/70', prepPicker.sel.includes(r.src.rel) ? 'bg-sky-950/50' : '']"
              class="grid grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_auto] md:grid-cols-[1.5rem_1.5rem_minmax(0,1fr)_13rem_10rem_6rem_6.5rem_4.5rem] gap-x-2 gap-y-1 items-center px-2.5 py-2 border-b border-slate-900">
-          <input type="checkbox" :value="r.src.rel" v-model="prepPicker.sel" @click.stop :disabled="r.kindRow === 'sample'" :aria-label="r.src.name" class="accent-sky-500 cursor-pointer disabled:cursor-not-allowed">
+          <input type="checkbox" :checked="prepPicker.sel.includes(r.src.rel)" @click.stop="prepPickCheck(r, $event.target.checked, $event)" :disabled="r.kindRow === 'sample'" :aria-label="r.src.name" class="accent-sky-500 cursor-pointer disabled:cursor-not-allowed">
           <span class="ico-box" :class="r.kindRow === 'folder' ? 'text-amber-300' : (r.kindRow === 'disc' ? 'text-violet-300' : (r.kindRow === 'sample' ? 'text-slate-500' : 'text-sky-300'))"
                 v-html="ico(r.kindRow === 'folder' ? 'folder' : (r.kindRow === 'disc' ? 'disc' : 'film'), 'w-4 h-4')"></span>
           <span class="min-w-0">

@@ -295,11 +295,13 @@ const HB_APP = createApp({
       prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {}, drafts: {} },
       prepSel: [],
       prepSelJobs: [],          // vybrané jednotlivé úlohy (2.16.0-dev.11): bonusy, díly seriálu …
+      prepSelLast: null,        // poslední kliknutý zdroj nebo série ('s:' + klíč) – odkud vede úsek Shift + kliknutí
+      prepSelLastJob: null,     // totéž pro úlohy uvnitř zdroje: { row, draft }
       prepIntroOk: (() => { try { return localStorage.getItem('hb_prep_intro_ok') === '1'; } catch (e) { return false; } })(),   // úvod Přípravy do „Rozumím“ (dev.12)
       prepPresetAll: {},        // řádky, kde výběr presetu ukazuje všechny presety („Další presety…“)
       prepConfirm: '',
       prepQueueAsk: null,       // 2.16.0-dev.15 (R13): Do fronty s úlohami Zkontrolovat – {ready, review, why}
-      prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], recursive: true, loading: false, adding: false, error: '', q: '', sort: 'changed', dir: 'desc' },
+      prepPicker: { open: false, rel: '', parent: null, rootName: '', dirs: [], files: [], hidden: 0, truncated: false, sel: [], last: null, recursive: true, loading: false, adding: false, error: '', q: '', sort: 'changed', dir: 'desc' },
       // Nové úlohy (2.16.0-dev.4): filtr podle stavu práce a řazení (prohlížeč si je pamatuje), vysvětlení, rozbalené
       // úlohy filmů a díly seriálů, potvrzení úklidu a odebrání jednoho řádku, hledání v presetech
       prepFilter: 'all',
@@ -5236,8 +5238,47 @@ const HB_APP = createApp({
       for (const r of (this.prep.items || [])) if (ids.has(r.id)) for (const j of r.jobs || []) drop.add(j.draft);
       if (drop.size) this.prepSelJobs = this.prepSelJobs.filter(d => !drop.has(d));
     },
-    prepRowCheck(row, ev) {
-      if (ev && ev.target && !ev.target.checked) this.prepDropJobsOf([row.id]);
+    // Výběr v tabulce Přípravy a na kartách (2.16.0-dev.29): Shift + kliknutí dá celému úseku od posledního kliknutí stav
+    // kliknutého řádku, jako ve Frontě a v Dokončených. Úsek jde v pořadí, jak ho tabulka ukazuje: film, hlavička série
+    // a díly rozbalené série. Zavřená série v úseku = všechny její díly; u rozbalené se berou jen díly, které v úseku
+    // opravdu jsou (hlavička celou sérii vybere, jen když se klikne přímo na ni).
+    prepSelUnits() {
+      const out = [];
+      for (const e of this.prepView) {
+        if (e.type !== 'series') { out.push({ key: e.row.id, ids: [e.row.id] }); continue; }
+        const open = Boolean(this.prepOpenSeries[e.key]);
+        out.push({ key: 's:' + e.key, ids: e.rows.map(r => r.id), open });
+        if (open) for (const r of e.rows) out.push({ key: r.id, ids: [r.id] });
+      }
+      return out;
+    },
+    prepSelClick(key, ids, on, ev) {
+      let todo = ids || [];
+      if (ev && ev.shiftKey && this.prepSelLast != null && this.prepSelLast !== key) {
+        const units = this.prepSelUnits();
+        const a = units.findIndex(u => u.key === this.prepSelLast), b = units.findIndex(u => u.key === key);
+        if (a >= 0 && b >= 0) {
+          const set = new Set(todo);
+          for (const u of units.slice(Math.min(a, b), Math.max(a, b) + 1)) if (!u.open || u.key === key) for (const i of u.ids) set.add(i);
+          todo = [...set];
+          try { window.getSelection()?.removeAllRanges(); } catch (e) { /* bez výběru textu */ }
+        }
+      }
+      const set = new Set(todo);
+      this.prepSel = on ? [...new Set([...this.prepSel, ...todo])] : this.prepSel.filter(i => !set.has(i));
+      if (!on) this.prepDropJobsOf(todo);
+      this.prepSelLast = key;
+    },
+    prepRowSelClick(row, ev) {
+      this.prepSelClick(row.id, [row.id], ev && ev.target && ev.target.type === 'checkbox' ? ev.target.checked : !this.prepSelSet.has(row.id), ev);
+    },
+    prepSeriesSelClick(g, ev) {
+      this.prepSelClick('s:' + g.key, g.rows.map(r => r.id), ev && ev.target ? ev.target.checked : !this.prepSeriesSel(g), ev);
+    },
+    // Kliknutí na řádek: se Shiftem výběr úseku, jinak detail zdroje
+    prepRowClick(row, ev) {
+      if (ev && ev.shiftKey && this.prepSelLast != null) this.prepRowSelClick(row, ev);
+      else this.prepOpenDetail(row);
     },
     selDockClearHidden() {
       const hid = new Set(this.prepSelHidden);
@@ -5561,10 +5602,20 @@ const HB_APP = createApp({
       if (this.prepDirSingle(d)) return (Number(d.info.n_discs || 0) + Number(d.info.isos || 0)) ? 'disc' : 'film';
       return 'folder';
     },
-    prepPickRowClick(r) {
+    prepPickRowClick(r, ev) {
       if (r.kindRow === 'sample') return;
-      if (r.kindRow === 'folder') this.prepBrowse(r.src.rel);
-      else this.prepTogglePick(r.src.rel);
+      if (ev && ev.shiftKey && this.prepPicker.last != null) this.prepPickCheck(r, !this.prepPicker.sel.includes(r.src.rel), ev);
+      else if (r.kindRow === 'folder') this.prepBrowse(r.src.rel);
+      else this.prepPickCheck(r, !this.prepPicker.sel.includes(r.src.rel), ev);
+    },
+    // Zaškrtávátko a kliknutí na řádek ve výběru zdrojů: Shift dá celému úseku od posledního kliknutí stav kliknutého
+    // řádku (jako ve Frontě); úsek bere jen to, co okno ukazuje (po hledání jen nalezené), vzorky nikdy
+    prepPickCheck(r, on, ev) {
+      if (!r || r.kindRow === 'sample') return;
+      const p = this.prepPicker;
+      p.sel = this.rangeSelect(this.prepPickerRows.filter(x => x.kindRow !== 'sample').map(x => ({ id: x.src.rel })),
+        on ? p.sel.filter(x => x !== r.src.rel) : [...new Set([...p.sel, r.src.rel])], p.last, r.src.rel, ev);
+      p.last = r.src.rel;
     },
     prepFilmsText(n, eps) {
       const k = n === 1 ? '1' : (n >= 2 && n <= 4 ? '2' : '5');
@@ -6063,11 +6114,6 @@ const HB_APP = createApp({
     },
     prepToggleSeries(g) { this.prepOpenSeries = { ...this.prepOpenSeries, [g.key]: !this.prepOpenSeries[g.key] }; },
     prepSeriesSel(g) { const sel = this.prepSelSet; return g.rows.length > 0 && g.rows.every(r => sel.has(r.id)); },
-    prepSeriesToggleSel(g, on) {
-      const ids = g.rows.map(r => r.id);
-      this.prepSel = on ? [...new Set([...this.prepSel, ...ids])] : this.prepSel.filter(i => !ids.includes(i));
-      if (!on) this.prepDropJobsOf(ids);
-    },
     prepSeriesSummary(g) {
       const c = {};
       const job = {};
@@ -6207,6 +6253,22 @@ const HB_APP = createApp({
       try { localStorage.setItem('hb_prep_intro_ok', '1'); } catch (e) { /* bez paměti prohlížeče zůstane úvod vidět */ }
     },
     prepJobChecked(row, j) { return this.prepSelSet.has(row.id) || this.prepSelJobsSet.has(j.draft); },
+    // Úlohy uvnitř zdroje (bonusy, verze 1080p …): Shift + kliknutí vybere úsek úloh téhož zdroje
+    prepJobSelClick(row, j, ev) {
+      const on = Boolean(ev && ev.target && ev.target.checked);
+      const last = this.prepSelLastJob;
+      let list = [j];
+      if (ev && ev.shiftKey && last && last.row === row.id && last.draft !== j.draft) {
+        const drafts = this.prepAllJobs(row).filter(x => x.kind === 'draft');
+        const a = drafts.findIndex(x => x.draft === last.draft), b = drafts.findIndex(x => x.draft === j.draft);
+        if (a >= 0 && b >= 0) {
+          list = drafts.slice(Math.min(a, b), Math.max(a, b) + 1);
+          try { window.getSelection()?.removeAllRanges(); } catch (e) { /* bez výběru textu */ }
+        }
+      }
+      for (const x of list) if (this.prepJobChecked(row, x) !== on) this.prepToggleJob(row, x, on);
+      this.prepSelLastJob = { row: row.id, draft: j.draft };
+    },
     prepToggleJob(row, j, on) {
       if (!on && this.prepSel.includes(row.id)) {
         // zdroj byl vybraný celý: odškrtnutím jedné úlohy zůstanou vybrané ostatní úlohy zdroje
