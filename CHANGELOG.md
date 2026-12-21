@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
-## [2.16.0] - Unreleased
+## [2.16.0] - 2026-12-21
 ### Added
 - **Prepare tab (beta):** pick films, folders and Blu-ray or DVD discs (folders or ISO) in Inputs, and the Manager shows what they contain – titles, audio and subtitle tracks, HDR and Dolby Vision, bitrate – from the same HandBrake scan as the HandBrake GUI. Every film gets its job right away (preset, track rules, output name) with a state that says what to do next – *Check*, *Ready*, *In queue*, *Converting*, *Converted* – and you can search, filter, sort, change many jobs at once and send them to the queue without exporting anything from HandBrake.
 - **Job editor (beta):** the tabs of the HandBrake GUI – title and range, Dimensions with previews of the source and the result, Filters, Video, Audio, Subtitles, Chapters – with a *Summary* of what you get and the HandBrakeCLI command the worker will run. The same editor changes waiting, stopped and failed jobs in the queue (jobs imported from the HandBrake GUI included; a stopped job stays stopped until you requeue it) and opens a finished job as a new one.

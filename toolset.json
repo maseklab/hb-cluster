@@ -1,18 +1,25 @@
 {
-  "commit": "6db74a6122e5146314e769b7056f65ff7cace8e5",
-  "created": "2026-12-03T12:56:43Z",
+  "commit": "3c546648f658a5b46ad3e943b219578ef7c19239",
+  "created": "2026-12-17T23:19:30Z",
   "debian": "bookworm",
   "platforms": {
     "linux": {
       "archive": {
-        "name": "hb-tools-2026.12.03-linux-amd64.tar.xz",
-        "sha256": "5f2fb2c1e7b4004f955d60c0bc53d6c2ebfd41e1946a30f027fe8c9a0bfd73ba",
-        "size": 68526392
+        "name": "hb-tools-2026.12.17-linux-amd64.tar.xz",
+        "sha256": "ca5fd54cd212e2500e522cbe2fc52fb922a6e5b93a57d74d6a21f6e8294a899b",
+        "size": 70191936
       },
       "build": {
         "arch": "amd64",
         "compiler": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0",
         "debian": "bookworm",
+        "ffmpeg_deps": [
+          {
+            "name": "dav1d-1.5.3.tar.bz2",
+            "sha256": "e099f53253f6c247580c554d53a13f1040638f2066edc3c740e4c2f15174ce22",
+            "url": "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs2/dav1d-1.5.3.tar.bz2"
+          }
+        ],
         "handbrake_features": {
           "asm": false,
           "fdk_aac": false,
@@ -20,7 +27,7 @@
           "ffmpeg_prores": true,
           "flatpak": false,
           "gtk": false,
-          "libdovi": false,
+          "libdovi": true,
           "mf": false,
           "numa": true,
           "nvdec": true,
@@ -28,6 +35,10 @@
           "qsv": true,
           "vce": true,
           "x265": true
+        },
+        "libdovi": {
+          "rust": "1.97.0",
+          "version": "3.3.2"
         },
         "platform": "linux",
         "staticx": "0.14.2",
@@ -47,46 +58,53 @@
         },
         "ffmpeg": {
           "name": "ffmpeg",
-          "sha256": "86a0dcc04205c2025d46cd1a9540dfc304193e27773c3692766658a6cd5048d9",
-          "size": 24407200,
+          "sha256": "3cb7c2ac343932f8dff3b21a4ece829a0e5c27cfcd6379377d329befbd123425",
+          "size": 26373376,
           "version": "9.1"
         },
         "ffprobe": {
           "name": "ffprobe",
-          "sha256": "717b35228f34be9b16ceebe65825bc138aa0b9befec7340bc76f28fcb31bbda2",
-          "size": 24189952,
+          "sha256": "e2f75c65eb753df94d8b193781ac61d718e2ca5f789d50022572c43ae554fb92",
+          "size": 26152032,
           "version": "9.1"
         },
         "hbcli": {
           "name": "HandBrakeCLI",
-          "sha256": "07511ed8c0fa6ffbac8896ae12a93b278efeaccd0591538b988e6d77d343e1fe",
-          "size": 19986808,
+          "sha256": "c983ef2c1883ea69a09a2c3675f89bd39b097eef501afaf9938c2b1897a3fcb5",
+          "size": 20419320,
           "version": "1.11.2"
         },
         "mkvmerge": {
           "name": "mkvmerge",
-          "sha256": "dc52cf47f9d537d5866e33e2249bbf04f669fc9216768da241fcf8d6ed5c638d",
-          "size": 16777008,
+          "sha256": "056bf91c3c01c81fb3b1da11c7fee8ded2bf09bb37046ca65a8135a85af235c6",
+          "size": 16775072,
           "version": "104.0"
         },
         "mkvpropedit": {
           "name": "mkvpropedit",
-          "sha256": "b5ed2813c665574bca9a0332fbc8065afb8ac9d1db852161c58c1c2585c929b0",
-          "size": 15564296,
+          "sha256": "286fc3efcbe7b4349ccf2db8271139a846a7cf6bdc68a539c097042037f5240b",
+          "size": 15559544,
           "version": "104.0"
         }
       }
     },
     "linux_arm64": {
       "archive": {
-        "name": "hb-tools-2026.12.03-linux-arm64.tar.xz",
-        "sha256": "f4631806d4f23c5785368e003b8af895be0f68e8339090ea4425a0ae7ef6e28b",
-        "size": 62769532
+        "name": "hb-tools-2026.12.17-linux-arm64.tar.xz",
+        "sha256": "786b5585decd27a3679952e5257e566ef1bad9a14c5296c2886d691060161191",
+        "size": 63672580
       },
       "build": {
         "arch": "arm64",
         "compiler": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0",
         "debian": "bookworm",
+        "ffmpeg_deps": [
+          {
+            "name": "dav1d-1.5.3.tar.bz2",
+            "sha256": "e099f53253f6c247580c554d53a13f1040638f2066edc3c740e4c2f15174ce22",
+            "url": "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs2/dav1d-1.5.3.tar.bz2"
+          }
+        ],
         "handbrake_features": {
           "asm": false,
           "fdk_aac": false,
@@ -94,7 +112,7 @@
           "ffmpeg_prores": true,
           "flatpak": false,
           "gtk": false,
-          "libdovi": false,
+          "libdovi": true,
           "mf": false,
           "numa": true,
           "nvdec": false,
@@ -102,6 +120,10 @@
           "qsv": false,
           "vce": false,
           "x265": true
+        },
+        "libdovi": {
+          "rust": "1.97.0",
+          "version": "3.3.2"
         },
         "platform": "linux_arm64",
         "staticx": "0.14.2",
@@ -121,41 +143,41 @@
         },
         "ffmpeg": {
           "name": "ffmpeg",
-          "sha256": "4738d6741b23df827e82df03bbddc76cc24cde9c4418e9a80cca8df98ca2079c",
-          "size": 20983656,
+          "sha256": "41c3c7cb5d167ba97f0b94f95089ac2ec4dae0301cb85b386c8199a8eeecbc24",
+          "size": 21704648,
           "version": "9.1"
         },
         "ffprobe": {
           "name": "ffprobe",
-          "sha256": "1025c3208818dae0774318ae1d753292ef71627b82126502799b990839f14b75",
-          "size": 20786952,
+          "sha256": "e500f7f8029b01ac4b193c968fc8bac7d2e6b782337d066beac36fa7b06d50bd",
+          "size": 21507944,
           "version": "9.1"
         },
         "hbcli": {
           "name": "HandBrakeCLI",
-          "sha256": "f5035f3032ab60e29f86e68ba9a32f000a45d24dc91db89db064c9129c466ba2",
-          "size": 17191008,
+          "sha256": "35bf63490951c598147711f01d75deac61709c9673b43ceaaef972edd07e5aa5",
+          "size": 17569424,
           "version": "1.11.2"
         },
         "mkvmerge": {
           "name": "mkvmerge",
-          "sha256": "7e7dc84b89818044dfb0c92490854c21cdb93a122f7cde9279961a681dfeb436",
-          "size": 16067168,
+          "sha256": "f9597276693c747a94cf3afe68392f5e8b372239f4cf518ff8d2102438f3e87e",
+          "size": 16070048,
           "version": "104.0"
         },
         "mkvpropedit": {
           "name": "mkvpropedit",
-          "sha256": "676dc231b4a6b38f2973532984ed0225d260603f64907c720be74a961a5fc4bb",
-          "size": 14899712,
+          "sha256": "d6a90f8284d5ce9638925bdd56cf6969dd0be72a0b2156606dc0b08088033596",
+          "size": 14904480,
           "version": "104.0"
         }
       }
     },
     "windows": {
       "archive": {
-        "name": "hb-tools-2026.12.03-windows-x64.zip",
-        "sha256": "ec6ce0f1b08d58126d748cc28df6951921d1b942995d9f5f1b42eb1e2df5d9c9",
-        "size": 68028308
+        "name": "hb-tools-2026.12.17-windows-x64.zip",
+        "sha256": "3e5d9feebbeeab4f30aead5b6e3ef54a00d3f2f44d3830ba89e2ed4a5ae20fac",
+        "size": 69663651
       },
       "build": {
         "arch": "x64",
@@ -176,6 +198,11 @@
             "name": "libiconv-1.18.tar.gz",
             "sha256": "3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8",
             "url": "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs2/libiconv-1.18.tar.gz"
+          },
+          {
+            "name": "dav1d-1.5.3.tar.bz2",
+            "sha256": "e099f53253f6c247580c554d53a13f1040638f2066edc3c740e4c2f15174ce22",
+            "url": "https://github.com/HandBrake/HandBrake-contribs/releases/download/contribs2/dav1d-1.5.3.tar.bz2"
           }
         ],
         "platform": "windows",
@@ -208,14 +235,14 @@
         },
         "ffmpeg": {
           "name": "ffmpeg.exe",
-          "sha256": "7cbe145edc657ad293dc574217d359027fedfc8d0045843bb0f869578884b940",
-          "size": 24801280,
+          "sha256": "ce8d566579d023929f4ed11fa3f3cfe127127682619068bc3b3212690be5d4fc",
+          "size": 26840064,
           "version": "9.1"
         },
         "ffprobe": {
           "name": "ffprobe.exe",
-          "sha256": "4b5fcc79abefbb05d69b83fbdd533c3cba5f6d2dbcedb12bf7e987aa9afac9b7",
-          "size": 24589312,
+          "sha256": "f4e3c9d0d695d63aad67484d0f038de744d0a984b90512322bfb13d678ca6442",
+          "size": 26629120,
           "version": "9.1"
         },
         "hbcli": {
@@ -239,13 +266,13 @@
       }
     }
   },
-  "recipe": "5aa4dedaba94df9d",
+  "recipe": "95067cdbefce365b",
   "schema": 1,
-  "set": "tools-2026.12.03",
+  "set": "tools-2026.12.17",
   "sources": {
-    "name": "hb-tools-2026.12.03-sources.tar",
-    "sha256": "a1a696eadf9c2e3b1158a1f3b796efb7bbd745792f52c739fcfe018d8c6746c5",
-    "size": 544389120
+    "name": "hb-tools-2026.12.17-sources.tar",
+    "sha256": "015bb61430a72ee5a45de88bf5ee92e74a3cfda1a3dad8841f30357ad8cdabac",
+    "size": 545617920
   },
   "versions": {
     "7zip": "26.06",
