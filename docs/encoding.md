@@ -2,9 +2,11 @@
 
 [← README](../README.md) · [Česky](cs/encoding.md)
 
-## Jobs come from HandBrake
+## Where jobs come from
 
-HB Cluster does not invent its own encoding settings. You prepare jobs in desktop **HandBrake** – one movie at a time with its own preset, RF, crop, filters, audio and subtitle tracks, or a whole folder with one preset – and export the queue as `.json`. Every job keeps exactly those settings.
+**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
+
+**HandBrake** – HB Cluster does not invent its own encoding settings. You can also prepare jobs in desktop **HandBrake** – one movie at a time with its own preset, RF, crop, filters, audio and subtitle tracks, or a whole folder with one preset – and export the queue as `.json`. Every job keeps exactly those settings.
 
 Import the queue by dropping the `.json` file anywhere on the Manager page, with the **+** button above the queue, or automatically from an optional watch folder (`/watch_dir`). The Manager can find duplicate jobs in the queue and clean them up.
 

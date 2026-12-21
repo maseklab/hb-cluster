@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Distribuované kódování v HandBrake pro domácí lab.</b><br/>
-  Nastavte si každý film v HandBrake po svém – a rozložte frontu převodů mezi všechny své počítače.
+  Nastavte si každý film po svém – v prohlížeči nebo v HandBrake – a rozložte převody mezi všechny své počítače.
 </p>
 
 <p align="center">
@@ -37,13 +37,14 @@
 
 ## Co je HB Cluster?
 
-**HB Cluster** spojí vaše počítače s Windows a Linuxem do jednoho kódovacího clusteru pro HandBrake. Úlohy si připravíte v klasickém desktopovém **HandBrake** – preset, kvalitu RF, ořez, filtry, zvukové stopy a titulky pro každý film – frontu vyexportujete jako `.json` a přetáhnete do webového rozhraní **HB Manageru**. Manager práci rozdělí mezi všechny dostupné stroje, pohlídá ji a hotové `.mkv` uloží tam, kam patří.
+**HB Cluster** spojí vaše počítače s Windows a Linuxem do jednoho kódovacího clusteru pro HandBrake. Úlohy si připravíte přímo ve webovém rozhraní **HB Manageru** (beta) – načtete filmy a Blu-ray disky z NASu, u každého zkontrolujete navržený preset a stopy a pošlete je do fronty – nebo v klasickém desktopovém **HandBrake**, jehož vyexportovanou frontu `.json` přetáhnete do Manageru. Manager práci rozdělí mezi všechny dostupné stroje, pohlídá ji a hotové `.mkv` uloží tam, kam patří.
 
-- 🎯 **Vaše nastavení pro každý film** – nic nerozhoduje jedno společné pravidlo, každá úloha si nese přesně to, co jste nastavili v HandBrake. Jde i celá složka s jedním presetem.
+- 🎯 **Vaše nastavení pro každý film** – nic nerozhoduje jedno společné pravidlo, každá úloha si nese přesně to, co jste nastavili, v prohlížeči nebo v HandBrake. Jde i celá složka s jedním presetem.
+- 🧭 **Příprava úloh v prohlížeči (beta)** – tituly disku jako v MakeMKV (hlavní film, jiné střihy, bonusy, díly seriálu), vaše jazyky zvuku a titulků jako pravidla, presety H.265 i AV1 pro filmy *Analog* a *Digital*, názvy pro Plex, Jellyfin, Emby nebo Kodi a editor úlohy s volbami HandBrake GUI.
 - 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru, i na ARM jako Raspberry Pi (beta); fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
 - 🎮 **I na grafické kartě (beta)** – NVIDIA NVENC a Intel Quick Sync ve Windows i Linux workerech, AMD ve Windows. Úlohu dostane jen worker, který si přesně její kodér vyzkoušel, a každá grafika má vlastní sloty – worker tak může převádět na procesoru i na grafice zároveň.
 - 🧰 **Stejné nástroje na všech workerech** – HandBrakeCLI, FFmpeg, MKVToolNix a 7-Zip přicházejí jako jedna sada nástrojů, kterou z oficiálních zdrojů sestavuje a testuje GitHub Actions v tomto repozitáři. Manager ji ověří a rozdá workerům, takže celý cluster převádí se stejnými verzemi; nové verze nástrojů můžou přijít i bez čekání na další verzi HB Cluster.
-- 💿 **Blu-ray složky a `.iso`** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, čisté titulky.
+- 💿 **Blu-ray složky a `.iso`, HDR a Dolby Vision** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, vynucené titulky, které přehrávač zapne sám; po každém převodu worker porovná HDR10, HDR10+, Dolby Vision, barvy a bitovou hloubku se zdrojem.
 - 📱 **Ovládání z jednoho místa** – fronta s odhady času, které se učí z dokončených úloh, monitoring procesoru, paměti i grafik, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace.
 - 🔄 **Aktualizuje se sám** – Manager i workery jedním klepnutím (nebo automaticky); workery napřed dokončí rozpracovanou úlohu.
 - 🔒 **Přihlášení do webu a schvalování workerů** – heslo, passkeys, schvalování nových workerů. Doporučené v úvodním průvodci (v důvěryhodné domácí síti jde vypnout), viz [Zabezpečení](docs/cs/security.md).
@@ -64,8 +65,8 @@ Filmy převádím v HandBrake přímo na procesoru, protože tak dostanu nejlep�
 1. **Spusťte Manager** v Dockeru (NAS, domácí server nebo jakýkoli Linux) – compose níže.
 2. Otevřete **`http://<server>:8383`** – 4krokový úvodní průvodce nastaví jazyk, přihlášení do webu (doporučené, v důvěryhodné LAN jde vypnout) a sdílené složky, pomůže přidat první worker, zeptá se, které jazyky zvuku a titulků chcete nechat, a umožní nastavit zpracování videa (HandBrake vs. post-processing).
 3. **Přidejte worker** – v Manageru **Workery → +** (nebo 2. krok průvodce): stáhněte předvyplněný balíček pro Windows, nebo zkopírujte vygenerovaný Docker compose pro Linux (může obsahovat i řádky pro grafiku NVIDIA nebo Intel).
-4. V desktopovém **HandBrake** připravte filmy, přidejte je do fronty a vyexportujte ji jako `.json` (okno Fronta → **Exportovat frontu**).
-5. **Přetáhněte `.json` kamkoli na stránku Manageru** (nebo klepněte na **+** nad frontou) – převod začne.
+4. **Přidejte úlohy** – v **Přípravě** vyberte filmy nebo disky ze složky Inputs, zkontrolujte navržené nastavení a klepněte na **Do fronty** (beta). Nebo připravte filmy v desktopovém **HandBrake**, vyexportujte frontu jako `.json` (okno Fronta → **Exportovat frontu**) a **přetáhněte ji kamkoli na stránku Manageru**.
+5. Převod začne – sledujte ho ve **Frontě** a v **Monitoringu**.
 
 ### Manager – `docker-compose.yml`
 
@@ -121,7 +122,7 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 ## Dokumentace
 
-- **[Kódování a funkce](docs/cs/encoding.md)** – vážené sloty, CPU pipeline do `.mkv`, převod na grafické kartě (beta), Blu-ray / ISO, Pre-Mux, titulky, HTTP relay, ochrana místa, sady nástrojů, odhady času.
+- **[Kódování a funkce](docs/cs/encoding.md)** – Příprava, vážené sloty, CPU pipeline do `.mkv`, jazyky, H.265, nebo AV1, převod na grafické kartě (beta), Blu-ray / ISO, Pre-Mux, HDR a Dolby Vision, HTTP relay, ochrana místa, sady nástrojů, odhady času.
 - **[Workery](docs/cs/workers.md)** – instalace pro Windows a Linux, grafika, ARM, režimy spouštění a výkonu, aktualizace.
 - **[Zabezpečení a přístup zvenku](docs/cs/security.md)** – přihlášení do webu, passkeys, schvalování workerů, HTTPS, reverse proxy, režim host.
 - **[Časté otázky a řešení potíží](docs/cs/faq.md)**
@@ -133,7 +134,8 @@ HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHu
 
 ## Plánovaný vývoj
 
-- **Tvorba úloh v prohlížeči** – načíst celou složku (videa, Blu-ray složky, `.iso`), zkontrolovat doporučené nastavení pro každý film, upravit stopy, ořez a preset a poslat do fronty – bez exportu `.json`.
+- **Příprava bez bety** – až jí projde víc disků a filmů; totéž Smart Pre-Mux.
+- **Preset podle obrazu** – navrhnout *Analog*, nebo *Digital* podle samotného filmu (zrno, šum), ne jen podle roku.
 - **Chytrá fronta** – volitelně: Manager naplánuje, která úloha poběží na kterém workeru, aby celá fronta doběhla dřív; vybrané úlohy půjde dál upřednostnit.
 - **Doporučené nastavení workerů** – sloty procesoru i grafiky navržené podle hardwaru a krátkého testu; vlastní hodnoty zůstanou.
 - **TrueNAS a Unraid** – vyzkoušená instalace a hotové šablony.

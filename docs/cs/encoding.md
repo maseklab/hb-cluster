@@ -2,9 +2,11 @@
 
 [← README](../../README.cs.md) · [English](../encoding.md)
 
-## Úlohy vznikají v HandBrake
+## Odkud se berou úlohy
 
-HB Cluster si nevymýšlí vlastní nastavení kódování. Úlohy připravíte v desktopovém **HandBrake** – film po filmu s vlastním presetem, RF, ořezem, filtry, zvukovými stopami a titulky, nebo celou složku s jedním presetem – a frontu vyexportujete jako `.json`. Každá úloha si nese přesně tohle nastavení.
+**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
+
+**HandBrake** – HB Cluster si nevymýšlí vlastní nastavení kódování. Úlohy můžete připravit i v desktopovém **HandBrake** – film po filmu s vlastním presetem, RF, ořezem, filtry, zvukovými stopami a titulky, nebo celou složku s jedním presetem – a frontu vyexportujete jako `.json`. Každá úloha si nese přesně tohle nastavení.
 
 Frontu importujete přetažením souboru `.json` kamkoli na stránku Manageru, tlačítkem **+** nad frontou, nebo automaticky z volitelné sledované složky (`/watch_dir`). Manager umí ve frontě najít duplicitní úlohy a uklidit je.
 
