@@ -243,7 +243,7 @@ def order_audio_by_quality(tracks: list, langs: list) -> list:
 
 
 _MIX_CH = {"mono": 1, "left_only": 1, "right_only": 1, "stereo": 2, "dpl1": 2, "dpl2": 2, "5point1": 6, "6point1": 7,
-           "7point1": 8, "5_2_lfe": 8}
+           "7point1": 8, "5_2_lfe": 8, "3point0": 3, "4point0": 4, "quad": 4, "7point1_sdds": 8}   # + HandBrake 1.12
 _ENC_FAMILY = {"flac16": "flac", "flac24": "flac", "alac16": "alac", "alac24": "alac", "truehd": "truehd",
                "pcm16": "pcm", "pcm24": "pcm", "copy:dts": "dts"}
 

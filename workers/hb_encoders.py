@@ -4,7 +4,7 @@
 """
 Jediný seznam video kodérů HandBrake, se kterými HB Cluster počítá (2.14.0).
 
-Ověřeno proti zdrojákům HandBrake 1.11.2:
+Ověřeno proti zdrojákům HandBrake 1.11.2 (a 1.12.0 – kodéry s "hb_min": "1.12", 2.17.0-dev.1):
   - názvy a kodeky: libhb/common.c (hb_video_encoders[]),
   - rozsah a název kvality: libhb/common.c (hb_video_quality_get_limits / _get_name),
     pro Intel QSV libhb/qsv_common.c (hb_qsv_video_quality_get_limits),
@@ -54,8 +54,9 @@ _VPX_PRESETS = ("veryfast", "faster", "fast", "medium", "slow", "slower", "verys
 _MF_PRESETS = ("default",)
 
 
-def _e(eid, name, codec, bits, device, q_name, q_min, q_max, q_step, presets=(), multipass=False):
+def _e(eid, name, codec, bits, device, q_name, q_min, q_max, q_step, presets=(), multipass=False, hb_min=""):
     return {
+        "hb_min": hb_min,          # nejnižší verze HandBrake, která kodér má ("" = HandBrake 1.11)
         "id": eid,                 # krátký název pro HandBrakeCLI -e
         "name": name,              # zobrazovaný název v HandBrake
         "codec": codec,            # h264 / h265 / av1 / …
@@ -85,6 +86,8 @@ ENCODERS = [
     _e("qsv_h264", "H.264 (Intel QSV)", "h264", 8, DEVICE_INTEL, "ICQ", 0, 51, 1, _QSV_PRESETS),
     _e("vce_h264", "H.264 (AMD VCE)", "h264", 8, DEVICE_AMD, "CQ", 0, 51, 0.1, _VCE_PRESETS),
     _e("nvenc_h264", "H.264 (NVEnc)", "h264", 8, DEVICE_NVIDIA, "CQ", 1, 51, 0.1, _NVENC_PRESETS),
+    # HandBrake 1.12 (2.17.0-dev.1): H.264 10 bit na grafice NVIDIA – jen Blackwell (RTX 50) a novější
+    _e("nvenc_h264_10bit", "H.264 10-bit (NVEnc)", "h264", 10, DEVICE_NVIDIA, "CQ", 1, 51, 0.1, _NVENC_PRESETS, hb_min="1.12"),
     _e("mf_h264", "H.264 (MediaFoundation)", "h264", 8, DEVICE_MF, "Quality", 0, 100, 1, _MF_PRESETS),
     _e("vt_h264", "H.264 (VideoToolbox)", "h264", 8, DEVICE_APPLE, "CQ", 0, 100, 1),
     # --- H.265 ---
@@ -107,6 +110,9 @@ ENCODERS = [
     _e("VP8", "VP8", "vp8", 8, DEVICE_CPU, "CQ", 0, 63, 1, _VPX_PRESETS, True),
     _e("VP9", "VP9", "vp9", 8, DEVICE_CPU, "CQ", 0, 63, 1, _VPX_PRESETS, True),
     _e("VP9_10bit", "VP9 10-bit", "vp9", 10, DEVICE_CPU, "CQ", 0, 63, 1, _VPX_PRESETS, True),
+    # HandBrake 1.12 (2.17.0-dev.1): VP9 na grafice Intel (kvalita jen CQP 0–255, libhb/qsv_common.c)
+    _e("qsv_vp9", "VP9 (Intel QSV)", "vp9", 8, DEVICE_INTEL, "CQP", 0, 255, 1, _QSV_PRESETS, hb_min="1.12"),
+    _e("qsv_vp9_10bit", "VP9 10-bit (Intel QSV)", "vp9", 10, DEVICE_INTEL, "CQP", 0, 255, 1, _QSV_PRESETS, hb_min="1.12"),
     _e("ffv1", "FFV1", "ffv1", 8, DEVICE_CPU, None, 0, 0, 1, ("default", "preservation"), True),
     _e("dnxhr", "DNxHR", "dnxhr", 8, DEVICE_CPU, None, 0, 0, 1),
     _e("dnxhr_10bit", "DNxHR 10-bit", "dnxhr", 10, DEVICE_CPU, None, 0, 0, 1),

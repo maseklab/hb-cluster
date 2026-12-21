@@ -31,6 +31,7 @@ import time
 import hb_catalog as hc
 
 PRESET_VERSION = {"VersionMajor": 72, "VersionMicro": 0, "VersionMinor": 0}   # HandBrake 1.11 (formát presetů)
+PRESET_VERSION_KNOWN = 78         # HandBrake 1.12 (2.17.0-dev.1): nejnovější formát presetů, který HB Cluster zná
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_IMPORT_PRESETS = 500
 NAME_MAX = 80
@@ -561,7 +562,7 @@ def export_doc(presets: list, version: dict = None) -> dict:
 _DEINT_NAME = {0: "off", 1: "yadif", 2: "decomb", 3: "bwdif"}
 _COMB_NAME = {0: "off", 1: "custom", 2: "default", 3: "permissive", 4: "fast"}
 _DETEL_NAME = {0: "off", 1: "custom", 2: "default"}
-_DN_NAME = {0: "off", 1: "hqdn3d", 2: "nlmeans"}
+_DN_NAME = {0: "off", 1: "hqdn3d", 2: "nlmeans", 3: "bm3d"}      # 3 = BM3D (HandBrake 1.12, 2.17.0-dev.1)
 _SH_NAME = {0: "off", 1: "unsharp", 2: "lapsharp"}
 _FR_NAME = {0: "cfr", 1: "pfr", 2: "vfr"}
 _HDR_NAME = {0: "none", 2: "hdr10plus", 4: "dolbyvision", 6: "all"}
@@ -618,6 +619,10 @@ def preset_from_task(task: dict, base: dict, name: str, description: str = "") -
     p["PictureDeblockPreset"] = _k(t.get("DeblockPreset"), "Key", "off")
     p["PictureDeblockTune"] = _k(t.get("DeblockTune"), "Key", "medium")
     p["PictureDeblockCustom"] = str(t.get("CustomDeblock") or "")
+    dbd = _k(t.get("DebandPreset"), "Key", "off")
+    if dbd != "off" or "PictureDebandPreset" in p:        # Deband (HandBrake 1.12, 2.17.0-dev.1)
+        p["PictureDebandPreset"] = dbd
+        p["PictureDebandCustom"] = str(t.get("CustomDeband") or "")
     p["PictureSharpenFilter"] = _SH_NAME.get(int(t.get("Sharpen") or 0), "off")
     p["PictureSharpenPreset"] = _k(t.get("SharpenPreset"), "Key", "medium")
     p["PictureSharpenTune"] = _k(t.get("SharpenTune"), "Key", "none")
@@ -660,7 +665,8 @@ def preset_from_task(task: dict, base: dict, name: str, description: str = "") -
 # Klíče presetu, podle kterých GUI pozná „Upraveno“ (obraz, filtry, video – ne výběr stop)
 MODIFIED_KEYS = ("FileFormat", "PictureWidth", "PictureHeight", "PictureCropMode", "PictureKeepRatio", "PictureAllowUpscaling",
                  "PictureUseMaximumSize", "PicturePAR", "PicturePadMode", "VideoGrayScale", "PictureColorspacePreset",
-                 "PictureChromaSmoothPreset", "PictureDeblockPreset", "PictureSharpenFilter", "PictureDeinterlaceFilter",
+                 "PictureChromaSmoothPreset", "PictureDeblockPreset", "PictureDebandPreset", "PictureSharpenFilter",
+                 "PictureDeinterlaceFilter",
                  "PictureDetelecine", "PictureDenoiseFilter", "VideoEncoder", "VideoQualityType", "VideoQualitySlider",
                  "VideoAvgBitrate", "VideoPreset", "VideoTune", "VideoProfile", "VideoLevel", "VideoOptionExtra",
                  "VideoFramerate", "VideoFramerateMode", "ChapterMarkers", "Optimize", "AlignAVStart")
@@ -679,6 +685,7 @@ def modified_keys(task: dict, preset: dict) -> list:
              "PictureColorspacePreset": ("Colourspace", "CustomColourspace"),
              "PictureChromaSmoothPreset": ("ChromaSmooth", "ChromaSmoothTune", "CustomChromaSmooth"),
              "PictureDeblockPreset": ("DeblockPreset", "DeblockTune"),
+             "PictureDebandPreset": ("DebandPreset", "CustomDeband"),
              "PictureSharpenFilter": ("Sharpen", "SharpenPreset", "SharpenTune", "SharpenCustom"),
              "PictureDeinterlaceFilter": ("DeinterlaceFilter", "DeinterlacePreset", "CombDetect"),
              "PictureDetelecine": ("Detelecine",), "PictureDenoiseFilter": ("Denoise", "DenoisePreset", "DenoiseTune"),

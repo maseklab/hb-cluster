@@ -199,6 +199,18 @@ def passthru_fallback(short: str):
 MIXDOWNS = [("None", "none"), ("Mono", "mono"), ("Mono (Left Only)", "left_only"), ("Mono (Right Only)", "right_only"),
             ("Stereo", "stereo"), ("Dolby Surround", "dpl1"), ("Dolby Pro Logic II", "dpl2"), ("5.1 Channels", "5point1"),
             ("6.1 Channels", "6point1"), ("7.1 Channels", "7point1"), ("7.1 (5F/2R/LFE)", "5_2_lfe")]
+# HandBrake 1.12 (2.17.0-dev.1): 3.0, 4.0 a quad navíc; „7.1 (5F/2R/LFE)“ se jmenuje „7.1 (SDDS)“ (7point1_sdds, starý název
+# 5_2_lfe HandBrakeCLI dál přijme). Úloha může nést kterýkoli z těchto názvů; nabídka editoru podle HandBrakeCLI (mixdowns).
+MIXDOWNS_ALL = MIXDOWNS[:7] + [("3.0 Channels", "3point0"), ("4.0 Channels", "4point0"), ("Quadrophonic", "quad")] + \
+    MIXDOWNS[7:] + [("7.1 (SDDS)", "7point1_sdds")]
+
+
+def mixdowns_for(cli_names=None) -> list:
+    """Mixdowny pro nabídku: ty, které zná HandBrakeCLI Manageru (seznam z nápovědy); bez seznamu jako HandBrake 1.11."""
+    names = [str(x) for x in (cli_names or []) if x]
+    if not names:
+        return list(MIXDOWNS)
+    return [("None", "none")] + [(d, s) for d, s in MIXDOWNS_ALL if s in names]
 SAMPLERATES = [("auto", 0), ("8", 8000), ("11.025", 11025), ("12", 12000), ("16", 16000), ("22.05", 22050),
                ("24", 24000), ("32", 32000), ("44.1", 44100), ("48", 48000), ("88.2", 88200), ("96", 96000),
                ("176.4", 176400), ("192", 192000)]
@@ -321,7 +333,11 @@ FILTER_NAMES = {
     "decomb": [("Custom", "custom"), ("Default", "default"), ("Bob", "bob"), ("EEDI2", "eedi2"), ("EEDI2 Bob", "eedi2bob")],
     "yadif": [("Custom", "custom"), ("Default", "default"), ("Skip Spatial Check", "skip-spatial"), ("Bob", "bob")],
     "bwdif": [("Custom", "custom"), ("Default", "default"), ("Bob", "bob")],
+    # HandBrake 1.12 (2.17.0-dev.1)
+    "bm3d": [("Custom", "custom"), ("Default", "default"), ("Medium", "medium"), ("Strong", "strong")],
+    "deband": [("Off", "off"), ("Custom", "custom"), ("Default", "default")],
 }
+FILTERS_HB112 = ("bm3d", "deband")      # jen s HandBrakeCLI 1.12 a novějším (v nápovědě starší verze nejsou)
 
 
 def filter_obj(kind: str, key, default_key: str = "off", key_field: str = "Key") -> dict:
@@ -429,6 +445,9 @@ def _save_disk(cache_dir: str, data: dict):
         pass
 
 
+LISTS_FMT = 2          # 2.17.0-dev.1: verze HandBrake, mixdowny a filtry HandBrake 1.12 (starší mezipaměť se načte znovu)
+
+
 def hb_lists(hb_bin: str, cache_dir: str = "") -> dict:
     """Nabídky z HandBrakeCLI: kodéry videa a zvuku, předvolby a ladění filtrů. Seznamy u jednotlivých kodérů
     (předvolby, ladění, profily, levely) doplňuje encoder_lists() – každé volání HandBrakeCLI trvá ~2 s.
@@ -440,10 +459,16 @@ def hb_lists(hb_bin: str, cache_dir: str = "") -> dict:
         if _lists_cache.get("key") == key:
             return _lists_cache
     d = _load_disk(cache_dir, key)
-    if not d.get("video_encoders"):
+    if not d.get("video_encoders") or d.get("fmt") != LISTS_FMT:
         help_txt = _run([hb_bin, "--help"])
+        m_ver = re.search(r"HandBrake\s+(\d+\.[\d.]+)", _run([hb_bin, "--version"], timeout=30))
         d = {
             "key": key,
+            "fmt": LISTS_FMT,
+            "version": m_ver.group(1).rstrip(".") if m_ver else "",
+            "mixdowns": _help_encoders(help_txt, "-6, --mixdown"),
+            # filtry HandBrake 1.12: Deband nemá v nápovědě „Presets:“ (jen off / custom / default) – podle volby
+            "filter_opts": [k for k in FILTERS_HB112 if re.search(r"^\s+--" + k + r"\[=", help_txt, re.M)],
             "video_encoders": _help_encoders(help_txt, "-e, --encoder"),
             "audio_encoders": _help_encoders(help_txt, "-E, --aencoder"),
             "filters": {
@@ -463,6 +488,8 @@ def hb_lists(hb_bin: str, cache_dir: str = "") -> dict:
                 "decomb": _help_section(help_txt, "--decomb"),
                 "yadif": _help_section(help_txt, "-d, --deinterlace"),
                 "bwdif": _help_section(help_txt, "--bwdif"),
+                "bm3d": _help_section(help_txt, "--bm3d"),
+                "deband": _help_section(help_txt, "--deband"),
             },
             "encoder_lists": {},
         }

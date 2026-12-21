@@ -10762,7 +10762,7 @@ const HB_APP = createApp({
     },
     // Vrácení do fronty, které není chyba převodu (worker se odhlásil, pozastavená úloha bez workeru) – neutrální barvou
     jobErrInfo(j) {
-      return j?.error_code === 'ERR_WORKER_LEFT' || j?.error_code === 'ERR_PAUSED_GONE' || (j?.error_code === 'ERR_NO_DV' && j?.status !== 'ERROR');
+      return j?.error_code === 'ERR_WORKER_LEFT' || j?.error_code === 'ERR_PAUSED_GONE' || j?.error_code === 'ERR_HB_OLD' || (j?.error_code === 'ERR_NO_DV' && j?.status !== 'ERROR');
     },
     // Proč je úloha zase ve frontě nebo skončila (2.16.0-dev.28): krátký štítek, celá věta po najetí myší / klepnutí
     // (v detailu úlohy zůstává celá)
@@ -10771,6 +10771,9 @@ const HB_APP = createApp({
       if (j?.error_code === 'ERR_NO_DV' && j.status === 'ERROR') return { t: this.t('q_n_dv_enc'), ico: 'alert', tone: 'rose', tip: this.translateError(j) };
       const on = j?.status === 'WAITING' && (j.error_code === 'ERR_NO_DV' || (!j.error_code && j.plan?.dv)) ? (this.state.workers || []).filter(w => w.is_online && w.is_enabled) : null;
       if (on && (j.error_code === 'ERR_NO_DV' || (on.length && on.every(w => w.no_dv)))) return { t: this.t('q_n_dv'), ico: 'alert', tone: 'amber', tip: this.t(on.some(w => !w.no_dv) ? 'q_n_dv_tip' : 'q_n_dv_tip_none') };
+      // úloha s filtrem nebo mixdownem z HandBrake 1.12 (2.17.0-dev.1): čeká na worker s HandBrake 1.12
+      const onh = j?.status === 'WAITING' && (j.error_code === 'ERR_HB_OLD' || (!j.error_code && j.hb_min)) ? (this.state.workers || []).filter(w => w.is_online && w.is_enabled) : null;
+      if (onh && (j.error_code === 'ERR_HB_OLD' || onh.every(w => !w.hb12))) return { t: this.t('q_n_hb'), ico: 'alert', tone: 'amber', tip: this.t(onh.some(w => w.hb12) ? 'q_n_hb_tip' : 'q_n_hb_tip_none') };
       const full = j && j.error_code ? this.translateError(j) : '';
       if (!full) return null;
       if (this.jobErrInfo(j)) {
@@ -10795,6 +10798,12 @@ const HB_APP = createApp({
       if (j.error_code === 'ERR_NO_DV') {
         const [prof, why, w] = String(j.error_detail || '').split('|');
         return this.t(why === 'enc' ? 'err_no_dv_enc' : 'err_no_dv', w || 'worker', prof || '?');
+      }
+      if (j.error_code === 'ERR_HB_OLD') {
+        const [need, ver, w] = String(j.error_detail || '').split('|');
+        const nm = { bm3d: 'BM3D', deband: 'Deband' };
+        const what = String(need || '').split(',').filter(Boolean).map(x => nm[x] || (x === 'audio_filters' ? this.t('ed_audio_filters') : x.replace('mixdown:', 'mixdown ').replace('encoder:', ''))).join(', ');
+        return this.t('err_hb_old', w || 'worker', ver || '?', what || '?');
       }
       if (j.error_code === 'ERR_PAUSED_GONE') return this.t('err_paused_gone', j.error_detail || 'worker');
       if (j.error_code === 'ERR_SOURCE_MISSING') return this.t('err_source_missing');

@@ -35,6 +35,7 @@ import prep
 import presets as ps
 import job_builder as jb
 import hb_catalog as hc
+import hb_compat as hbx      # úlohy z HandBrake 1.12 (2.17.0-dev.1)
 import prep_rules as pr
 import media_names as mn
 import disc_titles as dt
@@ -60,7 +61,8 @@ EDITABLE_TASK_KEYS = (
     "CustomDeinterlaceSettings", "CombDetect", "CustomCombDetect", "Detelecine", "CustomDetelecine", "Denoise",
     "DenoisePreset", "DenoiseTune", "CustomDenoise", "Grayscale", "Rotation", "FlipVideo", "Sharpen", "SharpenPreset",
     "SharpenTune", "SharpenCustom", "DeblockPreset", "DeblockTune", "CustomDeblock", "Padding", "Colourspace",
-    "CustomColourspace", "ChromaSmooth", "ChromaSmoothTune", "CustomChromaSmooth", "VideoEncodeRateType",
+    "CustomColourspace", "ChromaSmooth", "ChromaSmoothTune", "CustomChromaSmooth", "DebandPreset", "CustomDeband",
+    "VideoEncodeRateType",
     "VideoEncoder", "VideoColourRange", "VideoProfile", "VideoLevel", "VideoPreset", "VideoTunes",
     "ExtraAdvancedArguments", "FramerateMode", "Framerate", "Quality", "VideoBitrate", "MultiPass", "TurboAnalysisPass",
     "PasshtruHDRDynamicMetadata", "AudioTracks", "AudioPassthruOptions", "AudioFallbackEncoder", "SubtitleTracks",
@@ -494,7 +496,8 @@ def import_presets(raw: bytes, replace: bool = False) -> dict:
         ver, items = ps.parse_import(raw)
     except ps.ImportError_ as e:
         return {"ok": False, "error": e.code}
-    if int(ver.get("VersionMajor") or 0) > ps.PRESET_VERSION["VersionMajor"] + 5:
+    known = max(ps.PRESET_VERSION_KNOWN, int((BUILTINS.version or {}).get("VersionMajor") or 0))
+    if int(ver.get("VersionMajor") or 0) > known + 5:   # 2.17.0-dev.1: presety HandBrake 1.12 (78) dřív „příliš nové“
         return {"ok": False, "error": "too_new", "detail": str(ver.get("VersionMajor"))}
     hb = prep.hb_binary()
     if not hb:
@@ -767,9 +770,13 @@ def options() -> dict:
     audio = [hc.audio_encoder(s) for s in (lst.get("audio_encoders") or []) if hc.audio_encoder(s)]
     flt = {}
     for kind, names in hc.FILTER_NAMES.items():
-        allowed = set((lst.get("filters") or {}).get(kind) or []) | {"off", "custom", "default", "none"}
+        have = set((lst.get("filters") or {}).get(kind) or [])
+        if kind in hc.FILTERS_HB112 and kind not in (lst.get("filter_opts") or []):
+            flt[kind] = []                               # BM3D / Deband: HandBrakeCLI Manageru je nezná (starší než 1.12)
+            continue
+        allowed = have | {"off", "custom", "default", "none"}
         flt[kind] = [{"key": s, "name": d} for d, s in names if s in allowed]
-    return {"video": video, "audio": audio, "mixdowns": [{"key": s, "name": d} for d, s in hc.MIXDOWNS],
+    return {"video": video, "audio": audio, "mixdowns": [{"key": s, "name": d} for d, s in hc.mixdowns_for(lst.get("mixdowns"))],
             "samplerates": [{"key": n, "rate": r} for n, r in hc.SAMPLERATES], "filters": flt,
             "containers": hc.CONTAINERS, "bitrates": hc.AUDIO_BITRATES, "hb_version": prep.hb_version()}
 
@@ -912,7 +919,7 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
     else:
         t["Framerate"] = _num(t["Framerate"], None)
     for k in ("ExtraAdvancedArguments", "CustomDeinterlaceSettings", "CustomCombDetect", "CustomDetelecine",
-              "CustomDenoise", "SharpenCustom", "CustomDeblock", "CustomColourspace", "CustomChromaSmooth"):
+              "CustomDenoise", "SharpenCustom", "CustomDeblock", "CustomColourspace", "CustomChromaSmooth", "CustomDeband"):
         if k in t:
             t[k] = _safe_text(t[k], 2000)
     c = t.get("Cropping") or {}
@@ -1015,8 +1022,11 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
         fb = _short(t.get("AudioFallbackEncoder")) or "ac3"
         copy_mask = [_short(x) for x in (t.get("AudioPassthruOptions") or [])]
         tr = jb.make_audio_track(src, tmpl, copy_mask, fb, mux, False)
-        if a.get("MixDown") and not tr["Encoder"]["IsPassthru"] and any(a["MixDown"] == s for _, s in hc.MIXDOWNS):
+        if a.get("MixDown") and not tr["Encoder"]["IsPassthru"] and any(a["MixDown"] == s for _, s in hc.MIXDOWNS_ALL):
             tr["MixDown"] = a["MixDown"]
+        afl = hbx.compact_audio_filters(a.get("AudioFilters"))
+        if afl and not tr["Encoder"]["IsPassthru"]:
+            tr["AudioFilters"] = afl                # zvukové filtry HandBrake 1.12 (2.17.0-dev.1) – editor je zatím jen nese
         if not tr["Encoder"]["IsPassthru"] and enc["ShortName"] == "ac3" and _int(a.get("Bitrate"), 0) <= 0:
             tr["Bitrate"] = br_in                   # make_audio_track sníží AC3 u stereo zdroje na 224
         if hb_in.get("role") == "ac3" and not tr["Encoder"]["IsPassthru"]:   # záložní AC3 z pravidel stop (2.16.0-dev.14)
@@ -1167,7 +1177,8 @@ def preview(item: dict, dts_hd_mode: str = "") -> dict:
     """{"cli": [...], "dts_drop": [indexy zvukových stop, které by sloučení vynechalo], "error"}."""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli_preview.py")
     req = {"item": item, "dts_hd_mode": dts_hd_mode or mc.AppState.dts_hd_mode,
-           "burn_in_mode": mc.AppState.burn_in_subs, "auto_extract_forced": bool(mc.AppState.auto_extract_forced_subs)}
+           "burn_in_mode": mc.AppState.burn_in_subs, "auto_extract_forced": bool(mc.AppState.auto_extract_forced_subs),
+           "hb_version": prep.hb_version_nowait()}         # příkaz pro HandBrake Manageru (2.17.0-dev.1)
     try:
         r = subprocess.run([sys.executable, "-I", script], input=json.dumps(req).encode("utf-8"), capture_output=True,
                            timeout=PREVIEW_TIMEOUT_S)

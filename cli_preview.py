@@ -26,9 +26,14 @@ def main() -> int:
     src = str(task.get("Source") or "")
     dst = str(task.get("Destination") or "output.mkv").replace("\\", "/")
     mode = str(req.get("dts_hd_mode") or "keep_both")
-    cli = wc.build_hb_cmd_from_windows_json(
-        "HandBrakeCLI", task, src, dst, bool(req.get("auto_extract_forced")), set(), root_item=item,
-        burn_in_mode=str(req.get("burn_in_mode") or "separate"), dts_hd_mode=mode, marker_dir="")
+    try:
+        cli = wc.build_hb_cmd_from_windows_json(
+            "HandBrakeCLI", task, src, dst, bool(req.get("auto_extract_forced")), set(), root_item=item,
+            burn_in_mode=str(req.get("burn_in_mode") or "separate"), dts_hd_mode=mode, marker_dir="",
+            hb_version=str(req.get("hb_version") or ""))
+    except wc.HbTooOld as e:           # úloha potřebuje HandBrake 1.12, Manager má starší (2.17.0-dev.1)
+        sys.stdout.write(json.dumps({"cli": [], "dts_drop": [], "error": f"HandBrake 1.12: {e}"}, ensure_ascii=False))
+        return 0
     drop = []
     try:
         drop = sorted(int(x) for x in wc.find_redundant_dts_core_indices(task, item))

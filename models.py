@@ -100,6 +100,7 @@ class Job(Base):
     # worker přečetl při kontrole výstupu (addons.out_tracks)
     hbc_plan = Column(String, nullable=True)
     hbc_out = Column(String, nullable=True)
+    hb_min = Column(String, nullable=True)        # 2.17.0-dev.1: úloha potřebuje HandBrake aspoň této verze („1.12“)
 
 
 # Alias pro sjednocený přístup k LPCM atributu

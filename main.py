@@ -43,6 +43,8 @@ import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastav
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 
+mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
+
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
 
@@ -1515,6 +1517,8 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             if getattr(j, "is_paused", False) or j.id in ed_locked:
                 continue
             if no_dv and mc.job_wants_dv(j):
+                continue
+            if not mc.worker_hb_ok_for(worker_name, j):          # HandBrake 1.12 (2.17.0-dev.1)
                 continue
             if not can_premux and mc.job_needs_premux_worker(j):
                 continue
@@ -3532,6 +3536,8 @@ def _get_next_job_locked(
             wait_list = [j for j in wait_list if not _skip_failed_here(j)]
             if mc.worker_no_dv(worker_name):               # 2.16.0-dev.28: bez Dolby Vision film nepřevádět
                 wait_list = [j for j in wait_list if not mc.job_wants_dv(j)]
+            # 2.17.0-dev.1: úloha s filtrem nebo mixdownem z HandBrake 1.12 jen workeru, jehož HandBrake ho umí
+            wait_list = [j for j in wait_list if mc.worker_hb_ok_for(worker_name, j)]
 
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
@@ -4389,6 +4395,17 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 job.error_detail = f"{prof}|{why}|{w_name or ''}"
                 mc.append_manager_log(mc.T("api_job_no_dv_enc" if why == "enc" else "api_job_no_dv", job_id, job.original_filename, w_name or "?", prof))
                 return {"success": True}
+            elif data and data.error_code == mc.ERR_HB_OLD:
+                # Úloha potřebuje HandBrake 1.12 a worker má starší (2.17.0-dev.1): zpět do fronty bez započteného pokusu,
+                # dostane ji jen worker s HandBrake 1.12 (worker_hb_ok_for)
+                need = str(data.error_detail or "")
+                job.hb_min = job.hb_min or "1.12"
+                mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
+                job.error_code = mc.ERR_HB_OLD
+                job.error_detail = f"{need}|{mc.worker_hb_version(w_name or '')}|{w_name or ''}"
+                mc.append_manager_log(mc.T("api_job_hb_old", job_id, job.original_filename, w_name or "?",
+                                           mc.worker_hb_version(w_name or "") or "?"))
+                return {"success": True}
             elif data and data.error_code == "ERR_HELD_OUTPUT_LOST":
                 mc.mark_held_disk_job_lost(db, job, w_name or "")
                 return {"success": True}
@@ -4701,6 +4718,7 @@ def api_v2_get_state(request: Request):
                 "capability": cap_v,
                 "allow_4k": a4k_v,
                 "no_dv": mc.worker_no_dv(w_name),
+                "hb12": mc.hbx.ver_at_least(mc.worker_hb_version(w_name), "1.12"),   # HandBrake 1.12 (2.17.0-dev.1)
                 "staging_mode": (getattr(pol, "staging_mode", mc.AppState.default_staging_mode) if pol else mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
                 "power_mode": (getattr(pol, "power_mode", mc.AppState.default_power_mode) if pol else mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
                 "custom_cores": mc.parse_custom_cores_list(getattr(pol, "custom_cores", "")) if pol else [],

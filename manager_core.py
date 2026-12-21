@@ -48,9 +48,10 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
+import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -868,6 +869,7 @@ DB_MIGRATION_COLS = [
     ("jobs", "no_premux", "BOOLEAN DEFAULT 0"),                  # 2.16.0-dev.14 – „Převést bez Pre-Muxu“
     ("jobs", "hbc_plan", "VARCHAR"),                             # 2.16.0-dev.18 – plán výsledku (N9)
     ("jobs", "hbc_out", "VARCHAR"),                              # 2.16.0-dev.18 – skutečné stopy hotového souboru
+    ("jobs", "hb_min", "VARCHAR"),                               # 2.17.0-dev.1 – úloha potřebuje HandBrake 1.12
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -1822,7 +1824,8 @@ LEAVE_LATE_S = 15.0
 ERR_WORKER_LEFT = "ERR_WORKER_LEFT"            # úloha vrácená po odhlášení workeru; error_detail = "důvod|worker"
 ERR_PAUSED_WORKER_GONE = "ERR_PAUSED_GONE"     # pozastavená úloha, jejíž worker zmizel bez odhlášení; error_detail = worker
 ERR_NO_DV = "ERR_NO_DV"                        # film s Dolby Vision dostal worker, který ho neumí; error_detail = "profil|lib|worker"
-JOB_INFO_CODES = (ERR_WORKER_LEFT, ERR_PAUSED_WORKER_GONE, ERR_NO_DV)     # vrácení do fronty, které není chyba převodu
+ERR_HB_OLD = "ERR_HB_OLD"                      # úloha potřebuje HandBrake 1.12, worker má starší; error_detail = "co|verze|worker"
+JOB_INFO_CODES = (ERR_WORKER_LEFT, ERR_PAUSED_WORKER_GONE, ERR_NO_DV, ERR_HB_OLD)   # vrácení do fronty, které není chyba převodu
 worker_left = {}                               # worker → {"ts": čas, "reason": důvod}
 left_jobs = OrderedDict()                      # id úlohy → {"worker", "ts", "paused"} (do dalšího převzetí úlohy)
 worker_left_lock = threading.Lock()
@@ -2821,6 +2824,28 @@ def bootstrap_manager_runtime():
         _runtime_bootstrapped = True
 
 
+# HandBrake 1.12 (2.17.0-dev.1): verzi HandBrakeCLI Manageru zná prep (hb_version_nowait) – main.py ji sem připojí
+MANAGER_HB_VERSION_FN = None
+
+
+def manager_hb_version() -> str:
+    try:
+        return str(MANAGER_HB_VERSION_FN() or "") if MANAGER_HB_VERSION_FN else ""
+    except Exception:                                             # noqa: BLE001
+        return ""
+
+
+def worker_hb_version(w_name: str) -> str:
+    d = (worker_telemetry.get(w_name) or {}).get("diag")
+    return str(d.get("hb_version") or "") if isinstance(d, dict) else ""
+
+
+def worker_hb_ok_for(w_name: str, job) -> bool:
+    """Umí HandBrake workeru, co úloha potřebuje (Job.hb_min, např. BM3D nebo zvukové filtry z HandBrake 1.12)?"""
+    need = str(getattr(job, "hb_min", None) or "")
+    return not need or hbx.ver_at_least(worker_hb_version(w_name), need)
+
+
 def unwrap_job_payload_nodes(payload):
     """Sjednocený rozbalovač JSON úlohy (vrací dvojici `(root_dict, job_node_dict)`)."""
     pl = payload or {}
@@ -3306,6 +3331,8 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
         if job_needs_premux_worker(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
             continue
         if job_avoids_worker(job, w_name, now) == 2 or (worker_no_dv(w_name) and job_wants_dv(job)):
+            continue
+        if not worker_hb_ok_for(w_name, job):            # HandBrake 1.12 (2.17.0-dev.1)
             continue
         out.append(w_name)
     return out
@@ -4251,13 +4278,14 @@ def extract_crop_and_dims_from_payload(payload: dict, job_node: dict):
 
     flist = (job_node.get("Filters") or {}).get("FilterList") if isinstance(job_node.get("Filters"), dict) else []
     fw, fh = 0, 0
+    lv = hbx.libhb_json_version(job_node, payload, manager_hb_version()) if isinstance(flist, list) and flist else "1.11"
     if isinstance(flist, list):
         for flt in flist:
             if isinstance(flt, dict) and isinstance(flt.get("Settings"), dict):
                 fid = flt.get("ID")
                 st = flt["Settings"]
-                # Filtr CROP_SCALE ma ID 20/21; PAD ma ID 28/29 a nesmi byt zamenen za orez
-                is_crop_flt = (fid in (20, 21)) or (fid is None and any(k in st for k in ("crop-top", "crop-bottom", "crop-left", "crop-right")))
+                # Filtr CROP_SCALE (HandBrake 1.11: 20/21, 1.12: 23/24); okraje (PAD) nesmí být zaměněny za ořez
+                is_crop_flt = (hbx.libhb_filter_name(fid, lv) in ("crop_scale", "crop_scale_vt")) or (fid is None and any(k in st for k in ("crop-top", "crop-bottom", "crop-left", "crop-right")))
                 if is_crop_flt:
                     if not has_crop and any(k in st for k in ("crop-top", "crop-bottom", "crop-left", "crop-right", "top", "bottom", "left", "right")):
                         ct = _to_int(st.get("crop-top") if "crop-top" in st else st.get("top"))
@@ -5026,6 +5054,7 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         job.subs_count = s_cnt
         job.burned_subs = count_burned_subtitles(job.hb_json_payload)
         job.dup_key = compute_job_duplicate_key_str(job)
+        job.hb_min = hbx.job_hb_min(job.hb_json_payload) or None     # HandBrake 1.12 (2.17.0-dev.1)
         try:
             import addons as _ad
             job.hbc_meta = _ad.meta_of(job.hb_json_payload)        # odchylky od Nastavení pro kartu (2.16.0-dev.14)
@@ -5275,10 +5304,12 @@ def _eta_filter_tags(pl: dict, jn: dict):
         dn = d.get("Denoise", d.get("PictureDenoiseFilter"))
         if isinstance(dn, (int, float)) and not isinstance(dn, bool):
             if dn:
-                tags.add("nlmeans" if int(dn) == 2 else "hqdn3d")
+                tags.add({2: "nlmeans", hbx.DN_BM3D: "bm3d"}.get(int(dn), "hqdn3d"))
         elif _eta_on(dn):
             raw = str(dn.get("Key") if isinstance(dn, dict) else dn).lower()
-            tags.add("nlmeans" if "nl" in raw else "hqdn3d")
+            tags.add("nlmeans" if "nl" in raw else ("bm3d" if "bm3d" in raw else "hqdn3d"))
+        if hbx._gui_key(d.get("DebandPreset", d.get("PictureDebandPreset"))) not in ("", "off", "none"):
+            tags.add("deband")                    # předvolba „default“ = zapnutý filtr (_eta_on ji bere jako vypnutou)
         if _eta_on(d.get("DeinterlaceFilter", d.get("PictureDeinterlaceFilter"))):
             tags.add("deint")
         if _eta_on(d.get("Detelecine", d.get("PictureDetelecine"))):
@@ -5294,9 +5325,11 @@ def _eta_filter_tags(pl: dict, jn: dict):
             tags.add("rotate")
     flt = jn.get("Filters") if isinstance(jn.get("Filters"), dict) else None
     if flt and isinstance(flt.get("FilterList"), list):
+        lv = hbx.libhb_json_version(jn, pl, manager_hb_version())
         for f in flt["FilterList"]:
             if isinstance(f, dict) and f.get("ID") is not None:
-                tags.add(f"f{_eta_num(f.get('ID'), 0):.0f}")
+                # název filtru – čísla se v HandBrake 1.12 posunula (2.17.0-dev.1); dřív „f20“, „f11“…
+                tags.add("f:" + (hbx.libhb_filter_name(f.get("ID"), lv) or f"{_eta_num(f.get('ID'), 0):.0f}"))
     # Víc průchodů jen při převodu na průměrný datový tok (u kvality RF je HandBrake ignoruje – jako překladač ve workeru)
     vid = jn.get("Video") if isinstance(jn.get("Video"), dict) else {}
     qv = jn.get("Quality") if jn.get("Quality") is not None else vid.get("Quality")
@@ -5955,6 +5988,21 @@ def initialize_structured_metadata():
                 or int(getattr(j, "burned_subs", -1) if getattr(j, "burned_subs", None) is not None else -1) < 0
                 or getattr(j, "is_disc_source", None) is None
             )
+            if j.status != "COMPLETED":
+                # 2.17.0-dev.1: úloha z fronty Windows GUI 1.12 uložená verzí do 2.16 (filtry v Task.VideoFilters) – převést
+                # jako při importu, ať ji editor a odhady vidí stejně jako worker
+                try:
+                    pl0 = j.hb_json_payload
+                    t0 = pl0.get("Task") if isinstance(pl0, dict) else None
+                    if isinstance(t0, dict) and (isinstance(t0.get("VideoFilters"), list) or any(
+                            isinstance(a, dict) and any(isinstance(f, dict) and "HandBrakeFilterChoice" in f
+                                                        for f in (a.get("AudioFilters") or []))
+                            for a in (t0.get("AudioTracks") or []))):
+                        pl1 = copy.deepcopy(pl0)
+                        hbx.normalize_import_item(pl1, manager_hb_version())
+                        j.hb_json_payload = pl1
+                except Exception:                                 # noqa: BLE001
+                    pass
             if j.status == "COMPLETED" and getattr(j, "hbc_plan", None) is None:
                 # 2.16.0-dev.18 (N9): plán výsledku i u dřívějších převodů (jednou po aktualizaci)
                 try:
@@ -6027,6 +6075,12 @@ def import_queue_payloads_to_db(jobs_list: list, log: bool = True):
         if "SystemTask" in item or (isinstance(j_node, dict) and "SystemTask" in j_node):
             append_manager_log("[SECURITY] Odmítnuta položka fronty obsahující zakázaný klíč SystemTask.")
             continue
+        # HandBrake 1.12 (2.17.0-dev.1): fronta Windows GUI 1.12 má filtry v jiném tvaru (Task.VideoFilters) a libhb JSON
+        # jiná čísla filtrů a mixdownů – převést / zapsat číslování, dřív než se úloha uloží (do 2.16 se filtry ztratily)
+        try:
+            hbx.normalize_import_item(item, manager_hb_version())
+        except Exception as e:                                    # noqa: BLE001
+            logger.warning(f"HandBrake 1.12 queue normalization failed: {e}")
         orig_s = extract_orig_source_from_payload(item)
         raw_b = extract_basename(orig_s)
         j_hash = hashlib.md5(json.dumps(item, sort_keys=True).encode('utf-8')).hexdigest()
@@ -7004,6 +7058,7 @@ def serialize_job(j: models.Job) -> dict:
         # 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem (statické z dat úlohy + za běhu od workeru)
         "devs": _job_devs_safe(j),
         "no_premux": bool(getattr(j, "no_premux", False)),
+        "hb_min": str(getattr(j, "hb_min", None) or ""),            # potřebuje HandBrake 1.12 (2.17.0-dev.1)
         # 2.16.0-dev.18 (N9): stopy výsledku (stejně jako v Přípravě) a skutečné stopy hotového souboru
         "plan": _job_json_safe("plan_view", getattr(j, "hbc_plan", None)),
         "out": _job_json_safe("_store", getattr(j, "hbc_out", None)),

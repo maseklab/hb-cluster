@@ -1,6 +1,17 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.17.0] - Unreleased
+### Added
+- **HandBrake 1.12:** queues and presets from HandBrake 1.12 keep all their new options – the BM3D and Deband filters, audio filters per track (loudness normalization, dialogue enhance, compressor and others), 3.0, 4.0 and quad mixdowns, and the NVENC H.264 10-bit and Intel QSV VP9 encoders. A job that needs HandBrake 1.12 goes only to a worker that has it and waits with *Waiting for HandBrake 1.12* until one does.
+
+### Fixed
+- **Queues from HandBrake 1.12 on Windows:** HandBrake 1.12 saves filters in a new form and HB Cluster dropped them without a word – deinterlace, denoise, sharpen, deblock, grayscale and colorspace are applied again, jobs already waiting are converted when the Manager starts.
+- **Queues exported for the CLI and Linux GUI queues:** filters and mixdowns are read by the HandBrake version that wrote the file (1.12 renumbered them), and deinterlace, denoise, sharpen and the other filters from these queues are no longer lost.
+- **Output check with HandBrake 1.12:** audio channels are expected exactly as HandBrake 1.12 makes them – a 3.0, 4.0 or quad track is no longer taken for a failed 5.1, and AAC now keeps 6.1 and 7.1.
+- **Presets from HandBrake 1.12** can be imported – they were refused as too new.
+- **Tool set for ARM:** it builds again with HandBrake 1.12.
+
 ## [2.16.0] - 2026-12-21
 ### Added
 - **Prepare tab (beta):** pick films, folders and Blu-ray or DVD discs (folders or ISO) in Inputs, and the Manager shows what they contain – titles, audio and subtitle tracks, HDR and Dolby Vision, bitrate – from the same HandBrake scan as the HandBrake GUI. Every film gets its job right away (preset, track rules, output name) with a state that says what to do next – *Check*, *Ready*, *In queue*, *Converting*, *Converted* – and you can search, filter, sort, change many jobs at once and send them to the queue without exporting anything from HandBrake.

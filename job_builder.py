@@ -26,6 +26,7 @@ import sys
 import uuid
 
 import hb_catalog as hc
+import hb_compat as hbx  # úlohy a presety z HandBrake 1.12 (2.17.0-dev.1)
 
 _WORKERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers")
 if os.path.isdir(_WORKERS_DIR) and _WORKERS_DIR not in sys.path:
@@ -41,6 +42,7 @@ DEINT_OFF, DEINT_YADIF, DEINT_DECOMB, DEINT_BWDIF = 0, 1, 2, 3
 COMB_OFF, COMB_CUSTOM, COMB_DEFAULT, COMB_PERMISSIVE, COMB_FAST = 0, 1, 2, 3, 4
 DETEL_OFF, DETEL_CUSTOM, DETEL_DEFAULT = 0, 1, 2
 DN_OFF, DN_HQDN3D, DN_NLMEANS = 0, 1, 2
+DN_BM3D = 3                 # BM3D (HandBrake 1.12, 2.17.0-dev.1) – rozšíření HB Clusteru, GUI do 1.11 mělo 0–2
 SH_OFF, SH_UNSHARP, SH_LAPSHARP = 0, 1, 2
 PAD_NONE = 0
 HDR_NONE, HDR_HDR10PLUS, HDR_DOVI, HDR_ALL = 0, 2, 4, 6
@@ -425,12 +427,24 @@ def preset_view(p: dict) -> dict:
     dt = str(p.get("PictureDetelecine") or "off").lower()
     v["Detelecine"] = {"custom": DETEL_CUSTOM, "default": DETEL_DEFAULT}.get(dt, DETEL_OFF)
     dn = str(p.get("PictureDenoiseFilter") or "off").lower()
-    v["Denoise"] = {"nlmeans": DN_NLMEANS, "hqdn3d": DN_HQDN3D}.get(dn, DN_OFF)
+    v["Denoise"] = {"nlmeans": DN_NLMEANS, "hqdn3d": DN_HQDN3D, "bm3d": DN_BM3D}.get(dn, DN_OFF)
+    bm3d_p = str(p.get("PictureBM3DPreset") or "").lower()
+    if v["Denoise"] == DN_OFF and bm3d_p and bm3d_p != "off":
+        # preset HandBrake 1.12 s BM3D zvlášť (libhb preset.c: PictureBM3DPreset)
+        v["Denoise"] = DN_BM3D
+        v["CustomDenoise"] = str(p.get("PictureBM3DCustom") or "")
     if v["Denoise"] != DN_OFF:
-        kind = "nlmeans" if v["Denoise"] == DN_NLMEANS else "hqdn3d"
-        v["DenoisePreset"] = hc.filter_obj(kind, p.get("PictureDenoisePreset") or "medium", "medium", "ShortName")
+        kind = {DN_NLMEANS: "nlmeans", DN_BM3D: "bm3d"}.get(v["Denoise"], "hqdn3d")
+        dflt = "default" if kind == "bm3d" else "medium"
+        key = (bm3d_p if (v["Denoise"] == DN_BM3D and dn != "bm3d") else p.get("PictureDenoisePreset")) or dflt
+        v["DenoisePreset"] = hc.filter_obj(kind, key, dflt, "ShortName")
         if v["Denoise"] == DN_NLMEANS:
             v["DenoiseTune"] = hc.filter_obj("nlmeans_tune", p.get("PictureDenoiseTune") or "none", "none", "ShortName")
+    # Deband (HandBrake 1.12, 2.17.0-dev.1)
+    dbd = str(p.get("PictureDebandPreset") or "off").lower()
+    if dbd != "off":
+        v["DebandPreset"] = hc.filter_obj("deband", dbd, "default")
+        v["CustomDeband"] = str(p.get("PictureDebandCustom") or "")
     # video
     v["VideoEncoderShort"] = str(p.get("VideoEncoder") or "x264")
     v["VideoBitrate"] = _i(p.get("VideoAvgBitrate")) or None
@@ -472,6 +486,7 @@ def preset_view(p: dict) -> dict:
             "samplerate": 0 if sr.lower() == "auto" else _f(sr, 0),
             "quality_mode": _b(a.get("AudioTrackQualityEnable")), "quality": a.get("AudioTrackQuality"),
             "gain": _i(a.get("AudioTrackGainSlider")), "drc": _f(a.get("AudioTrackDRCSlider")),
+            "filters": hbx.compact_audio_filters(a.get("AudioFilterList")),   # HandBrake 1.12 (2.17.0-dev.1)
         })
     v["AudioTemplates"] = templates
     # titulky
@@ -550,7 +565,7 @@ def _lang_match(track_code: str, codes) -> bool:
 
 
 _MIX_CH = {"mono": 1, "left_only": 1, "right_only": 1, "stereo": 2, "dpl1": 2, "dpl2": 2, "5point1": 6, "6point1": 7,
-           "7point1": 8, "5_2_lfe": 8}
+           "7point1": 8, "5_2_lfe": 8, "3point0": 3, "4point0": 4, "quad": 4, "7point1_sdds": 8}   # + HandBrake 1.12
 # Výchozí datový tok HandBrake pro AC3 / E-AC3 podle mixu (stereo 224, mono 96) – po snížení mixu podle zdroje
 _AC3_MIX_BR = {1: 96, 2: 224}
 
@@ -597,6 +612,9 @@ def make_audio_track(src: dict, tmpl: dict, copy_mask_shorts, fallback: str, mux
     tr["Bitrate"] = br
     q = tmpl.get("quality")
     tr["Quality"] = q if q is not None else -1
+    afl = hbx.compact_audio_filters(tmpl.get("filters"))
+    if afl and not enc["IsPassthru"]:
+        tr["AudioFilters"] = afl               # zvukové filtry z presetu HandBrake 1.12 (2.17.0-dev.1)
     if name_passthru and src.get("Name"):
         tr["TrackName"] = src["Name"]
     return tr
@@ -833,7 +851,7 @@ def build_task(sti: dict, preset: dict, *, source: str, destination: str, encode
               "Detelecine", "CustomDetelecine", "Denoise", "DenoisePreset", "DenoiseTune", "CustomDenoise", "Grayscale",
               "Rotation", "FlipVideo", "Sharpen", "SharpenPreset", "SharpenTune", "SharpenCustom", "DeblockPreset",
               "DeblockTune", "CustomDeblock", "Padding", "Colourspace", "CustomColourspace", "ChromaSmooth",
-              "ChromaSmoothTune", "CustomChromaSmooth"):
+              "ChromaSmoothTune", "CustomChromaSmooth", "DebandPreset", "CustomDeband"):
         if k in v:
             t[k] = copy.deepcopy(v[k])
     # Volba HB Clusteru (Nastavení): u prokládaného zdroje rovnou zapnout odstranění prokládání (jinak jen doporučit).
