@@ -714,8 +714,10 @@ def delete_preset(key: str) -> dict:
         mc.save_manager_config()
     n_refs = 0
     with _tx() as db:
-        n_refs += db.query(models.PrepItem).filter(models.PrepItem.status == "draft", models.PrepItem.preset_key == key).update(
-            {models.PrepItem.preset_key: ""}, synchronize_session=False)
+        # 2.16.0-dev.31 (VZ-05): rozpracované úlohy se sestaví znovu s výchozím presetem (tabulka „Který preset kdy“,
+        # preset série, bonusů, dílů) – dřív dostaly „vyberte preset“ a v úloze zůstal název smazaného presetu
+        redo = [int(i) for (i,) in db.query(models.PrepItem.id).filter(models.PrepItem.status == "draft", models.PrepItem.preset_key == key).all()]
+        n_refs += len(redo)
         for src in db.query(models.PrepSource).filter(models.PrepSource.titles_sel.like('%' + key + '%')).all():
             try:
                 sel = json.loads(src.titles_sel or "{}")
@@ -726,6 +728,12 @@ def delete_preset(key: str) -> dict:
                 ser.pop("preset", None)
                 src.titles_sel = json.dumps(sel, ensure_ascii=False)
                 n_refs += 1
+    for did in redo:                         # až po úklidu presetu série a dílů – nový preset podle Nastavení a tabulky
+        r = draft_rebuild(did, preset_key="")
+        if not r.get("ok", True) and r.get("error"):
+            with _tx() as db:                # úlohu nejde sestavit (zdroj zmizel…) – aspoň bez odkazu na smazaný preset
+                db.query(models.PrepItem).filter(models.PrepItem.id == did, models.PrepItem.status == "draft").update(
+                    {models.PrepItem.preset_key: ""}, synchronize_session=False)
     if n_refs:
         prep.ENGINE.bump()
     return {"ok": True}
@@ -2056,9 +2064,9 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
     base_task = _base_task_of(row.id, prev.get("key") or "") if variant == "1080p" else None
     rm = rules_mode if rules_mode is not None else str((item_old.get("HBCluster") or {}).get("rules_mode") or "")
     try:
-        item, pk2, _, rules_on = _build_draft_item(row, data, t_no, pk, keep_name if preset_key is None else "",
-                                                   variant=variant, base_task=base_task, tinfo=tinfo,
-                                                   base_kind=_kind_of(prev), rules_mode=rm)
+        item, pk2, dflt, rules_on = _build_draft_item(row, data, t_no, pk, keep_name if preset_key is None else "",
+                                                      variant=variant, base_task=base_task, tinfo=tinfo,
+                                                      base_kind=_kind_of(prev), rules_mode=rm)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     if pk and not pk2:
@@ -2073,7 +2081,9 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
             return {"ok": False, "error": "not_found" if d2 is None else "queued"}
         d2.title, d2.preset_key, d2.payload, d2.updated_at = t_no, pk2, json.dumps(item, ensure_ascii=False), _now()
         d2.out_name = _out_name_of(item)[0]
-        if why is None and preset_key is not None and preset_key != (d.preset_key or ""):
+        if why is None and preset_key == "" and dflt:
+            why = dflt                       # bez presetu = výchozí podle Nastavení a tabulky (2.16.0-dev.31, VZ-05)
+        elif why is None and preset_key is not None and preset_key != (d.preset_key or ""):
             why = {"key": pk2, "reason": "chosen", "verify": False}      # preset vybraný v editoru
         d2.notes = json.dumps(draft_notes(item, pk2, meta, why, rules_on, variant, prev, manual=False, reviewed=reviewed,
                                           tinfo=_tinfo_keep(tinfo)), ensure_ascii=False)
@@ -2303,14 +2313,27 @@ def draft_delete(draft_id: int) -> dict:
       (dřív ji předvyplnění hned vrátilo – P6);
     - verze 1080p → zmizí;
     - hlavní úloha zdroje → za chvíli nová s výchozími hodnotami (= Vrátit výchozí, jako dosud)."""
-    sid, variant, key = None, "", ""
+    sid, variant, key, other = None, "", "", False
     with _tx() as db:
         d = db.query(models.PrepItem).filter(models.PrepItem.id == int(draft_id)).first()
         if d is not None and d.status == "draft":
             nt = _notes(d)
             sid, variant, key = d.source_id, (nt.get("variant") or "main"), str(nt.get("key") or "")
-            if variant not in ("cut", "extra", "episode") or not key:
+            if variant in ("cut", "extra", "episode") and key:
+                # 2.16.0-dev.31 (VZ-02): další úloha téhož titulu (Převést znovu, varianta z editoru) – titul má i jinou
+                # rozpracovanou, odeslanou nebo převedenou úlohu, odebere se jen tahle (dřív se titul odškrtl a díl
+                # zmizel z počtu dílů, i když se převádí)
+                sib = [x for x in db.query(models.PrepItem).filter(models.PrepItem.source_id == d.source_id, models.PrepItem.id != d.id).all()
+                       if _notes(x).get("key") == key and (_notes(x).get("variant") or "main") != "1080p"]
+                ids = [int(x.job_id) for x in sib if x.status == "queued" and x.job_id]
+                alive = {int(i) for i, st in db.query(models.Job.id, models.Job.status).filter(models.Job.id.in_(ids)).all()
+                         if st not in ("CANCELLED", "DELETED")} if ids else set()
+                other = any(x.status == "draft" or (x.status == "queued" and x.job_id and int(x.job_id) in alive) for x in sib)
+            if variant not in ("cut", "extra", "episode") or not key or other:
                 db.delete(d)
+    if other:
+        prep.ENGINE.bump()
+        return {"ok": True, "removed": "draft"}
     if sid is not None and variant in ("cut", "extra", "episode"):
         if key:
             r = titles_set(sid, key, on=False, confirm=True)
@@ -4350,8 +4373,10 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
     sids = [int(i) for i in (source_ids or []) if str(i).isdigit()][:2000]
     res = {"ok": True, "done": 0, "skipped": []}
     if action == "queue":
+        # value "warn" (2.16.0-dev.31) = druhé kliknutí po varování (výsledek už v Outputs, stejný název ve frontě) – jako
+        # „Odeslat i tak“ v editoru; zahrnuje i „force“ (uživatel řádek viděl a potvrdil)
         return _bulk_queue([int(i) for i in (draft_ids or []) if str(i).isdigit()][:2000], res,
-                           force_review=str(value or "") == "force")
+                           force_review=str(value or "") in ("force", "warn"), force_warn=str(value or "") == "warn")
     if action == "add1080":
         for sid in sids:
             r = add_1080p_version(sid)
@@ -4497,11 +4522,13 @@ def _rename_by_template(d) -> bool:
     return bool(r.get("ok"))
 
 
-def _bulk_queue(draft_ids, res, force_review: bool = False) -> dict:
+def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = False) -> dict:
     """Do fronty (N úloh): jen úlohy ve stavu Připraveno, v pořadí z tabulky. Úloha s varováním (stejný název…) nebo
     chybou se přeskočí – vyřešit ji jde v editoru. force_review (2.16.0-dev.15, R13 – „Přesto do fronty“): úlohy
     Zkontrolovat s mírnými důvody (chybí jazyk, ověřit preset, prokládání…) se označí jako zkontrolované a odešlou se;
-    vážné důvody (bez presetu, víc verzí filmu…) ne."""
+    vážné důvody (bez presetu, víc verzí filmu…) ne. force_warn (2.16.0-dev.31): varování (stejný název v Outputs
+    nebo ve frontě…) projdou – druhé kliknutí v řádku; chyby nikdy. Přeskočená úloha jen s varováním má warn: True,
+    web podle toho nabídne druhé kliknutí."""
     idx = prep.job_source_index()
     db = SessionLocal()
     try:
@@ -4539,14 +4566,15 @@ def _bulk_queue(draft_ids, res, force_review: bool = False) -> dict:
         if dv["k"] != "ready":
             res["skipped"].append({"draft": did, "why": "review", "reasons": dv["reasons"]})
             continue
-        r = draft_queue(did, force=False, log=False)
+        r = draft_queue(did, force=force_warn, log=False)
         if r.get("ok"):
             res["done"] += 1
             res["jobs"].append(r["job_id"])
             logged.append((r["job_id"], r.get("name") or row.name))
         else:
-            res["skipped"].append({"draft": did, "why": r.get("error"),
-                                   "checks": [c.get("code") for c in r.get("checks") or []]})
+            chs = [c for c in r.get("checks") or [] if c.get("level") in ("warn", "error")]
+            res["skipped"].append({"draft": did, "why": r.get("error"), "checks": [c.get("code") for c in chs],
+                                   "warn": bool(chs) and all(c.get("level") == "warn" for c in chs)})
     mc.log_user_job_action("prep_log_queued_n", logged)     # jeden řádek za celé Do fronty (P32)
     return res
 
@@ -4674,7 +4702,9 @@ def forget_orphans():
 # ==============================================================================
 # Úprava čekající úlohy (Fronta → Upravit)
 # ==============================================================================
-EDITABLE_JOB_STATUSES = ("WAITING", "PAUSED")
+# 2.16.0-dev.31: i zastavená a chybná úloha – kdo převod zastaví, často ho chce právě upravit (Velká zkouška 18. 12.).
+# Uložení stav nemění: zastavená zůstane zastavená, dokud uživatel nedá Znovu do fronty.
+EDITABLE_JOB_STATUSES = ("WAITING", "PAUSED", "CANCELLED", "ERROR")
 # Dokončené → Upravit jako novou (2.16.0-dev.7): editor nad kopií hotové / chybové / zrušené úlohy; původní úloha
 # se nemění (nezamyká se), „Do fronty“ přidá novou úlohu s novým číslem
 COPY_JOB_STATUSES = ("COMPLETED", "ERROR", "CANCELLED")

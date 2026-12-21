@@ -5684,6 +5684,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     .filter(models.Job.status == "WAITING_DISK")
                     .all()
                 )
+                # hotové filmy odhlášených workerů čekají na svůj worker, ne na disk – tlačítko na ně nesahá (2.16.0-dev.31)
+                held_jobs = [j for j in held_jobs if not (j.worker_name and mc.worker_left_info(j.worker_name))]
                 released_ids, lost_ids = mc.release_or_fail_held_disk_jobs(db, held_jobs)
                 action_extra = {"released_count": len(released_ids), "lost_count": len(lost_ids), "lost_ids": lost_ids}
             elif act == "stop_all_active":

@@ -223,6 +223,13 @@ Core UI Architecture:
     .hb-aud-src > div { flex-wrap: wrap; }
     .hb-aud-src select { flex: 1 1 13em; }
     .hb-tbl[data-ed-aud-tbl] .hb-col-act { background: #090d16; }
+    /* 2.16.0-dev.31 (VZ-01): v Přípravě v užším okně tlačítka vpravo leží přes sloupec Stav – buňka má podklad karty a stejný
+       nádech jako řádek (vybraný, série, úloha, najetí myší), aby text pod tlačítky neprosvítal */
+    .hb-tbl[data-prep-table] > tbody > tr > td.hb-col-act, .hb-tbl[data-prep-table] > thead > tr > th.hb-col-act { background-color: #0f172a; }
+    .hb-tbl[data-prep-table] > tbody > tr.bg-sky-950\/30 > td.hb-col-act { background-image: linear-gradient(rgba(8, 47, 73, 0.3), rgba(8, 47, 73, 0.3)); }
+    .hb-tbl[data-prep-table] > tbody > tr.bg-teal-950\/20 > td.hb-col-act { background-image: linear-gradient(rgba(4, 47, 46, 0.2), rgba(4, 47, 46, 0.2)); }
+    .hb-tbl[data-prep-table] > tbody > tr.bg-slate-950\/30 > td.hb-col-act { background-image: linear-gradient(rgba(2, 6, 23, 0.3), rgba(2, 6, 23, 0.3)); }
+    .hb-tbl[data-prep-table] > tbody > tr.hover\:bg-slate-800\/40:hover > td.hb-col-act { background-image: linear-gradient(rgba(30, 41, 59, 0.4), rgba(30, 41, 59, 0.4)); }
     /* Strom úloh zdroje (2.16.0-dev.13, bod 8.45): úlohy filmu a díly seriálu odsazené pod zdrojem a spojené čarou jako
        v prohlížeči souborů. Šipka rozbalení (.hb-tree-caret, 20 px) stojí ve sloupci Film vlevo; řádky bez šipky mají stejné
        místo prázdné (.hb-tree-slot), takže názvy jsou pod sebou. Čára vede ze středu šipky (12 px buňka + 10 px) dolů
@@ -400,6 +407,7 @@ Core UI Architecture:
     .hb-btn-sq.hb-sq-warn { border-color: rgba(217, 119, 6, 0.6); color: #fbbf24; }
     .hb-btn-sq.hb-sq-warn:hover:not(:disabled) { background: rgba(120, 53, 15, 0.4); border-color: #f59e0b; }
     .hb-btn-sq.is-armed, .hb-btn-sq.is-armed:hover:not(:disabled) { background: #be123c; border-color: #fb7185; color: #ffffff; }
+    .hb-btn-sq.is-armed-warn, .hb-btn-sq.is-armed-warn:hover:not(:disabled) { background: #d97706; border-color: #fbbf24; color: #ffffff; }
     /* Tlačítko úlohy s otázkou / textem přímo v sobě („Zastavit?“, „Smazat?“, „Pokračovat“) – stejně vysoké jako ikony vedle */
     .hb-btn-armed { display: inline-flex; align-items: center; justify-content: center; gap: 0.35rem; flex-shrink: 0; height: 2rem; padding: 0 0.75rem; border-radius: 0.5rem;
                     border: 1px solid #fb7185; background: #be123c; color: #ffffff; font-size: 0.8125rem; font-weight: 700; white-space: nowrap; cursor: pointer; }
@@ -467,6 +475,9 @@ Core UI Architecture:
     .ico-box { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
     .ico-box > svg { display: block; }
     .hb-field { background: #090d16; border: 1px solid #334155; border-radius: 0.5rem; padding: 0.375rem 0.65rem; font-size: 0.75rem; color: #f8fafc; outline: none; }
+    /* 2.16.0-dev.31: výběr má text vždy na jednom řádku a dlouhý končí „…“ (celý je v bublině / v nabídce). Některé prohlížeče
+       text ve výběru zalamují a druhý řádek pak přetékal pod rámeček (editor → Zvuk v užším okně, 19. 12.) */
+    select:not([multiple]):not([size]) { white-space: nowrap; text-overflow: ellipsis; }
     /* Editor úlohy (2.16.0-dev.7): písmo podle velikosti obrazovky – 12 px v malém okně, ~14 px na Full HD, nejvýš 15,5 px.
        Velikosti z Tailwindu se uvnitř editoru počítají z tohoto základu (em), aby rostlo všechno stejně.
        Dvě třídy (.hb-card.hb-ed), protože Tailwind se načítá až za těmito styly a jeho .text-xs by jinak vyhrál. */
@@ -646,7 +657,7 @@ Core UI Architecture:
 
     .hb-tip-l { color: #7dd3fc; font-weight: 700; } .hb-tip-o { color: #f1f5f9; font-weight: 700; white-space: nowrap; } .hb-tip-d { color: #94a3b8; overflow-wrap: anywhere; }
 
-    .hb-tip-d.is-warn { color: #fcd34d; } .hb-tip-ok { color: #34d399; font-weight: 700; } .hb-tip-d.is-warn + .hb-tip-ok { color: #fbbf24; } .hb-tip-n { color: #94a3b8; margin-top: 2px; }
+    .hb-tip-d.is-warn { color: #fcd34d; } .hb-tip-ok { color: #34d399; font-weight: 700; } .hb-tip-d.is-warn + .hb-tip-ok { color: #fbbf24; } .hb-tip-n { color: #94a3b8; margin-top: 2px; white-space: pre-line; }
 
     @media (prefers-reduced-motion: reduce) { #hb-tip { transition: none; } }
 
@@ -704,8 +715,8 @@ Core UI Architecture:
     html:not(.hb-pop-on) .hb-btn-sq .hb-btn-expand, html:not(.hb-pop-on) .hb-btn-stop .hb-btn-expand, html:not(.hb-pop-on) .hb-btn-armed .hb-btn-expand, html:not(.hb-pop-on) .hb-pop-only { display: none; }
     /* dotyk, první klik dvojího potvrzení (2.16.0-dev.18, P19): text přímo v tlačítku, které se rozšíří – dřív jen zčervenalo
        (a u úloh byl text dvakrát: „Zastavit?Opravdu zastavit?“) */
-    html:not(.hb-pop-on) .hb-btn-sq.is-armed { width: auto; max-width: calc(100vw - 2.5rem); padding: 0 0.75rem; gap: 0.45rem; }
-    html:not(.hb-pop-on) .hb-btn-sq.is-armed > .hb-btn-expand.is-active { display: block; max-width: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; opacity: 1; margin: 0; font-size: 0.8125rem; font-weight: 700; }
+    html:not(.hb-pop-on) .hb-btn-sq.is-armed, html:not(.hb-pop-on) .hb-btn-sq.is-armed-warn { width: auto; max-width: calc(100vw - 2.5rem); padding: 0 0.75rem; gap: 0.45rem; }
+    html:not(.hb-pop-on) .hb-btn-sq.is-armed > .hb-btn-expand.is-active, html:not(.hb-pop-on) .hb-btn-sq.is-armed-warn > .hb-btn-expand.is-active { display: block; max-width: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; opacity: 1; margin: 0; font-size: 0.8125rem; font-weight: 700; }
     /* fokus z klávesnice (Tab, po zavření okna klávesou Esc se fokus vrátí na tlačítko, které ho otevřelo): čtvercové
        tlačítko text v řadě nevysouvá – vešlo by se jen první písmeno vedle ikony („D“ u Detailu); popis má v aria-label.
        Stejně v řadách s popisky T / L – ty se ukazují jen pod myší (2.16.0-dev.7) */
@@ -1257,7 +1268,7 @@ Core UI Architecture:
           </div>
           <div v-if="activeJobs.length > 0" class="space-y-3 w-full">
           <div v-for="job in activeJobs" :key="'act-' + job.id" :data-act-job="job.id"
-               :class="[(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'border-l-amber-400 border-amber-500/90 to-amber-950/50 ring-1 ring-amber-500/40' : 'border-l-sky-500 border-slate-700 to-indigo-950/50', flashJob === job.id ? 'hb-flash' : '']"
+               :class="[jobHeldWarn(job) ? 'border-l-amber-400 border-amber-500/90 to-amber-950/50 ring-1 ring-amber-500/40' : (job.held_for_worker ? 'border-l-indigo-400 border-slate-700 to-indigo-950/50' : 'border-l-sky-500 border-slate-700 to-indigo-950/50'), flashJob === job.id ? 'hb-flash' : '']"
                class="w-full p-3.5 bg-gradient-to-r from-slate-900 via-slate-900 border-l-4 border rounded-xl flex flex-col gap-3 shadow-md transition-all">
             <div class="flex flex-col xl:flex-row xl:items-center gap-3 w-full">
               <div class="flex flex-col sm:flex-row sm:items-center gap-3 flex-1 min-w-0">
@@ -1267,13 +1278,13 @@ Core UI Architecture:
                     <span v-if="searchQuery.trim()" class="hb-chip hb-chip-sky font-mono">{{ t('search_badge_queue') }}</span>
                     <span v-if="job.attempt_count > 0" :title="retryTooltip(job)" class="hb-chip hb-chip-rose ml-auto cursor-help">{{ job.attempt_count }}/3</span>
                   </div>
-                  <button v-if="jobHoldTip(job)" type="button" :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400 text-slate-950 font-black hb-sync-pulse' : statusBadgeClass(job.status)" class="text-xs py-0.5 px-2.5 rounded tracking-wide cursor-help flex items-center justify-center gap-1.5" data-hb-tip-rich :hb-tip.camel.prop="() => jobHoldTip(job)" @click.stop data-job-hold>
-                    {{ isJobFrozenOrDiskPaused(job) ? t('frozen_lbl') : statusLabel(job.status) }}<span class="ico-box" v-html="ico('info', 'w-3.5 h-3.5')"></span>
+                  <button v-if="jobHoldTip(job)" type="button" :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400 text-slate-950 font-black hb-sync-pulse' : statusBadgeClass(job.status, job)" class="text-xs py-0.5 px-2.5 rounded tracking-wide cursor-help flex items-center justify-center gap-1.5" data-hb-tip-rich :hb-tip.camel.prop="() => jobHoldTip(job)" @click.stop data-job-hold>
+                    {{ isJobFrozenOrDiskPaused(job) ? t('frozen_lbl') : statusLabel(job.status, job) }}<span class="ico-box" v-html="ico('info', 'w-3.5 h-3.5')"></span>
                   </button>
-                  <div v-else :class="statusBadgeClass(job.status)" class="text-xs text-center py-0.5 px-2.5 rounded tracking-wide">{{ statusLabel(job.status) }}</div>
+                  <div v-else :class="statusBadgeClass(job.status, job)" class="text-xs text-center py-0.5 px-2.5 rounded tracking-wide">{{ statusLabel(job.status, job) }}</div>
                   <div v-if="job.worker_name" :title="job.worker_name + (job.worker_version ? ' · v' + job.worker_version : '')" class="flex items-center justify-between gap-1.5 bg-indigo-950/90 border border-indigo-800 rounded px-2 py-0.5 whitespace-nowrap overflow-hidden min-w-0">
                     <div class="flex items-center gap-1.5 min-w-0">
-                      <span class="w-2 h-2 rounded-full shrink-0" :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'bg-amber-400 animate-ping' : 'bg-sky-400 hb-sync-pulse'"></span>
+                      <span class="w-2 h-2 rounded-full shrink-0" :class="jobHeldWarn(job) ? 'bg-amber-400 animate-ping' : (job.held_for_worker ? 'bg-indigo-400' : 'bg-sky-400 hb-sync-pulse')"></span>
                       <span class="text-xs font-bold text-indigo-100 truncate">{{ job.worker_name }}</span>
                     </div>
                     <span v-if="job.worker_version" class="text-[10px] font-mono text-indigo-300 truncate min-w-0">v{{ job.worker_version }}</span>
@@ -1292,9 +1303,9 @@ Core UI Architecture:
                     <span v-if="job.out_size_bytes > 0" class="hb-chip hb-chip-amber font-mono">Out: {{ formatBytes(job.out_size_bytes) }}</span>
                     <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="hb-chip hb-chip-sky font-mono inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
                     <span v-else class="hb-chip hb-chip-amber font-mono inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
-                    <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><span v-if="ew" :title="ew.tip" :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ ew.text }}</span></template>
-                    <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="hb-chip hb-chip-rose cursor-help">{{ t('q_4k_nobody') }}</span>
-                    <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
+                    <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><button v-if="ew" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: ew.text, rows: [], note: ew.tip })" :aria-label="ew.text + ': ' + ew.tip" @click.stop :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help" data-job-encwait>{{ ew.text }}</button></template>
+                    <button v-if="job4kNobody(job)" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: t('q_4k_nobody'), rows: [], note: t('q_4k_nobody_tip') })" :aria-label="t('q_4k_nobody') + ': ' + t('q_4k_nobody_tip')" @click.stop class="hb-chip hb-chip-rose cursor-help">{{ t('q_4k_nobody') }}</button>
+                    <button v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: t('dup_badge'), rows: [], note: dupTip(job) })" :aria-label="t('dup_badge') + ': ' + dupTip(job)" @click.stop class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0" data-job-dup><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></button>
                   </div>
                   <hb-job-tech :job="job"></hb-job-tech>
                 </div>
@@ -1304,11 +1315,11 @@ Core UI Architecture:
                 <div class="w-full sm:w-auto flex-1 min-w-0 flex flex-col gap-1.5">
                   <div class="flex items-end justify-between gap-1.5 flex-wrap">
                     <div class="flex items-center gap-1.5 min-w-0">
-                      <span class="font-mono font-bold text-sm sm:text-base" :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'text-amber-400 hb-sync-pulse' : (jobStep(job) && !jobStep(job).last ? 'text-sky-300' : 'text-emerald-400')">{{ jobProg(job).toFixed(1) }}%</span>
+                      <span class="font-mono font-bold text-sm sm:text-base" :class="jobHeldWarn(job) ? 'text-amber-400 hb-sync-pulse' : (jobStep(job) && !jobStep(job).last ? 'text-sky-300' : 'text-emerald-400')">{{ jobProg(job).toFixed(1) }}%</span>
                       <template v-for="st in [jobStep(job)]" :key="'st'"><span v-if="st" data-hb-step :title="st.tip" :class="st.last ? 'bg-emerald-950 border-emerald-700 text-emerald-200' : 'bg-sky-950 border-sky-700 text-sky-200'" class="border text-[11px] font-bold px-2 py-0.5 rounded cursor-help whitespace-nowrap">{{ st.text }}</span></template>
                     </div>
                     <div class="flex items-center gap-1.5 flex-wrap justify-end text-xs">
-                      <button v-if="job.status === 'WAITING_DISK'" @click="jobAction(job.id, 'release_disk')" class="hb-btn hb-btn-warn hb-btn-s">
+                      <button v-if="job.status === 'WAITING_DISK' && !job.held_for_worker" @click="jobAction(job.id, 'release_disk')" class="hb-btn hb-btn-warn hb-btn-s">
                         <span class="ico-box" v-html="ico('upload', 'w-4 h-4')"></span>
                         <span>{{ t('upload_now_btn') }}</span>
                       </button>
@@ -1329,7 +1340,7 @@ Core UI Architecture:
                   </div>
                   <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
                     <div :style="{ width: jobProg(job) + '%' }"
-                         :class="(job.status === 'WAITING_DISK' || isJobFrozenOrDiskPaused(job)) ? 'bg-amber-400 hb-sync-pulse' : job.status === 'COPYING' ? 'bg-cyan-500' : job.status === 'STAGING' ? 'bg-purple-500' : job.status === 'PREMUX' ? 'bg-teal-500' : (jobStep(job) && !jobStep(job).last ? 'bg-sky-500' : 'bg-emerald-500')"
+                         :class="jobHeldWarn(job) ? 'bg-amber-400 hb-sync-pulse' : job.held_for_worker ? 'bg-indigo-400' : job.status === 'COPYING' ? 'bg-cyan-500' : job.status === 'STAGING' ? 'bg-purple-500' : job.status === 'PREMUX' ? 'bg-teal-500' : (jobStep(job) && !jobStep(job).last ? 'bg-sky-500' : 'bg-emerald-500')"
                          class="h-full transition-all duration-500 ease-linear rounded-full"></div>
                   </div>
                 </div>
@@ -1400,7 +1411,7 @@ Core UI Architecture:
                       <span v-if="job.status === 'WAITING' || job.status === 'PAUSED'" class="hb-chip hb-chip-sky font-mono">#{{ job.priority }}</span>
                       <span v-if="job.attempt_count > 0" :title="retryTooltip(job)" class="hb-chip hb-chip-rose cursor-help">{{ job.attempt_count }}/3</span>
                     </div>
-                    <div :class="statusBadgeClass(job.status)" class="text-xs text-center py-0.5 px-2 rounded tracking-wide">{{ statusLabel(job.status) }}</div>
+                    <div :class="statusBadgeClass(job.status, job)" class="text-xs text-center py-0.5 px-2 rounded tracking-wide">{{ statusLabel(job.status, job) }}</div>
                     <div v-if="job.worker_name" :title="job.worker_name + (job.worker_version ? ' · v' + job.worker_version : '')" class="text-[11px] font-mono text-cyan-300 bg-slate-950 border border-slate-800 rounded px-2 py-0.5 flex items-center justify-between gap-1.5 whitespace-nowrap overflow-hidden min-w-0"><span class="truncate min-w-0">{{ job.worker_name }}</span><span v-if="job.worker_version" class="text-slate-400 truncate min-w-0">v{{ job.worker_version }}</span></div>
                   </div>
 
@@ -1419,10 +1430,10 @@ Core UI Architecture:
                       <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="hb-chip hb-chip-sky font-mono inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
                       <span v-else class="hb-chip hb-chip-amber font-mono inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
                       <span v-if="jobEtaInfo(job)" :title="jobEtaTip(job)" :class="jobEtaCls(job)" class="hb-chip hb-chip-slate font-mono cursor-help" data-job-eta><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>≈ {{ formatSecondsHM(jobEtaInfo(job).sec) }}</span>
-                      <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><span v-if="ew" :title="ew.tip" :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help">{{ ew.text }}</span></template>
+                      <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><button v-if="ew" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: ew.text, rows: [], note: ew.tip })" :aria-label="ew.text + ': ' + ew.tip" @click.stop :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help" data-job-encwait>{{ ew.text }}</button></template>
                       <hb-note v-if="job.status === 'WAITING' && (job.check_failed_on || []).length" :n="{ t: t('q_check_failed_on'), ico: 'alert', tone: 'amber', tip: t('q_check_failed_on_tip', job.check_failed_on.join(', ')) }" data-job-checkfail></hb-note>
-                      <span v-if="job4kNobody(job)" :title="t('q_4k_nobody_tip')" class="hb-chip hb-chip-rose cursor-help">{{ t('q_4k_nobody') }}</span>
-                      <span v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" :title="dupTip(job)" class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></span>
+                      <button v-if="job4kNobody(job)" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: t('q_4k_nobody'), rows: [], note: t('q_4k_nobody_tip') })" :aria-label="t('q_4k_nobody') + ': ' + t('q_4k_nobody_tip')" @click.stop class="hb-chip hb-chip-rose cursor-help">{{ t('q_4k_nobody') }}</button>
+                      <button v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: t('dup_badge'), rows: [], note: dupTip(job) })" :aria-label="t('dup_badge') + ': ' + dupTip(job)" @click.stop class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0" data-job-dup><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></button>
                       <hb-note :n="jobErrNote(job)" data-job-err></hb-note>
                     </div>
                     <hb-job-tech :job="job" :undo="true"></hb-job-tech>
@@ -1433,7 +1444,7 @@ Core UI Architecture:
               <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 xl:ml-auto pt-2 xl:pt-0 border-t border-slate-800/60 xl:border-t-0">
                 <button @click="inspectJob(job.id)" class="group hb-btn-sq text-sky-400 hover:text-sky-300" :aria-label="t('act_detail')"><span class="ico-box" v-html="ico('info', 'w-5 h-5')"></span><span class="hb-btn-expand">{{ t('act_detail') }}</span></button>
                 <button v-for="mv in cardMoveButtons" :key="mv.act" type="button" @click="jobAction(job.id, mv.act)" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-slate-200 hover:text-white" :aria-label="t(mv.tipKey)"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t(mv.tipKey) }}</span></button>
-                <button v-if="(job.status === 'WAITING' || job.status === 'PAUSED')" type="button" @click="edOpenJob(job)" :disabled="busyJobs[job.id]"
+                <button v-if="['WAITING', 'PAUSED', 'CANCELLED', 'ERROR'].includes(job.status)" type="button" @click="edOpenJob(job)" :disabled="busyJobs[job.id]"
                         :class="edJobForce === job.id ? 'hb-btn-armed is-warn hb-sync-pulse' : 'hb-btn-sq text-sky-300 hover:text-sky-200'" class="group" :aria-label="t('act_edit')" data-job-edit>
                   <span v-if="edJobForce === job.id">{{ t('act_edit_force') }}</span><span v-else class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span>
                   <span :class="edJobForce === job.id ? 'is-active' : ''" class="hb-btn-expand">{{ edJobForce === job.id ? t('act_edit_force_tip') : t('act_edit') }}</span>
@@ -1550,9 +1561,10 @@ Core UI Architecture:
                           <span class="text-slate-500">•</span>
                           <span class="text-slate-300 whitespace-nowrap">{{ formatDateTime(h.completed_at) }}</span>
                         </div>
-                        <div class="flex items-center gap-1.5">
-                          <span class="font-bold text-cyan-300 truncate max-w-[160px]" :title="h.worker_name">{{ h.worker_name || '?' }}</span>
-                          <button v-if="extractJobWorkerVersion(h)" @click="filterVersion = extractJobWorkerVersion(h); resetFilterPages()" class="hb-chip hb-chip-indigo cursor-pointer hover:brightness-125 font-mono">v{{ extractJobWorkerVersion(h) }}</button>
+                        <!-- 2.16.0-dev.31 (VZ-03): dlouhý název workeru s verzí přetékal do sloupce Film – verze se zalomí pod něj -->
+                        <div class="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full" data-hist-worker>
+                          <span class="font-bold text-cyan-300 truncate min-w-0 max-w-full" :title="h.worker_name">{{ h.worker_name || '?' }}</span>
+                          <button v-if="extractJobWorkerVersion(h)" @click="filterVersion = extractJobWorkerVersion(h); resetFilterPages()" class="hb-chip hb-chip-indigo cursor-pointer hover:brightness-125 font-mono shrink-0">v{{ extractJobWorkerVersion(h) }}</button>
                         </div>
                       </div>
 
@@ -1945,10 +1957,13 @@ Core UI Architecture:
                     </td>
                     <td class="hb-col-act" @click.stop>
                       <div data-hb-pop="end" class="inline-flex items-center justify-end gap-1.5">
-                        <button v-if="prepRowQueue(row).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri" data-prep-queue>
+                        <!-- druhé kliknutí po varování (2.16.0-dev.31): v tabulce jen oranžová ikona s popiskem „Odeslat i tak“ –
+                             tlačítko s textem se do sloupce akcí nevešlo -->
+                        <button v-if="prepRowQueue(row).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)"
+                          :class="prepQueueArmed(prepRowQueue(row)) ? 'is-armed-warn hb-sync-pulse' : 'hb-sq-pri'" class="group hb-btn-sq" data-prep-queue>
                           <span class="ico-box" v-html="ico('queue-add')"></span>
-                          <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ prepRowQueue(row).length }}</span>
-                          <span class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
+                          <span v-if="(row.jobs || []).length > 1 && !prepQueueArmed(prepRowQueue(row))" class="hb-sq-badge">{{ prepRowQueue(row).length }}</span>
+                          <span :class="prepQueueArmed(prepRowQueue(row)) ? 'is-active' : ''" class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
                         </button>
                         <button v-if="['ready', 'review'].includes(prepState(row).k) && prepOne(row) && prepOne(row).kind === 'draft'" type="button" @click="edOpenDraft(row, { draft: prepOne(row).draft })" :aria-label="t('prep_act_edit')"
                                 :class="prepState(row).k === 'review' ? 'hb-sq-warn' : ''" class="group hb-btn-sq" data-prep-job>
@@ -2129,9 +2144,10 @@ Core UI Architecture:
               <div v-if="prepLive(row)" class="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-800"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: prepLivePct(row) + '%' }"></div></div>
               <div v-for="ln in prepStateLines(row)" :key="'ml' + ln.k" :class="ln.cls" class="text-[11px] break-words hb-clamp2" :title="ln.text">{{ ln.text }}</div>
               <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-2 pt-1" @click.stop data-prep-card-acts>
-                <button v-if="prepRowQueue(row).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)" class="group hb-btn-sq hb-sq-pri" data-prep-card-queue>
-                  <span class="ico-box" v-html="ico('queue-add')"></span>
-                  <span v-if="(row.jobs || []).length > 1" class="hb-sq-badge">{{ prepRowQueue(row).length }}</span>
+                <button v-if="prepRowQueue(row).length" type="button" @click="prepQueueRow(row)" :disabled="Boolean(prepBulkBusy)" :aria-label="prepQueueRowLabel(row)"
+                          :class="prepQueueArmed(prepRowQueue(row)) ? 'hb-btn-armed is-warn hb-sync-pulse' : 'hb-btn-sq hb-sq-pri'" class="group" data-prep-card-queue>
+                  <span v-if="prepQueueArmed(prepRowQueue(row))">{{ t('ed_queue_anyway') }}</span><span v-else class="ico-box" v-html="ico('queue-add')"></span>
+                  <span v-if="(row.jobs || []).length > 1 && !prepQueueArmed(prepRowQueue(row))" class="hb-sq-badge">{{ prepRowQueue(row).length }}</span>
                   <span class="hb-btn-expand">{{ prepQueueRowLabel(row) }}</span>
                 </button>
                 <button v-if="['ready', 'review'].includes(prepState(row).k) && (row.jobs || []).length" type="button" @click="prepCardEdit(row)" :aria-label="prepEditLabel(row)"
@@ -2315,7 +2331,7 @@ Core UI Architecture:
                   <div :style="{ width: jobProg(job) + '%' }" :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400' : (jobStep(job) && !jobStep(job).last ? 'bg-sky-500' : 'bg-emerald-500')" class="h-full transition-all duration-500 ease-linear"></div>
                 </div>
                 <div class="flex items-center gap-2 text-[11px] font-mono text-slate-400 flex-wrap">
-                  <span :class="statusBadgeClass(job.status)" class="px-1.5 rounded">{{ statusLabel(job.status) }}</span>
+                  <span :class="statusBadgeClass(job.status, job)" class="px-1.5 rounded">{{ statusLabel(job.status, job) }}</span>
                   <span v-if="jobEncDevice(job)" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="border px-1.5 rounded inline-flex items-center gap-1 font-sans font-bold cursor-help"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span>{{ encDevLabel(jobEncDevice(job)) }}<span v-if="jobEncShort(job)" class="font-normal text-slate-400">· {{ jobEncShort(job) }}</span></span>
                   <template v-for="st in [jobStep(job)]" :key="'mst'"><span v-if="st" data-hb-step :title="st.tip" :class="st.last ? 'border-emerald-700 text-emerald-200' : 'border-sky-700 text-sky-200'" class="border px-1.5 rounded font-sans font-bold cursor-help">{{ st.text }}</span></template>
                   <span v-if="job.fps_current > 0">{{ job.fps_current.toFixed(1) }} fps</span>
@@ -2613,7 +2629,7 @@ Core UI Architecture:
               <span v-else-if="w.active_jobs_count > 0" class="hb-chip hb-chip-emerald font-mono">{{ t('wrk_active_badge') }}: {{ w.active_jobs_count }}×</span>
               <span :title="t('wrk_cpu_slots_badge_tip', w.used_slots ?? 0, w.max_slots)" :class="(w.used_slots ?? 0) > 0 ? 'hb-chip-emerald' : 'hb-chip-slate'" class="hb-chip font-mono cursor-help"><span class="ico-box" v-html="ico('cpu', 'w-4 h-4')"></span>{{ w.used_slots ?? 0 }}/{{ w.max_slots }}</span>
               <span v-if="workerHasGpu(w)" :title="gpuUsedTip(w)" :class="gpuUsedTotal(w) > 0 ? 'hb-chip-emerald' : 'hb-chip-slate'" class="hb-chip font-mono cursor-help"><span class="ico-box" v-html="ico('gpu', 'w-4 h-4')"></span>{{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }}</span>
-              <span v-if="w.held_disk_jobs_count > 0" class="hb-chip hb-chip-amber font-mono hb-sync-pulse">{{ t('wrk_held_disk_badge') }}: {{ w.held_disk_jobs_count }}×</span>
+              <span v-if="w.held_disk_jobs_count > 0" :title="workerLeft(w) ? t('st_reason_held_left', w.held_disk_jobs_count) : null" :class="workerLeft(w) ? 'hb-chip-indigo cursor-help' : 'hb-chip-amber hb-sync-pulse'" class="hb-chip font-mono">{{ workerLeft(w) ? t('wrk_held_left_badge') : t('wrk_held_disk_badge') }}: {{ w.held_disk_jobs_count }}×</span>
               <span v-if="workerPendingBinaries(w).length > 0" class="hb-chip hb-chip-sky font-mono hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('download', 'w-3.5 h-3.5')"></span>{{ w.active_jobs_count > 0 ? t('wrk_pending_sync_badge') : 'Sync' }}: {{ workerPendingBinaries(w).join(', ') }}</span>
 
             </div>
@@ -5073,7 +5089,7 @@ Core UI Architecture:
       <template v-if="inspectModal.data">
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="bg-blue-900 text-white font-mono font-bold px-2 py-0.5 rounded">ID:{{ j.id }}</span>
-          <span :class="statusBadgeClass(j.status)" class="py-0.5 px-2 rounded">{{ statusLabel(j.status) }}</span>
+          <span :class="statusBadgeClass(j.status, j)" class="py-0.5 px-2 rounded">{{ statusLabel(j.status, j) }}</span>
           <span v-if="j.worker_name" class="hb-chip hb-chip-indigo">{{ j.worker_name }}<span v-if="extractJobWorkerVersion(j)" class="font-mono font-normal ml-1">v{{ extractJobWorkerVersion(j) }}</span></span>
           <span v-if="j.preset_name" :title="presetChipTip(j)" class="hb-chip hb-chip-violet">{{ j.preset_name }}</span>
           <span v-if="j.status === 'COMPLETED' && j.completed_at" class="text-slate-400 font-mono">{{ formatDateTime(j.completed_at) }}</span>
@@ -7601,7 +7617,7 @@ Core UI Architecture:
       <!-- navigace: Zpět + cesta jako tlačítka | hledání | na mobilu řazení (na počítači záhlaví sloupců) -->
       <div class="flex flex-col md:flex-row md:items-center gap-2">
         <div class="flex items-center gap-1.5 min-w-0 flex-1">
-          <button type="button" @click="prepBrowse(prepPicker.parent)" :disabled="prepPicker.parent === null || prepPicker.parent === undefined"
+          <button type="button" @click="prepBrowse(prepUpRel)" :disabled="prepUpRel === null"
                   :title="t('prep_picker_up')" :aria-label="t('prep_picker_up')"
                   class="hb-btn hb-btn-sec hb-btn-s shrink-0" data-prep-up>
             <span class="ico-box" v-html="ico('arrow-up', 'w-4 h-4')"></span><span class="hidden sm:inline">{{ t('prep_picker_up_short') }}</span>
@@ -7648,7 +7664,15 @@ Core UI Architecture:
         <label v-if="prepPickFound.length" class="md:hidden flex items-center gap-2 px-2.5 py-2 border-b border-slate-800 text-[11px] font-bold text-slate-300 sticky top-0 bg-slate-950 z-10">
           <input type="checkbox" :checked="prepPickAllOn" @change="prepPickToggleAll($event.target.checked)" class="accent-sky-500 cursor-pointer" data-prep-pick-all-m> {{ t('prep_picker_sel_all') }}
         </label>
-        <div v-if="prepPicker.loading && !prepPicker.dirs.length && !prepPicker.files.length" class="text-slate-500 italic py-6 text-center">{{ t('prep_loading') }}</div>
+        <!-- načítání složky (2.16.0-dev.31): kolečko a sekundy; od 5 s vysvětlení, že jde přejít jinam -->
+        <div v-if="prepPicker.loading" class="flex items-start gap-2 px-3 py-3 border-b border-slate-800 text-sky-200 text-xs bg-slate-950" data-prep-pick-loading>
+          <span class="ico-box animate-spin text-sky-300 shrink-0" v-html="ico('refresh', 'w-4 h-4')"></span>
+          <span class="min-w-0">
+            <span class="font-bold">{{ t('prep_picker_loading', prepCrumbs[prepCrumbs.length - 1].name) }}</span>
+            <span v-if="prepPicker.elapsed >= 2" class="font-mono text-slate-400"> · {{ prepPicker.elapsed }} s</span>
+            <span v-if="prepPicker.elapsed >= 5" class="block text-slate-400 mt-0.5">{{ t('prep_picker_loading_slow') }}</span>
+          </span>
+        </div>
         <div v-for="r in prepPickerRows" :key="'pk' + r.src.rel" :data-prep-dir="r.isDir ? r.src.rel : null" :data-prep-file="r.isDir ? null : r.src.rel"
              @click="prepPickRowClick(r, $event)" @dblclick="r.isDir && !r.src.kind && r.kindRow !== 'sample' && prepBrowse(r.src.rel)"
              :class="[r.kindRow === 'sample' ? 'opacity-45 cursor-default' : 'cursor-pointer hover:bg-slate-800/70', prepPicker.sel.includes(r.src.rel) ? 'bg-sky-950/50' : '']"
@@ -7693,7 +7717,12 @@ Core UI Architecture:
         <span>{{ t('prep_picker_click_hint') }}</span>
         <span v-if="prepPicker.hidden || prepPicker.truncated">{{ t('prep_picker_hidden', prepPicker.hidden) }}</span>
       </div>
-      <div v-if="prepPicker.error" class="text-rose-300 font-bold">{{ prepPicker.error }}</div>
+      <div v-if="prepPicker.error" class="flex flex-wrap items-center gap-2 text-rose-300 font-bold" data-prep-pick-error>
+        <span>{{ prepPicker.error }}</span>
+        <button v-if="prepPicker.retry !== null" type="button" @click="prepBrowse(prepPicker.retry)" class="hb-btn hb-btn-sec hb-btn-s" data-prep-pick-retry>
+          <span class="ico-box" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('frames_retry') }}
+        </button>
+      </div>
 
       <!-- vybrané (i z jiných složek) -->
       <div v-if="prepPicker.sel.length" class="flex flex-wrap items-center gap-1.5 bg-sky-950/30 border border-sky-800/60 rounded-lg px-2.5 py-1.5 shrink-0 max-h-[4.75rem] overflow-y-auto" data-prep-tray>
@@ -7733,7 +7762,8 @@ Core UI Architecture:
         <!-- stav práce -->
         <div class="flex flex-wrap items-center gap-2" data-prep-detail-state>
           <hb-go-chip :st="prepState(prepDetail.src)"></hb-go-chip>
-          <span v-for="ln in prepStateLines(prepDetail.src)" :key="'dl' + ln.k" :class="ln.cls">{{ ln.text }}</span>
+          <!-- chyba načtení je hned pod tím v rámečku – tady ne podruhé (2.16.0-dev.31) -->
+          <span v-for="ln in prepStateLines(prepDetail.src).filter(l => l.k !== 'err')" :key="'dl' + ln.k" :class="ln.cls">{{ ln.text }}</span>
           <button v-for="jid in ((prepDetail.src.state || {}).queued_ids || [])" :key="'dj' + jid" type="button" @click="prepGo({ job: jid })"
                   class="hb-link">{{ t('prep_open_job', jid) }}</button>
         </div>
@@ -7977,6 +8007,7 @@ Core UI Architecture:
             <div class="md:col-span-2"><span class="text-slate-500">{{ t('prep_detail_timings') }}:</span> {{ prepTimingTip(prepDetail.src) || '—' }}<template v-if="prepDetail.src.runs && prepDetail.src.runs.length"> ({{ prepRunsText(prepDetail.src) }})</template></div>
             <div v-if="prepMain(prepDetail.src)"><span class="text-slate-500">{{ t('prep_crop') }} (T:B:L:R):</span> {{ prepCropText(prepMain(prepDetail.src)) }}</div>
             <div v-if="prepDetail.src.info && prepDetail.src.info.titles"><span class="text-slate-500">{{ t('prep_col_titles') }}:</span> {{ prepTitlesTip(prepDetail.src) }}</div>
+            <div v-if="prepErrRaw(prepDetail.src)" class="md:col-span-2 break-words whitespace-pre-line" data-prep-tech-err><span class="text-slate-500">{{ t('prep_tech_err') }}:</span> {{ prepErrRaw(prepDetail.src) }}</div>
           </div>
           <div v-if="(prepDetail.src.filtered || []).length" class="mt-2">
             <div class="text-slate-300 font-bold">{{ t('prep_detail_filtered', prepDetail.src.filtered.length) }}</div>
@@ -8029,7 +8060,7 @@ Core UI Architecture:
             <button type="button" @click="prepDetail.open = false" class="hb-btn hb-btn-sec max-md:hidden">{{ t('prep_close_btn') }}</button>
             <button v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).some(prepJobCanQueue)" type="button" @click="prepDetailQueue(prepDetail.src)" :disabled="Boolean(prepBulkBusy) || prepSrcBlocked(prepDetail.src)"
                     :title="prepSrcBlocked(prepDetail.src) ? t('prep_queue_blocked_tip') : ''"
-                    class="hb-btn hb-btn-pri" data-prep-detail-queue>
+                    :class="prepQueueArmed((prepDetail.src.jobs || []).filter(prepJobCanQueue)) ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-pri'" class="hb-btn" data-prep-detail-queue>
               <span class="ico-box" v-html="ico('queue-add', 'w-4 h-4')"></span><span>{{ prepQueueRowLabel(prepDetail.src) }}</span>
             </button>
             <!-- 2.16.0-dev.17: u víc úloh (díly seriálu, film s bonusy) hromadné úpravy nad všemi – jeden díl přes Upravit › u titulu -->

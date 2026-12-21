@@ -53,7 +53,8 @@ INFO_FORMAT = 4                     # zvýšit, když se změní souhrn pro tabu
                                     # 4 = 2.16.0-dev.14 (prokládání a HDR10+ ze struktury / ffprobe sken nepřepíše, DVD)
 FOLDERS_FILE = os.path.join(PREP_DIR, "folders.json")
 TIMES_FILE = os.path.join(PREP_DIR, "scan_times.json")     # naučené časy skenů podle stroje a druhu zdroje (2.16.0-dev.19)
-FOLDER_FORMAT = 1
+BROWSE_SLOW_S = 10.0                # výběr zdrojů: delší čtení složky se zapíše do logu Manageru (2.16.0-dev.31)
+FOLDER_FORMAT = 2                # 2 (2.16.0-dev.31): počty videí podle přípony (ext_n) – starší záznamy se spočítají znovu
 FOLDER_STALE_S = 300                # údaje o složce starší než 5 min se ukážou hned a přepočítají na pozadí
 FOLDER_MAX_ENTRIES = 100000         # pojistka pro jednu složku (položek při procházení)
 FOLDER_MAX_S = 60.0
@@ -186,6 +187,8 @@ def browse(rel: str = "", nearest: bool = False) -> dict:
     Nic nečte uvnitř souborů.
     nearest (2.16.0-dev.26) = složka mezitím zmizela (převedený film už někdo smazal nebo přesunul) → nejbližší
     nadřazená, která existuje; „missing“ = cesta, která chybí."""
+    t0 = time.monotonic()
+    tk = [0.0]                                   # čas ve zjišťování druhu podsložek (disk Blu-ray / DVD)
     root = inputs_root()
     if not os.path.isdir(root):
         return {"ok": False, "detail": "inputs_missing", "root": root}
@@ -224,7 +227,9 @@ def browse(rel: str = "", nearest: bool = False) -> dict:
             if sample_dir:
                 dirs.append({"name": e.name, "rel": rel_e, "kind": "", "sample": True})
                 continue
+            t_k = time.monotonic()
             k, _ = _kind_of_dir(e.path)
+            tk[0] += time.monotonic() - t_k
             if not k and e.name.upper() in ("BDMV", "VIDEO_TS") and kind_here:
                 continue                       # vnitřek disku – zdrojem je složka disku
             try:
@@ -252,6 +257,7 @@ def browse(rel: str = "", nearest: bool = False) -> dict:
             files.append(it)
         if len(dirs) + len(files) >= MAX_BROWSE_ENTRIES:
             break
+    t_list = time.monotonic()
     listed = _listed_rels([d["rel"] for d in dirs if d.get("kind")] + [f["rel"] for f in files if not f.get("sample")])
     for it in dirs + files:
         it["in_list"] = it["rel"] in listed
@@ -261,10 +267,19 @@ def browse(rel: str = "", nearest: bool = False) -> dict:
         _picker_marks(cur_rel, dirs, files)
     except Exception as e:                                # výběr musí fungovat i bez stavu
         mc.logger.warning(f"prep browse marks: {e}")
+    t_marks = time.monotonic()
     infos = FOLDERS.lookup([d["rel"] for d in dirs if not d.get("sample")], request=True)
     for d in dirs:
         if not d.get("sample"):
             d["info"], d["fresh"] = infos.get(d["rel"], (None, False))
+    t_end = time.monotonic()
+    if t_end - t0 >= BROWSE_SLOW_S:              # 2.16.0-dev.31: pomalá složka do logu, ať jde dohledat, co zdrželo
+        try:
+            ms = lambda a: a * 1000.0             # noqa: E731 – _fmt_s bere milisekundy
+            mc.append_manager_log(mc.T("prep_log_browse_slow", cur_rel or "Inputs", _fmt_s(ms(t_end - t0)), _fmt_s(ms(t_list - t0)),
+                                       _fmt_s(ms(tk[0])), _fmt_s(ms(t_marks - t_list)), _fmt_s(ms(t_end - t_marks)), len(dirs) + len(files)))
+        except Exception:
+            pass
     parent = None
     if cur_rel:
         parent = cur_rel.rsplit("/", 1)[0] if "/" in cur_rel else ""
@@ -402,6 +417,7 @@ def folder_summary(path: str) -> dict:
         series = mn.series_summary(os.path.basename(path), disc_names, [], [])
     top_ext = sorted(ext.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
     return {"v": FOLDER_FORMAT, "size": size, "files": n_files, "videos": len(videos), "ext": [x for x, _ in top_ext],
+            "ext_n": [c for _, c in top_ext],
             "isos": len(isos), "iso_name": isos[0] if len(isos) == 1 else "", "n_discs": len(discs), "discs": discs[:20],
             "samples": n_samples, "remux": remux, "series": series, "biggest": biggest, "truncated": truncated,
             "ms": int((time.monotonic() - t0) * 1000)}
@@ -1853,7 +1869,16 @@ class _Engine:
                 sz = sevenzip_binary()
                 if not sz:
                     raise RuntimeError("sevenzip_missing")
-                listing = ds.list_iso(abs_p, sz, proc_cb=on_proc)
+                try:
+                    listing = ds.list_iso(abs_p, sz, proc_cb=on_proc)
+                except RuntimeError as e:
+                    # 2.16.0-dev.31: obraz s nestandardním souborovým systémem UDF (u autora 19. 12. Blu-ray ISO, které
+                    # 7-Zip ani knihovna Blu-ray v HandBrake neotevřou) – nekončit chybou, ať ho zkusí sken HandBrake jako
+                    # neznámé ISO; co 7-Zip vypsal, zůstane v Technických údajích a v upozornění zdroje
+                    if not ISO_UNREADABLE_RE.search(str(e)):
+                        raise
+                    data["iso_7z"] = str(e).strip()[-300:]
+                    listing = []
                 disc = ds.iso_disc_kind(listing)
                 if disc == "bd":
                     tmp = os.path.join(TMP_DIR, f"iso-{sid}-{uuid.uuid4().hex[:8]}")
@@ -2017,7 +2042,7 @@ class _Engine:
             if r["titles"]:
                 hbres["titles"]["1"] = r["titles"][0]
                 hbres["main"] = 1
-            err = "" if r["titles"] else (r["err"] or "no_title")
+            err = "" if r["titles"] else (_tool_err(r["err"]) or r["err"] or "no_title")
         elif kind in ("bd", "iso_bd"):
             err = self._scan_bd(sid, abs_p, data, hbres, on_proc, stop)
         else:                                           # dvd, iso_dvd, neznámé ISO: celý disk jako HandBrake GUI
@@ -2035,6 +2060,9 @@ class _Engine:
                 if kind == "iso":
                     data["kind"] = kind = "iso_dvd" if int(r["titles"][0].get("Type", -1)) == 0 else ("iso_bd" if int(r["titles"][0].get("Type", -1)) == 1 else "iso")
             err = "" if r["titles"] else (r["err"] or "no_title")
+            if not r["titles"] and data.get("iso_7z"):
+                # ISO nepřečte 7-Zip ani HandBrake (2.16.0-dev.31): věta „Obraz ISO nejde otevřít“, výpisy obou nástrojů pod ní
+                err = ("iso_unreadable\n7-Zip: " + data["iso_7z"] + ("\nHandBrake: " + str(r["err"]) if r["err"] else ""))[:400]
         if self._stopped(sid):
             self._set_status([sid], "cancelled", "")
             return
@@ -2261,7 +2289,11 @@ class _Engine:
             fields["timings"] = json.dumps(timings)
         self._set_status([sid], "error", msg, **fields)
         row = self._row(sid) or {}
-        mc.append_manager_log(mc.T("prep_log_failed", row.get("name") or row.get("rel") or "?", msg))
+        # kód s výpisem nástroje (2.16.0-dev.31): do logu věta a výpis na jednom řádku
+        code, _, raw = str(msg or "").partition("\n")
+        txt = mc.T("prep_err_" + code) if re.fullmatch(r"[a-z][a-z0-9_]{2,40}", code) else ""
+        line = (txt + (" (" + " · ".join(raw.split("\n")) + ")" if raw else "")) if txt and txt != "prep_err_" + code else " · ".join(str(msg or "").split("\n"))
+        mc.append_manager_log(mc.T("prep_log_failed", row.get("name") or row.get("rel") or "?", line))
 
 
 def _int(v, default=0) -> int:
@@ -2295,14 +2327,32 @@ def _svc_scan_result(res, abs_p: str) -> dict:
     return out
 
 
+# 2.16.0-dev.31: výpis nástroje, který znamená vadný soubor – v Přípravě srozumitelná věta, výpis jen v Technických údajích
+# (ffprobe u MKV bez začátku „EBML header parsing failed“, u jiných „Invalid data found when processing input“)
+BAD_FILE_RE = re.compile(r"EBML header parsing failed|Invalid data found when processing input|moov atom not found|"
+                         r"End of file|could not find codec parameters", re.I)
+ISO_UNREADABLE_RE = re.compile(r"Cannot open the file as (?:\[\w+\] )?archive|Unsupported feature", re.I)
+
+
 def _err_text(e) -> str:
-    """Chyba pro řádek tabulky: krátký kód (ffprobe_missing …) web přeloží, jinak „Typ: text“."""
+    """Chyba pro řádek tabulky: krátký kód (ffprobe_missing …) web přeloží, jinak „Typ: text“.
+    Známý výpis nástroje (2.16.0-dev.31) = kód, nový řádek a výpis (web ukáže větu podle kódu, výpis v Technických údajích)."""
     msg = str(e or "").strip()
     if re.fullmatch(r"[a-z][a-z0-9_]{2,40}", msg):
         return msg
     if isinstance(e, subprocess.TimeoutExpired):
         return "timeout"
-    return f"{type(e).__name__}: {msg}"[:300]
+    return _tool_err(msg) or f"{type(e).__name__}: {msg}"[:300]
+
+
+def _tool_err(msg: str) -> str:
+    """Kód a výpis pro známou chybu nástroje (2.16.0-dev.31), jinak prázdný řetězec."""
+    msg = str(msg or "").strip()
+    if BAD_FILE_RE.search(msg):
+        return ("bad_file\n" + msg)[:400]
+    if ISO_UNREADABLE_RE.search(msg):
+        return ("iso_unreadable\n" + msg)[:400]
+    return ""
 
 
 def _silent_remove(p):
@@ -2393,6 +2443,11 @@ def build_info(data: dict) -> dict:
         info["warnings"].append("interlaced")
     if hbres.get("numbering") == "handbrake" and st.get("disc") == "bd":
         info["warnings"].append("numbering_handbrake")
+    if data.get("iso_7z") and titles_hb:
+        # ISO, které 7-Zip neotevře (2.16.0-dev.31): HandBrake ho přečetl sám – jako disk (knihovna Blu-ray), nebo
+        # jako jeden soubor (bez kapitol a jazyků stop); Pre-Mux u takového obrazu nepoběží
+        info["warnings"].append("iso_raw" if info["disc"] == "file" else "iso_7z")
+        info["iso_7z"] = data["iso_7z"]
     hbv = info.get("hb_version") or ""
     if hbv and _cluster_hb_version() and hbv != _cluster_hb_version():
         info["warnings"].append("hb_version_differs")

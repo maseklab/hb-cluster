@@ -180,8 +180,11 @@ def series_summary(folder_name: str, child_dirs=(), videos=(), direct_videos=())
     n_vid = len(list(videos or []))
     numbered = 0 if eps else numbered_episodes(direct_videos)
     one_show = bool(shows) and max(shows.values()) >= 0.6 * ep_files
+    # 2.16.0-dev.31: série ve složkách / ISO s řadou v názvu – jen když vedle nich neleží samostatné filmy (jedno ISO
+    # „… S01“ vedle filmu a dílu jiného seriálu dřív udělalo ze složky seriál)
+    non_ep = n_vid - ep_files
     is_series = (bool(own)
-                 or (n_child >= 1 and n_child >= len(dirs) / 2)
+                 or (n_child >= 1 and n_child >= len(dirs) / 2 and non_ep <= (n_child + ep_files) // 10)
                  or (ep_files >= 2 and n_vid - ep_files <= max(1, n_vid // 10) and one_show)
                  or numbered >= 3)
     if not is_series:

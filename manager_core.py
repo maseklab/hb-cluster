@@ -50,7 +50,7 @@ import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock mod
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.16.0-dev.30"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0-dev.31"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -6983,6 +6983,9 @@ def serialize_job(j: models.Job) -> dict:
         "error_code": j.error_code or "",
         "error_detail": j.error_detail or "",
         "disk_hold_reason": hold_reason,
+        # 2.16.0-dev.31: hotový film čeká na odhlášený worker (vypnutý počítač, zastavený kontejner), ne na místo
+        # na disku – web ho nepočítá do upozornění na plný disk a místo „Čeká na disk“ ukáže „Čeká na worker“
+        "held_for_worker": bool(j.status == "WAITING_DISK" and j.worker_name and worker_left_info(j.worker_name)),
         "is_net_fallback": bool(j.is_net_fallback),
         "net_fallback_reason": getattr(j, "net_fallback_reason", None) or "",
         "v_bitrate_in_kbps": v_in,
