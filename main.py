@@ -10,6 +10,7 @@ from contextlib import contextmanager, asynccontextmanager
 from collections import OrderedDict
 import os
 import re
+import errno
 import sys
 import time
 import json
@@ -22,7 +23,8 @@ import datetime
 import threading
 import urllib.parse
 import ipaddress
-from typing import Optional, List, Dict
+import mimetypes
+from typing import Optional, List, Dict, Union
 import anyio
 from sqlalchemy import or_
 from sqlalchemy.exc import OperationalError
@@ -34,6 +36,12 @@ import manager_core as mc
 import package_layout as pkg  # jediný seznam souborů Windows balíčku (workers/package_layout.py)
 import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_encoders.py, 2.14)
 import security as sec       # volitelné přihlášení do webu (Nastavení → Zabezpečení)
+import prep                  # záložka Nové úlohy – načtení zdrojů z Inputs a sken HandBrake (2.16, BETA)
+import job_editor as je      # Nové úlohy: presety, editor úlohy, do fronty, úprava čekající úlohy (2.16.0-dev.3)
+import prep_rules           # Nové úlohy: pravidla stop a šablony názvů výstupu (2.16.0-dev.4)
+import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastavení) a odchylky od Nastavení (2.16.0-dev.14)
+import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
+import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
@@ -57,7 +65,9 @@ fastapi_app = FastAPI(
     lifespan=_app_lifespan,
 )
 
-# /static/* = loga a ikony (hbc-gradient.svg, hbm-gradient.svg, hbm.ico, hbw.ico, favicon.ico)
+# /static/* = loga a ikony (hbc-gradient.svg, hbm-gradient.svg, hbm.ico, hbw.ico, favicon.ico), knihovny a písmo webu
+# (static/vendor). Písmo .woff2 (2.16.0-dev.8): Python 3.11 v obrazu Debianu typ nezná – bez toho by šlo jako text/plain.
+mimetypes.add_type("font/woff2", ".woff2")
 if os.path.isdir(mc.STATIC_DIR):
     fastapi_app.mount("/static", StaticFiles(directory=mc.STATIC_DIR), name="static")
 
@@ -65,10 +75,12 @@ if os.path.isdir(mc.STATIC_DIR):
 # D1: komprese (gzip) jen pro web a JSON API – stav fronty má u tisíce úloh přes 1 MB. Nikdy ne pro relay (filmy),
 # binárky, balíčky (.zip) ani OTA soubory: komprimovat 30GB proud za běhu by zbytečně zatěžovalo CPU.
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import ClientDisconnect
 
 GZIP_EXACT = {"/", "/app.js", "/locales.js", "/login", "/api/locales"}
 GZIP_PREFIX = ("/api/v2/", "/static/vendor/")
-GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/toolset/upload", "/api/v2/backups/")
+GZIP_SKIP_PREFIX = ("/api/v2/workers/package/", "/api/v2/toolset/upload", "/api/v2/backups/", "/api/v2/prep/frames/",
+                    "/static/vendor/fonts/")   # písmo .woff2 je už komprimované (2.16.0-dev.8)
 
 
 def gzip_allowed(path: str) -> bool:
@@ -137,15 +149,21 @@ def db_scope(commit: bool = False, immediate: Optional[bool] = None):
     try:
         yield db
         if commit:
-            for attempt in range(4):
-                try:
-                    db.commit()
-                    break
-                except OperationalError as oe:
-                    if _is_sqlite_lock_error(oe) and attempt < 3:
-                        time.sleep(0.05 * (2 ** attempt))
-                        continue
-                    raise
+            try:
+                db.commit()
+            except OperationalError as oe:
+                # S8 (2.16.0-dev.16, AUD-1.4): neúspěšný zápis nejde zopakovat – po chybě commitu SQLAlchemy vyžaduje
+                # rollback a změny sezení se tím zahodí (dřívější „4 pokusy“ skončily hned PendingRollbackError a HTTP
+                # 500). Zamčená databáze = čisté odvolání a 503 (worker i web to zkusí znovu), ne pád s 500.
+                # Zápisové sezení začíná BEGIN IMMEDIATE (zámek už při začátku, čekání až 30 s), takže je to vzácné.
+                if _is_sqlite_lock_error(oe):
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    mc.logger.warning(f"DB commit failed (database is locked): {oe}")
+                    raise HTTPException(status_code=503, detail="database_busy")
+                raise
     except HTTPException:
         try:
             db.rollback()
@@ -167,6 +185,7 @@ def db_scope(commit: bool = False, immediate: Optional[bool] = None):
 # ==============================================================================
 # ZABEZPEČENÍ WEBU (krok 1): přihlášení do webového rozhraní, workerů se NETÝKÁ
 # ==============================================================================
+sec.TR = mc.T          # 2.16.0-dev.15 (P29): řádky SECURITY v logu v jazyce Manageru (dřív jen česky)
 SEC = sec.SecurityStore(
     os.path.join(DATA_DIR, "security.json"),
     os.path.join(DATA_DIR, "reset_admin_password"),
@@ -278,10 +297,10 @@ def sync_worker_approval_with_signin(reason: str = "") -> None:
     try:
         if SEC.enabled and not WREG.approval:
             WREG.set_approval(True)
-            mc.append_manager_log(f"[SECURITY] Schvalování workerů zapnuto spolu s přihlášením do webu ({reason or 'start'}).")
+            mc.append_manager_log(mc.T("sec_log_appr_on_login", reason or 'start'))
         elif not SEC.enabled and WREG.approval:
             WREG.set_approval(False)
-            mc.append_manager_log(f"[SECURITY] Schvalování workerů vypnuto spolu s přihlášením do webu ({reason or 'start'}).")
+            mc.append_manager_log(mc.T("sec_log_appr_off_login", reason or 'start'))
     except Exception as e:
         mc.logger.warning(f"sync_worker_approval_with_signin failed: {e}")
 
@@ -299,7 +318,7 @@ def _log_cross_site_refusal(why: str, method: str, path: str, ip: str) -> None:
             return
         mc._lru_set(_xs_log_last, k, now, 500)
     try:
-        mc.append_manager_log(f"[SECURITY] Odmítnut požadavek z cizího webu ({why}): {method} {path} z {ip}")
+        mc.append_manager_log(mc.T("sec_log_csrf", why, method, path, ip))
     except Exception:
         pass
 
@@ -362,7 +381,10 @@ async def web_login_middleware(request: Request, call_next):
             except Exception:
                 pass
             request.state.is_worker_auth = True
-            request.state.worker_bound_name = WREG.bound_name_for(w_key) or w_name
+            # S2 (2.16.0-dev.16, AUD-1.3): bez schvalování platí jméno, pod kterým se worker právě ohlásil. Jméno svázané
+            # s klíčem z doby zapnutého schvalování (bound_name) by po přejmenování workeru blokovalo jeho politiku,
+            # pozastavení vlastních úloh z okna workeru i stahování přes relay (403) a servisní úlohy by šly pod staré jméno.
+            request.state.worker_bound_name = w_name
             if kind and len(w_key) >= 32:             # jen provoz workeru se skutečným klíčem (ne web, ne cizí pokusy)
                 try:
                     _note_worker_key(request.state.worker_bound_name, w_key, SEC.client_ip(request), w_ver)
@@ -378,6 +400,36 @@ async def web_login_middleware(request: Request, call_next):
         nxt = path + (("?" + request.url.query) if request.url.query else "")
         return RedirectResponse("/login?next=" + urllib.parse.quote(nxt, safe=""), status_code=302)
     return await call_next(request)
+
+
+# S2 (2.16.0-dev.16, AUD-1.2): se zapnutým schvalováním mluví ověřený worker jen za sebe. Middleware ověří klíč a jméno
+# v hlavičce, jméno v těle nebo v adrese požadavku (ping, jobs/next, hlášení úloh, relay) ale dřív nikdo nekontroloval –
+# schválený worker tak mohl poslat jméno jiného workeru (Linux worker dostal SMB heslo Windows workeru, vracel cizí
+# rozpracované úlohy do fronty, nahrál výsledek k cizí úloze). Bez schvalování se nic nekontroluje (beze změny, bez tokenů).
+_foreign_name_logged = OrderedDict()                 # (svázané jméno, cizí jméno) → čas posledního zápisu do logu
+_foreign_name_lock = threading.Lock()
+
+
+def _guard_worker_name(request: Request, *names) -> None:
+    """Jméno workeru z těla / adresy požadavku musí být jméno svázané s jeho klíčem (jen se zapnutým schvalováním)."""
+    if not (WREG.approval and getattr(request.state, "is_worker_auth", False)):
+        return
+    bound = str(getattr(request.state, "worker_bound_name", "") or "").strip()[:80]
+    for n in names:
+        n = str(n or "").strip()[:80]
+        if n and n != bound:
+            now = time.time()
+            k = (bound, n)
+            with _foreign_name_lock:
+                do_log = now - _foreign_name_logged.get(k, 0) > 600
+                if do_log:
+                    mc._lru_set(_foreign_name_logged, k, now, 200)
+            if do_log:
+                try:
+                    mc.append_manager_log(mc.T("sec_log_wk_foreign_name", bound or "?", n, request.url.path, SEC.client_ip(request)))
+                except Exception:
+                    pass
+            raise HTTPException(status_code=403, detail="worker_name_mismatch")
 
 
 def _set_session_cookie(resp, request: Request, token: str, remember: bool):
@@ -422,7 +474,7 @@ def api_auth_login(data: AuthLoginData, request: Request):
         return JSONResponse({"detail": "bad_password"}, status_code=401)
     SEC.register_success(ip)
     tok = SEC.create_session(request, data.remember)
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu z {ip}" + (" (zapamatované zařízení)" if data.remember else ""))
+    mc.append_manager_log(mc.T("sec_log_login_rem" if data.remember else "sec_log_login", ip))
     resp = JSONResponse({"ok": True})
     _set_session_cookie(resp, request, tok, data.remember)
     return resp
@@ -496,7 +548,7 @@ def api_auth_passkey_verify(data: PasskeyVerifyData, request: Request):
         return JSONResponse({"detail": "passkey_failed"}, status_code=401)
     SEC.register_success(ip)
     tok = SEC.create_session(request, data.remember)
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu passkey z {ip}")
+    mc.append_manager_log(mc.T("sec_log_login_pk", ip))
     resp = JSONResponse({"ok": True})
     _set_session_cookie(resp, request, tok, data.remember)
     return resp
@@ -523,9 +575,9 @@ def api_security_passkey_reg_verify(data: PasskeyVerifyData, request: Request):
     try:
         sec.passkey_register_verify(SEC, request, data.challenge_id, data.credential, data.name)
     except Exception as e:
-        mc.append_manager_log(f"[SECURITY] Passkey se nepodařilo uložit: {str(e)[:160]}")
+        mc.append_manager_log(mc.T("sec_log_pk_save_err", str(e)[:160]))
         raise HTTPException(status_code=400, detail="passkey_register_failed")
-    mc.append_manager_log(f"[SECURITY] Přidán passkey „{(data.name or 'Passkey')[:60]}“ z {SEC.client_ip(request)}.")
+    mc.append_manager_log(mc.T("sec_log_pk_added", (data.name or 'Passkey')[:60], SEC.client_ip(request)))
     return {"ok": True, "items": sec.passkey_list(SEC, request)}
 
 
@@ -567,12 +619,12 @@ def api_security_enable(data: SecurityEnableData, request: Request):
         raise HTTPException(status_code=400, detail="password_too_short")
     SEC.enable(data.password)
     tok = SEC.create_session(request, data.remember)   # kdo zapíná, zůstane přihlášený
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu ZAPNUTO (z {SEC.client_ip(request)}).")
+    mc.append_manager_log(mc.T("sec_log_login_on", SEC.client_ip(request)))
     # s přihlášením se zapne i schvalování workerů; 15 minut se nové workery schvalují samy,
     # aby se stihly ohlásit ty, které se právě aktualizují nebo ještě neposlaly svůj klíč
     sync_worker_approval_with_signin("enable")
     WREG.start_auto_window()
-    mc.append_manager_log("[SECURITY] Automatické schvalování nových workerů na 15 minut (zapnutí přihlášení).")
+    mc.append_manager_log(mc.T("sec_log_auto15_login"))
     resp = JSONResponse({"ok": True, "security": {**SEC.summary(request), "workers": WREG.summary()}})
     _set_session_cookie(resp, request, tok, data.remember)
     return resp
@@ -592,7 +644,7 @@ def api_security_disable(data: SecurityDisableData, request: Request):
             raise HTTPException(status_code=403, detail="bad_password")
         SEC.register_success(ip)
     SEC.disable()
-    mc.append_manager_log(f"[SECURITY] Přihlášení do webu VYPNUTO (z {ip}).")
+    mc.append_manager_log(mc.T("sec_log_login_off", ip))
     sync_worker_approval_with_signin("disable")
     resp = JSONResponse({"ok": True, "security": {**SEC.summary(request), "workers": WREG.summary()}})
     resp.delete_cookie(sec.SESSION_COOKIE, path="/")
@@ -613,7 +665,7 @@ def api_security_password(data: SecurityPasswordData, request: Request):
     if len(data.new or "") < sec.MIN_PASSWORD_LEN:
         raise HTTPException(status_code=400, detail="password_too_short")
     SEC.set_password(data.new, request, data.logout_others)
-    mc.append_manager_log(f"[SECURITY] Heslo do webu změněno (z {ip})" + (", ostatní zařízení odhlášena." if data.logout_others else "."))
+    mc.append_manager_log(mc.T("sec_log_pw_changed_out" if data.logout_others else "sec_log_pw_changed", ip))
     return {"ok": True, "security": SEC.summary(request)}
 
 
@@ -648,7 +700,7 @@ class JoinTokenData(BaseModel):
 def api_security_worker_auto(data: WorkerApprovalData):
     if data.enabled:
         WREG.start_auto_window()
-        mc.append_manager_log("[SECURITY] Automatické schvalování nových workerů na 15 minut.")
+        mc.append_manager_log(mc.T("sec_log_auto15"))
     else:
         WREG.stop_auto_window()
     return {"ok": True, "workers": WREG.summary()}
@@ -677,6 +729,12 @@ async def disable_api_keepalive(request: Request, call_next):
     resp = await call_next(request)
     resp.headers["X-HB-Manager-Id"] = MANAGER_ID       # workery podle něj poznají „svůj“ Manager
     path = request.url.path
+    if path.startswith(("/api/jobs/", "/api/workers/", "/api/update/")):
+        # Workery: na jaké verzi Manager běží a jestli se právě aktualizuje – krátký výpadek pak není chyba (2.16.0-dev.26)
+        resp.headers["X-HB-Manager-Version"] = mc.MANAGER_VERSION
+        upd_to = mc.manager_update_to()
+        if upd_to:
+            resp.headers["X-HB-Manager-Update"] = upd_to
     # Webové rozhraní (/api/v2/*, /api/auth/*, /api/stats) smí používat HTTP keep-alive (méně TCP/TLS handshaků).
     # Krátké worker endpointy mimo relay drží Connection: close kvůli rychlému uvolnění socketů po restartu.
     if path.startswith(("/api/jobs/", "/api/workers/", "/api/update/")) and not path.endswith(("/relay_download", "/relay_upload", "/relay_source_info")):
@@ -706,6 +764,7 @@ class ProgressData(BaseModel):
     premux_applied: Optional[bool] = None
     premux_status: Optional[str] = None
     step_message: Optional[str] = None
+    devs: Optional[List[dict]] = None       # odchylky od Nastavení za běhu (Pre-Mux neproběhl a proč …), worker ≥ 2.16.0-dev.14
     power_mode_override: Optional[str] = None
     custom_cores_override: Optional[List[int]] = None
     ui_lang_override: Optional[str] = None
@@ -728,6 +787,15 @@ class PingData(BaseModel):
     held_job_ids: Optional[List[int]] = None
     windows_settings_state: Optional[dict] = None
     storage_ok: Optional[bool] = None   # workery ho posílají odedávna, Manager si ho pamatuje od 2.15
+
+
+class LeavingData(BaseModel):
+    """Odhlášení workeru (2.16.0-dev.19): počítač se vypíná nebo usíná, worker se ukončuje, kontejner se zastavuje."""
+    worker_name: str
+    reason: str = "quit"                       # mc.LEAVE_REASONS
+    version: Optional[str] = None
+    held: Optional[List[int]] = None           # úlohy s hotovým filmem na disku workeru (nahraje ho, až se vrátí)
+    log_lines: Optional[List[str]] = None
 
 
 class HandshakeRequest(BaseModel):
@@ -772,6 +840,8 @@ class CompleteData(BaseModel):
     premux_applied: Optional[bool] = False
     premux_status: Optional[str] = None
     final_dest_path: Optional[str] = None
+    devs: Optional[List[dict]] = None       # odchylky od Nastavení za běhu (2.16.0-dev.14)
+    out_tracks: Optional[dict] = None       # skutečné stopy hotového souboru (2.16.0-dev.18): {"audio": [...], "subs": [...]}
 
 
 class ErrorData(BaseModel):
@@ -813,6 +883,8 @@ class V2WorkerPolicyRequest(BaseModel):
     is_enabled: Optional[bool] = None
     gpu_slots: Optional[int] = None
     gpu_slots_dev: Optional[Dict[str, int]] = None   # 2.14: sloty po výrobcích grafiky {"nvidia": 1, "intel": 2}
+    svc_help: Optional[str] = None                   # 2.16.0-dev.6: Pomáhat s přípravou úloh (busy / idle / off)
+    svc_paused: Optional[bool] = None                # 2.16.0-dev.6: i při pozastavení
 
 
 class V2WorkerWindowsSettingsRequest(BaseModel):
@@ -825,7 +897,6 @@ class V2WorkerWindowsSettingsRequest(BaseModel):
     tray_minimize: Optional[bool] = True
     sleep_prevention_mode: Optional[str] = None   # None = ponechat (starší webové UI)
     skip_tray_prompt: Optional[bool] = None
-    show_log: Optional[bool] = None
     wake_check: Optional[bool] = None
     force_task_repair: Optional[bool] = False   # C+: vynutit vytvoření / opravu / odebrání naplánované úlohy ve Windows
 
@@ -878,6 +949,30 @@ def startup_event():
     for target_fn in (mc.poll_directory, mc.ffprobe_worker_loop, mc.background_watcher_loop, mc.udp_discovery_responder_loop):
         threading.Thread(target=target_fn, daemon=True).start()
     threading.Thread(target=maintenance_loop, name="hb-maintenance", daemon=True).start()
+    try:
+        prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
+    except Exception as e:
+        mc.logger.warning(f"prep engine start failed: {e}")
+    try:
+        prep_frames.start()                       # náhledy: složka mezipaměti, úklid nad limitem (2.16.0-dev.7)
+    except Exception as e:
+        mc.logger.warning(f"prep frames start failed: {e}")
+    try:
+        prep.backfill_done()                      # převedené zdroje z dokončených úloh (stav „Převedeno“, 2.16.0-dev.4)
+    except Exception as e:
+        mc.logger.warning(f"prep done backfill failed: {e}")
+    try:
+        prep.repair_source_links()                # odeslané úlohy u zdroje s cizím číslem (odebraný zdroj, 2.16.0-dev.17)
+    except Exception as e:
+        mc.logger.warning(f"prep source links repair failed: {e}")
+    try:
+        je.start_autofill()                       # předvyplnění úloh u načtených zdrojů (dávka, 2.16.0-dev.4)
+    except Exception as e:
+        mc.logger.warning(f"prep autofill start failed: {e}")
+    try:
+        je.prefetch_lists(delay_s=45)             # nabídky editoru a vestavěné presety HandBrake z HandBrakeCLI
+    except Exception as e:
+        mc.logger.warning(f"job editor prefetch failed: {e}")
     mc.append_manager_log(
         mc.T("api_hb_cluster_manager_v", mc.MANAGER_VERSION)
     )
@@ -903,6 +998,10 @@ def maintenance_loop():
         except Exception as e:
             mc.logger.warning(f"maintenance_loop: {e}")
         try:
+            relay_parts_cleanup()                    # nedokončená nahrávání přes HTTP relay
+        except Exception as e:
+            mc.logger.warning(f"relay uploads cleanup: {e}")
+        try:
             mc.maybe_daily_backup()                  # D2: denní záloha databáze (posledních 7)
         except Exception as e:
             mc.logger.warning(f"daily backup: {e}")
@@ -924,6 +1023,13 @@ def shutdown_event():
         pass
     try:
         mc.append_manager_log(mc.T("api_manager_shutting_down"))
+    except Exception:
+        pass
+    try:
+        prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
+        prep_frames.stop()                        # připravované náhledy (servisní úlohy, Manager) se ukončí
+        prep.FOLDERS.stop()                       # uložit spočítané velikosti složek (výběr zdrojů)
+        je.stop()
     except Exception:
         pass
     mc.shutdown_database_cleanly()
@@ -1044,7 +1150,9 @@ def inputs_sample_files(in_root: str, max_files: int = 12, max_dirs: int = 30, m
 
 
 @fastapi_app.post("/api/workers/handshake")
-def worker_storage_handshake(req: HandshakeRequest):
+def worker_storage_handshake(req: HandshakeRequest, request: Request):
+    _guard_worker_name(request, req.worker_name)
+    mc.clear_worker_left(req.worker_name)          # start workeru nebo probuzení počítače: odhlášení už neplatí
     in_root = mc.get_manager_inputs_dir()
     out_root = mc.get_manager_outputs_dir()
     w_safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", req.worker_name)
@@ -1070,6 +1178,7 @@ def worker_storage_handshake(req: HandshakeRequest):
             if os.path.exists(out_root):
                 with open(p_mgr_out, "w", encoding="utf-8") as f:
                     f.write(tok)
+                mc.safe_chmod_777(p_mgr_out)       # worker ho čte jako jiný uživatel (NFS s root_squash, SMB účet) – umask Manageru je přísná
                 wrote_out = True
         except Exception:
             pass
@@ -1093,7 +1202,9 @@ def worker_storage_handshake(req: HandshakeRequest):
 
     tok = req.token or (cur_tok["token"] if cur_tok else "")
     saw_wrk_out = False
-    for _ in range(3):
+    # S11 (2.16.0-dev.16): až 3 s (dřív 0,75 s) – Outputs Manageru může být síťová složka (NFS / SMB), která si obsah
+    # chvíli pamatuje; worker na odpověď čeká 8 s. Když sám nenašel soubor Manageru, je výsledek jasný a nečeká se
+    for _ in range(12 if req.worker_saw_mgr_out else 0):
         try:
             if os.path.isfile(p_wrk_out):
                 with open(p_wrk_out, "r", encoding="utf-8") as f:
@@ -1139,7 +1250,7 @@ def get_cluster_stats():
         c_1080 = len(act_list) - c_4k
         tot_act = len(act_list)
     now_t = time.time()
-    on_cnt = sum(1 for _, t in mc.active_workers.items() if now_t - t <= 45)
+    on_cnt = sum(1 for n in list(mc.active_workers) if now_t - mc.worker_seen_ts(n) <= 45)
     return {
         "online_workers": on_cnt,
         "running_jobs": run_cnt,
@@ -1383,11 +1494,17 @@ def client_ip_of(request: Request) -> str:
 
 def _eligible_waiting_count(db, pol, worker_name: str) -> int:
     """Počet čekajících úloh, které by si worker mohl vzít (stejná pravidla jako /api/jobs/next, bez ohledu na volné sloty):
-    rozlišení / 4K podle nastavení workeru, Pre-Mux disků jen u schopného workeru, bez systémových sestavení a pozastavených."""
+    rozlišení / 4K podle nastavení workeru, Pre-Mux disků jen u schopného workeru, bez systémových sestavení a pozastavených.
+    2.16.0-dev.30: ani úlohy, které worker teď stejně nedostane (úložiště nevidí, zdroje nevidí ani Manager, úloha je
+    otevřená v editoru, film s Dolby Vision u workeru, který ji neumí) – jinak by Windows worker nenechal počítač usnout."""
     try:
         if not pol.is_enabled or mc.AppState.maintenance_mode:
             return 0
+        if mc.worker_storage_unavailable(worker_name):
+            return 0
         can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
+        ed_locked = je.locked_ids()
+        no_dv = mc.worker_no_dv(worker_name)
         n = 0
         for j in (
             db.query(models.Job)
@@ -1395,9 +1512,11 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             .filter(models.Job.status == "WAITING")
             .all()
         ):
-            if getattr(j, "is_paused", False):
+            if getattr(j, "is_paused", False) or j.id in ed_locked:
                 continue
-            if mc.AppState.smart_premux and not can_premux and mc.is_job_disc_or_iso(j):
+            if no_dv and mc.job_wants_dv(j):
+                continue
+            if not can_premux and mc.job_needs_premux_worker(j):
                 continue
             if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots_map(pol)):   # kodér grafiky, který worker neověřil (2.14)
                 continue
@@ -1406,6 +1525,8 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             if mc.job_avoids_worker(j, worker_name) == 2:          # tady neprošla kontrola výstupu (2.14)
                 continue
             n += 1
+        if n and mc.hold_jobs_without_inputs(worker_name):          # zdroj by posílal Manager, ale svou Inputs nevidí
+            return 0
         return n
     except Exception:
         return 0
@@ -1413,6 +1534,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
 
 @fastapi_app.post("/api/workers/ping")
 def worker_ping(data: PingData, request: Request):
+    _guard_worker_name(request, data.worker_name)
     now_t = time.time()
     mc.active_workers[data.worker_name] = now_t
     _seen = client_ip_of(request)
@@ -1499,12 +1621,73 @@ def worker_ping(data: PingData, request: Request):
     }
 
 
+@fastapi_app.post("/api/workers/leaving")
+def worker_leaving(data: LeavingData, request: Request):
+    """Worker se odhlašuje (2.16.0-dev.19): vypnutí nebo uspání počítače, odhlášení z Windows, ukončení programu,
+    zastavení kontejneru, odinstalace. Jeho převody jdou hned na začátek fronty a pokus se nepočítá (dřív čekaly 5 minut
+    na vypršení a po třetím vypnutí počítače skončily chybou). Hotový film, který worker jen nestihl uložit, zůstává
+    jeho – nahraje ho, až se vrátí. Starší workery se neodhlašují – platí pro ně vypršení jako dřív."""
+    _guard_worker_name(request, data.worker_name)
+    w = str(data.worker_name or "").strip()
+    if not w or w.lower() == "unknown":
+        raise HTTPException(status_code=400, detail="worker_name")
+    reason = data.reason if data.reason in mc.LEAVE_REASONS else "quit"
+    mc.active_workers[w] = time.time()
+    if data.version:
+        mc.worker_versions[w] = data.version
+    if data.log_lines:
+        mc.append_worker_logs(w, data.log_lines)
+    mc.note_worker_left(w, reason)                 # od teď ten worker žádnou úlohu nedostane
+    svc.worker_left(w)
+    held = {int(x) for x in (data.held or [])}
+    back, kept = [], []
+    # Zámek přidělení: úloha, kterou si worker v téže chvíli bere, se buď stihne vrátit tady, nebo se mu už nepřidělí.
+    # Na odpověď worker čeká jen pár vteřin, proto se zámek nečeká donekonečna.
+    locked = job_assignment_lock.acquire(timeout=1.5)
+    try:
+        with db_scope(commit=True, immediate=True) as db:
+            rows = (
+                db.query(models.Job)
+                .options(defer(models.Job.hb_json_payload))
+                .filter(models.Job.worker_name == w, models.Job.status.in_(mc.COMPUTE_ACTIVE_STATUSES))
+                .all()
+            )
+            # nejdřív nejpozději přidělené: každá další jde na začátek fronty, takže první zůstane ta nejrozdělanější
+            rows.sort(key=lambda j: mc.job_assigned_time.get(j.id, 0.0), reverse=True)
+            for j in rows:
+                if j.id in held:
+                    mc.release_output_upload_slot(j.id)
+                    j.status = "WAITING_DISK"
+                    j.progress = 100.0
+                    j.fps_current = 0.0
+                    j.speed_mbps = 0.0
+                    setattr(j, "is_paused", False)
+                    setattr(j, "disk_hold_reason", mc.T("api_worker_left_held_reason", w))
+                    mc.record_disk_hold_entered(j.id)
+                    mc.job_heartbeats[j.id] = time.time()
+                    kept.append((j.id, j.original_filename))
+                    continue
+                mc.note_left_job(j.id, w, bool(getattr(j, "is_paused", False)))
+                mc.reset_job_for_requeue(j, priority=mc.next_top_priority(db), clear_errors=True)
+                j.error_code = mc.ERR_WORKER_LEFT
+                j.error_detail = f"{reason}|{w}"
+                back.append((j.id, j.original_filename))
+                db.flush()
+    finally:
+        if locked:
+            job_assignment_lock.release()
+    msg = mc.T("api_worker_left_" + reason, w)
+    if back:
+        msg += " " + mc.T("api_worker_left_jobs", mc.job_names_for_log(back[::-1]))
+    if kept:
+        msg += " " + mc.T("api_worker_left_held", mc.job_names_for_log(kept))
+    mc.append_manager_log(msg)
+    return {"ok": True, "returned": [i for i, _ in back], "held": [i for i, _ in kept]}
+
+
 @fastapi_app.get("/api/workers/{worker_name}/config")
 def get_worker_config(worker_name: str, request: Request):
-    if WREG.approval and getattr(request.state, "is_worker_auth", False):
-        bname = getattr(request.state, "worker_bound_name", "") or ""
-        if bname and bname != worker_name:
-            raise HTTPException(status_code=403, detail="worker_name_mismatch")
+    _guard_worker_name(request, worker_name)
     is_lin_w = mc.is_linux_worker(worker_name)
     with db_scope() as db:
         pol = mc.get_or_create_worker_policy(db, worker_name)
@@ -1532,6 +1715,7 @@ class WindowsPackageRequest(BaseModel):
     manager_url: str = ""
     inputs_dir: str = ""
     outputs_dir: str = ""
+    folders_cleared: List[str] = []         # předvyplněné složky, které uživatel v okně Přidat worker smazal (2.16.0-dev.20)
     temp_dir: str = ""
     smb_server: str = ""
     smb_username: str = ""
@@ -1547,7 +1731,10 @@ class WindowsPackageRequest(BaseModel):
     dl: str = ""
 
 
-WINDOWS_PACKAGE_TOOLS_WAIT_S = 150   # balíček Windows workeru s nástroji: nejdéle tak dlouho čekat na stažení Windows sady
+# Balíček Windows workeru s nástroji: nejdéle tak dlouho čekat na stažení Windows sady. S9 (2.16.0-dev.16, AUD-1.9):
+# web si sadu vyžádá předem (/api/v2/toolset/prepare) a balíček žádá až s hotovými nástroji – tady jen krátká pojistka
+# (dřív 150 s, proxy jako Cloudflare spojení po 100 s ukončí)
+WINDOWS_PACKAGE_TOOLS_WAIT_S = 20
 
 
 def _build_windows_package_response(
@@ -1570,6 +1757,7 @@ def _build_windows_package_response(
     lang: str,
     dl: str,
     allow_side_effects: bool = False,
+    folders_cleared=(),
 ):
     eff_lang = str(lang or mc.AppState.ui_lang or "en").strip().lower()
     if eff_lang not in ("cs", "en"):
@@ -1584,8 +1772,10 @@ def _build_windows_package_response(
         manager_url = f"{scheme}://{host_hdr}"
     manager_url = manager_url.rstrip("/")
 
-    in_d = mc.normalize_win_share_path(eff_in if eff_in != "" else mc.AppState.win_default_inputs_dir)
-    out_d = mc.normalize_win_share_path(eff_out if eff_out != "" else mc.AppState.win_default_outputs_dir)
+    # Prázdná složka = výchozí z Nastavení; smazaná schválně zůstane prázdná a přenáší ji Manager (HTTP relay)
+    cleared = sorted(k for k, v in (("inputs_dir", eff_in), ("outputs_dir", eff_out)) if k in folders_cleared and v == "")
+    in_d = mc.normalize_win_share_path(eff_in if eff_in != "" or "inputs_dir" in cleared else mc.AppState.win_default_inputs_dir)
+    out_d = mc.normalize_win_share_path(eff_out if eff_out != "" or "outputs_dir" in cleared else mc.AppState.win_default_outputs_dir)
     tmp_d = mc.sanitize_path(eff_tmp)
     smb_u = (smb_username if smb_username != "" else mc.AppState.smb_username) or ""
     smb_p = (smb_password if smb_password not in ("", mc.SECRET_MASK) else mc.AppState.smb_password) or ""
@@ -1604,6 +1794,7 @@ def _build_windows_package_response(
         "outputs_dir": out_d,
         "inputs_path": in_d,
         "outputs_path": out_d,
+        "folders_cleared": cleared,
         "temp_dir": tmp_d,
         "local_temp_dir": tmp_d,
         "smb_server": smb_srv,
@@ -1661,8 +1852,8 @@ def _build_windows_package_response(
         f" - Worker Name:  {safe_w}",
         f" - Manager URL:  {manager_url}",
         f" - Language:     {eff_lang.upper()}",
-        f" - Inputs Dir:   {in_d or '(ze serveru / from server)'}",
-        f" - Outputs Dir:  {out_d or '(ze serveru / from server)'}",
+        f" - Inputs Dir:   {in_d or '(přes Manager / through the Manager)'}",
+        f" - Outputs Dir:  {out_d or '(přes Manager / through the Manager)'}",
     ]
 
     if eff_bins and allow_side_effects and not mc.toolsets.platform_ready("windows"):
@@ -1751,6 +1942,7 @@ def api_v2_post_windows_package(req: WindowsPackageRequest, request: Request):
         lang=req.lang,
         dl=req.dl,
         allow_side_effects=True,
+        folders_cleared=req.folders_cleared,
     )
 
 
@@ -1781,6 +1973,8 @@ def api_v2_download_windows_package(
     binaries: bool = False,
     lang: str = "",
     dl: str = "",
+    no_inputs: bool = False,
+    no_outputs: bool = False,
 ):
     return _build_windows_package_response(
         request=request,
@@ -1802,6 +1996,7 @@ def api_v2_download_windows_package(
         lang=lang,
         dl=dl,
         allow_side_effects=False,
+        folders_cleared=[k for k, v in (("inputs_dir", no_inputs), ("outputs_dir", no_outputs)) if v],
     )
 
 
@@ -1878,51 +2073,648 @@ def api_v2_test_smb_and_save(req: V2SmbTestSaveRequest):
     }
 
 
-@fastapi_app.get("/api/v2/fs/browse")
-def api_v2_browse_filesystem(path: str = ""):
-    roots = []
-    for cand in (mc.get_manager_inputs_dir(), mc.get_manager_outputs_dir(), "/mnt", "/media", "/data", "/"):
-        if cand and os.path.isdir(cand) and cand not in roots:
-            roots.append(cand)
-    if os.name == "nt":
-        for drv in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-            dp = f"{drv}:\\"
-            if os.path.isdir(dp) and dp not in roots:
-                roots.append(dp)
+# ==============================================================================
+# NOVÉ ÚLOHY (2.16, BETA): výběr zdrojů v Inputs, jejich načtení a sken HandBrake na Manageru (prep.py)
+# ==============================================================================
+PREP_MAX_PATHS = 500
+PREP_MAX_IDS = 5000
 
-    cur = (path or "").strip()
-    if not cur or not os.path.isdir(cur):
-        cur = roots[0] if roots else "/"
 
-    _BLOCKED_FS_PREFIXES = ("/proc", "/sys", "/etc", "/root", "/dev", "/data/certs")
-    cur_abs = os.path.abspath(cur)
-    if os.name != "nt" and any(cur_abs == bp or cur_abs.startswith(bp + "/") for bp in _BLOCKED_FS_PREFIXES):
-        cur_abs = os.path.abspath(roots[0] if roots else "/")
-    parent_p = os.path.dirname(cur_abs.rstrip("\\/"))
-    if parent_p == cur_abs:
-        parent_p = ""
+class PrepAddData(BaseModel):
+    paths: List[str] = []
+    recursive: bool = True
 
-    dirs = []
+
+class PrepIdsData(BaseModel):
+    ids: List[int] = []
+    all: bool = False
+
+
+class PrepSettingsData(BaseModel):
+    parallel: Optional[int] = None
+    default_preset: Optional[str] = None
+    interlace_auto: Optional[bool] = None
+    deint_filter: Optional[str] = None      # 2.16.0-dev.15: filtr pro prokládaný zdroj (bwdif / yadif / decomb)
+    deint_preset: Optional[str] = None
+    comb_detect: Optional[str] = None
+
+
+class PrepFoldersData(BaseModel):
+    rels: List[str] = []
+
+
+@fastapi_app.get("/api/v2/prep/browse")
+def api_v2_prep_browse(path: str = "", nearest: bool = False):
+    """Obsah složky v Inputs pro výběr zdroje (jen uvnitř Inputs, soubory i složky disků). nearest = když složka už
+    neexistuje, nejbližší nadřazená (2.16.0-dev.26)."""
     try:
-        for entry in sorted(os.scandir(cur_abs), key=lambda e: e.name.lower()):
-            if entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
-                ep = entry.path.replace("\\", "/") if not os.name == "nt" else entry.path
-                if os.name != "nt" and any(ep == bp or ep.startswith(bp + "/") for bp in _BLOCKED_FS_PREFIXES):
-                    continue
-                dirs.append({
-                    "name": entry.name,
-                    "path": ep,
-                })
-    except Exception:
-        pass
+        return prep.browse(path, nearest)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "detail": str(e)[:200]}, status_code=400)
 
-    return {
-        "ok": True,
-        "current_path": cur_abs.replace("\\", "/") if not os.name == "nt" else cur_abs,
-        "parent_path": parent_p.replace("\\", "/") if (parent_p and not os.name == "nt") else parent_p,
-        "roots": roots,
-        "directories": dirs[:200],
-    }
+
+@fastapi_app.post("/api/v2/prep/folders")
+def api_v2_prep_folders(data: PrepFoldersData):
+    """Velikost a obsah složek z výběru zdrojů (počítá se na pozadí; web se ptá, dokud nejsou všechny spočítané)."""
+    return prep.folder_infos(data.rels or [])
+
+
+@fastapi_app.post("/api/v2/prep/add")
+def api_v2_prep_add(data: PrepAddData):
+    if len(data.paths or []) > PREP_MAX_PATHS:
+        return JSONResponse({"ok": False, "detail": "too_many_paths"}, status_code=400)
+    return prep.add_sources([str(p)[:1000] for p in (data.paths or [])], recursive=bool(data.recursive))
+
+
+@fastapi_app.get("/api/v2/prep/sources")
+def api_v2_prep_sources(since: int = 0):
+    svc.note_web()                               # otevřená Příprava: workery se ptají na skeny častěji (2.16.0-dev.19)
+    res = prep.list_sources(since)
+    try:
+        res["drafts"] = je.drafts_by_source()
+    except Exception:
+        res["drafts"] = {}
+    return res
+
+
+@fastapi_app.get("/api/v2/prep/sources/{sid}")
+def api_v2_prep_source_detail(sid: int):
+    svc.note_view(sid)                            # otevřený detail má přednost u servisních úloh (2.16.0-dev.6)
+    d = prep.source_detail(sid)
+    if d is None:
+        return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+    try:
+        d["tlist"] = je.titles_view(sid)          # seznam titulů disku se zaškrtáváním (2.16.0-dev.5)
+    except Exception as e:
+        mc.logger.warning(f"prep titles view {sid}: {e}")
+        d["tlist"] = None
+    return {"ok": True, "source": d}
+
+
+class PrepTitleData(BaseModel):
+    key: str
+    on: Optional[bool] = None
+    kind: Optional[str] = None
+    name: Optional[str] = None
+    edition: Optional[str] = None
+    pa: Optional[str] = None
+    confirm: bool = False
+
+
+class PrepVersionsData(BaseModel):
+    keys: List[str] = []
+    confirm: bool = False
+
+
+class PrepBonusOfData(BaseModel):
+    film_id: Optional[int] = None
+    confirm: bool = False
+
+
+def _titles_res(res):
+    if res.get("ok"):
+        return res
+    return JSONResponse(res, status_code=409 if res.get("error") == "confirm" else 400)
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}")
+def api_v2_prep_titles_set(sid: int, data: PrepTitleData):
+    """Seznam titulů disku (2.16.0-dev.5): zaškrtnout / odškrtnout titul (= úloha), druh a název bonusu, edice verze
+    filmu, Přehrát vše jako celek nebo po scénách. Odškrtnutí ručně upravené úlohy chce potvrzení (confirm)."""
+    return _titles_res(je.titles_set(sid, str(data.key or "")[:40], on=data.on,
+                                     kind=(str(data.kind)[:30] if data.kind is not None else None),
+                                     name=(str(data.name)[:200] if data.name is not None else None),
+                                     edition=(str(data.edition)[:120] if data.edition is not None else None),
+                                     pa=data.pa if data.pa in ("whole", "scenes") else None, confirm=bool(data.confirm)))
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/versions")
+def api_v2_prep_titles_versions(sid: int, data: PrepVersionsData):
+    """Na disku je víc verzí filmu: které převést (každá verze = úloha, edice podle šablony názvů)."""
+    return _titles_res(je.titles_versions(sid, [str(k)[:40] for k in (data.keys or [])][:50], confirm=bool(data.confirm)))
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/bonus_of")
+def api_v2_prep_titles_bonus_of(sid: int, data: PrepBonusOfData):
+    """Bonusový disk k filmu (film_id None = zrušit): tituly disku jsou bonusy filmu, ukládají se do jeho složky."""
+    return _titles_res(je.set_bonus_of(sid, data.film_id, confirm=bool(data.confirm)))
+
+
+class PrepSeriesData(BaseModel):
+    on: Optional[bool] = None
+    show: Optional[str] = None
+    year: Optional[Union[str, int]] = None
+    season: Optional[Union[str, int]] = None
+    first: Optional[Union[str, int]] = None
+    ep_key: Optional[str] = None
+    ep_no: Optional[Union[str, int]] = None
+    preset: Optional[str] = None
+    confirm: bool = False
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/series")
+def api_v2_prep_titles_series(sid: int, data: PrepSeriesData):
+    """Seriál na disku (2.16.0-dev.11): přepnout Film / Seriál (rozpracované úlohy zdroje se zahodí – ručně upravené
+    s potvrzením), název seriálu, rok, série, první díl, číslo dílu a Preset dílů."""
+    def cut(v, n):
+        return None if v is None else str(v)[:n]
+    return _titles_res(je.series_set(sid, on=data.on, show=cut(data.show, 200), year=cut(data.year, 8),
+                                     season=cut(data.season, 4), first=cut(data.first, 5), ep_key=cut(data.ep_key, 40),
+                                     ep_no=cut(data.ep_no, 5), preset=cut(data.preset, 220), confirm=bool(data.confirm)))
+
+
+@fastapi_app.post("/api/v2/prep/rescan")
+def api_v2_prep_rescan(data: PrepIdsData):
+    return prep.rescan((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
+
+
+@fastapi_app.post("/api/v2/prep/remove")
+def api_v2_prep_remove(data: PrepIdsData):
+    ids = (data.ids or [])[:PREP_MAX_IDS]
+    res = prep.remove(ids, all_flag=bool(data.all))
+    try:
+        je.forget_orphans()                       # rozpracované úlohy odebraných zdrojů pryč (odeslané zůstanou)
+    except Exception as e:
+        mc.logger.warning(f"prep remove drafts failed: {e}")
+    return res
+
+
+@fastapi_app.post("/api/v2/prep/cancel")
+def api_v2_prep_cancel(data: PrepIdsData):
+    return prep.cancel((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
+
+
+@fastapi_app.post("/api/v2/prep/settings")
+def api_v2_prep_settings(data: PrepSettingsData):
+    """Nastavení Nových úloh: skenů najednou, výchozí preset pro filmy, prokládání (filtr rovnou zapnout)."""
+    res = {"ok": True}
+    if data.parallel is not None:
+        res.update(prep.set_parallel(data.parallel))
+    if data.default_preset is not None:
+        v = str(data.default_preset)[:200]
+        if v in ("auto", "manual") or (re.match(r"^(hbc|hb|user):.+$", v) and je.get_preset(v)[0] is not None):
+            mc.AppState.prep_default_preset = v
+        else:
+            return JSONResponse({"ok": False, "detail": "bad_preset"}, status_code=400)
+    if data.interlace_auto is not None:
+        mc.AppState.prep_interlace_auto = bool(data.interlace_auto)
+    di_set = any(x is not None for x in (data.deint_filter, data.deint_preset, data.comb_detect))
+    if di_set:
+        cur = je.deint_settings()
+        if data.deint_filter is not None and str(data.deint_filter) != cur["filter"]:
+            cur["preset"] = "default"                # jiný filtr má jiné předvolby
+        di = prep_rules.sanitize_deint({"filter": data.deint_filter if data.deint_filter is not None else cur["filter"],
+                                        "preset": data.deint_preset if data.deint_preset is not None else cur["preset"],
+                                        "comb": data.comb_detect if data.comb_detect is not None else cur["comb"]})
+        mc.AppState.prep_deint_filter, mc.AppState.prep_deint_preset, mc.AppState.prep_comb_detect = di["filter"], di["preset"], di["comb"]
+    if data.default_preset is not None or data.interlace_auto is not None or di_set:
+        mc.save_manager_config()
+    res.update({"default_preset": mc.AppState.prep_default_preset, "interlace_auto": bool(mc.AppState.prep_interlace_auto),
+                "deint": je.deint_settings()})
+    return res
+
+
+# ------------------------------------------------------------------------------
+# Nové úlohy (2.16.0-dev.7): náhledy – 3 snímky u titulu v seznamu titulů, 10 snímků v editoru, Původní / Po převodu
+# ve skutečném rozlišení (prep_frames.py). Snímky dělá servisní úloha „frames“ (worker), jinak Manager.
+# ------------------------------------------------------------------------------
+class PrepFramesData(BaseModel):
+    sid: Optional[int] = None                 # seznam titulů: zdroj + klíč titulu
+    key: Optional[str] = None
+    draft: Optional[int] = None               # editor: rozpracovaná úloha …
+    job: Optional[int] = None                 # … nebo čekající úloha ve Frontě
+    retry: bool = False
+
+
+class PrepFramesViewData(BaseModel):
+    draft: Optional[int] = None
+    job: Optional[int] = None
+    i: int = 0
+    view: str = "source"
+    geo: Optional[dict] = None
+
+
+def _frames_spec(data) -> tuple:
+    if data.draft is not None:
+        return prep_frames.spec_for_draft(int(data.draft)), "editor"
+    if data.job is not None:
+        return prep_frames.spec_for_job(int(data.job)), "editor"
+    if data.sid is not None and data.key:
+        return prep_frames.spec_for_title(int(data.sid), str(data.key)[:40]), "list"
+    return {"error": "not_found"}, "list"         # bez zdroje i úlohy není z čeho náhled udělat
+
+
+@fastapi_app.post("/api/v2/prep/frames")
+def api_v2_prep_frames(data: PrepFramesData):
+    """Náhledy titulu (seznam titulů: sid + key) nebo úlohy v editoru (draft / job). Stav ready / pending / error /
+    none; web se ptá znovu, dokud se připravují."""
+    spec, fset = _frames_spec(data)
+    return prep_frames.request(spec, fset, retry=bool(data.retry))
+
+
+@fastapi_app.post("/api/v2/prep/frames/view")
+def api_v2_prep_frames_view(data: PrepFramesViewData):
+    """Snímek editoru ve skutečném rozlišení: zdroj (source) nebo výsledek převodu podle úlohy (result)."""
+    spec, _ = _frames_spec(PrepFramesData(draft=data.draft, job=data.job))
+    return prep_frames.view(spec, int(data.i), str(data.view or "")[:10], data.geo if isinstance(data.geo, dict) else {})
+
+
+@fastapi_app.get("/api/v2/prep/frames/usage")
+def api_v2_prep_frames_usage():
+    return prep_frames.usage(force=True)
+
+
+@fastapi_app.post("/api/v2/prep/frames/clear")
+def api_v2_prep_frames_clear():
+    """Vymazat náhledy (Nastavení → Nové úlohy, dvě kliknutí) – jen mezipaměť náhledů."""
+    return prep_frames.clear()
+
+
+@fastapi_app.get("/api/v2/prep/frames/{key}/{name}")
+def api_v2_prep_frames_file(key: str, name: str):
+    p = prep_frames.file_path(key, name)
+    if not p:
+        return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=604800, immutable"})
+
+
+# ------------------------------------------------------------------------------
+# Nové úlohy (2.16.0-dev.3): presety, editor úlohy, do fronty, úprava čekající úlohy (job_editor.py)
+# ------------------------------------------------------------------------------
+class EdOpenData(BaseModel):
+    source_id: int
+    title: Optional[int] = None
+    preset_key: Optional[str] = ""
+    new: bool = False
+    draft_id: Optional[int] = None      # konkrétní rozpracovaná úloha zdroje (verze 1080p …, 2.16.0-dev.4)
+
+
+class EdTaskData(BaseModel):
+    task: Optional[dict] = None
+    out_name: Optional[str] = None
+    dts_mode: Optional[str] = ""
+    changed: Optional[str] = ""
+    preset_key: Optional[str] = None
+    title: Optional[int] = None
+    token: Optional[str] = ""
+    force: bool = False
+    rebuild: bool = False                         # jiný preset / titul → úloha se sestaví znovu
+    rebuilt_item: Optional[dict] = None
+    addons: Optional[dict] = None                 # ruční doplňky HB Clusteru (LPCM 1:1, vynucené, prázdné titulky – dev.14)
+
+
+class PresetSaveData(BaseModel):
+    name: str
+    task: Optional[dict] = None
+    base_key: Optional[str] = ""
+    replace_key: Optional[str] = ""
+    description: Optional[str] = ""
+
+
+class PresetKeyData(BaseModel):
+    key: str
+    name: Optional[str] = ""
+
+
+class PresetKeysData(BaseModel):
+    keys: List[str] = []
+
+
+PRESET_MAX_EXPORT = 300
+
+
+@fastapi_app.get("/api/v2/presets")
+def api_v2_presets():
+    return je.list_presets()
+
+
+@fastapi_app.get("/api/v2/presets/item")
+def api_v2_preset_item(key: str):
+    d, meta = je.get_preset(key)
+    if d is None:
+        return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+    return {"ok": True, "preset": d, "meta": meta}
+
+
+class PresetOptsData(BaseModel):
+    key: str
+    addons: Optional[Dict] = None
+    rules: Optional[Dict] = None
+
+
+@fastapi_app.post("/api/v2/presets/opts")
+def api_v2_presets_opts(data: PresetOptsData):
+    """Okno presetu (2.16.0-dev.17, R14): výjimky jen pro tento preset – doplňky HB Clusteru a pravidla stop."""
+    res = je.set_preset_opts(str(data.key or "")[:220], data.addons, data.rules)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/presets/share_langs")
+def api_v2_presets_share_langs(data: PresetKeyData):
+    """Okno presetu (2.16.0-dev.24): jazyky a pořadí zvuku tohoto presetu do Nastavení a do všech ostatních presetů."""
+    res = je.share_preset_langs(str(data.key or "")[:220])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/presets/import")
+def api_v2_presets_import(file: UploadFile = File(...), replace: bool = False):
+    raw = file.file.read(je.ps.MAX_IMPORT_BYTES + 1)
+    res = je.import_presets(raw, bool(replace))
+    if not res.get("ok"):
+        return JSONResponse(res, status_code=400)
+    return res
+
+
+@fastapi_app.post("/api/v2/presets/export")
+def api_v2_presets_export(data: PresetKeysData):
+    keys = [str(k)[:300] for k in (data.keys or [])][:PRESET_MAX_EXPORT]
+    doc = je.export_presets(keys)
+    names = [p.get("PresetName") for f in doc.get("PresetList") or [] for p in f.get("ChildrenArray") or []]
+    fn = (names[0] if len(names) == 1 else "presets") + ".json"
+    return Response(content=json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"), media_type="application/json",
+                    headers={"Content-Disposition": _safe_content_disposition(fn)})
+
+
+@fastapi_app.post("/api/v2/presets/save")
+def api_v2_presets_save(data: PresetSaveData):
+    res = je.save_preset(data.name, data.task or {}, data.base_key or "", data.replace_key or "", data.description or "")
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/presets/rename")
+def api_v2_presets_rename(data: PresetKeyData):
+    res = je.rename_preset(data.key, data.name or "")
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/presets/delete")
+def api_v2_presets_delete(data: PresetKeyData):
+    res = je.delete_preset(data.key)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.get("/api/v2/editor/options")
+def api_v2_editor_options():
+    return je.options()
+
+
+@fastapi_app.get("/api/v2/editor/encoder")
+def api_v2_editor_encoder(id: str):
+    return je.encoder_options(str(id)[:40])
+
+
+@fastapi_app.post("/api/v2/prep/draft")
+def api_v2_prep_draft_open(data: EdOpenData):
+    res = je.draft_open(data.source_id, data.title, data.preset_key or "", bool(data.new), draft_id=data.draft_id)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/update")
+def api_v2_prep_draft_update(did: int, data: EdTaskData):
+    if data.rebuild:
+        res = je.draft_rebuild(did, data.preset_key, data.title)
+    else:
+        res = je.draft_update(did, data.task or {}, data.out_name, data.dts_mode or "", data.changed or "",
+                              data.preset_key or None, addons=data.addons)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/queue")
+def api_v2_prep_draft_queue(did: int, data: EdTaskData):
+    if data.task:
+        upd = je.draft_update(did, data.task, data.out_name, data.dts_mode or "", "", addons=data.addons)
+        if not upd.get("ok"):
+            return JSONResponse(upd, status_code=400)
+    res = je.draft_queue(did, bool(data.force))
+    return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") == "checks" else 400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/delete")
+def api_v2_prep_draft_delete(did: int):
+    """Odebrat (2.16.0-dev.15, R7): titul disku se odškrtne trvale, verze 1080p zmizí, hlavní úloha = Vrátit výchozí."""
+    res = je.draft_delete(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") == "confirm" else 400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/reset")
+def api_v2_prep_draft_reset(did: int):
+    """Vrátit výchozí (2.16.0-dev.15, R7): úloha znovu z výchozího presetu a pravidel stop, titul zůstane zaškrtnutý."""
+    res = je.draft_reset(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=404)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/reviewed")
+def api_v2_prep_draft_reviewed(did: int):
+    """Editor rozpracované úlohy zavřen: úloha je zkontrolovaná (mírné důvody ke kontrole pominou, 2.16.0-dev.4)."""
+    res = je.draft_reviewed(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=404)
+
+
+class PrepMultiData(BaseModel):
+    draft_ids: List[int] = []
+
+
+@fastapi_app.post("/api/v2/prep/multi")
+def api_v2_prep_multi(data: PrepMultiData):
+    """Upravit vybrané (2.16.0-dev.17, N1): současné hodnoty vybraných rozpracovaných úloh (stejné / různé)."""
+    res = je.multi_open((data.draft_ids or [])[:PREP_MAX_IDS])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepMultiApplyData(BaseModel):
+    draft_ids: List[int] = []
+    set: Dict = {}
+    remember: Optional[Dict] = None
+
+
+@fastapi_app.post("/api/v2/prep/multi/apply")
+def api_v2_prep_multi_apply(data: PrepMultiApplyData):
+    """Upravit vybrané (2.16.0-dev.17, N1): uloží jen změněná pole (preset, RF, předvolba kodéru, filtry, ořez, omezení
+    rozměru, výběr stop, doplňky HB Clusteru, zkontrolováno); remember = {show, season} – i pro díly načtené později."""
+    rem = data.remember if isinstance(data.remember, dict) else None
+    if rem is not None:
+        se = rem.get("season")
+        rem = {"show": str(rem.get("show") or "")[:300],
+               "season": int(se) if str(se if se is not None else "").isdigit() else None}
+    res = je.multi_apply((data.draft_ids or [])[:PREP_MAX_IDS], data.set or {}, rem)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepGroupData(BaseModel):
+    show: str
+    season: Optional[int] = None
+
+
+@fastapi_app.post("/api/v2/prep/group/forget")
+def api_v2_prep_group_forget(data: PrepGroupData):
+    """Zapomenout zapamatované nastavení dílů série / seriálu (2.16.0-dev.17) – úlohy zůstanou, jak jsou."""
+    return je.group_forget(str(data.show or "")[:300], data.season)
+
+
+class PrepAgainData(BaseModel):
+    keys: List[str] = []
+
+
+@fastapi_app.post("/api/v2/prep/titles/{sid}/again")
+def api_v2_prep_titles_again(sid: int, data: PrepAgainData):
+    """Převést znovu u disku se seriálem (2.16.0-dev.17, N1): nové rozpracované úlohy vybraných dílů a bonusů."""
+    return _titles_res(je.titles_again(sid, [str(k)[:40] for k in (data.keys or [])][:200]))
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/fork")
+def api_v2_prep_draft_fork(did: int):
+    """Editor jako HandBrake (2.16.0-dev.17, N2): další varianta odeslané úlohy – nová rozpracovaná úloha ze stejných
+    hodnot (odeslaná úloha ve frontě se nemění)."""
+    res = je.draft_fork(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.post("/api/v2/prep/draft/{did}/discard")
+def api_v2_prep_draft_discard(did: int):
+    """Zahodit změněnou variantu, která se do fronty neposlala (zavření editoru, 2.16.0-dev.17 N2)."""
+    res = je.draft_discard(did)
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepBulkData(BaseModel):
+    action: str
+    ids: List[int] = []
+    draft_ids: List[int] = []
+    value: Optional[Union[str, float, int]] = None
+
+
+@fastapi_app.post("/api/v2/prep/bulk")
+def api_v2_prep_bulk(data: PrepBulkData):
+    """Hromadné úpravy vybraných zdrojů (Nové úlohy, 2.16.0-dev.4): preset, RF, pravidla stop znovu, verze 1080p,
+    název podle šablony, Do fronty (jen Připraveno, v pořadí tabulky)."""
+    res = je.bulk(str(data.action or ""), (data.ids or [])[:PREP_MAX_IDS], data.value, (data.draft_ids or [])[:PREP_MAX_IDS])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepNamingData(BaseModel):
+    naming: Dict = {}
+    folder_tpl: Optional[str] = None
+    episode_tpl: Optional[str] = None
+    series_year: Optional[bool] = None
+
+
+@fastapi_app.post("/api/v2/prep/naming_preview")
+def api_v2_prep_naming_preview(data: PrepNamingData):
+    """Živý náhled šablony názvů výstupu a názvu složky filmu (Nastavení → Nové úlohy, 2.16.0-dev.4 / dev.6),
+    od 2.16.0-dev.15 i názvů dílů seriálu (šablona dílu, rok v názvu seriálu)."""
+    return {"ok": True, "items": je.naming_preview(data.naming or {}, data.folder_tpl),
+            "episodes": je.episode_preview(data.episode_tpl, data.series_year, data.naming or None)}
+
+
+class PrepSeriesPresetData(BaseModel):
+    show: str
+    season: Optional[int] = None
+    preset_key: str = ""
+
+
+@fastapi_app.post("/api/v2/prep/series")
+def api_v2_prep_series(data: PrepSeriesPresetData):
+    """Preset pro celý seriál nebo jednu sérii (zapamatuje se pro další díly, 2.16.0-dev.4)."""
+    res = je.set_series_preset(str(data.show or "")[:300], data.season, str(data.preset_key or "")[:200])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+class PrepSeriesConfirmData(BaseModel):
+    show: str
+    season: Optional[int] = None
+    lang: str = ""
+
+
+@fastapi_app.post("/api/v2/prep/series/confirm")
+def api_v2_prep_series_confirm(data: PrepSeriesConfirmData):
+    """Potvrdit sérii (2.16.0-dev.15, R4): chybějící jazyk je u celé série v pořádku – i u dílů načtených později."""
+    res = je.series_confirm(str(data.show or "")[:300], data.season, str(data.lang or "")[:8])
+    return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.get("/api/v2/prep/draft/{did}/checks")
+def api_v2_prep_draft_checks(did: int):
+    db = SessionLocal()
+    try:
+        d = db.query(models.PrepItem).filter(models.PrepItem.id == int(did)).first()
+        if d is None:
+            return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
+        row = db.query(models.PrepSource).filter(models.PrepSource.id == d.source_id).first()
+        item = json.loads(d.payload or "{}")
+        src = prep.resolve_rel(row.rel_path) if row is not None else ""
+        return {"ok": True, "checks": je.checks(item, d.preset_key or "", source_abs=src)}
+    finally:
+        db.close()
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/open")
+def api_v2_job_edit_open(job_id: int, data: EdTaskData):
+    res = je.job_open(job_id, bool(data.force), job_assignment_lock)   # zámek přidělení jen na ověření stavu
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/keep")
+def api_v2_job_edit_keep(job_id: int, data: EdTaskData):
+    return je.job_keep(job_id, data.token or "")
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/update")
+def api_v2_job_edit_update(job_id: int, data: EdTaskData):
+    if data.rebuild and data.preset_key:
+        res = je.job_rebuild(job_id, data.token or "", data.preset_key, out_name=data.out_name)
+    else:
+        res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                            data.changed or "", data.preset_key or "", data.rebuilt_item, addons=data.addons)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/save")
+def api_v2_job_edit_save(job_id: int, data: EdTaskData):
+    # S7 (2.16.0-dev.16, AUD-4.11): zámek přidělení drží job_save jen na ověření stavu a zápis (sestavení úlohy mimo něj)
+    res = je.job_save(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                      data.preset_key or "", data.rebuilt_item, addons=data.addons, assign_lock=job_assignment_lock)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/edit/close")
+def api_v2_job_edit_close(job_id: int, data: EdTaskData):
+    return je.job_close(job_id, data.token or "")
+
+
+# Dokončené → Upravit jako novou (2.16.0-dev.7): editor nad kopií hotové / chybové / zrušené úlohy, „Do fronty“ přidá
+# novou úlohu s novým číslem; původní úloha se nemění
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/open")
+def api_v2_job_copy_open(job_id: int):
+    res = je.job_copy_open(job_id)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/update")
+def api_v2_job_copy_update(job_id: int, data: EdTaskData):
+    if data.rebuild and data.preset_key:
+        res = je.job_rebuild(job_id, data.token or "", data.preset_key, copy_mode=True, out_name=data.out_name)
+    else:
+        res = je.job_update(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                            data.changed or "", data.preset_key or "", data.rebuilt_item, copy_mode=True,
+                            addons=data.addons)
+    return res if res.get("ok") else JSONResponse(res, status_code=409)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/queue")
+def api_v2_job_copy_queue(job_id: int, data: EdTaskData):
+    res = je.job_copy_queue(job_id, data.token or "", data.task or {}, data.out_name, data.dts_mode or "",
+                            data.preset_key or "", data.rebuilt_item, bool(data.force), addons=data.addons)
+    return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") in ("checks", "lock_lost", "not_finished") else 400)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/keep")
+def api_v2_job_copy_keep(job_id: int, data: EdTaskData):
+    return je._copy_keep(data.token or "", job_id)
+
+
+@fastapi_app.post("/api/v2/jobs/{job_id}/copy/close")
+def api_v2_job_copy_close(job_id: int, data: EdTaskData):
+    return je.job_copy_close(data.token or "")
 
 
 # ==============================================================================
@@ -1949,14 +2741,26 @@ def _verify_relay_source_owner(job, request: Request, worker_name: str):
         or (worker_name and job.worker_name != worker_name)
     ):
         mc.append_manager_log(
-            f"[SECURITY] Odmítnut přístup ke zdroji úlohy {job.id} přes HTTP relay od {eff_w or '?'} "
-            f"(stav {job.status}, worker úlohy {job.worker_name or '-'})."
+            mc.T("sec_log_relay_src", job.id, eff_w or '?', job.status, job.worker_name or '-')
         )
         raise HTTPException(status_code=403, detail="relay_download_not_allowed")
 
 
+def _relay_subtitles(job, src_file: str) -> dict:
+    """Titulky ze souboru přidané v editoru: cesta vůči složce filmu → soubor. Worker bez složek si je musí stáhnout
+    s filmem (2.16.0-dev.20, dřív je vynechal); u disku leží uvnitř jeho složky a stáhnou se s ním."""
+    root, out = os.path.dirname(src_file), {}
+    for t in mc.unwrap_job_payload_nodes(job.hb_json_payload)[1].get("SubtitleTracks") or []:
+        rel = str(t.get("SrtRel") or "") if isinstance(t, dict) else ""
+        p = os.path.normpath(os.path.join(root, rel))
+        if rel and not os.path.isabs(rel) and mc.is_path_within(root, p) and os.path.isfile(p) and p != src_file:
+            out[os.path.relpath(p, root).replace(os.sep, "/")] = p
+    return out
+
+
 @fastapi_app.get("/api/jobs/{job_id}/relay_source_info")
 def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
+    _guard_worker_name(request, worker_name)
     with db_scope() as db:
         job = db.query(models.Job).filter(models.Job.id == job_id).first()
         if not job:
@@ -1973,7 +2777,8 @@ def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
         if os.path.isfile(full_p):
             sz = os.path.getsize(full_p)
             bn = os.path.basename(full_p)
-            return {"ok": True, "is_dir": False, "base_name": bn, "total_bytes": sz, "files": [{"rel_path": bn, "size": sz}]}
+            return {"ok": True, "is_dir": False, "base_name": bn, "total_bytes": sz, "files": [{"rel_path": bn, "size": sz}],
+                    "subtitles": [{"rel_path": r, "size": os.path.getsize(p)} for r, p in _relay_subtitles(job, full_p).items()]}
 
         files_out, tot_b = [], 0
         for root_d, _, fns in os.walk(full_p):
@@ -1993,8 +2798,9 @@ def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
         }
 
 
-def _iter_large_file_16mb(filepath: str, job_id: int, worker_name: str = ""):
+def _iter_large_file_16mb(filepath: str, job_id: int, worker_name: str = "", start: int = 0):
     with open(filepath, "rb", buffering=16 * 1024 * 1024) as rf:
+        rf.seek(start)
         while True:
             chunk = rf.read(16 * 1024 * 1024)
             if not chunk:
@@ -2006,8 +2812,21 @@ def _iter_large_file_16mb(filepath: str, job_id: int, worker_name: str = ""):
             yield chunk
 
 
+def _range_start(request: Request, size: int, etag: str) -> int:
+    """„Range: bytes=N-“: worker po výpadku pokračuje od bajtu N (2.16.0-dev.20). Jiný tvar worker neposílá → celý soubor;
+    celý i tehdy, když se zdroj mezitím vyměnil (If-Range) – dvě půlky různých filmů se nikdy nespojí."""
+    m = re.fullmatch(r"\s*bytes=(\d+)-\s*", request.headers.get("range") or "")
+    n = int(m.group(1)) if m else 0
+    if (request.headers.get("if-range") or etag).removeprefix("W/") != etag:
+        return 0
+    if n and n >= size:
+        raise HTTPException(status_code=416, detail="source_changed")     # zdroj je mezitím kratší
+    return n
+
+
 @fastapi_app.get("/api/jobs/{job_id}/relay_download")
 def relay_download_source_file(job_id: int, request: Request, rel_path: Optional[str] = None, worker_name: str = ""):
+    _guard_worker_name(request, worker_name)
     with db_scope() as db:
         job = db.query(models.Job).filter(models.Job.id == job_id).first()
         if not job:
@@ -2022,7 +2841,9 @@ def relay_download_source_file(job_id: int, request: Request, rel_path: Optional
             raise HTTPException(status_code=404, detail="Source not found on Manager")
 
         if os.path.isfile(full_p):
-            target_p = full_p
+            target_p = _relay_subtitles(job, full_p).get(rel_path) if rel_path else full_p
+            if not target_p:
+                raise HTTPException(status_code=404, detail="Requested relative file not found")
         else:
             if not rel_path:
                 raise HTTPException(status_code=400, detail="rel_path required for directory source")
@@ -2034,22 +2855,269 @@ def relay_download_source_file(job_id: int, request: Request, rel_path: Optional
                     or not os.path.isfile(target_p)):
                 raise HTTPException(status_code=404, detail="Requested relative file not found")
 
-        f_sz = os.path.getsize(target_p)
+        st = os.stat(target_p)
+        f_sz, etag = st.st_size, f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
+        start = _range_start(request, f_sz, etag)
         headers = {
-            "Content-Length": str(f_sz),
+            "ETag": etag,
+            "Content-Length": str(f_sz - start),
             "Content-Disposition": _safe_content_disposition(os.path.basename(target_p))
         }
+        if start:
+            headers["Content-Range"] = f"bytes {start}-{f_sz - 1}/{f_sz}"
         return StreamingResponse(
-            _iter_large_file_16mb(target_p, job_id, worker_name),
+            _iter_large_file_16mb(target_p, job_id, worker_name, start),
+            status_code=206 if start else 200,
             media_type="application/octet-stream",
             headers=headers
         )
 
 
 RELAY_UPLOAD_STATUSES = ("IN_PROGRESS", "COPYING", "WAITING_DISK")
-_relay_final_paths = OrderedDict()   # job_id → (požadovaná cesta, uložená cesta) – LRU (nikdy .clear())
+_relay_final_paths = OrderedDict()   # job_id → (požadovaná cesta, uložená cesta, označení nahrávání, velikost) – LRU (nikdy .clear())
 _relay_final_lock = threading.Lock()
 _RELAY_FINAL_PATHS_MAX = 1000
+# Hotové soubory se pamatují i na disku (2.16.0-dev.30): restart Manageru mezi pojmenováním a odpovědí workeru by jinak
+# vedl k druhé kopii „Název [ID 1234].mkv“ – worker by se zeptal, Manager by o souboru nevěděl a worker by poslal celý film znovu.
+_RELAY_FINALS_FILE = os.path.join(DATA_DIR, "relay_finals.json")
+_RELAY_FINALS_KEEP = 200
+_relay_finals_loaded = False
+# Nahrávání po částech (2.16.0-dev.20): rozdělaný soubor leží vedle budoucího výsledku a kolik z něj už Manager má, říká jeho
+# velikost – platí to i po restartu Manageru. Seznam rozdělaných souborů slouží jen k úklidu těch, ke kterým se worker nevrátí.
+_RELAY_UPLOAD_ID_RE = re.compile(r"[0-9a-f]{8}")
+_RELAY_PARTS_FILE = os.path.join(DATA_DIR, "relay_uploads.json")
+RELAY_PARTS_KEEP_S = 24 * 3600
+_relay_parts = None                  # cesta rozdělaného souboru → id úlohy (None = ještě nenačteno z disku)
+_relay_busy = set()                  # rozdělané soubory, do kterých se právě zapisuje
+_relay_parts_lock = threading.Lock()
+
+
+def _relay_finals_load_locked():
+    """Načte zapamatované hotové soubory z /data (jen jednou, pod _relay_final_lock); novější záznamy v paměti mají přednost."""
+    global _relay_finals_loaded
+    if _relay_finals_loaded:
+        return
+    _relay_finals_loaded = True
+    try:
+        with open(_RELAY_FINALS_FILE, "r", encoding="utf-8") as f:
+            rows = json.load(f) or []
+    except Exception:
+        return
+    old = []
+    for r in rows[-_RELAY_FINALS_KEEP:] if isinstance(rows, list) else []:
+        try:
+            jid, want_p, final_p, upload_id, size = r
+            old.append((int(jid), (str(want_p), str(final_p), str(upload_id), int(size))))
+        except Exception:
+            continue
+    for jid, rec in reversed(old):
+        if jid not in _relay_final_paths:
+            _relay_final_paths[jid] = rec
+            _relay_final_paths.move_to_end(jid, last=False)
+
+
+def _relay_finals_save_locked():
+    try:
+        rows = [[k, *v] for k, v in list(_relay_final_paths.items())[-_RELAY_FINALS_KEEP:]]
+        mc.atomic_write_json(_RELAY_FINALS_FILE, rows, indent=None)
+    except Exception as e:
+        mc.logger.warning(f"relay_finals.json: {e}")
+
+
+def _relay_parts_update(add: dict = None, drop=()) -> dict:
+    """Seznam rozdělaných nahrávání (v /data, ať úklid funguje i po restartu Manageru); vrací jeho kopii."""
+    global _relay_parts
+    with _relay_parts_lock:
+        if _relay_parts is None:
+            _relay_parts = {}
+            try:
+                with open(_RELAY_PARTS_FILE, "r", encoding="utf-8") as f:
+                    _relay_parts = {str(k): int(v) for k, v in (json.load(f) or {}).items() if str(k).endswith(".relay.tmp")}
+            except Exception:
+                pass
+        new = {k: v for k, v in {**_relay_parts, **(add or {})}.items() if k not in drop}
+        if new != _relay_parts:
+            _relay_parts = new
+            try:
+                mc.atomic_write_json(_RELAY_PARTS_FILE, new)
+            except Exception as e:
+                mc.logger.warning(f"relay_uploads.json: {e}")
+        return dict(new)
+
+
+def _relay_drop_parts(paths) -> bool:
+    """Smaže rozdělaná nahrávání, do kterých se právě nezapisuje. True = něco se opravdu smazalo."""
+    gone, removed = [], False
+    for p in paths:
+        if p in _relay_busy:
+            continue
+        try:
+            os.remove(p)
+            removed = True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue                               # úložiště teď není dostupné – zkusí se příště
+        gone.append(p)
+    if gone:
+        _relay_parts_update(drop=gone)
+    return removed
+
+
+def relay_parts_cleanup():
+    """Rozdělané nahrávání, ke kterému se worker nevrátí (úloha zrušená, hotová nebo jinde, den bez dat), v Outputs nezůstane."""
+    parts = _relay_parts_update()
+    if not parts or not os.path.isdir(mc.get_manager_outputs_dir()):
+        return
+    with db_scope() as db:
+        live = {i for (i,) in db.query(models.Job.id).filter(models.Job.id.in_(set(parts.values())),
+                                                             models.Job.status.in_(RELAY_UPLOAD_STATUSES)).all()}
+    old = []
+    for p, jid in parts.items():
+        try:
+            age = time.time() - os.path.getmtime(p)
+        except OSError:
+            age = RELAY_PARTS_KEEP_S + 1
+        if age > RELAY_PARTS_KEEP_S or (jid not in live and age > 300):
+            old.append(p)
+    _relay_drop_parts(old)
+
+
+def _relay_target(job_id: int, request: Request, worker_name: str, dest_filename: str, subfolder: str) -> tuple:
+    """Kam výstup z HTTP relay patří: (název, cesta v Outputs). Přijme ho jen pro úlohu, která se právě převádí / ukládá,
+    a jen od workeru, který ji má."""
+    hdr_name = urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80]
+    with db_scope() as db:
+        job = db.query(models.Job).filter(models.Job.id == job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if (
+            job.status not in RELAY_UPLOAD_STATUSES
+            or not job.worker_name
+            or job.worker_name != worker_name
+            or (hdr_name and hdr_name != worker_name)
+        ):
+            mc.append_manager_log(
+                mc.T("sec_log_relay_out", job_id, hdr_name or worker_name or '?', job.status, job.worker_name or '-')
+            )
+            raise HTTPException(status_code=409, detail="relay_upload_not_allowed")
+        mc.job_heartbeats[job_id] = time.time()
+        d_fn = os.path.basename((dest_filename or job.dest_path or f"job_{job_id}.mkv").replace("\\", "/"))
+        src_orig = job.source_path or mc.extract_orig_source_from_payload(job.hb_json_payload)
+    if re.search(r"[\x00-\x1f]", d_fn):         # řídicí znaky v názvu souboru nikdy (2.16.0-dev.30)
+        raise HTTPException(status_code=400, detail="Invalid destination name.")
+    d_fn = prep_rules.fix_win_reserved(d_fn)    # „CON.mkv“ by na sdílené složce z Windows nešel otevřít
+
+    out_root = mc.get_manager_outputs_dir()
+    target_dir = out_root
+    sub_parts = mc.relay_subfolder_parts(subfolder)
+    if sub_parts:
+        # Podsložka nejvýš 3 úrovně („ke kontrole“ / složka filmu / podsložka bonusu, 2.16.0-dev.5); každá část
+        # bez lomítek a teček na krajích -> "..", "." ani "..\\" nevyjdou z Outputs.
+        target_dir = os.path.join(out_root, *sub_parts)
+    if d_fn in ("", ".", ".."):
+        d_fn = f"job_{job_id}.mkv"
+    out_real = os.path.realpath(out_root)
+    want_p = os.path.normpath(os.path.join(target_dir, d_fn))
+    if os.path.commonpath([out_real, os.path.realpath(want_p)]) != out_real:
+        raise HTTPException(status_code=400, detail="Invalid destination path.")
+    # Pojistka: do Inputs (zdroje jsou jen pro čtení) ani přes zdroj úlohy se nikdy nezapisuje.
+    in_root = mc.get_manager_inputs_dir()
+    src_full, _, src_found = mc.resolve_input_path_smart(src_orig, in_root)
+    if mc.is_path_within(in_root, want_p) or (src_found and os.path.realpath(src_full) == os.path.realpath(want_p)):
+        mc.append_manager_log(mc.T("api_relay_target_in_inputs", job_id, want_p))
+        raise HTTPException(status_code=409, detail="output_target_in_inputs")
+    mc.ensure_shared_subdirs(out_root, sub_parts)   # podsložky v Outputs: každá nová úroveň otevřená jako dřív
+    return d_fn, want_p
+
+
+def _relay_finalize(job_id: int, worker_name: str, want_p: str, tmp_p: str, size: int, upload_id: str) -> str:
+    """Celý přijatý soubor dostane konečné jméno. Existující soubor v Outputs se nikdy nepřepíše → „Název [ID 1234].mkv“;
+    opakovaný pokus téže úlohy (ztracená odpověď, nový pokus workeru) použije stejné jméno – je to její vlastní soubor."""
+    # Před finálním přejmenováním ověřit, že úloha nebyla mezitím zrušena ani předána jinému workeru
+    with db_scope() as db:
+        j_chk = (
+            db.query(models.Job)
+            .options(defer(models.Job.hb_json_payload))
+            .filter(models.Job.id == job_id)
+            .first()
+        )
+        if not j_chk or j_chk.status not in RELAY_UPLOAD_STATUSES or j_chk.worker_name != worker_name:
+            raise HTTPException(status_code=409, detail="relay_upload_aborted_stale")
+    with _relay_final_lock:
+        _relay_finals_load_locked()
+        rec = _relay_final_paths.get(job_id)
+        final_p = rec[1] if rec and rec[0] == want_p else mc.free_output_path(want_p, job_id)
+        # záznam nejdřív na disk, pak přejmenovat: po pádu mezi tím zná Manager jméno, ne naopak
+        mc._lru_set(_relay_final_paths, job_id, (want_p, final_p, upload_id, size), _RELAY_FINAL_PATHS_MAX)
+        _relay_finals_save_locked()
+        os.replace(tmp_p, final_p)
+    try:
+        os.chmod(final_p, 0o666)
+    except Exception:
+        pass
+    return final_p
+
+
+async def _relay_receive(request: Request, path: str, offset: int, job_id: int, worker_name: str) -> int:
+    """Tělo požadavku zapíše do souboru od daného místa; vrací počet přijatých bajtů."""
+    wf = await anyio.to_thread.run_sync(lambda: open(path, "r+b" if offset else "wb", buffering=16 * 1024 * 1024))
+    written, pending = 0, bytearray()
+    try:
+        if offset:
+            await anyio.to_thread.run_sync(wf.seek, offset)
+        async for chunk in request.stream():
+            if chunk:
+                pending.extend(chunk)
+                written += len(chunk)
+                if len(pending) >= 4 * 1024 * 1024:
+                    buf_out = bytes(pending)
+                    pending.clear()
+                    await anyio.to_thread.run_sync(wf.write, buf_out)
+                now_u = time.time()
+                mc.job_heartbeats[job_id] = now_u
+                if worker_name:
+                    mc.active_workers[worker_name] = now_u
+        if pending:
+            await anyio.to_thread.run_sync(wf.write, bytes(pending))
+    finally:
+        with anyio.CancelScope(shield=True):        # přerušené spojení: co už přišlo, se na disk uložit stihne
+            await anyio.to_thread.run_sync(wf.close)
+    return written
+
+
+def _relay_part_file(want_p: str, job_id: int, upload_id: str) -> str:
+    return f"{want_p}.{job_id}.{upload_id}.relay.tmp"
+
+
+def _file_size_or_0(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+@fastapi_app.get("/api/jobs/{job_id}/relay_upload")
+def relay_upload_state(job_id: int, request: Request, worker_name: str = "", dest_filename: str = "", subfolder: str = "",
+                       expected_size: int = 0, upload_id: str = ""):
+    """Kolik z hotového filmu už Manager má – worker podle toho po výpadku (nebo po restartu) pokračuje."""
+    _guard_worker_name(request, worker_name)
+    if not _RELAY_UPLOAD_ID_RE.fullmatch(upload_id) or expected_size <= 0:
+        raise HTTPException(status_code=400, detail="upload_id")
+    if worker_name:
+        mc.active_workers[worker_name] = time.time()
+    _, want_p = _relay_target(job_id, request, worker_name, dest_filename, subfolder)
+    with _relay_final_lock:
+        _relay_finals_load_locked()
+        rec = _relay_final_paths.get(job_id)
+    if rec and rec[0] == want_p and rec[2:] == (upload_id, expected_size) and _file_size_or_0(rec[1]) == expected_size:
+        return {"ok": True, "done": True, "received": expected_size, "final_dest_path": rec[1], "size": expected_size}
+    tmp_p = _relay_part_file(want_p, job_id, upload_id)
+    have = _file_size_or_0(tmp_p)
+    if have > expected_size:
+        _relay_drop_parts([tmp_p])
+        have = 0
+    return {"ok": True, "received": have}
 
 
 @fastapi_app.put("/api/jobs/{job_id}/relay_upload")
@@ -2059,154 +3127,71 @@ async def relay_upload_output_file(
     worker_name: str = "",
     dest_filename: str = "",
     subfolder: str = "",
-    expected_size: int = 0
+    expected_size: int = 0,
+    upload_id: str = "",
+    offset: int = 0
 ):
-    now_t = time.time()
+    """Hotový film od workeru, který do Outputs nevidí. S upload_id po částech (worker ≥ 2.16.0-dev.20): část musí navázat
+    na to, co už Manager má. Bez upload_id celý film jedním požadavkem (starší worker, který právě dokončuje úlohu)."""
+    _guard_worker_name(request, worker_name)
     if worker_name:
-        mc.active_workers[worker_name] = now_t
-
-    hdr_name = urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80]
-
-    def _prepare_relay_target():
-        with db_scope() as db:
-            job = db.query(models.Job).filter(models.Job.id == job_id).first()
-            if not job:
-                raise HTTPException(status_code=404, detail="Job not found")
-            # Výstup přijmout jen pro úlohu, která se právě převádí / ukládá, a jen od workeru, který ji má.
-            if (
-                job.status not in RELAY_UPLOAD_STATUSES
-                or not job.worker_name
-                or job.worker_name != worker_name
-                or (hdr_name and hdr_name != worker_name)
-            ):
-                mc.append_manager_log(
-                    f"[SECURITY] Odmítnut výstup úlohy {job_id} přes HTTP relay od {hdr_name or worker_name or '?'} "
-                    f"(stav {job.status}, worker úlohy {job.worker_name or '-'})."
-                )
-                raise HTTPException(status_code=409, detail="relay_upload_not_allowed")
-            mc.job_heartbeats[job_id] = time.time()
-            d_fn_l = os.path.basename((dest_filename or job.dest_path or f"job_{job_id}.mkv").replace("\\", "/"))
-            src_orig_l = job.source_path or mc.extract_orig_source_from_payload(job.hb_json_payload)
-
-        out_root = mc.get_manager_outputs_dir()
-        target_dir = out_root
-        if subfolder:
-            # Jediná úroveň podsložky; tečky na krajích pryč -> "..", "." ani "..\\" nevyjdou z Outputs.
-            safe_sub = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', subfolder.strip()).strip(" .")
-            if safe_sub:
-                target_dir = os.path.join(out_root, safe_sub)
-        if d_fn_l in ("", ".", ".."):
-            d_fn_l = f"job_{job_id}.mkv"
-        out_real = os.path.realpath(out_root)
-        want_p_l = os.path.normpath(os.path.join(target_dir, d_fn_l))
-        if os.path.commonpath([out_real, os.path.realpath(want_p_l)]) != out_real:
-            raise HTTPException(status_code=400, detail="Invalid destination path.")
-        # Pojistka: do Inputs (zdroje jsou jen pro čtení) ani přes zdroj úlohy se nikdy nezapisuje.
-        in_root = mc.get_manager_inputs_dir()
-        src_full, _, src_found = mc.resolve_input_path_smart(src_orig_l, in_root)
-        if mc.is_path_within(in_root, want_p_l) or (src_found and os.path.realpath(src_full) == os.path.realpath(want_p_l)):
-            mc.append_manager_log(mc.T("api_relay_target_in_inputs", job_id, want_p_l))
-            raise HTTPException(status_code=409, detail="output_target_in_inputs")
-
-        mc.ensure_shared_dir(target_dir)   # podsložka „ke kontrole“ v Outputs: otevřená práva jako dřív
-        # Existující soubor v Outputs se nikdy nepřepíše → „Název [ID 1234].mkv“. Opakovaný pokus téže úlohy
-        # (ztracená odpověď, nový pokus workeru) použije stejné jméno – je to její vlastní soubor.
-        with _relay_final_lock:
-            rec = _relay_final_paths.get(job_id)
-            own_l = bool(rec and rec[0] == want_p_l)
-            final_p_l = rec[1] if own_l else mc.free_output_path(want_p_l, job_id)
-        tmp_p_l = f"{final_p_l}.{job_id}.{secrets.token_hex(4)}.relay.tmp"
-        return d_fn_l, want_p_l, own_l, final_p_l, tmp_p_l
-
-    d_fn, want_p, own, final_p, tmp_p = await anyio.to_thread.run_sync(_prepare_relay_target)
-
-    def _finalize_relay_file():
-        # Před finálním přejmenováním ověřit, že úloha nebyla mezitím zrušena ani předána jinému workeru
-        with db_scope() as db:
-            j_chk = (
-                db.query(models.Job)
-                .options(defer(models.Job.hb_json_payload))
-                .filter(models.Job.id == job_id)
-                .first()
-            )
-            if not j_chk or j_chk.status not in RELAY_UPLOAD_STATUSES or j_chk.worker_name != worker_name:
-                raise HTTPException(status_code=409, detail="relay_upload_aborted_stale")
-        with _relay_final_lock:
-            eff_final = final_p
-            if not own and os.path.lexists(eff_final):  # mezitím vznikl jiný soubor stejného jména → další volné jméno
-                eff_final = mc.free_output_path(eff_final, job_id)
-            os.replace(tmp_p, eff_final)
-            mc._lru_set(_relay_final_paths, job_id, (want_p, eff_final), _RELAY_FINAL_PATHS_MAX)
-        try:
-            os.chmod(eff_final, 0o666)
-        except Exception:
-            pass
-        return eff_final
-
-    written = 0
-    wf = None
+        mc.active_workers[worker_name] = time.time()
+    parts = bool(upload_id)
+    if parts and not (_RELAY_UPLOAD_ID_RE.fullmatch(upload_id) and expected_size > 0 and 0 <= offset <= expected_size):
+        raise HTTPException(status_code=400, detail="upload_id")
+    d_fn, want_p = await anyio.to_thread.run_sync(_relay_target, job_id, request, worker_name, dest_filename, subfolder)
+    tmp_p = _relay_part_file(want_p, job_id, upload_id if parts else secrets.token_hex(4))
+    keep = False                                   # rozdělaný soubor po chybě nechat (nahrávání po částech na něj naváže)
+    if parts:
+        with _relay_parts_lock:
+            if tmp_p in _relay_busy:
+                raise HTTPException(status_code=503, detail="relay_part_busy")     # předchozí pokus ještě doběhne
+            _relay_busy.add(tmp_p)
     try:
-        wf = await anyio.to_thread.run_sync(lambda: open(tmp_p, "wb", buffering=16 * 1024 * 1024))
-        pending = bytearray()
-        flush_threshold = 4 * 1024 * 1024
-        try:
-            async for chunk in request.stream():
-                if chunk:
-                    pending.extend(chunk)
-                    written += len(chunk)
-                    if len(pending) >= flush_threshold:
-                        buf_out = bytes(pending)
-                        pending.clear()
-                        await anyio.to_thread.run_sync(wf.write, buf_out)
-                    now_u = time.time()
-                    mc.job_heartbeats[job_id] = now_u
-                    if worker_name:
-                        mc.active_workers[worker_name] = now_u
-            if pending:
-                await anyio.to_thread.run_sync(wf.write, bytes(pending))
-                pending.clear()
-        finally:
-            await anyio.to_thread.run_sync(wf.close)
-            wf = None
-
-        if expected_size > 0 and written != expected_size:
-            raise RuntimeError(f"Incomplete relay upload ({written} != expected {expected_size} bytes)")
-
-        eff_final_p = await anyio.to_thread.run_sync(_finalize_relay_file)
-        f_name = os.path.basename(eff_final_p)
+        if parts:
+            keep = True
+            if await anyio.to_thread.run_sync(_file_size_or_0, tmp_p) != offset:
+                raise HTTPException(status_code=503, detail="relay_offset")        # worker se zeptá, kolik Manager má
+            if offset == 0:
+                await anyio.to_thread.run_sync(_relay_parts_update, {tmp_p: job_id})
+        total = offset + await _relay_receive(request, tmp_p, offset, job_id, worker_name)
+        if parts and total < expected_size:
+            return {"ok": True, "received": total}
+        if expected_size > 0 and total != expected_size:
+            keep = False
+            raise RuntimeError(f"Incomplete relay upload ({total} != expected {expected_size} bytes)")
+        final_p = await anyio.to_thread.run_sync(_relay_finalize, job_id, worker_name, want_p, tmp_p, total, upload_id)
+        if parts:
+            await anyio.to_thread.run_sync(lambda: _relay_parts_update(drop=[tmp_p]))
+        f_name = os.path.basename(final_p)
         if f_name != d_fn:
             mc.append_manager_log(mc.T("api_relay_saved_new_name", job_id, d_fn, f_name))
         mc.append_manager_log(
-            mc.T("api_http_relay_received_verified", job_id, f_name, f'{written / 1024 ** 3:.2f}', worker_name)
+            mc.T("api_http_relay_received_verified", job_id, f_name, f'{total / 1024 ** 3:.2f}', worker_name)
         )
-        return {"ok": True, "final_dest_path": eff_final_p, "size": written}
-    except HTTPException:
-        try:
-            if wf is not None:
-                await anyio.to_thread.run_sync(wf.close)
-        except Exception:
-            pass
-        try:
-            if os.path.exists(tmp_p):
-                await anyio.to_thread.run_sync(os.remove, tmp_p)
-        except Exception:
-            pass
-        raise
+        return {"ok": True, "done": True, "final_dest_path": final_p, "size": total}
     except BaseException as e:
-        try:
-            if wf is not None:
-                await anyio.to_thread.run_sync(wf.close)
-        except Exception:
-            pass
-        try:
-            if os.path.exists(tmp_p):
-                await anyio.to_thread.run_sync(os.remove, tmp_p)
-        except Exception:
-            pass
-        if isinstance(e, Exception):
+        full = isinstance(e, OSError) and e.errno == errno.ENOSPC
+        if parts:
+            _relay_busy.discard(tmp_p)
+        if not keep or full:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(_relay_drop_parts, [tmp_p])
+            except Exception:
+                pass
+        if full:
+            mc.logger.error(f"Relay upload failed for job {job_id}: {e}")
+            raise HTTPException(status_code=507, detail="no_space")
+        if isinstance(e, ClientDisconnect):            # běžný výpadek, worker naváže; bez výpisu chyby v logu serveru
+            raise HTTPException(status_code=503, detail="interrupted")
+        if isinstance(e, Exception) and not isinstance(e, HTTPException):
             mc.logger.error(f"Relay upload failed for job {job_id}: {e}")
             raise HTTPException(status_code=500, detail="relay_upload_failed")
         raise
+    finally:
+        if parts:
+            _relay_busy.discard(tmp_p)
 
 
 # ==============================================================================
@@ -2224,7 +3209,19 @@ def _claim_waiting_job(db, job_id: int) -> bool:
         models.Job.id == job_id,
         models.Job.status == "WAITING"
     ).update({models.Job.status: "IN_PROGRESS"}, synchronize_session=False)
+    if claimed == 1:
+        mc.forget_left_job(job_id)
     return claimed == 1
+
+
+def _resume_left_job(job, worker_name: str, lj: dict):
+    """Worker po probuzení počítače pokračuje v úloze, kterou mu Manager při uspání vrátil do fronty (2.16.0-dev.19)."""
+    if job.error_code in mc.JOB_INFO_CODES:
+        job.error_code = None
+        job.error_detail = None
+    if lj:
+        setattr(job, "is_paused", bool(lj.get("paused")))
+        mc.append_manager_log(mc.T("api_worker_back_continues", worker_name, job.id, job.original_filename))
 
 
 @fastapi_app.get("/api/jobs/next")
@@ -2242,11 +3239,43 @@ def get_next_job(
     held: Optional[str] = None,
     storage_ok: Optional[str] = None
 ):
+    _guard_worker_name(request, worker_name)
     with job_assignment_lock:
         return _get_next_job_locked(
             worker_name, version, running, telemetry,
             power_mode_override, custom_cores_override, ui_lang_override, is_enabled_override, bool(update_blocked), held, storage_ok
         )
+
+
+def _poll_needs_write(worker_name: str, running, held, overrides) -> bool:
+    """S8 (2.16.0-dev.16, AUD-1.9b): bude dotaz workeru na úlohu něco zapisovat? Zápisová transakce (BEGIN IMMEDIATE)
+    drží zámek databáze, na který čekají ostatní zápisy (web, Příprava, hlášení průběhu). Běžný dotaz nečinného workeru
+    při prázdné frontě nic nezapisuje – pak stačí čtení. V pochybnostech zápisová transakce jako dřív."""
+    if any(o is not None and o != "" for o in overrides):
+        return True
+    try:
+        rep_run = {int(x) for x in json.loads(running)} if running else set()
+        rep_held = {int(x) for x in json.loads(held)} if held else set()
+    except Exception:
+        return True
+    if rep_held:
+        return True
+    try:
+        with db_scope() as db:
+            if db.query(models.Job.id).filter(models.Job.status == "WAITING").first() is not None:
+                return True                                # úlohu možná přidělí
+            if db.query(models.WorkerPolicy.worker_name).filter(models.WorkerPolicy.worker_name == worker_name).first() is None:
+                return True                                # nový worker – založí se mu politika
+            mine = db.query(models.Job.id, models.Job.status).filter(
+                models.Job.worker_name == worker_name,
+                models.Job.status.in_(list(mc.COMPUTE_ACTIVE_STATUSES) + ["WAITING_DISK"])).all()
+    except HTTPException:
+        return True
+    except Exception:
+        return True
+    if any(st == "WAITING_DISK" for _, st in mine):
+        return True
+    return {int(jid) for jid, _ in mine} != rep_run         # převzetí / vrácení rozběhnutých úloh
 
 
 def _get_next_job_locked(
@@ -2273,8 +3302,14 @@ def _get_next_job_locked(
         mc.AppState.ui_lang = ui_lang_override
         mc.save_manager_config()
 
+    if mc.worker_left_info(worker_name):
+        # dotaz odeslaný těsně před odhlášením workeru (2.16.0-dev.19): nic nepřidělit ani nepřevzít
+        return {"job_id": None, "ui_lang": mc.AppState.ui_lang}
+
+    need_write = _poll_needs_write(worker_name, running, held,
+                                   (power_mode_override, custom_cores_override, is_enabled_override))
     try:
-        with db_scope(immediate=True) as db:
+        with db_scope(immediate=need_write) as db:
             rep_run = []
             if running is not None:
                 try:
@@ -2289,9 +3324,11 @@ def _get_next_job_locked(
                         if rj and rj.status in mc.ACTIVE_JOB_STATUSES and rj.worker_name == worker_name:
                             mc.job_heartbeats[r_id] = now_t
                         elif rj and rj.status == "WAITING" and (rj.worker_name is None or rj.worker_name == worker_name):
+                            lj = mc.left_job(rj.id, worker_name)
                             if _claim_waiting_job(db, rj.id):
                                 rj.status = "IN_PROGRESS"
                                 rj.worker_name = worker_name
+                                _resume_left_job(rj, worker_name, lj)
                                 mc.job_heartbeats[r_id] = now_t
 
                     rep_held_pre = set()
@@ -2401,6 +3438,9 @@ def _get_next_job_locked(
             )
             if rep_run:
                 wait_all = [j for j in wait_all if j.id not in rep_run]
+            ed_locked = je.locked_ids()                 # úloha otevřená v editoru (Fronta → Upravit, 2.16.0-dev.3)
+            if ed_locked:
+                wait_all = [j for j in wait_all if j.id not in ed_locked]
 
             # Pokud worker hlásí nedostupné úložiště (SMB odpojeno, vypnutá VPN a není relay), nepřidělovat video úlohy
             mc.note_worker_storage_ok(worker_name, storage_ok)
@@ -2409,6 +3449,8 @@ def _get_next_job_locked(
 
             if not pol.is_enabled or mc.AppState.maintenance_mode:
                 return idle_resp
+            if wait_all and mc.hold_jobs_without_inputs(worker_name):
+                return idle_resp                             # zdroj by posílal Manager, ale sám svou složku Inputs nevidí
             if mc.worker_cooldown_left(worker_name) > 0:     # pauza po chybě přístupu ke zdroji (S1)
                 return idle_resp
             if mc.note_worker_tools_wait(worker_name):   # nemá ještě nástroje ze sady pro svou platformu (2.15)
@@ -2460,9 +3502,25 @@ def _get_next_job_locked(
             # Úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér ověřil testem (2.14).
             # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
             wait_list = [j for j in wait_all if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
+            # Úlohu se složkou výstupu (film s bonusy z Nových úloh, 2.16.0-dev.5) dostane jen worker, který složku umí;
+            # starší worker (čeká po neúspěšné aktualizaci) by výstup uložil do kořene Outputs. Ruční LPCM 1:1 u stopy
+            # (copy:pcm) a „Převést bez Pre-Muxu“ umí worker od 2.16.0-dev.14.
+            # S8 (2.16.0-dev.16, AUD-1.9b): obsah úlohy (JSON fronty, odložený sloupec) se čte jen pro starší worker
+            # a jedním dotazem – dřív se při každém dotazu workeru načítal zvlášť pro každou čekající úlohu, a to uvnitř
+            # zápisové transakce pod zámkem přidělování
+            old_out = not je.worker_supports_out_dir(version)
+            old_pcm = not ad.worker_version_ok(version)
+            if (old_out or old_pcm) and wait_list:
+                pl_map = dict(db.query(models.Job.id, models.Job.hb_json_payload)
+                              .filter(models.Job.id.in_([j.id for j in wait_list])).all())
+                if old_out:
+                    wait_list = [j for j in wait_list if not je.job_has_out_dir(pl_map.get(j.id))]
+                if old_pcm:
+                    wait_list = [j for j in wait_list
+                                 if ad.worker_ok_for(pl_map.get(j.id), version, bool(getattr(j, "no_premux", False)))]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
-            if mc.AppState.smart_premux and not can_premux:
-                wait_list = [j for j in wait_list if not mc.is_job_disc_or_iso(j)]
+            if not can_premux:
+                wait_list = [j for j in wait_list if not mc.job_needs_premux_worker(j)]
 
             # Opakování po chybě (2.14): úloha, která tu selhala, jde přednostně na jiný worker – jen když ji nějaký
             # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (na stejném PC by neprošla).
@@ -2472,6 +3530,8 @@ def _get_next_job_locked(
                     return False
                 return a == 2 or bool(mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t))
             wait_list = [j for j in wait_list if not _skip_failed_here(j)]
+            if mc.worker_no_dv(worker_name):               # 2.16.0-dev.28: bez Dolby Vision film nepřevádět
+                wait_list = [j for j in wait_list if not mc.job_wants_dv(j)]
 
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
@@ -2503,6 +3563,10 @@ def _get_next_job_locked(
                         chosen = j_cand
                         break
 
+            if chosen and not need_write:
+                # S8 (2.16.0-dev.16): čtecí dotaz (při kontrole byla fronta prázdná) úlohu nepřiděluje – úloha přibyla
+                # mezitím; worker ji dostane příštím dotazem (za pár sekund) v zápisové transakci
+                return idle_resp
             if chosen:
                 if not _claim_waiting_job(db, chosen.id):
                     db.rollback()
@@ -2512,7 +3576,7 @@ def _get_next_job_locked(
                 chosen.progress = 0.0
                 chosen.worker_name = worker_name
                 chosen.worker_version = version
-                if (chosen.attempt_count or 0) == 0:
+                if (chosen.attempt_count or 0) == 0 or chosen.error_code in mc.JOB_INFO_CODES:
                     chosen.error_code = None
                     chosen.error_detail = None
                 setattr(chosen, "disk_hold_reason", "")
@@ -2545,7 +3609,9 @@ def _get_next_job_locked(
 
                 stg_m = getattr(pol, 'staging_mode', mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode
                 use_loc = bool(pol.use_local_temp)
-                eff_premux = bool(mc.AppState.smart_premux and can_premux)
+                eff_premux = bool(mc.AppState.smart_premux and can_premux and not getattr(chosen, "no_premux", False))
+                # doplňky HB Clusteru této úlohy: ruční volba → preset → Nastavení (2.16.0-dev.14, R14)
+                _addons = ad.values(j_pl)
 
                 return {
                     "job_id": jid,
@@ -2556,12 +3622,17 @@ def _get_next_job_locked(
                     "convert_ass_to_srt": mc.AppState.convert_ass_to_srt,
                     "ass_srt_mode": mc.AppState.ass_srt_mode,
                     "burn_in_mode": mc.AppState.burn_in_subs,
-                    "dts_hd_mode": mc.AppState.dts_hd_mode,
-                    "auto_clean_empty_subs": mc.AppState.auto_clean_empty_subs,
-                    "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
+                    "dts_hd_mode": _addons["dts"],     # Rozdělit / Sloučit u úlohy (2.16.0-dev.3), preset, Nastavení
+                    # složka výstupu ve složce Outputs (film s bonusy, 2.16.0-dev.5); starší worker klíč ignoruje
+                    "out_dir": je.job_out_dir(j_pl),
+                    "auto_clean_empty_subs": _addons["clean"],
+                    "auto_extract_forced_subs": _addons["forced"],
                     "write_mkv_stats": mc.AppState.write_mkv_stats,
-                    "lpcm_passthru": mc.AppState.lpcm_passthru,
+                    # technické údaje o převodu do výsledného MKV (2.16.0-dev.3); starší worker klíč ignoruje
+                    "encoding_tags": je.encoding_tags_info(j_pl) if getattr(mc.AppState, "write_encoding_tags", True) else None,
+                    "lpcm_passthru": _addons["lpcm"],
                     "smart_premux": eff_premux,
+                    "no_premux": bool(getattr(chosen, "no_premux", False)),   # Převést bez Pre-Muxu (2.16.0-dev.14)
                     "ineffective_action": mc.AppState.ineffective_action,
                     "ineffective_prefix": mc.AppState.ineffective_prefix,
                     "ineffective_subfolder": mc.AppState.ineffective_subfolder,
@@ -2585,6 +3656,108 @@ def _get_next_job_locked(
     except Exception as e:
         mc.logger.error(f"Error in get_next_job: {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+
+
+# ------------------------------------------------------------------------------
+# SERVISNÍ ÚLOHY (2.16.0-dev.6) – sken Nových úloh na workerech (service_tasks.py)
+# Worker ≥ 2.16.0-dev.6 se ptá zvláštním vláknem (i s vypnutým příjmem úloh – volba „I při pozastavení“); starší
+# worker tyhle adresy nezná, takže servisní úlohu nikdy nedostane. Schvalování workerů platí (cesta /api/jobs/…).
+# ------------------------------------------------------------------------------
+SVC_RESULT_MAX = 32 * 1024 * 1024        # sken celého DVD je ~1 MB, titul Blu-ray ~0,2 MB
+
+
+def _svc_card_view(w_name: str, hb: str, version: str) -> dict:
+    """Stav servisních úloh pro kartu workeru. Worker 2.16.0-dev.6 a novější, který se zatím nezeptal (start,
+    aktualizace), není „starší verze“ – karta pak nic neukazuje."""
+    v = svc.worker_view(w_name, hb)
+    if v.get("why") == "none" and svc.version_ok(version):
+        v["why"] = ""
+    return v
+
+
+def _svc_flag(v) -> bool:
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _svc_worker(request: Request, worker_name: str) -> str:
+    """Worker mluví jen za sebe: s klíčem workeru platí jméno svázané s klíčem."""
+    bound = getattr(request.state, "worker_bound_name", "") or ""
+    return mc.sanitize_display_name(bound or worker_name, "")[:80]
+
+
+class SvcProgressData(BaseModel):
+    worker_name: str = ""
+    frac: Optional[float] = None
+
+
+@fastapi_app.get("/api/jobs/svc/next")
+def api_svc_next(request: Request, worker_name: str = "", version: str = "", proto: int = 0, busy: str = "0",
+                 direct: str = "0", hb: str = "", night: str = "0", kinds: str = "", help: Optional[str] = None,
+                 help_paused: Optional[str] = None, slots: Optional[int] = None, running: Optional[str] = None):
+    w = _svc_worker(request, worker_name)
+    if not w:
+        raise HTTPException(status_code=400, detail="worker_name")
+    chg = help is not None or help_paused is not None
+    try:
+        with db_scope(commit=chg, immediate=chg) as db:
+            pol = mc.get_or_create_worker_policy(db, w)
+            changed = False
+            if help is not None and mc.sanitize_svc_help(help) != mc.worker_svc_help(pol):
+                pol.svc_help = mc.sanitize_svc_help(help)          # změna v okně Windows workeru
+                changed = True
+            if help_paused is not None and _svc_flag(help_paused) != bool(pol.svc_paused):
+                pol.svc_paused = _svc_flag(help_paused)
+                changed = True
+            if changed:
+                db.flush()
+                mc.save_manager_config(db)
+                mc.append_manager_log(mc.T("svc_log_setting", w, mc.T("wrk_svc_help_" + mc.worker_svc_help(pol)),
+                                           mc.T("svc_yes" if pol.svc_paused else "svc_no")))
+            help_mode, help_p, enabled = mc.worker_svc_help(pol), bool(pol.svc_paused), bool(pol.is_enabled)
+    except HTTPException:
+        raise
+    except Exception as e:
+        mc.logger.error(f"Service task poll failed ({w}): {e}")
+        raise HTTPException(status_code=503, detail="database_busy")
+    mc.active_workers[w] = time.time()
+    if mc.worker_left_info(w):
+        return {"task": None, "help": help_mode, "help_paused": help_p, "poll_s": svc.POLL_S, "proto": svc.PROTO}
+    return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night),
+                    [k for k in str(kinds or "").split(",") if k][:10], help_mode, help_p, enabled,
+                    slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
+
+
+@fastapi_app.post("/api/jobs/svc/{tid}/progress")
+def api_svc_progress(tid: int, data: SvcProgressData, request: Request):
+    w = _svc_worker(request, data.worker_name)
+    if not w:
+        raise HTTPException(status_code=400, detail="worker_name")
+    mc.active_workers[w] = time.time()
+    return svc.progress(w, tid, data.frac)
+
+
+@fastapi_app.post("/api/jobs/svc/{tid}/result")
+async def api_svc_result(tid: int, request: Request):
+    try:
+        cl = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        cl = 0
+    if cl > SVC_RESULT_MAX:
+        raise HTTPException(status_code=413, detail="too_large")
+    raw = await request.body()
+    if len(raw) > SVC_RESULT_MAX:
+        raise HTTPException(status_code=413, detail="too_large")
+    try:
+        body = json.loads(raw.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="bad_json")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="bad_json")
+    w = _svc_worker(request, str(body.get("worker_name") or ""))
+    if not w:
+        raise HTTPException(status_code=400, detail="worker_name")
+    data = body.get("data") if isinstance(body.get("data"), dict) else None
+    return svc.result(w, tid, bool(body.get("ok")), data, str(body.get("error") or "")[:300], bool(body.get("returned")))
 
 
 # ------------------------------------------------------------------------------
@@ -2626,7 +3799,7 @@ def _hdr_worker_name(request) -> str:
 
 
 def _owner_gone(owner: str) -> bool:
-    return (time.time() - mc.active_workers.get(owner or "", 0)) > OWNER_GONE_S
+    return (time.time() - mc.worker_seen_ts(owner)) > OWNER_GONE_S
 
 
 def _contender_wins(job, c_rank: int, c_progress: float = 0.0, c_eta: int = 0):
@@ -2679,7 +3852,8 @@ def _revoked_resp(job_id: int, worker: str, owner: str, reason: str = "", **extr
 
 
 @fastapi_app.post("/api/jobs/{job_id}/progress")
-def update_progress(job_id: int, data: ProgressData):
+def update_progress(job_id: int, data: ProgressData, request: Request):
+    _guard_worker_name(request, data.worker_name)
     now_t = time.time()
     w_clean = str(data.worker_name or "").strip()
     valid_w = bool(w_clean) and w_clean.lower() != "unknown"
@@ -2738,10 +3912,16 @@ def update_progress(job_id: int, data: ProgressData):
                 # Pozastavenou úlohu uživatel schválně pozastavil – update_progress ji nikdy samovolně neoživuje.
                 return {"success": True, "status": "PAUSED", "is_paused": True, **base_r}
 
+            left_j = mc.left_job(job_id, data.worker_name) if valid_w else {}
+            if left_j and mc.worker_left_info(data.worker_name):
+                # hlášení, které doběhlo až po odhlášení workeru (2.16.0-dev.19): úloha už čeká ve frontě na jiný worker
+                return {"success": True, "status": "WAITING", "is_paused": False, **base_r}
+
             if job.status == "WAITING" and valid_w and (job.worker_name is None or job.worker_name == data.worker_name):
                 if _claim_waiting_job(db, job.id):
                     job.status = "IN_PROGRESS"
                     job.worker_name = data.worker_name
+                    _resume_left_job(job, data.worker_name, left_j)
                 else:
                     db.refresh(job)
 
@@ -2787,6 +3967,8 @@ def update_progress(job_id: int, data: ProgressData):
                 job.premux_applied = data.premux_applied
             if data.premux_status:
                 setattr(job, "premux_status", data.premux_status)
+            if data.devs is not None:
+                job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
 
             if job.status in ("PREMUX", "IN_PROGRESS", "STAGING") and data.step_message is not None:
                 # STAGING (2.15, D-1): „Sdílená kopie (ID …)“ – úloha čeká na kopii zdroje, kterou dělá jiná úloha
@@ -2819,7 +4001,11 @@ def update_progress(job_id: int, data: ProgressData):
 
 
 @fastapi_app.post("/api/jobs/{job_id}/request_upload")
-def job_request_upload_slot(job_id: int, req: UploadSlotRequest):
+def job_request_upload_slot(job_id: int, req: UploadSlotRequest, request: Request):
+    _guard_worker_name(request, req.worker_name)
+    if mc.worker_left_info(req.worker_name):
+        # worker mezitím končí (2.16.0-dev.19): hotový film si nechá a nahraje ho, až se vrátí
+        return {"allowed": False, "reason": mc.T("api_worker_left_held_reason", req.worker_name)}
     mc.active_workers[req.worker_name] = time.time()
     slot_reserved = False
     try:
@@ -2841,11 +4027,17 @@ def job_request_upload_slot(job_id: int, req: UploadSlotRequest):
 
             mc.job_heartbeats[job_id] = time.time()
             res = mc.request_output_upload_slot(job_id, req.worker_name, req.out_size_bytes, force_override=req.force)
+            if not res.get("allowed") and _relay_drop_parts([p for p, j in _relay_parts_update().items() if j == job_id]):
+                # místo zabírá vlastní rozdělané nahrávání téhle úlohy → smazat ho a zeptat se znovu
+                res = mc.request_output_upload_slot(job_id, req.worker_name, req.out_size_bytes, force_override=req.force)
             slot_reserved = bool(res.get("allowed"))
 
             # i úloha ve stavu ERROR / WAITING (worker po výpadku vypadl z fronty) se hotovým převodem „oživí“
             if job.status in ("WAITING", "ERROR"):
                 mc.append_manager_log(mc.T("api_job_finished_back", job_id, req.worker_name))
+                mc.forget_left_job(job_id)
+                if job.error_code in mc.JOB_INFO_CODES:
+                    job.error_code = job.error_detail = None
             setattr(job, "is_paused", False)
             job.worker_name = req.worker_name
             if req.out_size_bytes > 0:
@@ -2878,7 +4070,8 @@ def job_request_upload_slot(job_id: int, req: UploadSlotRequest):
 
 
 @fastapi_app.post("/api/jobs/{job_id}/waiting_disk")
-def job_report_waiting_disk(job_id: int, req: WaitingDiskReport):
+def job_report_waiting_disk(job_id: int, req: WaitingDiskReport, request: Request):
+    _guard_worker_name(request, req.worker_name)
     mc.active_workers[req.worker_name] = time.time()
 
     obsolete = False
@@ -2946,6 +4139,15 @@ def _update_job_phase(job_id: int, new_status: str, reset_transfer: bool = False
             )
             if job and w_name and job.worker_name and job.worker_name != w_name:
                 return {"success": False, "status": "REVOKED"}      # fázi mění jen worker, který úlohu má
+            lj = mc.left_job(job_id, w_name) if job and w_name else {}
+            if lj and job.status == "WAITING" and not mc.worker_left_info(w_name) and _claim_waiting_job(db, job_id):
+                job.worker_name = w_name                            # probuzený počítač pokračuje (např. rovnou kopírováním)
+                job.status = "IN_PROGRESS"
+                _resume_left_job(job, w_name, lj)
+            if job and (mc.worker_left_info(w_name) or (job.status == "WAITING" and mc.is_left_job(job_id))):
+                # hlášení, které doběhlo až po odhlášení workeru (2.16.0-dev.19): úloha už je ve frontě (nebo čeká hotový
+                # film na jeho návrat) a fáze končícího převodu na tom nic nemění
+                return {"success": False, "status": "LEFT"}
             if job and job.status not in ["CANCELLED", "COMPLETED", "ERROR"]:
                 mc.job_heartbeats[job_id] = time.time()
                 job.status = new_status
@@ -2988,6 +4190,7 @@ def job_copying(job_id: int, request: Request):
 
 @fastapi_app.post("/api/jobs/{job_id}/complete")
 def complete_job(request: Request, job_id: int, data: CompleteData = None):
+    _guard_worker_name(request, getattr(data, "worker_name", ""))
     c_name = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
@@ -3055,7 +4258,17 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     setattr(job, "premux_status", "FALLBACK" if mc.AppState.smart_premux else "OFF")
                 if data.final_dest_path:
                     job.dest_path = data.final_dest_path
+                if data.devs is not None:
+                    job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
+                job.hbc_out = ad.out_tracks(data.out_tracks)
+            # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4) – S6 (2.16.0-dev.16, AUD-1.8): až po
+            # zápisu skutečné cesty výsledku (worker mohl název upravit, např. „Název [ID 1234].mkv“ při kolizi)
+            prep.record_done(db, job)
             mc.populate_job_static_metadata(job, allow_disk_probe=False)
+            # Dokončené ukazují odchylky tak, jak byly při převodu (ne proti pozdějšímu Nastavení)
+            job.hbc_devs = ad.freeze_static(getattr(job, "hbc_devs", None), getattr(job, "hbc_meta", None))
+            job.hbc_plan = ad.freeze_plan(getattr(job, "hbc_plan", None),
+                                          ad.lpcm_kept(data.lpcm_tracks_muxed, job.hbc_devs) if data else None)
             mc.record_job_to_encoding_stats(db, job)
             _eta_pol = db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == job.worker_name).first() if job.worker_name else None
             mc.eta_record_completed_job(db, job, float(data.duration_sec or 0) if data else 0.0,
@@ -3077,11 +4290,12 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
 
 
 @fastapi_app.post("/api/jobs/{job_id}/cancel")
-def worker_cancel_job(job_id: int, data: JobCancelRequest = None):
+def worker_cancel_job(job_id: int, request: Request, data: JobCancelRequest = None):
     """
     Worker odmítl úlohu hned po přidělení (např. nedostupné úložiště bez HTTP relay).
     Úloha se bez penalizace (attempt_count se nemění) vrátí na začátek fronty.
     """
+    _guard_worker_name(request, (data.worker_name if data else "") or "")
     w_req = mc.sanitize_display_name((data.worker_name if data else "") or "")
     reason = str((data.reason if data else "") or "")[:200]
     with db_scope(commit=True, immediate=True) as db:
@@ -3105,6 +4319,7 @@ def worker_cancel_job(job_id: int, data: JobCancelRequest = None):
 
 @fastapi_app.post("/api/jobs/{job_id}/error")
 def worker_reported_error(request: Request, job_id: int, data: ErrorData = None):
+    _guard_worker_name(request, getattr(data, "worker_name", ""))
     caller_w = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
     try:
         with db_scope(commit=True, immediate=True) as db:
@@ -3124,6 +4339,11 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 )
                 return {"success": False, "ignored": "not_owner"}
 
+            if job.status == "WAITING" and not job.worker_name and mc.left_job(job_id, caller_w):
+                # worker se odhlásil a Manager mu úlohu vrátil do fronty; chyba patří převodu, který ukončilo vypnutí
+                # nebo uspání počítače – pokus se nepočítá (2.16.0-dev.19)
+                return {"success": False, "ignored": "worker_left"}
+
             mc.release_output_upload_slot(job_id)
             setattr(job, "is_paused", False)
 
@@ -3141,18 +4361,44 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                     mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
                     job.error_code = "ERR_NAS_UNREACHABLE"
                     job.error_detail = w_name or ""
+                elif mc.sources_gone(w_name):
+                    # vypadl NAS i pro Manager: úloha, kterou si worker vzal těsně předtím, počká ve frontě jako ostatní
+                    # (hold_jobs_without_inputs) a pokus se nepočítá; do 2.16.0-dev.23 skončila chybou „zdroj nenalezen“
+                    mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
+                    job.error_code = "ERR_NAS_UNREACHABLE"
+                    job.error_detail = w_name or ""
                 else:
                     job.attempt_count += 1
                     job.status = "ERROR"
                     job.error_code = "ERR_SOURCE_MISSING"
                     mc.job_heartbeats.pop(job.id, None)
                     mc.job_assigned_time.pop(job.id, None)
+            elif data and data.error_code == mc.ERR_NO_DV:
+                # HandBrake na workeru by vynechal Dolby Vision (2.16.0-dev.28): „lib“ = jiný worker ho umět může, úloha
+                # na něj počká a pokus se nepočítá; „enc“ = neumí ho kodér úlohy a barvy by byly špatné všude
+                prof, why = (str(data.error_detail or "").split("|") + ["", ""])[:2]
+                if why == "enc":
+                    job.status = "ERROR"
+                    mc.job_heartbeats.pop(job.id, None)
+                    mc.job_assigned_time.pop(job.id, None)
+                else:
+                    mc.note_worker_no_dv(w_name or "")
+                    mc.note_job_dv(job.id)
+                    mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
+                job.error_code = mc.ERR_NO_DV
+                job.error_detail = f"{prof}|{why}|{w_name or ''}"
+                mc.append_manager_log(mc.T("api_job_no_dv_enc" if why == "enc" else "api_job_no_dv", job_id, job.original_filename, w_name or "?", prof))
+                return {"success": True}
             elif data and data.error_code == "ERR_HELD_OUTPUT_LOST":
                 mc.mark_held_disk_job_lost(db, job, w_name or "")
                 return {"success": True}
             else:
-                job.attempt_count += 1
                 err_code = data.error_code if (data and data.error_code) else "ERR_HB_FAILED"
+                # Zdroj se nevejde na disk workeru (bez sdílených složek ho stahuje celý): není to chyba úlohy – když ji může
+                # vzít jiný worker, kterému se to ještě nestalo, pokus se nepočítá (2.16.0-dev.20)
+                if not (err_code == "ERR_WORKER_DISK_FULL" and w_name
+                        and any(not mc.job_avoids_worker(job, x) for x in mc.job_other_candidates(db, job, exclude={w_name}))):
+                    job.attempt_count += 1
                 raw_det = data.error_detail if (data and data.error_detail) else ""
                 err_det = f"[{w_name}] {raw_det}".strip() if w_name else raw_det
                 # Fáze chyby (2.14): worker hlásí, jestli selhal samotný HandBrake (encode), kontrola výstupu (audit),
@@ -3202,8 +4448,9 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
 
 
 @fastapi_app.get("/api/jobs/{job_id}/status")
-def get_job_status(job_id: int, worker_name: str = "", held_check: bool = False):
+def get_job_status(job_id: int, request: Request, worker_name: str = "", held_check: bool = False):
     """Čistě čtecí (read-only) kontrola stavu úlohy – nikdy nemění stav v databázi."""
+    _guard_worker_name(request, worker_name)
     now_t = time.time()
     if worker_name:
         mc.active_workers[worker_name] = now_t
@@ -3287,6 +4534,19 @@ def api_v2_toolset_switch():
     if not mc.toolsets.switch_to_newest():
         raise HTTPException(status_code=409, detail=mc.T("api_toolset_no_newer"))
     return _toolset_payload()
+
+
+class ToolsetPrepareData(BaseModel):
+    platform: str = "windows"
+
+
+@fastapi_app.post("/api/v2/toolset/prepare")
+def api_v2_toolset_prepare(data: ToolsetPrepareData):
+    """S9 (2.16.0-dev.16): nástroje platformy předem (balíček Windows workeru s nástroji) – vrací hned, stav sleduje web."""
+    plat = str(data.platform or "windows")
+    if plat not in mc.toolsets.PLATFORMS:
+        raise HTTPException(status_code=400, detail="bad_platform")
+    return {"ok": True, **mc.toolsets.prepare_platform(plat)}
 
 
 @fastapi_app.post("/api/v2/toolset/unpin")
@@ -3394,16 +4654,18 @@ def api_v2_get_state(request: Request):
         all_names = sorted(set(list(pol_map.keys()) + list(mc.active_workers.keys())))
         # Odhad času převodu pro každou čekající úlohu a každý online worker, který ji smí převést (2.14)
         eta_online = {n for n in all_names
-                      if (now_t - (mc.active_workers.get(n) or 0)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
+                      if (now_t - mc.worker_seen_ts(n)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
         try:
             mc.annotate_queue_eta(sorted_q, q_ser, pol_map, eta_online)
         except Exception as e:
             mc.logger.error(f"Error estimating queue times: {e}")
 
         w_list = []
+        svc_hb = prep.hb_version_nowait()
         for w_name in all_names:
             l_seen = mc.active_workers.get(w_name, 0)
-            on_flag = (now_t - l_seen) <= 45 if l_seen else False
+            w_left = mc.worker_left_info(w_name)           # odhlášený worker (vypnutý počítač, ukončený program)
+            on_flag = (now_t - l_seen) <= 45 if (l_seen and not w_left) else False
             pol = pol_map.get(w_name)
             # 2.15.0-dev.21: offline worker bez živého hlášení (po restartu Manageru) = poslední známé údaje z databáze;
             # worker, o kterém Manager nic neví, má neznámý systém (is_windows None) – dřív se ukazoval jako Windows
@@ -3424,6 +4686,7 @@ def api_v2_get_state(request: Request):
                 "gpu": mc.worker_gpu_summary(w_name, t_data),
                 "is_online": on_flag,
                 "last_seen_ts": int(l_seen) if l_seen else 0,
+                "left": {"reason": w_left["reason"], "ts": int(w_left["ts"])} if w_left else None,
                 "is_enabled": pol.is_enabled if pol else True,
                 "cooldown_left_s": mc.worker_cooldown_left(w_name),
                 "cooldown_reason": (mc.worker_cooldown.get(w_name) or {}).get("reason", ""),
@@ -3437,10 +4700,14 @@ def api_v2_get_state(request: Request):
                 "max_slots": int(pol.max_slots if pol else def_ms),
                 "capability": cap_v,
                 "allow_4k": a4k_v,
+                "no_dv": mc.worker_no_dv(w_name),
                 "staging_mode": (getattr(pol, "staging_mode", mc.AppState.default_staging_mode) if pol else mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
                 "power_mode": (getattr(pol, "power_mode", mc.AppState.default_power_mode) if pol else mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
                 "custom_cores": mc.parse_custom_cores_list(getattr(pol, "custom_cores", "")) if pol else [],
                 "prioritize_4k": bool(pol.prioritize_4k) if pol else mc.AppState.default_prioritize_4k,
+                "svc_help": mc.worker_svc_help(pol),
+                "svc_paused": bool(getattr(pol, "svc_paused", False)) if pol else False,
+                "svc": _svc_card_view(w_name, svc_hb, disp["version"]),
                 "use_local_temp": u_loc,
                 "premux_capable": pm_ok,
                 "version": disp["version"],
@@ -3455,6 +4722,8 @@ def api_v2_get_state(request: Request):
                 "windows_settings": mc.get_worker_windows_settings_view(w_name) if is_win is True else None,
                 "telemetry": t_data,
                 "handshake": hs_data,
+                "storage": mc.worker_storage_view(w_name, t_data),
+                "storage_lost": mc.worker_storage_lost(t_data),
                 "history": list(mc.worker_telemetry_history.get(w_name, [])),
             })
 
@@ -3470,6 +4739,8 @@ def api_v2_get_state(request: Request):
             "server_time": int(now_t),
             "version": mc.MANAGER_VERSION,
             "manager_version": mc.MANAGER_VERSION,
+            "manager_uptime_s": int(time.monotonic() - mc.MANAGER_STARTED_MONO),
+            "workers_connect_grace_s": mc.WORKERS_CONNECT_GRACE_S,
             "tz_offset_min": mc.utc_offset_minutes(),
             "eta_accuracy": mc.eta_accuracy_summary(),
             "worker_target_version": mc.WORKER_VERSION,
@@ -3497,6 +4768,9 @@ def api_v2_get_state(request: Request):
                 "auto_clean_empty_subs": mc.AppState.auto_clean_empty_subs,
                 "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                 "write_mkv_stats": mc.AppState.write_mkv_stats,
+                "write_encoding_tags": bool(getattr(mc.AppState, "write_encoding_tags", True)),
+                "prep_interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", True)),
+                **_prep_settings_view(),
                 "lpcm_passthru": mc.AppState.lpcm_passthru,
                 "gpu_hw_decode": mc.AppState.gpu_hw_decode,
                 "qsv_low_power": mc.AppState.qsv_low_power,
@@ -3540,6 +4814,7 @@ def api_v2_get_state(request: Request):
             "queue_4k_unservable": bool(w_list) and not any(
                 bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
             "workers": w_list,
+            "system_tasks": mc.system_tasks_snapshot(w_list),       # 2.16.0-dev.18: aktualizace workerů ve Frontě
             "queue": q_ser,
             "analytics": mc.get_cached_analytics(db),
         }
@@ -3563,7 +4838,7 @@ def api_v2_encoders():
     now_t = time.time()
     workers = {}
     for w_name in sorted(set(list(mc.active_workers.keys()) + list(mc.worker_telemetry.keys()))):
-        seen = mc.active_workers.get(w_name, 0)
+        seen = mc.worker_seen_ts(w_name)
         workers[w_name] = {
             "online": bool(seen) and (now_t - seen) <= 45,
             "hw_encoders": sorted(mc.worker_verified_encoders(w_name)),
@@ -3739,7 +5014,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
     is_w_auth = bool(getattr(request.state, "is_worker_auth", False))
     w_bound = getattr(request.state, "worker_bound_name", "") or ""
     if is_w_auth and act not in ("freeze", "unfreeze"):
-        mc.append_manager_log(f"[SECURITY] Worker „{w_bound or '?'}“ se pokusil o zakázanou akci nad úlohami: {act}.")
+        mc.append_manager_log(mc.T("sec_log_wk_job_act", w_bound or '?', act))
         raise HTTPException(status_code=403, detail="worker_action_not_allowed")
     if act == "release_disk":
         with db_scope(commit=True, immediate=True) as db:
@@ -3777,7 +5052,19 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
 
     try:
         with db_scope(commit=True, immediate=True) as db:
-            if act in ("freeze", "unfreeze"):
+            if act in ("no_premux", "premux_on"):
+                # „Převést bez Pre-Muxu“ u čekající úlohy z disku (2.16.0-dev.14, R5 A) – dostane ji i worker bez
+                # Lokálního disku; „zpět“ vrátí Smart Pre-Mux
+                for j in (db.query(models.Job).options(defer(models.Job.hb_json_payload))
+                          .filter(models.Job.id.in_(req.job_ids)).all()):
+                    if j.status not in ("WAITING", "PAUSED"):
+                        continue
+                    want = act == "no_premux"
+                    if bool(getattr(j, "no_premux", False)) != want:
+                        j.no_premux = want
+                        _note("api_jobs_no_premux_user" if want else "api_jobs_premux_on_user", j)
+                        aff += 1
+            elif act in ("freeze", "unfreeze"):
                 target_pause = (act == "freeze")
                 for jid in req.job_ids:
                     j = (
@@ -4162,6 +5449,10 @@ def api_v2_bulk_update_worker_policy(req: V2WorkerPolicyRequest):
                     pol.is_enabled = bool(req.is_enabled)
                     if pol.is_enabled:
                         mc.clear_worker_intake_off_reason(w_name)
+                if req.svc_help is not None:
+                    pol.svc_help = mc.sanitize_svc_help(req.svc_help)
+                if req.svc_paused is not None:
+                    pol.svc_paused = bool(req.svc_paused)
                 if _reconcile_4k_slots(pol, old_state):
                     n_fixed += 1
                 aff += 1
@@ -4182,10 +5473,10 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
     w_bound = getattr(request.state, "worker_bound_name", "") or ""
     if is_w_auth:
         if w_bound and w_bound != worker_name:
-            mc.append_manager_log(f"[SECURITY] Worker „{w_bound}“ se pokusil změnit politiku cizího workeru „{worker_name}“.")
+            mc.append_manager_log(mc.T("sec_log_wk_foreign_policy", w_bound, worker_name))
             raise HTTPException(status_code=403, detail="worker_policy_not_allowed")
         if any(getattr(req, f) is not None for f in ("capability", "allow_4k", "max_slots", "staging_mode", "prioritize_4k", "use_local_temp", "gpu_slots", "gpu_slots_dev")):
-            mc.append_manager_log(f"[SECURITY] Worker „{w_bound or worker_name}“ se pokusil změnit vyhrazené pole politiky.")
+            mc.append_manager_log(mc.T("sec_log_wk_reserved", w_bound or worker_name))
             raise HTTPException(status_code=403, detail="worker_policy_field_not_allowed")
     try:
         with db_scope(commit=True, immediate=True) as db:
@@ -4226,6 +5517,10 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
             if req.is_enabled is True:
                 mc.AppState.maintenance_mode = False
                 mc.clear_worker_intake_off_reason(worker_name)
+            if req.svc_help is not None:
+                pol.svc_help = mc.sanitize_svc_help(req.svc_help)
+            if req.svc_paused is not None:
+                pol.svc_paused = bool(req.svc_paused)
             note = _reconcile_4k_slots(pol, old_state)
             db.flush()
             pm_ok = mc.enforce_premux_local_disk_guard(db)
@@ -4233,7 +5528,8 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
             return {"ok": True, "smart_premux": mc.AppState.smart_premux, "premux_allowed": pm_ok, "note": note,
                     "policy": {"max_slots": int(pol.max_slots or 0), "capability": pol.capability or "all",
                                "allow_4k": mc.worker_allows_4k(pol), "prioritize_4k": bool(pol.prioritize_4k),
-                               "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol)}}
+                               "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol),
+                               "svc_help": mc.worker_svc_help(pol), "svc_paused": bool(pol.svc_paused)}}
     except HTTPException:
         raise
     except Exception as e:
@@ -4317,6 +5613,7 @@ def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = Fals
         db.flush()
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
+        svc.forget_worker(worker_name)
         mc.save_manager_config(db)
     out = {"ok": True, "revoked": 0}
     if revoke:
@@ -4340,7 +5637,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
             and set(req.settings.keys()) <= {"ui_lang"}
         )
         if not allowed_lang_only:
-            mc.append_manager_log(f"[SECURITY] Worker „{w_bound}“ se pokusil o zakázanou akci clusteru: {act}.")
+            mc.append_manager_log(mc.T("sec_log_wk_cluster_act", w_bound, act))
             raise HTTPException(status_code=403, detail="worker_action_not_allowed")
     action_extra = {}
     try:
@@ -4387,6 +5684,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     .filter(models.Job.status == "WAITING_DISK")
                     .all()
                 )
+                # hotové filmy odhlášených workerů čekají na svůj worker, ne na disk – tlačítko na ně nesahá (2.16.0-dev.31)
+                held_jobs = [j for j in held_jobs if not (j.worker_name and mc.worker_left_info(j.worker_name))]
                 released_ids, lost_ids = mc.release_or_fail_held_disk_jobs(db, held_jobs)
                 action_extra = {"released_count": len(released_ids), "lost_count": len(lost_ids), "lost_ids": lost_ids}
             elif act == "stop_all_active":
@@ -4453,9 +5752,10 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 for bk in (
                     "onboarding_done",
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
-                    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
-                    "smart_premux", "auto_update_binaries", "auto_update_cluster",
-                    "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full"
+                    "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
+                    "qsv_low_power", "smart_premux", "auto_update_binaries", "auto_update_cluster",
+                    "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full",
+                    "prep_interlace_auto"
                 ):
                     if bk in req.settings:
                         setattr(mc.AppState, bk, False if (bk == "smart_premux" and not pm_ok) else bool(req.settings[bk]))
@@ -4508,7 +5808,11 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                         else:
                             val_p = mc.sanitize_path(req.settings[pk]) if pk.endswith("_dir") else str(req.settings[pk]).strip()
                         setattr(mc.AppState, pk, val_p)
+                # Nové úlohy (2.16.0-dev.4): pravidla stop, názvy, verze 1080p, úklid seznamu, skeny, výchozí preset
+                prep_changed = _apply_prep_settings(req.settings)
                 mc.save_manager_config()
+                if prep_changed:
+                    prep.ENGINE.bump()
                 if "auto_update_binaries" in req.settings:
                     mc.toolsets.tick(force=True)   # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
     except HTTPException:
@@ -4523,6 +5827,132 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
         "ui_lang": mc.AppState.ui_lang,
         **action_extra
     }
+
+
+def _resync_film_folders_later():
+    time.sleep(1.0)
+    try:
+        n = je.resync_film_folders()
+        if n:
+            mc.append_manager_log(mc.T("prep_log_folders_resync", n))
+    except Exception as e:
+        mc.logger.warning(f"prep: film folder resync failed: {e}")
+
+
+def _prep_settings_view() -> dict:
+    """Nastavení Nových úloh pro web (Nastavení → Nové úlohy, 2.16.0-dev.4)."""
+    return {
+        "prep_scan_parallel": int(getattr(mc.AppState, "prep_scan_parallel", 1) or 1),
+        "prep_default_preset": str(getattr(mc.AppState, "prep_default_preset", "auto") or "auto"),
+        # 2.16.0-dev.9: tabulka „Který preset kdy“ (každá buňka vyplněná) a hranice roků pro druh obrazu
+        "prep_preset_table": prep_rules.preset_table(getattr(mc.AppState, "prep_preset_table", {})),
+        "prep_year_rules": prep_rules.year_rules(getattr(mc.AppState, "prep_year_rules", {})),
+        "prep_track_rules": prep_rules.sanitize_track_rules(getattr(mc.AppState, "prep_track_rules", {})),
+        "prep_naming": prep_rules.sanitize_naming(getattr(mc.AppState, "prep_naming", {})),
+        "prep_add_1080p": str(getattr(mc.AppState, "prep_add_1080p", "never") or "never"),
+        "prep_auto_clean": bool(getattr(mc.AppState, "prep_auto_clean", True)),
+        "prep_auto_clean_days": int(getattr(mc.AppState, "prep_auto_clean_days", 7) or 7),
+        "prep_short_s": int(getattr(mc.AppState, "prep_short_s", 120) or 120),
+        "prep_bonus_preset": str(getattr(mc.AppState, "prep_bonus_preset", "digital") or "digital"),
+        "prep_bonus_check": str(getattr(mc.AppState, "prep_bonus_check", "off") or "off"),
+        "prep_scan_where": svc.where(),
+        "prep_film_folder": str(getattr(mc.AppState, "prep_film_folder", "bonus") or "bonus"),
+        "prep_folder_tpl": prep_rules.sanitize_folder_template(getattr(mc.AppState, "prep_folder_tpl", "")),
+        "prep_frames_cache_mb": prep_frames.cache_limit_mb(),
+        "prep_series_extras": str(getattr(mc.AppState, "prep_series_extras", "folder") or "folder"),
+        "prep_preset_favs": mc.sanitize_preset_favs(getattr(mc.AppState, "prep_preset_favs", {})),
+        # 2.16.0-dev.15 (R6): díly seriálů – šablona názvu dílu a rok v názvu seriálu
+        "prep_episode_tpl": prep_rules.sanitize_episode_template(getattr(mc.AppState, "prep_episode_tpl", "")),
+        "prep_series_year": bool(getattr(mc.AppState, "prep_series_year", False)),
+        # 2.16.0-dev.15: filtr pro prokládaný zdroj
+        "prep_deint_filter": je.deint_settings()["filter"],
+        "prep_deint_preset": je.deint_settings()["preset"],
+        "prep_comb_detect": je.deint_settings()["comb"],
+        # 2.16.0-dev.17: zapamatované nastavení dílů (Upravit vybrané → Zapamatovat) a změněná varianta při zavření editoru
+        "prep_group_opts": prep_rules.sanitize_group_opts(getattr(mc.AppState, "prep_group_opts", {})),
+        "prep_ed_close": str(getattr(mc.AppState, "prep_ed_close", "ask") or "ask"),
+    }
+
+
+def _apply_prep_settings(st: dict) -> bool:
+    """Nastavení Nových úloh z webu (update_settings). Vrátí True, když se něco změnilo."""
+    before = json.dumps(_prep_settings_view(), sort_keys=True)
+    t_before = (getattr(mc.AppState, "prep_short_s", 120), json.dumps(prep_rules.sanitize_track_rules(
+        getattr(mc.AppState, "prep_track_rules", {})).get("langs")), json.dumps(getattr(mc.AppState, "prep_naming", {}), sort_keys=True))
+    if "prep_track_rules" in st:
+        mc.AppState.prep_track_rules = prep_rules.sanitize_track_rules(st.get("prep_track_rules"))
+    if "prep_naming" in st:
+        mc.AppState.prep_naming = prep_rules.sanitize_naming(st.get("prep_naming"))
+    if st.get("prep_add_1080p") in ("never", "always"):
+        mc.AppState.prep_add_1080p = st["prep_add_1080p"]
+    if "prep_auto_clean" in st:
+        mc.AppState.prep_auto_clean = bool(st["prep_auto_clean"])
+    if st.get("prep_auto_clean_days") is not None:
+        mc.AppState.prep_auto_clean_days = mc.clamp_num(st["prep_auto_clean_days"], 1, 365, 7, as_int=True)
+    if st.get("prep_scan_parallel") is not None:
+        prep.set_parallel(st["prep_scan_parallel"])
+    if st.get("prep_short_s") is not None:
+        mc.AppState.prep_short_s = mc.clamp_num(st["prep_short_s"], 10, 1200, 120, as_int=True)
+    bp = st.get("prep_bonus_preset")
+    # jen tvar klíče: běží uvnitř zápisu Nastavení (dotaz do databáze by čekal na zámek téhož vlákna) – neexistující
+    # preset nahradí při sestavení úlohy Digital podle rozlišení (job_editor.bonus_preset_for)
+    if isinstance(bp, str) and len(bp) <= 200 and (bp in ("digital", "film") or re.match(r"^(hbc|hb|user):.+$", bp)):
+        mc.AppState.prep_bonus_preset = bp
+    if st.get("prep_bonus_check") in ("off", "all"):
+        mc.AppState.prep_bonus_check = st["prep_bonus_check"]
+    dp = st.get("prep_default_preset")
+    if isinstance(dp, str) and len(dp) <= 200 and re.match(r"^(auto|manual|(hbc|hb|user):.+)$", dp):
+        mc.AppState.prep_default_preset = dp
+    # Tabulka „Který preset kdy“ a hranice roků (2.16.0-dev.9): jen tvar klíčů (bez dotazu do databáze, viz výše) –
+    # smazaný nebo neexistující preset v buňce znamená při sestavení úlohy Vybrat ručně
+    if isinstance(st.get("prep_preset_table"), dict):
+        mc.AppState.prep_preset_table = prep_rules.preset_table_store(st["prep_preset_table"])
+    if isinstance(st.get("prep_year_rules"), dict):
+        mc.AppState.prep_year_rules = prep_rules.year_rules_store(st["prep_year_rules"])
+    if st.get("prep_scan_where") in svc.WHERE_MODES:
+        mc.AppState.prep_scan_where = st["prep_scan_where"]
+    if st.get("prep_frames_cache_mb") is not None:
+        mc.AppState.prep_frames_cache_mb = mc.clamp_num(st["prep_frames_cache_mb"], prep_frames.CACHE_MB_MIN,
+                                                        prep_frames.CACHE_MB_MAX, prep_frames.CACHE_MB_DEFAULT, as_int=True)
+        prep_frames.prune_soon()
+    if isinstance(st.get("prep_preset_favs"), dict):
+        mc.AppState.prep_preset_favs = mc.sanitize_preset_favs(st["prep_preset_favs"])
+    if st.get("prep_ed_close") in ("ask", "keep", "discard"):
+        mc.AppState.prep_ed_close = st["prep_ed_close"]
+    # 2.16.0-dev.15 (R6): složka a název dílu závisí i na profilu názvů (Vypnuto = bez složek „Seriál/Season 01“) –
+    # rozpracované díly se přepočítají; filmy si název nechají (Název podle šablony), mění se jen jejich složka
+    f_before = (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""),
+                getattr(mc.AppState, "prep_series_extras", "folder"), getattr(mc.AppState, "prep_episode_tpl", ""),
+                bool(getattr(mc.AppState, "prep_series_year", False)), t_before[2])
+    if st.get("prep_series_extras") in ("folder", "season0"):
+        mc.AppState.prep_series_extras = st["prep_series_extras"]
+    if isinstance(st.get("prep_episode_tpl"), str):
+        mc.AppState.prep_episode_tpl = prep_rules.sanitize_episode_template(st["prep_episode_tpl"])
+    if "prep_series_year" in st:
+        mc.AppState.prep_series_year = bool(st["prep_series_year"])
+    if any(k in st for k in ("prep_deint_filter", "prep_deint_preset", "prep_comb_detect")):
+        cur = je.deint_settings()
+        di = prep_rules.sanitize_deint({"filter": st.get("prep_deint_filter", cur["filter"]),
+                                        "preset": st.get("prep_deint_preset", cur["preset"]),
+                                        "comb": st.get("prep_comb_detect", cur["comb"])})
+        mc.AppState.prep_deint_filter, mc.AppState.prep_deint_preset, mc.AppState.prep_comb_detect = di["filter"], di["preset"], di["comb"]
+    if st.get("prep_film_folder") in ("bonus", "always"):
+        mc.AppState.prep_film_folder = st["prep_film_folder"]
+    if isinstance(st.get("prep_folder_tpl"), str):
+        mc.AppState.prep_folder_tpl = prep_rules.sanitize_folder_template(st["prep_folder_tpl"])
+    mc.sanitize_prep_settings()
+    if (getattr(mc.AppState, "prep_film_folder", "bonus"), getattr(mc.AppState, "prep_folder_tpl", ""),
+            getattr(mc.AppState, "prep_series_extras", "folder"), getattr(mc.AppState, "prep_episode_tpl", ""),
+            bool(getattr(mc.AppState, "prep_series_year", False)),
+            json.dumps(getattr(mc.AppState, "prep_naming", {}), sort_keys=True)) != f_before:
+        # Složky filmů jen u rozpracovaných úloh (2.16.0-dev.6) – až po zápisu Nastavení, v jiném vlákně (zápis do
+        # databáze uvnitř zápisu Nastavení by čekal na zámek téhož vlákna, viz záznam dev.5)
+        threading.Thread(target=_resync_film_folders_later, name="prep-folder-resync", daemon=True).start()
+    t_after = (getattr(mc.AppState, "prep_short_s", 120), json.dumps(prep_rules.sanitize_track_rules(
+        getattr(mc.AppState, "prep_track_rules", {})).get("langs")), json.dumps(getattr(mc.AppState, "prep_naming", {}), sort_keys=True))
+    if t_after != t_before:
+        je.mark_all_dirty()          # tituly disku: krátké klipy, hlavní film podle jazyků, složky filmů (2.16.0-dev.5)
+    return json.dumps(_prep_settings_view(), sort_keys=True) != before
 
 
 @fastapi_app.get("/api/v2/changelog")

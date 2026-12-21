@@ -9,7 +9,7 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 ## Windows worker
 
 **From the Manager (recommended)**
-1. **Workers → +** → *Windows*: set the worker name, shared folders (UNC paths, e.g. `\\nas\video\inputs`) and when the worker should start:
+1. **Workers → +** → *Windows*: set the worker name, shared folders (UNC paths, e.g. `\\nas\video\inputs`; leave them empty on a computer without access to the NAS, the transfer then goes through the Manager) and when the worker should start:
    - **Manually** – double-click `HBWorker.exe` when you want to encode.
    - **After sign-in** – starts after you sign in to Windows and runs in the system tray.
    - **Before sign-in – temporarily unavailable (since 2.12.3).** It ran as a Task Scheduler job of the "S4U" type (no stored Windows password). Windows has a known bug that deletes the user's saved passwords while such a task exists: apps and browsers sign you out and mapped network drives stop reconnecting. Workers that used this mode switch to *After sign-in* on their own after the update and remove the task (Windows asks for permission once). It will come back once there is a safe replacement without S4U.
@@ -20,7 +20,14 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 
 **From GitHub Releases** – download [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), extract it and run `HBWorker.exe`. The first-run wizard automatically searches for the Manager on your LAN (UDP 8383) – click **Verify** (or **Find** in the main window) to retry, or enter the Manager address manually.
 
-**In the worker window**: **⚡ Power** switches the power mode directly from the top bar; **⚙ Options** holds sleep prevention (*while encoding* / *always* / *off* – the screen can still turn off), folders, custom CPU cores and the *📂 Open worker folder* button. `Uninstall_Worker.bat` removes the worker.
+**The worker window** looks like the Manager in the browser and has three tabs. Job intake, the power mode, *Pause encodes* and *Quit* are always at the top, the load of the computer is at the bottom.
+- **Jobs** – one card per job: the film, its source, what the worker is doing right now, speed and remaining time. When something needs you (the folders are not available, the worker waits for approval, another Manager answers), a bar at the top says what and has the right button.
+- **Settings** – *Connection* (Manager address, worker name, Inputs and Outputs folders; saved with *Save and check*), *Startup and window*, *Performance and sleep* (power mode with selected cores, keeping the computer awake, waking it up), *Prepare* (help with scans and previews) and *Program* (graphics card test, worker folder, uninstall). Everything except the connection is saved right away.
+- **Log** – the same log as *Live logs* in the Manager, with a filter for encodes and errors.
+
+**When the computer shuts down, goes to sleep or you quit the worker**, the worker tells the Manager first. Its jobs go back to the top of the queue right away, another worker can take them, and no failed attempt is counted; the worker card shows the reason. After waking up the worker continues the encode if nobody has taken the job in the meantime. A finished film that the worker has not saved to Outputs yet stays on its disk and is saved after the next start. The same applies to a Linux worker when its container stops. A power cut or a lost network cannot be reported – there the Manager waits 5 minutes as before.
+
+**Address of the Manager.** At home, the address with the IP works best: `http://<server IP>:8383`. Through a domain (a reverse proxy, Cloudflare) enter it as in the browser: `https://hb.example.com`, without port 8383 – the proxy listens on its own port. When the Manager does not answer at the address you entered, the worker tries the other form of it itself, and it also remembers the addresses that worked before: a laptop then switches between home and elsewhere, or past a proxy that is down. It only ever accepts your own Manager (by its ID).
 
 ## Linux worker (Docker)
 
@@ -40,8 +47,8 @@ services:
       - TZ=UTC                                 # set your timezone (used for NIGHT power mode 22:00-06:00)
     volumes:
       - ./data:/data                           # temp, tools and log of the worker (NAS/Portainer: absolute path)
-      - /mnt/nas/inputs:/inputs:ro
-      - /mnt/nas/outputs:/outputs
+      - /mnt/nas/inputs:/inputs:ro             # without access to the NAS leave out both lines –
+      - /mnt/nas/outputs:/outputs              # the transfer then goes through the Manager
       # - /mnt/nvme/hb_temp:/temp              # optional: separate fast disk for temporary files
       - /var/run/docker.sock:/var/run/docker.sock  # optional: automatic worker updates
     labels:
@@ -133,6 +140,8 @@ The worker card has two parts: **CPU** (CPU and memory load, slots, *Resolution*
 The Manager offers a new version (or installs it automatically) only when both the Manager and the worker images of that version are published. **Windows workers** download the new files from the Manager, **Linux workers** recreate themselves from the new image. A worker always finishes its running job first and updates before taking the next one.
 
 Before switching, the new version is test-loaded in a separate process (Linux and Manager: a temporary container without network or volumes). After switching it has to start: the Manager must answer on port 8383 within 60 s, a Linux worker must report that it runs (or run for 60 s without crashing), a Windows worker must open its window within 2 minutes. Otherwise the previous version comes back automatically (Windows from the `app\*.prev` backups) and the next automatic attempt waits 6 hours. After a successful update the previous HB image is removed if no other container uses it.
+
+While the Manager updates itself, it does not answer for a moment (usually under a minute). It tells the workers beforehand: running encodes go on, the Windows worker shows *Manager is updating* instead of an error, and the worker log says which version the Manager came back with. Without an answer for 5 minutes the worker reports an outage as usual.
 
 If an update fails for another reason (no newer image, download error), the next attempt follows in 5–15 minutes; after a second failure of the same version it waits 6 hours. **Update now** on the worker card skips the wait (a busy worker first finishes its jobs). A manual Manager update in Settings → About & Updates works right away as well.
 

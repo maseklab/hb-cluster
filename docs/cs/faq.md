@@ -6,10 +6,10 @@
 Zkontrolujte, že worker dosáhne na adresu Manageru (`MANAGER_URL` u Linuxu, adresa v okně Windows workeru) a že port **8383** neblokuje firewall. Podívejte se do logu workeru – **Živé logy** v Manageru, `docker logs <kontejner>` u Linux workeru nebo log v okně Windows workeru.
 
 **Nový worker nedostává žádné úlohy.**
-Pokud je zapnuté přihlášení (a s ním schvalování workerů), čeká na vás – viz oranžový štítek v hlavičce nebo horní část záložky **Workery**. Zkontrolujte také, že má zapnutý **příjem úloh** a volné sloty.
+Pokud je zapnuté přihlášení (a s ním schvalování workerů), čeká na vás – viz oranžový štítek v hlavičce nebo horní část záložky **Workery**. Zkontrolujte také, že má zapnutý **příjem úloh** a volné sloty. *Nevidí složky* na jeho kartě znamená, že se worker nedostane do složek Inputs a Outputs – viz další otázka.
 
 **Windows worker nemá přístup ke složkám na NASu.**
-Zadejte SMB účet v **Nastavení → Úložiště a síť** (*Nastavit / Změnit SMB účet → Uložit a otestovat*, případně *Otestovat SMB & Uložit cesty*). Složky se zadávají jako UNC cesty, např. `\\nas\video\inputs` (chybějící `\\` na začátku se doplní samo). Worker bez přístupu k NASu funguje i tak přes HTTP relay Manageru, jen pomaleji.
+Zadejte SMB účet v **Nastavení → Úložiště a síť** (*Nastavit / Změnit SMB účet → Uložit a otestovat*, případně *Otestovat SMB & Uložit cesty*). Složky se zadávají jako UNC cesty, např. `\\nas\video\inputs` (chybějící `\\` na začátku se doplní samo). Worker, který své složky minutu nevidí, zatím pracuje přes Manager, jen pomaleji – na kartě je pak oranžově *Přes Manager*. Když počítač k NASu přístup vůbec nemá, smažte v okně workeru obě složky (**Nastavení → Připojení**, *Uložit a ověřit*) a worker je přestane hledat.
 
 **Přestaly mi fungovat vlastní síťové disky na stejný NAS (chyba Windows 85 nebo 1219).**
 Windows dovolí k jednomu názvu serveru jen jedno přihlášení. Pokud máte na NAS namapované disky (např. `Z:` → `\\nas\video`) a worker se k témuž serveru přihlásí SMB účtem z Manageru, jedno z obou připojení Windows odmítne. Použijte pro stejný NAS na každém místě jiný název: v HB Clusteru zadejte IP adresu (`\\192.168.1.10\video\inputs`) a pro své síťové disky nechte název serveru (`\\nas\...`), nebo obráceně. Windows je pak bere jako dva různé servery. Windows worker to dělá sám: když najde vaše síťové disky na stejný název NASu s jiným účtem, připojí se k NASu pod jiným názvem (IP adresou, nebo názvem NASu nalezeným v síti) a napíše to do logu.
@@ -39,7 +39,7 @@ Na záložce **Živé logy** (Manager i všechny workery, v čase vašeho prohl�
 HandBrake čte zdroj jen tak rychle, jak převádí. Na pomalém nebo vzdáleném připojení (VPN, jiná budova) brzdí síť, ne grafika – v Monitoringu to poznáte podle téměř nevytíženého video kodéru. U takového workeru zapněte **Kopírovat zdroj na lokální disk**.
 
 **Jde to i bez NASu?**
-Ano. Workery bez přístupu ke sdíleným složkám přenášejí zdroj i výsledek přes Manager (HTTP relay).
+Ano. Workery bez sdílených složek i ty, které své složky nevidí, dostávají zdroj a posílají výsledek přes Manager (HTTP relay) – nic se nezapíná. Když nechcete, aby notebook stahoval filmy přes pomalé připojení, vypněte na něm *Příjem úloh*.
 
 **Jak zobrazit HB Cluster na dashboardu Homepage?**
 Přidejte službu s widgetem `customapi` z Homepage. Čte `GET /api/stats` z Manageru – jen počty online workerů a úloh, čitelné bez přihlášení (viz další otázka). Místo `<manager>` doplňte adresu svého Manageru:

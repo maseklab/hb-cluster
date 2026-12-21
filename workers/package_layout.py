@@ -35,7 +35,10 @@ WINDOWS_PACKAGE = [
     {"path": "app/worker_core.py", "src": "workers/worker_core.py", "ota": "code"},
     {"path": "app/locales.js", "src": "locales.js", "ota": "code"},
     {"path": "app/VERSION", "src": "@version", "ota": "code"},
-    {"path": "VERSION", "src": "@version", "ota": "file", "crlf": True},
+    # Kořenový VERSION = nainstalovaná verze programu (čte ho Start_Worker.bat a odinstalace). Kopii z app\VERSION
+    # zapisuje jen aktualizace programu (update_worker.bat, obnova po přerušení, start workeru) – synchronizace
+    # ostatních souborů ho přepisovat nesmí, jinak by hlásil verzi, která ještě není nainstalovaná (AUD-2.4, 2.16.0-dev.17).
+    {"path": "VERSION", "src": "@version", "ota": "never", "crlf": True},
     {"path": "README.txt", "src": "@readme", "ota": "file", "crlf": True},
     {"path": "LICENSE", "src": "LICENSE", "ota": "never", "crlf": True},
     {"path": "THIRD-PARTY-NOTICES.md", "src": "THIRD-PARTY-NOTICES.md", "ota": "never", "crlf": True},
@@ -64,6 +67,7 @@ NOT_PACKAGED = {
     "workers/hbw.ico": "kopie static/hbw.ico pro spuštění workeru přímo z repozitáře",
     "workers/hb_encoders.py": "katalog kodérů – potřebuje ho jen Manager (test grafiky ve workerech se bez něj obejde)",
     "workers/gpu_names.json": "názvy grafik pro Linux worker (na Windows je dodá ovladač) – součást Docker obrazu",
+    "workers/bd_names.py": "Blu-ray s názvy souborů velkými písmeny pro HandBrake na Linuxu (Manager a Linux worker) – na Windows netřeba",
 }
 
 _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cache", "ota_stage"}

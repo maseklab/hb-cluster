@@ -1006,13 +1006,36 @@ print(f"[hb-self-updater] stopping {name or old_id[:12]} ...", flush=True)
 req("POST", f"/containers/{old_id}/stop?t={stop_t}")
 # 2.14.0-dev.14 (8.23 D1): přesun /temp/job_* do /data/temp a mazání svazků hb_temp_* (stav z 2.11.4) zrušen –
 # u vlastní Temp vznikaly kopie hotových převodů, které nový kontejner nepoužil ani neuklidil.
+
+def still_running(cid):
+    st_i, b_i = req("GET", f"/containers/{cid}/json")
+    if st_i != 200:
+        return st_i != 404          # bez odpovědi Dockeru raději počítat s tím, že běží
+    return bool((jload(b_i).get("State") or {}).get("Running"))
+
+# 2.16.0-dev.16 (AUD-2.5e): starý kontejner musí opravdu stát – jinak by nový běžel souběžně se starým (tentýž
+# worker dvakrát, zámek datové složky a falešný návrat verze). Jinak se aktualizace neprovede a starý běží dál.
+stopped = not still_running(old_id)
+if not stopped:
+    time.sleep(3)
+    req("POST", f"/containers/{old_id}/stop?t=10")
+    stopped = not still_running(old_id)
+    if not stopped:
+        req("POST", f"/containers/{old_id}/kill")
+        time.sleep(2)
+        stopped = not still_running(old_id)
 renamed = False
 st, body, new_id, ok = 0, "", None, False
 fail = None
-if name:
+if not stopped:
+    fail = {"ok": False, "stage": "stop", "reason": "The old container did not stop", "log_tail": []}
+    print("[hb-self-updater] the old container did not stop -> no update", flush=True)
+elif name:
     st, _ = req("POST", f"/containers/{old_id}/rename?name={q(name + '-hbold-' + str(int(time.time())))}")
     renamed = st in (200, 204)
-if name and not renamed:
+if fail is not None:
+    pass
+elif name and not renamed:
     fail = {"ok": False, "stage": "rename", "reason": f"Could not rename old container '{name}' (HTTP {st})", "log_tail": []}
     print(f"[hb-self-updater] rename failed (HTTP {st}) -> rollback", flush=True)
 else:
@@ -1056,7 +1079,7 @@ if not ok:
 '''
 
 
-def trigger_self_recreate(target_image: str, log_fn=None, user_agent: str = "HB-Cluster",
+def _trigger_self_recreate(target_image: str, log_fn=None, user_agent: str = "HB-Cluster",
                           stop_timeout: int = 30, require_change: bool = True, progress_fn=None,
                           selftest_cmd: list = None, attempt_dir: str = "", current_version: str = "",
                           verify_role: str = "", verify_timeout: int = UPDATE_VERIFY_TIMEOUT_S) -> dict:
@@ -1215,7 +1238,28 @@ def trigger_self_recreate(target_image: str, log_fn=None, user_agent: str = "HB-
     if attempt_dir:
         write_update_attempt(attempt_dir, current_version, new_version or "", image=target_ref,
                              from_image=cur_image_id or None, to_image=new_image_id or None)
-    hs_code, hs_body = docker_api_request("POST", f"/containers/{hc_body['Id']}/start", timeout=30.0, user_agent=user_agent)
+    try:
+        hs_code, hs_body = docker_api_request("POST", f"/containers/{hc_body['Id']}/start", timeout=30.0, user_agent=user_agent)
+    except Exception as e:
+        # S4 (2.16.0-dev.16, AUD-2.1): spojení s Dockerem přerušené při startu pomocníka. Pomocník mohl naběhnout
+        # (odpověď se jen ztratila) – pak přetvoření pokračuje a záznam o pokusu musí zůstat. Nenaběhl-li (stav
+        # „created“), nebo stav nejde zjistit, záznam se smaže, aby příští start nehlásil falešný návrat verze.
+        h_state = ""
+        try:
+            i_code, i_info = docker_api_request("GET", f"/containers/{hc_body['Id']}/json", timeout=15.0, user_agent=user_agent)
+            if i_code == 200 and isinstance(i_info, dict):
+                h_state = str((i_info.get("State") or {}).get("Status") or "")
+        except Exception:
+            h_state = ""
+        if h_state in ("running", "exited", "restarting", "removing", "dead"):
+            hs_code, hs_body = 204, ""
+        else:
+            # pomocníka smazat jen když určitě neběží („created“) – běžícího by smazání přerušilo uprostřed přetvoření
+            hs_code, hs_body = 0, f"{type(e).__name__}: {e}"
+            if h_state != "created":
+                if attempt_dir:
+                    clear_update_attempt(attempt_dir)
+                return {"ok": False, "reason": "docker_error", "detail": f"start: {hs_body}"[:300]}
     if hs_code not in (204, 304):
         if attempt_dir:
             clear_update_attempt(attempt_dir)
@@ -1228,3 +1272,13 @@ def trigger_self_recreate(target_image: str, log_fn=None, user_agent: str = "HB-
     _prog(4, 92.0)
     _log(f"[SELF-UPDATE] Image {target_ref} (v{new_version or '?'}) pulled — recreating container '{c_name or short_id}' via helper {helper_name}.")
     return {"ok": True, "recreating": True, "container_name": c_name, "version": new_version, "image_id": new_image_id}
+
+
+def trigger_self_recreate(*args, **kwargs) -> dict:
+    """Přetvoření vlastního kontejneru (popis u _trigger_self_recreate). S4 (2.16.0-dev.16, AUD-2.1): chyba spojení
+    s Dockerem (socket odmítnut, přerušené stahování, restart Dockeru, vypršený čas) nikdy nevyhodí výjimku – vrátí
+    {"ok": False, "reason": "docker_error"}, takže worker zapíše čekání po neúspěchu místo pádu a smyčky restartů."""
+    try:
+        return _trigger_self_recreate(*args, **kwargs)
+    except (OSError, http.client.HTTPException, RuntimeError, ValueError) as e:
+        return {"ok": False, "reason": "docker_error", "detail": f"{type(e).__name__}: {e}"[:300]}

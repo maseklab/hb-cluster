@@ -1,4 +1,4 @@
-// Připraví static/vendor/ pro Manager: Vue, SortableJS a sestavený Tailwind CSS.
+// Připraví static/vendor/ pro Manager: Vue, SortableJS, sestavený Tailwind CSS a písmo webu (Inter, JetBrains Mono).
 // Spouští se při sestavení Docker obrazu (Dockerfile.manager, fáze web-builder) – lze i ručně: npm ci && npm run build
 const fs = require('fs');
 const path = require('path');
@@ -15,6 +15,29 @@ const copy = (from, name) => {
 copy('vue/dist/vue.global.prod.js', 'vue.global.prod.js');
 copy('sortablejs/Sortable.min.js', 'Sortable.min.js');
 
+// Písmo webu (2.16.0-dev.8): Inter a JetBrains Mono (Fontsource, licence SIL OFL 1.1) přímo v Manageru – web vypadá
+// stejně na Windows, Androidu i v testech a nic se nestahuje z internetu. Jen latinka a rozšířená latinka (čeština).
+const fontsDir = path.join(out, 'fonts');
+fs.mkdirSync(fontsDir, { recursive: true });
+const LATIN = 'U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD';
+const LATIN_EXT = 'U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF';
+const FONTS = [
+  { family: 'Inter', pkg: '@fontsource-variable/inter', file: 'inter', lic: 'LICENSE-Inter.txt' },
+  { family: 'JetBrains Mono', pkg: '@fontsource-variable/jetbrains-mono', file: 'jetbrains-mono', lic: 'LICENSE-JetBrainsMono.txt' }
+];
+let fontCss = '/* Písmo webu HB Manageru – Inter a JetBrains Mono (SIL Open Font License 1.1, licence ve složce fonts/). */\n';
+for (const f of FONTS) {
+  fs.copyFileSync(path.join(root, 'node_modules', f.pkg, 'LICENSE'), path.join(fontsDir, f.lic));
+  for (const [sub, range] of [['latin-ext', LATIN_EXT], ['latin', LATIN]]) {
+    const name = `${f.file}-${sub}-wght-normal.woff2`;
+    fs.copyFileSync(path.join(root, 'node_modules', f.pkg, 'files', name), path.join(fontsDir, name));
+    fontCss += `@font-face { font-family: '${f.family}'; font-style: normal; font-weight: 100 900; font-display: swap; ` +
+      `src: url('fonts/${name}') format('woff2'); unicode-range: ${range}; }\n`;
+  }
+}
+fs.writeFileSync(path.join(out, 'hb-fonts.css'), fontCss);
+console.log('vendor: hb-fonts.css + fonts/');
+
 execFileSync(process.execPath, [
   path.join(root, 'node_modules', 'tailwindcss', 'lib', 'cli.js'),
   '-c', path.join(root, 'tailwind.config.js'),
@@ -23,7 +46,9 @@ execFileSync(process.execPath, [
   '--minify'
 ], { stdio: 'inherit', cwd: root });
 
-for (const f of ['vue.global.prod.js', 'Sortable.min.js', 'hb-tailwind.css']) {
+for (const f of ['vue.global.prod.js', 'Sortable.min.js', 'hb-tailwind.css', 'hb-fonts.css',
+  'fonts/inter-latin-wght-normal.woff2', 'fonts/inter-latin-ext-wght-normal.woff2',
+  'fonts/jetbrains-mono-latin-wght-normal.woff2', 'fonts/jetbrains-mono-latin-ext-wght-normal.woff2']) {
   const st = fs.statSync(path.join(out, f));
   if (st.size < 1000) throw new Error('vendor file too small: ' + f);
 }

@@ -48,8 +48,9 @@ if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
+import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.15.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.16.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -74,6 +75,10 @@ def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
 
 APP_VERSION = _load_app_version()
 MANAGER_VERSION = APP_VERSION
+# Start procesu Manageru (2.16.0-dev.4): web podle doby běhu Manageru nehlásí „žádný worker online“ jako chybu hned
+# po restartu – workery se ozvou do několika sekund (logo modře „Workery se připojují…“).
+MANAGER_STARTED_MONO = time.monotonic()
+WORKERS_CONNECT_GRACE_S = 60
 WORKER_VERSION = APP_VERSION
 VERSION = APP_VERSION
 UDP_DISCOVERY_PORT = 8383
@@ -258,9 +263,17 @@ def atomic_write_json(path_str: str, payload, mode: int = 0o600, indent=2):
 
 def _lru_set(cache: OrderedDict, key, val, maxlen: int):
     cache[key] = val
-    cache.move_to_end(key)
+    # S8 (2.16.0-dev.16, AUD-1.6): mezipaměti odhadů času plní souběžně víc vláken (Fronta z víc prohlížečů, dokončení
+    # úlohy) – položku mezitím mohlo vyhodit jiné vlákno; to není chyba (dřív KeyError a chyba odhadu)
+    try:
+        cache.move_to_end(key)
+    except KeyError:
+        pass
     while len(cache) > maxlen:
-        cache.popitem(last=False)
+        try:
+            cache.popitem(last=False)
+        except KeyError:
+            break
 
 
 # ==============================================================================
@@ -295,6 +308,31 @@ def ensure_shared_dir(path_str: str) -> str:
     if not existed:
         safe_chmod_777(path_str)
     return path_str
+
+
+def ensure_shared_subdirs(root: str, parts) -> str:
+    """Podsložky v Outputs po úrovních (složka „ke kontrole“, složka filmu s bonusy, podsložka bonusu – 2.16.0-dev.5):
+    každá nově založená úroveň otevřená jako ensure_shared_dir (jinak by mezilehlé složky dostaly přísnou umask)."""
+    p = root
+    for x in parts or []:
+        p = os.path.join(p, x)
+        ensure_shared_dir(p)
+    return p
+
+
+RELAY_SUBFOLDER_MAX_DEPTH = 3
+
+
+def relay_subfolder_parts(subfolder: str) -> list:
+    """Podsložka výstupu z HTTP relay → bezpečné části cesty: zakázané znaky pryč, bez teček a mezer na krajích
+    (".." ani "." nevyjdou z Outputs), nejvýš 3 úrovně (víc = jen první tři). Starší workery posílají jednu úroveň."""
+    import prep_rules                       # rezervované názvy Windows (CON, NUL, COM1 …) – Outputs bývá sdílená složka (2.16.0-dev.30)
+    out = []
+    for x in str(subfolder or "").replace("\\", "/").split("/"):
+        p = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', x.strip()).strip(" .")
+        if p:
+            out.append(prep_rules.fix_win_reserved(p[:120]))
+    return out[:RELAY_SUBFOLDER_MAX_DEPTH]
 
 
 def enforce_open_permissions():
@@ -379,6 +417,9 @@ class AppState:
     auto_clean_empty_subs = True
     auto_extract_forced_subs = True
     write_mkv_stats = True
+    # Technické údaje o převodu v globálních tagech výsledného MKV (2.16.0-dev.3): preset, generace presetu, parametry
+    # převodu, verze HandBrake a datum – nikdy jméno, počítač, worker ani název HB Clusteru (zapisuje worker)
+    write_encoding_tags = True
     lpcm_passthru = True
     # Kodéry grafiky (2.14) – stejné předvolby jako HandBrake → Preferences → Video (do exportované fronty se neukládají),
     # výchozí hodnoty jako v HandBrake: dekódovat na grafice (QSV / NVDEC) a Intel QSV v režimu Low Power.
@@ -413,6 +454,56 @@ class AppState:
     linux_default_inputs_dir = "/mnt/nas/inputs"
     linux_default_outputs_dir = "/mnt/nas/outputs"
     linux_default_temp_dir = "/mnt/nvme/hb_temp"
+    prep_scan_parallel = 2   # Příprava: skenů HandBrake na Manageru najednou (1 / 2 / 4, service_tasks.LOCAL_SLOTS)
+    # Nové úlohy (2.16.0-dev.3): výchozí preset nového filmu – "auto" = podle roku a rozlišení (presety HB Clusteru),
+    # "manual" = vybrat ručně, jinak klíč presetu (hbc:… / user:… / hb:…); prokládaný zdroj → filtr rovnou zapnout
+    prep_default_preset = "auto"
+    prep_interlace_auto = True     # 2.16.0-dev.4: výchozí zapnuto (součást profilu „Doporučeno“)
+    # 2.16.0-dev.15: jaký filtr se u prokládaného zdroje zapne (prep_rules.DEINT_FILTERS / DEINT_PRESETS / COMB_MODES)
+    prep_deint_filter = "bwdif"
+    prep_deint_preset = "default"
+    prep_comb_detect = "default"
+    # 2.16.0-dev.9: „auto“ = tabulka „Který preset kdy“ (rozlišení × druh obrazu, prep_rules.DEFAULT_PRESET_TABLE) a hranice
+    # roků pro druh obrazu (prep_rules.DEFAULT_YEAR_RULES); ukládají se jen hodnoty jiné než výchozí ({} = výchozí)
+    prep_preset_table = {}
+    prep_year_rules = {}
+    # Nové úlohy – dávka (2.16.0-dev.4): pravidla stop, pojmenování výstupu, verze 1080p u 4K, úklid seznamu a presety
+    # seriálů (slovníky se ukládají v manager_config.json; ověřuje je prep_rules / sanitize_prep_settings)
+    prep_track_rules = {}          # {} = výchozí pravidla (prep_rules.DEFAULT_TRACK_RULES)
+    prep_naming = {}               # {} = Vypnuto (název podle zdroje)
+    prep_add_1080p = "never"       # never / always – u 4K zdroje přidat verzi 1080p
+    prep_auto_clean = True         # převedené zdroje, které zmizely z Inputs, odebrat ze seznamu po N dnech
+    prep_auto_clean_days = 7
+    prep_short_s = 120             # tituly disku kratší než N s jsou „krátký klip“ a schovají se (2.16.0-dev.5, MakeMKV 120 s)
+    prep_bonus_preset = "digital"  # preset bonusů: digital (1080p / 4K Digital podle rozlišení), film (jako film), klíč presetu
+    prep_bonus_check = "off"       # bonusy na disku s filmem: off = nezaškrtnuté, all = zaškrtnout (kromě trailerů a skrytých)
+    prep_series_presets = {}       # {klíč seriálu: {"*": preset, "1": preset …}} – preset pro seriál a série
+    # 2.16.0-dev.15 (R4, P7): potvrzení série – {klíč seriálu: {"*" nebo číslo série: {"all": bool, "langs": [..]}}};
+    # all = sérii uživatel prošel (preset série), langs = chybějící jazyk potvrzený pro celou sérii (i později načtené díly)
+    prep_series_ok = {}
+    # 2.16.0-dev.6: kde skenovat (servisní úlohy – service_tasks.py): auto = ten, kdo sken dokončí nejdřív (workery
+    # i Manager, 2.16.0-dev.19) / fallback = workery, Manager až když sken nikdo nevezme / workers / manager
+    prep_scan_where = "auto"
+    # 2.16.0-dev.6 (bod 8.36): složka filmu – bonus = jen film s bonusy (jako dev.5) / always = každý film; název složky
+    # vlastní šablonou (zvlášť od šablony názvu souboru – výhledově český název z databáze filmů)
+    prep_film_folder = "bonus"
+    prep_folder_tpl = "{title} ({year})"
+    # 2.16.0-dev.7: náhledy (prep_frames.py) – limit mezipaměti v MB; nad ním se mažou nejdéle nepoužité náhledy
+    prep_frames_cache_mb = 500
+    # 2.16.0-dev.11: bonusy seriálu na disku – folder = složka seriálu a podsložky podle knihovny (jako u filmu),
+    # season0 = speciály „Season 00“ (S00Exx); oblíbené presety pro výběr ve sloupci Preset ({klíč presetu: 1})
+    prep_series_extras = "folder"
+    prep_preset_favs = {}
+    # 2.16.0-dev.15 (R6): díly seriálů – šablona názvu dílu (soubory i disky, s „Názvy podle šablony“) a rok v názvu
+    # seriálu (výchozí vypnuto)
+    prep_episode_tpl = "{series} - S{season}E{episode}< - {ep_title}>"
+    prep_series_year = False
+    # 2.16.0-dev.17 (N1, N2, R14): zapamatované nastavení dílů série / seriálu ({klíč seriálu: {"*" nebo číslo série:
+    # pole Upravit vybrané}} – prep_rules.sanitize_group_opts), výjimky presetů ({klíč presetu: {"addons", "rules"}} –
+    # okno presetu) a co udělat se změněnou variantou při zavření editoru (ask = zeptat se / keep / discard)
+    prep_group_opts = {}
+    prep_preset_opts = {}
+    prep_ed_close = "ask"
 
 
 _locales_cache = {"mtime": 0.0, "checked_at": 0.0, "data": {"en": {}, "cs": {}}}
@@ -540,10 +631,15 @@ def log_user_job_action(key: str, rows):
     rows = [r for r in (rows or []) if r]
     if not rows:
         return
+    append_manager_log(T(key, len(rows), job_names_for_log(rows)))
+
+
+def job_names_for_log(rows) -> str:
+    """„#12 Film.mkv, #13 …“ – nejvýš 5 úloh a „… a N dalších“. rows = [(id, název souboru)]."""
     shown = ", ".join(f"#{jid} {name or ''}".strip() for jid, name in rows[:5])
     if len(rows) > 5:
         shown += " " + T("api_jobs_deleted_more", len(rows) - 5)
-    append_manager_log(T(key, len(rows), shown))
+    return shown
 
 
 def _format_worker_log_line_with_name(worker_name: str, raw_line: str) -> str:
@@ -653,6 +749,9 @@ def get_worker_logs_snapshot(worker_name: str = "ALL") -> dict:
 
 
 def clear_logs_buffer(target: str = "all"):
+    # 2.16.0-dev.14 (S1): chybu úklidu souboru zapsat až po uvolnění logs_lock – logger.warning
+    # by v RingBufferLogHandler žádal tentýž (nereentrantní) zámek a celé logování by zamrzlo
+    err = None
     with logs_lock:
         if target in ("all", "manager"):
             manager_log_buffer.clear()
@@ -679,14 +778,17 @@ def clear_logs_buffer(target: str = "all"):
             combined_worker_logs.clear()
             combined_worker_logs.extend(kept)
             # I ze souboru (audit 2.14.0, nález 7) – jinak by se řádky workeru po restartu Manageru vrátily
-            _drop_worker_from_log_file(target)
+            err = _drop_worker_from_log_file(target)
+    if err:
+        logger.warning(f"Worker log file cleanup failed ({target}): {err}")
 
 
 def _drop_worker_from_log_file(worker_name: str):
-    """Přepíše cluster_workers.log bez řádků jednoho workeru (řádek = jméno TAB text, jméno jako v _persist_worker_log_lines)."""
+    """Přepíše cluster_workers.log bez řádků jednoho workeru (řádek = jméno TAB text, jméno jako v _persist_worker_log_lines).
+    Nic nezapisuje do logu (volá se pod logs_lock) – chybu vrátí jako text, None = v pořádku."""
     w_clean = re.sub(r"[\t\r\n]+", " ", str(worker_name or "")).strip()
     if not w_clean:
-        return
+        return None
     try:
         with _worker_log_file_lock:
             if not os.path.isfile(WORKER_LOGS_FILE):
@@ -695,14 +797,15 @@ def _drop_worker_from_log_file(worker_name: str):
                 rows = f.readlines()
             kept = [ln for ln in rows if ln.partition("\t")[0].strip() != w_clean]
             if len(kept) == len(rows):
-                return
+                return None
             tmp = WORKER_LOGS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.writelines(kept)
             os.replace(tmp, WORKER_LOGS_FILE)
             safe_chmod_777(WORKER_LOGS_FILE)
     except Exception as e:
-        logger.warning(f"Worker log file cleanup failed ({worker_name}): {e}")
+        return str(e) or e.__class__.__name__
+    return None
 
 
 def udp_discovery_responder_loop():
@@ -756,6 +859,15 @@ DB_MIGRATION_COLS = [
     ("worker_policies", "gpu_slots_dev", "VARCHAR"),
     ("jobs", "range_duration_sec", "FLOAT DEFAULT -1"),
     ("jobs", "eta_feat", "VARCHAR"),
+    ("prep_sources", "missing_since", "FLOAT DEFAULT 0"),   # 2.16.0-dev.4 (tabulka z 2.16.0-dev.1)
+    ("prep_sources", "titles_sel", "VARCHAR DEFAULT ''"),   # 2.16.0-dev.5 – výběr titulů disku a bonusový disk
+    ("worker_policies", "svc_help", "VARCHAR DEFAULT 'busy'"),   # 2.16.0-dev.6 – servisní úlohy (Pomáhat s přípravou úloh)
+    ("worker_policies", "svc_paused", "BOOLEAN DEFAULT 0"),      # 2.16.0-dev.6 – i při pozastavení
+    ("jobs", "hbc_meta", "VARCHAR"),                             # 2.16.0-dev.14 – odchylky od Nastavení (R5, R14)
+    ("jobs", "hbc_devs", "VARCHAR"),
+    ("jobs", "no_premux", "BOOLEAN DEFAULT 0"),                  # 2.16.0-dev.14 – „Převést bez Pre-Muxu“
+    ("jobs", "hbc_plan", "VARCHAR"),                             # 2.16.0-dev.18 – plán výsledku (N9)
+    ("jobs", "hbc_out", "VARCHAR"),                              # 2.16.0-dev.18 – skutečné stopy hotového souboru
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -791,6 +903,7 @@ def init_database_and_migrations():
         "worker_policies": getattr(models, "WorkerPolicy", None),
         "jobs": getattr(models, "Job", None),
         "encoding_stats": getattr(models, "EncodingStats", None),
+        "prep_sources": getattr(models, "PrepSource", None),
     }
     for tbl_name, col_n, col_spec in DB_MIGRATION_COLS:
         cls = model_map.get(tbl_name)
@@ -950,6 +1063,7 @@ UI_PREF_DEFAULTS = {
     "history_per_page": 50,        # Dokončené + Hledání: položek na stránku
     "tips_seen": [],               # jednorázové tipy v záložkách, které už uživatel zavřel
     "logo_motion": "on",           # pohyb loga v hlavičce: on / events (jen při událostech) / off
+    "help_detailed": False,        # Nastavení: u všech voleb celý popis místo krátkého s „?“ (2.16.0-dev.18)
 }
 UI_PER_PAGE_CHOICES = (25, 50, 100, 250, 10000)   # 10000 = „Vše“
 
@@ -988,16 +1102,115 @@ def get_effective_ui_prefs() -> dict:
 
 CONFIG_KEYS = (
     "ui_lang", "onboarding_done", "maintenance_mode", "auto_clean_history", "convert_ass_to_srt", "ass_srt_mode", "burn_in_subs", "dts_hd_mode", "auto_clean_empty_subs",
-    "auto_extract_forced_subs", "write_mkv_stats", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power", "smart_premux",
-    "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
+    "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
+    "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
     "default_prioritize_4k", "min_free_output_gb", "continue_encoding_on_disk_full",
     "telemetry_source", "worker_cpu_source", "worker_ram_source", "ram_format",
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
-    "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir"
+    "linux_default_inputs_dir", "linux_default_outputs_dir", "linux_default_temp_dir",
+    "prep_scan_parallel", "prep_default_preset", "prep_interlace_auto",
+    "prep_add_1080p", "prep_auto_clean", "prep_auto_clean_days", "prep_short_s", "prep_bonus_preset", "prep_bonus_check",
+    "prep_scan_where", "prep_film_folder", "prep_folder_tpl", "prep_frames_cache_mb", "prep_series_extras",
+    "prep_episode_tpl", "prep_series_year", "prep_deint_filter", "prep_deint_preset", "prep_comb_detect", "prep_ed_close"
 )
+# Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
+CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets", "prep_preset_table", "prep_year_rules",
+                    "prep_preset_favs", "prep_series_ok", "prep_group_opts", "prep_preset_opts")
+
+
+def sanitize_series_ok(d) -> dict:
+    """Potvrzení sérií (2.16.0-dev.15): {klíč seriálu: {"*" nebo číslo série: {"all": bool, "langs": [kódy jazyků]}}}."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:500]:
+        ks = str(k or "").strip().lower()[:200]
+        if not ks or not isinstance(v, dict):
+            continue
+        m = {}
+        for sk, e in list(v.items())[:100]:
+            sk = str(sk)
+            if not (sk == "*" or sk.isdigit()) or not isinstance(e, dict):
+                continue
+            langs = sorted({str(x).lower()[:8] for x in (e.get("langs") or []) if re.match(r"^[a-z]{2,3}$", str(x).lower())})[:20]
+            if e.get("all") or langs:
+                m[sk] = {"all": bool(e.get("all")), "langs": langs}
+        if m:
+            out[ks] = m
+    return out
+
+
+def sanitize_series_presets(d) -> dict:
+    """{klíč seriálu: {"*" nebo číslo série: klíč presetu}} – nejvýš 500 seriálů, klíče presetů jako u výchozího presetu."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:500]:
+        ks = str(k or "").strip().lower()[:200]
+        if not ks or not isinstance(v, dict):
+            continue
+        m = {}
+        for sk, pk in list(v.items())[:100]:
+            sk = str(sk)
+            if (sk == "*" or sk.isdigit()) and isinstance(pk, str) and re.match(r"^(hbc|hb|user):.{1,190}$", pk):
+                m[sk] = pk
+        if m:
+            out[ks] = m
+    return out
+
+
+def sanitize_prep_settings():
+    """Ověří slovníková a výčtová nastavení Nových úloh (po načtení i po uložení z webu)."""
+    import prep_rules as _pr
+    AppState.prep_track_rules = _pr.sanitize_track_rules(AppState.prep_track_rules)
+    AppState.prep_naming = _pr.sanitize_naming(AppState.prep_naming)
+    AppState.prep_series_presets = sanitize_series_presets(AppState.prep_series_presets)
+    AppState.prep_series_ok = sanitize_series_ok(AppState.prep_series_ok)
+    AppState.prep_group_opts = _pr.sanitize_group_opts(getattr(AppState, "prep_group_opts", {}))
+    AppState.prep_preset_opts = _pr.sanitize_preset_opts(getattr(AppState, "prep_preset_opts", {}))
+    if getattr(AppState, "prep_ed_close", "ask") not in ("ask", "keep", "discard"):
+        AppState.prep_ed_close = "ask"
+    AppState.prep_preset_table = _pr.preset_table_store(AppState.prep_preset_table)
+    AppState.prep_year_rules = _pr.year_rules_store(AppState.prep_year_rules)
+    if AppState.prep_add_1080p not in ("never", "always"):
+        AppState.prep_add_1080p = "never"
+    AppState.prep_auto_clean = bool(AppState.prep_auto_clean)
+    AppState.prep_auto_clean_days = clamp_num(AppState.prep_auto_clean_days, 1, 365, 7, as_int=True)
+    AppState.prep_short_s = clamp_num(AppState.prep_short_s, 10, 1200, 120, as_int=True)
+    bp = str(AppState.prep_bonus_preset or "digital")
+    if bp not in ("digital", "film") and not re.match(r"^(hbc|hb|user):.{1,190}$", bp):
+        bp = "digital"
+    AppState.prep_bonus_preset = bp
+    if AppState.prep_bonus_check not in ("off", "all"):
+        AppState.prep_bonus_check = "off"
+    if AppState.prep_scan_where not in ("auto", "fallback", "workers", "manager"):
+        AppState.prep_scan_where = "auto"
+    if AppState.prep_film_folder not in ("bonus", "always"):
+        AppState.prep_film_folder = "bonus"
+    AppState.prep_folder_tpl = _pr.sanitize_folder_template(AppState.prep_folder_tpl)
+    AppState.prep_frames_cache_mb = clamp_num(AppState.prep_frames_cache_mb, 100, 20000, 500, as_int=True)
+    if AppState.prep_series_extras not in ("folder", "season0"):
+        AppState.prep_series_extras = "folder"
+    AppState.prep_episode_tpl = _pr.sanitize_episode_template(AppState.prep_episode_tpl)
+    AppState.prep_series_year = bool(AppState.prep_series_year)
+    di = _pr.sanitize_deint({"filter": AppState.prep_deint_filter, "preset": AppState.prep_deint_preset,
+                             "comb": AppState.prep_comb_detect})
+    AppState.prep_deint_filter, AppState.prep_deint_preset, AppState.prep_comb_detect = di["filter"], di["preset"], di["comb"]
+    AppState.prep_preset_favs = sanitize_preset_favs(AppState.prep_preset_favs)
+
+
+def sanitize_preset_favs(d) -> dict:
+    """Oblíbené presety (2.16.0-dev.11): {klíč presetu: 1}, nejvýš 300, klíče jako u výchozího presetu."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in list(d.items())[:300]:
+        if v and isinstance(k, str) and len(k) <= 200 and re.match(r"^(hbc|hb|user):.{1,190}$", k):
+            out[k] = 1
+    return out
 
 PERSISTENT_CONFIG_FILE = os.path.join(DATA_DIR, "manager_config.json")
 config_file_lock = threading.Lock()
@@ -1067,6 +1280,16 @@ def load_manager_config():
             AppState.ram_format = "gb_ratio"
         if AppState.default_power_mode not in VALID_POWER_MODES:
             AppState.default_power_mode = "AUTO"
+        if not isinstance(AppState.prep_default_preset, str) or len(AppState.prep_default_preset) > 200 or \
+                not re.match(r"^(auto|manual|(hbc|hb|user):.+)$", AppState.prep_default_preset or ""):
+            AppState.prep_default_preset = "auto"
+        AppState.prep_interlace_auto = bool(AppState.prep_interlace_auto)
+        if AppState.prep_scan_parallel not in (1, 2, 4):
+            AppState.prep_scan_parallel = 2
+        for k in CONFIG_DICT_KEYS:
+            if isinstance(cfg.get(k), dict):
+                setattr(AppState, k, cfg[k])
+        sanitize_prep_settings()
     except Exception as e:
         logger.error(f"Config load error ({cand}): {e}")
 
@@ -1092,6 +1315,8 @@ def save_manager_config(db_session=None):
                         "use_local_temp": bool(p.use_local_temp),
                         "gpu_slots": worker_gpu_slots(p),
                         "gpu_slots_dev": parse_gpu_slots_dev(getattr(p, "gpu_slots_dev", None)),
+                        "svc_help": worker_svc_help(p),
+                        "svc_paused": bool(getattr(p, "svc_paused", False)),
                     }
             AppState.worker_policies_backup = wp_snap
         except Exception:
@@ -1101,6 +1326,8 @@ def save_manager_config(db_session=None):
     with config_file_lock:
         try:
             payload = {k: getattr(AppState, k) for k in CONFIG_KEYS}
+            for k in CONFIG_DICT_KEYS:
+                payload[k] = copy.deepcopy(getattr(AppState, k, {}) or {})
             payload["analytics_seeded"] = bool(getattr(AppState, "analytics_seeded", False))
             payload["worker_policies"] = dict(getattr(AppState, "worker_policies_backup", {}) or {})
             payload["ui_prefs"] = sanitize_ui_prefs(getattr(AppState, "ui_prefs", {}) or {})
@@ -1395,6 +1622,16 @@ def maintain_manager_update_attempt():
         dsu.clear_update_attempt(DATA_DIR)
 
 
+def manager_update_to() -> str:
+    """Verze, na kterou se Manager právě aktualizuje ('' = neaktualizuje se). Posílá se workerům v každé odpovědi už od
+    stahování (2.16.0-dev.26), takže o krátkém výpadku vědí předem a neukážou ho jako chybu."""
+    st = github_update_state
+    if not st.get("updating"):
+        return ""
+    v = str((st.get("progress") or {}).get("target_version") or st.get("remote_version") or "")
+    return re.sub(r"[^0-9A-Za-z.+-]", "", v)[:40] or "?"
+
+
 def perform_cluster_self_update(reason: str = "manual") -> dict:
     """Fáze 1: docker pull hb-manager:latest + recreate vlastního kontejneru (na pozadí)."""
     st = github_update_state
@@ -1474,6 +1711,15 @@ def perform_cluster_self_update(reason: str = "manual") -> dict:
 # ==============================================================================
 upload_reservation_lock = threading.Lock()
 active_upload_reservations = {}
+UPLOAD_RESERVATION_TTL_S = 180.0
+
+
+def _upload_reservation_stale(job_id, r: dict, now_t: float) -> bool:
+    """S3 (2.16.0-dev.16, AUD-1.7): rezervace místa pro výsledek platí, dokud úloha žije – nahrávání přes HTTP relay
+    i kopírování do sdílené složky obnovují job_heartbeats (každý blok dat / každé hlášení průběhu). Dřív rezervace
+    vypršela 180 s od přidělení i uprostřed nahrávání velkého 4K a Storage Guard pustil další nahrávání na plný disk.
+    Worker, který zmizel, rezervaci uvolní po 180 s bez známky života."""
+    return (now_t - max(float(r.get("ts") or 0), float(job_heartbeats.get(job_id, 0) or 0))) > UPLOAD_RESERVATION_TTL_S
 manual_upload_release_ids = set()
 held_sync_lock = threading.Lock()
 worker_reported_held_jobs = {}   # worker_name -> (ts, set[int])
@@ -1492,7 +1738,7 @@ def get_output_storage_telemetry() -> dict:
 
     now_t = time.time()
     with upload_reservation_lock:
-        for jid in [jid for jid, r in active_upload_reservations.items() if (now_t - r["ts"]) > 180.0]:
+        for jid in [jid for jid, r in active_upload_reservations.items() if _upload_reservation_stale(jid, r, now_t)]:
             active_upload_reservations.pop(jid, None)
         reserved_b = sum(r["bytes"] for r in active_upload_reservations.values())
         active_uploads_cnt = len(active_upload_reservations)
@@ -1519,7 +1765,7 @@ def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: i
 
     now_t = time.time()
     with upload_reservation_lock:
-        for jid in [jid for jid, r in active_upload_reservations.items() if (now_t - r["ts"]) > 180.0]:
+        for jid in [jid for jid, r in active_upload_reservations.items() if _upload_reservation_stale(jid, r, now_t)]:
             active_upload_reservations.pop(jid, None)
 
         manual_forced = force_override or (job_id in manual_upload_release_ids)
@@ -1565,6 +1811,22 @@ def release_output_upload_slot(job_id: int):
 # 5. STAV WORKERŮ, BINÁREK A TELEMETRIE
 # ==============================================================================
 active_workers = {}
+
+# Odhlášení workeru (2.16.0-dev.19): před vypnutím počítače, uspáním, ukončením programu nebo zastavením kontejneru pošle
+# worker důvod (POST /api/workers/leaving). Manager jeho převody hned vrátí do fronty – dřív čekaly 5 minut na vypršení
+# a počítal se jim neúspěšný pokus – a karta workeru ukáže důvod místo „Offline“. Hlášení, která po odhlášení ještě
+# doběhnou (průběh, chyba HandBrake ukončeného Windows, dotaz na další úlohu), LEAVE_LATE_S nic nemění; nový start
+# workeru i probuzení počítače (handshake) odhlášení zruší hned.
+LEAVE_REASONS = ("quit", "shutdown", "logoff", "sleep", "stop", "uninstall")
+LEAVE_LATE_S = 15.0
+ERR_WORKER_LEFT = "ERR_WORKER_LEFT"            # úloha vrácená po odhlášení workeru; error_detail = "důvod|worker"
+ERR_PAUSED_WORKER_GONE = "ERR_PAUSED_GONE"     # pozastavená úloha, jejíž worker zmizel bez odhlášení; error_detail = worker
+ERR_NO_DV = "ERR_NO_DV"                        # film s Dolby Vision dostal worker, který ho neumí; error_detail = "profil|lib|worker"
+JOB_INFO_CODES = (ERR_WORKER_LEFT, ERR_PAUSED_WORKER_GONE, ERR_NO_DV)     # vrácení do fronty, které není chyba převodu
+worker_left = {}                               # worker → {"ts": čas, "reason": důvod}
+left_jobs = OrderedDict()                      # id úlohy → {"worker", "ts", "paused"} (do dalšího převzetí úlohy)
+worker_left_lock = threading.Lock()
+
 worker_versions = {}
 worker_seen_ip = {}   # adresa, ze které worker naposledy přišel (jak ji vidí Manager); jen pro zobrazení
 worker_update_now = {}   # O4: „Aktualizovat teď“ – worker_name -> čas požadavku (doručí se 1× v ping / jobs/next)
@@ -1608,13 +1870,13 @@ def take_worker_gpu_retest(w_name: str) -> bool:
 
 
 worker_seen_ip_recent = {}   # worker → {adresa: kdy naposledy} – jen kvůli tichému střídání adres v logu
-WORKER_IP_NOTE_QUIET_S = 1800
+WORKER_IP_NOTE_QUIET_S = 86400    # 2.16.0-dev.2: 24 h (dřív 30 min – přes tunel se adresy NASu střídaly po hodině)
 
 
 def record_worker_seen_ip(w_name: str, ip: str, now: float | None = None):
     """Uloží adresu workeru; při změně zapíše krátkou poznámku do logu Manageru (nic neblokuje).
-    Poznámka jen u adresy, kterou worker posledních 30 min neměl: přes tunel (Cloudflare / WARP) Manager vidí
-    adresu toho, kdo požadavek předal, a ta se může střídat každých pár sekund – to není změna workeru."""
+    Poznámka jen u adresy, kterou worker posledních 24 h neměl: přes tunel (Cloudflare / WARP) Manager vidí
+    adresu toho, kdo požadavek předal, a ta se může střídat (po sekundách i po hodinách) – to není změna workeru."""
     if not w_name or not ip:
         return
     now = time.time() if now is None else now
@@ -1741,7 +2003,6 @@ def _get_worker_windows_settings_effective(worker_name: str) -> dict:
         "tray_minimize": bool(eff.get("tray_minimize", eff.get("start_in_tray", True))),
         "sleep_prevention_mode": _norm_sleep_mode(eff.get("sleep_prevention_mode")),
         "skip_tray_prompt": bool(eff.get("skip_tray_prompt", False)),
-        "show_log": bool(eff.get("show_log", False)),
         "wake_check": bool(eff.get("wake_check", True)),
         "caps": dict(cur.get("caps") or {}) if isinstance(cur.get("caps"), dict) else {},   # co PC umí (šednutí voleb v UI)
         "reported": bool(cur.get("reported")),   # worker už sám poslal svůj stav (verze s těmito volbami)
@@ -1779,7 +2040,6 @@ def queue_worker_windows_settings(worker_name: str, req_data: dict) -> dict:
         "tray_minimize": bool(req_data.get("tray_minimize", True)),
         "sleep_prevention_mode": _norm_sleep_mode(req_data.get("sleep_prevention_mode"), cur_eff.get("sleep_prevention_mode") or "encoding"),
         "skip_tray_prompt": _opt_bool("skip_tray_prompt"),
-        "show_log": _opt_bool("show_log"),
         "wake_check": _opt_bool("wake_check"),
         "req_ts": now_ts,
         "updated_at": now_ts,
@@ -1838,7 +2098,6 @@ def record_worker_windows_settings_state(worker_name: str, state_dict: dict):
             "tray_minimize": bool(state_dict.get("tray_minimize", state_dict.get("start_in_tray", prev.get("tray_minimize", False)))),
             "sleep_prevention_mode": _norm_sleep_mode(state_dict.get("sleep_prevention_mode"), _norm_sleep_mode(prev.get("sleep_prevention_mode"))),
             "skip_tray_prompt": bool(state_dict.get("skip_tray_prompt", prev.get("skip_tray_prompt", False))),
-            "show_log": bool(state_dict.get("show_log", prev.get("show_log", False))),
             "wake_check": bool(state_dict.get("wake_check", prev.get("wake_check", True))),
             "caps": _clean_caps(state_dict.get("caps")) if isinstance(state_dict.get("caps"), dict) else dict(prev.get("caps") or {}),
             "reported": bool(prev.get("reported")) or ("sleep_prevention_mode" in state_dict),
@@ -1861,7 +2120,7 @@ def record_worker_windows_settings_state(worker_name: str, state_dict: dict):
                 AppState.pending_worker_windows_settings.pop(worker_name, None)
                 dirty = True
         if any(prev.get(k) != norm[k] for k in ("autostart_mode", "desktop_shortcut", "start_menu_shortcut", "tray_minimize",
-                                                 "sleep_prevention_mode", "skip_tray_prompt", "show_log", "wake_check", "reported")):
+                                                 "sleep_prevention_mode", "skip_tray_prompt", "wake_check", "reported")):
             dirty = True
         AppState.worker_windows_settings[worker_name] = norm
     if dirty:
@@ -2909,16 +3168,19 @@ def worker_takes_job_resolution(pol, job) -> bool:
     return True
 
 
-worker_storage_state = {}   # worker → (úložiště OK podle posledního hlášení workeru, čas) – ping a jobs/next (2.15)
+worker_storage_state = {}   # worker → (úložiště OK podle posledního hlášení workeru, čas, od kdy to platí) – ping a jobs/next (2.15)
 WORKER_STORAGE_STATE_TTL_S = 120
+WORKER_STORAGE_GRACE_S = 90     # po startu worker složky teprve ověřuje a nedostupnou do minuty zastoupí Manager (2.16.0-dev.21) – do té doby na kartě nehlásit problém
 
 
 def note_worker_storage_ok(w_name: str, value):
     """Hlášení workeru „úložiště dostupné“ (storage_ok z ping / jobs/next). None = worker ho neposlal (starší verze)."""
     if not w_name or value is None:
         return
-    v = value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "0", "no")
-    worker_storage_state[w_name] = (bool(v), time.time())
+    v = bool(value if isinstance(value, bool) else str(value).strip().lower() not in ("false", "0", "no"))
+    now, st = time.time(), worker_storage_state.get(w_name)
+    same = st and st[0] == v and now - st[1] <= WORKER_STORAGE_STATE_TTL_S
+    worker_storage_state[w_name] = (v, now, st[2] if same else now)
 
 
 def worker_storage_unavailable(w_name: str, now: float = None) -> bool:
@@ -2929,6 +3191,91 @@ def worker_storage_unavailable(w_name: str, now: float = None) -> bool:
         return False
     now = time.time() if now is None else now
     return (not st[0]) and (now - st[1]) <= WORKER_STORAGE_STATE_TTL_S
+
+
+def worker_storage_view(w_name: str, telem: dict) -> str:
+    """Jak se worker dostane ke zdrojům a výsledkům (karta workeru, Monitoring): ok = přímo, relay = přes Manager,
+    wait = zadanou složku nevidí a úlohy nedostává (worker ≤ 2.16.0-dev.20, nebo ji nevidí ani Manager), '' = ještě se neví."""
+    if worker_storage_unavailable(w_name):
+        return "wait" if time.time() - worker_storage_state[w_name][2] >= WORKER_STORAGE_GRACE_S else ""
+    d = (telem or {}).get("diag")
+    if not isinstance(d, dict) or "inputs_ok" not in d:
+        d = worker_handshakes.get(w_name) or {}
+    if "inputs_ok" not in d:
+        return ""
+    return "ok" if d.get("inputs_ok") and d.get("outputs_ok") else "relay"
+
+
+def worker_storage_lost(telem: dict) -> str:
+    """Zadané složky, které worker nevidí a zastupuje je Manager: in | out | both | '' (2.16.0-dev.21)."""
+    d = (telem or {}).get("diag")
+    v = str(d.get("sto_lost") or "") if isinstance(d, dict) else ""
+    return v if v in ("in", "out", "both") else ""
+
+
+# SLOŽKA INPUTS MANAGERU (2.16.0-dev.21): workerům, které své složky nevidí, posílá zdroje Manager. Když ji sám nevidí
+# (nepřipojil se NAS), úlohy pro ně počkají – jinak by jedna po druhé skončily chybou „zdroj nenalezen“. Čte se jen, když
+# se takový worker ptá na úlohu, a ve vlastním vlákně: odpojený NAS umí čtení složky zdržet i na minuty a přidělování
+# úloh na něj nesmí čekat. Dokud odpověď není, bere se složka jako nedostupná (worker se zeptá za pár sekund znovu).
+INPUTS_WATCH_S = 15
+_inputs_watch = {"ok": False, "ts": 0.0, "since": 0.0, "told": False}
+_inputs_watch_lock = threading.Lock()
+
+
+def _read_manager_inputs(done: threading.Event):
+    try:
+        with os.scandir(get_manager_inputs_dir()) as it:
+            ok = any(not e.name.startswith((".", "@", "#")) for e in it)
+    except OSError:
+        ok = False
+    _inputs_watch.update(ok=ok, ts=time.time(), since=0.0)
+    done.set()
+
+
+def manager_inputs_ready() -> bool:
+    """Vidí Manager ve své složce Inputs soubory?"""
+    w, done = _inputs_watch, None
+    with _inputs_watch_lock:
+        if not w["since"] and time.time() - w["ts"] > INPUTS_WATCH_S:
+            w["since"], done = time.time(), threading.Event()
+    if done:
+        threading.Thread(target=_read_manager_inputs, args=(done,), daemon=True).start()
+        done.wait(0.5)
+    return w["ok"] and time.time() - w["ts"] <= INPUTS_WATCH_S
+
+
+def hold_jobs_without_inputs(w_name: str) -> bool:
+    """Má worker počkat, protože by mu zdroj posílal Manager, ale sám svou složku Inputs nevidí? (Do logu jednou.)"""
+    if not worker_reads_via_manager(w_name):
+        return False
+    w = _inputs_watch
+    if manager_inputs_ready():
+        if w["told"]:
+            w["told"] = False
+            append_manager_log(T("api_inputs_back"))
+        return False
+    if not w["told"] and (not w["since"] or time.time() - w["since"] > 30):     # přečteno a nic tam není, nebo čtení vázne
+        w["told"] = True
+        append_manager_log(T("api_inputs_gone", get_manager_inputs_dir()))
+    return True
+
+
+def worker_reads_via_manager(w_name: str) -> bool:
+    """Dostává worker zdroje přes Manager? (Složku Inputs nemá zadanou, nebo ji nevidí.) Podle pravidelného hlášení workeru
+    i podle posledního ověření složek – to je čerstvější, worker ho dělá těsně před úlohou."""
+    d = (worker_telemetry.get(w_name) or {}).get("diag")
+    h = worker_handshakes.get(w_name) or {}
+    return (isinstance(d, dict) and d.get("inputs_ok") is False) or h.get("inputs_ok") is False
+
+
+def sources_gone(w_name: str) -> bool:
+    """Vypadl celý NAS – zdroje nevidí worker ani Manager (2.16.0-dev.24)? Složka Managera se čte hned znovu: až 15 s stará
+    odpověď by výpadek ještě neukázala."""
+    if not worker_reads_via_manager(w_name):
+        return False
+    with _inputs_watch_lock:
+        _inputs_watch["ts"] = 0.0
+    return not manager_inputs_ready()
 
 
 def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list:
@@ -2942,7 +3289,8 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
     excl = set(exclude or ())
     pols = {p.worker_name: p for p in db_session.query(models.WorkerPolicy).all()}
     out = []
-    for w_name, seen in list(active_workers.items()):
+    for w_name in list(active_workers):
+        seen = worker_seen_ts(w_name)
         if w_name in excl or not seen or (now - seen) > 45:
             continue
         pol = pols.get(w_name)
@@ -2955,20 +3303,68 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
             continue
         if not worker_takes_job_resolution(pol, job):
             continue
-        if AppState.smart_premux and is_job_disc_or_iso(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
+        if job_needs_premux_worker(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
             continue
-        if job_avoids_worker(job, w_name, now) == 2:
+        if job_avoids_worker(job, w_name, now) == 2 or (worker_no_dv(w_name) and job_wants_dv(job)):
             continue
         out.append(w_name)
     return out
+
+
+# DOLBY VISION (2.16.0-dev.28): HandBrakeCLI pro Linux ze sady nástrojů je bez knihovny libdovi a Dolby Vision ve výsledku
+# mlčky vynechá – u zdroje bez základu HDR10 (profil 5) pak film se špatnými barvami. Worker to pozná hned na začátku
+# převodu, úlohu vrátí a Manager si zapamatuje MD5 toho HandBrakeCLI: filmy s Dolby Vision pak workery se stejným
+# souborem nedostanou (nová sada = jiné MD5 = zkusí se znovu). Po restartu Manageru se to zjistí znovu první úlohou.
+no_dv_hb_md5 = set()
+no_dv_lock = threading.Lock()
+
+
+def _worker_hb_md5(w_name: str) -> str:
+    d = (worker_telemetry.get(w_name) or {}).get("diag")
+    return str(d.get("hb_md5") or "").lower() if isinstance(d, dict) else ""
+
+
+def note_worker_no_dv(w_name: str):
+    with no_dv_lock:
+        no_dv_hb_md5.add(_worker_hb_md5(w_name) or f"worker:{w_name}")
+
+
+def worker_no_dv(w_name: str) -> bool:
+    """Neumí HandBrakeCLI tohoto workeru zachovat Dolby Vision (už se to ukázalo)?"""
+    return bool(no_dv_hb_md5) and ((_worker_hb_md5(w_name) or f"worker:{w_name}") in no_dv_hb_md5)
+
+
+dv_jobs = set()            # úlohy, u kterých worker zjistil Dolby Vision (ERR_NO_DV) – i po převzetí jiným workerem (2.16.0-dev.30)
+
+
+def note_job_dv(job_id):
+    """Zapamatovat úlohu s Dolby Vision, kterou worker vrátil: chybový kód zmizí, když ji vezme jiný worker, a kdyby se
+    vrátila do fronty (odhlášení, výpadek), dostal by ji zase worker bez Dolby Vision. Do restartu, jako no_dv_hb_md5."""
+    try:
+        with no_dv_lock:
+            dv_jobs.add(int(job_id))
+    except (TypeError, ValueError):
+        pass
+
+
+def job_wants_dv(job) -> bool:
+    """Má film Dolby Vision, které má zůstat? Podle skenu zdroje (plán úlohy; u UHD disku „ddv“), nebo to zjistil worker."""
+    if getattr(job, "error_code", None) == ERR_NO_DV or getattr(job, "id", None) in dv_jobs:
+        return True
+    pl = str(getattr(job, "hbc_plan", None) or "")
+    return '"dv":' in pl or '"ddv":' in pl
 
 
 worker_gpu_seen = {}   # worker → poslední ověřené kodéry grafiky (jen kvůli záznamu změny do logu)
 
 
 def _note_worker_gpu_change(w_name: str):
-    """Do logu Manageru jen při změně: worker nově umí / už neumí nějaký kodér grafiky."""
+    """Do logu Manageru jen při změně: worker nově umí / už neumí nějaký kodér grafiky. Hned po startu worker o grafice
+    ještě nic nehlásí – to není změna (2.16.0-dev.26; po aktualizaci se psalo „nemá žádný funkční kodér“)."""
     try:
+        diag = (worker_telemetry.get(w_name) or {}).get("diag")
+        if not isinstance(diag, dict) or not isinstance(diag.get("gpu"), dict):
+            return
         cur = frozenset(worker_verified_encoders(w_name))
     except Exception:
         return
@@ -3039,6 +3435,64 @@ def worker_waits_for_update(w: dict, now: float = None) -> bool:
         except (TypeError, ValueError):
             pass
     return True
+
+
+# Systémové úlohy ve Frontě (2.16.0-dev.18): proč worker teď nebere úlohy, i když má volné místo – čeká na aktualizaci,
+# aktualizuje se, restartuje se. Jen v paměti; podle toho, co worker hlásí (verze, rozpracované úlohy, telemetrie diag.ota –
+# od 2.16.0-dev.18 i „phase“ a „pct“), starší worker bez postupu. {jméno: {"st", "since", "from", "to", "seen"}}
+_system_upd = {}
+_system_upd_lock = threading.Lock()
+SYS_UPD_RESTART_S = 300.0      # worker, který se při aktualizaci odmlčel: nejdéle takhle dlouho „Restartuje se“
+SYS_UPD_DONE_S = 20.0          # „Aktualizováno“ zůstane chvíli vidět
+OTA_PHASES = ("check", "download", "selftest", "restart")
+
+
+def system_tasks_snapshot(w_list, now: float = None) -> list:
+    """Řádky systémových úloh pro záložku Fronta: [{"k": "upd", "worker", "st": wait | run | restart | done, "from", "to",
+    "age" (s v tomto stavu), "jobs", "phase", "pct"}]. w_list = workers[] ze stavu (online i offline)."""
+    now = time.time() if now is None else float(now)
+    out = []
+    with _system_upd_lock:
+        names = set()
+        for w in w_list or []:
+            n = str(w.get("worker_name") or "")
+            if not n:
+                continue
+            names.add(n)
+            cur = _system_upd.get(n)
+            ver = str(w.get("version") or "")
+            online = bool(w.get("is_online"))
+            jobs = int(w.get("active_jobs_count") or 0)
+            st = ""
+            if online and worker_waits_for_update(w, now):
+                st = "wait" if jobs > 0 else "run"
+            elif not online and cur and cur["st"] in ("run", "restart") and now - cur["seen"] < SYS_UPD_RESTART_S:
+                st = "restart"
+            elif online and cur and cur["st"] in ("run", "restart") and ver == WORKER_VERSION:
+                st = "done"
+            elif online and cur and cur["st"] == "done" and ver == WORKER_VERSION and now - cur["since"] < SYS_UPD_DONE_S:
+                st = "done"
+            if not st:
+                _system_upd.pop(n, None)
+                continue
+            if not cur or cur["st"] != st:
+                cur = {"st": st, "since": now, "from": (cur or {}).get("from") or ver, "to": WORKER_VERSION, "seen": now}
+                _system_upd[n] = cur
+            if online:
+                cur["seen"] = now
+            row = {"k": "upd", "worker": n, "st": st, "from": cur["from"], "to": WORKER_VERSION,
+                   "age": int(now - cur["since"]), "jobs": jobs}
+            ota = (((w.get("telemetry") or {}).get("diag") or {}).get("ota")) if online else None
+            if st == "run" and isinstance(ota, dict) and ota.get("phase") in OTA_PHASES:
+                row["phase"] = ota["phase"]
+                try:
+                    row["pct"] = max(0, min(100, int(float(ota.get("pct") or 0))))
+                except (TypeError, ValueError):
+                    pass
+            out.append(row)
+        for n in [x for x in _system_upd if x not in names]:
+            _system_upd.pop(n, None)
+    return out
 
 
 def hw_encoders_ready(workers) -> list:
@@ -3154,6 +3608,12 @@ def payload_title_is_disc(pl) -> bool:
         if isinstance(p_, str) and p_.strip().lower().endswith(".mpls"):
             return True
     return False
+
+
+def job_needs_premux_worker(job) -> bool:
+    """Smart Pre-Mux posílá úlohy z disků jen workerům s Lokálním diskem – kromě úlohy s „Převést bez Pre-Muxu“
+    (2.16.0-dev.14, R5 A)."""
+    return bool(AppState.smart_premux and is_job_disc_or_iso(job) and not getattr(job, "no_premux", False))
 
 
 def is_job_disc_or_iso(job: models.Job, allow_disk_check: bool = False) -> bool:
@@ -3349,6 +3809,11 @@ def load_worker_last_info() -> int:
     with worker_last_info_lock:
         worker_last_info.clear()
         worker_last_info.update(loaded)
+    with worker_left_lock:
+        for w_name, v in loaded.items():
+            lf = v.get("left")
+            if isinstance(lf, dict) and lf.get("reason") in LEAVE_REASONS and isinstance(lf.get("ts"), (int, float)):
+                worker_left.setdefault(w_name, {"ts": float(lf["ts"]), "reason": lf["reason"]})
     return len(loaded)
 
 
@@ -3378,6 +3843,83 @@ def worker_display_info(w_name: str) -> dict:
         return {"telemetry": last.get("telemetry") or {}, "version": worker_versions.get(w_name) or last.get("version") or "?",
                 "cached_ts": int(last.get("ts") or 0)}
     return {"telemetry": {}, "version": worker_versions.get(w_name, "?"), "cached_ts": 0}
+
+
+def worker_left_info(w_name: str) -> dict:
+    """Platné odhlášení workeru {"ts", "reason"}; prázdné, když se worker od té doby ozval (nebo se neodhlásil)."""
+    with worker_left_lock:
+        inf = worker_left.get(w_name or "")
+        if not inf:
+            return {}
+        if (active_workers.get(w_name) or 0) <= inf["ts"] + LEAVE_LATE_S:
+            return dict(inf)
+        worker_left.pop(w_name, None)
+    _store_worker_left(w_name, None)
+    return {}
+
+
+def worker_seen_ts(w_name: str) -> float:
+    """Kdy se worker naposledy ozval; 0 = nikdy, nebo se odhlásil (vypnutý počítač, ukončený program)."""
+    return 0.0 if worker_left_info(w_name) else float(active_workers.get(w_name or "") or 0)
+
+
+def note_worker_left(w_name: str, reason: str):
+    """Worker se odhlásil: od teď se bere jako offline a do LEAVE_LATE_S nedostane žádnou úlohu."""
+    inf = {"ts": time.time(), "reason": reason if reason in LEAVE_REASONS else "quit"}
+    with worker_left_lock:
+        worker_left[w_name] = inf
+    _store_worker_left(w_name, inf)
+
+
+def clear_worker_left(w_name: str):
+    """Worker se znovu hlásí (start, probuzení počítače) – odhlášení už neplatí."""
+    with worker_left_lock:
+        had = worker_left.pop(w_name or "", None)
+    if had:
+        _store_worker_left(w_name, None)
+
+
+def _store_worker_left(w_name: str, inf):
+    """Důvod odhlášení k posledním známým údajům workeru (tabulka worker_info) – karta ho ukáže i po restartu
+    Manageru. Zápis na pozadí; worker, o kterém nic uloženého není, zůstane jen v paměti."""
+    with worker_last_info_lock:
+        old = worker_last_info.get(w_name)
+        if not old or (old.get("left") or None) == (inf or None):
+            return
+        new = {k: v for k, v in old.items() if k != "left"}
+        if inf:
+            new["left"] = dict(inf)
+        worker_last_info[w_name] = new
+        _worker_info_saving.add(w_name)
+    try:
+        threading.Thread(target=_save_worker_info, args=(w_name, new), daemon=True, name="worker-left-save").start()
+    except Exception:
+        with worker_last_info_lock:
+            _worker_info_saving.discard(w_name)
+
+
+def note_left_job(job_id: int, w_name: str, paused: bool):
+    """Úloha vrácená do fronty, protože se její worker odhlásil. Po probuzení počítače v ní smí pokračovat."""
+    with worker_left_lock:
+        _lru_set(left_jobs, int(job_id), {"worker": w_name, "ts": time.time(), "paused": bool(paused)}, 500)
+
+
+def left_job(job_id: int, w_name: str) -> dict:
+    """Záznam o úloze, kterou tomuhle workeru Manager vzal při odhlášení a nikdo ji mezitím nepřevzal."""
+    with worker_left_lock:
+        e = left_jobs.get(int(job_id))
+        return dict(e) if e and e["worker"] == w_name else {}
+
+
+def is_left_job(job_id: int) -> bool:
+    """Vrátila se úloha do fronty při odhlášení workeru a nikdo ji mezitím nepřevzal?"""
+    with worker_left_lock:
+        return int(job_id) in left_jobs
+
+
+def forget_left_job(job_id: int):
+    with worker_left_lock:
+        left_jobs.pop(int(job_id), None)
 
 
 def record_telemetry_sample(w_name: str, telem: dict):
@@ -3772,6 +4314,47 @@ def classify_pixels(width, height):
     return "576p" if h >= 520 else "480p"
 
 
+def file_vkbps_cached(src: str) -> int:
+    """Datový tok obrazu souboru (kb/s) z mezipaměti; když ještě není změřený, zařadí měření na pozadí (P14) → 0."""
+    ck = f"{src}::VBR"
+    with media_cache_lock:
+        c = media_cache.get(ck)
+        if isinstance(c, dict):
+            return int(c.get("vkbps") or 0)
+        if ck in ffprobe_queued_paths:
+            return 0
+        _lru_set(ffprobe_queued_paths, ck, True, 5000)
+    ffprobe_queue.put((ck, src, 0, "", "vbr"))
+    return 0
+
+
+def _probe_file_vkbps(raw_p: str) -> int:
+    """Datový tok obrazu souboru: statistika BPS z MKV (mkvmerge), jinak bit_rate stopy (MP4), jinak celkový datový tok
+    souboru (stejně jako Příprava – job_editor._source_vkbps); jen čtení hlavičky."""
+    p = raw_p if (raw_p and os.path.isabs(raw_p) and os.path.isfile(raw_p) and is_path_within(get_manager_inputs_dir(), raw_p)) \
+        else translate_path_for_manager(raw_p)
+    if not p or not os.path.isfile(p) or p.lower().endswith(".iso"):
+        return 0
+    fp_bin = resolve_manager_own_tool("ffprobe") or shutil.which("ffprobe") or "ffprobe"
+    try:
+        cmd = [fp_bin, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=bit_rate:stream_tags:format=bit_rate",
+               "-of", "json", p]
+        d = json.loads(subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=12))
+        st = (d.get("streams") or [{}])[0] or {}
+        tags = {str(k).upper(): v for k, v in (st.get("tags") or {}).items()}
+        for k in ("BPS", "BPS-ENG"):
+            if str(tags.get(k) or "").isdigit():
+                return int(tags[k]) // 1000
+        if str(st.get("bit_rate") or "").isdigit():
+            return int(st["bit_rate"]) // 1000
+        fb = str(((d.get("format") or {}).get("bit_rate")) or "")
+        if fb.isdigit():
+            return int(fb) // 1000
+    except Exception:
+        pass
+    return 0
+
+
 def ffprobe_worker_loop():
     global media_cache_version
     dirty = 0
@@ -3780,6 +4363,12 @@ def ffprobe_worker_loop():
         try:
             item = ffprobe_queue.get()
             ck, raw_p, t_num = item[0], item[1], item[2]
+            if len(item) > 4 and item[4] == "vbr":
+                vk = _probe_file_vkbps(raw_p)
+                with media_cache_lock:
+                    _lru_set(media_cache, ck, {"vkbps": vk if 50 <= vk <= 1000000 else 0}, MEDIA_CACHE_MAX)
+                    media_cache_version += 1
+                continue
             mpls_hint = item[3] if len(item) > 3 else ""
             w, h, dur_s, det_mpls, src_bytes = 0, 0, 0.0, str(mpls_hint or ""), 0
             is_disc_p = False
@@ -3795,7 +4384,9 @@ def ffprobe_worker_loop():
                     hb_bin = resolve_manager_own_tool("hbcli") or shutil.which("HandBrakeCLI")
                     if hb_bin:
                         try:
-                            s_res = subprocess.run([hb_bin, "-i", trans_p, "-t", str(t_num or 1), "--previews", "1:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
+                            # Blu-ray s názvy playlistů velkými písmeny: HandBrake čte zrcadlo disku (workers/bd_names.py)
+                            hb_in = bd_names.hb_view(trans_p, os.path.join(DATA_DIR, "prep", "mirror"))
+                            s_res = subprocess.run([hb_bin, "-i", hb_in, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
                             s_out = (s_res.stdout or "") + "\n" + (s_res.stderr or "")
                             m_sz = re.search(r"\+\s*size:\s*(\d+)x(\d+)", s_out)
                             if m_sz:
@@ -4435,11 +5026,29 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         job.subs_count = s_cnt
         job.burned_subs = count_burned_subtitles(job.hb_json_payload)
         job.dup_key = compute_job_duplicate_key_str(job)
+        try:
+            import addons as _ad
+            job.hbc_meta = _ad.meta_of(job.hb_json_payload)        # odchylky od Nastavení pro kartu (2.16.0-dev.14)
+            if getattr(job, "status", "") != "COMPLETED" or getattr(job, "hbc_plan", None) is None:
+                # plán výsledku (2.16.0-dev.18, N9); u hotové úlohy je zmrazený podle převodu – nepřepočítávat
+                job.hbc_plan = _ad.plan_of(job.hb_json_payload)
+        except Exception:
+            pass
 
         if job.v_bitrate_in_kbps == 2500:
             job.v_bitrate_in_kbps = 0
 
         pl, j_node = unwrap_job_payload_nodes(job.hb_json_payload)
+        # 2.16.0-dev.15 (P14): úloha z Přípravy nese datový tok obrazu změřený při načtení zdroje (ffprobe / statistika
+        # BPS u MKV) – Fronta ho ukáže hned, ne až po hlášení workeru
+        if (job.v_bitrate_in_kbps or 0) <= 0 and isinstance(pl, dict):
+            try:
+                hbc_n = pl.get("HBCluster") if isinstance(pl.get("HBCluster"), dict) else {}
+                vk = int(float(hbc_n.get("src_vkbps") or 0))
+                if 50 <= vk <= 1000000:
+                    job.v_bitrate_in_kbps = vk
+            except (TypeError, ValueError):
+                pass
         is_disc = is_job_disc_or_iso(job, allow_disk_check=allow_disk_probe) or payload_title_is_disc(pl)
         job.is_disc_source = bool(is_disc)
 
@@ -4612,6 +5221,7 @@ _eta_index = {"ver": -1, "wf": {}, "f": {}, "w": {}}
 _eta_pred_cache = OrderedDict()
 _eta_speed_cache = OrderedDict()    # rychlost pro (worker, kodér, předvolba, RF, filtry, …) – sdílí ji úlohy se stejným nastavením
 _eta_ratio_cache = {}
+_eta_ratio_lock = threading.Lock()   # S8 (2.16.0-dev.16, AUD-1.6)
 job_perf = OrderedDict()            # job_id -> průběžné měření převodu (čas, souběh, vytížení)
 encoding_now = {}                   # worker -> {job_id: (čas posledního hlášení, řada)}
 job_hb_tasks = OrderedDict()        # job_id -> {"n", "of", "kind"} – krok HandBrake běžící úlohy (2.15.0-dev.17), jen v paměti
@@ -4784,7 +5394,7 @@ def _eta_base_rt(enc: str) -> float:
     if "x264" in e:
         return 4.0
     if "svt" in e:
-        return 1.2
+        return 3.7      # předvolba 3 = 1,0–1,7× rychlost x265 slow (měření na filmech autora, 12/2026; dřív 1.2 = trojnásobný odhad)
     return 6.0
 
 
@@ -4963,21 +5573,30 @@ def eta_predict_encode(w_name: str, enc: str, preset: str, rf, feat: dict, dur: 
 
 
 def _eta_worker_ratio(idx: dict, w_name: str) -> dict:
-    """Jak rychlý je worker proti ostatním (medián přes kodéry, které oba používali)."""
+    """Jak rychlý je worker proti ostatním (medián přes kodéry, které oba používali). S8 (2.16.0-dev.16, AUD-1.6):
+    výsledek se do mezipaměti uloží až hotový a pod zámkem – dřív jiné vlákno dostalo rozpracovaný (prázdný) slovník."""
     ck = (idx["ver"], w_name)
-    if ck in _eta_ratio_cache:
-        return _eta_ratio_cache[ck]
-    if len(_eta_ratio_cache) > 200:
-        _eta_ratio_cache.clear()
+    with _eta_ratio_lock:
+        hit = _eta_ratio_cache.get(ck)
+    if hit is not None:
+        return hit
+    out = _eta_worker_ratio_calc(idx, w_name)
+    with _eta_ratio_lock:
+        if len(_eta_ratio_cache) > 200:
+            _eta_ratio_cache.clear()
+        _eta_ratio_cache[ck] = out
+    return out
+
+
+def _eta_worker_ratio_calc(idx: dict, w_name: str) -> dict:
     out = {}
-    _eta_ratio_cache[ck] = out
     mine = {}
     for s in idx["w"].get(w_name, []):
         if not s["io"]:
             mine.setdefault(s["fam"], []).append(s["T"])
     if not mine:
         return out
-    for o_name, o_list in idx["w"].items():
+    for o_name, o_list in list(idx["w"].items()):
         if o_name == w_name:
             continue
         theirs = {}
@@ -5336,6 +5955,14 @@ def initialize_structured_metadata():
                 or int(getattr(j, "burned_subs", -1) if getattr(j, "burned_subs", None) is not None else -1) < 0
                 or getattr(j, "is_disc_source", None) is None
             )
+            if j.status == "COMPLETED" and getattr(j, "hbc_plan", None) is None:
+                # 2.16.0-dev.18 (N9): plán výsledku i u dřívějších převodů (jednou po aktualizaci)
+                try:
+                    import addons as _ad
+                    j.hbc_plan = _ad.freeze_plan(_ad.plan_of(j.hb_json_payload),
+                                                 _ad.lpcm_kept(getattr(j, "lpcm_Tracks_muxed", 0), getattr(j, "hbc_devs", None)))
+                except Exception:
+                    j.hbc_plan = ""
             if (
                 j.status != "COMPLETED"
                 or needs_backfill
@@ -5387,7 +6014,7 @@ def initialize_structured_metadata():
         enforce_open_permissions()
 
 
-def import_queue_payloads_to_db(jobs_list: list):
+def import_queue_payloads_to_db(jobs_list: list, log: bool = True):
     prepared_items = []
     for item in (jobs_list or []):
         if not isinstance(item, dict):
@@ -5470,9 +6097,10 @@ def import_queue_payloads_to_db(jobs_list: list):
 
         if added_cnt > 0:
             db.commit()
-            append_manager_log(
-                T("mgr_imported_new_jobs_into", added_cnt, skipped_cnt)
-            )
+            if log:              # Příprava píše vlastní řádek (2.16.0-dev.14, P32 – dřív dva řádky na každou úlohu)
+                append_manager_log(
+                    T("mgr_imported_new_jobs_into", added_cnt, skipped_cnt)
+                )
     except Exception as e:
         try:
             db.rollback()
@@ -5695,6 +6323,8 @@ def restore_worker_policies_from_backup(db_session):
                 custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
                 gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
                 gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
+                svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
+                svc_paused=bool(b_cfg.get("svc_paused", False)),
             )
             db_session.add(pol)
         else:
@@ -5703,6 +6333,20 @@ def restore_worker_policies_from_backup(db_session):
             if "custom_cores" in b_cfg and not getattr(pol, "custom_cores", ""):
                 pol.custom_cores = serialize_custom_cores_list(b_cfg.get("custom_cores"))
     db_session.flush()
+
+
+SVC_HELP_MODES = ("busy", "idle", "off")
+
+
+def sanitize_svc_help(v) -> str:
+    """Volba workeru „Pomáhat s přípravou úloh“ (2.16.0-dev.6): busy = i během převodu (výchozí), idle = jen když
+    nepřevádí, off = ne."""
+    v = str(v or "").strip().lower()
+    return v if v in SVC_HELP_MODES else "busy"
+
+
+def worker_svc_help(pol) -> str:
+    return sanitize_svc_help(getattr(pol, "svc_help", None) if pol is not None else None)
 
 
 def get_or_create_worker_policy(db_session, w_name: str):
@@ -5725,6 +6369,8 @@ def get_or_create_worker_policy(db_session, w_name: str):
             custom_cores=serialize_custom_cores_list(b_cfg.get("custom_cores")),
             gpu_slots=clamp_num(b_cfg.get("gpu_slots"), 0, GPU_SLOTS_MAX, GPU_SLOTS_DEFAULT, as_int=True),
             gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
+            svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
+            svc_paused=bool(b_cfg.get("svc_paused", False)),
         )
         try:
             db_session.add(pol)
@@ -5828,6 +6474,7 @@ def cleanup_deleted_worker_state(w_name: str):
         worker_gpu_retest, worker_gpu_seen, encoding_now,
         worker_telemetry, worker_telemetry_history,
         worker_file_errors, worker_cooldown, worker_intake_off_reason, worker_storage_state, worker_tools_wait_since,
+        worker_left,
     ):
         d.pop(w_name, None)
     with worker_last_info_lock:
@@ -5867,6 +6514,16 @@ def reset_job_for_requeue(job, priority=None, reset_attempts: bool = False, clea
     job.is_net_fallback = False
     setattr(job, "net_fallback_reason", None)
     setattr(job, "disk_hold_reason", "")
+    if getattr(job, "hbc_out", None) or '"st"' in str(getattr(job, "hbc_devs", None) or ""):
+        # dokončená úloha znovu do fronty (2.16.0-dev.18): skutečné stopy a zmrazené odchylky patří předchozímu převodu,
+        # kroky plánu se zase řídí Nastavením
+        job.hbc_out = None
+        job.hbc_devs = None
+        try:
+            import addons as _ad
+            job.hbc_plan = _ad.plan_of(job.hb_json_payload)
+        except Exception:
+            pass
     if getattr(job, "id", None) is not None:
         job_hb_tasks.pop(job.id, None)
     if reset_attempts:
@@ -5909,6 +6566,22 @@ def clean_old_jobs(days=30):
     finally:
         db.close()
         set_tx_immediate(prev_imm)
+
+
+
+def _job_preset_mod(j, preset_name) -> list:
+    """Klíče presetu upravené v editoru HB Clusteru (2.16.0-dev.15, R8) – jen u úlohy „(Modified)“; úloha z fronty
+    HandBrake GUI je nemá."""
+    if "(Modified)" not in str(preset_name or ""):
+        return []
+    p = j.hb_json_payload
+    if isinstance(p, str):
+        try:
+            p = json.loads(p)
+        except Exception:
+            return []
+    mod = ((p or {}).get("HBCluster") or {}).get("preset_mod") if isinstance(p, dict) else None
+    return [str(x) for x in mod][:40] if isinstance(mod, list) else []
 
 
 def record_disk_hold_entered(job_id: int):
@@ -5987,7 +6660,7 @@ def is_job_known_missing_on_worker(job_id: int, worker_name: str, max_age_sec: f
     if not worker_name:
         return False
     now_t = time.time()
-    l_seen = active_workers.get(worker_name, 0)
+    l_seen = worker_seen_ts(worker_name)
     if not l_seen or (now_t - l_seen) > max_age_sec:
         return False
     with held_sync_lock:
@@ -6089,14 +6762,36 @@ def check_zombie_jobs():
             if j.id not in job_heartbeats:
                 job_heartbeats[j.id] = now_t
                 continue
+            if j.status != "WAITING_DISK":
+                left = worker_left_info(j.worker_name or "")
+                if left and now_t - left["ts"] > LEAVE_LATE_S:
+                    # worker se odhlásil, ale úlohu se tehdy vrátit nepodařilo (třeba obsazená databáze) – 2.16.0-dev.19
+                    w_gone = j.worker_name
+                    note_left_job(j.id, w_gone, bool(getattr(j, "is_paused", False)))
+                    reset_job_for_requeue(j, priority=next_top_priority(db), clear_errors=True)
+                    j.error_code = ERR_WORKER_LEFT
+                    j.error_detail = f"{left['reason']}|{w_gone}"
+                    append_manager_log(T("api_worker_left_" + left["reason"], w_gone) + " " +
+                                       T("api_worker_left_jobs", job_names_for_log([(j.id, j.original_filename)])))
+                    dirty = True
+                    continue
             if j.status == "WAITING_DISK" or bool(getattr(j, "is_paused", False)):
-                w_last = active_workers.get(j.worker_name or "", 0)
+                w_last = worker_seen_ts(j.worker_name or "")
                 if (now_t - w_last) <= 120:
                     job_heartbeats[j.id] = now_t
                     continue
 
             if now_t - job_heartbeats[j.id] > 300:
                 if j.status == "WAITING_DISK":
+                    continue
+                if bool(getattr(j, "is_paused", False)):
+                    # 2.16.0-dev.19: převod stál (pozastavil ho uživatel) a worker mezitím zmizel – úloha za to nemůže
+                    w_gone = sanitize_display_name(j.worker_name or "worker", "worker")
+                    append_manager_log(T("mgr_paused_job_worker_gone", j.id, j.original_filename, w_gone))
+                    reset_job_for_requeue(j, priority=next_top_priority(db), clear_errors=True)
+                    j.error_code = ERR_PAUSED_WORKER_GONE
+                    j.error_detail = w_gone
+                    dirty = True
                     continue
                 j.attempt_count += 1
                 j.error_code = "ERR_ZOMBIE_TIMEOUT"
@@ -6208,6 +6903,11 @@ def serialize_job(j: models.Job) -> dict:
         if isinstance(c_hit, dict) and int(c_hit.get("src_bytes") or 0) > 0:
             src_b = int(c_hit["src_bytes"])
 
+    # Soubor z fronty HandBrake GUI (2.16.0-dev.15, P14): datový tok obrazu ze statistiky BPS / ffprobe hned po importu
+    # (dřív „Neměřeno“, dokud worker převod nezačal) – měří vlákno ffprobe na pozadí, jen pro zobrazení
+    if v_in <= 0 and not is_disc and full_s and j.status in ("WAITING", "PAUSED", "WAITING_DISK", "STAGING"):
+        v_in = file_vkbps_cached(full_s)
+
     full_vid_dur = src_vid_dur or eff_vid_dur   # velikost zdroje patří k celému filmu, ne k části
     if src_b >= 100 * 1024 * 1024 and full_vid_dur > 60 and is_disc and (v_in <= 0 or a_in <= 0):
         est_v, est_a = estimate_disc_bitrates_from_size_and_duration(
@@ -6255,6 +6955,7 @@ def serialize_job(j: models.Job) -> dict:
         "video_duration_sec": eff_vid_dur,
         "source_duration_sec": src_vid_dur,
         "preset_name": j.preset_name or preset_n,
+        "preset_mod": _job_preset_mod(j, j.preset_name or preset_n),
         "encoder_summary": j.encoder_summary or "",
         "video_encoder": j.video_encoder or "",
         "enc_id": hbe.canonical_encoder_id(j.video_encoder or "default"),
@@ -6282,6 +6983,9 @@ def serialize_job(j: models.Job) -> dict:
         "error_code": j.error_code or "",
         "error_detail": j.error_detail or "",
         "disk_hold_reason": hold_reason,
+        # 2.16.0-dev.31: hotový film čeká na odhlášený worker (vypnutý počítač, zastavený kontejner), ne na místo
+        # na disku – web ho nepočítá do upozornění na plný disk a místo „Čeká na disk“ ukáže „Čeká na worker“
+        "held_for_worker": bool(j.status == "WAITING_DISK" and j.worker_name and worker_left_info(j.worker_name)),
         "is_net_fallback": bool(j.is_net_fallback),
         "net_fallback_reason": getattr(j, "net_fallback_reason", None) or "",
         "v_bitrate_in_kbps": v_in,
@@ -6297,4 +7001,28 @@ def serialize_job(j: models.Job) -> dict:
         # Čekající úloha, která na těchto workerech neprošla kontrolou výstupu – dostane ji jen jiný worker (2.15: štítek)
         "check_failed_on": (sorted(w for w, r in job_failure_record(j).items() if r.get("audit"))
                             if j.status == "WAITING" else []),
+        # 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem (statické z dat úlohy + za běhu od workeru)
+        "devs": _job_devs_safe(j),
+        "no_premux": bool(getattr(j, "no_premux", False)),
+        # 2.16.0-dev.18 (N9): stopy výsledku (stejně jako v Přípravě) a skutečné stopy hotového souboru
+        "plan": _job_json_safe("plan_view", getattr(j, "hbc_plan", None)),
+        "out": _job_json_safe("_store", getattr(j, "hbc_out", None)),
     }
+
+
+def _job_json_safe(fn: str, raw) -> dict:
+    if not raw:
+        return {}
+    try:
+        import addons as _ad
+        return getattr(_ad, fn)(raw)
+    except Exception:
+        return {}
+
+
+def _job_devs_safe(j) -> list:
+    try:
+        import addons as _ad
+        return _ad.job_devs(getattr(j, "hbc_meta", None), getattr(j, "hbc_devs", None), bool(getattr(j, "no_premux", False)))
+    except Exception:
+        return []

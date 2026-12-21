@@ -145,8 +145,14 @@ jobs:
             srcs=""
             for d in "$img"/*; do srcs="$srcs ghcr.io/$OWNER/$img@sha256:$(basename "$d")"; done
             echo "== $img: $tags"
-            # shellcheck disable=SC2086
-            docker buildx imagetools create $args $srcs
+            # 2.16.0-dev.16 (S9): až 3 pokusy – krátký výpadek GHCR by jinak nechal vydání bez značek
+            ok=0
+            for i in 1 2 3; do
+              # shellcheck disable=SC2086
+              if docker buildx imagetools create $args $srcs; then ok=1; break; fi
+              if [ "$i" -lt 3 ]; then echo "::warning::imagetools create for $img failed (attempt $i of 3), retrying in 20 s"; sleep 20; fi
+            done
+            if [ "$ok" != "1" ]; then echo "::error::imagetools create for $img failed 3 times"; exit 1; fi
             first=$(echo "$tags" | cut -d' ' -f1)
             docker buildx imagetools inspect "ghcr.io/$OWNER/$img:$first"
           done
@@ -279,7 +285,8 @@ jobs:
                - Language:     AUTO (Windows UI language, then Manager)
                - Autostart:    after_login
           """).strip() + "\n"
-          pathlib.Path("dist_win/README.txt").write_text(readme, encoding="utf-8")
+          # konce řádků Windows (CRLF) jako ostatní textové soubory balíčku (package_layout.py, 2.16.0-dev.16 AUD-6.4h)
+          pathlib.Path("dist_win/README.txt").write_bytes(readme.replace("\n", "\r\n").encode("utf-8"))
           '
 
           (cd dist_win && zip -r -9 ../HB-Worker-Windows.zip .)
@@ -333,8 +340,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      # obrazy z GHCR tohoto repozitáře (fork: vlastník malými písmeny – 2.16.0-dev.16, AUD-6.3)
       - name: Run end-to-end test (Manager + worker :dev, ARM tools, test encode)
-        run: python3 scripts/ci_arm_e2e.py --work "${{ runner.temp }}/hb-e2e" --tag dev --expect-arch arm64
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+        run: python3 scripts/ci_arm_e2e.py --work "${{ runner.temp }}/hb-e2e" --tag dev --expect-arch arm64 --registry "ghcr.io/${OWNER_RAW,,}"
 
       - name: Upload test logs
         if: always()

@@ -9,7 +9,7 @@
 ## Windows worker
 
 **Z Manageru (doporučeno)**
-1. **Workery → +** → *Windows*: zadejte jméno workeru, sdílené složky (UNC cesty, např. `\\nas\video\inputs`) a kdy se má worker spouštět:
+1. **Workery → +** → *Windows*: zadejte jméno workeru, sdílené složky (UNC cesty, např. `\\nas\video\inputs`; na počítači bez přístupu k NASu je nechte prázdné, přenos pak jde přes Manager) a kdy se má worker spouštět:
    - **Ručně** – poklepáním na `HBWorker.exe`, když chcete převádět.
    - **Po přihlášení** – spustí se po přihlášení do Windows a běží v oznamovací oblasti u hodin.
    - **Před přihlášením – dočasně nedostupné (od 2.12.3).** Běželo jako naplánovaná úloha typu „S4U“ (bez uloženého hesla k Windows). Windows mají známou chybu, kvůli které při takové úloze mizí uživateli uložená hesla: aplikace a prohlížeče vás odhlásí a síťové disky se přestanou připojovat. Workery, které tento režim používaly, se po aktualizaci samy přepnou na *Po přihlášení* a úlohu odstraní (Windows se jednou zeptají na povolení). Vrátí se, až bude bezpečná náhrada bez S4U.
@@ -20,7 +20,14 @@
 
 **Z GitHub Releases** – stáhněte [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), rozbalte, spusťte `HBWorker.exe` a klepněte na **Najít** – worker najde Manager v síti (UDP 8383), nebo zadejte jeho adresu.
 
-**V okně workeru** (*⚙ Možnosti*): režim výkonu, bránění uspání (*při převodu* / *vždy* / *vypnuto* – obrazovka se může vypnout), složky a tlačítko *📂 Otevřít složku workeru*. `Uninstall_Worker.bat` worker odinstaluje.
+**Okno workeru** vypadá jako Manager v prohlížeči a má tři záložky. Příjem úloh, režim výkonu, *Pozastavit převody* a *Ukončit* jsou vždy nahoře, vytížení počítače dole.
+- **Převody** – každá úloha má kartu: film, zdroj, co worker právě dělá, rychlost a zbývající čas. Když je potřeba něco udělat (složky nejsou dostupné, worker čeká na schválení, odpovídá jiný Manager), pruh nahoře řekne co a má u sebe správné tlačítko.
+- **Nastavení** – *Připojení* (adresa Manageru, jméno workeru, složky Inputs a Outputs; ukládá se tlačítkem *Uložit a ověřit*), *Spouštění a okno*, *Výkon a spánek* (režim výkonu i s vybranými jádry, bránění uspání, buzení), *Příprava* (pomoc se skeny a náhledy) a *Program* (test grafiky, složka workeru, odinstalace). Vše kromě připojení se uloží hned.
+- **Log** – stejný log jako *Živé logy* v Manageru, s filtrem na převody a chyby.
+
+**Když počítač vypínáte nebo uspáváte a když worker ukončíte**, řekne to worker nejdřív Manageru. Jeho úlohy se hned vrátí na začátek fronty, může je převzít jiný worker a neúspěšný pokus se nepočítá; karta workeru ukáže důvod. Po probuzení počítače worker v převodu pokračuje, pokud si úlohu mezitím nikdo nevzal. Hotový film, který worker ještě nestihl uložit do Outputs, zůstane na jeho disku a uloží se po příštím spuštění. Stejně se chová Linux worker při zastavení kontejneru. Výpadek proudu nebo sítě worker ohlásit nemůže – tam Manager čeká 5 minut jako dřív.
+
+**Adresa Manageru.** Doma je nejlepší adresa s IP: `http://<IP serveru>:8383`. Přes doménu (reverse proxy, Cloudflare) ji zadejte jako v prohlížeči: `https://hb.example.com`, bez portu 8383 – proxy poslouchá na svém. Když na zadané adrese Manager neodpovídá, worker sám zkusí její druhou podobu a pamatuje si i adresy, přes které už fungoval: notebook tak přejde mezi domovem a jiným místem a worker obejde proxy, která zrovna neběží. Přijme vždy jen váš vlastní Manager (podle jeho ID).
 
 ## Linux worker (Docker)
 
@@ -40,8 +47,8 @@ services:
       - TZ=Europe/Prague
     volumes:
       - ./data:/data                           # temp, nástroje a log workeru (NAS/Portainer: absolutní cesta)
-      - /mnt/nas/inputs:/inputs:ro
-      - /mnt/nas/outputs:/outputs
+      - /mnt/nas/inputs:/inputs:ro             # bez přístupu k NASu oba řádky vynechte –
+      - /mnt/nas/outputs:/outputs              # přenos pak jde přes Manager
       # - /mnt/nvme/hb_temp:/temp              # volitelné: samostatný rychlý disk pro dočasné soubory
       - /var/run/docker.sock:/var/run/docker.sock  # volitelné: automatické aktualizace workeru
     labels:
@@ -133,6 +140,8 @@ Karta workeru má dvě části: **Procesor** (vytížení procesoru a paměti, s
 Manager nabídne novou verzi (nebo ji sám nainstaluje), až jsou vydané obrazy Manageru i workeru stejné verze. **Windows workery** si nové soubory stáhnou z Manageru, **Linux workery** se znovu vytvoří z nového obrazu. Worker vždy dokončí rozpracovanou úlohu a aktualizuje se dřív, než si vezme další.
 
 Před přepnutím se nová verze zkusmo načte v samostatném procesu (Linux a Manager: dočasný kontejner bez sítě a svazků). Po přepnutí musí naběhnout: Manager do 60 s odpovídat na portu 8383, Linux worker ohlásit, že běží (nebo 60 s běžet bez pádu), Windows worker do 2 minut otevřít okno. Jinak se automaticky vrátí předchozí verze (Windows ze záloh `app\*.prev`) a další automatický pokus přijde až za 6 hodin. Po úspěšné aktualizaci se smaže předchozí obraz HB, pokud ho nepoužívá jiný kontejner.
+
+Když se aktualizuje Manager, chvíli neodpovídá (obvykle do minuty). Workerům to řekne předem: rozdělané převody běží dál, Windows worker místo chyby ukáže *Manager se aktualizuje* a do logu pak napíše, s jakou verzí se Manager vrátil. Když se Manager neozve ani do 5 minut, worker to hlásí jako výpadek.
 
 Když se aktualizace nepovede z jiného důvodu (žádný novější obraz, chyba stažení), další pokus přijde za 5–15 minut; po druhém neúspěchu stejné verze až za 6 hodin. **Aktualizovat teď** na kartě workeru čekání přeskočí (pracující worker nejdřív dokončí převody). Ruční aktualizace Manageru v Nastavení → O aplikaci a aktualizace funguje také hned.
 

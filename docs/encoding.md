@@ -2,9 +2,11 @@
 
 [← README](../README.md) · [Česky](cs/encoding.md)
 
-## Jobs come from HandBrake
+## Where jobs come from
 
-HB Cluster does not invent its own encoding settings. You prepare jobs in desktop **HandBrake** – one movie at a time with its own preset, RF, crop, filters, audio and subtitle tracks, or a whole folder with one preset – and export the queue as `.json`. Every job keeps exactly those settings.
+**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
+
+**HandBrake** – HB Cluster does not invent its own encoding settings. You can also prepare jobs in desktop **HandBrake** – one movie at a time with its own preset, RF, crop, filters, audio and subtitle tracks, or a whole folder with one preset – and export the queue as `.json`. Every job keeps exactly those settings.
 
 Import the queue by dropping the `.json` file anywhere on the Manager page, with the **+** button above the queue, or automatically from an optional watch folder (`/watch_dir`). The Manager can find duplicate jobs in the queue and clean them up.
 
@@ -19,13 +21,45 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 - **LPCM** – copy the original LPCM audio losslessly.
 - **DTS-HD MA & DTS core** – by default keeps tracks exactly as selected in HandBrake (extracting the DTS core when Pre-Mux is enabled); optionally merges duplicate DTS Core + DTS-HD MA pairs of the same language into a single DTS-HD MA track (beta; ~1.3 GB saved per 2h movie, Plex extracts the core on the fly).
 - **Clean subtitles** – analyse subtitle packets and drop empty or duplicate tracks.
-- **Forced subtitles** – create a separate forced track during encoding and remove it again if it stays empty.
+- **Forced subtitles** – create a separate forced track during encoding and remove it again if it stays empty. Forced subtitles always get the *forced* flag in the MKV – also those that are forced in the source or in a file named `Film.en.forced.srt` – so players turn them on by themselves; HandBrake alone does not write it.
 - **ASS / SSA → SRT** – for players that cannot render ASS and burn it in (e.g. Plex on a TV). *Keep ASS and add SRT* puts SRT first and keeps the original default / forced flags; *Replace* keeps only SRT.
 - **MKV statistics** – write exact track statistics into the MKV header (`mkvpropedit`).
 
 **Burned-in subtitles** (*Burn In* ticked in HandBrake) are burned into the picture by default, exactly as in HandBrake; you can keep them as a separate track instead. A job with such subtitles shows a **Burn-in** badge in the queue.
 
 All of this is set in **Settings → Video Processing**.
+
+## Audio and subtitle languages
+
+Jobs prepared in the web interface follow your languages. Choose them in the first-run wizard or any time in **Settings → Prepare** – the only place for the HB Cluster presets (also when you export them to HandBrake) and for your own ones.
+
+- **No language chosen** – all audio tracks and subtitles stay, with the languages in the order of the source.
+- **Languages chosen** – they stay in your order, the first one is yours, and tracks without a language come after them. The other languages are left out, or kept at the end. A film that has none of your languages keeps the best audio track of each language it has and waits for a check.
+- **Commentaries** – kept at the end of their language, or left out. They are recognized by the name of the track, which Blu-ray discs do not have.
+- **Fallback AC3** – for devices that cannot play TrueHD, DTS-HD MA, LPCM or FLAC: for every language, only for the first one, or off. Until you set it, every language you chose gets one; with no languages chosen only the first language of the film. The track is named *Compatibility Track*; you can change the name in the job editor (*Audio → Name*).
+
+A preset can have its own rules (the cog next to it in *Presets*) – for example Japanese first for anime. When you change its languages or the audio order, HB Cluster asks whether to change the other presets too.
+
+## H.265 or AV1
+
+The HB Cluster presets come in both codecs. *Settings → Prepare → Which preset when → Codec* switches the whole table at once; every cell can still get any other preset, and a job can always use another one.
+
+| | H.265 presets | AV1 presets |
+|---|---|---|
+| Encoder | x265 10-bit, *slow* | SVT-AV1 10-bit, preset 3 |
+| Picture at the preset quality | reference | slightly better |
+| File size | reference | about a fifth smaller; for films shot on film it depends on the grain (below) |
+| Encoding time | reference | about the same, often shorter |
+| Playback | practically every TV and player | newer devices only – for the others the media server has to transcode the film |
+
+The numbers come from measuring short scenes of real films (VMAF NEG, XPSNR and SSIMULACRA2); a particular film can differ a lot in both directions.
+
+**Film grain – two Analog presets.** Grain is random, so it takes most of the space in a film shot on film. AV1 offers two ways:
+
+- ***AV1 … Analog*** (recommended): the encoder removes the grain, stores only a description of it and the player adds it back during playback (*film grain synthesis*). The file is usually half to a third of the H.265 size. The grain looks alike, but it is not the original one and is a bit weaker in 4K films with coarse grain; a player that ignores the description shows the picture smoothed.
+- ***AV1 … Analog Original Grain***: the grain is encoded with the picture, so it is the real grain from the film, only slightly softened by the compression. The file is 10 to 20 % smaller than H.265.
+
+For the most faithful grain stay with the H.265 presets – they keep it best of the three.
 
 ## Graphics card encoding (beta)
 
@@ -45,10 +79,22 @@ A fast graphics card encoder often waits for the source: HandBrake reads the fil
 
 Sources can be single video files, **Blu-ray folders (`BDMV`)** or **`.iso` images**. The worker reads the selected playlist (`.MPLS`). With **Smart Pre-Mux** (beta, off by default) the worker first extracts the selected playlist and its clip info (from an `.iso` with 7-Zip), joins it with `mkvmerge` on its local disk and then encodes the result.
 
+On a UHD Blu-ray, Dolby Vision is in a second video stream. HandBrake does not see it when it converts straight from the disc, so the film gets only HDR10. Smart Pre-Mux joins both streams into one, and HandBrake turns it into Dolby Vision profile 8.1, which every TV with Dolby Vision plays. A disc job converted without Pre-Mux says so on its card.
+
+## HDR and Dolby Vision
+
+After every conversion the worker compares the picture of the finished file with the source and with what HandBrake promised: HDR10, HLG, HDR10+, Dolby Vision, color space and bit depth. The result is in the *Picture* row of the job details.
+
+- **The film is not saved** when HDR turned into SDR, the color space changed or bits were lost, or when a Dolby Vision profile 5 film (no HDR10 base, for example some WEB-DL releases) lost its metadata – it would have wrong colors on every TV. Another worker then gets the job.
+- **The film is saved with a label** when it lost Dolby Vision or HDR10+ but its HDR10 is fine, or when HDR was encoded by an encoder that writes only 8 bits (H.264, some graphics cards). Hovering the label says why.
+- Only x265 and SVT-AV1 in 10 bits write Dolby Vision and HDR10+. The tool sets from version 2.16.0 keep them on Windows and on Linux.
+- *Video → HDR* in the job editor turns off HDR10+, Dolby Vision or both. The HandBrake GUI stores this option in its queue but does not use it when converting, so a job from the HandBrake GUI converts like in the GUI until you change the option in the editor.
+
 ## Storage: NAS paths and HTTP relay
 
 - Workers with access to the shared `/inputs` and `/outputs` read the source directly from the NAS, encode on a fast local disk (temp) and upload the finished file.
-- A worker without NAS access (e.g. a laptop elsewhere) streams the source and the result **through the Manager (HTTP relay)** – no extra setup.
+- A worker without shared folders (e.g. a laptop elsewhere) gets the source and sends the result **through the Manager (HTTP relay)**. There is nothing to turn on: leave its Inputs and Outputs folders empty (Linux: no `/inputs` and `/outputs` volumes). A worker that has its folders set but cannot see them for a minute (NAS share disconnected, a laptop away from home) switches to the transfer through the Manager by itself, and back once the folders are available again. After a network outage the transfer continues where it stopped, and the result is sent in parts, so a reverse proxy that limits the size of a request does not matter.
+- The card of a worker that cannot see its folders shows *Through the Manager* in orange and says what to check. *Folders unavailable* means that the Manager cannot see them either (NAS off) – the jobs wait until the folders are back.
 - Two worker settings decide what uses the worker's local disk: **Output to local disk first** (the finished video is written locally and copied to Outputs at the end; Smart Pre-Mux needs it) and **Copy source to local disk** (*Never*, *ISO only*, *ISO & BDMV*, *All formats* – the whole source is copied before encoding). Jobs on one worker with the same source share one copy: the source is copied only once and the other jobs wait for it. A job that encodes only part of a film (seconds, frames or some chapters) never copies the whole source; HandBrake reads just that part from the shared folder.
 - When the local temp disk is too small for a job, the worker reads or writes directly over the network instead.
 - **Storage guard** – when the output disk gets below the minimum free space, workers keep finished movies on their own disk (as long as they have at least 25 GB free in temp) and upload them once you free up space.

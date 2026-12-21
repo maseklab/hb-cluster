@@ -34,7 +34,7 @@ Každý worker si při prvním spuštění vytvoří vlastní náhodný klíč (
 Každý Manager má náhodné ID (`/data/manager_identity.json`) a posílá ho v každé odpovědi. Worker si ho při prvním spojení zapamatuje (`manager_binding.json` vedle `worker_identity.json`) a pak **od Manageru s jiným ID nic nepřijme** – žádné úlohy, nastavení ani aktualizace. Chrání to proti falešnému Manageru (např. podvržené odpovědi na *Najít*) i proti překlepu v adrese. Adresa se měnit může (nová IP, doména) – rozhoduje jen ID.
 
 - Takový worker ukáže ve svém okně **Jiný Manager – nic nepřijímám** a na záložce **Workery** druhého Manageru se objeví v části *Navázané na jiný Manager*.
-- Znovu navázat (např. po přeinstalaci Manageru s prázdným `/data`): ve Windows workeru **Možnosti → Navázat na tento Manager** (s potvrzením); u Linux workeru smažte `/data/manager_binding.json`, nebo ho jednou spusťte s `HB_MANAGER_REBIND=1` a proměnnou pak odstraňte.
+- Znovu navázat (např. po přeinstalaci Manageru s prázdným `/data`): v okně Windows workeru klikněte na **Navázat na tento Manager** (s potvrzením); u Linux workeru smažte `/data/manager_binding.json`, nebo ho jednou spusťte s `HB_MANAGER_REBIND=1` a proměnnou pak odstraňte.
 - Složku `/data` Manageru zálohujte – s ní ID přežije přeinstalaci i aktualizace.
 
 ## Ochrana před cizími weby

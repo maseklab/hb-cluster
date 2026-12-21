@@ -173,6 +173,7 @@ def load_initial_worker_settings():
 
 
 MANAGER_URL, WORKER_NAME, LOCAL_TEMP_DIR, INITIAL_LANG = load_initial_worker_settings()
+START_MANAGER_URL = MANAGER_URL       # adresa z nastavení kontejneru; za běhu ji může nahradit ta, na které Manager našel
 
 # One worker per data folder. Two containers sharing /data would share the worker key, the config and the
 # Temp folder – the start-up cleanup of the second one would delete the files of the job the first one encodes.
@@ -407,6 +408,15 @@ def ensure_worker_core_module():
 
 ensure_worker_core_module()
 import worker_core as wc
+try:
+    import bd_names  # Blu-ray s názvy playlistů velkými písmeny – HandBrake čte zrcadlo disku (2.16.0-dev.4)
+except ImportError:                       # obraz bez modulu (nemělo by nastat – workers/ jde do obrazu celá)
+    bd_names = None
+
+
+def hb_source_view(path: str, work_dir: str) -> str:
+    """Cesta ke zdroji pro HandBrakeCLI: Blu-ray s nesprávnými názvy souborů přes zrcadlo ve složce úlohy."""
+    return bd_names.hb_view(path, work_dir) if bd_names is not None else path
 
 # Architektura procesoru (podpora ARM, 2.13.0): 'amd64' = x86-64, 'arm64' = 64bitový ARM.
 # Nástroje dává Manager ze sady nástrojů (2.15): platforma "linux" (x86-64) nebo "linux_arm64" (ARM).
@@ -414,6 +424,14 @@ import worker_core as wc
 WORKER_ARCH = wc.normalize_cpu_arch()
 WORKER_LINUX_SET = {"amd64": "linux", "arm64": "linux_arm64"}.get(WORKER_ARCH, "")
 _arch_skip_logged = False
+
+if not SELFTEST and not wc.WORKER_LOCALES.get("en"):
+    # Vlastní texty (locales.js) nejdou přečíst: vzít je z Manageru dřív, než se cokoli zapíše do logu (2.16.0-dev.24).
+    # Nejde-li zrovna spojení, zkusí to po jeho obnovení sync_locales_from_manager.
+    try:
+        wc.use_locales_text(_bootstrap_fetch_text(f"{MANAGER_URL}/locales.js"))
+    except Exception:
+        pass
 
 if not SELFTEST:
     # Vlastní klíč workeru (/data/worker_identity.json). Až PO importu worker_core (dev.27 to volal dřív → pád při startu).
@@ -426,6 +444,8 @@ if not SELFTEST:
     # Navázání na Manager (/data/manager_binding.json). HB_MANAGER_REBIND=1 vazbu při startu zapomene.
     try:
         wc.manager_bind_log_fn = lambda m: log(m)
+        wc.MGR_UPDATE.log_fn = lambda m: log(m)
+        wc.manager_moved_fn = lambda old, new: log(wc.T('w_mgr_moved', old, new))     # proxy před Managerem (http → https)
         _rebind = str(os.getenv("HB_MANAGER_REBIND", "")).strip().lower() in ("1", "true", "yes", "on")
         if wc.init_manager_binding(WORKER_DATA_DIR, rebind=_rebind):
             log(wc.T('w_mgr_bind_loaded', wc.bound_manager_id()))
@@ -485,10 +505,9 @@ def get_worker_image() -> str:
     return GHCR_WORKER_REPO + ":latest"
 
 wc.set_worker_lang(INITIAL_LANG)
-if not SELFTEST:
-    wc.sync_locales_from_manager(MANAGER_URL)
 log_buffer = wc.WorkerLogBuffer(maxlen=250)
 if not SELFTEST:
+    wc.sync_locales_from_manager(MANAGER_URL, log)
     save_local_worker_config()
 
 
@@ -516,14 +535,15 @@ def try_auto_discover_manager() -> bool:
         if resp and resp.get("ui_lang"):
             sync_worker_lang(resp.get("ui_lang"))
         if clean_u != MANAGER_URL:
-            # Při existující vazbě nejdřív ověřit identitu přes HTTP, než přepíšeme MANAGER_URL
-            if bound_id and not resp_mid:
-                try:
-                    r_chk = api_request("GET", f"{clean_u}/api/update/version", timeout=3)
-                    if r_chk.status_code != 200:
-                        return False
-                except Exception:
+            # Novou adresu jen když na ní Manager opravdu odpovídá (2.16.0-dev.15, jako Windows worker): odpověď UDP
+            # nese port 8383 – při jiném mapování portu, nebo když Manager jen chvíli neodpovídal (aktualizace, zátěž),
+            # by si worker uložil adresu, na které Manager není, a už by se k němu nevrátil
+            try:
+                r_chk = api_request("GET", f"{clean_u}/api/update/version", timeout=3)
+                if r_chk.status_code != 200:
                     return False
+            except Exception:
+                return False
             MANAGER_URL = clean_u
             save_local_worker_config()
             log(wc.T('w_udp_discovery_found_manager', MANAGER_URL))
@@ -533,12 +553,73 @@ def try_auto_discover_manager() -> bool:
     return False
 
 
+def look_for_manager():
+    """Manager neodpovídá: nejvýš jednou za minutu ho zkusí najít v síti (UDP), a když tam není (worker jinde než Manager),
+    pod stejným jménem za reverse proxy – https místo portu 8383 (2.16.0-dev.20)."""
+    global MANAGER_URL, last_udp_discovery_ts
+    if wc.MGR_UPDATE.active() or time.time() - last_udp_discovery_ts <= 60.0:
+        return                       # Manager se jen aktualizuje – za chvíli je zpátky na téže adrese
+    last_udp_discovery_ts = time.time()
+    cur = MANAGER_URL
+    if not try_auto_discover_manager() and not wc.other_manager_answers():
+        real = wc.find_manager_url(cur, (START_MANAGER_URL,))
+        if real and real != cur:
+            MANAGER_URL = real
+            save_local_worker_config()
+            log(wc.T('w_mgr_url_other', cur, real))
+    if MANAGER_URL != cur:
+        wc.note_manager_url_change(cur, MANAGER_URL)
+
+
 def get_linux_inputs_dir() -> str:
     return wc.sanitize_path(os.getenv("INPUTS_DIR")) or "/inputs"
 
 
 def get_linux_outputs_dir() -> str:
     return wc.sanitize_path(os.getenv("OUTPUTS_DIR")) or "/outputs"
+
+
+def shares_set() -> tuple:
+    """(Inputs, Outputs) – má worker složku zadanou (připojený svazek nebo vlastní cesta)? Nezadaná jde přes Manager."""
+    return (wc.linux_share_set(get_linux_inputs_dir(), os.getenv("INPUTS_DIR", "")),
+            wc.linux_share_set(get_linux_outputs_dir(), os.getenv("OUTPUTS_DIR", "")))
+
+
+def outputs_direct() -> bool:
+    """Může worker výsledek zapsat sám? Bez připojeného svazku je /outputs jen prázdná složka uvnitř kontejneru – film by
+    v ní s další aktualizací zmizel, proto ho tam worker nikdy neuloží a pošle ho přes Manager. Stejně tak ne do složky,
+    ve které Manager výsledky nevidí (na hostiteli není připojený NAS, /outputs je prázdná složka jeho disku)."""
+    out_r = get_linux_outputs_dir()
+    if handshake_status.get("verified") and not handshake_status.get("outputs_ok"):
+        return False
+    return shares_set()[1] and os.path.exists(out_r) and os.access(out_r, os.W_OK)
+
+
+SHARES = wc.ShareWatch()             # zadané složky, které worker nevidí → po chvíli přes Manager (2.16.0-dev.21)
+
+
+def storage_ready() -> bool:
+    """Může worker dostávat úlohy (složky ověřené, zastoupené Managerem, nebo ručně zapnutý HTTP relay)?"""
+    return is_http_relay_active() or wc.storage_ready(handshake_status, *shares_set(), watch=SHARES)
+
+
+def share_diag() -> dict:
+    """Složky pro Manager (karta workeru, Monitoring): vidí je worker přímo? sto_lost = zadané, které teď zastupuje Manager."""
+    in_set, _ = shares_set()
+    if handshake_status.get("verified"):
+        in_ok, out_ok = bool(handshake_status.get("inputs_ok")), bool(handshake_status.get("outputs_ok"))
+    else:
+        in_ok, out_ok = in_set and os.path.exists(get_linux_inputs_dir()), outputs_direct()     # prázdné /inputs z obrazu nic neznamená
+    return {"inputs_ok": in_ok, "outputs_ok": out_ok, "nas_dl_ok": in_ok, "nas_out_ok": out_ok, "sto_lost": SHARES.sides()}
+
+
+def note_share_switch():
+    """Přechod na přenos přes Manager a zpět: řádek do logu a hned i karta workeru na Manageru."""
+    sw = SHARES.switched()
+    if sw is None:
+        return
+    log(wc.share_switch_text(sw, get_linux_inputs_dir(), get_linux_outputs_dir()))
+    cached_diagnostics.update(share_diag())
 
 
 CUSTOM_HB_PATH = os.path.join(BIN_DIR, "HandBrakeCLI")   # jen výchozí hodnota, dokud worker nemá sadu (diagnostika „CHYBÍ“)
@@ -657,17 +738,57 @@ def api_request(method, url, **kwargs):
 
 def handle_sigterm(*args):
     # Signal handler nesmí brát zámky ani dělat HTTP/disk I/O (hrozil deadlock při přerušení hlavního vlákna).
-    global is_running
+    global is_running, _shutdown_ts
     is_running = False
+    _shutdown_ts = _shutdown_ts or time.time()
     _shutdown_event.set()
 
 
+_shutdown_ts = 0.0
+_shutdown_lock = threading.Lock()
+_shutdown_begun = False
+
+
 def perform_graceful_shutdown():
-    """Čisté ukončení z hlavního vlákna po SIGTERM/SIGINT: zabije podprocesy, počká na úklid .tmp a odešle logy."""
+    """Čisté ukončení po SIGTERM/SIGINT – jen jednou; druhé volání počká, až první doběhne."""
+    global _shutdown_begun
+    with _shutdown_lock:
+        if not _shutdown_begun:
+            _shutdown_begun = True
+            _graceful_shutdown()
+
+
+def shutdown_guard():
+    """Docker dává kontejneru na ukončení 10 s, hlavní vlákno ale může zrovna desítky sekund čekat na odpověď Manageru
+    (přetížený nebo zamrzlý NAS). Když se do sekundy po SIGTERM nedostane ke slovu, ukončí worker tohle vlákno – ať se
+    worker stihne odhlásit a uklidit po sobě (2.16.0-dev.19)."""
+    _shutdown_event.wait()
+    t_end = time.time() + 1.0
+    while time.time() < t_end and not _shutdown_begun:
+        time.sleep(0.05)
+    if not _shutdown_begun:
+        perform_graceful_shutdown()
+        sys.stdout.flush()
+        os._exit(0)
+
+
+def _graceful_shutdown():
+    """Odhlásí worker u Manageru, zabije podprocesy, počká na úklid .tmp a odešle zbylé řádky logu."""
     try:
         log(wc.T('w_received_sigterm_sigint_signal'))
     except Exception:
         pass
+    t_dead = (_shutdown_ts or time.time()) + 8.0         # Docker čeká 10 s od signálu, pak proces zabije
+    answers = True
+    if not _updating_or_restarting:
+        # 2.16.0-dev.19: rozdělané převody jdou hned zpět do fronty (bez čekání na vypršení a bez započtení pokusu).
+        # Vlastní aktualizace se nehlásí – worker při ní nic nepřevádí a hned se vrátí.
+        lines = log_buffer.drain(50) if log_buffer else []
+        answers = wc.report_leaving(MANAGER_URL, WORKER_NAME, "stop", LOCAL_TEMP_DIR, lines, budget_s=2.5)
+        if not answers and log_buffer:
+            log_buffer.requeue(lines)
+    if svc_runner is not None:
+        svc_runner.stop()                    # běžící servisní sken se ukončí (Manager úlohu vrátí)
     with jobs_lock:
         snap = list(active_jobs.values())
     for jd in snap:
@@ -675,8 +796,8 @@ def perform_graceful_shutdown():
         if jd.get("process"):
             wc.kill_process_tree(jd["process"], wait_s=2.0)
     # Krátce vyčkat (max 5 s), aby vlákna úloh a uploadu doběhla do finally: a smazala částečné .tmp soubory
-    t_wait = time.time()
-    while time.time() - t_wait < 5.0:
+    t_wait = min(time.time() + 5.0, max(time.time() + 1.0, t_dead))
+    while time.time() < t_wait:
         with jobs_lock:
             has_act = len(active_jobs) > 0
         with held_lock:
@@ -689,7 +810,7 @@ def perform_graceful_shutdown():
     except Exception:
         pass
     try:
-        final_logs = log_buffer.drain(50) if log_buffer else []
+        final_logs = log_buffer.drain(50) if log_buffer and answers else []      # Manager, který mlčí, by konec jen zdržel
         if final_logs:
             wc.http_request(
                 "POST", f"{MANAGER_URL}/api/workers/ping",
@@ -711,6 +832,16 @@ def perform_storage_handshake(force_log=False):
     try:
         in_d = get_linux_inputs_dir()
         out_d = get_linux_outputs_dir()
+        in_set, out_set = shares_set()
+        relay = is_http_relay_active()
+        if not in_set and not out_set:
+            # Bez sdílených složek není co ověřovat (a Manager by kvůli tomu pořád dokola zapisoval do Outputs)
+            handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": True}
+            SHARES.reset()
+            if force_log or last_logged_handshake_tuple != "relay":
+                last_logged_handshake_tuple = "relay"
+                log(wc.T('w_sto_all_relay'))
+            return True
         r_init = api_request("POST", f"{MANAGER_URL}/api/workers/handshake", json={"worker_name": WORKER_NAME, "phase": "init"}, timeout=8)
         if r_init.status_code != 200:
             return False
@@ -720,20 +851,12 @@ def perform_storage_handshake(force_log=False):
         w_out = id_d.get("wrk_out_probe_filename", "")
 
         saw_out = False
-        if m_out and os.path.isdir(out_d):
-            p_out = os.path.join(out_d, m_out)
-            for _ in range(3):
-                if os.path.isfile(p_out):
-                    try:
-                        with open(p_out, "r", encoding="utf-8") as f:
-                            if f.read().strip() == tok:
-                                saw_out = True
-                                break
-                    except Exception:
-                        pass
-                time.sleep(0.3)
+        if m_out and out_set and os.path.isdir(out_d):
+            # S11 (2.16.0-dev.16): až 12 s, když Outputs dosud fungovalo – NFS / SMB si obsah síťové složky chvíli
+            # pamatuje (dřív ~1 s → „HTTP RELAY“); při relay krátce (ověření se opakuje)
+            saw_out = wc.wait_probe_token(os.path.join(out_d, m_out), tok, wc.storage_probe_wait_s(handshake_status))
 
-        if w_out and os.path.isdir(out_d):
+        if w_out and out_set and os.path.isdir(out_d):
             try:
                 with open(os.path.join(out_d, w_out), "w", encoding="utf-8") as f:
                     f.write(tok)
@@ -752,16 +875,26 @@ def perform_storage_handshake(force_log=False):
             in_ok = bool(vd.get("inputs_ok"))
             out_ok = bool(vd.get("outputs_ok"))
             handshake_status = {"inputs_ok": in_ok, "outputs_ok": out_ok, "verified": True}
-            tup = (in_ok, out_ok)
+            SHARES.note((in_ok, out_ok), (in_set, out_set), (id_d.get("sample_inputs_files") != [], bool(m_out)))
+            tup = (in_ok, out_ok, in_set, out_set)
             if force_log or tup != last_logged_handshake_tuple:
                 last_logged_handshake_tuple = tup
-                log(wc.T('w_storage_handshake_manager_inputs', 'OK' if in_ok else 'HTTP RELAY', 'R/W OK' if out_ok else 'HTTP RELAY'))
+                log(wc.T('w_storage_handshake_manager_inputs', wc.storage_side_text(in_ok, in_set, relay),
+                         wc.storage_side_text(out_ok, out_set, relay, 'R/W OK')))
+            note_share_switch()
             return in_ok and out_ok
     except Exception:
         handshake_status = {"inputs_ok": False, "outputs_ok": False, "verified": False}
     finally:
         handshake_lock.release()
     return False
+
+
+def recheck_shares():
+    """Těsně před úlohou a před uložením filmu: nezmizela složka? A vidí už worker tu, kterou zatím zastupuje Manager?"""
+    if SHARES.recheck_due() or wc.shares_gone(handshake_status, get_linux_inputs_dir(), get_linux_outputs_dir()):
+        perform_storage_handshake(force_log=False)
+    note_share_switch()
 
 
 def resolve_worker_source_path(raw_path: str, verified_rel_source: str = "") -> str:
@@ -1148,10 +1281,6 @@ def collect_diagnostics():
     ok_mm, mkv_v = test_ff_binary(mm_p)
     ok_sz, sz_v = test_ff_binary(sz_p)
 
-    in_d = get_linux_inputs_dir()
-    out_d = get_linux_outputs_dir()
-    in_ok = os.path.exists(in_d)
-    out_ok = os.path.exists(out_d) and os.access(out_d, os.W_OK)
     t_free = 0.0
     try:
         os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
@@ -1191,10 +1320,7 @@ def collect_diagnostics():
         "sevenzip_ok": bool(sz_p and ok_sz),
         "sevenzip_version": sz_v if ok_sz else "",
         "sevenzip_md5": wc.compute_file_md5(cp.get("7z") or sz_p),
-        "inputs_ok": in_ok,
-        "outputs_ok": out_ok,
-        "nas_dl_ok": in_ok,
-        "nas_out_ok": out_ok,
+        **share_diag(),
         "temp_free_gb": t_free
     }
     return cached_diagnostics
@@ -1480,7 +1606,7 @@ def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, 
 
     target_b = pl_exact_b if pl_exact_b > 0 else expected_bytes
     log(wc.T('w_id_system_pre_mux', job_id, os.path.basename(iso_path), m_clean, len(clips)))
-    s_cmd = [sz_bin, "x", "-y", iso_path, f"-o{ext_d}"] + inc_args
+    s_cmd = [sz_bin, "x", "-y", "-bsp1", iso_path, f"-o{ext_d}"] + inc_args
     proc = subprocess.Popen(s_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     with jobs_lock:
         if job_id in active_jobs:
@@ -1513,24 +1639,37 @@ def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, 
             last_7z_log[0] = now_t
             last_7z_log[1] = int(pct)
 
-    wc.run_7z_extract_with_disk_progress(proc, ext_d, unique_clips, target_b, _is_canc, _on_7z_prog)
+    rc_7z = wc.run_7z_extract_with_disk_progress(proc, ext_d, unique_clips, target_b, _is_canc, _on_7z_prog)
 
-    clip_file_map = {}
-    for rd, _, fns in os.walk(ext_d):
-        for f in fns:
-            fu = f.upper()
-            if fu.endswith(".M2TS") and fu[:5] in unique_clips:
-                fp = os.path.join(rd, f)
-                sz = os.path.getsize(fp)
-                if sz > 65536:
-                    clip_file_map[fu[:5]] = fp
+    # 2.16.0-dev.14 (V6): kontrola podle přesné velikosti každého klipu z obrazu disku – bez dolní meze (hlavní playlist
+    # může mít vedle filmu i jednosekundový klip o velikosti 30 kB); chybějící klip se vybalí ještě jednou
+    exp_sizes = wc.iso_clip_sizes(sz_bin, iso_path, unique_clips)
+    clip_file_map, bad_clips = wc.check_extracted_clips(ext_d, unique_clips, exp_sizes)
+    if bad_clips and not _is_canc(False):
+        log(wc.T('w_id_iso_clips_retry', job_id, rc_7z, ", ".join(bad_clips)))
+        r_args = []
+        for cid in bad_clips:
+            r_args.extend([f"-ir!*STREAM/{cid}.m2ts", f"-ir!*STREAM/{cid}.M2TS"])
+        proc = subprocess.Popen([sz_bin, "x", "-y", "-bsp1", iso_path, f"-o{ext_d}"] + r_args,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        with jobs_lock:
+            if job_id in active_jobs:
+                active_jobs[job_id]["process"] = proc
+        rc_7z = wc.run_7z_extract_with_disk_progress(proc, ext_d, bad_clips, sum(exp_sizes.get(c, 0) for c in bad_clips),
+                                                     _is_canc, _on_7z_prog)
+        clip_file_map, bad_clips = wc.check_extracted_clips(ext_d, unique_clips, exp_sizes)
 
     ordered_clip_files = [clip_file_map[cid] for cid in clips if cid in clip_file_map]
     ext_b = sum(os.path.getsize(fp) for fp in ordered_clip_files if os.path.isfile(fp))
 
     ref_pl_bytes = pl_exact_b if pl_exact_b > 0 else 0
-    if len(ordered_clip_files) < len(clips) or (ref_pl_bytes > 0 and ext_b < ref_pl_bytes * 0.90):
-        log(wc.T('w_id_iso_extraction_integrity', job_id, len(ordered_clip_files), len(clips), f'{ext_b / 1024 ** 3:.2f}'))
+    if bad_clips or len(ordered_clip_files) < len(clips) or (not exp_sizes and ref_pl_bytes > 0 and ext_b < ref_pl_bytes * 0.90):
+        n_ok = len(unique_clips) - len(bad_clips)
+        log(wc.T('w_id_iso_extraction_integrity', job_id, n_ok, len(unique_clips), f'{ext_b / 1024 ** 3:.2f}'))
+        log(wc.T('w_id_iso_clips_rc', job_id, rc_7z, ", ".join(bad_clips) or "-"))
+        with jobs_lock:
+            if job_id in active_jobs:
+                active_jobs[job_id]["premux_why"] = {"why": "iso_check", "n": n_ok, "m": len(unique_clips)}
         shutil.rmtree(ext_d, ignore_errors=True)
         return "", 0, []
 
@@ -1538,7 +1677,7 @@ def extract_iso_playlist_for_premux(job_id: int, iso_path: str, mpls_name: str, 
     return (verified_mpls_p if (verified_mpls_p and os.path.isfile(verified_mpls_p)) else ""), ext_b, ordered_clip_files
 
 
-def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, expected_bytes: int) -> int:
+def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, expected_bytes: int, errors: list = None) -> int:
     mm_p = subprocess.Popen(mm_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding="utf-8", errors="replace")
     with jobs_lock:
         if job_id in active_jobs:
@@ -1571,7 +1710,7 @@ def _run_mkvmerge_process_with_progress(job_id: int, mm_cmd: list, p_out: str, e
             last_mm_log[0] = now_t
             last_mm_log[1] = int(pct)
 
-    return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog)
+    return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog, errors)
 
 
 def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
@@ -1594,13 +1733,17 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     if os.path.isfile(orig_source) and orig_source.lower().endswith(".iso") and mpls_name:
         t_in, playlist_clips_bytes, extracted_clips = extract_iso_playlist_for_premux(job_id, orig_source, mpls_name, job_temp_dir, expected_bytes=expected_src_bytes)
     elif os.path.isdir(orig_source):
+        # AUD-2.5a (2.16.0-dev.17): Blu-ray složka s názvy malými písmeny (bdmv/playlist, bdmv/stream) – playlist a klipy
+        # se hledají ve zrcadle se správnými názvy jako u HandBrake (odkazy na původní soubory, zdroj se nemění).
+        # Surový playlist mkvmerge nepozná („could not be recognized“) a Pre-Mux by skončil převodem přímo z disku.
+        bd_src = hb_source_view(orig_source, job_temp_dir)
         if not mpls_name:
-            det_m, _, _, _ = wc.find_matching_mpls_in_bdmv(orig_source, target_duration_sec=job_dur_s)
+            det_m, _, _, _ = wc.find_matching_mpls_in_bdmv(bd_src, target_duration_sec=job_dur_s)
             if det_m:
                 mpls_name = det_m
                 log(wc.T('w_id_automatically_resolved_matching', job_id, mpls_name))
         if mpls_name:
-            t_in = wc.resolve_bdmv_mpls_path(orig_source, mpls_name, require_stream_dir=True) or wc.resolve_bdmv_mpls_path(orig_source, mpls_name, require_stream_dir=False)
+            t_in = wc.resolve_bdmv_mpls_path(bd_src, mpls_name, require_stream_dir=True) or wc.resolve_bdmv_mpls_path(bd_src, mpls_name, require_stream_dir=False)
             if t_in and os.path.isfile(t_in):
                 try:
                     with open(t_in, "rb") as mf:
@@ -1643,7 +1786,8 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     ref_b = playlist_clips_bytes if playlist_clips_bytes > 0 else expected_src_bytes
     p_out = os.path.join(job_temp_dir, "premux_source.mkv")
     log(wc.T('w_id_system_pre_mux_2', job_id, m_title, os.path.basename(t_in), len(extracted_clips) or 1))
-    rc = _run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b)
+    mm_err, why = [], ""
+    rc = _run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, mm_err)
 
     if is_job_cancelled(job_id):
         shutil.rmtree(iso_clean_d, ignore_errors=True)
@@ -1659,11 +1803,18 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
         if free_gb_pre >= 0 and free_gb_pre < 2.0:
             log(f"ID {job_id}: Pre-Mux raw M2TS fallback skipped (low temp disk space: {free_gb_pre:.1f} GB)")
         else:
-            log(wc.T('w_id_system_pre_mux_3', job_id, m_title, rc, len(extracted_clips)))
-            direct_cmd = [mm_b, "--gui-mode", "-o", p_out, extracted_clips[0]]
-            for extra_c in extracted_clips[1:]:
-                direct_cmd.extend(["+", extra_c])
-            rc = _run_mkvmerge_process_with_progress(job_id, direct_cmd, p_out, ref_b)
+            # 2.16.0-dev.18: skutečný důvod do logu; krátký klip s jiným formátem (1 s s PCM za dílem s DTS-HD MA) Pre-Mux nezastaví
+            log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
+            jn = wc.premux_join_clips(mm_b, t_in, extracted_clips, p_out, job_temp_dir, jt.get("ffprobe"))
+            for k_n, a_n in jn["notes"]:
+                log(wc.T(k_n, job_id, *a_n))
+            why = jn["why"]
+            if jn["cmd"]:
+                log(wc.T('w_id_system_pre_mux_3', job_id, m_title, rc, len(extracted_clips)))
+                mm_err = []
+                rc = _run_mkvmerge_process_with_progress(job_id, jn["cmd"], p_out, ref_b, mm_err)
+                if rc not in (0, 1) and mm_err:
+                    log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
 
     shutil.rmtree(iso_clean_d, ignore_errors=True)
 
@@ -1688,13 +1839,19 @@ def run_local_mkvmerge_premux(job_id: int, orig_source: str, mpls_name: str, job
     except Exception:
         pass
     log(wc.T('w_id_mkvmerge_pre_mux', job_id, rc))
+    with jobs_lock:
+        if job_id in active_jobs:
+            active_jobs[job_id]["premux_why"] = {"why": "clips"} if why == "clips" else {"why": "mkvmerge", "rc": rc}
     return ""
 
 
 def heartbeat_loop():
     global is_running, force_update_check
     last_hs_retry = 0.0
+    fails = 0                        # nepovedená hlášení po sobě; hlavní smyčka se Manageru někdy neptá (čeká na aktualizaci)
     while is_running:
+        if fails >= 3:
+            look_for_manager()
         time.sleep(5)
         if not is_running:
             break
@@ -1704,18 +1861,24 @@ def heartbeat_loop():
         with jobs_lock:
             snap = list(active_jobs.items())
         if not snap:
-            # Rychlé opakování handshake (každých 20 s) při nedostupném úložišti (parita s Windows)
-            if not (handshake_status.get("inputs_ok") and handshake_status.get("outputs_ok")) and (time.time() - last_hs_retry) >= 20.0:
+            # Rychlé opakování handshake (každých 20 s) při nedostupném úložišti (parita s Windows); když složku zatím
+            # zastupuje Manager, stačí po minutě – úlohy běží a před každou další se složka ověří sama (recheck_shares)
+            note_share_switch()
+            st_ok = storage_ready()
+            if (time.time() - last_hs_retry) >= (60.0 if st_ok else 20.0) and (not st_ok or not handshake_status.get("verified") or SHARES.sides()):
                 last_hs_retry = time.time()
                 perform_storage_handshake(force_log=False)
-            st_ok = bool(handshake_status.get("inputs_ok") and handshake_status.get("outputs_ok")) or is_http_relay_active()
+                st_ok = storage_ready()
             try:
                 rp = api_request(
                     "POST", f"{MANAGER_URL}/api/workers/ping",
                     json={"worker_name": WORKER_NAME, "version": CURRENT_VERSION, "telemetry": st_data, "log_lines": new_logs, "held_job_ids": get_held_job_ids(), "storage_ok": st_ok},
                     timeout=5
                 )
+                if new_logs and log_buffer and not wc.logs_delivered(rp):
+                    log_buffer.requeue(new_logs)
                 logs_sent = True
+                fails = 0
                 if rp.status_code == 200:
                     rd = rp.json()
                     if rd.get("cleanup_held_job_ids"):
@@ -1738,6 +1901,7 @@ def heartbeat_loop():
                     if rg and rg != TOOLS.current_gen():
                         force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
             except Exception as e:
+                fails += 1
                 if not logs_sent and log_buffer and wc.request_not_delivered(e):
                     log_buffer.requeue(new_logs)
             continue
@@ -1763,6 +1927,7 @@ def heartbeat_loop():
                         "premux_status": jd.get("premux_status", ""),
                         "step_message": jd.get("step_message"),
                         "hb_task": jd.get("hb_task") or {},
+                        "devs": jd.get("devs") or [],          # odchylky od Nastavení (2.16.0-dev.14)
                         "worker_name": WORKER_NAME,
                         "version": CURRENT_VERSION,
                         "telemetry": st_data,
@@ -1770,7 +1935,10 @@ def heartbeat_loop():
                     }, timeout=5
                 )
                 if idx_s == 0:
+                    if new_logs and log_buffer and not wc.logs_delivered(r):
+                        log_buffer.requeue(new_logs)
                     logs_sent = True
+                fails = 0
                 if r.status_code == 200:
                     rd = r.json()
                     if rd.get("ui_lang"):
@@ -1794,6 +1962,7 @@ def heartbeat_loop():
                         if jd.get("process"):
                             wc.kill_process_tree(jd["process"])
             except Exception as e:
+                fails += 1 if idx_s == 0 else 0
                 if idx_s == 0 and not logs_sent and log_buffer and wc.request_not_delivered(e):
                     log_buffer.requeue(new_logs)
 
@@ -1954,12 +2123,17 @@ def held_jobs_upload_loop():
                             pass
                         last_p_log[0] = nt
 
-                out_r_dir = get_linux_outputs_dir()
-                if use_relay_out or not (os.path.exists(out_r_dir) and os.access(out_r_dir, os.W_OK)):
+                if not use_relay_out:
+                    recheck_shares()
+                by_mgr = use_relay_out or not outputs_direct()
+                own_final = str(meta.get("final_d") or "")
+                if by_mgr and own_final:
+                    pass                               # film se uložil ještě před výpadkem složky, stačí ho potvrdit
+                elif by_mgr:
                     if not meta.get("relay_uploaded"):
                         rel_res = wc.relay_upload_output_to_manager(
                             MANAGER_URL, jid, WORKER_NAME, w_dest,
-                            os.path.basename(orig_d), relay_sub, _chk_c, _on_p
+                            os.path.basename(orig_d), relay_sub, _chk_c, _on_p, log_fn=log
                         )
                         if rel_res.get("final_dest_path"):
                             meta["complete_payload"]["final_dest_path"] = rel_res["final_dest_path"]
@@ -1969,7 +2143,6 @@ def held_jobs_upload_loop():
                     o_refuse = wc.output_target_refusal(orig_d, "", get_linux_inputs_dir())
                     if o_refuse:
                         raise RuntimeError(o_refuse)
-                    own_final = str(meta.get("final_d") or "")
                     if own_final and os.path.isfile(own_final) and wc.get_file_size(own_final) == o_sz:
                         final_d = own_final            # doručeno už při minulém pokusu (pád před potvrzením)
                     else:
@@ -2051,9 +2224,10 @@ def process_job_thread(
     auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
     lpcm_passthru, smart_premux, ineffective_action="both",
     ineffective_prefix="[HIGHER_BITRATE]_", ineffective_subfolder="_HIGHER_BITRATE_THAN_SOURCE",
-    burn_in_mode="separate", dts_hd_mode="keep_both"
+    burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None, out_parts=None
 ):
     global is_running, force_update_check
+    out_parts = [x for x in (out_parts or []) if x]   # složka výstupu z Nových úloh (2.16.0-dev.5): film s bonusy
     jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
     hb_p = None
     t0 = time.time()
@@ -2089,8 +2263,10 @@ def process_job_thread(
     fb_net = False
     fb_reason = ""
     pm_done = False
+    bd_pl_checked, bd_title_fix = False, 0    # ověření playlistu Blu-ray (jednou na úlohu; oprava čísla titulu)
     pm_stat = ""
-    use_relay_mode = False
+    use_relay_mode = False       # výsledek odejde přes Manager
+    src_relay = False            # zdroj přišel přes Manager (leží v Temp, nikam dál se nekopíruje)
     shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
 
     def _check_cancel(remote_check: bool) -> bool:
@@ -2114,10 +2290,11 @@ def process_job_thread(
             r_src = str(it["Title"]["Path"])
         if not r_src and isinstance(it.get("uiSettings"), dict):
             r_src = str(it["uiSettings"].get("source") or "")
+        recheck_shares()
         orig_s = resolve_worker_source_path(r_src, verified_rel_source)
 
-        if not os.path.exists(orig_s):
-            log(wc.T('w_id_source_not_locally', job_id, orig_s))
+        if SHARES.relay(0) or not os.path.exists(orig_s):
+            log(wc.T('w_id_source_not_locally', job_id, orig_s) if shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
             try:
                 api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/staging", timeout=5)
             except Exception:
@@ -2141,9 +2318,9 @@ def process_job_thread(
 
             try:
                 orig_s = wc.relay_download_source_to_temp(
-                    MANAGER_URL, job_id, WORKER_NAME, relay_s_dir, _check_cancel, _on_rel_dl
+                    MANAGER_URL, job_id, WORKER_NAME, relay_s_dir, _check_cancel, _on_rel_dl, log_fn=log
                 )
-                use_relay_mode = True
+                src_relay = True
                 use_local_write = True
             except InterruptedError:
                 raise
@@ -2160,7 +2337,7 @@ def process_job_thread(
                 return
 
         src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
-            orig_s, job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
+            hb_source_view(orig_s, j_tmp), job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
         )
         phys_sz = wc.get_file_size(orig_s)
         job_dur_s = wc.extract_job_duration_seconds(job_node, it)
@@ -2182,19 +2359,27 @@ def process_job_thread(
             d_base = bn_only + ".mkv"
 
         out_r = get_linux_outputs_dir()
-        if not (os.path.exists(out_r) and os.access(out_r, os.W_OK)):
+        if not outputs_direct():
             use_relay_mode = True
             use_local_write = True
 
-        orig_d = os.path.normpath(os.path.join(out_r, d_base))
+        orig_d = os.path.normpath(os.path.join(out_r, *out_parts, d_base))
         tmp_orig_d = orig_d + ".tmp"
         if not use_relay_mode:
             o_refuse = wc.output_target_refusal(orig_d, orig_s, get_linux_inputs_dir())
             if o_refuse:
                 tmp_orig_d = ""                       # nic v cílové složce nemazat ani nevytvářet
                 raise RuntimeError(o_refuse)
+            if out_parts and not use_local_write:     # zápis rovnou do Outputs: složka filmu musí být před převodem
+                os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+        if out_parts:
+            log(wc.T('w_id_out_dir', job_id, "/".join(out_parts)))
 
         base_orig_s = orig_s
+        # Titulky ze souboru přidané v editoru Manageru: cesta na tomto workeru podle složky zdroje (2.16.0-dev.3)
+        srt_missing = wc.remap_external_subtitles(job_node, base_orig_s)
+        if srt_missing:
+            log(wc.T('w_id_srt_missing', job_id, ', '.join(srt_missing)))
         base_src_sz = src_sz
         base_phys_sz = phys_sz
         base_v_in = v_in
@@ -2207,6 +2392,13 @@ def process_job_thread(
             is_nonzero_start_job and wc.job_needs_premux_audio_postproc(job_node, it, lpcm_passthru, dts_hd_mode)
         )
         s_rem, s_stat, lpcm_c = 0, "OK", 0
+        job_devs = []                                  # odchylky od Nastavení za běhu (2.16.0-dev.14, R5) → Manager
+        hbo, pic = None, {"level": "skip"}               # výpis HandBrake a kontrola obrazu (2.16.0-dev.29)
+
+        def _set_devs():
+            with jobs_lock:
+                if job_id in active_jobs:
+                    active_jobs[job_id]["devs"] = list(job_devs)
 
         def _cleanup_premux_retry_artifacts():
             for _fp in (
@@ -2220,10 +2412,14 @@ def process_job_thread(
                     except Exception:
                         pass
             shutil.rmtree(os.path.join(j_tmp, "ISO_EXTRACT"), ignore_errors=True)
-            if not use_relay_mode:
+            if not src_relay:
                 shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
 
         for _pm_try in (0, 1):
+            job_devs.clear()
+            with jobs_lock:
+                if job_id in active_jobs:
+                    active_jobs[job_id].pop("premux_why", None)
             if _pm_try == 1:
                 _cleanup_premux_retry_artifacts()
                 orig_s = base_orig_s
@@ -2243,7 +2439,7 @@ def process_job_thread(
 
             do_stg = False
             s_low = orig_s.lower()
-            if not use_relay_mode:
+            if not src_relay:
                 if staging_mode == "Všechny formáty":
                     do_stg = True
                 elif staging_mode == "Jen ISO" and s_low.endswith(".iso"):
@@ -2262,11 +2458,11 @@ def process_job_thread(
 
             is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
             # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
-            shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
+            shared_hint = bool(do_stg and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
             sp_plan = wc.evaluate_disk_space_strategy(
                 LOCAL_TEMP_DIR, out_r, phys_sz, src_sz, is_4k_job,
                 use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
-                staging_shared=shared_hint
+                staging_shared=shared_hint, est_out_bytes=wc.estimate_output_bytes(job_node, src_sz or phys_sz, job_dur_s)
             )
 
             if sp_plan["premux_skip_reason"]:
@@ -2325,6 +2521,12 @@ def process_job_thread(
                                 job_node["Source"]["Title"] = 1
                 else:
                     pm_stat = "FALLBACK" if smart_premux else "OFF"
+                if smart_premux and not pm_done:
+                    with jobs_lock:
+                        pm_why = dict((active_jobs.get(job_id) or {}).get("premux_why") or {})
+                    job_devs.append({"k": "premux_skip", "p": wc.premux_skip_params(
+                        _pm_try, premux_blocked_partial, eff_try_premux, use_local_write, sp_plan, pm_why)})
+                    _set_devs()
 
                 if job_dur_s > 60.0 and src_sz > 100 * 1024 * 1024:
                     v_in = wc.reconcile_disc_video_bitrate(src_sz, job_dur_s, v_in, a_in)
@@ -2445,13 +2647,35 @@ def process_job_thread(
             except Exception:
                 pass
 
+            # Blu-ray: titul na tomto HandBrake musí mít playlist z úlohy (2.16.0-dev.3); Pre-Mux převádí z MKV
+            if not pm_done and bd_pl_checked and bd_title_fix:
+                wc.set_job_title_number(job_node, bd_title_fix)      # nová kopie úlohy (druhý pokus) – oprava zůstává
+            if not pm_done and not bd_pl_checked:
+                bd_pl_checked = True
+                pl_st, pl_msg = wc.verify_bd_playlist_title(jt.get("hbcli"), hb_source_view(orig_s, j_tmp), job_node, root_item=it)
+                if pl_st in ("renumbered", "duplicate"):
+                    bd_title_fix = wc.job_title_number(job_node)
+                    log(wc.T('w_id_bd_title_renumbered' if pl_st == "renumbered" else 'w_id_bd_title_duplicate', job_id, pl_msg))
+                elif pl_st == "ok":
+                    log(wc.T('w_id_bd_playlist_ok', job_id, pl_msg))
+                elif pl_st == "missing":
+                    raise RuntimeError(wc.T('w_bd_playlist_missing', pl_msg))
+            out_mkv_j = wc.output_is_mkv(w_dest)
+            n_lpcm_drop = wc.apply_lpcm_addon(job_node, lpcm_passthru, out_mkv_j)     # 2.16.0-dev.14 (V1)
+            if n_lpcm_drop:
+                log(wc.T('w_id_lpcm_dropped', job_id, n_lpcm_drop))
             lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
                 orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
-                lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
+                lpcm_passthru=(lpcm_passthru and out_mkv_j), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
             )
             skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
             if lpcm_tr:
                 log(wc.T('w_id_ffmpeg_audio_tracks', job_id, *wc.ffmpeg_audio_track_counts(lpcm_tr)))
+            n_pcm24 = wc.lpcm_tracks_to_hb_pcm24(job_node, skip_a, lpcm_passthru, out_mkv_j)   # V9: bez Pre-Muxu
+            if n_pcm24:
+                log(wc.T('w_id_lpcm_hb_pcm24', job_id, n_pcm24))
+                job_devs.append({"k": "lpcm_hb", "info": True, "p": {"n": n_pcm24}})
+                _set_devs()
 
             eff_cores = get_effective_cpu_cores()
             hyb = wc.detect_cpu_topology()
@@ -2466,10 +2690,10 @@ def process_job_thread(
                 is_eco_start = (eff_pm == "ECO")
                 eco_t_start = max(1, eff_cores - 2)
             cmd = wc.build_hb_cmd_from_windows_json(
-                jt.get("hbcli"), job_node, orig_s, w_dest,
+                jt.get("hbcli"), job_node, hb_source_view(orig_s, j_tmp), w_dest,
                 auto_extract_forced_subs, skip_a, root_item=it,
                 eco_mode=is_eco_start, eco_threads=eco_t_start,
-                burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
+                burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
             )
             # Dekódování na grafice (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování (A) → obezlička B
             # (HandBrake běží ze složky úlohy s odkazem „0“ na grafiku Intel; ODSTRANIT s opravou HandBrake), jinak / když na
@@ -2500,6 +2724,7 @@ def process_job_thread(
                 l_pct = -1
                 hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
                 hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
+                dv_err = None
                 with jobs_lock:
                     if job_id in active_jobs:
                         active_jobs[job_id]["hb_task"] = {}
@@ -2517,6 +2742,10 @@ def process_job_thread(
                         wc.kill_process_tree(hb_p)
                         break
                     hbo.feed(ln)
+                    dv_err = hbo.dv_lost(cmd)
+                    if dv_err:
+                        wc.kill_process_tree(hb_p)          # bez Dolby Vision nepřevádět (2.16.0-dev.28)
+                        break
                     if hbt.feed(ln):
                         # jiný krok HandBrake (2.15.0-dev.17): Manager ukáže který, do logu jeden řádek
                         hb_task = hbt.info()
@@ -2585,6 +2814,8 @@ def process_job_thread(
 
                 if _check_cancel(True):
                     raise InterruptedError("Cancelled")
+                if dv_err:
+                    raise dv_err
 
                 # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned znovu
                 # s dekódováním na procesoru; worker si to pamatuje (do nového testu grafiky), kodér se neblokuje
@@ -2632,7 +2863,7 @@ def process_job_thread(
             encode_completed_ok = True
 
             if not lpcm_tr:
-                if not use_relay_mode:
+                if not src_relay:
                     shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
                 wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
                 shared_src_e = None
@@ -2649,7 +2880,10 @@ def process_job_thread(
             if ff_p and fp_p and wc.output_is_mkv(w_dest):
                 try:
                     do_cln = auto_clean_empty_subs or auto_extract_forced_subs
-                    m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
+                    sub_kinds, f_set = wc.mark_forced_subtitles(w_dest, fp_p, jt.get("mkvpropedit"))
+                    m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass, kinds=sub_kinds)
+                    if f_set - set(to_rem):
+                        log(wc.T('w_id_forced_flag', job_id, len(f_set - set(to_rem))))
 
                     if to_rem or n_ass or (lpcm_tr and os.path.exists(orig_s)):
                         log(wc.T('w_id_post_processing_ffmpeg', job_id, len(to_rem), *wc.ffmpeg_audio_track_counts(lpcm_tr)))
@@ -2674,7 +2908,7 @@ def process_job_thread(
                                 wc.rekey_pending_audio_titles(w_dest, t_mkv)
                                 w_dest = t_mkv
                                 use_local_write = False
-                            s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
+                            s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, kinds=sub_kinds, burn_in_respected=(burn_in_mode == "respect"))
                             lpcm_c = wc.ffmpeg_audio_track_counts(lpcm_tr)[0]   # štítek „LPCM 1:1“ jen pro LPCM/PCM, ne jádro DTS
                         else:
                             try:
@@ -2684,7 +2918,7 @@ def process_job_thread(
                                 pass
                             s_stat = "ERROR"
                     else:
-                        s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, set(), job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
+                        s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, set(), job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, kinds=sub_kinds, burn_in_respected=(burn_in_mode == "respect"))
                 except Exception:
                     s_stat = "ANALYZE_ERR"
 
@@ -2714,6 +2948,19 @@ def process_job_thread(
                 log(wc.T('w_id_stream_audit_skipped', job_id))
             else:
                 log(wc.T('w_id_output_stream_contract', job_id, audit_detail))
+            # Obraz proti zdroji a slibu HandBrake (2.16.0-dev.29): HDR, barvy, bity, Dolby Vision, HDR10+
+            pic = wc.picture_check(hbo, cmd, w_dest, ffprobe_bin=jt.get("ffprobe"),
+                                   disc_dv=wc.job_disc_dv(it) if (is_disc and not pm_done) else 0)
+            if pic["level"] == "error":
+                encode_completed_ok = False
+                err_pic_msg = wc.T('w_picture_failed_output', wc.picture_problem_text(pic))
+                log(f"ID {job_id}: {err_pic_msg}")
+                raise wc.OutputCheckFailure(err_pic_msg)
+            if pic["level"] == "warn":
+                job_devs.extend(wc.picture_devs(pic))
+                log(wc.T('w_id_picture_warn', job_id, wc.picture_label(pic["out"]), wc.picture_problem_text(pic)))
+            elif pic["level"] == "ok":
+                log(wc.T('w_id_picture_ok', job_id, wc.picture_label(pic["out"])))
             break
 
         if encode_completed_ok and is_running:
@@ -2726,6 +2973,11 @@ def process_job_thread(
                 m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                 if m_stats_ok:
                     log(wc.T('w_id_mkv_track_statistics', job_id))
+            # Technické údaje o převodu v globálních tazích MKV (2.16.0-dev.3) – chyba převod nezastaví
+            if encoding_tags is not None and wc.output_is_mkv(w_dest):
+                et_ok, et_msg = wc.write_encoding_tags(w_dest, encoding_tags, cmd, hb_ver_job, ffprobe_bin=jt.get("ffprobe"),
+                                                       mkvpropedit_bin=jt.get("mkvpropedit"), hb_bin=jt.get("hbcli"))
+                log(wc.T('w_id_encoding_tags' if et_ok else 'w_id_encoding_tags_failed', job_id, et_msg))
 
             v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
             o_sz = wc.get_file_size(w_dest)
@@ -2733,15 +2985,16 @@ def process_job_thread(
 
             is_ineff = (v_in > 0 and v_in != 2500 and v_out >= v_in)
             f_dest_rep = None
-            relay_sub = ""
+            relay_sub = "/".join(out_parts)
             if is_ineff and ineffective_action and ineffective_action != "none":
                 f_fn = d_base
                 if ineffective_action in ("prefix", "both") and ineffective_prefix and not f_fn.startswith(ineffective_prefix):
                     f_fn = f"{ineffective_prefix}{f_fn}"
-                t_odir = out_r
+                t_odir = os.path.join(out_r, *out_parts)
                 if ineffective_action in ("subfolder", "both") and ineffective_subfolder:
-                    relay_sub = ineffective_subfolder
-                    t_odir = os.path.join(out_r, ineffective_subfolder)
+                    # složka „ke kontrole“ v kořeni Outputs, uvnitř složka filmu (knihovna ji neuvidí, struktura zůstane)
+                    relay_sub = "/".join([ineffective_subfolder] + out_parts)
+                    t_odir = os.path.join(out_r, ineffective_subfolder, *out_parts)
                     if not use_relay_mode:
                         os.makedirs(t_odir, exist_ok=True)
                 d_base = f_fn
@@ -2765,10 +3018,17 @@ def process_job_thread(
                 "lpcm_tracks_muxed": int(lpcm_c),
                 "premux_applied": bool(pm_done),
                 "premux_status": pm_stat,
-                "final_dest_path": f_dest_rep
+                "final_dest_path": f_dest_rep,
+                "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
+                "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
             }
 
             if use_local_write:
+                if not use_relay_mode:
+                    recheck_shares()
+                    if not outputs_direct():             # Outputs mezitím zmizelo: hotový film nečeká, odnese ho Manager
+                        use_relay_mode = True
+                        log(wc.T('w_id_outputs_by_manager', job_id))
                 slot_allowed = True
                 hold_reason = ""
                 try:
@@ -2832,13 +3092,14 @@ def process_job_thread(
                     if use_relay_mode:
                         log(wc.T('w_job_uploading_finished_video', job_id))
                         rel_res = wc.relay_upload_output_to_manager(
-                            MANAGER_URL, job_id, WORKER_NAME, w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog
+                            MANAGER_URL, job_id, WORKER_NAME, w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog, log_fn=log
                         )
                         if rel_res.get("final_dest_path"):
                             complete_pl["final_dest_path"] = rel_res["final_dest_path"]
                         log(wc.T('w_job_http_relay_upload', job_id))
                     else:
                         log(wc.T('w_job_encoding_finished_moving', job_id))
+                        os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                         wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _check_cancel, _on_cpy_prog)
                         final_d = wc.place_output_file(tmp_orig_d, orig_d, job_id)
                         if final_d != orig_d:
@@ -2893,17 +3154,28 @@ def process_job_thread(
                         complete_pl["final_dest_path"] = final_d
                 log(wc.T('w_job_finished_renamed_clean', job_id))
 
+            confirmed = False
             while is_running:
                 try:
                     r = api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/complete", json=complete_pl, timeout=5)
                     if r.status_code == 200 or wc.is_own_manager_refusal(r):
+                        confirmed = True
                         break
-                    time.sleep(5)
+                    _shutdown_event.wait(5)
                 except Exception:
-                    time.sleep(5)
+                    _shutdown_event.wait(5)
+            if not confirmed and saved_meta_obj:
+                # worker končí dřív, než Manager dokončení potvrdil: záznam v Temp zůstane a potvrdí se po startu
+                keep_temp_for_disk_hold = True
 
     except InterruptedError:
-        log(wc.T('w_job_cleanly_cancelled_temp', job_id))
+        if saved_meta_obj and not is_running and w_dest and os.path.isfile(w_dest):
+            # worker končí uprostřed ukládání hotového filmu (2.16.0-dev.19): film zůstane v Temp a po dalším startu se
+            # uloží – dřív se smazal a film se převáděl znovu
+            log(wc.T('w_finished_kept_for_restart', job_id))
+            keep_temp_for_disk_hold = True
+        else:
+            log(wc.T('w_job_cleanly_cancelled_temp', job_id))
     except Exception as e:
         if not is_job_cancelled(job_id):
             if encode_completed_ok and w_dest and os.path.isfile(w_dest) and os.path.getsize(w_dest) > 256 * 1024 and "[AUDIT STOP" not in str(e) and "[STREAM AUDIT" not in str(e):
@@ -2921,7 +3193,7 @@ def process_job_thread(
                         "orig_d": orig_d or os.path.join(get_linux_outputs_dir(), os.path.basename(w_dest)),
                         "out_size_bytes": int(o_sz),
                         "use_relay_output": use_relay_mode,
-                        "relay_subfolder": "",
+                        "relay_subfolder": "/".join(out_parts),
                         "complete_payload": {
                             "version": CURRENT_VERSION,
                             "src_size_bytes": int(src_sz),
@@ -2953,9 +3225,12 @@ def process_job_thread(
                     pass
                 keep_temp_for_disk_hold = True
             else:
-                log(wc.T('w_critical_error_job', job_id, e))
+                if isinstance(e, wc.DolbyVisionLost):
+                    log(wc.T('w_id_no_dv_' + e.why, job_id, e.profile))
+                else:
+                    log(wc.T('w_critical_error_job', job_id, e))
                 try:
-                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": wc.job_error_code(e), "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                 except Exception:
                     pass
     finally:
@@ -3132,15 +3407,49 @@ def write_ready_marker():
         pass
 
 
+# ------------------------------------------------------------------------------ servisní úlohy (2.16.0-dev.6)
+svc_runner = None
+
+
+def svc_state() -> dict:
+    """Stav workeru pro servisní úlohy (worker_core.ServiceTaskRunner): sken Nových úloh místo Manageru."""
+    with jobs_lock:
+        busy = bool(active_jobs)
+    with held_lock:
+        busy = busy or uploading_held_job_id is not None
+    hyb = wc.detect_cpu_topology()
+    eff = resolve_linux_power_mode(current_power_mode, hyb)
+    night = str(current_power_mode or "").upper() == "NIGHT" and eff != "FULL"
+    direct = bool(handshake_status.get("verified") and handshake_status.get("inputs_ok")) and not is_http_relay_active()
+    return {"ok": bool(is_running and not _updating_or_restarting and MANAGER_URL), "busy": busy, "direct": direct,
+            "hb": str(cached_diagnostics.get("hb_version") or ""), "night": night,
+            "cpus": wc.power_mode_cpus(eff, INITIAL_ALLOWED_CPUS, hyb, current_custom_cores),
+            "hb_bin": HANDBRAKE_CLI, "ffmpeg_bin": FFMPEG_CLI or "", "inputs": get_linux_inputs_dir(),
+            "version": CURRENT_VERSION}
+
+
+def start_service_tasks():
+    global svc_runner
+    try:
+        svc_runner = wc.ServiceTaskRunner(
+            lambda: MANAGER_URL, lambda: WORKER_NAME, svc_state, lambda: LOCAL_TEMP_DIR, log_fn=log,
+            source_view_fn=hb_source_view,
+            tools_acquire_fn=lambda k: (TOOLS.acquire(k, _tool_globals), TOOLS.job_paths(k, _tool_globals))[1],
+            tools_release_fn=TOOLS.release, api_fn=api_request)
+        svc_runner.start()
+    except Exception as e:
+        log(f"[SVC] {e}")
+
+
 def worker_loop():
-    global is_running, force_update_check, manager_reachable, last_udp_discovery_ts, update_blocked_until, update_block_reason
+    global is_running, force_update_check, manager_reachable, update_blocked_until, update_block_reason
     global update_attempt_clear_at
     os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
     evaluate_update_attempt_on_start()
     sync_and_resolve_hb_binary()
     collect_diagnostics()
     sample_telemetry()
-    perform_storage_handshake(force_log=True)
+    perform_storage_handshake()                      # výsledek zapíše do logu ten, kdo ho zjistí první (nebo už heartbeat_loop)
     restore_held_jobs_on_startup()
     log(wc.T('w_hb_cluster_worker_linux', CURRENT_VERSION, wc.CURRENT_VERSION, cached_diagnostics.get('hb_version'), HB_BINARY_SOURCE, cached_diagnostics.get('x265_version'), get_effective_cpu_cores(), LOCAL_TEMP_DIR))
     l_clean = time.time()
@@ -3180,6 +3489,14 @@ def worker_loop():
             try:
                 rv = api_request("GET", f"{MANAGER_URL}/api/update/version", timeout=5)
                 if rv.status_code == 200:
+                    if not manager_reachable:
+                        # Spojení obnovené i během čekání na aktualizaci (bod 8.36) – dřív to zapsal jen dotaz na
+                        # další úlohu, který worker čekající na konec převodu nevolá, takže v logu „obnoveno“ chybělo;
+                        # totéž co po obnovení spojení dotazem na úlohu (překlady, ověření úložiště)
+                        manager_reachable = True
+                        wc.sync_locales_from_manager(MANAGER_URL, log)
+                        log(wc.T('w_connection_hb_cluster_manager', MANAGER_URL))
+                        perform_storage_handshake(force_log=False)
                     vd = rv.json()
                     if vd.get("ui_lang"):
                         sync_worker_lang(vd.get("ui_lang"))
@@ -3214,8 +3531,10 @@ def worker_loop():
                         user_agent=f"HB-Cluster-Worker/{CURRENT_VERSION}", stop_timeout=20,
                         selftest_cmd=["python", os.path.abspath(__file__), "--selftest"],
                         attempt_dir=WORKER_DATA_DIR, current_version=CURRENT_VERSION, verify_role="worker",
+                        progress_fn=wc.ota_progress_from_docker,
                     ) if dsu else {"ok": False, "reason": "no_docker_sock"}
                     if res.get("ok"):
+                        wc.set_ota_progress("restart")
                         log(wc.T('w_docker_recreate_started', worker_image, res.get("version") or "?"))
                         # Pomocník tento kontejner do pár sekund zastaví. Když se do 2 min nic nestane, nepovedlo se.
                         t_wait = time.time()
@@ -3247,9 +3566,19 @@ def worker_loop():
                         log(wc.T('w_update_recreate_failed', rsn, res.get("detail") or "", wc.fmt_retry_time(nxt)))
                     upd_pend = False
                     continue
+                except Exception as e_upd:
+                    # S4 (2.16.0-dev.16, AUD-2.1): neočekávaná chyba při aktualizaci (Docker, soubor s úlohami…) nesmí
+                    # shodit celý worker – Docker by ho s restart: unless-stopped spouštěl dokola. Zapíše se čekání
+                    # po neúspěchu (1. pokus za 15 min, opakovaný neúspěch téže verze 6 h) jako u ostatních chyb.
+                    det = f"{type(e_upd).__name__}: {e_upd}"[:300]
+                    nxt = note_update_failure(upd_target, "error", 900, detail=det)
+                    log(wc.T('w_update_recreate_failed', "error", det, wc.fmt_retry_time(nxt)))
+                    upd_pend = False
+                    continue
                 finally:
                     if is_running:
                         _updating_or_restarting = False
+                        wc.set_ota_progress()                # aktualizace se nespustila – ve Frontě Manageru už neběží
             else:
                 time.sleep(5)
                 continue
@@ -3258,7 +3587,7 @@ def worker_loop():
             st_data = sample_telemetry()
             with jobs_lock:
                 r_ids = list(active_jobs.keys())
-            st_ok = bool(handshake_status.get("inputs_ok") and handshake_status.get("outputs_ok")) or is_http_relay_active()
+            st_ok = storage_ready()
             prms = {
                 "worker_name": WORKER_NAME,
                 "version": CURRENT_VERSION,
@@ -3274,7 +3603,7 @@ def worker_loop():
             if resp.status_code == 200:
                 if not manager_reachable:
                     manager_reachable = True
-                    wc.sync_locales_from_manager(MANAGER_URL)
+                    wc.sync_locales_from_manager(MANAGER_URL, log)
                     log(wc.T('w_connection_hb_cluster_manager', MANAGER_URL))
                     perform_storage_handshake(force_log=False)
                 d = resp.json()
@@ -3327,7 +3656,9 @@ def worker_loop():
                             d.get("smart_premux", False), d.get("ineffective_action", "both"),
                             d.get("ineffective_prefix", "[HIGHER_BITRATE]_"), d.get("ineffective_subfolder", "_HIGHER_BITRATE_THAN_SOURCE"),
                             str(d.get("burn_in_mode") or "separate"),
-                            str(d.get("dts_hd_mode") or "keep_both")
+                            str(d.get("dts_hd_mode") or "keep_both"),
+                            d.get("encoding_tags") if isinstance(d.get("encoding_tags"), dict) else None,
+                            wc.job_out_dir(d, j_pl)
                         ),
                         daemon=True
                     )
@@ -3335,12 +3666,11 @@ def worker_loop():
                     time.sleep(1)
                     continue
         except Exception:
-            if manager_reachable:
-                manager_reachable = False
-                log(wc.T('w_hb_cluster_manager_temporarily', MANAGER_URL))
-            if (ct - last_udp_discovery_ts) > 60.0:
-                last_udp_discovery_ts = ct
-                try_auto_discover_manager()
+            lost = wc.MGR_UPDATE.lost_text(MANAGER_URL, manager_reachable)
+            manager_reachable = False
+            if lost:
+                log(lost)
+            look_for_manager()
         time.sleep(5)
 
 
@@ -3401,6 +3731,8 @@ if __name__ == "__main__":
     t_hb.start()
     t_up = threading.Thread(target=held_jobs_upload_loop, daemon=True)
     t_up.start()
+    start_service_tasks()
+    threading.Thread(target=shutdown_guard, daemon=True, name="hb-shutdown").start()
     try:
         worker_loop()
     finally:

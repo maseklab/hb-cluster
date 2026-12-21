@@ -3,6 +3,16 @@
 __pycache__
 *.pyc
 *.pyo
+# 2.16.0-dev.16 (AUD-6.4d): vzory bez **/ platí jen pro kořen – při místním sestavení z pracovní kopie by se do obrazu
+# dostaly i workers/__pycache__, workers/*.log, workers/HB_Temp, workers/data… (v čistém sestavení na GitHubu nevadí)
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.log
+**/HB_Temp/
+**/data/
+**/local_hold/
+**/ota_cache/
 *.db
 *.db-shm
 *.db-wal

@@ -2,9 +2,11 @@
 
 [← README](../../README.cs.md) · [English](../encoding.md)
 
-## Úlohy vznikají v HandBrake
+## Odkud se berou úlohy
 
-HB Cluster si nevymýšlí vlastní nastavení kódování. Úlohy připravíte v desktopovém **HandBrake** – film po filmu s vlastním presetem, RF, ořezem, filtry, zvukovými stopami a titulky, nebo celou složku s jedním presetem – a frontu vyexportujete jako `.json`. Každá úloha si nese přesně tohle nastavení.
+**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
+
+**HandBrake** – HB Cluster si nevymýšlí vlastní nastavení kódování. Úlohy můžete připravit i v desktopovém **HandBrake** – film po filmu s vlastním presetem, RF, ořezem, filtry, zvukovými stopami a titulky, nebo celou složku s jedním presetem – a frontu vyexportujete jako `.json`. Každá úloha si nese přesně tohle nastavení.
 
 Frontu importujete přetažením souboru `.json` kamkoli na stránku Manageru, tlačítkem **+** nad frontou, nebo automaticky z volitelné sledované složky (`/watch_dir`). Manager umí ve frontě najít duplicitní úlohy a uklidit je.
 
@@ -19,13 +21,45 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 - **LPCM** – bezztrátově zkopírovat původní LPCM zvuk.
 - **DTS-HD MA a DTS jádro** – ve výchozím stavu ponechá stopy přesně podle HandBrake (v Pre-Muxu vyextrahuje DTS jádro); volitelně sloučí duplicitní dvojici DTS jádro + DTS-HD MA téhož jazyka do jedné DTS-HD MA stopy (beta; úspora ~1,3 GB na dvouhodinový film, Plex si jádro vytáhne za běhu).
 - **Čištění titulků** – analyzovat pakety titulků a odstranit prázdné nebo duplicitní stopy.
-- **Vynucené titulky** – při kódování vytvořit samostatnou stopu forced a odstranit ji, pokud zůstane prázdná.
+- **Vynucené titulky** – při kódování vytvořit samostatnou stopu forced a odstranit ji, pokud zůstane prázdná. Vynucené titulky mají v MKV vždy příznak *vynucené* – i ty, které ho mají ve zdroji nebo jsou v souboru s názvem `Film.cs.forced.srt` –, takže je přehrávač zapne sám; samotný HandBrake ho nezapisuje.
 - **ASS / SSA → SRT** – pro přehrávače, které ASS neumí a vypalují ho do obrazu (např. Plex na televizi). *Ponechat ASS a přidat SRT* dá SRT na první místo a převezme původní příznaky výchozí / vynucené; *Nahradit* ponechá jen SRT.
 - **Statistiky MKV** – zapsat přesné statistiky stop do hlavičky MKV (`mkvpropedit`).
 
 **Vypalované titulky** (zaškrtnuté *Burn In* v HandBrake) se ve výchozím stavu vypálí do obrazu přesně jako v HandBrake; můžete je ale přepnout tak, aby zůstaly jako samostatná vypínatelná stopa. Úloha s těmito titulky má ve frontě štítek **Burn-in**.
 
 Vše se nastavuje v **Nastavení → Zpracování videa**.
+
+## Jazyky zvuku a titulků
+
+Úlohy připravené ve webu se řídí vašimi jazyky. Vyberete je v průvodci prvním spuštěním nebo kdykoli v **Nastavení → Příprava** – je to jediné místo pro presety HB Clusteru (i při exportu do HandBrake) a pro vlastní presety.
+
+- **Nic nevybráno** – zůstanou všechny zvukové stopy i titulky, jazyky v pořadí zdroje.
+- **Vybrané jazyky** – zůstanou ve vašem pořadí, první je váš, za nimi stopy bez uvedeného jazyka. Ostatní jazyky se vynechají, nebo zůstanou na konci. Film, který nemá žádný z vašich jazyků, si nechá nejlepší zvukovou stopu z každého jazyka, který má, a čeká na kontrolu.
+- **Komentáře** – zůstanou na konci svého jazyka, nebo se vynechají. Poznají se podle názvu stopy, který disky Blu-ray nemají.
+- **Záložní AC3** – pro zařízení, která nepřehrají TrueHD, DTS-HD MA, LPCM nebo FLAC: pro každý jazyk, jen pro první, nebo vypnuto. Dokud to nenastavíte, dostane ji každý vybraný jazyk; bez vybraných jazyků jen první jazyk filmu. Stopa se jmenuje *Compatibility Track*, název jde změnit v editoru úlohy (*Zvuk → Název*).
+
+Preset může mít vlastní pravidla (ozubené kolečko u presetu v okně *Presety*) – např. japonština první pro anime. Když změníte jeho jazyky nebo pořadí zvuku, HB Cluster se zeptá, jestli je změnit i v ostatních presetech.
+
+## H.265, nebo AV1
+
+Presety HB Clusteru jsou v obou kodecích. *Nastavení → Příprava → Který preset kdy → Kodek* přepne celou tabulku najednou; do každého políčka jde dál dát jakýkoli jiný preset a u každé úlohy ho jde změnit.
+
+| | Presety H.265 | Presety AV1 |
+|---|---|---|
+| Kodér | x265 10 bitů, *slow* | SVT-AV1 10 bitů, předvolba 3 |
+| Obraz v kvalitě presetu | základ | malinko lepší |
+| Velikost souboru | základ | asi o pětinu menší; u filmů natočených na film podle zrna (níže) |
+| Doba převodu | základ | zhruba stejná, často kratší |
+| Přehrávání | prakticky každá televize a přehrávač | jen novější zařízení – pro ostatní musí film převádět mediální server |
+
+Čísla jsou z měření krátkých scén skutečných filmů (VMAF NEG, XPSNR a SSIMULACRA2); u konkrétního filmu se výsledek může hodně lišit oběma směry.
+
+**Filmové zrno – dva presety Analog.** Zrno je náhodné, proto zabírá u filmů natočených na film většinu místa. AV1 umí dvě cesty:
+
+- ***AV1 … Analog*** (doporučeno): kodér zrno z obrazu odstraní, uloží jen jeho popis a přehrávač ho při přehrávání přidá zpátky (*film grain synthesis*). Soubor bývá poloviční až třetinový proti H.265. Zrno vypadá podobně, není to ale to původní a u 4K filmů s hrubým zrnem je o něco slabší; přehrávač, který popis přeskočí, ukáže obraz vyhlazený.
+- ***AV1 … Analog Original Grain***: zrno se převádí s obrazem, je to tedy skutečné zrno z filmu, jen kompresí trochu zjemní. Soubor je o 10 až 20 % menší než H.265.
+
+Kdo chce zrno co nejvěrnější, ať zůstane u presetů H.265 – drží ho ze všech tří nejlépe.
 
 ## Převod na grafické kartě (beta)
 
@@ -45,10 +79,22 @@ Rychlý kodér grafiky často čeká na zdroj: HandBrake čte film z NASu jen ta
 
 Zdrojem může být jeden video soubor, **Blu-ray složka (`BDMV`)** nebo **obraz `.iso`**. Worker čte vybraný playlist (`.MPLS`). Se **Smart Pre-Mux** (beta, ve výchozím stavu vypnuté) worker nejdřív vyjme vybraný playlist a jeho informace o klipech (z `.iso` přes 7-Zip), spojí je přes `mkvmerge` na svém lokálním disku a teprve výsledek převede.
 
+Dolby Vision je na UHD Blu-ray ve druhé obrazové stopě. HandBrake ji při převodu přímo z disku nevidí, film tak má jen HDR10. Smart Pre-Mux obě stopy spojí do jedné a HandBrake z ní udělá Dolby Vision profil 8.1, který přehraje každá televize s Dolby Vision. Disková úloha převedená bez Pre-Muxu to má na kartě napsané.
+
+## HDR a Dolby Vision
+
+Worker po každém převodu porovná obraz hotového souboru se zdrojem a s tím, co HandBrake slíbil: HDR10, HLG, HDR10+, Dolby Vision, barevný prostor a bitovou hloubku. Výsledek je v detailu úlohy v řádku *Obraz*.
+
+- **Film se neuloží**, když z HDR vzniklo SDR, změnil se barevný prostor nebo ubyly bity, nebo když film s Dolby Vision profil 5 (bez základu HDR10, např. některé WEB-DL) přišel o její metadata – měl by špatné barvy na každé televizi. Úlohu pak dostane jiný worker.
+- **Film se uloží se štítkem**, když přišel o Dolby Vision nebo HDR10+, ale HDR10 má v pořádku, nebo když HDR převedl kodér, který zapisuje jen 8 bitů (H.264, část grafických karet). Štítek po najetí myší řekne proč.
+- Dolby Vision a HDR10+ zapíše jen x265 a SVT-AV1 v 10 bitech. Sady nástrojů od verze 2.16.0 je zachovají na Windows i na Linuxu.
+- Volba *Video → HDR* v editoru úlohy vypne HDR10+, Dolby Vision nebo obojí. HandBrake GUI tuto volbu do fronty uloží, ale při převodu ji nepoužije – úloha z HandBrake GUI se proto převede jako v GUI, dokud volbu v editoru nezměníte.
+
 ## Úložiště: cesty na NAS a HTTP relay
 
 - Workery s přístupem ke sdíleným `/inputs` a `/outputs` čtou zdroj přímo z NASu, převádějí na rychlém lokálním disku (temp) a hotový soubor nahrají zpět.
-- Worker bez přístupu k NASu (např. notebook jinde) posílá zdroj i výsledek **přes Manager (HTTP relay)** – bez dalšího nastavování.
+- Worker bez sdílených složek (např. notebook jinde) dostává zdroj a posílá výsledek **přes Manager (HTTP relay)**. Nic se nezapíná: jeho složky Inputs a Outputs nechte prázdné (Linux: bez svazků `/inputs` a `/outputs`). Worker, který složky zadané má, ale minutu je nevidí (odpojená sdílená složka, notebook mimo domov), přejde na přenos přes Manager sám, a až je zase uvidí, vrátí se k přímému přístupu. Po výpadku sítě přenos naváže tam, kde skončil, a výsledek se posílá po částech, takže nevadí ani reverse proxy, která omezuje velikost požadavku.
+- Karta workeru, který své složky nevidí, ukazuje oranžově *Přes Manager* a co zkontrolovat. *Nevidí složky* znamená, že je nevidí ani Manager (vypnutý NAS) – úlohy počkají, než se složky vrátí.
 - Co worker ukládá na svůj lokální disk, řídí dvě nastavení workeru: **Výstup nejdřív na lokální disk** (hotové video se zapíše u workeru a na konci se zkopíruje do Outputs; potřebuje ho Smart Pre-Mux) a **Kopírovat zdroj na lokální disk** (*Nikdy*, *Jen ISO*, *ISO a BDMV*, *Všechny formáty* – před převodem se zkopíruje celý zdroj). Úlohy na jednom workeru se stejným zdrojem sdílejí jednu kopii: zdroj se zkopíruje jen jednou a ostatní úlohy na ni počkají. Úloha jen na část filmu (sekundy, snímky nebo některé kapitoly) nikdy nekopíruje celý zdroj; HandBrake si ze sdílené složky přečte jen potřebný úsek.
 - Když je lokální temp na úlohu malý, worker čte nebo zapisuje přímo přes síť.
 - **Ochrana místa** – když na výstupním disku klesne volné místo pod minimum, workery si hotové filmy nechají u sebe (dokud mají v temp aspoň 25 GB volno) a nahrají je, jakmile místo uvolníte.

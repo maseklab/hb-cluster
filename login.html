@@ -8,6 +8,7 @@
   <title>HB Manager</title>
   <link rel="icon" href="/favicon.ico">
   <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/static/vendor/hb-fonts.css">
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html, body { margin: 0; min-height: 100%; background: #020617; color: #e2e8f0;
@@ -107,24 +108,46 @@
           if (d && d.passkeys > 0) { pkbtn.style.display = 'block'; document.getElementById('or').style.display = 'block'; }
         }).catch(function () {});
       }
+      var f = document.getElementById('f'), err = document.getElementById('err'), btn = document.getElementById('btn');
+      // 2.16.0-dev.16 (AUD-5.5d, GUI-4.2.1): po příliš mnoha pokusech odpočet podle Manageru (retry_after: 60 / 300 / 900 s)
+      // a tlačítka do té doby zašedlá – dřív passkey ukázal obecnou chybu a heslo pevně „60 s“ bez zablokování
+      var waitTimer = null;
+      var showWait = function (sec) {
+        sec = Math.max(1, parseInt(sec, 10) || 60);
+        clearInterval(waitTimer);
+        btn.disabled = true; pkbtn.disabled = true;
+        var tick = function () {
+          if (sec <= 0) { clearInterval(waitTimer); waitTimer = null; err.textContent = ''; btn.disabled = false; pkbtn.disabled = false; return; }
+          err.textContent = t.wait.replace('{0}', sec); sec--;
+        };
+        tick(); waitTimer = setInterval(tick, 1000);
+      };
+      var jsonOf = function (r) { return r.json().catch(function () { return {}; }); };
       pkbtn.addEventListener('click', function () {
         err.textContent = ''; pkbtn.disabled = true;
-        fetch('/api/auth/passkey/options', { method: 'POST', credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (o) {
-          var pk = o.options; pk.challenge = b2a(pk.challenge);
-          (pk.allowCredentials || []).forEach(function (c) { c.id = b2a(c.id); });
-          return navigator.credentials.get({ publicKey: pk }).then(function (cr) {
-            var body = { challenge_id: o.challenge_id, remember: document.getElementById('rem').checked, credential: {
-              id: cr.id, rawId: a2b(cr.rawId), type: cr.type, clientExtensionResults: {},
-              response: { clientDataJSON: a2b(cr.response.clientDataJSON), authenticatorData: a2b(cr.response.authenticatorData),
-                          signature: a2b(cr.response.signature), userHandle: cr.response.userHandle ? a2b(cr.response.userHandle) : null } } };
-            return fetch('/api/auth/passkey/verify', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        fetch('/api/auth/passkey/options', { method: 'POST', credentials: 'same-origin' }).then(function (r) {
+          return jsonOf(r).then(function (o) {
+            if (r.status === 429) { var w = new Error('wait'); w.retry = o.retry_after; throw w; }
+            if (!r.ok || !o || !o.options) throw new Error('pk');
+            var pk = o.options; pk.challenge = b2a(pk.challenge);
+            (pk.allowCredentials || []).forEach(function (c) { c.id = b2a(c.id); });
+            return navigator.credentials.get({ publicKey: pk }).then(function (cr) {
+              var body = { challenge_id: o.challenge_id, remember: document.getElementById('rem').checked, credential: {
+                id: cr.id, rawId: a2b(cr.rawId), type: cr.type, clientExtensionResults: {},
+                response: { clientDataJSON: a2b(cr.response.clientDataJSON), authenticatorData: a2b(cr.response.authenticatorData),
+                            signature: a2b(cr.response.signature), userHandle: cr.response.userHandle ? a2b(cr.response.userHandle) : null } } };
+              return fetch('/api/auth/passkey/verify', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            });
           });
         }).then(function (r) {
           if (r && r.ok) { location.replace(nextUrl); return; }
-          pkbtn.disabled = false; err.textContent = (r && r.status === 429) ? t.wait.replace('{0}', 60) : t.pkfail;
-        }).catch(function () { pkbtn.disabled = false; err.textContent = t.pkfail; });
+          if (r && r.status === 429) { return jsonOf(r).then(function (d) { showWait(d.retry_after); }); }
+          pkbtn.disabled = false; err.textContent = t.pkfail;
+        }).catch(function (e) {
+          if (e && e.message === 'wait') { showWait(e.retry); return; }
+          pkbtn.disabled = false; err.textContent = t.pkfail;
+        });
       });
-      var f = document.getElementById('f'), err = document.getElementById('err'), btn = document.getElementById('btn');
       f.addEventListener('submit', function (e) {
         e.preventDefault();
         err.textContent = '';
@@ -143,9 +166,9 @@
             location.replace(nextUrl);
             return;
           }
+          if (x.r.status === 429) { showWait(x.d.retry_after); return; }
           btn.disabled = false;
-          if (x.r.status === 429) err.textContent = t.wait.replace('{0}', x.d.retry_after || 60);
-          else err.textContent = t.bad;
+          err.textContent = t.bad;
           document.getElementById('pw').select();
         }).catch(function () { btn.disabled = false; err.textContent = t.net; });
       });

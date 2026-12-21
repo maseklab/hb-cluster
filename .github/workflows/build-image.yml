@@ -63,12 +63,21 @@ jobs:
           echo "::error::GHCR login failed 3 times"
           exit 1
 
+      # Název obrazu v GHCR jen malými písmeny (2.16.0-dev.16, AUD-6.3): fork pod jménem s velkými písmeny by push
+      # odmítl („repository name must be lowercase“) – ostatní workflow vlastníka převádějí stejně (${OWNER_RAW,,})
+      - name: Image name (lowercase owner)
+        id: img
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+          IMAGE: ${{ inputs.image }}
+        run: echo "name=ghcr.io/${OWNER_RAW,,}/${IMAGE}" >> "$GITHUB_OUTPUT"
+
       # Jen popisky obrazu (OCI label verze čte automatická aktualizace z obrazu pro danou architekturu)
       - name: Extract Docker metadata (labels)
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}
+          images: ${{ steps.img.outputs.name }}
           labels: |
             org.opencontainers.image.version=${{ inputs.version }}
             com.centurylinklabs.watchtower.enable=false
@@ -100,8 +109,11 @@ jobs:
               sleep 2
             done
             if [ "$ok" != "1" ]; then echo "::error::hb-manager did not answer on port 8383"; docker logs smoke 2>&1 | tail -80; exit 1; fi
-            for f in vue.global.prod.js Sortable.min.js hb-tailwind.css; do
-              docker exec smoke curl -fsS -o /dev/null "http://127.0.0.1:8383/static/vendor/$f" || { echo "::error::web library $f is missing in the image"; exit 1; }
+            # 2.16.0-dev.16 (AUD-6.4g): i písmo webu (hb-fonts.css a 4 soubory .woff2), nejen knihovny
+            for f in vue.global.prod.js Sortable.min.js hb-tailwind.css hb-fonts.css \
+                     fonts/inter-latin-wght-normal.woff2 fonts/inter-latin-ext-wght-normal.woff2 \
+                     fonts/jetbrains-mono-latin-wght-normal.woff2 fonts/jetbrains-mono-latin-ext-wght-normal.woff2; do
+              docker exec smoke curl -fsS -o /dev/null "http://127.0.0.1:8383/static/vendor/$f" || { echo "::error::web file $f is missing in the image"; exit 1; }
             done
           fi
           docker logs smoke > smoke.log 2>&1 || true
@@ -116,9 +128,12 @@ jobs:
           if [ "$m" != "${{ matrix.machine }}" ]; then echo "::error::${{ inputs.image }} ${{ matrix.arch }} image reports machine '$m' (expected ${{ matrix.machine }})"; exit 1; fi
           docker rm -f smoke >/dev/null
 
-      # Nahrání bez značky – značky vytvoří až krok "merge", když projdou obě architektury
+      # Nahrání bez značky – značky vytvoří až krok "merge", když projdou obě architektury.
+      # 2.16.0-dev.16 (S9): zápis mezipaměti GitHubu (cache-to) už běh neshodí (ignore-error=true) – Build dev.15 napoprvé
+      # neprošel jen kvůli němu, obraz byl přitom nahraný. Jiné selhání (krátký výpadek GHCR) = ještě jeden pokus po 60 s.
       - name: Push ${{ inputs.image }} (${{ matrix.arch }}) by digest
         id: push
+        continue-on-error: true
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -126,16 +141,39 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           provenance: false
           labels: ${{ steps.meta.outputs.labels }}
-          tags: ghcr.io/${{ github.repository_owner }}/${{ inputs.image }}
+          tags: ${{ steps.img.outputs.name }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }},ignore-error=true
+
+      - name: Wait 60 s before the second push attempt
+        if: steps.push.outcome == 'failure'
+        run: |
+          echo "::warning::push of ${{ inputs.image }} (${{ matrix.arch }}) failed, second attempt in 60 s"
+          sleep 60
+
+      - name: Push ${{ inputs.image }} (${{ matrix.arch }}) by digest (second attempt)
+        id: push_retry
+        if: steps.push.outcome == 'failure'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.img.outputs.name }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image }}-${{ matrix.arch }}-${{ github.ref_name }},ignore-error=true
 
       - name: Export digest
+        env:
+          DIGEST: ${{ steps.push_retry.outputs.digest || steps.push.outputs.digest }}
         run: |
+          if [ -z "$DIGEST" ]; then echo "::error::no image digest - the push did not succeed"; exit 1; fi
           mkdir -p "${{ runner.temp }}/digests"
-          digest="${{ steps.push.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+          touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
 
       - name: Upload digest
         uses: actions/upload-artifact@v7

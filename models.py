@@ -91,6 +91,15 @@ class Job(Base):
     burned_subs = Column(Integer, default=-1)
     range_duration_sec = Column(Float, default=-1.0)   # část filmu (s), 0 = celý film, -1 = ještě nespočítáno (2.14)
     eta_feat = Column(String, nullable=True)        # 2.14: rysy úlohy pro odhad času (pixely, filtry, víc průchodů)
+    # 2.16.0-dev.14 (R5, R14): odchylky od Nastavení – souhrn zadání pro kartu (addons.meta_of), odchylky za běhu od
+    # workeru a ruční „Převést bez Pre-Muxu“
+    hbc_meta = Column(String, nullable=True)
+    hbc_devs = Column(String, nullable=True)
+    no_premux = Column(Boolean, default=False)
+    # 2.16.0-dev.18 (N9): plán výsledku (stopy, které vzniknou – addons.plan_of) a skutečné stopy hotového souboru, jak je
+    # worker přečetl při kontrole výstupu (addons.out_tracks)
+    hbc_plan = Column(String, nullable=True)
+    hbc_out = Column(String, nullable=True)
 
 
 # Alias pro sjednocený přístup k LPCM atributu
@@ -113,6 +122,10 @@ class WorkerPolicy(Base):
     custom_cores = Column(String, default="")
     gpu_slots = Column(Integer, default=1)   # úlohy na grafice zároveň na každé grafice (2.14), 0 = grafiku nebere
     gpu_slots_dev = Column(String, nullable=True)   # 2.14: sloty po výrobcích grafiky, JSON {"nvidia": 1, "intel": 2}; chybí = gpu_slots
+    # Servisní úlohy (2.16.0-dev.6, sken Nových úloh na workeru): „Pomáhat s přípravou úloh“ busy = i během převodu
+    # (výchozí), idle = jen když nepřevádí, off = ne; svc_paused = i když má worker vypnutý příjem / NIGHT mimo 22–6
+    svc_help = Column(String, default="busy")
+    svc_paused = Column(Boolean, default=False)
 
 
 class WorkerInfo(Base):
@@ -153,6 +166,78 @@ class EncodeSample(Base):
     legacy = Column(Boolean, default=False)         # doplněno z historie (méně přesné)
     pred_sec = Column(Float, default=-1.0)          # odhad v okamžiku přidělení (přesnost odhadů)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
+
+
+class PrepSource(Base):
+    """Zdroj v záložce Nové úlohy (2.16.0): soubor, ISO nebo složka disku v Inputs, který se načítá pro založení úloh
+    ve webu. Souhrn pro tabulku (info) a časy fází (timings) jsou JSON; celá struktura a výsledek skenu HandBrake leží
+    v mezipaměti /data/prep/cache (cache_key). Tabulka úloh se tím nemění."""
+    __tablename__ = "prep_sources"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rel_path = Column(String, unique=True, index=True)  # cesta relativně k Inputs (oddělovač /)
+    kind = Column(String, default="file")          # file, bd, dvd, iso (před načtením), iso_bd, iso_dvd
+    name = Column(String, default="")
+    size_bytes = Column(BigInteger, default=0)
+    mtime = Column(Float, default=0.0)
+    status = Column(String, default="waiting", index=True)   # waiting, reading, scan_wait, scanning, ready, error, cancelled, missing
+    detail = Column(String, default="")            # chyba / poznámka ke stavu
+    info = Column(String, default="")              # JSON – souhrn pro řádek tabulky
+    timings = Column(String, default="")           # JSON – časy fází v ms (struktura, sken HandBrake, mezipaměť)
+    cache_key = Column(String, default="")
+    sort_order = Column(Integer, default=0, index=True)
+    added_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+    missing_since = Column(Float, default=0.0)     # 2.16.0-dev.4: kdy zdroj zmizel z Inputs (automatický úklid seznamu)
+    # 2.16.0-dev.5: výběr titulů disku (zaškrtnuté tituly, druh a název bonusů, edice, Přehrát vše, potvrzená verze
+    # filmu, bonusový disk k filmu) a souhrn rozboru titulů pro tabulku – JSON (job_editor.sel_of)
+    titles_sel = Column(String, default="")
+
+
+class PrepDone(Base):
+    """Převedený zdroj (2.16.0-dev.4): po dokončení každé úlohy (i importované z HandBrake GUI) se uloží cesta jejího
+    zdroje. Stav „Převedeno“ v Nových úlohách pak nezávisí na mazání historie Dokončených."""
+    __tablename__ = "prep_done"
+
+    id = Column(Integer, primary_key=True, index=True)
+    path_key = Column(String, index=True)          # cesta zdroje úlohy: malá písmena, oddělovač /, bez BDMV / VIDEO_TS
+    job_id = Column(Integer, unique=True, index=True)
+    out_name = Column(String, default="")          # název hotového souboru (bez složky)
+    done_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class Preset(Base):
+    """Vlastní preset HandBrake (2.16.0-dev.3): import z HandBrake nebo uložený z editoru. Preset leží beze změny
+    ve formátu HandBrake (data, JSON), doplňky HB Clusteru vedle (extras, JSON) – export vrátí do HandBrake totéž.
+    Presety HB Clusteru a vestavěné presety HandBrake v tabulce nejsou (jsou v kódu / bere je HandBrakeCLI)."""
+    __tablename__ = "presets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, index=True)
+    folder = Column(String, default="")
+    data = Column(String, default="")
+    extras = Column(String, default="")
+    source = Column(String, default="import")      # import / web
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class PrepItem(Base):
+    """Rozpracovaná úloha v Nových úlohách (2.16.0-dev.3): položka fronty ve tvaru exportu z HandBrake GUI (payload),
+    zdroj, titul a preset. Po odeslání do fronty zůstane jako záznam (status queued, job_id). Základ pro dávku (dev.4)."""
+    __tablename__ = "prep_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_id = Column(Integer, index=True)
+    title = Column(Integer, default=1)
+    preset_key = Column(String, default="")
+    payload = Column(String, default="")
+    out_name = Column(String, default="")
+    status = Column(String, default="draft", index=True)     # draft / queued
+    job_id = Column(Integer, nullable=True)
+    notes = Column(String, default="")             # JSON – např. jak vznikl výchozí preset
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class EncodingStats(Base):

@@ -46,7 +46,7 @@ PUBLIC_PREFIX = ("/static/",)
 
 # Adresy, které volají workery (Windows i Linux). Krok 1 je NIKDY nezamyká.
 WORKER_PUBLIC_EXACT = {
-    "/api/workers/handshake", "/api/workers/ping", "/api/locales",
+    "/api/workers/handshake", "/api/workers/ping", "/api/workers/leaving", "/api/locales",
     "/api/v2/cluster/action", "/api/v2/jobs/action",
     "/api/v2/workers/package/windows", "/api/v2/workers/download_windows_package", "/api/worker/download_windows_zip",
 }
@@ -82,7 +82,7 @@ def worker_guard_kind(path: str):
     parts = p.strip("/").split("/")
     if len(parts) == 5 and parts[:3] == ["api", "v2", "workers"] and parts[4] == "policy":
         return "shared"
-    if p in ("/api/workers/handshake", "/api/workers/ping"):
+    if p in ("/api/workers/handshake", "/api/workers/ping", "/api/workers/leaving"):
         return "worker"
     if len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "config":
         return "worker"
@@ -161,6 +161,46 @@ def cross_site_refusal(method: str, path: str, headers) -> str:
 MANAGER_ID_RE_PATTERN = r"^[A-Za-z0-9_-]{16,64}$"
 
 
+# 2.16.0-dev.15 (P29): texty řádků [SECURITY] v logu – překlad dodá Manager (main.py: sec.TR = mc.T, jazyk Manageru);
+# bez něj (testy, samostatné použití) česky jako dřív
+TR = None
+_CS = {
+    'sec_log_id_read_err': '[SECURITY] Soubor s ID Manageru nejde přečíst ({0}) – vytvářím nové ID.',
+    'sec_log_id_created': '[SECURITY] Vytvořeno ID tohoto Manageru: {0} (workery se na něj navážou).',
+    'sec_log_id_save_err': '[SECURITY] CHYBA: ID Manageru nejde uložit ({0}) – po restartu se změní a workery ho odmítnou.',
+    'sec_log_secjson_read': '[SECURITY] security.json nelze načíst ({0}) – zabezpečení zůstává vypnuté.',
+    'sec_log_secjson_save': '[SECURITY] security.json nelze uložit: {0}',
+    'sec_log_reset_pw': '[SECURITY] Nalezen soubor reset_admin_password – přihlášení do webu bylo vypnuto a heslo smazáno.',
+    'sec_log_pw_fails': '[SECURITY] {0}× chybné heslo z {1} – další pokus až za {2} min.',
+    'sec_log_keys_read': '[SECURITY] worker_keys.json nelze načíst ({0}).',
+    'sec_log_keys_save': '[SECURITY] worker_keys.json nelze uložit: {0}',
+    'sec_log_wk_newkey': '[SECURITY] Worker „{0}“ se ohlásil s NOVÝM klíčem (přeinstalace?) z {1}.',
+    'sec_log_wk_waiting': '[SECURITY] Nový worker „{0}“ ({1}) čeká na schválení.',
+    'sec_log_wk_renamed': '[SECURITY] Schválený worker „{0}“ se ohlásil jako „{1}“ ({2}) – čeká na nové schválení.',
+    'sec_log_wk_back': '[SECURITY] Worker „{0}“ ({1}) se vrátil ke schválenému jménu – pokračuje.',
+    'sec_log_wk_auto': '[SECURITY] Worker „{0}“ ({1}) schválen automaticky (15min okno).',
+    'sec_log_wk_precode': '[SECURITY] Worker „{0}“ ({1}) schválen předem (jednorázový kód z průvodce).',
+    'sec_log_appr_on': '[SECURITY] Schvalování workerů ZAPNUTO ({0} známých workerů schváleno).',
+    'sec_log_appr_off': '[SECURITY] Schvalování workerů VYPNUTO.',
+    'sec_log_wk_action': '[SECURITY] Worker „{0}“: {1}.',
+    'sec_log_wk_removed': '[SECURITY] Worker „{0}“: schválení zrušeno při smazání z karty Workery ({1}).',
+}
+
+
+def _tr(key: str, *args) -> str:
+    if TR is not None:
+        try:
+            out = TR(key, *args)
+            if out and out != key:
+                return out
+        except Exception:
+            pass
+    txt = _CS.get(key, key)
+    for i, a in enumerate(args):
+        txt = txt.replace("{%d}" % i, str(a))
+    return txt
+
+
 def load_or_create_manager_id(path: str, log=None) -> str:
     import re as _re
     try:
@@ -172,15 +212,15 @@ def load_or_create_manager_id(path: str, log=None) -> str:
         pass
     except Exception as e:
         if log:
-            log(f"[SECURITY] Soubor s ID Manageru nejde přečíst ({e}) – vytvářím nové ID.")
+            log(_tr("sec_log_id_read_err", e))
     mid = secrets.token_urlsafe(18)
     try:
         _atomic_write_json(path, {"id": mid, "created": int(time.time())}, mode=0o644)
         if log:
-            log(f"[SECURITY] Vytvořeno ID tohoto Manageru: {mid} (workery se na něj navážou).")
+            log(_tr("sec_log_id_created", mid))
     except Exception as e:
         if log:
-            log(f"[SECURITY] CHYBA: ID Manageru nejde uložit ({e}) – po restartu se změní a workery ho odmítnou.")
+            log(_tr("sec_log_id_save_err", e))
     return mid
 
 
@@ -318,7 +358,7 @@ class SecurityStore:
                         base["enabled"] = False
                     self.data = base
             except Exception as e:
-                self.log(f"[SECURITY] security.json nelze načíst ({e}) – zabezpečení zůstává vypnuté.")
+                self.log(_tr("sec_log_secjson_read", e))
                 self.data = self._defaults()
             self.check_reset_flag()
 
@@ -327,7 +367,7 @@ class SecurityStore:
             try:
                 _atomic_write_json(self.path, self.data, mode=0o600)
             except Exception as e:
-                self.log(f"[SECURITY] security.json nelze uložit: {e}")
+                self.log(_tr("sec_log_secjson_save", e))
 
     def check_reset_flag(self) -> bool:
         """Soubor /data/reset_admin_password = zapomenuté heslo → vypnout zabezpečení."""
@@ -343,7 +383,7 @@ class SecurityStore:
                     os.remove(self.reset_flag_path)
                 except Exception:
                     pass
-                self.log("[SECURITY] Nalezen soubor reset_admin_password – přihlášení do webu bylo vypnuto a heslo smazáno.")
+                self.log(_tr("sec_log_reset_pw"))
                 return True
         except Exception:
             pass
@@ -589,7 +629,7 @@ class SecurityStore:
                 f["until"] = now + step
                 f["level"] += 1
                 f["count"] = 0
-                self.log(f"[SECURITY] {FAILS_PER_STEP}× chybné heslo z {ip} – další pokus až za {step // 60} min.")
+                self.log(_tr("sec_log_pw_fails", FAILS_PER_STEP, ip, step // 60))
                 return step
             return 0
 
@@ -703,7 +743,7 @@ class WorkerRegistry:
                     if isinstance(d.get("join_tokens"), dict):
                         self.join_tokens = d["join_tokens"]
         except Exception as e:
-            self.log(f"[SECURITY] worker_keys.json nelze načíst ({e}).")
+            self.log(_tr("sec_log_keys_read", e))
         for kh, r in self.keys.items():
             r.setdefault("id", kh[:12])
             r.setdefault("status", "known")
@@ -727,7 +767,7 @@ class WorkerRegistry:
             self._saved_at = now
             self._dirty_at = 0.0
         except Exception as e:
-            self.log(f"[SECURITY] worker_keys.json nelze uložit: {e}")
+            self.log(_tr("sec_log_keys_save", e))
 
     def flush(self):
         with self.lock:
@@ -771,7 +811,7 @@ class WorkerRegistry:
                     else:
                         return
                 if name and any(r.get("name") == name for r in self.keys.values()):
-                    self.log(f"[SECURITY] Worker „{name}“ se ohlásil s NOVÝM klíčem (přeinstalace?) z {ip}.")
+                    self.log(_tr("sec_log_wk_newkey", name, ip))
                 self.keys[kh] = {"id": kh[:12], "name": name, "first_seen": now, "last_seen": now, "ip": ip,
                                  "version": version, "status": "known"}
                 self._save(force=len(self.keys) < 100)
@@ -806,7 +846,7 @@ class WorkerRegistry:
                        "version": version, "status": "pending"}
                 self.keys[kh] = rec
                 state_changed = True
-                self.log(f"[SECURITY] Nový worker „{name}“ ({ip}) čeká na schválení.")
+                self.log(_tr("sec_log_wk_waiting", name, ip))
             st = rec.get("status") or "pending"
             # Schválený klíč je pevně svázán se svým jménem workeru – nemůže se vydávat za jiný worker
             if st == "approved":
@@ -824,14 +864,14 @@ class WorkerRegistry:
                     rec.pop("bound_name", None)
                     st = "pending"
                     state_changed = True
-                    self.log(f"[SECURITY] Schválený worker „{bound}“ se ohlásil jako „{name}“ ({ip}) – čeká na nové schválení.")
+                    self.log(_tr("sec_log_wk_renamed", bound, name, ip))
             elif st == "pending" and name and rec.get("prev_name") == name:
                 # přejmenování vráceno zpět na dřív schválené jméno → původní schválení platí dál
                 st = rec["status"] = "approved"
                 rec["bound_name"] = name
                 rec.pop("prev_name", None)
                 state_changed = True
-                self.log(f"[SECURITY] Worker „{name}“ ({ip}) se vrátil ke schválenému jménu – pokračuje.")
+                self.log(_tr("sec_log_wk_back", name, ip))
             rec["last_seen"] = now
             if st != "approved" and name:
                 rec["name"] = name
@@ -854,7 +894,7 @@ class WorkerRegistry:
                         rec["bound_name"] = rec.get("name") or name
                     state_changed = True
                     rec.pop("prev_name", None)
-                    self.log(f"[SECURITY] Worker „{rec.get('bound_name') or name}“ ({ip}) schválen automaticky (15min okno).")
+                    self.log(_tr("sec_log_wk_auto", rec.get('bound_name') or name, ip))
                 elif join_token and self.join_valid(join_token, need_join=True):
                     st = rec["status"] = "approved"
                     if rec.get("name") or name:
@@ -864,7 +904,7 @@ class WorkerRegistry:
                         jt["join_used"] = True
                     state_changed = True
                     rec.pop("prev_name", None)
-                    self.log(f"[SECURITY] Worker „{rec.get('bound_name') or name}“ ({ip}) schválen předem (jednorázový kód z průvodce).")
+                    self.log(_tr("sec_log_wk_precode", rec.get('bound_name') or name, ip))
             self._save(force=state_changed)
             return "ok" if st == "approved" else st
 
@@ -880,10 +920,15 @@ class WorkerRegistry:
                         if r.get("name"):
                             r["bound_name"] = r["name"]
                         n += 1
-                self.log(f"[SECURITY] Schvalování workerů ZAPNUTO ({n} známých workerů schváleno).")
+                    elif r.get("status") == "approved" and r.get("name") and r.get("bound_name") != r["name"]:
+                        # S2 (2.16.0-dev.16, AUD-1.3): worker přejmenovaný v době vypnutého schvalování – zapnutí schvaluje
+                        # stav, jaký Manager právě zná (jako u známých workerů), takže platí jeho dnešní jméno
+                        r["bound_name"] = r["name"]
+                        r.pop("prev_name", None)
+                self.log(_tr("sec_log_appr_on", n))
             else:
                 self.auto_until = 0.0
-                self.log("[SECURITY] Schvalování workerů VYPNUTO.")
+                self.log(_tr("sec_log_appr_off"))
             self._save(force=True)
 
     def start_auto_window(self) -> float:
@@ -920,7 +965,7 @@ class WorkerRegistry:
                 self.keys.pop(kh, None)
             else:
                 return {"ok": False}
-            self.log(f"[SECURITY] Worker „{name}“: {action}.")
+            self.log(_tr("sec_log_wk_action", name, action))
             self._save(force=True)
             return {"ok": True, "action": action, "name": name}
 
@@ -936,7 +981,7 @@ class WorkerRegistry:
             for kh in ks:
                 self.keys.pop(kh, None)
             if ks:
-                self.log(f"[SECURITY] Worker „{name}“: schválení zrušeno při smazání z karty Workery ({len(ks)}).")
+                self.log(_tr("sec_log_wk_removed", name, len(ks)))
                 self._save(force=True)
             return len(ks)
 

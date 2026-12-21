@@ -8,7 +8,7 @@
 # Co vznikne v $OUT/bin:
 #   HandBrakeCLI.exe            – oficiální vydání HandBrake (GitHub), beze změny
 #   ffmpeg.exe, ffprobe.exe     – vlastní malé sestavení FFmpeg (LGPL), přeložené MinGW-w64, bez dalších DLL
-#                                 (zlib, bzip2 a GNU libiconv se přeloží ze zdrojů a jsou uvnitř .exe)
+#                                 (zlib, bzip2, GNU libiconv a dav1d se přeloží ze zdrojů a jsou uvnitř .exe)
 #   mkvmerge.exe, mkvpropedit.exe – z oficiální přenosné verze MKVToolNix (mkvtoolnix.download), beze změny
 #   7z.exe, 7z.dll              – z oficiálního instalátoru 7-Zip (GitHub ip7z/7zip), beze změny
 # a $OUT/build-info.json. Spustit ani vyzkoušet se tu nedají (Linux) – zkouší je job na stroji s Windows.
@@ -19,11 +19,13 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${HB_VERSION:?}" "${FFMPEG_VERSION:?}" "${MKVTOOLNIX_VERSION:?}" "${SEVENZIP_VERSION:?}" "${OUT:?}"
+# shellcheck source-path=SCRIPTDIR source=pins.sh
+. "$HERE/pins.sh"
 JOBS="${JOBS:-$(nproc)}"
 ONLY=",${HBT_ONLY:-hb,ffmpeg,mkvtoolnix,7z},"
 WORK="${WORK:-/tmp/hbt-work-win}"
 DL="$WORK/dl"
-DEPS="$WORK/deps"                 # statické knihovny pro FFmpeg (zlib, bzip2, libiconv)
+DEPS="$WORK/deps"                 # statické knihovny pro FFmpeg (zlib, bzip2, libiconv, dav1d)
 BIN="$OUT/bin"
 LOGS="$OUT/logs"
 HOST="x86_64-w64-mingw32"
@@ -49,6 +51,10 @@ run_logged() {
     fail "$name failed (log: logs/$name.log)"
   fi
 }
+# Verze jdou do názvů souborů, adres a příkazů – nic jiného než čísla a tečky (2.16.0-dev.29, AUD-6.4a)
+for v in "$HB_VERSION" "$FFMPEG_VERSION" "$MKVTOOLNIX_VERSION" "$SEVENZIP_VERSION"; do
+  [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || fail "unexpected version '$v'"
+done
 # Soubor musí být 64bitový program / knihovna pro Windows (PE32+, x86-64)
 expect_pe64() {
   local f="$1" d
@@ -71,7 +77,7 @@ group "Base packages ($SUITE)"
 apt-get update
 # gcc + libc6-dev: configure FFmpeg při křížovém překladu potřebuje i překladač pro stroj, na kterém běží
 # („Host compiler lacks C11 support“ – Tools #2, 3. 12.)
-apt_install ca-certificates python3 xz-utils bzip2 unzip file make nasm pkg-config gcc libc6-dev \
+apt_install ca-certificates python3 xz-utils bzip2 unzip file make meson nasm ninja-build pkg-config gcc libc6-dev \
   gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 endgroup
 
@@ -161,6 +167,31 @@ if want ffmpeg; then
   run_logged libiconv-install make install
   cd /
 
+  # Dekodér AV1 (dav1d) – stejná verze jako v sestavení pro Linux (pins.sh). Vlastní popis překladače pro Windows: ten
+  # přibalený v dav1d si zkušební programy zkouší pouštět přes Wine, je-li zrovna nainstalovaný
+  dep "dav1d-$DAV1D_VERSION.tar.bz2" "$DAV1D_SHA256" "$DAV1D_URL" "$DAV1D_MIRROR"
+  DAV1D_SRC="$WORK/src/dav1d-$DAV1D_VERSION"
+  cat > "$WORK/mingw.meson" <<EOF
+[binaries]
+c = '$HOST-gcc'
+cpp = '$HOST-g++'
+ar = '$HOST-ar'
+strip = '$HOST-strip'
+windres = '$HOST-windres'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOF
+  run_logged dav1d-setup meson setup "$DAV1D_SRC/build" "$DAV1D_SRC" --buildtype=release --prefix="$DEPS" --libdir=lib \
+    --cross-file="$WORK/mingw.meson" -Ddefault_library=static -Denable_tools=false -Denable_tests=false
+  run_logged dav1d-build ninja -C "$DAV1D_SRC/build" -j"$JOBS" install
+
   FF_TAR="ffmpeg-$FFMPEG_VERSION.tar.xz"
   fetch "https://ffmpeg.org/releases/$FF_TAR" "$DL/$FF_TAR"
   mkdir -p "$WORK/src/ffmpeg"
@@ -169,7 +200,10 @@ if want ffmpeg; then
   # Stejné volby jako pro Linux (build_linux.sh), knihovny z $DEPS staticky.
   # --extra-libs=-liconv: s --disable-autodetect hledá configure FFmpeg iconv jen v knihovně C (MinGW ho nemá) a -liconv
   # pak sám nepřidá – bez toho skončí linkování chybou „undefined reference to iconv_open“ (mpegts, titulky).
+  # PKG_CONFIG_LIBDIR: knihovny jen z $DEPS, ne z Debianu, na kterém sestavení běží
+  export PKG_CONFIG_LIBDIR="$DEPS/lib/pkgconfig"
   run_logged ffmpeg-configure ./configure --target-os=mingw32 --arch=x86_64 --cross-prefix="$HOST-" \
+    --pkg-config=pkg-config --pkg-config-flags=--static --enable-libdav1d \
     --disable-autodetect --enable-w32threads --enable-zlib --enable-bzlib --enable-iconv \
     --disable-doc --disable-ffplay --disable-network --disable-debug \
     --disable-indevs --enable-indev=lavfi --disable-outdevs \
@@ -180,7 +214,8 @@ if want ffmpeg; then
     expect_pe64 "$BIN/$t.exe"
     check_imports "$BIN/$t.exe"
   done
-  for c in GPL ZLIB BZLIB ICONV; do
+  unset PKG_CONFIG_LIBDIR
+  for c in GPL ZLIB BZLIB ICONV LIBDAV1D; do
     want_v=1; [ "$c" = "GPL" ] && want_v=0
     grep -q "^#define CONFIG_$c $want_v\$" config.h || fail "FFmpeg for Windows: CONFIG_$c is not $want_v"
   done
@@ -189,12 +224,15 @@ if want ffmpeg; then
 fi
 
 group "build-info.json"
-python3 - "$OUT/build-info.json" <<PY
+# Hodnoty jdou do Pythonu přes prostředí, ne do textu skriptu (2.16.0-dev.29, AUD-6.4a)
+BI_SUITE="$SUITE" BI_HOST="$HOST" BI_HB="$HB_VERSION" BI_FF="$FFMPEG_VERSION" BI_MKV="$MKVTOOLNIX_VERSION" BI_SZ="$SEVENZIP_VERSION" \
+python3 - "$OUT/build-info.json" "$WORK/ffmpeg-deps.txt" <<'PY'
 import json, os, subprocess, sys
+env = os.environ
 # knihovny přeložené do ffmpeg.exe / ffprobe.exe (název, sha256, adresa) – sources.py je přidá do archivu zdrojů
 deps = []
-if os.path.isfile("$WORK/ffmpeg-deps.txt"):
-    for ln in open("$WORK/ffmpeg-deps.txt", encoding="utf-8"):
+if os.path.isfile(sys.argv[2]):
+    for ln in open(sys.argv[2], encoding="utf-8"):
         name, sha, url = ln.rstrip("\n").split("\t")
         deps.append({"name": name, "sha256": sha, "url": url})
 def first_line(cmd):
@@ -205,9 +243,9 @@ def first_line(cmd):
 info = {
     "platform": "windows",
     "arch": "x64",
-    "debian": "$SUITE",
-    "versions": {"handbrake": "$HB_VERSION", "ffmpeg": "$FFMPEG_VERSION", "mkvtoolnix": "$MKVTOOLNIX_VERSION", "7zip": "$SEVENZIP_VERSION"},
-    "compiler": first_line(["$HOST-gcc", "--version"]),
+    "debian": env["BI_SUITE"],
+    "versions": {"handbrake": env["BI_HB"], "ffmpeg": env["BI_FF"], "mkvtoolnix": env["BI_MKV"], "7zip": env["BI_SZ"]},
+    "compiler": first_line([env["BI_HOST"] + "-gcc", "--version"]),
     "repackaged": ["HandBrakeCLI.exe", "mkvmerge.exe", "mkvpropedit.exe", "7z.exe", "7z.dll"],
     "ffmpeg_deps": deps,
 }

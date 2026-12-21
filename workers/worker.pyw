@@ -8,19 +8,23 @@
 # 3. Dynamic 32-bit RGBA Win32 System Tray & Window Status Icon (`render_tray_status_icon`):
 #    - Replaces generic Python icon with live color-coded status badge (Green + active job count,
 #      Amber + Pause/Disk warning, Sky Blue + Checkmark when idle, Red + '!' when offline).
-# 4. Compact Auto-Hiding Settings Drawer (60s Inactivity Timer) & Permanent Worker Name Badge:
-#    - Displays `[Worker_Name]` permanently as a non-editable badge in the top bar.
-#    - Hides URL/folder paths and tray checkboxes by default on startup; clicking `Options`
-#      opens the drawer and automatically collapses it after 60 seconds of inactivity.
+# 4. Window in the style of the Manager web (`WorkerWindow` + `UiKit`): tabs Jobs / Settings / Log, permanent worker
+#    name badge, connection state, at most 3 banners, load of the computer at the bottom.
+#    - Every colour comes from `WIN_THEMES` through `TH` (a colour theme of the Manager = one more palette here);
+#      no colour is written anywhere else in the window code.
+#    - Every size goes through `UiKit.px()` / `UiKit.font()` – the window must stay readable at 100-200 % scaling.
+#    - The connection (address, name, folders) is saved with a button, every other option right away.
 # 5. Direct Live Job Pause Button (`⏸/▶`) in GUI & System Tray + Automatic Temp Disk Guard:
 #    - Freezes `HandBrakeCLI.exe` (`NtSuspendProcess`) directly from the Worker GUI, Manager UI,
 #      or when `HB_Temp` drops below 3.5 GB, preventing `code 4` crashes at the end of 4K encodes.
 # 6. Strict Multi-Thread ECO Affinity Enforcement + Laptop Wake-Lock & Instant Standby Reconnect
 #    (`WM_POWERBROADCAST` + `PowerSetRequest` Display/System/AwayMode/Execution).
-# 7. Dual-Row Live CPU & RAM Mini-Graph Bars + Explicit Phase Tags (`[STAGING]`, `[ENCODING]`,
-#    `[PAUSED]`, `[SAVING]`) in the job table.
+# 7. One card per job: output name, source and title, state and step (`WIN_JOB_PHASES`), encoder, speed and
+#    remaining time; bars of CPU / RAM / graphics split into the whole computer (grey) and HB jobs (blue).
 # 8. Real-Time Non-Blocking Pre-Mux Progress + Exact `.MPLS` Playlist Enforcement +
 #    Output Stream Contract Audit Gate (`wc.verify_output_stream_contract`) + Tail Error Reporting.
+# 9. Sign-off to the Manager (`report_leaving`) when the worker quits or Windows shuts down, signs out or goes to sleep:
+#    the jobs return to the queue right away and no attempt is counted.
 # ==============================================================================
 
 import os
@@ -40,8 +44,12 @@ import shutil
 import traceback
 import importlib
 import importlib.util
+import _tkinter
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+import tkinter.font as tkfont
+from tkinter import messagebox, filedialog
+import collections
+import itertools
 import copy
 import ctypes
 from ctypes import wintypes
@@ -1168,6 +1176,7 @@ def _ensure_first_run_python_and_packages():
         except Exception:
             pass
 
+        pkgs_ready = [not bool(missing)]
         outer = tk.Frame(wiz, bg="#1e293b", padx=1, pady=1)
         outer.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
         card = tk.Frame(outer, bg="#111827", padx=16, pady=12)
@@ -1590,7 +1599,6 @@ def _ensure_first_run_python_and_packages():
             _refresh_i18n()
 
         # 6. Save & Launch button
-        pkgs_ready = [not bool(missing)]
 
         def _on_save_and_start():
             if not pkgs_ready[0]:
@@ -1668,7 +1676,7 @@ def _ensure_first_run_python_and_packages():
             cfg_data["desktop_shortcut"] = bool(desk_var.get())
             cfg_data["start_menu_shortcut"] = bool(smenu_var.get())
             cfg_data["tray_minimize"] = bool(tray_var.get())
-            cfg_data["start_in_tray"] = False
+            cfg_data["start_in_tray"] = bool(tray_var.get())      # do 2.16.0-dev.18 se volba z průvodce ztratila
             cfg_data["sleep_prevention_mode"] = sleep_var.get() if sleep_var.get() in ("encoding", "always", "off") else "encoding"
             cfg_data["wake_check"] = bool(wake_var.get())
             cfg_data["desktop_shortcut_created"] = True
@@ -1924,6 +1932,18 @@ def acquire_worker_single_instance_mutex():
     except Exception:
         pass
     return None, False
+
+
+def release_worker_single_instance_mutex():
+    h = globals().get("_SINGLE_INSTANCE_MUTEX")
+    globals()["_SINGLE_INSTANCE_MUTEX"] = None
+    if h:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle(h)
+        except Exception:
+            pass
 
 
 def _running_worker_app_dir(own_app_dir: str) -> str:
@@ -2378,6 +2398,20 @@ if OTA_START_STATE == "updated":
 elif OTA_START_STATE == "stale":
     wc.clear_ota_attempt(APP_ROOT_PATH)
 
+# AUD-2.4 (2.16.0-dev.17): kořenový VERSION (Start_Worker.bat, odinstalace) = verze, která opravdu běží. Do 2.16.0-dev.16
+# ho synchronizace souborů balíčku přepisovala na verzi Manageru i bez aktualizace programu (např. během dlouhého převodu).
+if not SELFTEST and os.path.basename(APP_ROOT_PATH).lower() == "app":
+    try:
+        _root_ver_p = os.path.join(os.path.dirname(APP_ROOT_PATH), "VERSION")
+        _root_ver = ""
+        if os.path.isfile(_root_ver_p):
+            with open(_root_ver_p, encoding="utf-8", errors="replace") as _rvf:
+                _root_ver = _rvf.read().strip()
+        if _root_ver != CURRENT_VERSION and os.path.isfile(os.path.join(APP_ROOT_PATH, "VERSION")):
+            shutil.copyfile(os.path.join(APP_ROOT_PATH, "VERSION"), _root_ver_p)
+    except Exception:
+        pass
+
 # Složka Temp: důkladně se uklízí jen složka se značkou HB; vlastní Temp s cizími soubory → podsložka HB_Temp
 try:
     if not SELFTEST:
@@ -2389,18 +2423,115 @@ except Exception:
 
 
 def apply_windows_dark_titlebar(tk_win):
+    """Tmavý titulkový pruh Windows 11 v barvě hlavičky okna (bere ji z palety okna)."""
+    def _bgr(c):
+        return int(c[5:7] + c[3:5] + c[1:3], 16)
     try:
         tk_win.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(tk_win.winfo_id()) or tk_win.winfo_id()
         dark_v = ctypes.c_int(1)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_v), ctypes.sizeof(dark_v))
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark_v), ctypes.sizeof(dark_v))
-        cap_col = ctypes.c_int(0x00160D09)
+        cap_col = ctypes.c_int(_bgr(TH.head))
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap_col), ctypes.sizeof(cap_col))
-        txt_col = ctypes.c_int(0x00F9F5F1)
+        txt_col = ctypes.c_int(_bgr(TH.text))
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(txt_col), ctypes.sizeof(txt_col))
     except Exception:
         pass
+
+
+def _top_hwnd(tk_win):
+    return ctypes.windll.user32.GetParent(tk_win.winfo_id()) or tk_win.winfo_id()
+
+
+def window_cloak(tk_win, on: bool) -> bool:
+    """Skryje okno jen na obrazovce (DWM „cloak“, Windows 8+): pro Windows je dál otevřené a kreslí se, jen ho nikdo nevidí."""
+    try:
+        v = ctypes.c_int(1 if on else 0)
+        return ctypes.windll.dwmapi.DwmSetWindowAttribute(_top_hwnd(tk_win), 13, ctypes.byref(v), ctypes.sizeof(v)) == 0
+    except Exception:
+        return False
+
+
+def window_in_front(tk_win) -> bool:
+    try:
+        return ctypes.windll.user32.GetForegroundWindow() == _top_hwnd(tk_win)
+    except Exception:
+        return False
+
+
+def own_process_counters():
+    """(výpadky stránek, paměť procesu v RAM v bajtech, čas procesoru v s) tohoto procesu, mimo Windows nebo při chybě None.
+    Rozbor pomalého otevření okna (2.16.0-dev.29): po hodině v liště u hodin se okno občas kreslí 3–4 s. Kolik stránek
+    paměti se při tom muselo načíst zpátky a kolik procesoru kreslení opravdu stálo, řekne, jestli čekalo na disk."""
+    if os.name != "nt":
+        return None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)          # vlastní kopie – argtypes nesdílet s telemetrií
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(FILETIME)] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        hp = k32.GetCurrentProcess()
+        pmc = PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+        fts = [FILETIME() for _ in range(4)]
+        if not psapi.GetProcessMemoryInfo(hp, ctypes.byref(pmc), pmc.cb):
+            return None
+        if not k32.GetProcessTimes(hp, *(ctypes.byref(x) for x in fts)):
+            return None
+        return int(pmc.PageFaultCount), int(pmc.WorkingSetSize), (ft_to_int(fts[2]) + ft_to_int(fts[3])) / 1e7
+    except Exception:
+        return None
+
+
+def window_paint_now(tk_win):
+    """Dokreslí celé okno hned, ne až v hlavní smyčce: kreslicí zprávy všem prvkům a odložené kreslení Tk. Časovače a data
+    z jiných vláken počkají, takže se uprostřed nic dalšího nespustí. Nejdéle vteřinu – zbytek dokreslí hlavní smyčka."""
+    flags, end = _tkinter.WINDOW_EVENTS | _tkinter.DONT_WAIT, time.monotonic() + 1.0
+    while True:                                          # vykreslení může změnit rozměry a ty zase vykreslení (Nastavení 6×)
+        try:
+            ctypes.windll.user32.RedrawWindow(_top_hwnd(tk_win), None, None, 0x0180)      # RDW_UPDATENOW | RDW_ALLCHILDREN
+        except Exception:
+            pass
+        n = 0
+        while time.monotonic() < end and tk_win.tk.dooneevent(flags):
+            n += 1
+        tk_win.update_idletasks()
+        if not n or time.monotonic() > end:
+            break
+    try:
+        ctypes.windll.gdi32.GdiFlush()
+    except Exception:
+        pass
+
+
+class window_swap:
+    """with window_swap(rám): v rámu se postaví nový obsah, ale na obrazovce do konce zůstane starý (WM_SETREDRAW). Jinak byla
+    po kliknutí na záložku chvíli vidět prázdná plocha a pak prvky, které se teprve rovnaly na své místo (2.16.0-dev.22)."""
+
+    def __init__(self, frame):
+        self.frame, self.hwnd = frame, 0
+
+    def __enter__(self):
+        if self.frame.winfo_viewable():
+            self.hwnd = self.frame.winfo_id()
+            ctypes.windll.user32.SendMessageW(self.hwnd, 0x000B, 0, 0)                # WM_SETREDRAW vypnout
+        return self
+
+    def __exit__(self, *exc):
+        if not self.hwnd:
+            return False
+        try:
+            if exc[0] is None:
+                self.frame.update_idletasks()                                         # všechno na konečné místo, ještě neviditelně
+        finally:
+            ctypes.windll.user32.SendMessageW(self.hwnd, 0x000B, 1, 0)
+            ctypes.windll.user32.RedrawWindow(self.hwnd, None, None, 0x0085)          # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
+        window_paint_now(self.frame.winfo_toplevel())
+        return False
 
 
 class FILETIME(ctypes.Structure):
@@ -2729,7 +2860,11 @@ def apply_process_power_and_affinity(pid, mode_or_eco=False, hybrid_info=None, c
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_COMMAND = 0x0111
+WM_QUERYENDSESSION = 0x0011              # Windows se ptají, jestli se můžou vypnout / odhlásit uživatele
+WM_ENDSESSION = 0x0016                   # … a opravdu končí (wParam ≠ 0)
+ENDSESSION_LOGOFF = 0x80000000
 WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
 WM_LBUTTONUP = 0x0202
@@ -2803,6 +2938,16 @@ class Win32TrayIcon:
         elif msg == WM_POWERBROADCAST:
             if wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
                 self.app.run_in_main_thread(self.app.on_system_wake_up)
+            elif wparam == PBT_APMSUSPEND:
+                # rovnou v tomhle vlákně: Windows počkají na návrat jen asi 2 vteřiny (2.16.0-dev.19)
+                self.app.on_system_suspend()
+            return 0
+        elif msg == WM_QUERYENDSESSION:
+            self.app.on_windows_session_query()
+            return 1
+        elif msg == WM_ENDSESSION:
+            # Windows čekají, dokud se tahle funkce nevrátí – Manager se to dozví ještě před ukončením workeru
+            self.app.on_windows_session_end(bool(wparam), bool(int(lparam or 0) & ENDSESSION_LOGOFF))
             return 0
         elif msg == WM_COMMAND:
             cid = wparam & 0xFFFF
@@ -2877,6 +3022,7 @@ class Win32TrayIcon:
         u32.RegisterClassW(ctypes.byref(wc_cls))
 
         self.hwnd = u32.CreateWindowExW(0, cn, "HBClusterWorkerTray", 0, 0, 0, 0, 0, None, None, hi, None)
+        self._register_session_events()
         bgra_init, _ = render_tray_status_icon("#0b1626", "#22d3ee", "HBW", 32)
         hico = self._create_win32_hicon(bgra_init, 32)
         if not hico:
@@ -2898,6 +3044,21 @@ class Win32TrayIcon:
         while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             u32.TranslateMessage(ctypes.byref(msg))
             u32.DispatchMessageW(ctypes.byref(msg))
+
+    def _register_session_events(self):
+        """Vypínání a uspání počítače (2.16.0-dev.19): při vypínání dostane slovo nejdřív worker a teprve po něm převody
+        (jinak by Windows ukončily HandBrake dřív, než se to worker dozví), uspání hlásit i na počítačích s Modern Standby."""
+        try:
+            ctypes.windll.kernel32.SetProcessShutdownParameters(0x300, 0)
+        except Exception:
+            pass
+        try:
+            fn = ctypes.windll.user32.RegisterSuspendResumeNotification
+            fn.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            fn.restype = ctypes.c_void_p
+            self._power_reg = fn(self.hwnd, 0)           # 0 = zprávy do okna
+        except Exception:
+            pass
 
     def update_status_visual(self, bg_hex: str, border_hex: str, symbol_str: str, tooltip_text: str):
         sig = (bg_hex, border_hex, symbol_str)
@@ -3197,25 +3358,26 @@ def _kofi_vector_strokes(is_evening: bool):
     ]
 
 
-def _render_kofi_photo_pil(is_evening: bool, color_hex: str):
-    """Draw 4x supersampled vector icon (96x96 RGBA, width=8) and downsample via LANCZOS to 24x24."""
+def _render_kofi_photo_pil(is_evening: bool, color_hex: str, size: int = 24):
+    """Draw the vector icon 4x larger (stroke 8 of 96) and downsample via LANCZOS to size x size pixels."""
     hx = color_hex.lstrip("#")
     rgba = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16), 255)
-    canvas_hi = Image.new("RGBA", (96, 96), (0, 0, 0, 0))
+    k = size / 6.0                            # 24x24 grid -> 4 * size pixels
+    canvas_hi = Image.new("RGBA", (size * 4, size * 4), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas_hi)
     for pts_24, stroke_w in _kofi_vector_strokes(is_evening):
-        pts_hi = [(p[0] * 4.0, p[1] * 4.0) for p in pts_24]
+        stroke_w = max(1, int(round(stroke_w * k / 4.0)))
+        pts_hi = [(p[0] * k, p[1] * k) for p in pts_24]
         draw.line(pts_hi, fill=rgba, width=stroke_w, joint="curve")
         r = (stroke_w - 1.0) / 2.0
         for end_pt in (pts_hi[0], pts_hi[-1]):
             draw.ellipse((end_pt[0] - r, end_pt[1] - r, end_pt[0] + r, end_pt[1] + r), fill=rgba)
     resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
-    icon_24 = canvas_hi.resize((24, 24), resample)
-    return ImageTk.PhotoImage(icon_24)
+    return ImageTk.PhotoImage(canvas_hi.resize((size, size), resample))
 
 
-def _render_kofi_photo_fallback(is_evening: bool, color_hex: str):
-    """Pure-Python 4x supersampled capsule rasterizer fallback when Pillow is not installed."""
+def _render_kofi_photo_fallback(is_evening: bool, color_hex: str, size: int = 24):
+    """Pure-Python 4x supersampled capsule rasterizer fallback when Pillow is not installed (always 24x24)."""
     hx = color_hex.lstrip("#")
     cr, cg, cb = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
     segments = []
@@ -3260,9 +3422,1983 @@ def _render_kofi_photo_fallback(is_evening: bool, color_hex: str):
     return tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
 
 
+# ==============================================================================
+# OKNO WORKERU (2.16.0-dev.19): barvy, ikony a stavební prvky ve stylu webu
+# ==============================================================================
+# Všechny barvy okna jsou JEN tady (WIN_THEMES). Až půjde v Manageru vybrat barevné téma, přibude tu jeho sloupec a okno se
+# překreslí přes TH.use(název) + WorkerWindow.rebuild() – v kódu okna se žádná barva nepíše (hlídá test t59).
+# Hodnoty = styl webu (.hb-* v index.html); poloprůhledné barvy webu jsou tu složené na pozadí karty, Tk průhlednost neumí.
+WIN_THEMES = {
+    "dark": {
+        "head": "#040814", "head_line": "#141d2e",                                   # hlavička a patička okna
+        "bg": "#090d16", "card": "#0f172a", "line": "#1e293b", "row_line": "#172033",
+        "field": "#1e293b", "field_line": "#475569",
+        "strong": "#ffffff", "text": "#f1f5f9", "label": "#e2e8f0", "text2": "#cbd5e1", "muted": "#94a3b8", "dim": "#64748b",
+        "accent": "#38bdf8", "accent_t": "#7dd3fc", "accent_fill": "#0284c7", "select": "#0369a1",
+        "ok": "#34d399", "ok_t": "#6ee7b7", "warn": "#fbbf24", "warn_t": "#fcd34d", "err": "#fb7185", "err_t": "#fda4af",
+        "tab_off": "#a3b1c6", "tab_on": "#06283f", "tab_on_line": "#0369a1",
+        "side_on": "#0b2a40", "side_on_line": "#0369a1", "side_on_t": "#e0f2fe",
+        "seg_line": "#334155", "seg_hot": "#1e293b", "seg_off": "#94a3b8",
+        "sw_off": "#334155", "sw_on": "#0284c7", "sw_intake": "#059669", "knob": "#ffffff",
+        "core_on": "#0369a1", "core_on_line": "#38bdf8", "ecore_on": "#047857", "ecore_on_line": "#34d399",
+        "core_off": "#0b1220", "core_off_line": "#334155",
+        "log_bg": "#05080f", "log_info": "#7dd3fc",
+        "track": "#1e293b", "load_track": "#1b2537", "load_hb": "#0ea5e9", "load_sys": "#a3afc2",
+        "shade": "#05080f", "dialog_line": "#334155", "tip_bg": "#0b1220", "tip_line": "#334155", "thumb": "#334155",
+        "menu_bg": "#1e293b", "menu_t": "#f8fafc", "menu_on": "#0284c7", "menu_on_t": "#ffffff",
+        "kofi": "#94a3b8", "kofi_hot": "#fbbf24",
+        # tlačítko: (výplň, okraj, písmo, výplň pod myší, okraj pod myší, písmo pod myší)
+        "btn": {
+            "pri": ("#0284c7", "#0ea5e9", "#ffffff", "#0ea5e9", "#38bdf8", "#ffffff"),
+            "sec": ("#1e293b", "#475569", "#e2e8f0", "#334155", "#64748b", "#ffffff"),
+            "warn": ("#b45309", "#f59e0b", "#ffffff", "#d97706", "#fbbf24", "#ffffff"),
+            "danger": ("#31162a", "#9f1239", "#fda4af", "#be123c", "#f43f5e", "#ffffff"),
+            "mute": (None, None, "#94a3b8", "#1e293b", "#1e293b", "#f1f5f9"),
+            "armed": ("#e11d48", "#fb7185", "#ffffff", "#f43f5e", "#fda4af", "#ffffff"),
+            "violet": ("#1a1538", "#4c3a8f", "#ddd6fe", "#2b2160", "#7c3aed", "#ffffff"),     # Pozastavit převody
+            "amber": ("#3e271d", "#b45309", "#fcd34d", "#5a3413", "#f59e0b", "#fde68a"),      # Pokračovat v převodech
+        },
+        # štítek: (výplň, okraj, písmo)
+        "chip": {
+            "sky": ("#0b2237", "#0369a1", "#7dd3fc"), "emerald": ("#0b3031", "#047857", "#6ee7b7"),
+            "amber": ("#3e271d", "#b45309", "#fcd34d"), "rose": ("#3a152f", "#be123c", "#fda4af"),
+            "slate": ("#0f172a", "#475569", "#cbd5e1"), "indigo": ("#222158", "#4f46e5", "#c7d2fe"),
+            "tag": ("#0b1220", "#334155", "#cbd5e1"), "hw": ("#0f172a", "#94a3b8", "#f1f5f9"),
+            "run": ("#047857", "#047857", "#ffffff"), "stop": ("#b45309", "#b45309", "#ffffff"),
+            "copy": ("#0e7490", "#0e7490", "#ffffff"), "premux": ("#0f766e", "#0f766e", "#ffffff"),
+            "prep": ("#334155", "#334155", "#ffffff"),
+        },
+        # karta převodu podle stavu: (levý okraj, pruh, procenta)
+        "job": {
+            "run": ("#10b981", "#10b981", "#34d399"), "step": ("#10b981", "#0ea5e9", "#7dd3fc"),
+            "stop": ("#f59e0b", "#d97706", "#fbbf24"), "copy": ("#06b6d4", "#06b6d4", "#67e8f9"),
+            "premux": ("#14b8a6", "#14b8a6", "#5eead4"), "prep": ("#64748b", "#64748b", "#cbd5e1"),
+        },
+        # pruh se stavem: (výplň, okraj, čára vlevo a ikona, písmo, výplň postupu, dráha postupu)
+        "banner": {
+            "violet": ("#1f1b44", "#4c1d95", "#8b5cf6", "#ddd6fe", "#8b5cf6", "#1e1b3a"),
+            "sky": ("#0c2438", "#075985", "#0ea5e9", "#bae6fd", "#0ea5e9", "#10304a"),
+            "amber": ("#2c2018", "#92400e", "#f59e0b", "#fde68a", "#f59e0b", "#3b2a1a"),
+            "rose": ("#2c1526", "#9f1239", "#f43f5e", "#fecdd3", "#f43f5e", "#3b1c2f"),
+        },
+    },
+}
+
+
+class _WinTheme:
+    """Barvy právě použitého tématu jako vlastnosti (TH.card, TH.btn["pri"] …)."""
+
+    def __init__(self):
+        self.name = ""
+        self.use("dark")
+
+    def use(self, name: str) -> bool:
+        """Přepne téma; True = je jiné než dosud (okno je potřeba překreslit)."""
+        name = name if name in WIN_THEMES else "dark"
+        changed = name != self.name
+        self.name = name
+        self.__dict__.update(WIN_THEMES[name])
+        return changed
+
+
+TH = _WinTheme()
+
+# Ikony = SVG_ICONS z app.js (Heroicons a Tabler Icons, MIT), jen ty, které okno používá
+WIN_ICONS = {
+    'pause': ("M6 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12", "M14 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12",),
+    'play': ("M7 4v16l13 -8l-13 -8",),
+    'intake-on': ("M11.5 12h3", "M3 21h18", "M5 21v-16a2 2 0 0 1 2 -2h6m4 10.5v7.5", "M21 7h-7m3 -3l-3 3l3 3",),
+    'intake-off': ("M12.5 12h3", "M3 21h18", "M6 21v-16a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v16",),
+    'bolt': ("M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z",),
+    'cog': ("M10.343 3.94c.09-.542.56-.94 1.11-.94h1.093c.55 0 1.02.398 1.11.94l.149.894c.07.424.384.764.78.93.398.164.855.142 1.205-.108l.737-.527a1.125 1.125 0 011.45.12l.773.774c.39.389.44 1.002.12 1.45l-.527.737c-.25.35-.272.806-.107 1.204.165.397.505.71.93.78l.893.15c.543.09.94.56.94 1.109v1.094c0 .55-.397 1.02-.94 1.11l-.893.149c-.425.07-.765.383-.93.78-.165.398-.143.854.107 1.204l.527.738c.32.447.269 1.06-.12 1.45l-.774.773a1.125 1.125 0 01-1.449.12l-.738-.527c-.35-.25-.806-.272-1.203-.107-.397.165-.71.505-.781.929l-.149.894c-.09.542-.56.94-1.11.94h-1.094c-.55 0-1.019-.398-1.11-.94l-.148-.894c-.071-.424-.384-.764-.781-.93-.398-.164-.854-.142-1.204.108l-.738.527c-.447.32-1.06.269-1.45-.12l-.773-.774a1.125 1.125 0 01-.12-1.45l.527-.737c.25-.35.273-.806.108-1.204-.165-.397-.505-.71-.93-.78l-.894-.15c-.542-.09-.94-.56-.94-1.109v-1.094c0 .55.398-1.02.94-1.11l.894-.149c.424-.07.765-.383.93-.78.165-.398.143-.854-.107-1.204l-.527-.738a1.125 1.125 0 01.12-1.45l.773-.773a1.125 1.125 0 011.45-.12l.737.527c.35.25.807.272 1.204.107.397-.165.71-.505.78-.929l.15-.894z", "M15 12a3 3 0 11-6 0 3 3 0 016 0z",),
+    'stop-sign': ("M7.86 2.0L16.14 2.0L22.0 7.86L22.0 16.14L16.14 22.0L7.86 22.0L2.0 16.14L2.0 7.86L7.86 2.0Z", "M9.5 9.5l5 5m0-5l-5 5",),
+    'search': ("M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z",),
+    'save': ("M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0111.186 0z",),
+    'x': ("M6 18L18 6M6 6l12 12",),
+    'check': ("M4.5 12.75l6 6 9-13.5",),
+    'alert': ("M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z",),
+    'info': ("M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z",),
+    'clock': ("M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z",),
+    'folder': ("M2.25 12.75V12A2.25 2.25 0 014.5 9.75h15A2.25 2.25 0 0121.75 12v.75m-8.69-6.44l-2.12-2.12a1.5 1.5 0 00-1.061-.44H4.5A2.25 2.25 0 002.25 6v12a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9a2.25 2.25 0 00-2.25-2.25h-5.379a1.5 1.5 0 01-1.06-.44z",),
+    'server': ("M4.0 3.0h16.0a2.0 2.0 0 0 1 2.0 2.0v4.0a2.0 2.0 0 0 1 -2.0 2.0h-16.0a2.0 2.0 0 0 1 -2.0 -2.0v-4.0a2.0 2.0 0 0 1 2.0 -2.0z", "M4.0 13.0h16.0a2.0 2.0 0 0 1 2.0 2.0v4.0a2.0 2.0 0 0 1 -2.0 2.0h-16.0a2.0 2.0 0 0 1 -2.0 -2.0v-4.0a2.0 2.0 0 0 1 2.0 -2.0z", "M6 7L6.01 7", "M6 17L6.01 17",),
+    'terminal': ("M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0021 18V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v12a2.25 2.25 0 002.25 2.25z",),
+    'film': ("M3.375 19.5h17.25m-17.25 0a1.125 1.125 0 01-1.125-1.125M3.375 19.5h1.5C5.496 19.5 6 18.996 6 18.375m-3.75 0V5.625m0 12.75v-1.5c0-.621.504-1.125 1.125-1.125m18.375 2.625V5.625m0 12.75c0 .621-.504 1.125-1.125 1.125m1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125m0 3.75h-1.5A1.125 1.125 0 0118 18.375M20.625 4.5H3.375m17.25 0c.621 0 1.125.504 1.125 1.125M20.625 4.5h-1.5C18.504 4.5 18 5.004 18 5.625m3.75 0v1.5c0 .621-.504 1.125-1.125 1.125M3.375 4.5c-.621 0-1.125.504-1.125 1.125M3.375 4.5h1.5C5.496 4.5 6 5.004 6 5.625m-3.75 0v1.5c0 .621.504 1.125 1.125 1.125m0 0h1.5m-1.5 0c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125m1.5-3.75C5.496 8.25 6 7.746 6 7.125v-1.5M4.875 8.25C5.496 8.25 6 8.754 6 9.375v1.5m0-5.25v5.25m0-5.25C6 5.004 6.504 4.5 7.125 4.5h9.75c.621 0 1.125.504 1.125 1.125m1.125 2.625h1.5m-1.5 0A1.125 1.125 0 0118 7.125v-1.5m1.125 2.625c-.621 0-1.125.504-1.125 1.125v1.5m2.625-2.625c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125M18 5.625v5.25M7.125 12h9.75m-9.75 0A1.125 1.125 0 016 10.875M7.125 12C6.504 12 6 12.504 6 13.125m0-2.25C6 11.496 5.496 12 4.875 12M18 10.875c0 .621-.504 1.125-1.125 1.125M18 10.875c0 .621.504 1.125 1.125 1.125m-2.25 0c.621 0 1.125.504 1.125 1.125m-12 5.25v-5.25m0 5.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125m-12 0v-1.5c0-.621-.504-1.125-1.125-1.125M18 18.375v-5.25m0 5.25v-1.5c0-.621.504-1.125 1.125-1.125M18 13.125v1.5c0 .621.504 1.125 1.125 1.125M18 13.125c0-.621.504-1.125 1.125-1.125M6 13.125v1.5c0 .621-.504 1.125-1.125 1.125M6 13.125C6 12.504 5.496 12 4.875 12m-1.5 0h1.5m-1.5 0c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125M19.125 12h1.5m0 0c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125m-17.25 0h1.5m14.25 0h1.5",),
+    'refresh': ("M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99",),
+    'arrow-up-circle': ("M15 11.25l-3-3m0 0l-3 3m3-3v7.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z",),
+    'copy': ("M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75",),
+    'trash': ("M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0",),
+    'moon': ("M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z",),
+    'desktop': ("M9 17.25v1.007a3 3 0 01-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0115 18.257V17.25m6-12V15a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 15V5.25m18 0A2.25 2.25 0 0018.75 3H5.25A2.25 2.25 0 003 5.25m18 0V12a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 12V5.25",),
+    'chevron-down': ("M19.5 8.25l-7.5 7.5-7.5-7.5",),
+    'cpu': ("M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25zm.75-12h9v9h-9v-9z",),
+    'gpu': ("M3 5.25v14.25M3 7.5h16.5a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H3m4.5 0v2.25h9V16.5m-6-2.25a2.25 2.25 0 100-4.5 2.25 2.25 0 000 4.5zm5.25-3.75v3m2.25-3v3",),
+    'disk-hold': ("M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0", "M4 6v6a8 3 0 0 0 16 0v-6", "M4 12v6a8 3 0 0 0 16 0v-6",),
+    'relay': ("M21 17l-18 0", "M6 10l-3 -3l3 -3", "M3 7l18 0", "M18 20l3 -3l-3 -3",),
+    'shield': ("M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z",),
+    'download': ("M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3",),
+    'wrench': ("M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z",),
+}
+
+
+_SVG_NUM = re.compile(r"[+-]?(?:\d+\.\d+|\d+\.|\.\d+|\d+)(?:[eE][+-]?\d+)?")
+
+
+def _svg_arc(x1, y1, rx, ry, phi, large, sweep, x2, y2, n=18):
+    """Oblouk SVG (koncové body) → body lomené čáry."""
+    if rx == 0 or ry == 0 or (x1 == x2 and y1 == y2):
+        return [(x2, y2)]
+    ph = math.radians(phi)
+    c, s = math.cos(ph), math.sin(ph)
+    dx, dy = (x1 - x2) / 2.0, (y1 - y2) / 2.0
+    xp, yp = c * dx + s * dy, -s * dx + c * dy
+    rx, ry = abs(rx), abs(ry)
+    lam = xp * xp / (rx * rx) + yp * yp / (ry * ry)
+    if lam > 1:
+        rx, ry = rx * math.sqrt(lam), ry * math.sqrt(lam)
+    num = rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp
+    den = rx * rx * yp * yp + ry * ry * xp * xp
+    k = math.sqrt(max(0.0, num / den)) if den else 0.0
+    if bool(large) == bool(sweep):
+        k = -k
+    cxp, cyp = k * rx * yp / ry, -k * ry * xp / rx
+    cx, cy = c * cxp - s * cyp + (x1 + x2) / 2.0, s * cxp + c * cyp + (y1 + y2) / 2.0
+    a1 = math.atan2((yp - cyp) / ry, (xp - cxp) / rx)
+    d = math.atan2((-yp - cyp) / ry, (-xp - cxp) / rx) - a1
+    if sweep and d < 0:
+        d += 2 * math.pi
+    elif not sweep and d > 0:
+        d -= 2 * math.pi
+    out = []
+    for i in range(1, n + 1):
+        a = a1 + d * i / n
+        ex, ey = rx * math.cos(a), ry * math.sin(a)
+        out.append((c * ex - s * ey + cx, s * ex + c * ey + cy))
+    return out
+
+
+def _svg_split_arc_flags(d: str) -> str:
+    """Příznaky oblouku bývají bez mezer („0 011.5 0“) – oddělit je, ať se dají číst jako čísla."""
+    res, pos = [], 0
+    for m in re.finditer(r"[Aa]([^A-Za-z]*)", d):
+        res.append(d[pos:m.start()])
+        body, vals, j = m.group(1), [], 0
+        while j < len(body):
+            if body[j] in " ,\t\n":
+                j += 1
+                continue
+            if len(vals) % 7 in (3, 4):
+                vals.append(body[j])
+                j += 1
+                continue
+            k = _SVG_NUM.match(body, j)
+            if not k:
+                break
+            vals.append(k.group(0))
+            j = k.end()
+        res.append(m.group(0)[0] + " ".join(vals) + " ")
+        pos = m.end()
+    res.append(d[pos:])
+    return "".join(res)
+
+
+def _svg_path_lines(d: str):
+    """Cesta SVG → seznam (body, uzavřená). Stačí příkazy, které mají ikony webu."""
+    toks = re.findall(r"[MmLlHhVvCcSsAaZz]|" + _SVG_NUM.pattern, _svg_split_arc_flags(d))
+    i, cmd, x, y, sx, sy, px, py = 0, "", 0.0, 0.0, 0.0, 0.0, None, None
+    out, cur = [], []
+
+    def num():
+        nonlocal i
+        v = float(toks[i])
+        i += 1
+        return v
+
+    def pt(rel):
+        a, b = num(), num()
+        return (x + a, y + b) if rel else (a, b)
+    while i < len(toks):
+        if toks[i].isalpha():
+            cmd = toks[i]
+            i += 1
+            if cmd in "Zz":
+                if cur:
+                    out.append((cur, True))
+                x, y, cur, px, py = sx, sy, [], None, None
+                continue
+        rel, c = cmd.islower(), cmd.upper()
+        if c == "M":
+            x, y = pt(rel)
+            if cur:
+                out.append((cur, False))
+            cur, sx, sy, px, py = [(x, y)], x, y, None, None
+            cmd = "l" if rel else "L"
+            continue
+        if not cur:
+            cur = [(x, y)]
+        if c == "L":
+            x, y = pt(rel)
+            cur.append((x, y))
+        elif c == "H":
+            x = num() + (x if rel else 0.0)
+            cur.append((x, y))
+        elif c == "V":
+            y = num() + (y if rel else 0.0)
+            cur.append((x, y))
+        elif c in "CS":
+            if c == "C":
+                x1, y1 = pt(rel)
+            else:
+                x1, y1 = (2 * x - px, 2 * y - py) if px is not None else (x, y)
+            x2, y2 = pt(rel)
+            ex, ey = pt(rel)
+            for k in range(1, 13):
+                t = k / 12.0
+                u = 1 - t
+                cur.append((u ** 3 * x + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t ** 3 * ex,
+                            u ** 3 * y + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t ** 3 * ey))
+            x, y, px, py = ex, ey, x2, y2
+            continue
+        elif c == "A":
+            rx, ry, rot, la, sw = num(), num(), num(), num(), num()
+            ex, ey = pt(rel)
+            cur.extend(_svg_arc(x, y, rx, ry, rot, la, sw, ex, ey))
+            x, y = ex, ey
+        else:
+            break
+        px = py = None
+    if cur:
+        out.append((cur, False))
+    return out
+
+
+def ui_mix(a: str, b: str, k: float) -> str:
+    """Barva a smíchaná s b (k = podíl a)."""
+    pa, pb = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(round(x * k + y * (1 - k))) for x, y in zip(pa, pb))
+
+
+class UiKit:
+    """Zvětšení, písma a obrázky jednoho okna. Velikosti se zadávají v bodech při 100 % a násobí se zvětšením Windows,
+    i písmo – při 125–200 % se proto nic neořízne. Zaoblené a vyhlazené tvary Tk neumí, kreslí je Pillow (worker si ho
+    instaluje sám); bez něj zůstanou tvary hranaté a ikony prázdné, ovládání funguje stejně."""
+
+    def __init__(self, root, scale: float = 0.0, family: str = "Segoe UI", mono: str = "Consolas"):
+        self.root = root
+        if not scale:
+            try:
+                scale = float(root.winfo_fpixels("1i")) / 96.0
+            except Exception:
+                scale = 1.0
+        self.s = max(1.0, min(4.0, scale))
+        self.family, self.mono_f = family, mono
+        self._fonts, self._img = {}, {}
+        self._tip, self._tip_job, self._tip_w = None, None, None
+
+    def px(self, n) -> int:
+        return int(round(n * self.s))
+
+    def font(self, size: float = 12, weight: str = "normal", mono: bool = False):
+        key = (size, weight, mono)
+        f = self._fonts.get(key)
+        if f is None:
+            # záporná velikost = výška v bodech obrazovky, ne typografické body (zvětšení už je započítané)
+            f = self._fonts[key] = tkfont.Font(root=self.root, family=self.mono_f if mono else self.family,
+                                               size=-max(8, int(round(size * self.s))), weight=weight)
+        return f
+
+    @staticmethod
+    def fit(text: str, font, width: int) -> str:
+        """Zkrátí text, aby se vešel do šířky (s „…“)."""
+        text = str(text or "")
+        if width <= 0:
+            return ""
+        if font.measure(text) <= width:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(text[:mid].rstrip() + "…") <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo].rstrip() + "…"
+
+    # ---- obrázky (Tk obrázek zmizí, když na něj nikdo neodkazuje; mezipaměť žije s oknem, různých tvarů jsou stovky)
+    def _keep(self, key, make):
+        im = self._img.get(key)
+        if im is None:
+            im = self._img[key] = make()
+        return im
+
+    def icon(self, name: str, color: str, size: int = 16, stroke: float = 2.0):
+        """Ikona z WIN_ICONS v barvě color; bez Pillow None."""
+        paths = WIN_ICONS.get(name)
+        if not _HAS_PIL_TK or not paths:
+            return None
+        px = self.px(size)
+
+        def make():
+            q = 6
+            n = px * q
+            im = Image.new("L", (n, n), 0)
+            dr = ImageDraw.Draw(im)
+            k = n / 24.0
+            w = max(1.0, stroke * k)
+            r = w / 2.0
+            for d in paths:
+                for pts, closed in _svg_path_lines(d):
+                    pp = [(a * k, b * k) for a, b in pts]
+                    if closed:
+                        pp.append(pp[0])
+                    if len(pp) > 1:
+                        dr.line(pp, fill=255, width=int(round(w)), joint="curve")
+                    for a, b in pp:                       # zaoblené konce a spoje
+                        dr.ellipse((a - r, b - r, a + r, b + r), fill=255)
+            out = Image.new("RGBA", (px, px), color)
+            out.putalpha(im.resize((px, px), Image.LANCZOS))
+            return ImageTk.PhotoImage(out, master=self.root)
+        return self._keep(("i", name, color, px, stroke), make)
+
+    def box(self, w: int, h: int, r: int, fill, line=None, bg=None):
+        """Zaoblený obdélník w × h (skutečné body) na barvě bg. fill None = jen rámeček. Bez Pillow None."""
+        bg = bg or TH.bg
+        if not _HAS_PIL_TK or w <= 0 or h <= 0:
+            return None
+
+        def make():
+            q = 4
+            im = Image.new("RGB", (w * q, h * q), bg)
+            ImageDraw.Draw(im).rounded_rectangle((0, 0, w * q - 1, h * q - 1), radius=min(r * q, h * q // 2, w * q // 2),
+                                                 fill=fill or bg, outline=line, width=q if line else 0)
+            return ImageTk.PhotoImage(im.resize((w, h), Image.LANCZOS), master=self.root)
+        return self._keep(("b", w, h, r, fill, line, bg), make)
+
+    def corners(self, r: int, fill, line, bg):
+        """Čtyři rohy r × r (levý horní, pravý horní, pravý dolní, levý dolní) pro velké plochy."""
+        if not _HAS_PIL_TK:
+            return None
+
+        def make():
+            q, n = 4, 2 * r + 2
+            im = Image.new("RGB", (n * q, n * q), bg)
+            ImageDraw.Draw(im).rounded_rectangle((0, 0, n * q - 1, n * q - 1), radius=r * q, fill=fill, outline=line,
+                                                 width=q if line else 0)
+            im = im.resize((n, n), Image.LANCZOS)
+            return [ImageTk.PhotoImage(im.crop(b), master=self.root) for b in
+                    ((0, 0, r, r), (n - r, 0, n, r), (n - r, n - r, n, n), (0, n - r, r, n))]
+        return self._keep(("c", r, fill, line, bg), make)
+
+    def draw_box(self, cv, x0, y0, x1, y1, r, fill, line=None, bg=None, tags=(), bg_r=None):
+        """Zaoblená plocha na plátně z obdélníků a čtyř rohů – libovolná velikost bez velkých obrázků. bg_r = co je za
+        pravými rohy, když je to jiná barva než vlevo (pruh postupu přes delší pruh)."""
+        bg = bg or TH.bg
+        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        r = max(0, min(int(r), (x1 - x0) // 2, (y1 - y0) // 2))
+        ln = line or fill
+        c = self.corners(r, fill, line, bg) if r > 1 else None
+        if not c:
+            cv.create_rectangle(x0, y0, x1 - 1, y1 - 1, fill=fill, outline=ln, tags=tags)
+            return
+        if bg_r and bg_r != bg:
+            cr = self.corners(r, fill, line, bg_r)
+            c = [c[0], cr[1], cr[2], c[3]]
+        cv.create_rectangle(x0, y0 + r, x1 - 1, y1 - 1 - r, fill=fill, outline=ln, tags=tags)
+        cv.create_rectangle(x0 + r, y0, x1 - 1 - r, y1 - 1, fill=fill, outline=ln, tags=tags)
+        cv.create_rectangle(x0 + 1, y0 + r, x1 - 2, y1 - 1 - r, fill=fill, outline=fill, tags=tags)
+        cv.create_rectangle(x0 + r, y0 + 1, x1 - 1 - r, y1 - 2, fill=fill, outline=fill, tags=tags)
+        for im, x, y, an in zip(c, (x0, x1, x1, x0), (y0, y0, y1, y1), ("nw", "ne", "se", "sw")):
+            cv.create_image(x, y, image=im, anchor=an, tags=tags)
+
+    def accent_box(self, cv, x0, y0, x1, y1, r, fill, line, edge, bg=None, tags=()):
+        """Karta s barevným levým okrajem (stav převodu, pruh se stavem) – jako border-left ve webu."""
+        bg = bg or TH.bg
+        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+        self.draw_box(cv, x0, y0, x1, y1, r, fill, line, bg, tags)
+        h, e = y1 - y0, self.px(4)
+        w = int(r) + e + 2
+        if not _HAS_PIL_TK:
+            cv.create_rectangle(x0, y0, x0 + e, y1 - 1, fill=edge, outline=edge, tags=tags)
+            return
+
+        def make():
+            q = 4
+            im = Image.new("RGB", (w * 3 * q, h * q), bg)
+            dr = ImageDraw.Draw(im)
+            dr.rounded_rectangle((0, 0, w * 3 * q - 1, h * q - 1), radius=r * q, fill=edge)
+            dr.rounded_rectangle((e * q, 0, w * 3 * q - 1, h * q - 1), radius=max(1, r - e // 2) * q, fill=line or fill)
+            dr.rounded_rectangle((e * q, q, w * 3 * q - 1, h * q - 1 - q), radius=max(1, r - e // 2 - 1) * q, fill=fill)
+            return ImageTk.PhotoImage(im.resize((w * 3, h), Image.LANCZOS).crop((0, 0, w, h)), master=self.root)
+        cv.create_image(x0, y0, image=self._keep(("a", w, h, r, fill, line, edge, bg), make), anchor="nw", tags=tags)
+
+    def chip(self, cv, x, y, text, kind="slate", icon=None, h=20, mono=False, bg=None, tags=()):
+        """Štítek na plátně; y = střed. Vrátí jeho pravý okraj."""
+        bg = bg or TH.card
+        fill, line, fg = TH.chip[kind]
+        tag = kind == "tag"
+        f = self.font(10 if tag else 11, "normal" if tag else "bold", mono or tag)
+        pad, gap, hh = self.px(6 if tag else 7), self.px(4), self.px(h)
+        ic = self.icon(icon, fg, 12) if icon else None
+        iw = (self.px(12) + gap) if ic else 0
+        w = pad * 2 + iw + f.measure(text)
+        y0 = int(y - hh / 2)
+        im = self.box(w, hh, self.px(4 if tag else 6), fill, line, bg)
+        if im:
+            cv.create_image(x, y0, image=im, anchor="nw", tags=tags)
+        else:
+            cv.create_rectangle(x, y0, x + w - 1, y0 + hh - 1, fill=fill, outline=line, tags=tags)
+        if ic:
+            cv.create_image(x + pad, y, image=ic, anchor="w", tags=tags)
+        cv.create_text(x + pad + iw, y, text=text, fill=fg, font=f, anchor="w", tags=tags)
+        return x + w
+
+    def pill(self, cv, x, y, text, kind, bg=None, tags=()):
+        """Stav spojení v hlavičce: oválný štítek s tečkou. Vrátí pravý okraj."""
+        bg = bg or TH.head
+        fill, line, fg = TH.chip[kind]
+        f, hh, d = self.font(12, "bold"), self.px(26), self.px(8)
+        w = self.px(12) * 2 + self.px(15) + f.measure(text)
+        im = self.box(w, hh, hh, fill, line, bg)
+        if im:
+            cv.create_image(x, y - hh // 2, image=im, anchor="nw", tags=tags)
+        else:
+            cv.create_rectangle(x, y - hh // 2, x + w - 1, y - hh // 2 + hh - 1, fill=fill, outline=line, tags=tags)
+        di = self.box(d, d, d, fg, None, fill)
+        if di:
+            cv.create_image(x + self.px(12), y, image=di, anchor="w", tags=tags)
+        else:
+            cv.create_rectangle(x + self.px(12), y - d // 2, x + self.px(12) + d, y + d // 2, fill=fg, outline=fg, tags=tags)
+        cv.create_text(x + self.px(27), y, text=text, fill=fg, font=f, anchor="w", tags=tags)
+        return x + w
+
+    def bar(self, cv, x0, y0, x1, h, frac, color, track, bg=None, tags=(), frac2=None, color2=None):
+        """Pruh postupu se zaoblenými konci; frac2 = delší pruh pod ním (celý počítač u vytížení)."""
+        bg = bg or TH.card
+        self.draw_box(cv, x0, y0, x1, y0 + h, h // 2, track, None, bg, tags)
+        full, under, end = x1 - x0, track, 0
+        for fr, col in ((frac2, color2), (frac, color)):
+            if not fr or fr <= 0:
+                continue
+            w = min(full, max(h, int(full * min(1.0, fr))))
+            self.draw_box(cv, x0, y0, x0 + w, y0 + h, h // 2, col, None, bg, tags,
+                          bg_r=bg if w >= full else (under if w < end else track))
+            under, end = col, w
+
+    # ---- bublina s nápovědou
+    def tip_show(self, w, text: str, delay: int = 450):
+        self.tip_hide()
+        if not text:
+            return
+
+        def _open():
+            self._tip_job = None
+            try:
+                if not w.winfo_exists():
+                    return
+                t = tk.Toplevel(w)
+                t.overrideredirect(True)
+                t.attributes("-topmost", True)
+                fr = tk.Frame(t, bg=TH.tip_bg, highlightbackground=TH.tip_line, highlightthickness=1)
+                fr.pack()
+                tk.Label(fr, text=text, bg=TH.tip_bg, fg=TH.text2, font=self.font(11), justify="left",
+                         wraplength=self.px(340)).pack(padx=self.px(10), pady=self.px(6))
+                t.update_idletasks()
+                x = w.winfo_rootx() + w.winfo_width() // 2 - t.winfo_reqwidth() // 2
+                y = w.winfo_rooty() + w.winfo_height() + self.px(6)
+                if y + t.winfo_reqheight() > w.winfo_screenheight() - 4 and w.winfo_rooty() > t.winfo_reqheight():
+                    y = w.winfo_rooty() - t.winfo_reqheight() - self.px(6)
+                t.geometry(f"+{x}+{y}")
+                self._tip = t
+            except tk.TclError:
+                pass
+        self._tip_w = w
+        self._tip_job = w.after(delay, _open)
+
+    def tip_hide(self):
+        j, self._tip_job = self._tip_job, None
+        t, self._tip = self._tip, None
+        try:
+            if j:
+                self._tip_w.after_cancel(j)
+            if t is not None:
+                t.destroy()
+        except tk.TclError:
+            pass
+
+
+class _UiBase(tk.Canvas):
+    """Ovládací prvek kreslený na plátně: klepnutí, mezerník a Enter, rámeček při přechodu klávesou Tab, bublina."""
+
+    def __init__(self, parent, ui, bg=None, tip=""):
+        self.ui, self.bgc, self.tip = ui, bg or str(parent.cget("bg")), tip
+        self.enabled, self.hover, self.focus_on = True, False, False
+        super().__init__(parent, width=1, height=1, bg=self.bgc, bd=0, highlightthickness=0, takefocus=1)
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self.bind("<FocusIn>", lambda e: self._focus(True))
+        self.bind("<FocusOut>", lambda e: self._focus(False))
+        self.bind("<Destroy>", lambda e: self._gone())
+
+    def _hover(self, v):
+        self.hover = v
+        self.draw()
+        if self.tip and v:
+            self.ui.tip_show(self, self.tip)
+        elif not v:
+            self.ui.tip_hide()
+
+    def _focus(self, v):
+        self.focus_on = v
+        self.draw()
+
+    def _gone(self):
+        if self.ui._tip_w is self:
+            self.ui.tip_hide()
+
+    def draw(self):
+        raise NotImplementedError
+
+
+class _VarBound:
+    """Prvek navázaný na proměnnou Tk: změna odjinud (Manager, jiná část okna) ho překreslí."""
+
+    def _bind_var(self, var):
+        self.var = var
+        self._tr = var.trace_add("write", lambda *a: self.draw()) if var is not None else None
+
+    def _unbind_var(self):
+        if self.var is not None and self._tr:
+            try:
+                self.var.trace_remove("write", self._tr)
+            except tk.TclError:
+                pass
+            self._tr = None
+
+
+class UiButton(_UiBase):
+    """Tlačítko webu (.hb-btn). set(text=, icon=, kind=, enabled=, tip=) překreslí. size: m 32 / s 26 bodů."""
+
+    def __init__(self, parent, ui, text="", icon=None, kind="sec", size="m", command=None, tip="", enabled=True, caret=False, bg=None):
+        super().__init__(parent, ui, bg, tip)
+        self.text, self.icon, self.kind, self.size, self.command = text, icon, kind, size, command
+        self.enabled, self.caret = enabled, caret
+        self.bind("<ButtonRelease-1>", self._click)
+        self.bind("<space>", self._key)
+        self.bind("<Return>", self._key)
+        self.draw()
+
+    def _click(self, e):
+        if self.enabled and self.command and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
+            self.ui.tip_hide()
+            self.command()
+
+    def _key(self, _e):
+        if self.enabled and self.command:
+            self.command()
+        return "break"
+
+    def set(self, **kw):
+        ch = False
+        for k, v in kw.items():
+            if getattr(self, k) != v:
+                setattr(self, k, v)
+                ch = ch or k not in ("command", "tip")
+        if ch:
+            self.draw()
+
+    def draw(self):
+        ui, small = self.ui, self.size == "s"
+        fill, line, fg, hfill, hline, hfg = TH.btn[self.kind]
+        if self.hover and self.enabled:
+            fill, line, fg = hfill, hline, hfg
+        if not self.enabled:
+            fill = ui_mix(fill, self.bgc, 0.45) if fill else None
+            line = ui_mix(line, self.bgc, 0.45) if line else None
+            fg = ui_mix(fg, self.bgc, 0.45)
+        if self.focus_on and self.enabled:
+            line = TH.accent
+        h, f, isz, gap = ui.px(26 if small else 32), ui.font(11 if small else 12, "bold"), ui.px(14 if small else 16), ui.px(6)
+        ic = ui.icon(self.icon, fg, 14 if small else 16) if self.icon else None
+        only = bool(self.icon) and not self.text
+        pad = ui.px(9 if small else 12)
+        tw, cw = f.measure(self.text) if self.text else 0, ui.px(12) if self.caret else 0
+        w = h if only else pad * 2 + tw + ((isz + gap) if self.icon else 0) + ((cw + gap) if cw else 0)
+        self.config(width=w, height=h, cursor="hand2" if self.enabled else "arrow")
+        self.delete("all")
+        im = ui.box(w, h, ui.px(6 if small else 8), fill, line, self.bgc)
+        if im:
+            self.create_image(0, 0, image=im, anchor="nw")
+        elif fill or line:
+            self.create_rectangle(0, 0, w - 1, h - 1, fill=fill or self.bgc, outline=line or fill)
+        x = (w - isz) // 2 if only else pad
+        if self.icon:
+            self.create_image(x, h // 2, image=ic, anchor="w")
+            x += isz + gap
+        if self.text:
+            self.create_text(x, h // 2, text=self.text, fill=fg, font=f, anchor="w")
+            x += tw + gap
+        if cw:
+            self.create_image(x, h // 2, image=ui.icon("chevron-down", fg, 12, 2.5), anchor="w")
+
+
+class UiSwitch(_UiBase, _VarBound):
+    """Přepínač webu (.hb-sw) navázaný na proměnnou (BooleanVar); command(hodnota) po přepnutí uživatelem."""
+
+    def __init__(self, parent, ui, var, command=None, intake=False, size=1.0, bg=None, tip="", enabled=True):
+        super().__init__(parent, ui, bg, tip)
+        self.command, self.intake, self.k, self.enabled = command, intake, size, enabled
+        self._bind_var(var)
+        self.bind("<ButtonRelease-1>", self._toggle)
+        self.bind("<space>", self._toggle)
+        self.bind("<Return>", self._toggle)
+        self.draw()
+
+    def _gone(self):
+        self._unbind_var()
+        super()._gone()
+
+    def _toggle(self, _e=None):
+        if self.enabled:
+            v = not bool(self.var.get())
+            self.var.set(v)
+            if self.command:
+                self.command(v)
+        return "break"
+
+    def draw(self):
+        ui, on = self.ui, bool(self.var.get())
+        w, h = ui.px(36 * self.k), ui.px(20 * self.k)
+        tr, kn = (TH.sw_intake if self.intake else TH.sw_on) if on else TH.sw_off, TH.knob
+        if not self.enabled:
+            tr, kn = ui_mix(tr, self.bgc, 0.45), ui_mix(kn, self.bgc, 0.45)
+        m = ui.px(3 * self.k)
+        d = h - 2 * m
+        x = w - m - d if on else m
+        self.config(width=w, height=h, cursor="hand2" if self.enabled else "arrow")
+        self.delete("all")
+        im, kb = ui.box(w, h, h, tr, TH.accent if self.focus_on else None, self.bgc), ui.box(d, d, d, kn, None, tr)
+        if im and kb:
+            self.create_image(0, 0, image=im, anchor="nw")
+            self.create_image(x, m, image=kb, anchor="nw")
+        else:
+            self.create_rectangle(0, 0, w - 1, h - 1, fill=tr, outline=tr)
+            self.create_rectangle(x, m, x + d, m + d, fill=kn, outline=kn)
+
+
+class UiSegment(_UiBase, _VarBound):
+    """Přepínač z několika možností (.hb-seg) navázaný na proměnnou. options = [(hodnota, text)]."""
+
+    def __init__(self, parent, ui, options, var, command=None, bg=None):
+        super().__init__(parent, ui, bg)
+        self.options, self.command, self.hot, self._x = [tuple(o) for o in options], command, None, []
+        self._bind_var(var)
+        self.bind("<Motion>", lambda e: self._set_hot(self._at(e.x) if self.enabled else None))
+        self.bind("<ButtonRelease-1>", self._click)
+        self.bind("<Left>", lambda e: self._step(-1))
+        self.bind("<Right>", lambda e: self._step(1))
+        self.draw()
+
+    def _gone(self):
+        self._unbind_var()
+        super()._gone()
+
+    def _hover(self, v):
+        if not v:
+            self.hot = None
+        super()._hover(v)
+
+    def _at(self, x):
+        return next((i for i, (a, b) in enumerate(self._x) if a <= x < b), None)
+
+    def _set_hot(self, i):
+        if i != self.hot:
+            self.hot = i
+            self.draw()
+
+    def _pick(self, i):
+        v = self.options[i][0]
+        if v != self.var.get():
+            self.var.set(v)
+            if self.command:
+                self.command(v)
+
+    def _click(self, e):
+        i = self._at(e.x)
+        if self.enabled and i is not None:
+            self._pick(i)
+
+    def _step(self, d):
+        vals = [o[0] for o in self.options]
+        i = vals.index(self.var.get()) if self.var.get() in vals else 0
+        if self.enabled:
+            self._pick(max(0, min(len(vals) - 1, i + d)))
+        return "break"
+
+    def draw(self):
+        ui, cur = self.ui, self.var.get()
+        h, m, pad, f = ui.px(32), ui.px(3), ui.px(12), ui.font(12, "bold")
+        xs, x = [], m
+        for o in self.options:
+            w = pad * 2 + f.measure(o[1])
+            xs.append((x, x + w))
+            x += w + ui.px(2)
+        full = x - ui.px(2) + m
+        self._x = xs
+        self.config(width=full, height=h, cursor="hand2" if self.enabled else "arrow")
+        self.delete("all")
+        ui.draw_box(self, 0, 0, full, h, ui.px(8), TH.bg, TH.accent if self.focus_on else TH.seg_line, self.bgc)
+        for i, (o, (a, b)) in enumerate(zip(self.options, xs)):
+            on = o[0] == cur
+            fill = TH.accent_fill if on else (TH.seg_hot if i == self.hot else None)
+            fg = TH.strong if on else (TH.text if i == self.hot else TH.seg_off)
+            if fill:
+                ui.draw_box(self, a, m, b, h - m, ui.px(6), fill, None, TH.bg)
+            self.create_text(a + pad, h // 2, text=o[1], fill=fg, font=f, anchor="w")
+
+
+class UiEntry(tk.Canvas):
+    """Textové pole se zaobleným rámečkem (.hb-field)."""
+
+    def __init__(self, parent, ui, var, bg=None, on_return=None):
+        self.ui, self.bgc, self.h, self.var = ui, bg or str(parent.cget("bg")), ui.px(32), var
+        super().__init__(parent, height=self.h, width=ui.px(120), bg=self.bgc, bd=0, highlightthickness=0)
+        self.ent = tk.Entry(self, textvariable=var, bd=0, relief="flat", highlightthickness=0, bg=TH.field, fg=TH.strong,
+                            insertbackground=TH.strong, selectbackground=TH.select, selectforeground=TH.strong, font=ui.font(12))
+        self.win = self.create_window(ui.px(10), self.h // 2, window=self.ent, anchor="w")
+        self.line = TH.field_line
+        self.bind("<Configure>", self._draw)
+        self.bind("<Button-1>", lambda e: self.ent.focus_set())
+        self.ent.bind("<FocusIn>", lambda e: self._frame(TH.accent))
+        self.ent.bind("<FocusOut>", lambda e: self._frame(TH.field_line))
+        if on_return:
+            self.ent.bind("<Return>", lambda e: on_return())
+
+    def _frame(self, c):
+        self.line = c
+        self._draw()
+
+    def _draw(self, _e=None):
+        w = max(1, self.winfo_width())
+        self.delete("bx")
+        self.ui.draw_box(self, 0, 0, w, self.h, self.ui.px(8), TH.field, self.line, self.bgc, tags=("bx",))
+        self.tag_lower("bx")
+        self.itemconfig(self.win, width=max(1, w - 2 * self.ui.px(10)))
+
+
+class UiCard(tk.Canvas):
+    """Karta webu (.hb-card): rámeček se zaoblenými rohy a vnitřní rám body."""
+
+    def __init__(self, parent, ui, pad=16, fill=None, line=None, expand=False):
+        self.ui, self.fill, self.line, self.expand = ui, fill or TH.card, line or TH.line, expand
+        self.bgc, self.pad = str(parent.cget("bg")), ui.px(pad)
+        super().__init__(parent, bg=self.bgc, bd=0, highlightthickness=0, height=ui.px(40), width=ui.px(100))
+        self.body = tk.Frame(self, bg=self.fill)
+        self.win = self.create_window(self.pad, self.pad, window=self.body, anchor="nw")
+        self.bind("<Configure>", self._draw)
+        self.body.bind("<Configure>", self._fit)
+
+    def _fit(self, _e=None):
+        h = self.body.winfo_reqheight() + 2 * self.pad
+        if not self.expand and int(float(self.cget("height"))) != h:
+            self.config(height=h)
+
+    def _draw(self, _e=None):
+        w, h = self.winfo_width(), self.winfo_height()
+        self.delete("bx")
+        self.ui.draw_box(self, 0, 0, w, h, self.ui.px(12), self.fill, self.line, self.bgc, tags=("bx",))
+        self.tag_lower("bx")
+        kw = {"width": max(1, w - 2 * self.pad)}
+        if self.expand:
+            kw["height"] = max(1, h - 2 * self.pad)
+        self.itemconfig(self.win, **kw)
+
+
+class UiScroll(tk.Frame):
+    """Posuvná oblast s tenkým posuvníkem jako na webu. Obsah patří do self.body (rám), nebo se kreslí na self.cv.
+    Kolečko myši obsluhuje okno (WorkerWindow._wheel) podle toho, nad čím je ukazatel."""
+
+    def __init__(self, parent, ui, canvas_only=False):
+        bg = str(parent.cget("bg"))
+        super().__init__(parent, bg=bg)
+        self.ui = ui
+        self.cv = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0, yscrollincrement=1)
+        self.cv.pack(side="left", fill="both", expand=True)
+        self.th = tk.Canvas(self, width=ui.px(8), bg=bg, bd=0, highlightthickness=0)
+        self._shown, self._f, self._drag, self.body = False, (0.0, 1.0), None, None
+        self.cv.configure(yscrollcommand=self._set)
+        self.th.bind("<Configure>", lambda e: self._thumb())
+        self.th.bind("<Button-1>", self._down)
+        self.th.bind("<B1-Motion>", self._move)
+        if not canvas_only:
+            self.body = tk.Frame(self.cv, bg=bg)
+            win = self.cv.create_window(0, 0, window=self.body, anchor="nw")
+            self.body.bind("<Configure>", lambda e: self.cv.configure(scrollregion=(0, 0, 1, self.body.winfo_reqheight())))
+            self.cv.bind("<Configure>", lambda e: self.cv.itemconfig(win, width=e.width))
+
+    def by(self, d):
+        if self._shown:
+            self.cv.yview_scroll(int(d * self.ui.s), "units")
+
+    def _set(self, a, b):
+        a, b = float(a), float(b)
+        self._f = (a, b)
+        need = b - a < 0.999
+        if need != self._shown:
+            self._shown = need
+            if need:
+                self.th.pack(side="right", fill="y", padx=(self.ui.px(4), 0))
+            else:
+                self.th.pack_forget()
+        self._thumb()
+
+    def _thumb(self):
+        if not self._shown:
+            return
+        self.th.delete("all")
+        h, w = self.th.winfo_height(), self.ui.px(6)
+        a, b = self._f
+        y0, y1 = int(a * h), max(int(b * h), int(a * h) + self.ui.px(24))
+        self.ui.draw_box(self.th, 1, y0, 1 + w, min(h, y1), w // 2, TH.thumb, None, str(self.th.cget("bg")))
+
+    def _down(self, e):
+        a, b = self._f
+        h = max(1, self.th.winfo_height())
+        if not a * h <= e.y <= b * h:
+            self.cv.yview_moveto(max(0.0, e.y / h - (b - a) / 2))
+        self._drag = (e.y, self._f[0])
+
+    def _move(self, e):
+        if self._drag:
+            self.cv.yview_moveto(max(0.0, self._drag[1] + (e.y - self._drag[0]) / max(1, self.th.winfo_height())))
+
+
+# ------------------------------------------------------------------------------ okno: texty a čísla
+def win_num(v, dec: int = 1) -> str:
+    """Číslo s desetinnou čárkou (česky) nebo tečkou (anglicky)."""
+    s = f"{float(v or 0):.{dec}f}"
+    return s.replace(".", ",") if wc.get_worker_lang() == "cs" else s
+
+
+def win_dur(sec, up: bool = False) -> str:
+    """„45 s“, „8 min“, „1 h 4 min“; up = zaokrouhlit nahoru (zbývající čas)."""
+    s = max(0, int(math.ceil(float(sec or 0))))
+    if s < 60:
+        return f"{s} s"
+    m = int(math.ceil(s / 60.0)) if up else s // 60
+    h, m = divmod(m, 60)
+    return f"{m} min" if not h else (f"{h} h {m} min" if m else f"{h} h")
+
+
+def win_gb(gb) -> str:
+    """„812 GB“, „4,1 TB“, „6,4 GB“."""
+    g = max(0.0, float(gb or 0))
+    if g >= 1000:
+        return f"{win_num(g / 1024.0)} TB"
+    return f"{win_num(g)} GB" if g < 10 else f"{int(round(g))} GB"
+
+
+def win_plural(key: str, n: int, *args) -> str:
+    """Text podle počtu: <klíč>_1, <klíč>_2 (česky 2–4), <klíč>_5 (ostatní)."""
+    n = int(n)
+    return wc.T(f"{key}_{1 if n == 1 else (2 if 2 <= n <= 4 else 5)}", n, *args)
+
+
+def win_when(ts: float) -> str:
+    """„dnes 11:48“, „včera 23:10“, „12. 12. 8:15“."""
+    d, now = datetime.datetime.fromtimestamp(ts), datetime.datetime.now()
+    hm = f"{d.hour}:{d.minute:02d}"
+    days = (now.date() - d.date()).days
+    if days in (0, 1):
+        return f"{wc.T('wnd_today' if days == 0 else 'wnd_yesterday')} {hm}"
+    return f"{d.day}. {d.month}. {hm}" if wc.get_worker_lang() == "cs" else f"{d.day}/{d.month} {hm}"
+
+
+_WIN_LOG_ERR = re.compile(r"(chyba|error|selhal|failed|critical|kritick|exception|traceback|✗)", re.I)
+_WIN_LOG_WARN = re.compile(r"(warn|varování|pozor|timeout|odkládám|deferring|pauza|paused|waiting_disk|storage guard|přeskočen|skipped|"
+                           r"nedostupn|unreachable|retry|zkusím)", re.I)
+_WIN_LOG_OK = re.compile(r"(✓|handshake ok|obnoven|restored|spojení s|connected|hotov|finished|completed|dokončen)", re.I)
+_WIN_LOG_JOB = re.compile(r"(\bID[: ]+\d+|#\d+|\bjob \d+|úloh[ayu] \d+)", re.I)
+
+
+def win_log_kind(msg: str) -> str:
+    """Barva řádku v záložce Log: err / warn / ok / "" – stejná pravidla jako Živé logy na webu."""
+    return "err" if _WIN_LOG_ERR.search(msg) else ("warn" if _WIN_LOG_WARN.search(msg) else ("ok" if _WIN_LOG_OK.search(msg) else ""))
+
+
+# krok úlohy → (stav na štítku, vzhled karty a štítku, popis kroku)
+WIN_JOB_PHASES = {
+    "load": ("wnd_j_prep", "prep", ""), "probe": ("wnd_j_prep", "prep", "wnd_s_probe"),
+    "relay": ("wnd_j_copy", "copy", "wnd_s_relay"), "copy": ("wnd_j_copy", "copy", "wnd_s_copy"),
+    "shared": ("wnd_j_copy", "copy", ""), "premux1": ("wnd_j_premux", "premux", "wnd_s_premux1"),
+    "premux2": ("wnd_j_premux", "premux", "wnd_s_premux2"), "start": ("wnd_j_run", "run", "wnd_s_start"),
+    "encode": ("wnd_j_run", "run", ""), "finish": ("wnd_j_finish", "run", "wnd_s_finish"),
+    "save": ("wnd_j_save", "copy", "wnd_s_save"), "hold": ("wnd_j_hold", "stop", "wnd_s_hold"),
+}
+
+
+def win_job_card(jid, row: dict, jd: dict, now: float) -> dict:
+    """Co ukázat na kartě převodu. row = krok a čísla od převodu (update_job_ui), jd = active_jobs[jid] (prázdné u hotového
+    filmu, který čeká na místo). Vrací hotové texty – kreslí je WorkerWindow._draw_card."""
+    ph = row.get("phase") or "load"
+    st_key, look, step_key = WIN_JOB_PHASES.get(ph, WIN_JOB_PHASES["load"])
+    state, chip = wc.T(st_key), look
+    step = row.get("note") or (wc.T(step_key) if step_key else "")
+    suspended = bool((jd.get("pause_guard_state") or {}).get("suspended"))
+    task = jd.get("hb_task") if ph == "encode" else None
+    one_step = False
+    if ph == "encode" and task:
+        step = wc.hb_task_label(task)
+        n, of = int(task.get("n") or 0), int(task.get("of") or 0)
+        one_step = bool(step) and not (of > 1 and n == of and task.get("kind") != "seek")
+    if jd.get("disk_paused") and not jd.get("user_paused"):
+        state, look, chip, step = wc.T("wnd_j_hold"), "stop", "stop", wc.T("wnd_s_disk")
+    elif jd.get("user_paused") and (suspended or ph in ("encode", "start")):
+        state, look, chip, step = wc.T("wnd_j_pause"), "stop", "stop", ""
+    elif jd.get("user_paused"):
+        step = wc.T("wnd_s_then_pause", step) if step else step
+    elif one_step:
+        look = "step"
+    stopped = look == "stop"
+    pct = max(0.0, min(100.0, float(row.get("prog") or 0.0)))
+    info = row.get("info") or {}
+    ven = wc.gpu_vendor_of_encoder(info.get("enc_id"))
+    rate = ""
+    if float(row.get("fps") or 0) > 0:
+        rate = wc.T("wnd_fps", win_num(row["fps"], 0 if row["fps"] >= 100 else 1))
+    elif float(row.get("speed") or 0) > 0:
+        rate = f"{win_num(row['speed'], 0 if row['speed'] >= 100 else 1)} MB/s"
+    el = float(row.get("elapsed") or 0)
+    if el <= 0 and row.get("t0"):
+        el = now - row["t0"]
+    done_b, total_b = float(row.get("done_b") or 0), float(row.get("total_b") or 0)
+    gb = 1024.0 ** 3
+    eta = row.get("eta")
+    if eta is None and total_b > done_b > 0 and float(row.get("speed") or 0) > 0:
+        eta = (total_b - done_b) / (float(row["speed"]) * 1024 * 1024)
+    left, clock = "", ""
+    if ph == "hold":
+        left = f"{win_num(total_b / gb)} GB" if total_b else ""
+    elif eta and eta > 0:
+        left = wc.T("wnd_was_left" if stopped else ("mon_eta_left_step" if one_step else "mon_eta_left"), win_dur(eta, up=True))
+        if ph == "encode" and not one_step and not stopped:
+            d = datetime.datetime.fromtimestamp(now + eta)
+            clock = wc.T("wnd_done_at", f"{d.hour}:{d.minute:02d}")
+    amount = f"{win_num(done_b / gb)} / {win_num(total_b / gb)} GB" if (total_b and done_b and ph != "hold") else ""
+    return {"id": jid, "title": info.get("title") or row.get("title") or f"#{jid}", "src": info.get("src") or "",
+            "titul": wc.T("wnd_titul", info["titul"]) if info.get("titul") else "", "pct": pct, "look": look, "chip": chip,
+            "state": state, "step": step, "stopped": stopped, "gpu": bool(ven),
+            "enc": f"{wc.GPU_VENDOR_NAMES.get(ven, 'CPU')} · {info['enc']}" if info.get("enc") and ph in ("encode", "start", "finish") else "",
+            "show_pct": ph not in ("load", "probe", "hold"), "rate": "" if stopped else rate,
+            "run": "" if ph == "hold" or el < 1 else wc.T("wnd_running", win_dur(el)),
+            "amount": amount, "left": left, "clock": clock}
+
+
+class WorkerWindow:
+    """Okno Windows workeru ve stylu webu (2.16.0-dev.19): hlavička se stavem spojení a ovládáním, záložky Převody,
+    Nastavení a Log, dole vytížení počítače. Kreslí stav aplikace (HandBrakeWorkerApp) a volá její funkce, sám nic
+    nerozhoduje. Vše jen v hlavním vlákně; změna jazyka (a jednou tématu) okno celé postaví znovu (rebuild)."""
+
+    TABS = (("jobs", "film", "wnd_tab_jobs"), ("set", "cog", "tab_settings"), ("log", "terminal", "wnd_tab_log"))
+    SECTIONS = (("conn", "server", "wnd_set_conn"), ("start", "desktop", "wnd_set_start"), ("power", "bolt", "wnd_set_power"),
+                ("prep", "search", "tab_prep"), ("prog", "wrench", "wnd_set_prog"))
+    SIZE, MIN_SIZE = (980, 530), (860, 440)
+
+    def __init__(self, app):
+        self.app, self.root = app, app.root
+        self.tab, self.section = "jobs", "conn"
+        self.log_filter = tk.StringVar(master=self.root, value="all")
+        self._dlg, self._dlg_img, self._shown_mode, self._log_last = None, None, "", 0
+        self.root.bind_all("<MouseWheel>", self._wheel, add="+")
+        if os.name != "nt":
+            self.root.bind_all("<Button-4>", self._wheel, add="+")
+            self.root.bind_all("<Button-5>", self._wheel, add="+")
+        self.build()
+        w, h = (self.ui.px(v) for v in self.SIZE)
+        self.root.minsize(*(self.ui.px(v) for v in self.MIN_SIZE))
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.root.geometry(f"{min(w, max(400, sw - 40))}x{min(h, max(300, sh - 80))}")
+        self.root.after(1000, self._tick)
+
+    # ------------------------------------------------------------------ stavba
+    def build(self):
+        """Postaví celé okno (při změně jazyka znovu – staré zůstane na obrazovce, dokud není nové hotové)."""
+        with window_swap(self.root):
+            self._build()
+
+    def _build(self):
+        old = list(self.root.winfo_children())
+        self._dlg = None
+        ui = self.ui = UiKit(self.root)
+        self.root.configure(bg=TH.bg)
+        self._ban, self._cards, self._logw, self._sig = {}, None, None, {}
+        top = tk.Frame(self.root, bg=TH.head)
+        top.pack(fill="x")
+        self._build_head(top)
+        self._build_controls(top)
+        tk.Frame(top, bg=TH.line, height=1).pack(fill="x")
+        foot = tk.Frame(self.root, bg=TH.head)
+        foot.pack(side="bottom", fill="x")
+        tk.Frame(foot, bg=TH.line, height=1).pack(fill="x")
+        self.load_cv = tk.Canvas(foot, height=ui.px(44), bg=TH.head, bd=0, highlightthickness=0)
+        self.load_cv.pack(fill="x")
+        self.load_cv.bind("<Configure>", lambda e: self.draw_load())
+        self.main = tk.Frame(self.root, bg=TH.bg)
+        self.main.pack(fill="both", expand=True, padx=ui.px(16), pady=ui.px(12))
+        self.page = None
+        for c in old:
+            c.destroy()
+        self.show(self.tab)
+        self.refresh()
+
+    rebuild = build
+
+    def _label(self, parent, text="", size=12, weight="normal", fg=None, **kw):
+        return tk.Label(parent, text=text, bd=0, padx=0, pady=0, highlightthickness=0, bg=str(parent.cget("bg")),
+                        fg=fg or TH.text, font=self.ui.font(size, weight), **kw)
+
+    def _cv(self, parent, w, h, **kw):
+        return tk.Canvas(parent, width=self.ui.px(w), height=self.ui.px(h), bg=str(parent.cget("bg")), bd=0, highlightthickness=0, **kw)
+
+    def _build_head(self, top):
+        ui, px, app = self.ui, self.ui.px, self.app
+        hi = self._hi = tk.Frame(top, bg=TH.head)
+        hi.pack(fill="x", padx=px(16), pady=(px(10), px(8)))
+        self._logo = None
+        try:
+            b64 = wc.render_e1_logo_png_b64("W", px(40)) or wc.render_procedural_chip_logo_png_b64("HBW", px(40))
+            self._logo = tk.PhotoImage(data=b64, master=self.root)
+        except Exception:
+            pass
+        lg = tk.Label(hi, bg=TH.head, bd=0, **({"image": self._logo} if self._logo else {}))
+        lg.pack(side="left", padx=(0, px(10)))
+        self._label(hi, "HB Worker", 17, "bold", TH.strong).pack(side="left")
+        self.name_cv = self._cv(hi, 10, 24)
+        self.name_cv.pack(side="left", padx=(px(10), 0))
+        self.name_cv.bind("<Enter>", lambda e: ui.tip_show(self.name_cv, app.config.get("worker_name", "")) if self._name_cut else None)
+        self.name_cv.bind("<Leave>", lambda e: ui.tip_hide())
+        self._name_cut = False
+        lang = (wc.get_worker_lang() or "cs").lower()
+        self.lang_btn = UiButton(hi, ui, {"cs": "CZ"}.get(lang, lang.upper()), kind="mute", size="s", caret=True, command=self._lang_menu)
+        self.lang_btn.pack(side="right")
+        self.kofi_cv = self._cv(hi, 26, 26, cursor="hand2")
+        self.kofi_cv.pack(side="right", padx=px(4))
+        self.kofi_cv.bind("<Button-1>", lambda e: app.open_kofi_support())
+        self.kofi_cv.bind("<Enter>", lambda e: self._kofi(True))
+        self.kofi_cv.bind("<Leave>", lambda e: self._kofi(False))
+        self._kofi(False)
+        tk.Frame(hi, bg=TH.line, width=1, height=px(20)).pack(side="right", padx=px(8))
+        self.mgr_btn = UiButton(hi, ui, wc.T("wnd_open_mgr"), icon="server", size="s", command=lambda: app.open_manager())
+        self.mgr_btn.pack(side="right")
+        self.state_cv = self._cv(hi, 10, 26)
+        self.state_cv.pack(side="right", padx=(0, px(10)))
+        hi.bind("<Configure>", lambda e: self._draw_name())
+        tk.Frame(top, bg=TH.head_line, height=1).pack(fill="x")
+
+    def _build_controls(self, top):
+        ui, px, app = self.ui, self.ui.px, self.app
+        n = self._ctl = tk.Frame(top, bg=TH.head)
+        n.pack(fill="x", padx=px(16), pady=px(8))
+        self.tabs_cv = tk.Canvas(n, height=px(40), width=10, bg=TH.head, bd=0, highlightthickness=0, cursor="hand2", takefocus=1)
+        self.tabs_cv.pack(side="left")
+        self.tabs_cv.bind("<Button-1>", lambda e: self._tab_click(e.x))
+        self.tabs_cv.bind("<Left>", lambda e: self._tab_step(-1))
+        self.tabs_cv.bind("<Right>", lambda e: self._tab_step(1))
+        self.tabs_cv.bind("<FocusIn>", lambda e: self._draw_tabs())
+        self.tabs_cv.bind("<FocusOut>", lambda e: self._draw_tabs())
+        self._tab_geo = []
+        UiButton(n, ui, wc.T("wnd_quit"), icon="stop-sign", kind="danger", command=app.request_stop).pack(side="right")
+        self.pause_btn = UiButton(n, ui, wc.T("wnd_pause"), icon="pause", kind="violet", command=app.toggle_pause_running_jobs)
+        self.pause_btn.pack(side="right", padx=px(8))
+        self.mode_btn = UiButton(n, ui, "", icon="bolt", caret=True, command=self._mode_menu)
+        self.mode_btn.pack(side="right")
+        f = tk.Frame(n, bg=TH.head)
+        f.pack(side="right", padx=(0, px(14)))
+        UiSwitch(f, ui, app.accept_var, lambda v: app.set_accept_jobs(v), intake=True, size=1.15).pack(side="right")
+        self.intake_lbl = self._label(f, wc.T("wrk_intake_short"), 12, "bold", TH.label)
+        self.intake_lbl.pack(side="right", padx=(0, px(8)))
+        n.bind("<Configure>", lambda e: self.refresh_controls())
+
+    # ------------------------------------------------------------------ hlavička a ovládání
+    def _kofi(self, hover):
+        """Kafe, večer pivo (stejně jako na webu); funkce a odkaz jsou v aplikaci."""
+        self._kofi_hover = hover
+        c = self.kofi_cv
+        c.delete("all")
+        self._kofi_img = self.app._get_kofi_image(hover, self.ui.px(22))
+        if self._kofi_img is not None:
+            c.create_image(self.ui.px(13), self.ui.px(13), image=self._kofi_img)
+        self.ui.tip_show(c, self.app._kofi_tooltip_text()) if hover else self.ui.tip_hide()
+
+    def refresh_kofi(self):
+        self._kofi(self._kofi_hover)
+
+    def _draw_name(self):
+        """Verze a jméno workeru; dlouhé jméno se zkrátí podle místa, na úzkém okně zůstane z „Otevřít Manager“ ikona."""
+        ui, px, c = self.ui, self.ui.px, self.name_cv
+        room = self._hi.winfo_width()
+        if room <= 1:
+            return
+        others = sum(w.winfo_reqwidth() for w in self._hi.winfo_children() if w not in (c, self.mgr_btn)) + px(10 + 10 + 10 + 8 + 16)
+        mgr_w = ui.font(11, "bold").measure(wc.T("wnd_open_mgr")) + px(9 * 2 + 14 + 6)
+        name, ver, f = str(self.app.config.get("worker_name") or ""), "v" + CURRENT_VERSION, ui.font(11, "bold")
+        ver_w = ui.font(11, "bold", True).measure(ver) + px(14)
+        left = room - others - ver_w - px(8 + 14 + 16)
+        wide = left - mgr_w >= min(f.measure(name), px(90))
+        self.mgr_btn.set(text=wc.T("wnd_open_mgr") if wide else "", tip="" if wide else wc.T("wnd_open_mgr"))
+        shown = ui.fit(name, f, max(px(40), left - (mgr_w if wide else px(26))))
+        self._name_cut = shown != name
+        c.delete("all")
+        x = ui.chip(c, 0, px(12), ver, "sky", mono=True, bg=TH.head)
+        x = ui.chip(c, x + px(8), px(12), shown, "indigo", icon="desktop", bg=TH.head)
+        c.config(width=x + 1)
+
+    def _draw_tabs(self):
+        ui, px, c = self.ui, self.ui.px, self.tabs_cv
+        h, f, x, geo = px(40), ui.font(12, "bold"), px(4), []
+        count = len(self.app._job_ui_order)
+        items = [(k, ic, wc.T(t).upper(), str(count) if k == "jobs" and count else "") for k, ic, t in self.TABS]
+        for k, ic, t, n in items:
+            w = px(14) * 2 + px(24) + f.measure(t) + (px(28) if n else 0)
+            geo.append((k, x, w))
+            x += w + px(4)
+        self._tab_geo = geo
+        c.delete("all")
+        c.config(width=x)
+        ui.draw_box(c, 0, 0, x, h, px(12), TH.head, TH.accent if c.focus_get() is c else TH.line, TH.head)
+        for (k, ic, t, n), (_, x, w) in zip(items, geo):
+            on = k == self.tab
+            if on:
+                ui.draw_box(c, x, px(4), x + w, h - px(4), px(9), TH.tab_on, TH.tab_on_line, TH.head)
+            tx = x + px(14)
+            c.create_image(tx, h // 2, image=ui.icon(ic, TH.accent if on else TH.muted, 16), anchor="w")
+            tx += px(24)
+            c.create_text(tx, h // 2, text=t, fill=TH.accent_t if on else TH.tab_off, font=f, anchor="w")
+            if n:
+                tx += f.measure(t) + px(8)
+                ui.draw_box(c, tx, h // 2 - px(9), tx + px(20), h // 2 + px(9), px(9), TH.accent_fill, None, TH.tab_on if on else TH.head)
+                c.create_text(tx + px(10), h // 2, text=n, fill=TH.strong, font=ui.font(11, "bold"))
+
+    def _tab_click(self, x):
+        for k, a, w in self._tab_geo:
+            if a <= x < a + w:
+                self.show(k)
+
+    def _tab_step(self, d):
+        keys = [t[0] for t in self.TABS]
+        self.show(keys[max(0, min(len(keys) - 1, keys.index(self.tab) + d))])
+        return "break"
+
+    def _menu(self, btn, items, current, pick):
+        """Rozbalovací nabídka pod tlačítkem: items = [(hodnota, text)]."""
+        m = tk.Menu(self.root, tearoff=0, bg=TH.menu_bg, fg=TH.menu_t, activebackground=TH.menu_on, activeforeground=TH.menu_on_t,
+                    font=self.ui.font(12), bd=0, relief="flat")
+        for v, t in items:
+            m.add_command(label=("✓  " if v == current else "     ") + t, command=lambda v=v: pick(v))
+        try:
+            m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height() + self.ui.px(2))
+        finally:
+            m.grab_release()
+
+    def _lang_menu(self):
+        self._menu(self.lang_btn, [(str(x.get("code")), str(x.get("label"))) for x in wc.get_available_langs()],
+                   (wc.get_worker_lang() or "cs").lower(), self.app.set_ui_language)
+
+    def modes(self):
+        """Režimy výkonu pro tento počítač (úsporná jádra jen u procesoru, který je má)."""
+        hyb = bool((self.app.hybrid_cpu or {}).get("is_hybrid"))
+        return [(m, wc.T(k)) for m, k in (("AUTO", "wnd_mode_auto"), ("FULL", "wnd_mode_full"), ("ECO", "wnd_mode_eco"),
+                                          ("NIGHT", "wnd_mode_night"), ("HYBRID_ECO", "wnd_mode_hybrid"), ("CUSTOM", "wnd_mode_custom"))
+                if m != "HYBRID_ECO" or hyb or self.app.power_mode == m]
+
+    def _mode_menu(self):
+        self._menu(self.mode_btn, self.modes(), self.app.power_mode, self.app.set_power_mode)
+
+    def mode_text(self) -> str:
+        """„Auto · plný“ – zvolený režim a u Auto / Noční i to, jak se teď převádí."""
+        a = self.app
+        names = {"AUTO": "wnd_mode_auto", "FULL": "wnd_mode_full", "ECO": "wnd_mode_eco", "NIGHT": "wnd_mode_night",
+                 "HYBRID_ECO": "wnd_mode_hybrid", "CUSTOM": "wnd_mode_custom"}
+        t = wc.T(names.get(a.power_mode, "wnd_mode_auto"))
+        if a.power_mode in ("AUTO", "NIGHT"):
+            t += " · " + wc.T(names.get(a.resolve_windows_power_mode(), "wnd_mode_full")).lower()
+        return t
+
+    def refresh_controls(self):
+        a = self.app
+        with a.jobs_lock:
+            n = len(a.active_jobs)
+            paused = any(bool(d.get("user_paused")) for d in a.active_jobs.values())
+        narrow = 1 < self._ctl.winfo_width() < self.ui.px(920)
+        t = wc.T("wnd_resume" if paused else "wnd_pause")
+        self.pause_btn.set(text="" if narrow else t, tip=t if narrow else "", icon="play" if paused else "pause",
+                           kind="amber" if paused else "violet", enabled=n > 0)
+        self.mode_btn.set(text=self.mode_text())
+        self.intake_lbl.config(fg=TH.label if a.accept_jobs else TH.muted)
+
+    def power_changed(self):
+        """Režim výkonu se změnil (tady, u hodin nebo z Manageru) nebo Auto přešel mezi plným a úsporným."""
+        self.refresh_controls()
+        if self.tab == "set" and self.section == "power" and self._shown_mode != self.app.power_mode:
+            self.show("set")
+
+    # ------------------------------------------------------------------ překreslování
+    def visible(self) -> bool:
+        try:
+            return not self.app.is_in_tray and bool(self.root.winfo_viewable())
+        except tk.TclError:
+            return False
+
+    def _tick(self):
+        """Jednou za sekundu: uplynulý čas, průběh aktualizace, skeny pro Přípravu – jen když je okno vidět."""
+        try:
+            if self.visible():
+                self.refresh(live=True)
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                self.root.after(1000, self._tick)
+            except tk.TclError:
+                pass
+
+    def _changed(self, key, sig) -> bool:
+        if self._sig.get(key) == sig:
+            return False
+        self._sig[key] = sig
+        return True
+
+    def refresh(self, live: bool = False):
+        """Celé okno podle stavu aplikace; kreslí jen to, co se změnilo."""
+        kind, text = self.app.win_state()
+        if self._changed("state", (kind, text)):
+            self.state_cv.delete("all")
+            self.state_cv.config(width=self.ui.pill(self.state_cv, 0, self.ui.px(13), text, kind) + 1)
+            self._draw_name()
+        if self._changed("name", self.app.config.get("worker_name")):
+            self._draw_name()
+        self.refresh_controls()
+        if self._changed("tabs", (self.tab, len(self.app._job_ui_order))):
+            self._draw_tabs()
+        if self.tab == "jobs":
+            self._refresh_banners()
+            self.draw_jobs()
+        elif self.tab == "set" and not live:
+            self._refresh_notes()
+        elif self.tab == "log":
+            self.log_new()
+
+    def show(self, tab, section=None):
+        """Přepne záložku (a část Nastavení)."""
+        self.tab = tab if tab in ("jobs", "set", "log") else "jobs"
+        if section:
+            self.section = section
+        with window_swap(self.main):
+            old, self._ban, self._cards, self._logw = self.page, {}, None, None
+            self._notes, self._flash = {}, {}
+            self.page = tk.Frame(self.main, bg=TH.bg)
+            {"jobs": self._page_jobs, "set": self._page_set, "log": self._page_log}[self.tab](self.page)
+            if old is not None:
+                old.destroy()
+            self.page.pack(fill="both", expand=True)
+            self._sig.pop("tabs", None)
+            self.refresh()
+
+    def _wheel(self, e):
+        d = {4: -60.0, 5: 60.0}.get(getattr(e, "num", 0), -getattr(e, "delta", 0) / 2.0)
+        try:
+            w = self.root.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):
+            return
+        while w is not None and not isinstance(w, UiScroll):
+            w = getattr(w, "master", None)
+        if w is not None and self._dlg is None:
+            w.by(d)
+
+    # ------------------------------------------------------------------ Převody
+    def _page_jobs(self, p):
+        self._ban_box = tk.Frame(p, bg=TH.bg)
+        self._ban_box.pack(fill="x")
+        self._cards = UiScroll(p, self.ui, canvas_only=True)
+        self._cards.pack(fill="both", expand=True)
+        self._cards.cv.bind("<Configure>", lambda e: self.draw_jobs(force=True))
+
+    def _refresh_banners(self):
+        want = self.app.win_banners()[:3]
+        ids = [b["id"] for b in want]
+        gone = [k for k in self._ban if k not in ids]
+        for k in gone:
+            self._ban.pop(k).destroy()
+        order = list(self._ban)
+        for b in want:
+            w = self._ban.get(b["id"])
+            if w is None:
+                w = self._ban[b["id"]] = _UiBanner(self._ban_box, self.ui)
+            w.set(b)
+        if [k for k in order if k in ids] != ids:
+            for k in ids:                               # nový pruh patří podle důležitosti, ne na konec
+                self._ban[k].pack_forget()
+                self._ban[k].pack(fill="x", pady=(0, self.ui.px(10)))
+        if gone and not ids:
+            self._ban_box.configure(height=1)           # prázdný rámec se sám nezmenší, nad kartami by zůstala mezera
+
+    def focus_url(self):
+        b = self._ban.get("url")
+        if b is not None:
+            b.focus_entry()
+
+    def draw_jobs(self, force=False):
+        if self._cards is None:
+            return
+        a, c, px = self.app, self._cards.cv, self.ui.px
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 1:
+            return
+        now = time.time()
+        with a.jobs_lock:
+            jds = {str(k): dict(v) for k, v in a.active_jobs.items()}
+        cards = [win_job_card(sid, a._job_ui_rows[sid], jds.get(sid) or {}, now) for sid in a._job_ui_order if sid in a._job_ui_rows]
+        idle = None if cards else a.win_idle()
+        if not self._changed("cards", repr((w, h, cards, idle))) and not force:
+            return
+        c.delete("all")
+        if not cards:
+            self._draw_idle(c, w, h, idle)
+            c.configure(scrollregion=(0, 0, w, h))
+            return
+        y = 0
+        for card in cards:
+            y = self._draw_card(c, y, w, card) + px(10)
+        c.configure(scrollregion=(0, 0, w, max(h, y - px(10))))
+
+    def _draw_idle(self, c, w, h, d):
+        ui, px = self.ui, self.ui.px
+        ui.draw_box(c, 0, 0, w, h, px(12), TH.card, TH.line, TH.bg)
+        col, y, r = {"ok": TH.ok, "warn": TH.warn}.get(d["tone"], TH.dim), h // 2, px(44)
+        bg, ln = ui_mix(col, TH.card, .16), ui_mix(col, TH.card, .5)
+        ui.draw_box(c, w // 2 - r // 2, y - px(52), w // 2 - r // 2 + r, y - px(52) + r, r // 2, bg, ln, TH.card)
+        c.create_image(w // 2, y - px(30), image=ui.icon(d["icon"], col, 22))
+        f, fs = ui.font(14, "bold"), ui.font(12)
+        c.create_text(w // 2, y + px(14), text=ui.fit(d["title"], f, w - px(40)), fill=TH.text, font=f)
+        if d.get("sub"):
+            c.create_text(w // 2, y + px(27), text=d["sub"], fill=TH.muted, font=fs, width=max(50, w - px(60)), justify="center", anchor="n")
+
+    def _draw_card(self, c, y0, w, j):
+        """Karta převodu: název výstupu, zdroj, pruh, stav s krokem, vpravo zbývající čas. Vrátí spodní okraj."""
+        ui, px = self.ui, self.ui.px
+        edge, bar, pct_c = TH.job[j["look"]]
+        y1 = y0 + px(104)
+        ui.accent_box(c, 0, y0, w, y1, px(12), TH.card, TH.line, edge)
+        l, r = px(20), w - px(18)
+        f, fm, pt, pw = ui.font(14, "bold"), ui.font(16, "bold", True), "", 0
+        if j["show_pct"]:
+            pt = f"{win_num(j['pct'])} %"
+            pw = fm.measure(pt) + px(16)
+            c.create_text(r, y0 + px(21), text=pt, fill=pct_c, font=fm, anchor="e")
+        c.create_text(l, y0 + px(20), text=ui.fit(j["title"], f, r - l - pw), fill=TH.text, font=f, anchor="w")
+        fs = ui.font(11)
+        if j["src"]:
+            tail = f" · {j['titul']}" if j["titul"] else ""
+            c.create_image(l, y0 + px(40), image=ui.icon("film", TH.dim, 13), anchor="w")
+            c.create_text(l + px(19), y0 + px(40), text=ui.fit(j["src"], fs, r - l - px(19) - pw - fs.measure(tail)) + tail,
+                          fill=TH.muted, font=fs, anchor="w")
+        ui.bar(c, l, y0 + px(54), r, px(8), j["pct"] / 100.0, bar, TH.track, TH.card)
+        y, ft, fb = y0 + px(82), ui.font(12), ui.font(12, "bold")
+        x2 = r
+        for t, col, fo in ((j["clock"] and " · " + j["clock"], TH.muted, ft), (j["left"], TH.muted if j["stopped"] else TH.warn_t, fb if not j["stopped"] else ft),
+                           (j["amount"] and j["amount"] + "   ", TH.muted, ft)):
+            if t:
+                c.create_text(x2, y, text=t, fill=col, font=fo, anchor="e")
+                x2 -= fo.measure(t)
+        # zleva podle důležitosti; co se na úzké okno nevejde, vynechá se (stav zůstane vždy)
+        room, fr = x2 - l - px(12), ui.font(12, "normal", True)
+
+        def chip_w(t, icon=None, tag=False):
+            return ui.font(10 if tag else 11, "normal" if tag else "bold", tag).measure(t) + px(12 if tag else 14) + (px(16) if icon else 0) + px(6)
+        gi = "gpu" if j["gpu"] else "cpu"
+        items = [(0, "state", chip_w(j["state"])), (3, "enc", chip_w(j["enc"], gi) if j["enc"] else 0), (1, "step", chip_w(j["step"]) if j["step"] else 0),
+                 (4, "id", chip_w(f"#{j['id']}", tag=True) + px(4)), (2, "rate", fr.measure(j["rate"]) + px(14) if j["rate"] else 0),
+                 (5, "run", ft.measure(j["run"]) if j["run"] else 0)]
+        keep = {k for _, k, wd in items if wd}
+        for _, k, wd in sorted(items, reverse=True):
+            if sum(i[2] for i in items if i[1] in keep) > room and k != "state":
+                keep.discard(k)
+        x = l
+        for _, k, _w in items:
+            if k not in keep:
+                continue
+            if k == "state":
+                x = ui.chip(c, x, y, j["state"], j["chip"]) + px(6)
+            elif k == "enc":
+                x = ui.chip(c, x, y, j["enc"], "hw" if j["gpu"] else "slate", icon=gi) + px(6)
+            elif k == "step":
+                x = ui.chip(c, x, y, j["step"], "sky") + px(6)
+            elif k == "id":
+                x = ui.chip(c, x, y, f"#{j['id']}", "tag") + px(10)
+            else:
+                c.create_text(x, y, text=j[k], fill=TH.text2 if k == "rate" else TH.muted, font=fr if k == "rate" else ft, anchor="w")
+                x += (fr if k == "rate" else ft).measure(j[k]) + px(14)
+        return y1
+
+    # ------------------------------------------------------------------ vytížení (patička)
+    def draw_load(self):
+        """CPU, RAM, grafiky a místo na disku pro převody: modře převody, šedě celý počítač (jako karta workeru na webu)."""
+        c, ui, px = self.load_cv, self.ui, self.ui.px
+        w = c.winfo_width()
+        items = self.app.win_load()
+        c.delete("all")
+        if w <= 1 or not items:
+            return
+        pad, gap, y = px(16), px(22), px(22)
+        fb, fm = ui.font(11, "bold"), ui.font(11, "normal", True)
+
+        def widths(with_hb):
+            return [fb.measure(i["lbl"]) + px(8) + (px(6) if i["bar"] else 0) + fm.measure(i["text"]) +
+                    ((px(8) + fm.measure(i["hb"])) if i["hb"] and with_hb else 0) for i in items]
+        for with_hb in (True, False):                 # na úzkém okně nejdřív zmizí podíl převodů, pak místo na disku
+            ws = widths(with_hb)
+            bars = sum(1 for i in items if i["bar"])
+            bw = (w - 2 * pad - gap * (len(items) - 1) - sum(ws)) // max(1, bars)
+            if bw >= px(44):
+                break
+        if bw < px(30) and len(items) > 2:
+            items = [i for i in items if i["bar"]]
+            ws = widths(False)
+            bw = max(px(16), (w - 2 * pad - gap * (len(items) - 1) - sum(ws)) // max(1, len(items)))
+        x = pad
+        for i in items:
+            c.create_text(x, y, text=i["lbl"], fill=TH.muted, font=fb, anchor="w")
+            x += fb.measure(i["lbl"]) + px(8)
+            if i["bar"]:
+                ui.bar(c, x, y - px(4), x + bw, px(8), i["frac_hb"], TH.load_hb, TH.load_track, TH.head,
+                       frac2=i["frac"], color2=TH.warn if i.get("warn") else TH.load_sys)
+                x += bw + px(6)
+            c.create_text(x, y, text=i["text"], fill=TH.warn_t if i.get("warn") else TH.label, font=fm, anchor="w")
+            x += fm.measure(i["text"])
+            if i["hb"] and with_hb:
+                c.create_text(x + px(8), y, text=i["hb"], fill=TH.accent, font=fm, anchor="w")
+                x += px(8) + fm.measure(i["hb"])
+            x += gap
+
+    # ------------------------------------------------------------------ Nastavení
+    def _page_set(self, p):
+        ui, px = self.ui, self.ui.px
+        h, sw = px(38) * len(self.SECTIONS) + px(12), px(184)
+        side = self.side_cv = tk.Canvas(p, width=sw, height=h, bg=TH.bg, bd=0, highlightthickness=0, cursor="hand2", takefocus=1)
+        side.pack(side="left", anchor="n", padx=(0, px(12)))
+        side.bind("<Button-1>", lambda e: self._section((e.y - px(6)) // px(38)))
+        side.bind("<Up>", lambda e: self._section(self._sec_i() - 1))
+        side.bind("<Down>", lambda e: self._section(self._sec_i() + 1))
+        side.bind("<FocusIn>", lambda e: self._draw_side())
+        side.bind("<FocusOut>", lambda e: self._draw_side())
+        self._draw_side()
+        right = tk.Frame(p, bg=TH.bg)
+        right.pack(side="left", fill="both", expand=True)
+        self._right, self._unsaved_bar = right, None
+        sc = UiScroll(right, ui)
+        sc.pack(fill="both", expand=True)
+        card = UiCard(sc.body, ui)
+        card.pack(fill="x")
+        getattr(self, "_set_" + self.section)(card.body)
+        self._refresh_notes()
+
+    def _sec_i(self):
+        return [s[0] for s in self.SECTIONS].index(self.section)
+
+    def _section(self, i):
+        i = max(0, min(len(self.SECTIONS) - 1, int(i)))
+        had = self.side_cv.focus_get() is self.side_cv
+        self.show("set", self.SECTIONS[i][0])
+        if had:
+            self.side_cv.focus_set()
+
+    def _draw_side(self):
+        ui, px, c = self.ui, self.ui.px, self.side_cv
+        c.delete("all")
+        w, h = px(184), px(38) * len(self.SECTIONS) + px(12)
+        ui.draw_box(c, 0, 0, w, h, px(12), TH.card, TH.accent if c.focus_get() is c else TH.line, TH.bg)
+        for i, (k, ic, t) in enumerate(self.SECTIONS):
+            y, on = px(6) + i * px(38), k == self.section
+            if on:
+                ui.draw_box(c, px(6), y, px(178), y + px(38), px(8), TH.side_on, TH.side_on_line, TH.card)
+            c.create_image(px(18), y + px(19), image=ui.icon(ic, TH.accent if on else TH.muted, 16), anchor="w")
+            c.create_text(px(42), y + px(19), text=wc.T(t), fill=TH.side_on_t if on else TH.text2, font=ui.font(12, "bold"), anchor="w")
+            if k == "conn" and self.app.conn_changed():        # neuložená změna čeká i po přepnutí jinam
+                ui.draw_box(c, px(164), y + px(15), px(172), y + px(23), px(4), TH.warn, None, TH.side_on if on else TH.card)
+
+    def _title(self, b, t, sub=""):
+        self._label(b, t, 14, "bold").pack(anchor="w")
+        if sub:
+            self._wrap(self._label(b, sub, 11, fg=TH.muted, justify="left"), b).pack(anchor="w", pady=(self.ui.px(1), 0))
+
+    def _wrap(self, lbl, parent, take=0):
+        """Text se zalamuje podle šířky rámu parent (take = kolik bodů z ní zabírá něco jiného)."""
+        def _fit(_e=None):
+            try:
+                lbl.config(wraplength=max(self.ui.px(120), parent.winfo_width() - (take() if callable(take) else take)))
+            except tk.TclError:
+                pass
+        parent.bind("<Configure>", _fit, add="+")
+        return lbl
+
+    def _row(self, b, title, sub, make, first=False, key=""):
+        """Řádek nastavení: vlevo název a vysvětlení, vpravo prvek (make(rám) → prvek); key = kde se ukáže „Uloženo“."""
+        px = self.ui.px
+        if not first:
+            tk.Frame(b, bg=TH.row_line, height=1).pack(fill="x", pady=(px(10), 0))
+        r = tk.Frame(b, bg=TH.card)
+        r.pack(fill="x", pady=(px(10), 0))
+        w = make(r)
+        w.pack(side="right", anchor="center")
+        sv = tk.Canvas(r, width=1, height=px(20), bg=TH.card, bd=0, highlightthickness=0)
+        sv.pack(side="right", padx=px(8))
+        if key:
+            self._flash[key] = sv
+        l = tk.Frame(r, bg=TH.card)
+        l.pack(side="left", fill="x", expand=True, padx=(0, px(6)))
+        self._label(l, title, 12, "bold", TH.label).pack(anchor="w")
+        s = self._wrap(self._label(l, sub, 11, fg=TH.muted, justify="left"), l)
+        if sub:
+            s.pack(anchor="w")
+        return w, s
+
+    def saved(self, key):
+        """„✓ Uloženo“ vedle volby, zmizí po třech sekundách."""
+        c = self._flash.get(key)
+        ui, px = self.ui, self.ui.px
+        try:
+            f, t = ui.font(11, "bold"), wc.T("set_saved")
+            c.delete("all")
+            c.config(width=px(18) + f.measure(t) + 2)
+            c.create_image(0, px(10), image=ui.icon("check", TH.ok, 14), anchor="w")
+            c.create_text(px(18), px(10), text=t, fill=TH.ok_t, font=f, anchor="w")
+
+            def _off():
+                try:
+                    c.delete("all")
+                    c.config(width=1)
+                except tk.TclError:
+                    pass
+            c.after(3000, _off)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _note(self, key, parent):
+        """Místo pro měnící se poznámku („✓ čtení v pořádku“, „⚠ složka není dostupná“) – obsah dodá _refresh_notes."""
+        c = tk.Canvas(parent, width=1, height=self.ui.px(18), bg=str(parent.cget("bg")), bd=0, highlightthickness=0)
+        self._notes[key] = c
+        return c
+
+    def _refresh_notes(self):
+        """Poznámky u polí Připojení, lišta neuložených změn a proměnlivé části ostatních oddílů."""
+        ui, px = self.ui, self.ui.px
+        for key, (tone, text) in self.app.win_notes().items():
+            c = self._notes.get(key)
+            if c is None or not self._changed("note_" + key, (tone, text, str(c))):
+                continue
+            c.delete("all")
+            if not text:
+                c.config(width=1)
+                continue
+            f = ui.font(11)
+            ico, col, col_t = {"ok": ("check", TH.ok, TH.ok_t), "relay": ("relay", TH.accent, TH.accent_t), "upd": ("arrow-up-circle", TH.accent, TH.accent_t)}.get(tone, ("alert", TH.warn, TH.warn_t))
+            c.config(width=px(17) + f.measure(text) + 2)
+            c.create_image(0, px(9), image=ui.icon(ico, col, 13), anchor="w")
+            c.create_text(px(17), px(9), text=text, fill=col_t, font=f, anchor="w")
+        if self.section == "conn":
+            self._refresh_unsaved()
+        elif self.section == "start":
+            self._refresh_autostart()
+        elif self.section == "prog":
+            self._refresh_gpu()
+        self._draw_side()
+
+    def _field(self, b, key, title, var, btn=None):
+        ui, px = self.ui, self.ui.px
+        hh = tk.Frame(b, bg=TH.card)
+        hh.pack(fill="x", pady=(px(10), px(4)))
+        self._label(hh, title, 12, "bold", TH.text2).pack(side="left")
+        self._note(key, hh).pack(side="left", padx=px(10))
+        q = tk.Frame(b, bg=TH.card)
+        q.pack(fill="x")
+        if btn:
+            UiButton(q, ui, btn[0], icon=btn[1], command=btn[2]).pack(side="right", padx=(px(8), 0))
+        UiEntry(q, ui, var, on_return=self._save_conn).pack(side="left", fill="x", expand=True)
+
+    def _set_conn(self, b):
+        a = self.app
+        self._title(b, wc.T("wnd_set_conn"), wc.T("wnd_conn_d"))
+        self._field(b, "url", wc.T("wnd_f_url"), a.url_var, (wc.T("wnd_find"), "search", a.discover_manager_clicked))
+        self._field(b, "name", wc.T("wnd_f_name"), a.name_var)
+        self._field(b, "in", wc.T("wnd_f_in"), a.in_var, (wc.T("wnd_pick"), "folder", a.browse_in))
+        self._field(b, "out", wc.T("wnd_f_out"), a.out_var, (wc.T("wnd_pick"), "folder", a.browse_out))
+
+    def _refresh_unsaved(self):
+        """Lišta „Neuložené změny“ u Připojení."""
+        want, px = self.app.conn_changed(), self.ui.px
+        if want and self._unsaved_bar is None:
+            k = self._unsaved_bar = UiCard(self._right, self.ui, pad=10, line=TH.select)
+            k.pack(side="bottom", fill="x", pady=(px(10), 0), before=self._right.winfo_children()[0])
+            self._label(k.body, wc.T("sec_net_unsaved"), 12, "bold", TH.warn_t).pack(side="left", padx=px(6))
+            UiButton(k.body, self.ui, wc.T("wnd_save_check"), icon="save", kind="pri", command=self._save_conn).pack(side="right")
+            UiButton(k.body, self.ui, wc.T("ed_close_discard"), command=self.app.discard_conn).pack(side="right", padx=px(8))
+        elif not want and self._unsaved_bar is not None:
+            self._unsaved_bar.destroy()
+            self._unsaved_bar = None
+
+    def _save_conn(self):
+        self.app.save_config()
+        self._refresh_notes()
+
+    def conn_edited(self):
+        """Uživatel (nebo Manager) změnil pole Připojení."""
+        if self.tab == "set":
+            self._refresh_notes()
+
+    def _set_start(self, b):
+        a, ui = self.app, self.ui
+        self._title(b, wc.T("wnd_set_start"))
+
+        def ch(key, fn):
+            def _f(_v=None):
+                fn()
+                self.saved(key)
+            return _f
+        self._row(b, wc.T("wnd_auto"), wc.T("wnd_auto_d"), lambda r: UiSegment(
+            r, ui, [("off", wc.T("wnd_auto_off")), ("after_login", wc.T("wnd_auto_on"))], a.autostart_mode_var,
+            ch("auto", a.on_autostart_mode_changed)), first=True, key="auto")
+        self._auto_box = tk.Frame(b, bg=TH.card)
+        self._auto_box.pack(fill="x")
+        self._row(b, wc.T("wnd_tray"), wc.T("wnd_tray_d"), lambda r: UiSwitch(r, ui, a.start_tray_var, ch("tray", a.on_tray_checkbox_changed)), key="tray")
+        self._row(b, wc.T("wnd_x"), wc.T("wnd_x_d"), lambda r: UiSwitch(r, ui, a.skip_prompt_var, ch("x", a.on_tray_checkbox_changed)), key="x")
+        self._row(b, wc.T("wnd_desk"), "", lambda r: UiSwitch(r, ui, a.desk_sc_var, ch("desk", a.on_shortcuts_pref_changed)), key="desk")
+        self._row(b, wc.T("wnd_smenu"), "", lambda r: UiSwitch(r, ui, a.smenu_sc_var, ch("smenu", a.on_shortcuts_pref_changed)), key="smenu")
+
+    def _refresh_autostart(self):
+        """Upozornění na naplánovanou úlohu Windows (chybí, je stará, čeká se na povolení) s tlačítkem opravy."""
+        d, ui, px = self.app.autostart_note(), self.ui, self.ui.px
+        if not self._changed("auto_note", (d, str(self._auto_box))):
+            return
+        for c in self._auto_box.winfo_children():
+            c.destroy()
+        if not d:
+            tk.Frame(self._auto_box, bg=TH.card, height=1).pack()
+            return
+        fill, line, edge, fg = TH.banner[{"info": "sky", "err": "rose"}.get(d["tone"], "amber")][:4]
+        k = UiCard(self._auto_box, ui, pad=10, fill=fill, line=line)
+        k.pack(fill="x", pady=(px(8), 0))
+        if d.get("btn"):
+            UiButton(k.body, ui, d["btn"], icon="wrench", kind="warn", size="s", enabled=d["enabled"],
+                     command=self.app.repair_autostart_task_clicked).pack(side="right", padx=(px(10), 0))
+        self._wrap(self._label(k.body, d["msg"], 11, "bold", fg, justify="left"), k.body, px(190) if d.get("btn") else 0).pack(side="left")
+
+    def _set_power(self, b):
+        a, ui, px = self.app, self.ui, self.ui.px
+        self._shown_mode = a.power_mode
+        hyb = a.hybrid_cpu or {}
+        tot = int(hyb.get("total_threads") or (os.cpu_count() or 1))
+        self._title(b, wc.T("wnd_set_power"), wc.T("wnd_cpu", WINDOWS_CPU_NAME, int(hyb.get("physical_cores") or tot), tot))
+        self._row(b, wc.T("wnd_mode"), wc.T("wnd_mode_d_" + a.power_mode.lower()), lambda r: tk.Frame(r, bg=TH.card, width=1, height=1), first=True, key="mode")
+        g = tk.Frame(b, bg=TH.card)
+        g.pack(fill="x", pady=(px(8), 0))
+        UiSegment(g, ui, self.modes(), a.power_var, a.set_power_mode).pack(side="left")
+        if a.power_mode == "CUSTOM":
+            self._core_grid(b, hyb, tot)
+        self._row(b, wc.T("wnd_sleep"), wc.T("wnd_sleep_d"), lambda r: UiSegment(
+            r, ui, [("encoding", wc.T("wnd_sleep_enc")), ("always", wc.T("wnd_sleep_always")), ("off", wc.T("wnd_sleep_off"))],
+            a.sleep_mode_var, lambda v: (a.on_sleep_mode_changed(), self.saved("sleep"))), key="sleep")
+        blocked = a.wake_timers_blocked()
+        self._row(b, wc.T("wnd_wake"), wc.T("wnd_wake_blocked" if blocked else "wnd_wake_d"), lambda r: UiSwitch(
+            r, ui, a.wake_check_var, lambda v: (a.on_wake_check_changed(), self.saved("wake")), enabled=not blocked,
+            tip=wc.T("wrk_cap_wake_disabled") if blocked else ""), key="wake")
+
+    def _core_grid(self, b, hyb, tot):
+        """Výběr vláken procesoru pro režim Vybraná jádra."""
+        a, ui, px = self.app, self.ui, self.ui.px
+        g = tk.Frame(b, bg=TH.card)
+        g.pack(fill="x", pady=(px(10), 0))
+        q = tk.Frame(g, bg=TH.card)
+        q.pack(side="right", anchor="n")
+        presets = [("all", "wnd_cores_all")]
+        if hyb.get("has_smt"):
+            presets.append(("no_smt", "wnd_cores_phys"))
+        if hyb.get("is_hybrid"):
+            presets += [("p_only", "wnd_cores_p"), ("e_only", "wnd_cores_e")]
+        for i, (k, t) in enumerate(presets):
+            UiButton(q, ui, wc.T(t), size="s", command=lambda k=k: a.apply_custom_cpu_preset(k)).grid(row=i // 2, column=i % 2, sticky="e", padx=(px(6), 0), pady=(0, px(6)))
+        c = self.core_cv = tk.Canvas(g, height=px(30), bg=TH.card, bd=0, highlightthickness=0, cursor="hand2")
+        c.pack(side="left", fill="x", expand=True)
+        self._core_geo = (tot, set(hyb.get("e_core_indices") or []) if hyb.get("is_hybrid") else set())
+        c.bind("<Configure>", lambda e: self.draw_cores())
+        c.bind("<Button-1>", self._core_click)
+
+    def _core_cols(self):
+        return max(4, (self.core_cv.winfo_width() + self.ui.px(4)) // self.ui.px(34))
+
+    def draw_cores(self):
+        try:
+            c, ui, px = self.core_cv, self.ui, self.ui.px
+            if c.winfo_width() <= 1:
+                return
+        except (AttributeError, tk.TclError):
+            return
+        tot, e_set = self._core_geo
+        cols = self._core_cols()
+        c.config(height=((tot + cols - 1) // cols) * px(32))
+        sel = set(self.app.custom_cores) if self.app.custom_cores else set(range(tot))
+        c.delete("all")
+        f = ui.font(11, "normal", True)
+        for i in range(tot):
+            x, y, on, eco = (i % cols) * px(34), (i // cols) * px(32), i in sel, i in e_set
+            fill = (TH.ecore_on if eco else TH.core_on) if on else TH.core_off
+            ui.draw_box(c, x, y, x + px(30), y + px(28), px(6), fill, (TH.ecore_on_line if eco else TH.core_on_line) if on else TH.core_off_line, TH.card)
+            c.create_text(x + px(15), y + px(14), text=str(i), fill=TH.strong if on else TH.dim, font=f)
+
+    def _core_click(self, e):
+        i = (e.y // self.ui.px(32)) * self._core_cols() + e.x // self.ui.px(34)
+        if 0 <= i < self._core_geo[0] and e.x // self.ui.px(34) < self._core_cols():
+            self.app.toggle_custom_core_idx(int(i))
+
+    def _set_prep(self, b):
+        a, ui = self.app, self.ui
+        self._title(b, wc.T("tab_prep"), wc.T("wnd_prep_d"))
+        ch = lambda key: lambda v: (a.on_svc_help_changed(), self.saved(key))
+        self._row(b, wc.T("wnd_help"), win_plural("wnd_help_d", a.svc_max_slots()), lambda r: UiSegment(
+            r, ui, [("busy", wc.T("wrk_svc_help_busy")), ("idle", wc.T("wrk_svc_help_idle")), ("off", wc.T("wrk_svc_help_off"))],
+            a.svc_help_var, ch("help")), key="help")
+        self._row(b, wc.T("wnd_help_paused"), wc.T("wnd_help_paused_d"), lambda r: UiSwitch(r, ui, a.svc_paused_var, ch("helpp")), key="helpp")
+
+    def _set_prog(self, b):
+        a, ui = self.app, self.ui
+        diag = a.cached_diag or {}
+        hb = str(diag.get("hb_version") or "")
+        bits = [f"HB Worker {CURRENT_VERSION}", f"HandBrake {hb}" if hb[:1].isdigit() else "", a.toolset_text()]
+        self._title(b, wc.T("wnd_set_prog"), " · ".join(x for x in bits if x))
+        _, self._gpu_lbl = self._row(b, wc.T("wrk_gpu_lbl"), " ", lambda r: UiButton(
+            r, ui, wc.T("wrk_gpu_retest_btn"), icon="refresh", size="s", tip=wc.T("wrk_gpu_retest_tip"), command=a.retest_gpu))
+        self._row(b, wc.T("wnd_folder"), APP_ROOT_PATH, lambda r: UiButton(r, ui, wc.T("wnd_open"), icon="folder", size="s", command=a.open_worker_folder))
+        self._row(b, wc.T("wnd_uninstall"), wc.T("wnd_uninstall_d"), lambda r: UiButton(
+            r, ui, wc.T("wnd_uninstall"), icon="trash", kind="danger", size="s", command=a.prompt_uninstall_worker))
+
+    def _refresh_gpu(self):
+        t = self.app.gpu_text()
+        if self._changed("gpu", (t, str(self._gpu_lbl))):
+            self._gpu_lbl.config(text=t)
+
+    # ------------------------------------------------------------------ Log
+    def _page_log(self, p):
+        ui, px, a = self.ui, self.ui.px, self.app
+        t = tk.Frame(p, bg=TH.bg)
+        t.pack(fill="x", pady=(0, px(10)))
+        UiSegment(t, ui, [("all", wc.T("wnd_log_all")), ("jobs", wc.T("wnd_log_jobs")), ("err", wc.T("wnd_log_err"))], self.log_filter,
+                  lambda v: self._fill_log()).pack(side="left")
+        UiButton(t, ui, wc.T("wnd_log_file"), icon="folder", command=a.open_log_file).pack(side="right")
+        self.copy_btn = UiButton(t, ui, wc.T("logs_copy_btn"), icon="copy", command=self._copy_log)
+        self.copy_btn.pack(side="right", padx=px(8))
+        k = UiCard(p, ui, pad=12, fill=TH.log_bg, expand=True)
+        k.pack(fill="both", expand=True)
+        tx = self._logw = tk.Text(k.body, bg=TH.log_bg, fg=TH.text2, bd=0, highlightthickness=0, font=ui.font(12, "normal", True), spacing1=px(2),
+                                  wrap="word", insertwidth=0, selectbackground=TH.select, selectforeground=TH.strong, cursor="arrow")
+        tx.pack(fill="both", expand=True)
+        for tag, col in (("t", TH.dim), ("ok", TH.ok_t), ("warn", TH.warn_t), ("err", TH.err_t)):
+            tx.tag_configure(tag, foreground=col)
+        tx.bind("<Key>", lambda e: None if (e.state & 0x4 and e.keysym.lower() in ("c", "a")) or e.keysym in ("Up", "Down", "Prior", "Next", "Home", "End") else "break")
+        self._fill_log()
+
+    def _log_match(self, ln) -> bool:
+        f = self.log_filter.get()
+        return f == "all" or (f == "err" and ln[1] in ("err", "warn")) or (f == "jobs" and bool(_WIN_LOG_JOB.search(ln[2])))
+
+    def _put_log(self, ln):
+        self._logw.insert("end", ln[0] + "  ", "t")
+        self._logw.insert("end", ln[2] + "\n", ln[1])
+
+    def _fill_log(self):
+        if self._logw is None:
+            return
+        self._logw.delete("1.0", "end")
+        self._log_last = 0
+        self.log_new()
+        self._logw.see("end")
+
+    def log_new(self):
+        """Doplní nové řádky; posouvá se sám, jen dokud si uživatel neodjel nahoru."""
+        if self._logw is None:
+            return
+        new = self.app.log_since(self._log_last)
+        if not new:
+            return
+        self._log_last = new[-1][3]
+        follow = self._logw.yview()[1] >= 0.999
+        for ln in new:
+            if self._log_match(ln):
+                self._put_log(ln)
+        if int(self._logw.index("end-1c").split(".")[0]) > 2200:
+            self._logw.delete("1.0", "400.0")
+        if follow:
+            self._logw.see("end")
+
+    def _copy_log(self):
+        try:
+            t = self._logw.get("sel.first", "sel.last")
+        except tk.TclError:
+            t = "\n".join(f"{ln[0]}  {ln[2]}" for ln in self.app.log_since(0) if self._log_match(ln))
+        self.root.clipboard_clear()
+        self.root.clipboard_append(t)
+        self.copy_btn.set(text=wc.T("wnd_copied"), icon="check")
+        self.root.after(2000, lambda b=self.copy_btn: b.winfo_exists() and b.set(text=wc.T("logs_copy_btn"), icon="copy"))
+
+    # ------------------------------------------------------------------ dotaz přes okno
+    def dialog(self, title, text, buttons, icon="alert", tone="warn", check=None, focus=-1):
+        """Dotaz uprostřed ztmaveného okna. buttons = [(text, ikona, druh, funkce nebo None)] zprava; focus = které se
+        stiskne klávesou Enter (výchozí poslední = bezpečná volba), Esc a křížek dotaz jen zavřou. check = (text, proměnná)
+        je přepínač pod textem."""
+        ui, px = self.ui, self.ui.px
+        self.close_dialog()
+        back = self._grab()
+        ov = self._dlg = tk.Canvas(self.root, bg=TH.shade, bd=0, highlightthickness=0)
+        ov.place(relx=0, rely=0, relwidth=1, relheight=1)
+        ov.bind("<Button-1>", lambda e: "break")
+        if back is not None:
+            self._dlg_img = back
+            ov.create_image(0, 0, image=back, anchor="nw")
+        width = min(px(470), max(px(300), self.root.winfo_width() - px(40)))
+        k = UiCard(ov, ui, pad=20, line=TH.dialog_line)
+        k.place(relx=.5, rely=.5, anchor="center", width=width)
+        b = k.body
+        h = tk.Frame(b, bg=TH.card)
+        h.pack(fill="x")
+        UiButton(h, ui, icon="x", kind="mute", size="s", command=self.close_dialog).pack(side="right")
+        c = self._cv(h, 26, 24)
+        c.pack(side="left")
+        c.create_image(0, px(12), image=ui.icon(icon, {"warn": TH.warn, "err": TH.err}.get(tone, TH.accent), 20), anchor="w")
+        self._label(h, title, 15, "bold", wraplength=width - px(120), justify="left").pack(side="left", padx=(px(4), 0))
+        self._label(b, text, 12, fg=TH.text2, justify="left", wraplength=width - px(42)).pack(anchor="w", pady=(px(10), 0))
+        if check:
+            r = tk.Frame(b, bg=TH.card)
+            r.pack(anchor="w", pady=(px(12), 0))
+            UiSwitch(r, ui, check[1], size=.9).pack(side="left")
+            self._label(r, check[0], 12, fg=TH.text2).pack(side="left", padx=px(8))
+        r = tk.Frame(b, bg=TH.card)
+        r.pack(fill="x", pady=(px(16), 0))
+        made = []
+        for t, ic, kind, fn in buttons:
+            def _go(fn=fn):
+                self.close_dialog()
+                if fn:
+                    fn()
+            made.append(UiButton(r, ui, t, icon=ic, kind=kind, command=_go))
+            made[-1].pack(side="right", padx=(px(8), 0))
+        self.root.bind("<Escape>", lambda e: self.close_dialog())
+        made[focus].focus_set()
+        return ov
+
+    def close_dialog(self):
+        d, self._dlg = self._dlg, None
+        self._dlg_img = None
+        if d is not None:
+            self.root.unbind("<Escape>")
+            try:
+                d.destroy()
+            except tk.TclError:
+                pass
+
+    def _grab(self):
+        """Ztmavený obraz okna pod dotaz. Když ho nejde získat, nebo okno něco překrývá (rohy nemají barvu hlavičky),
+        zůstane jednobarevné tmavé pozadí."""
+        if not _HAS_PIL_TK or not self.visible():
+            return None
+        try:
+            from PIL import ImageGrab
+            self.ui.tip_hide()
+            self.root.update_idletasks()
+            x, y, w, h = self.root.winfo_rootx(), self.root.winfo_rooty(), self.root.winfo_width(), self.root.winfo_height()
+            im = ImageGrab.grab((x, y, x + w, y + h), **({"all_screens": True} if os.name == "nt" else {})).convert("RGB")
+            want = tuple(int(TH.head[i:i + 2], 16) for i in (1, 3, 5))
+            for p in ((2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)):
+                if im.size != (w, h) or max(abs(a - b) for a, b in zip(im.getpixel(p), want)) > 12:
+                    return None
+            return ImageTk.PhotoImage(im.point(lambda v: int(v * .34)), master=self.root)
+        except Exception:
+            return None
+
+
+class _UiBanner(tk.Canvas):
+    """Pruh se stavem nad kartami: ikona, věta, vysvětlení, případně postup, tlačítko nebo pole pro adresu."""
+
+    def __init__(self, parent, ui):
+        self.ui, self.d, self.btn, self.ent = ui, None, None, None
+        super().__init__(parent, height=ui.px(44), bg=TH.bg, bd=0, highlightthickness=0)
+        self.bind("<Configure>", lambda e: self.draw())
+
+    def set(self, d):
+        key = {k: v for k, v in d.items() if k not in ("btn", "btn2", "var", "enter")}
+        key["b"] = [x[:3] for x in (d.get("btn"), d.get("btn2")) if x]
+        if key == self.d:
+            return
+        first, self.d = self.d is None, key
+        fill = TH.banner[d["kind"]][0]
+        for w in self.btn or ():
+            w.destroy()
+        self.btn = [UiButton(self, self.ui, t, icon=ic, kind=kd, size="s", command=fn, bg=fill)
+                    for t, ic, kd, fn in (x for x in (d.get("btn"), d.get("btn2")) if x)]
+        if d.get("var") is not None and first:
+            self.ent = UiEntry(self, self.ui, d["var"], bg=fill, on_return=d.get("enter"))
+        self.draw()
+
+    def focus_entry(self):
+        if self.ent is not None:
+            self.ent.ent.focus_set()
+
+    def draw(self):
+        if not self.d:
+            return
+        ui, px, d = self.ui, self.ui.px, self.d
+        fill, line, edge, fg, pfill, ptrack = TH.banner[d["kind"]]
+        self.delete("all")
+        w, h = self.winfo_width(), px(44)
+        if w <= 1:
+            return
+        ui.accent_box(self, 0, 0, w, h, px(10), fill, line, edge)
+        self.create_image(px(18), h // 2, image=ui.icon(d["icon"], edge, 18), anchor="w")
+        x, r, f, fs = px(46), w - px(14), ui.font(12, "bold"), ui.font(11)
+        for b in self.btn:
+            self.create_window(r, h // 2, window=b, anchor="e")
+            r -= b.winfo_reqwidth() + px(8)
+        if self.btn:
+            r -= px(4)
+        if d.get("frac") is not None:
+            self.create_text(r, h // 2, text=f"{int(d['frac'] * 100)} %", fill=fg, font=ui.font(11, "normal", True), anchor="e")
+            r -= px(44)
+            ui.bar(self, r - px(170), h // 2 - px(3), r, px(6), d["frac"], pfill, ptrack, fill)
+            r -= px(182)
+        t = ui.fit(d["title"], f, r - x)
+        self.create_text(x, h // 2, text=t, fill=fg, font=f, anchor="w")
+        x += f.measure(t) + px(10)
+        if self.ent is not None:
+            self.create_window(x, h // 2, window=self.ent, anchor="w", width=max(px(80), r - x), height=self.ent.h)
+        elif d.get("sub") and r - x > px(60):
+            self.create_text(x, h // 2, text=ui.fit(d["sub"], fs, r - x), fill=ui_mix(fg, fill, .72), font=fs, anchor="w")
+
+
 class HandBrakeWorkerApp:
     def __init__(self, root, cli_restore_state: str = "", is_bg_boot: bool = False, is_desktop_takeover: bool = False, is_autostart_login: bool = False, wait_session0_handover: bool = False):
         self.root = root
+        # okno (2.16.0-dev.19); log() se volá dřív, než okno vznikne
+        self.win = None
+        self.log_lines = collections.deque(maxlen=2000)   # (čas, druh, text, pořadí) pro záložku Log
+        self._log_seq = itertools.count(1)
+        self._log_lock = threading.Lock()
+        self._log_due = False
+        self._ui_err = ("", 0.0)
+        self._load = {}                                   # poslední změřené vytížení pro patičku okna
+        self._job_info = {}                               # úloha -> název výstupu, zdroj, titul, kodér (wc.job_card_info)
+        self._last_done = None                            # poslední dokončený převod
+        self._svc_seen = (0.0, "", "")                    # kdy worker naposledy pomáhal s Přípravou a s čím
+        self.manager_version = ""
+        self.update_target = ""                           # verze, na kterou worker přechází nebo čeká
+        self.update_waiting = False                       # nová verze čeká, až doběhnou převody
+        self._ever_connected_logged = False
         self.is_bg_boot = bool(is_bg_boot or get_current_windows_session_id() == 0)
         self.is_desktop_takeover = bool(is_desktop_takeover)
         self.is_autostart_login = bool(is_autostart_login)
@@ -3272,7 +5408,11 @@ class HandBrakeWorkerApp:
         self.update_retry_state = {}      # O4: neúspěšné pokusy o aktualizaci (1. → 5 min, 2. → 6 h)
         self._ota_clear_at = 0.0
         self.is_in_tray = False
-        self._autostart_tip_win = None
+        self._win_zoomed = False
+        self._painting = False            # okno se právě kreslí skryté (_show_painted)
+        self._win_hidden = True           # okno nebylo vidět (start, lišta u hodin, minimalizace) – viz _on_root_state_event
+        self._paint_ms = 0.0              # nejdelší vykreslení okna od startu (do souboru s logem)
+        self._hidden_at = time.monotonic()  # od kdy okno není vidět (rozbor pomalého otevření, 2.16.0-dev.29)
         self._smb_connect_lock = threading.Lock()
         self._smb_alias = {}            # "\\\\host\\share" (malými) -> "\\\\jiný-název\\share" (konflikt se síťovými disky uživatele)
         self._smb_alias_logged = set()
@@ -3295,8 +5435,6 @@ class HandBrakeWorkerApp:
             "ui_lang": "",
             "start_in_tray": False,
             "skip_tray_prompt": False,
-            "show_log": False,
-            "show_options_bar": False,
             "autostart_mode": "off",
             "run_on_startup": False,
             "run_before_login": False,
@@ -3304,7 +5442,11 @@ class HandBrakeWorkerApp:
             "custom_cores": []
         }
         self.needs_manager_url_setup = False
-        self.url_setup_banner_visible = False
+        self._mgr_folders_seen = False      # Manager už poslal výchozí složky (i prázdné); do té doby se neví, jestli nějaké jsou
+        self._last_udp_discovery_ts = 0.0   # kdy worker naposledy hledal Manager, který neodpovídal
+        self._url_check = False             # po uložení se právě ověřuje nová adresa Manageru
+        self._url_in_use = ""               # adresa, se kterou worker pracoval naposledy (rozdělané přenosy)
+        self._ping_fail_n = 0               # nepovedená hlášení nečinného workeru po sobě
         self.load_config()
         self._start_tray_val = bool(self.config.get("start_in_tray", self.config.get("tray_minimize", False)))
         self._skip_prompt_val = bool(self.config.get("skip_tray_prompt", False))
@@ -3317,10 +5459,13 @@ class HandBrakeWorkerApp:
         try:
             # navázání na Manager (app/manager_binding.json): od Manageru s jiným ID worker nic nepřijme
             wc.manager_bind_log_fn = lambda m: self.log(m)
+            wc.MGR_UPDATE.log_fn = lambda m: self.log(m)
+            wc.manager_moved_fn = self._manager_moved        # proxy před Managerem přesměrovává (http → https)
             wc.init_manager_binding(APP_ROOT_PATH)
         except Exception:
             pass
         self.auto_sync_zero_config_from_manager()
+        self._url_in_use = str(self.config.get("server_url") or "")
         _lang_default = wc.default_ui_lang()                    # no language in config.json yet → language of Windows
         cfg_lang = str(self.config.get("ui_lang") or self.config.get("lang") or _lang_default).strip().lower()
         if cfg_lang not in ("cs", "en"):
@@ -3328,7 +5473,7 @@ class HandBrakeWorkerApp:
         self.config["ui_lang"] = cfg_lang
         wc.set_worker_lang(cfg_lang)
         self.pending_lang_override = cfg_lang
-        wc.sync_locales_from_manager(self.config.get("server_url"))
+        wc.sync_locales_from_manager(self.config.get("server_url"), self.log)
 
         is_first_run_boot = bool(self.config.pop("first_run_just_completed", False))
         if is_first_run_boot:
@@ -3343,8 +5488,7 @@ class HandBrakeWorkerApp:
             self._atomic_save_config()
 
         self.root.title(f"HB Cluster Worker [{self.config['worker_name']}] v{CURRENT_VERSION}")
-        self.root.configure(bg="#090d16")
-        self.root.resizable(True, False)
+        self.root.configure(bg=TH.bg)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close_button_clicked)
         self.root.bind("<Map>", self._on_root_state_event)
         self.root.bind("<Unmap>", self._on_root_state_event)
@@ -3357,6 +5501,11 @@ class HandBrakeWorkerApp:
         self.held_lock = threading.Lock()
         self.handshake_lock = threading.Lock()
         self.is_running = True
+        self._leave_lock = threading.Lock()      # odhlášení u Manageru (konec, vypnutí, uspání) – 2.16.0-dev.19
+        self._leaving = ""
+        self._woken_at = 0.0                              # kdy Windows naposledy oznámily probuzení
+        self._leaving_ts = 0.0
+        self._session_query_ts = 0.0
         self.accept_jobs = bool(self.config.get("accept_jobs", True))
         self.pending_accept_override = None
         self.force_update_check = True
@@ -3380,6 +5529,7 @@ class HandBrakeWorkerApp:
         self.remote_win_binaries = None
         self.remote_binary_gen = None
         self.handshake_state = {"verified": False, "inputs_ok": False, "outputs_ok": False}
+        self.shares = wc.ShareWatch()        # zadané složky, které worker nevidí → po chvíli přes Manager (2.16.0-dev.21)
         self.last_logged_handshake = None
         self.manager_reachable = True
         self.is_online_state = False
@@ -3388,14 +5538,7 @@ class HandBrakeWorkerApp:
         self._job_ui_rows = {}
         self._job_ui_order = []
         self._job_ui_start_ts = {}
-        self._kofi_hover = False
         self._kofi_images = {}
-        self._kofi_active_img = None
-        self._job_table_headings = {
-            "id": "ID", "file": "Processed File", "prog": "Progress",
-            "fps": "Speed / FPS", "elapsed": "Elapsed", "eta": "Remaining (ETA)"
-        }
-        self.log_visible = bool(self.config.get("show_log", False))
         _sm = str(self.config.get("sleep_prevention_mode") or "encoding").strip().lower()
         self.sleep_prevention_mode = _sm if _sm in ("encoding", "always", "off") else "encoding"
         self._last_job_activity_ts = 0.0     # chytrý režim spánku: konec poslední úlohy
@@ -3404,11 +5547,6 @@ class HandBrakeWorkerApp:
         self._sleep_tick_ts = 0.0
         self._wake_check_until = 0.0
         self._wake_arm_ts = 0.0
-        has_basic_cfg = bool(self.config.get("server_url") and (self.config.get("inputs_dir") or self.config.get("outputs_dir"))) and not self.needs_manager_url_setup
-        self.options_visible = not has_basic_cfg
-        self.options_autohide_remaining = 0
-        self._options_autohide_after_id = None
-        self._options_last_reset_ts = 0.0
         self._tk_win_icon_ref = None
         self._win_hicon_small = None
         self._win_hicon_big = None
@@ -3423,8 +5561,6 @@ class HandBrakeWorkerApp:
         apply_process_power_and_affinity(None, "FULL", hybrid_info=self.hybrid_cpu, custom_cores=self.custom_cores)
         self.update_sleep_prevention_state()
 
-        self.init_aa_icons()
-        self.setup_dark_theme()
         self.create_widgets()
         try:
             _hbw_ico = os.path.join(APP_ROOT_PATH, "hbw.ico")
@@ -3432,8 +5568,7 @@ class HandBrakeWorkerApp:
                 self.root.iconbitmap(_hbw_ico)
         except Exception:
             pass
-        self.refresh_ui_language()
-        self.apply_window_geometry()
+        self.apply_current_power_state_now()
         self.root.title(f"HB Worker [{self.config['worker_name']}] v{CURRENT_VERSION}")
         self.tray_icon = Win32TrayIcon(self)
         self.refresh_tray_and_window_icon(force=True)
@@ -3452,12 +5587,8 @@ class HandBrakeWorkerApp:
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
-            self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
             if self.needs_manager_url_setup:
-                try:
-                    self.quick_url_ent.focus_set()
-                except Exception:
-                    pass
+                self.win.focus_url()
         elif ota_restore_state == "tray":
             self.hide_to_tray()
         elif ota_restore_state == "minimized":
@@ -3465,19 +5596,16 @@ class HandBrakeWorkerApp:
             self._cached_win_state = "iconic"
             self.root.deiconify()        # a never-mapped Tk window has to be mapped first, otherwise iconify() only
             self.root.iconify()          # remembers the state and the window would not appear on the taskbar at all
-            self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
         elif ota_restore_state == "normal":
             # window was open before the update → open again (start_in_tray applies to starts with Windows only)
             self.is_in_tray = False
             self.root.deiconify()
-            self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
         else:
             if self.is_bg_boot or self.is_desktop_takeover or self.wait_session0_handover or (self.is_autostart_login and self.config.get("start_in_tray")):
                 self.hide_to_tray()
             else:
                 self.is_in_tray = False
                 self.root.deiconify()
-                self.root.after(80, lambda: apply_windows_dark_titlebar(self.root))
 
         raw_auto = str(self.config.get("autostart_mode") or "").strip().lower()
         if raw_auto == "before_login" or (not raw_auto and self.config.get("run_before_login")):
@@ -3581,6 +5709,7 @@ class HandBrakeWorkerApp:
         threading.Thread(target=self.power_manager_loop, daemon=True).start()
         threading.Thread(target=self.held_jobs_upload_loop, daemon=True).start()
         threading.Thread(target=self.worker_loop, daemon=True).start()
+        self.start_service_tasks()
         self.gpu_probe.start()
         self.gpu_load.start()
 
@@ -3589,591 +5718,713 @@ class HandBrakeWorkerApp:
         with self.jobs_lock:
             return any(jd.get("hw_enc") for jd in self.active_jobs.values())
 
-    def _get_kofi_image(self, is_evening: bool, hover: bool):
-        key = (bool(is_evening), bool(hover))
-        if key not in self._kofi_images:
-            col_hex = "#fbbf24" if hover else "#94a3b8"
-            photo = None
-            if _HAS_PIL_TK:
-                try:
-                    photo = _render_kofi_photo_pil(bool(is_evening), col_hex)
-                except Exception:
-                    photo = None
-            if photo is None:
-                try:
-                    photo = _render_kofi_photo_fallback(bool(is_evening), col_hex)
-                except Exception:
-                    photo = None
-            if photo is not None:
-                self._kofi_images[key] = photo
-        return self._kofi_images.get(key)
+    # ==================================================================== okno (2.16.0-dev.19)
+    def create_widgets(self):
+        """Proměnné Nastavení (mění je uživatel v okně i Manager) a okno samotné – viz WorkerWindow."""
+        r = self.root
+        r.report_callback_exception = self._on_ui_error
+        self.url_var = tk.StringVar(r, str(self.config.get("server_url") or ""))
+        self.name_var = tk.StringVar(r, str(self.config.get("worker_name") or ""))
+        self.in_var = tk.StringVar(r, self.get_cfg_share_dir("inputs_dir"))
+        self.out_var = tk.StringVar(r, self.get_cfg_share_dir("outputs_dir"))
+        self.start_tray_var = tk.BooleanVar(r, bool(self._start_tray_val))
+        self.skip_prompt_var = tk.BooleanVar(r, bool(self._skip_prompt_val))
+        self.autostart_mode_var = tk.StringVar(r, self.get_autostart_mode())
+        self.sleep_mode_var = tk.StringVar(r, self.sleep_prevention_mode)
+        self.wake_check_var = tk.BooleanVar(r, bool(self.wake_check))
+        self.svc_help_var = tk.StringVar(r, str(self.config.get("svc_help") or "busy"))
+        self.svc_paused_var = tk.BooleanVar(r, bool(self.config.get("svc_help_paused", False)))
+        self.desk_sc_var = tk.BooleanVar(r, bool(self.config.get("desktop_shortcut", True)))
+        self.smenu_sc_var = tk.BooleanVar(r, bool(self.config.get("start_menu_shortcut", True)))
+        self.accept_var = tk.BooleanVar(r, bool(self.accept_jobs))
+        self.power_var = tk.StringVar(r, self.power_mode)
+        for v in (self.url_var, self.name_var, self.in_var, self.out_var):
+            v.trace_add("write", lambda *a: self.win is not None and self.win.conn_edited())
+        self.win = WorkerWindow(self)
 
-    def init_aa_icons(self):
-        self.icons = {
-            "save": tk.PhotoImage(data=wc.render_rgba_png_bytes("save", "#ffffff", 18)),
-            "play": tk.PhotoImage(data=wc.render_rgba_png_bytes("play", "#ffffff", 18)),
-            "pause": tk.PhotoImage(data=wc.render_rgba_png_bytes("pause", "#ffffff", 18)),
-            "bolt_hdr": tk.PhotoImage(data=wc.render_rgba_png_bytes("bolt", "#38bdf8", 18)),
-            "bolt_btn": tk.PhotoImage(data=wc.render_rgba_png_bytes("bolt", "#38bdf8", 18)),
-            "cog": tk.PhotoImage(data=wc.render_rgba_png_bytes("cog", "#e2e8f0", 18)),
-            "stop": tk.PhotoImage(data=wc.render_rgba_png_bytes("stop", "#ffffff", 18)),
-            "search": tk.PhotoImage(data=wc.render_rgba_png_bytes("search", "#38bdf8", 16)),
-        }
-        for eve in (False, True):
-            for hov in (False, True):
-                self._get_kofi_image(eve, hov)
+    def _on_ui_error(self, exc, val, tb):
+        """Chyba v okně nesmí zmizet beze stopy (pythonw nemá konzoli): jednou za minutu do logu."""
+        sig = f"{getattr(exc, '__name__', exc)}: {val}"
+        if sig != self._ui_err[0] or time.time() - self._ui_err[1] > 60:
+            self._ui_err = (sig, time.time())
+            write_file_log("[UI] " + "".join(traceback.format_exception(exc, val, tb))[-1500:])
 
-    def setup_dark_theme(self):
-        style = ttk.Style(self.root)
+    def _win_refresh(self):
+        """Překreslí okno podle stavu – z libovolného vlákna."""
+        def _upd():
+            if self.win is not None and self.root.winfo_exists():
+                self.win.refresh()
+        self.run_in_main_thread(_upd)
+
+    # ---- co okno ukazuje
+    def storage_view(self) -> tuple:
+        """Úložiště pro okno a ikonu: (ok | relay | checking | problem, co je špatně).
+        relay = přenáší Manager: složka není zadaná nebo je relay zapnutý ručně (bez poznámky), nebo ji worker nevidí
+        (2.16.0-dev.21; in | out | both = není dostupná, diff_in | diff_out = Manager vidí jinou složku).
+        problem = složku nevidí ani Manager (mgr_in | mgr_out), úlohy čekají."""
+        hs = self.handshake_state or {}
+        if not hs.get("verified"):
+            return "checking", ""
+        if self.is_storage_ok():
+            return "ok", ""
+        ready, (in_set, out_set) = self.storage_ready(), self.shares_set()
+        i, o = bool(hs.get("inputs_ok")) or not in_set, bool(hs.get("outputs_ok")) or not out_set
+        if (i and o) or not self._shares_checked():
+            return ("relay" if ready else "checking"), ""
+        bad = hs.get("local") or (False, False)     # které zadané složky nejsou z počítače dostupné (ostatní vidí Manager jinak)
+        what = {(True, True): "both", (True, False): "in", (False, True): "out"}.get(tuple(bad), "diff_in" if not i else "diff_out")
+        if ready:
+            return "relay", what if self.shares.sides() else ""
+        mgr = [n for n, seen, ok in (("mgr_in", i, self.shares.mgr_ok[0]), ("mgr_out", o, self.shares.mgr_ok[1])) if not seen and not ok]
+        if time.time() - self._icon_start_ts < 90 or not mgr:
+            return "checking", ""           # Windows složky teprve připojují, nebo je za chvíli zastoupí Manager
+        return "problem", mgr[0]
+
+    def win_state(self) -> tuple:
+        """Stav spojení v hlavičce okna: (barva štítku, text)."""
+        if self.needs_manager_url_setup:
+            return "amber", wc.T("wnd_st_nourl")
+        if wc.foreign_manager_id():
+            return "amber", wc.T("wnd_st_foreign")
+        if wc.approval_state and self.manager_reachable:
+            return ("amber", wc.T("wnd_st_pending")) if wc.approval_state == "worker_pending" else ("rose", wc.T("wnd_st_refused"))
+        if not self.is_online_state:
+            if wc.MGR_UPDATE.active():
+                return "indigo", wc.T("wnd_st_mgr_upd")          # výpadek, o kterém worker věděl předem (2.16.0-dev.26)
+            return ("rose", wc.T("wnd_st_offline")) if self._initial_conn_checked else ("sky", wc.T("wnd_st_connecting"))
+        return {"ok": ("emerald", wc.T("wnd_st_ok")), "relay": ("sky", wc.T("wnd_st_relay")),
+                "checking": ("sky", wc.T("wnd_st_checking"))}.get(self.storage_view()[0], ("amber", wc.T("wnd_st_storage")))
+
+    def win_banners(self) -> list:
+        """Pruhy nad kartami převodů podle důležitosti (okno ukáže první tři)."""
+        T, out = wc.T, []
+        url, now = str(self.config.get("server_url") or ""), time.time()
+        ap = wc.approval_state if self.manager_reachable else ""
+        if self.needs_manager_url_setup:
+            out.append({"id": "url", "kind": "sky", "icon": "server", "title": T("wnd_b_url"), "var": self.url_var,
+                        "enter": self.save_quick_manager_url, "btn": (T("wnd_connect"), "check", "pri", self.save_quick_manager_url),
+                        "btn2": (T("wnd_find"), "search", "sec", self.discover_manager_clicked)})
+        elif wc.foreign_manager_id():
+            out.append({"id": "foreign", "kind": "amber", "icon": "shield", "title": T("wnd_b_foreign", url), "sub": T("wnd_b_foreign_d"),
+                        "btn": (T("w_mgr_bind_btn"), "check", "warn", self.rebind_manager_clicked)})
+        elif ap == "worker_pending":
+            out.append({"id": "approve", "kind": "amber", "icon": "shield", "title": T("wnd_b_pending"), "sub": T("wnd_b_pending_d"),
+                        "btn": (T("wnd_open_workers"), "server", "warn", lambda: self.open_manager("/#workers"))})
+        elif ap:
+            k = {"worker_rejected": "rejected", "worker_no_key": "nokey", "worker_name_mismatch": "name"}.get(ap, "ignored")
+            out.append({"id": "approve", "kind": "rose", "icon": "shield", "title": T("wnd_b_" + k), "sub": T("wnd_b_nokey_d" if k == "nokey" else "wnd_b_refused_d"),
+                        "btn": None if k == "nokey" else (T("wnd_open_mgr"), "server", "sec", lambda: self.open_manager("/#settings/security"))})
+        elif not self.is_online_state and self._initial_conn_checked:
+            with self.jobs_lock:
+                busy = bool(self.active_jobs)
+            if wc.MGR_UPDATE.active():
+                out.append({"id": "offline", "kind": "violet", "icon": "arrow-up-circle", "title": T("wnd_b_mgr_upd", wc.MGR_UPDATE.to),
+                            "sub": T("wnd_b_mgr_upd_run" if busy else "wnd_b_mgr_upd_d")})
+            else:
+                out.append({"id": "offline", "kind": "rose", "icon": "alert", "title": T("wnd_b_offline", url),
+                            "sub": T("wnd_b_offline_run" if busy else "wnd_b_offline_d"), "btn": (T("wnd_change_url"), "cog", "sec", lambda: self.win.show("set", "conn"))})
+        if self.update_in_progress:
+            ph, pct = wc.OTA_PROGRESS["phase"] or "check", wc.OTA_PROGRESS["pct"]
+            out.append({"id": "upd", "kind": "violet", "icon": "arrow-up-circle", "title": T("sys_upd_run", self.update_target or "?"), "sub": T("sys_upd_ph_" + ph),
+                        "frac": {"check": 0.03, "download": 0.05 + 0.55 * pct / 100.0, "selftest": 0.65, "restart": 0.95}.get(ph, 0.5)})
+        elif self.update_waiting:
+            out.append({"id": "upd", "kind": "violet", "icon": "arrow-up-circle", "title": T("sys_upd_wait", self.update_target or "?"), "sub": T("wnd_b_upd_wait_d")})
+        elif self.update_retry_state and self.update_blocked_until > now:
+            out.append({"id": "upd", "kind": "amber", "icon": "arrow-up-circle", "title": T("wnd_b_upd_fail", self.update_retry_state.get("target") or "?"),
+                        "sub": T("wnd_b_upd_fail_d", wc.fmt_retry_time(self.update_blocked_until)), "btn": (T("wnd_upd_now"), "refresh", "sec", self.request_update_now)})
+        st, what = self.storage_view()
+        if self.is_online_state and not ap and what:
+            paths = {"in": self.get_cfg_share_dir("inputs_dir"), "out": self.get_cfg_share_dir("outputs_dir")}
+            out.append({"id": "storage", "kind": "amber", "icon": "alert", "title": T("wnd_b_sto_" + what, paths.get(what.replace("diff_", ""), "")),
+                        "sub": T("wnd_b_sto_relay_d" if st == "relay" else "wnd_b_sto_d"),
+                        "btn": (T("wnd_b_sto_btn"), "folder", "sec", lambda: self.win.show("set", "conn"))})
+        if self.is_online_state and not ap and self.tools_missing():
+            out.append({"id": "tools", "kind": "sky", "icon": "download", "title": T("wnd_b_tools"), "sub": T("wnd_b_tools_d")})
+        if self.any_running_job_paused():
+            out.append({"id": "paused", "kind": "amber", "icon": "pause", "title": T("wnd_b_paused"), "sub": T("wnd_b_paused_d")})
+        out.extend(self._svc_banner(now))
+        return out
+
+    def tools_missing(self) -> bool:
+        """Worker ještě nemá HandBrakeCLI (první spuštění, stahuje se sada nástrojů od Manageru)."""
+        return str((self.cached_diag or {}).get("hb_version") or "") == "MISSING"
+
+    def _svc_banner(self, now: float) -> list:
+        """„Pomáhá s Přípravou: skenuje 3 zdroje“. Skeny trvají pár sekund – pruh se ukáže až po sekundě a drží se čtyři
+        sekundy po posledním, ať karty pod ním neposkakují."""
+        runner = getattr(self, "svc_runner", None)
+        tasks = [t for t in (runner.active() if runner is not None else []) if t["sec"] >= 1.0 or self._svc_seen[0] > now - 4.0]
+        if tasks:
+            scans = [t for t in tasks if t["kind"] != "frames"]
+            names = " · ".join(dict.fromkeys(os.path.basename(t["rel"].rstrip("/")) for t in (scans or tasks)))
+            self._svc_seen = (now, win_plural("wnd_b_scan", len(scans)) if scans else wc.T("wnd_b_frames"), names)
+        if self._svc_seen[0] <= now - 4.0:
+            return []
+        return [{"id": "svc", "kind": "sky", "icon": "search", "title": self._svc_seen[1], "sub": self._svc_seen[2]}]
+
+    def win_idle(self) -> dict:
+        """Co ukázat, když nic neběží: proč worker čeká a co převedl naposled."""
+        T = wc.T
+        if not self.accept_jobs:
+            return {"icon": "intake-off", "tone": "warn", "title": T("wnd_idle_intake"), "sub": T("wnd_idle_intake_d")}
+        ready = self.is_online_state and not wc.approval_state and self.storage_view()[0] in ("ok", "relay")
+        if not ready or self.update_in_progress or self.tools_missing():
+            return {"icon": "clock", "tone": "", "title": T("wnd_idle_none"), "sub": ""}
+        sub = [T("wnd_idle_queue", self.manager_waiting_jobs) if self.manager_waiting_jobs else T("wnd_idle_queue0")]
+        if self._last_done:
+            d = self._last_done
+            sub.append(T("wnd_idle_last", d["title"], win_when(d["ts"]), win_dur(d["sec"])))
+        return {"icon": "check", "tone": "ok", "title": T("wnd_idle_ok"), "sub": "\n".join(sub)}
+
+    def win_load(self) -> list:
+        """Vytížení v patičce: procesor, paměť, grafiky, volné místo pro převody. Podle Nastavení Manageru (co ukazovat:
+        celý počítač, jen převody, obojí; tvar paměti)."""
+        d = self._load
+        if not d:
+            return []
+        src, cs = self.telemetry_source, wc.get_worker_lang() == "cs"
+        pct_s = lambda v: "–" if v is None else f"{int(round(v))}{' ' if cs else ''}%"
+
+        def item(lbl, tot, hb, text, hb_text, warn=False):
+            only_hb = src == "hb"
+            return {"lbl": lbl, "bar": True, "frac": None if only_hb or tot is None else tot / 100.0,
+                    "frac_hb": None if src == "system" or hb is None else hb / 100.0,
+                    "text": f"HB {hb_text}" if only_hb else text, "hb": f"HB {hb_text}" if src == "both" and hb else "", "warn": warn and not only_hb}
+        out = [item("CPU", d["cpu"], d["cpu_hb"], pct_s(d["cpu"]), pct_s(d["cpu_hb"]))]
+        tot = max(0.1, d["ram_total"])
+        rp, rat = d["ram"] / tot * 100.0, f"{win_gb(d['ram'])[:-3]} / {win_gb(tot)}"
+        ram = {"gb_pct": f"{rat} ({pct_s(rp)})", "pct_gb": f"{pct_s(rp)} ({rat})", "pct_only": pct_s(rp)}.get(self.ram_format, rat)
+        out.append(item("RAM", rp, d["ram_hb"] / tot * 100.0, ram, win_gb(d["ram_hb"]), warn=rp > 90.0))
+        gpus = [g for g in (d["gpus"] or []) if isinstance(g, dict)][:4]
+        vens = [str(g.get("vendor") or "").lower() for g in gpus]
+        for i, (g, v) in enumerate(zip(gpus, vens)):
+            lbl = wc.GPU_VENDOR_NAMES.get(v, "GPU") + (f" {vens[:i + 1].count(v)}" if vens.count(v) > 1 else "")
+            num = [None if g.get(k) is None else max(0.0, min(100.0, float(g.get(k)))) for k in ("util", "hb")]
+            out.append(item(lbl, num[0], num[1], pct_s(num[0]), pct_s(num[1])))
+        free = (self.cached_diag or {}).get("temp_free_gb")
+        if free:
+            out.append({"lbl": wc.T("wnd_disk"), "bar": False, "text": wc.T("wnd_disk_free", win_gb(free)), "hb": "", "warn": float(free) < 25.0})
+        return out
+
+    def win_notes(self) -> dict:
+        """Poznámky u polí Připojení: pole → (ok | warn | relay, text); u rozepsané změny nic."""
+        T, hs, ch = wc.T, self.handshake_state or {}, self._conn_diff()
+        n = {"url": ("", ""), "name": ("", ""), "in": ("", ""), "out": ("", "")}
+        if "url" not in ch and not self.needs_manager_url_setup:
+            if self.is_online_state:
+                n["url"] = ("ok", T("wnd_n_url_ok", self.manager_version) if self.manager_version else T("wnd_st_ok"))
+            elif wc.MGR_UPDATE.active():
+                n["url"] = ("upd", T("wnd_st_mgr_upd"))
+            elif self._initial_conn_checked:
+                n["url"] = ("warn", T("wnd_st_offline"))
+        if "name" in ch:
+            raw = str(self.name_var.get() or "").strip()
+            norm = wc.normalize_worker_name(raw)
+            if not norm:
+                n["name"] = ("warn", T("wnd_n_name_bad"))
+            elif norm != raw:
+                n["name"] = ("warn", T("wnd_n_name_adj", norm))
+        if self._shares_checked():
+            bad = dict(zip(("in", "out"), hs.get("local") or (False, False)))
+            for k, ok_t in (("in", T("wnd_n_in_ok")), ("out", T("wnd_n_out_ok"))):
+                cfg_k, ok = ("inputs_dir", "outputs_dir")[k == "out"], hs.get("inputs_ok" if k == "in" else "outputs_ok")
+                if k in ch:
+                    continue
+                if ok:
+                    free = hs.get("out_free_gb")
+                    n[k] = ("ok", ok_t + (", " + T("wnd_disk_free", win_gb(free)) if k == "out" and free else ""))
+                elif self.get_cfg_share_dir(cfg_k):
+                    t = T("wnd_n_dir_bad" if bad[k] else "wnd_n_dir_diff")
+                    n[k] = ("warn", f"{t}, {T('wnd_n_by_manager')}" if self.shares.relay(int(k == "out")) else t)
+                elif self._mgr_folders_seen:
+                    n[k] = ("relay", T("wnd_n_in_relay" if k == "in" else "wnd_n_out_relay"))
+        return n
+
+    def _conn_diff(self) -> set:
+        """Která pole Připojení se liší od uloženého nastavení."""
+        out = set()
+        if wc.sanitize_manager_url(self.url_var.get()) != wc.sanitize_manager_url(self.config.get("server_url") or ""):
+            out.add("url")
+        if str(self.name_var.get() or "").strip() != str(self.config.get("worker_name") or ""):
+            out.add("name")
+        for k, var, cfg in (("in", self.in_var, "inputs_dir"), ("out", self.out_var, "outputs_dir")):
+            if wc.normalize_win_share_path(var.get()).rstrip("\\/") != self.get_cfg_share_dir(cfg):
+                out.add(k)
+        return out
+
+    def conn_changed(self) -> bool:
+        return bool(self._conn_diff())
+
+    def discard_conn(self):
+        """Vrátí pole Připojení na uložené hodnoty."""
+        self.url_var.set(str(self.config.get("server_url") or ""))
+        self.name_var.set(str(self.config.get("worker_name") or ""))
+        self.in_var.set(self.get_cfg_share_dir("inputs_dir"))
+        self.out_var.set(self.get_cfg_share_dir("outputs_dir"))
+
+    def autostart_note(self) -> dict:
+        """Upozornění pod volbou spouštění: naplánovaná úloha Windows chybí, je stará nebo se čeká na povolení ({} = nic)."""
+        T, mode = wc.T, self.get_autostart_mode()
+        task_st = str(getattr(self, "_autostart_task_state", "unknown") or "unknown").lower()
+        op_st = str(getattr(self, "_autostart_status", "") or "").lower()
+        can_elev = getattr(self, "_can_elevate", None)
+        fix, btn, on, tone = T("w_autostart_repair_btn" if mode == "before_login" else "w_autostart_remove_btn"), "", True, "warn"
+        if op_st == "uac_pending":
+            msg, btn, on, tone = T("w_autostart_uac_pending_local"), fix, False, "info"
+        elif op_st == "uac_cancelled":
+            msg, btn = T("w_autostart_uac_cancelled_local"), fix
+        elif op_st == "uac_no_desktop":
+            msg = T("wrk_autostart_uac_no_desktop", self.config.get("worker_name", ""))
+        elif op_st == "no_admin" or (mode == "before_login" and task_st != "ok" and can_elev is False):
+            msg, tone = T("wrk_cap_before_login_no_admin"), "err"
+        elif op_st == "failed":
+            msg, btn, tone = T("wrk_cap_autostart_failed", str(getattr(self, "_autostart_last_error", "") or "?")), fix, "err"
+        elif mode == "before_login" and task_st in ("none", "legacy"):
+            msg, btn = T("w_autostart_task_missing_local" if task_st == "none" else "w_autostart_task_legacy_local"), fix
+        elif mode != "before_login" and task_st in ("ok", "legacy"):
+            msg, btn = T("w_autostart_task_leftover_local"), fix
+        else:
+            return {}
+        return {"msg": msg, "btn": btn if can_elev is not False else "", "enabled": on, "tone": tone}
+
+    def wake_timers_blocked(self) -> bool:
+        """Windows nepovolují časovače probuzení – kontrolní buzení by nefungovalo."""
         try:
-            style.theme_use("clam")
+            return str(self.get_platform_caps().get("wake_timers") or "") in ("disabled", "important_only")
         except Exception:
-            pass
-        bg_main = "#090d16"
-        bg_card = "#0f172a"
-        bg_input = "#1e293b"
-        fg_text = "#f1f5f9"
-        border_col = "#334155"
+            return False
 
-        style.configure(".", background=bg_main, foreground=fg_text, font=("Segoe UI", 9))
-        style.configure("TFrame", background=bg_main)
-        style.configure("Card.TFrame", background=bg_card)
-        style.configure("TLabel", background=bg_main, foreground=fg_text)
-        style.configure("Card.TLabel", background=bg_card, foreground=fg_text, font=("Segoe UI", 9, "bold"))
-        style.configure("Header.TLabel", background=bg_main, foreground="#ffffff", font=("Segoe UI", 12, "bold"))
-        style.configure("Badge.TLabel", background="#0c4a6e", foreground="#7dd3fc", font=("Consolas", 9, "bold"))
-        style.configure("WorkerBadge.TLabel", background="#1e293b", foreground="#38bdf8", font=("Consolas", 10, "bold"))
-        style.configure("Power.TLabel", background=bg_main, foreground="#38bdf8", font=("Segoe UI", 9, "bold"))
+    def svc_max_slots(self) -> int:
+        """Kolik zdrojů tento počítač pro Přípravu skenuje najednou (podle vláken procesoru v režimu výkonu a volné paměti)."""
+        cpus = wc.power_mode_cpus(self.resolve_windows_power_mode(), list(range(os.cpu_count() or 1)), self.hybrid_cpu, self.custom_cores)
+        return wc.svc_slots(cpus, 0, wc.free_ram_gb())
 
-        style.configure("TEntry", fieldbackground=bg_input, foreground="#ffffff", insertcolor="#ffffff", bordercolor=border_col, lightcolor=border_col, darkcolor=border_col)
-        style.configure("TCheckbutton", background=bg_card, foreground=fg_text, font=("Segoe UI", 9))
-        style.map("TCheckbutton", background=[("active", bg_card)], foreground=[("active", "#38bdf8")])
-        style.configure("TRadiobutton", background=bg_card, foreground=fg_text, font=("Segoe UI", 9, "bold"))
-        style.map("TRadiobutton", background=[("active", bg_card)], foreground=[("active", "#38bdf8"), ("selected", "#38bdf8")])
+    def toolset_text(self) -> str:
+        lbl = TOOLS.current_label().replace("tools-", "")
+        return wc.T("wnd_toolset", lbl) if lbl[:1].isdigit() else ""
 
-        style.configure("TButton", background=bg_input, foreground="#ffffff", bordercolor=border_col, lightcolor=bg_input, darkcolor=bg_input, relief="flat", focusthickness=0, padding=(10, 5), font=("Segoe UI", 9, "bold"))
-        style.map("TButton", background=[("active", "#334155"), ("pressed", "#0284c7")])
+    def gpu_text(self) -> str:
+        """Grafika v Nastavení → Program: karty a kodéry, které prošly testem, nebo proč žádný není."""
+        T, s = wc.T, self.gpu_probe.snapshot()
+        st, names = s.get("state"), ", ".join(d.get("name") or "?" for d in s.get("devices") or [])
+        if st == "running" and s.get("prog"):
+            return T("wrk_gpu_st_running", *s["prog"])
+        if st in ("waiting", "pending", "no_hb"):
+            return T("wrk_gpu_st_" + st)
+        if st == "no_gpu" or (not names and not s.get("encoders")):
+            return T("wnd_gpu_none")
+        if st == "no_encoders":
+            return f"{names}: {T('wrk_gpu_st_no_encoders')}"
+        if st == "error":
+            return T("wrk_gpu_st_error", s.get("why") or "?")
+        parts = []
+        for v in dict.fromkeys(d.get("vendor") for d in s.get("devices") or []):
+            ok = {wc.encoder_short_label(e) for e, r in (s.get("encoders") or {}).items() if r.get("ok") and wc.gpu_vendor_of_encoder(e) == v}
+            ok = sorted(ok, key=lambda x: (x.startswith("AV1"), x))          # H.264, H.265, H.265 10-bit, AV1, AV1 10-bit
+            card = ", ".join(d.get("name") or "?" for d in s["devices"] if d.get("vendor") == v)
+            parts.append(f"{card}: {', '.join(ok) if ok else T('wnd_gpu_bad')}")
+        return "\n".join(parts) + (". " + T("wnd_gpu_tested", win_when(s["ts"])) if s.get("ts") else "")
 
-        style.configure("Primary.TButton", background="#0284c7", foreground="#ffffff", bordercolor="#0369a1", lightcolor="#0284c7", darkcolor="#0284c7", relief="flat")
-        style.map("Primary.TButton", background=[("active", "#0ea5e9")])
+    def retest_gpu(self):
+        self.gpu_probe.request_retest(local=True)
+        self.win.refresh()
 
-        style.configure("Success.TButton", background="#059669", foreground="#ffffff", bordercolor="#047857", lightcolor="#059669", darkcolor="#059669", relief="flat")
-        style.map("Success.TButton", background=[("active", "#10b981")])
-
-        style.configure("Warn.TButton", background="#b45309", foreground="#ffffff", bordercolor="#92400e", lightcolor="#b45309", darkcolor="#b45309", relief="flat")
-        style.map("Warn.TButton", background=[("active", "#d97706")])
-
-        style.configure("Danger.TButton", background="#be123c", foreground="#ffffff", bordercolor="#9f1239", lightcolor="#be123c", darkcolor="#be123c", relief="flat")
-        style.map("Danger.TButton", background=[("active", "#e11d48")])
-
-        style.configure("Kofi.TButton", background="#1e293b", foreground="#fbbf24", bordercolor="#92400e", lightcolor="#1e293b", darkcolor="#1e293b", relief="flat", padding=(6, 4), font=("Segoe UI Emoji", 10))
-        style.map("Kofi.TButton", background=[("active", "#451a03")], foreground=[("active", "#fde68a")])
-        style.map("Danger.TButton", background=[("active", "#e11d48")])
-
-        style.configure("Treeview", background="#090d16", fieldbackground="#090d16", foreground="#e2e8f0", rowheight=26, bordercolor=border_col, font=("Consolas", 9))
-        style.configure("Treeview.Heading", background="#1e293b", foreground="#94a3b8", font=("Segoe UI", 9, "bold"), relief="flat")
-        style.map("Treeview", background=[("selected", "#0369a1")], foreground=[("selected", "#ffffff")])
-        style.map("Treeview.Heading", background=[("active", "#334155")])
-
-    def apply_window_geometry(self):
-        h = 286
-        h += 26 * ((len(getattr(self, "gpu_tele_panes", None) or []) + 1) // 2)   # řádky vytížení grafik (2.15)
-        if getattr(self, "url_setup_banner_visible", False):
-            h += 58
-        if self.options_visible:
-            h += 318
-        if self.log_visible:
-            h += 130
-        base_w = 1180
+    def open_log_file(self):
         try:
-            self.root.minsize(1180, h)
-            cur_w = max(base_w, int(self.root.winfo_width() or 0))
-            if hasattr(self, "top_frame") and self.top_frame.winfo_exists():
-                self.root.update_idletasks()
-                req_w = int(self.top_frame.winfo_reqwidth() or 0) + 48
-                cur_w = max(cur_w, req_w)
-            self.root.geometry(f"{cur_w}x{h}")
-        except Exception:
-            self.root.geometry(f"1180x{h}")
+            if os.name == "nt":
+                os.startfile(LOG_FILE)
+            else:
+                subprocess.Popen(["xdg-open", LOG_FILE])
+        except Exception as e:
+            self.log(f"Open log error: {e}")
 
-    def _ensure_header_width(self):
-        try:
-            if not self.root.winfo_exists() or not hasattr(self, "top_frame"):
-                return
-            self.root.update_idletasks()
-            req_w = int(self.top_frame.winfo_reqwidth() or 0) + 48
-            cur_w = int(self.root.winfo_width() or 0)
-            cur_h = int(self.root.winfo_height() or 286)
-            target_w = max(1180, req_w)
-            if cur_w < target_w:
-                self.root.geometry(f"{target_w}x{cur_h}")
-        except Exception:
-            pass
-
-    def _set_header_logo_b64(self, b64_png):
-        if not b64_png:
+    def open_manager(self, path: str = ""):
+        """Web Manageru v prohlížeči (path = rovnou některá záložka)."""
+        url = wc.sanitize_manager_url(self.config.get("server_url") or "")
+        if not url:
+            self.win.show("set", "conn")
             return
         try:
-            if self.root.winfo_exists() and hasattr(self, "hdr_logo_lbl"):
-                self._hdr_logo_img = tk.PhotoImage(data=b64_png)
-                self.hdr_logo_lbl.config(image=self._hdr_logo_img)
-        except Exception:
-            pass
+            webbrowser.open(url.rstrip("/") + path)
+        except Exception as e:
+            self.log(f"Open Manager error: {e}")
 
-    def _load_header_logo(self):
-        """Logo E1 (uzly s čipem, varianta Worker) 42×42 px; když se nevykreslí (chybí PIL), původní čip HBW."""
-        b64 = wc.render_e1_logo_png_b64("W", 42)
-        self._set_header_logo_b64(b64 or wc.render_procedural_chip_logo_png_b64("HBW", 42))
-
-    def show_url_setup_banner(self, show: bool = True):
-        if not hasattr(self, "url_setup_banner") or not self.root.winfo_exists():
-            return
-        if show and not self.url_setup_banner_visible:
-            self.url_setup_banner_visible = True
-            self.url_setup_banner.pack(fill=tk.X, padx=14, pady=(2, 4), before=self.main_card_outer)
-            self.apply_window_geometry()
-        elif not show and self.url_setup_banner_visible:
-            self.url_setup_banner_visible = False
-            self.url_setup_banner.pack_forget()
-            self.apply_window_geometry()
-
+    # ---- ovládání z okna
     def save_quick_manager_url(self, event=None):
-        raw_u = str(self.url_var.get() or "").strip()
-        clean_u = wc.sanitize_manager_url(raw_u)
+        """„Připojit“ v pruhu se zadáním adresy (první spuštění bez Manageru)."""
+        clean_u = wc.sanitize_manager_url(str(self.url_var.get() or "").strip())
         if not clean_u:
             return
         self.url_var.set(clean_u)
         self.config["server_url"] = clean_u
         self.needs_manager_url_setup = False
-        self.show_url_setup_banner(False)
+        self._initial_conn_checked = False
         self.save_config()
-        threading.Thread(target=self.auto_sync_zero_config_from_manager, daemon=True).start()
 
-    def create_widgets(self):
-        self.top_frame = ttk.Frame(self.root, padding=(14, 10, 14, 4))
-        self.top_frame.pack(fill=tk.X)
+        def _sync():
+            self.auto_sync_zero_config_from_manager()         # složky a účet z Manageru
+            self.run_in_main_thread(self.discard_conn)        # a hned je ukázat v polích
+        threading.Thread(target=_sync, daemon=True).start()
 
-        title_box = ttk.Frame(self.top_frame)
-        title_box.pack(side=tk.LEFT)
-        # Ostré 12-pinové logo čipu HBW (42×42 px) před nápisem "HB Worker".
-        self._hdr_logo_img = None
-        self.hdr_logo_lbl = tk.Label(title_box, bg="#090d16", bd=0, highlightthickness=0, cursor="question_arrow")
-        self.hdr_logo_lbl.pack(side=tk.LEFT, padx=(0, 8))
-        self.hdr_logo_lbl.bind("<Enter>", self._show_title_tooltip)
-        self.hdr_logo_lbl.bind("<Leave>", self._hide_kofi_tooltip)
-        self._load_header_logo()
-        self.hdr_title_lbl = ttk.Label(title_box, text="HB Worker", style="Header.TLabel", cursor="question_arrow")
-        self.hdr_title_lbl.pack(side=tk.LEFT)
-        self.hdr_title_lbl.bind("<Enter>", self._show_title_tooltip)
-        self.hdr_title_lbl.bind("<Leave>", self._hide_kofi_tooltip)
-        ttk.Label(title_box, text=f" v{CURRENT_VERSION} ", style="Badge.TLabel").pack(side=tk.LEFT, padx=(8, 6))
-        self.hdr_worker_badge = ttk.Label(title_box, text=f" [{self.config['worker_name']}] ", style="WorkerBadge.TLabel")
-        self.hdr_worker_badge.pack(side=tk.LEFT, padx=(0, 10))
+    def update_pause_encode_btn_ui(self):
+        self._win_refresh()
 
-        curr_l = (wc.get_worker_lang() or "cs").upper()
-        self.lang_mbtn = tk.Menubutton(
-            self.top_frame,
-            text=f"{curr_l} ▾",
-            relief="flat",
-            bg="#1e293b",
-            fg="#f8fafc",
-            activebackground="#0284c7",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-            padx=6,
-            pady=2
-        )
-        self.lang_menu = tk.Menu(
-            self.lang_mbtn,
-            tearoff=0,
-            bg="#1e293b",
-            fg="#f8fafc",
-            activebackground="#0284c7",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 9)
-        )
-        self.lang_mbtn["menu"] = self.lang_menu
-        self.lang_btn = self.lang_mbtn
-        self.lang_mbtn.pack(side=tk.RIGHT, padx=(4, 0))
-        self._populate_main_lang_menu()
+    def _refresh_custom_cpu_core_buttons_ui(self):
+        if self.win is not None:
+            self.win.draw_cores()
 
-        self.kofi_btn = tk.Canvas(
-            self.top_frame, width=28, height=26, bg="#090d16",
-            bd=0, highlightthickness=0, cursor="hand2"
-        )
-        self.kofi_btn.pack(side=tk.RIGHT, padx=(8, 2))
-        self.kofi_btn.bind("<Button-1>", lambda e: self.open_kofi_support())
-        self.kofi_btn.bind("<Enter>", self._on_kofi_enter)
-        self.kofi_btn.bind("<Leave>", self._on_kofi_leave)
-        self._draw_kofi_canvas(False)
+    def refresh_ui_language(self):
+        """Změna jazyka: okno se postaví znovu s novými texty (záložka, rozepsané změny i log zůstanou)."""
+        def _upd():
+            if self.win is not None and self.root.winfo_exists():
+                self.win.rebuild()
+                self.refresh_tray_and_window_icon()
+        self.run_in_main_thread(_upd)
 
-        self.status_indicator = tk.Canvas(self.top_frame, width=14, height=14, bg="#090d16", highlightthickness=0)
-        self.status_indicator.pack(side=tk.RIGHT, padx=(6, 0))
-        self.status_circle = self.status_indicator.create_oval(2, 2, 12, 12, fill="#38bdf8", outline="")
-        self.status_label = ttk.Label(self.top_frame, text=wc.T('w_ready_awaiting_manager'), font=("Segoe UI", 9, "bold"), foreground="#38bdf8")
-        self.status_label.pack(side=tk.RIGHT, padx=4)
+    def discover_manager_clicked(self):
+        self.log(wc.T('w_searching_hb_cluster_manager'))
 
-        self.power_label = ttk.Label(self.top_frame, text="  Mode: AUTO", image=self.icons["bolt_hdr"], compound=tk.LEFT, style="Power.TLabel")
-        self.power_label.pack(side=tk.LEFT, padx=4)
+        def _run_disc():
+            disc_url, resp = wc.discover_manager_udp()
+            if disc_url:
+                def _apply():
+                    self.url_var.set(disc_url)
+                    self.config["server_url"] = disc_url
+                    if resp and resp.get("ui_lang"):
+                        self.sync_worker_lang(resp.get("ui_lang"))
+                    self.save_config()
+                    self.log(wc.T('w_manager_found_at_v', disc_url, resp.get('version', '?')))
+                self.run_in_main_thread(_apply)
+            else:
+                self.log(wc.T('w_no_manager_responded_udp'))
+                self.run_in_main_thread(lambda: self.win.dialog(wc.T("wnd_nofind_t"), wc.T("wnd_nofind_d"), [(wc.T("wnd_understood"), "check", "pri", None)], icon="search"))
 
-        self.url_var = tk.StringVar(value=self.config["server_url"])
+        threading.Thread(target=_run_disc, daemon=True).start()
 
-        self.url_setup_banner = tk.Frame(self.root, bg="#0ea5e9", padx=1, pady=1)
-        banner_inner = tk.Frame(self.url_setup_banner, bg="#0c243c", padx=12, pady=8)
-        banner_inner.pack(fill=tk.X)
-        self.lbl_quick_url_prompt = tk.Label(
-            banner_inner,
-            text=wc.T('w_quick_url_prompt'),
-            bg="#0c243c", fg="#38bdf8", font=("Segoe UI", 9, "bold")
-        )
-        self.lbl_quick_url_prompt.pack(side=tk.LEFT, padx=(0, 10))
-        self.quick_url_ent = ttk.Entry(banner_inner, textvariable=self.url_var, width=38)
-        self.quick_url_ent.pack(side=tk.LEFT, padx=(0, 8))
-        self.quick_url_ent.bind("<Return>", self.save_quick_manager_url)
-        self.btn_quick_url_save = ttk.Button(
-            banner_inner, text=wc.T('w_quick_url_save'), image=self.icons["save"],
-            compound=tk.LEFT, style="Primary.TButton", command=self.save_quick_manager_url
-        )
-        self.btn_quick_url_save.pack(side=tk.LEFT, padx=(0, 6))
-        self.btn_quick_url_find = ttk.Button(
-            banner_inner, text=wc.T('w_find'), image=self.icons["search"],
-            compound=tk.LEFT, command=self.discover_manager_clicked
-        )
-        self.btn_quick_url_find.pack(side=tk.LEFT)
+    def _is_evening_kofi(self) -> bool:
+        try:
+            hr = datetime.datetime.now().hour
+            return hr >= 18 or hr < 5
+        except Exception:
+            return False
 
-        self.main_card_outer = tk.Frame(self.root, bg="#1e293b", padx=1, pady=1)
-        self.main_card_outer.pack(fill=tk.X, padx=14, pady=2)
-        if self.needs_manager_url_setup:
-            self.show_url_setup_banner(True)
-        self.settings_frame = ttk.Frame(self.main_card_outer, style="Card.TFrame", padding=(10, 8, 10, 8))
-        self.settings_frame.pack(fill=tk.X)
+    def _kofi_tooltip_text(self) -> str:
+        return wc.T('support_tip_beer') if self._is_evening_kofi() else wc.T('support_tip_coffee')
 
-        btn_frame = ttk.Frame(self.settings_frame, style="Card.TFrame")
-        btn_frame.pack(fill=tk.X)
+    def _get_kofi_image(self, hover: bool, size: int = 24):
+        """Kafe (večer pivo) pro tlačítko podpory; size ve skutečných bodech."""
+        key = (self._is_evening_kofi(), bool(hover), size, TH.name)
+        if key not in self._kofi_images:
+            photo, col = None, TH.kofi_hot if hover else TH.kofi
+            for fn in ((_render_kofi_photo_pil,) if _HAS_PIL_TK else ()) + (_render_kofi_photo_fallback,):
+                try:
+                    photo = fn(key[0], col, size)
+                    break
+                except Exception:
+                    continue
+            if photo is None:
+                return None
+            self._kofi_images[key] = photo
+        return self._kofi_images[key]
 
-        self.accept_btn = ttk.Button(btn_frame, text=wc.T('w_intake'), image=self.icons["play"], compound=tk.LEFT, style="Success.TButton", command=self.toggle_accept_jobs)
-        self.accept_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self.update_accept_btn_ui()
-        self.pause_encode_btn = ttk.Button(btn_frame, text=wc.T('w_pause_encode_2'), image=self.icons["pause"], compound=tk.LEFT, command=self.toggle_pause_running_jobs)
-        self.pause_encode_btn.pack(side=tk.LEFT, padx=4)
-        self.pwr_btn = ttk.Button(btn_frame, text=wc.T('w_power'), image=self.icons["bolt_btn"], compound=tk.LEFT, command=self.cycle_power_mode)
-        self.pwr_btn.pack(side=tk.LEFT, padx=4)
-        self.opts_btn = ttk.Button(btn_frame, text=wc.T('w_options'), image=self.icons["cog"], compound=tk.LEFT, command=self.toggle_options_bar)
-        self.opts_btn.pack(side=tk.LEFT, padx=4)
-        self.quit_btn = ttk.Button(btn_frame, text=wc.T('w_quit'), image=self.icons["stop"], compound=tk.LEFT, style="Danger.TButton", command=self.request_stop)
-        self.quit_btn.pack(side=tk.RIGHT)
+    def _tick_kofi_icon(self):
+        try:
+            if self.root.winfo_exists():
+                self.win.refresh_kofi()
+                self.root.after(60000, self._tick_kofi_icon)
+        except Exception:
+            pass
 
-        self.settings_drawer = ttk.Frame(self.settings_frame, style="Card.TFrame")
-        self.settings_drawer.bind("<Motion>", self.reset_options_autohide_timer, add="+")
-        self.settings_drawer.bind("<Button-1>", self.reset_options_autohide_timer, add="+")
-        self.settings_drawer.columnconfigure(1, weight=1)
-        self.settings_drawer.columnconfigure(3, weight=1)
+    def open_kofi_support(self):
+        try:
+            webbrowser.open(KOFI_URL)
+        except Exception as e:
+            self.log(f"Ko-fi open error: {e}")
 
-        self.lbl_url = ttk.Label(self.settings_drawer, text="Manager URL:", style="Card.TLabel")
-        self.lbl_url.grid(row=0, column=0, sticky=tk.W, pady=(8, 2))
+    def update_autostart_status_ui(self):
+        self._win_refresh()
 
-        url_box = ttk.Frame(self.settings_drawer, style="Card.TFrame")
-        url_box.grid(row=0, column=1, sticky=tk.EW, padx=(8, 16), pady=(8, 2))
-        url_box.columnconfigure(0, weight=1)
-        url_ent = ttk.Entry(url_box, textvariable=self.url_var)
-        url_ent.grid(row=0, column=0, sticky=tk.EW, padx=(0, 4))
-        url_ent.bind("<Key>", self.reset_options_autohide_timer)
-        url_ent.bind("<Button-1>", self.reset_options_autohide_timer)
-        self.find_mgr_btn = ttk.Button(url_box, text=wc.T('w_find'), image=self.icons["search"], compound=tk.LEFT, command=self.discover_manager_clicked)
-        self.find_mgr_btn.grid(row=0, column=1, sticky=tk.E)
+    def repair_autostart_task_clicked(self):
+        mode = self.get_autostart_mode()
+        threading.Thread(target=self.apply_autostart_mode_in_os, args=(mode, True, True, True), daemon=True).start()
 
-        self.lbl_name = ttk.Label(self.settings_drawer, text=wc.T('w_worker_name'), style="Card.TLabel")
-        self.lbl_name.grid(row=0, column=2, sticky=tk.W, pady=(8, 2))
-        self.name_var = tk.StringVar(value=self.config["worker_name"])
-        name_ent = ttk.Entry(self.settings_drawer, textvariable=self.name_var)
-        name_ent.grid(row=0, column=3, columnspan=2, sticky=tk.EW, padx=(8, 0), pady=(8, 2))
-        name_ent.bind("<Key>", self.reset_options_autohide_timer)
-        name_ent.bind("<Button-1>", self.reset_options_autohide_timer)
+    def on_autostart_mode_changed(self):
+        mode = _safe_autostart_mode(self.autostart_mode_var.get())
+        self._autostart_mode_val = mode
+        self.config["autostart_mode"] = mode
+        self.config["run_on_startup"] = (mode == "after_login")
+        self.config["run_before_login"] = (mode == "before_login")
+        self.save_tray_prefs()
+        threading.Thread(target=self.apply_autostart_mode_in_os, args=(mode, True, True, False), daemon=True).start()
 
-        self.lbl_in = ttk.Label(self.settings_drawer, text=wc.T('w_inputs_folder'), style="Card.TLabel")
-        self.lbl_in.grid(row=1, column=0, sticky=tk.W, pady=2)
-        self.in_var = tk.StringVar(value=self.get_cfg_share_dir("inputs_dir"))
-        in_ent = ttk.Entry(self.settings_drawer, textvariable=self.in_var)
-        in_ent.grid(row=1, column=1, columnspan=3, sticky=tk.EW, padx=(8, 6), pady=2)
-        in_ent.bind("<Key>", self.reset_options_autohide_timer)
-        in_ent.bind("<Button-1>", self.reset_options_autohide_timer)
-        self.btn_browse_in = ttk.Button(self.settings_drawer, text=wc.T('w_browse'), width=9, command=self.browse_in)
-        self.btn_browse_in.grid(row=1, column=4, sticky=tk.E, pady=2)
+    def on_shortcuts_pref_changed(self):
+        d_val, s_val = bool(self.desk_sc_var.get()), bool(self.smenu_sc_var.get())
+        self.config["desktop_shortcut"] = d_val
+        self.config["start_menu_shortcut"] = s_val
+        self._atomic_save_config()
+        threading.Thread(target=_create_or_remove_windows_shortcuts, args=(APP_ROOT_PATH, d_val, s_val), daemon=True).start()
 
-        self.lbl_out = ttk.Label(self.settings_drawer, text=wc.T('w_outputs_folder'), style="Card.TLabel")
-        self.lbl_out.grid(row=2, column=0, sticky=tk.W, pady=2)
-        self.out_var = tk.StringVar(value=self.get_cfg_share_dir("outputs_dir"))
-        out_ent = ttk.Entry(self.settings_drawer, textvariable=self.out_var)
-        out_ent.grid(row=2, column=1, columnspan=3, sticky=tk.EW, padx=(8, 6), pady=2)
-        out_ent.bind("<Key>", self.reset_options_autohide_timer)
-        out_ent.bind("<Button-1>", self.reset_options_autohide_timer)
-        self.btn_browse_out = ttk.Button(self.settings_drawer, text=wc.T('w_browse'), width=9, command=self.browse_out)
-        self.btn_browse_out.grid(row=2, column=4, sticky=tk.E, pady=2)
+    def save_tray_prefs(self):
+        # Thread-safe: čte pouze čistě Pythonové atributy, nikdy Tk proměnné (lze volat z libovolného vlákna i z __init__).
+        st_val = bool(getattr(self, "_start_tray_val", self.config.get("start_in_tray", False)))
+        sp_val = bool(getattr(self, "_skip_prompt_val", self.config.get("skip_tray_prompt", False)))
+        am_val = _safe_autostart_mode(getattr(self, "_autostart_mode_val", self.get_autostart_mode()) or "off")
+        self.config["start_in_tray"] = st_val
+        self.config["tray_minimize"] = st_val
+        self.config["skip_tray_prompt"] = sp_val
+        self.config["autostart_mode"] = am_val
+        self.config["run_on_startup"] = (am_val == "after_login")
+        self.config["run_before_login"] = (am_val == "before_login")
+        self.config["ui_lang"] = wc.get_worker_lang()
+        self.config["accept_jobs"] = bool(getattr(self, "accept_jobs", self.config.get("accept_jobs", True)))
+        self._atomic_save_config()
 
-        drawer_bottom = ttk.Frame(self.settings_drawer, style="Card.TFrame")
-        drawer_bottom.grid(row=3, column=0, columnspan=5, sticky=tk.EW, pady=(8, 2))
+    def on_close_button_clicked(self):
+        """Křížek okna: worker běží dál u hodin; napoprvé (a dokud uživatel nezvolí „Příště se neptat“) se zeptá."""
+        if self.skip_prompt_var.get():
+            self.hide_to_tray()
+            return
+        ask = tk.BooleanVar(self.root, False)
 
-        self.save_btn = ttk.Button(drawer_bottom, text=wc.T('w_save_test'), image=self.icons["save"], compound=tk.LEFT, style="Primary.TButton", command=self.save_config)
-        self.save_btn.pack(side=tk.LEFT, padx=(0, 14))
-        # „Navázat na tento Manager“ – viditelné jen, když na nastavené adrese odpovídá jiný Manager
-        self.rebind_btn = ttk.Button(drawer_bottom, text=wc.T('w_mgr_bind_btn'), style="Warn.TButton", command=self.rebind_manager_clicked)
-        self._rebind_btn_shown = False
+        def _hide():
+            if ask.get():
+                self.skip_prompt_var.set(True)
+                self._skip_prompt_val = True
+                self.save_tray_prefs()
+            self.hide_to_tray()
+        self.win.dialog(wc.T("wnd_close_t"), wc.T("wnd_close_d"),
+                        [(wc.T("wnd_close_hide"), "chevron-down", "pri", _hide), (wc.T("wnd_close_quit"), "stop-sign", "danger", self.request_stop)],
+                        icon="desktop", tone="info", check=(wc.T("wnd_close_ask"), ask), focus=0)
 
-        self.start_tray_var = tk.BooleanVar(value=bool(self._start_tray_val))
-        self.chk_start_tray = ttk.Checkbutton(drawer_bottom, text=wc.T('w_start_minimized_system_tray'), variable=self.start_tray_var, command=self.on_tray_checkbox_changed)
-        self.chk_start_tray.pack(side=tk.LEFT, padx=(0, 12))
+    def update_telemetry_canvas_ui(self, cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb, gpus=None):
+        self._load = {"cpu": float(cpu_tot or 0), "cpu_hb": float(cpu_hb or 0), "ram": float(ram_usd or 0), "ram_total": float(ram_tot or 0),
+                      "ram_hb": float(ram_hb or 0), "gpus": gpus}
 
-        self.skip_prompt_var = tk.BooleanVar(value=bool(self._skip_prompt_val))
-        self.chk_skip_prompt = ttk.Checkbutton(drawer_bottom, text=wc.T('w_hide_tray_x_without'), variable=self.skip_prompt_var, command=self.on_tray_checkbox_changed)
-        self.chk_skip_prompt.pack(side=tk.LEFT, padx=(0, 12))
+        def _draw():
+            if self.win is not None and self.root.winfo_exists() and self.win.visible():
+                self.win.draw_load()
+        self.run_in_main_thread(_draw)
 
-        self.show_log_var = tk.BooleanVar(value=self.log_visible)
-        self.chk_show_log = ttk.Checkbutton(drawer_bottom, text=wc.T('w_show_log_console'), variable=self.show_log_var, command=self.toggle_log_panel)
-        self.chk_show_log.pack(side=tk.LEFT)
+    # ---- karty převodů
+    def set_job_info(self, job_id, payload, rel_source: str = "", title: str = ""):
+        """Název výstupu, zdroj, titul a kodér úlohy pro kartu (title = jen název, u filmu čekajícího z minula)."""
+        try:
+            info = wc.job_card_info(payload, rel_source) if payload is not None else {}
+        except Exception:
+            info = {}
+        if title:
+            info["title"] = title
+        self._job_info[str(job_id)] = info
 
-        drawer_boot = ttk.Frame(self.settings_drawer, style="Card.TFrame")
-        drawer_boot.grid(row=4, column=0, columnspan=5, sticky=tk.EW, pady=(6, 1))
+    def update_job_ui(self, job_id, phase: str, prog=0.0, fps=0.0, eta=None, speed=0.0, done_b=0, total_b=0, elapsed=0, note=""):
+        """Krok převodu (WIN_JOB_PHASES) a jeho čísla pro kartu v okně: fps = snímky za sekundu, eta = zbývá sekund,
+        speed = MB/s, done_b / total_b = zkopírováno / celkem bajtů, elapsed = uplynulo sekund (0 = od začátku úlohy)."""
+        sid = str(job_id)
+        row = {"phase": phase, "prog": wc.clamp_num(prog, 0.0, 100.0, 0.0), "fps": float(fps or 0), "eta": eta, "speed": float(speed or 0),
+               "done_b": int(done_b or 0), "total_b": int(total_b or 0), "elapsed": int(elapsed or 0), "note": str(note or ""),
+               "t0": self._job_ui_start_ts.setdefault(sid, time.time()), "info": self._job_info.get(sid) or {}}
 
-        self.lbl_autostart = ttk.Label(drawer_boot, text=wc.T('w_autostart_lbl'), style="Card.TLabel")
-        self.lbl_autostart.pack(side=tk.LEFT, padx=(0, 10))
+        def _upd():
+            self._job_ui_rows[sid] = row
+            new = sid not in self._job_ui_order
+            if new:
+                self._job_ui_order.append(sid)
+            if self.win is not None and self.win.visible():
+                self.win.refresh() if new else self.win.draw_jobs()
+        self.run_in_main_thread(_upd)
 
-        self.autostart_mode_var = tk.StringVar(value=self.get_autostart_mode())
-        self.rb_auto_off = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_off_short'), value="off", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
-        self.rb_auto_off.pack(side=tk.LEFT, padx=(0, 14))
-        self.rb_auto_after = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_after_short'), value="after_login", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
-        self.rb_auto_after.pack(side=tk.LEFT, padx=(0, 14))
-        self.rb_auto_before = ttk.Radiobutton(drawer_boot, text=wc.T('w_autostart_before_short'), value="before_login", variable=self.autostart_mode_var, command=self.on_autostart_mode_changed)
-        # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
-        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CHANGELOG 2.12.3).
+    def remove_job_ui(self, job_id):
+        sid = str(job_id)
+        self._job_ui_start_ts.pop(sid, None)
+        self._job_info.pop(sid, None)
 
-        self.autostart_help_btn = tk.Label(
-            drawer_boot, text=" [?] ", font=("Consolas", 8, "bold"),
-            bg="#0c4a6e", fg="#7dd3fc", cursor="hand2", padx=3, pady=1
-        )
-        self.autostart_help_btn.pack(side=tk.LEFT)
-        self.autostart_help_btn.bind("<Enter>", self._show_autostart_tooltip)
-        self.autostart_help_btn.bind("<Leave>", self._hide_autostart_tooltip)
-        self.autostart_help_btn.bind("<Button-1>", self.show_autostart_help_dialog)
-        for rb_w in (self.rb_auto_off, self.rb_auto_after, self.rb_auto_before):
-            rb_w.bind("<Enter>", self._show_autostart_tooltip)
-            rb_w.bind("<Leave>", self._hide_autostart_tooltip)
+        def _upd():
+            self._job_ui_rows.pop(sid, None)
+            if sid in self._job_ui_order:
+                self._job_ui_order.remove(sid)
+            if self.win is not None:
+                self.win.refresh()
+        self.run_in_main_thread(_upd)
 
-        drawer_boot_info = tk.Frame(self.settings_drawer, bg="#0f172a")
-        drawer_boot_info.grid(row=5, column=0, columnspan=5, sticky=tk.EW, pady=(1, 2))
+    def note_job_done(self, job_id, sec: float):
+        """Poslední dokončený převod – ukáže se, když worker nic nedělá."""
+        self._last_done = {"title": (self._job_info.get(str(job_id)) or {}).get("title") or f"#{job_id}", "ts": time.time(), "sec": float(sec or 0)}
 
-        self.lbl_autostart_desc = tk.Label(
-            drawer_boot_info, text="", font=("Segoe UI", 8),
-            bg="#0f172a", fg="#94a3b8", anchor=tk.W, justify=tk.LEFT, wraplength=810
-        )
-        self.lbl_autostart_desc.pack(fill=tk.X, anchor=tk.W)
+    def log(self, message):
+        write_file_log(message)
+        with self._log_lock:                              # pořadí v paměti = pořadové číslo, i když loguje víc vláken najednou
+            self.log_lines.append((time.strftime("%H:%M:%S"), win_log_kind(str(message)), str(message), next(self._log_seq)))
+            first, self._log_due = not self._log_due, True
 
-        self.autostart_warn_frame = tk.Frame(
-            drawer_boot_info, bg="#2b1d0e", highlightbackground="#b45309", highlightthickness=1, padx=8, pady=4
-        )
-        self.lbl_autostart_warn = tk.Label(
-            self.autostart_warn_frame, text="", font=("Segoe UI", 8, "bold"),
-            bg="#2b1d0e", fg="#fcd34d", anchor=tk.W, justify=tk.LEFT, wraplength=640
-        )
-        self.lbl_autostart_warn.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.btn_autostart_repair = tk.Button(
-            self.autostart_warn_frame, text=wc.T('w_autostart_repair_btn'),
-            bg="#d97706", fg="#ffffff", activebackground="#b45309", activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"), relief="flat", padx=10, pady=2, cursor="hand2",
-            command=self.repair_autostart_task_clicked
-        )
-        self.btn_autostart_repair.pack(side=tk.RIGHT, padx=(8, 0))
-        self.update_autostart_desc_label()
+        def _upd():
+            self._log_due = False
+            if self.win is not None and self.root.winfo_exists():
+                self.win.log_new()
+        if first and not self.run_in_main_thread(_upd):   # nával řádků = jedno doplnění okna
+            self._log_due = False
 
-        drawer_sleep = ttk.Frame(self.settings_drawer, style="Card.TFrame")
-        drawer_sleep.grid(row=6, column=0, columnspan=5, sticky=tk.EW, pady=(4, 2))
-        self.lbl_sleep_mode = ttk.Label(drawer_sleep, text=wc.T('w_sleep_mode_lbl'), style="Card.TLabel")
-        self.lbl_sleep_mode.pack(side=tk.LEFT, padx=(0, 10))
-        self.sleep_mode_var = tk.StringVar(value=getattr(self, "sleep_prevention_mode", "encoding"))
-        self.rb_sleep_encoding = ttk.Radiobutton(drawer_sleep, text=wc.T('w_sleep_encoding'), value="encoding", variable=self.sleep_mode_var, command=self.on_sleep_mode_changed)
-        self.rb_sleep_encoding.pack(side=tk.LEFT, padx=(0, 14))
-        self.rb_sleep_always = ttk.Radiobutton(drawer_sleep, text=wc.T('w_sleep_always'), value="always", variable=self.sleep_mode_var, command=self.on_sleep_mode_changed)
-        self.rb_sleep_always.pack(side=tk.LEFT, padx=(0, 14))
-        self.rb_sleep_off = ttk.Radiobutton(drawer_sleep, text=wc.T('w_sleep_off'), value="off", variable=self.sleep_mode_var, command=self.on_sleep_mode_changed)
-        self.rb_sleep_off.pack(side=tk.LEFT, padx=(0, 8))
-        self.wake_check_var = tk.BooleanVar(value=bool(getattr(self, "wake_check", True)))
-        self.chk_wake_check = ttk.Checkbutton(drawer_sleep, text=wc.T('w_wake_check'), variable=self.wake_check_var, command=self.on_wake_check_changed)
-        self.chk_wake_check.pack(side=tk.LEFT, padx=(6, 0))
+    def log_since(self, seq: int) -> list:
+        """Řádky logu novější než pořadové číslo seq."""
+        with self._log_lock:
+            return list(itertools.takewhile(lambda ln: ln[3] > seq, reversed(self.log_lines)))[::-1]
 
-        drawer_custom_cpu = ttk.Frame(self.settings_drawer, style="Card.TFrame")
-        drawer_custom_cpu.grid(row=7, column=0, columnspan=5, sticky=tk.EW, pady=(4, 2))
-        self.lbl_custom_cpu = ttk.Label(drawer_custom_cpu, text=wc.T('w_custom_cpu_lbl'), style="Card.TLabel")
-        self.lbl_custom_cpu.pack(side=tk.LEFT, padx=(0, 8))
-        self.lbl_cpu_topo_badge = tk.Label(
-            drawer_custom_cpu, text=self._format_cpu_topology_badge(),
-            font=("Consolas", 8, "bold"), bg="#0c4a6e", fg="#7dd3fc", padx=6, pady=1
-        )
-        self.lbl_cpu_topo_badge.pack(side=tk.LEFT, padx=(0, 8))
+    def rebind_manager_clicked(self):
+        """Uživatel potvrdí, že Manager na nastavené adrese je ten správný → worker se na něj naváže."""
+        f_id = wc.foreign_manager_id()
+        if not f_id:
+            self._win_refresh()
+            return
+        url = str(self.config.get("server_url") or "")
+        # odpověď bez ID (starší Manager) – jde jen zapomenout vazbu; ID se uloží z první odpovědi, která ho má
+        text = wc.T('w_mgr_bind_confirm_noid', url, wc.bound_manager_id()) if f_id == "-" else wc.T('w_mgr_bind_confirm', url, f_id, wc.bound_manager_id())
 
-        hyb = self.hybrid_cpu or {}
-        if hyb.get("is_hybrid"):
-            self.btn_cpu_p_only = tk.Button(
-                drawer_custom_cpu, text=wc.T('w_cpu_preset_p'), bg="#1e293b", fg="#38bdf8",
-                activebackground="#0284c7", activeforeground="#ffffff", font=("Segoe UI", 8, "bold"),
-                relief="flat", padx=6, pady=1, cursor="hand2",
-                command=lambda: self.apply_custom_cpu_preset("p_only")
-            )
-            self.btn_cpu_p_only.pack(side=tk.LEFT, padx=(0, 4))
-            self.btn_cpu_e_only = tk.Button(
-                drawer_custom_cpu, text=wc.T('w_cpu_preset_e'), bg="#1e293b", fg="#34d399",
-                activebackground="#059669", activeforeground="#ffffff", font=("Segoe UI", 8, "bold"),
-                relief="flat", padx=6, pady=1, cursor="hand2",
-                command=lambda: self.apply_custom_cpu_preset("e_only")
-            )
-            self.btn_cpu_e_only.pack(side=tk.LEFT, padx=(0, 4))
-        if hyb.get("has_smt"):
-            self.btn_cpu_no_smt = tk.Button(
-                drawer_custom_cpu, text=wc.T('w_cpu_preset_no_smt'), bg="#1e293b", fg="#fbbf24",
-                activebackground="#d97706", activeforeground="#ffffff", font=("Segoe UI", 8, "bold"),
-                relief="flat", padx=6, pady=1, cursor="hand2",
-                command=lambda: self.apply_custom_cpu_preset("no_smt")
-            )
-            self.btn_cpu_no_smt.pack(side=tk.LEFT, padx=(0, 4))
-        self.btn_cpu_all = tk.Button(
-            drawer_custom_cpu, text=wc.T('w_cpu_preset_all'), bg="#1e293b", fg="#e2e8f0",
-            activebackground="#475569", activeforeground="#ffffff", font=("Segoe UI", 8, "bold"),
-            relief="flat", padx=6, pady=1, cursor="hand2",
-            command=lambda: self.apply_custom_cpu_preset("all")
-        )
-        self.btn_cpu_all.pack(side=tk.LEFT, padx=(0, 8))
+        def _bind():
+            if not wc.rebind_to_manager("" if f_id == "-" else f_id):
+                self.win.dialog(wc.T('w_mgr_bind_title'), wc.T('w_mgr_bind_failed'), [(wc.T("wnd_understood"), None, "sec", None)], tone="err")
+            self.force_update_check = True
+            self._win_refresh()
+        self.win.dialog(wc.T('w_mgr_bind_title'), text, [(wc.T("wnd_bind"), "check", "warn", _bind), (wc.T("wnd_back"), None, "sec", None)], icon="shield")
 
-        self.cpu_core_btns_frame = tk.Frame(drawer_custom_cpu, bg="#0f172a")
-        self.cpu_core_btns_frame.pack(side=tk.LEFT, fill=tk.X)
-        self._cpu_core_buttons = {}
-        self._build_custom_cpu_core_buttons()
+    def set_connection_status(self, online, mark_checked: bool = False):
+        if mark_checked:
+            self._initial_conn_checked = True
+        self.is_online_state = bool(online)
+        if online:
+            self.needs_manager_url_setup = False
+            if not self._ever_connected_logged:
+                self._ever_connected_logged = True
+                self.log(wc.T('w_init_connected_log'))
+        self._win_refresh()
+        self.refresh_tray_and_window_icon()
 
-        drawer_footer = ttk.Frame(self.settings_drawer, style="Card.TFrame")
-        drawer_footer.grid(row=8, column=0, columnspan=5, sticky=tk.EW, pady=(4, 2))
+    def update_accept_btn_ui(self):
+        def _upd():
+            if self.win is not None:
+                self.accept_var.set(self.accept_jobs)
+                self.win.refresh()
+            self.refresh_tray_and_window_icon()
+        self.run_in_main_thread(_upd)
 
-        self.lbl_shortcuts = ttk.Label(drawer_footer, text=wc.T('w_win_shortcuts_lbl'), style="Card.TLabel")
-        self.lbl_shortcuts.pack(side=tk.LEFT, padx=(0, 8))
+    def request_stop(self):
+        """Ukončit: s běžícím převodem se nejdřív zeptá (úlohy se pak hned vrátí do fronty)."""
+        with self.jobs_lock:
+            n = len(self.active_jobs)
+        if n == 0:
+            self._quit_now()
+            return
+        text = win_plural("wnd_quit", n)
+        if self.get_held_job_ids():
+            text += "\n\n" + wc.T("wnd_quit_held")
+        self._ask_in_window(wc.T("wnd_quit_t"), text, [(wc.T("wnd_quit"), "stop-sign", "armed", self._quit_now), (wc.T("wnd_back"), None, "sec", None)], "stop-sign")
 
-        self.desk_sc_var = tk.BooleanVar(value=bool(self.config.get("desktop_shortcut", True)))
-        self.chk_desk_sc = ttk.Checkbutton(drawer_footer, text=wc.T('w_desk_shortcut_chk'), variable=self.desk_sc_var, command=self.on_shortcuts_pref_changed)
-        self.chk_desk_sc.pack(side=tk.LEFT, padx=(0, 12))
+    def _ask_in_window(self, title, text, buttons, icon):
+        """Dotaz v okně; z nabídky u hodin se okno nejdřív ukáže."""
+        wait = 0
+        if not self.win.visible():
+            self.restore_from_tray()
+            wait = 250
+        self.root.after(wait, lambda: self.win.dialog(title, text, buttons, icon=icon, tone="err"))
 
-        self.smenu_sc_var = tk.BooleanVar(value=bool(self.config.get("start_menu_shortcut", True)))
-        self.chk_smenu_sc = ttk.Checkbutton(drawer_footer, text=wc.T('w_smenu_shortcut_chk'), variable=self.smenu_sc_var, command=self.on_shortcuts_pref_changed)
-        self.chk_smenu_sc.pack(side=tk.LEFT, padx=(0, 12))
+    def prompt_uninstall_worker(self):
+        """Odinstalovat: dotaz řekne i to, co se stane s běžícími převody a s hotovými filmy, které ještě nejsou uložené."""
+        with self.jobs_lock:
+            n = len(self.active_jobs)
+        held = self.get_held_job_ids()
+        text = wc.T("wnd_un_d")
+        if n:
+            text += "\n\n" + wc.T("wnd_un_jobs", n)
+        if held:
+            names = ", ".join((self._job_info.get(str(j)) or {}).get("title") or f"#{j}" for j in held)
+            text += "\n\n" + wc.T("wnd_un_held", names)
+        self._ask_in_window(wc.T("wnd_un_t"), text, [(wc.T("wnd_uninstall"), "trash", "armed", self._uninstall_now), (wc.T("wnd_back"), None, "sec", None)], "trash")
 
-        self.uninstall_btn = tk.Button(
-            drawer_footer,
-            text=wc.T('w_uninstall_worker'),
-            bg="#1e293b",
-            fg="#f43f5e",
-            activebackground="#7f1d1d",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 8),
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=self.prompt_uninstall_worker
-        )
-        self.uninstall_btn.pack(side=tk.RIGHT)
+    def _uninstall_now(self):
+        self._stop_work("uninstall")
+        self._when_cleaned(time.time() + 6.0, self._uninstall_files)
 
-        self.open_folder_btn = tk.Button(
-            drawer_footer,
-            text=wc.T('w_open_worker_folder'),
-            bg="#1e293b",
-            fg="#38bdf8",
-            activebackground="#0284c7",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"),
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2",
-            command=self.open_worker_folder
-        )
-        self.open_folder_btn.pack(side=tk.RIGHT, padx=(0, 8))
+    def _uninstall_files(self):
+        base_d = APP_ROOT_PATH
+        target_path, work_d = _resolve_launcher_target_and_workdir(base_d)
 
-        if self.options_visible:
-            self.settings_drawer.pack(fill=tk.X, pady=(6, 0))
+        try:
+            _create_or_remove_windows_shortcuts(base_d, desktop_enabled=False, start_menu_enabled=False)
+        except Exception:
+            pass
 
-        tele_outer = tk.Frame(self.root, bg="#1e293b", padx=1, pady=1)
-        tele_outer.pack(fill=tk.X, padx=14, pady=2)
-        tele_frame = ttk.Frame(tele_outer, style="Card.TFrame", padding=(10, 6, 10, 6))
-        tele_frame.pack(fill=tk.X)
-        tele_frame.columnconfigure(0, weight=1, uniform="tele_half")
-        tele_frame.columnconfigure(1, weight=1, uniform="tele_half")
+        if os.name == "nt":
+            # Autostart has a fixed name: remove it only when it starts THIS installation (or a deleted one) –
+            # a newer copy of the worker in another folder keeps its autostart.
+            try:
+                my_root = wc.win_install_root(base_d)
+                run_ours = wc.win_ref_is_ours_or_stale(_read_run_key_command(), my_root)
+                _task_cmd = _read_autostart_task_command()
+                task_ours = wc.win_ref_is_ours_or_stale(_task_cmd, my_root) if _task_cmd else (not _find_other_install_root(base_d))
+            except Exception:
+                run_ours = task_ours = True       # helper unavailable → behaviour before 2.12.0
+            if run_ours:
+                try:
+                    k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
+                    try:
+                        winreg.DeleteValue(k, "HBClusterWorker")
+                    except Exception:
+                        pass
+                    winreg.CloseKey(k)
+                except Exception:
+                    pass
+            if task_ours:
+                try:
+                    _delete_before_login_task(allow_uac=True)
+                except Exception:
+                    pass
+            try:
+                _hbw_unregister_install(base_d)
+            except Exception:
+                pass
 
-        cpu_pane = ttk.Frame(tele_frame, style="Card.TFrame")
-        cpu_pane.grid(row=0, column=0, sticky=tk.EW, padx=(0, 8))
-        cpu_pane.columnconfigure(1, weight=1)
+        cands = [
+            os.path.join(work_d, "Uninstall_Worker.bat"),
+            os.path.join(base_d, "Uninstall_Worker.bat"),
+            os.path.join(os.path.dirname(base_d), "Uninstall_Worker.bat"),
+        ]
+        uninst_bat = None
+        for cb in cands:
+            if os.path.isfile(cb):
+                uninst_bat = cb
+                break
 
-        ttk.Label(cpu_pane, text="CPU:", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W)
-        self.cpu_bar_canvas = tk.Canvas(cpu_pane, width=190, height=16, bg="#090d16", highlightthickness=1, highlightbackground="#334155")
-        self.cpu_bar_canvas.grid(row=0, column=1, sticky=tk.EW, padx=(6, 8), pady=2)
-        self.cpu_hb_rect = self.cpu_bar_canvas.create_rectangle(0, 0, 0, 8, fill="#0ea5e9", outline="")
-        self.cpu_sys_rect = self.cpu_bar_canvas.create_rectangle(0, 10, 0, 16, fill="#cbd5e1", outline="")
-        self.cpu_txt_lbl = tk.Label(cpu_pane, text="HB: 0.0% | Sys: 0.0%", width=24, anchor=tk.E, font=("Consolas", 8, "bold"), bg="#0f172a", fg="#38bdf8")
-        self.cpu_txt_lbl.grid(row=0, column=2, sticky=tk.E)
+        if hasattr(self, "tray_icon") and self.tray_icon:
+            try:
+                self.tray_icon.remove()
+            except Exception:
+                pass
 
-        ram_pane = ttk.Frame(tele_frame, style="Card.TFrame")
-        ram_pane.grid(row=0, column=1, sticky=tk.EW, padx=(8, 0))
-        ram_pane.columnconfigure(1, weight=1)
+        # Job Object: vypnout KILL_ON_JOB_CLOSE před spuštěním Uninstall_Worker.bat, jinak by ho Windows zabil spolu s tímto procesem!
+        try:
+            wc.release_windows_kill_on_close_job()
+        except Exception:
+            pass
 
-        ttk.Label(ram_pane, text="RAM:", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W)
-        self.ram_bar_canvas = tk.Canvas(ram_pane, width=190, height=16, bg="#090d16", highlightthickness=1, highlightbackground="#334155")
-        self.ram_bar_canvas.grid(row=0, column=1, sticky=tk.EW, padx=(6, 8), pady=2)
-        self.ram_hb_rect = self.ram_bar_canvas.create_rectangle(0, 0, 0, 8, fill="#0ea5e9", outline="")
-        self.ram_sys_rect = self.ram_bar_canvas.create_rectangle(0, 10, 0, 16, fill="#cbd5e1", outline="")
-        self.ram_txt_lbl = tk.Label(ram_pane, text="HB: 0.00 GB | 0.0 / 0.0 GB", width=29, anchor=tk.E, font=("Consolas", 8, "bold"), bg="#0f172a", fg="#34d399")
-        self.ram_txt_lbl.grid(row=0, column=2, sticky=tk.E)
+        if uninst_bat:
+            try:
+                subprocess.Popen(["cmd.exe", "/c", uninst_bat, "--silent"], creationflags=0x08000000)
+            except Exception:
+                pass
+        else:
+            try:
+                del_cmd = f'ping 127.0.0.1 -n 2 >nul & rmdir /s /q "{work_d}"'
+                subprocess.Popen(["cmd.exe", "/c", del_cmd], creationflags=0x08000000)
+            except Exception:
+                pass
 
-        # Vytížení grafik (2.15): pod CPU a RAM řádek pro každou grafiku – stejné pruhy jako u CPU (modře převody HB,
-        # šedě celá grafika). Řádky vzniknou, až GpuLoadMonitor grafiku změří (počítač bez grafiky je nemá).
-        self.tele_frame = tele_frame
-        self.cpu_pane, self.ram_pane = cpu_pane, ram_pane
-        self.gpu_tele_panes = []
-        self._gpu_tele_sig = None
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        sys.exit(0)
 
-        job_outer = tk.Frame(self.root, bg="#1e293b", padx=1, pady=1)
-        job_outer.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
-        job_frame = ttk.Frame(job_outer, style="Card.TFrame", padding=4)
-        job_frame.pack(fill=tk.BOTH, expand=True)
-
-        self.job_table_canvas = tk.Canvas(job_frame, bg="#090d16", height=112, bd=0, highlightthickness=0)
-        self.job_table_canvas.pack(fill=tk.BOTH, expand=True)
-        self.job_table_canvas.bind("<Configure>", lambda e: self._redraw_job_table())
-        self.root.after(20, self._redraw_job_table)
-
-        self.log_container = tk.Frame(self.root, bg="#090d16")
-        self.log_text = tk.Text(self.log_container, height=6, state=tk.DISABLED, bg="#05080f", fg="#38bdf8", insertbackground="#ffffff", relief="flat", font=("Consolas", 9))
-        self.log_text.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
-        if self.log_visible:
-            self.log_container.pack(fill=tk.BOTH, expand=False)
     def any_running_job_paused(self) -> bool:
         with self.jobs_lock:
             return any(bool(d.get("user_paused")) for d in self.active_jobs.values())
-
-    def update_pause_encode_btn_ui(self):
-        def _upd():
-            if not self.root.winfo_exists():
-                return
-            with self.jobs_lock:
-                act_cnt = len(self.active_jobs)
-                is_p = any(bool(d.get("user_paused")) for d in self.active_jobs.values())
-            if is_p:
-                self.pause_encode_btn.config(
-                    text=wc.T('w_resume_encode'),
-                    image=self.icons["play"],
-                    style="Warn.TButton"
-                )
-            else:
-                lbl = wc.T('w_pause_encode', act_cnt) if act_cnt > 0 else wc.T('w_pause_encode_2')
-                self.pause_encode_btn.config(
-                    text=lbl,
-                    image=self.icons["pause"],
-                    style="TButton"
-                )
-        self.run_in_main_thread(_upd)
 
     def _sync_job_suspend_state(self, job_id):
         """Idempotentně sladí stav pozastavení (NtSuspendProcess/NtResumeProcess) procesu úlohy s user_paused."""
@@ -4261,7 +6512,7 @@ class HandBrakeWorkerApp:
             if busy:
                 self._last_job_activity_ts = now_t
             recent = (now_t - float(getattr(self, "_last_job_activity_ts", 0) or 0)) < SLEEP_GRACE_SEC
-            queued = bool(getattr(self, "accept_jobs", True) and getattr(self, "is_online_state", False)
+            queued = bool(getattr(self, "accept_jobs", True) and (getattr(self, "is_online_state", False) or wc.MGR_UPDATE.active())
                           and int(getattr(self, "manager_waiting_jobs", 0) or 0) > 0)
             keep = busy or recent or queued
         now_t = time.time()
@@ -4301,67 +6552,68 @@ class HandBrakeWorkerApp:
         self.save_tray_prefs()
         self.update_sleep_prevention_state()
 
-    def _format_cpu_topology_badge(self) -> str:
-        hyb = self.hybrid_cpu or {}
-        tot = int(hyb.get("total_threads") or (os.cpu_count() or 1))
-        phys = int(hyb.get("physical_cores") or tot)
-        if hyb.get("is_hybrid"):
-            p_cnt = int(hyb.get("p_core_count") or 0)
-            e_cnt = int(hyb.get("e_core_count") or 0)
-            return f"{phys}C/{tot}T (P:{p_cnt}t | E:{e_cnt}t)"
-        if hyb.get("has_smt"):
-            return f"{phys}C/{tot}T (HT/SMT)"
-        return f"{tot}C/{tot}T"
+    # ------------------------------------------------------------------ servisní úlohy (2.16.0-dev.6)
+    def on_svc_help_changed(self):
+        """Změna volby „Pomáhat s přípravou úloh“ v okně: pošle se Manageru s dalším dotazem na servisní úlohu
+        (Manager je pro volbu zdroj pravdy – jde nastavit i z karty workeru)."""
+        h = str(self.svc_help_var.get() or "busy")
+        if h not in ("busy", "idle", "off"):
+            h = "busy"
+        hp = bool(self.svc_paused_var.get())
+        self.config["svc_help"] = h
+        self.config["svc_help_paused"] = hp
+        self.save_tray_prefs()
+        runner = getattr(self, "svc_runner", None)
+        if runner is not None:
+            runner.pending_help = h
+            runner.pending_help_paused = hp
+            runner.wake()
 
-    def _build_custom_cpu_core_buttons(self):
-        if not hasattr(self, "cpu_core_btns_frame") or not self.cpu_core_btns_frame.winfo_exists():
+    def on_svc_reply(self, d: dict):
+        """Odpověď Manageru na dotaz na servisní úlohu: worker je spojený a volby z Manageru se ukážou v okně."""
+        if not getattr(self, "is_online_state", False):
+            self.set_connection_status(True, mark_checked=True)
+        runner = getattr(self, "svc_runner", None)
+        if runner is None or runner.pending_help is not None or runner.pending_help_paused is not None:
             return
-        for child in self.cpu_core_btns_frame.winfo_children():
-            child.destroy()
-        self._cpu_core_buttons = {}
-        hyb = self.hybrid_cpu or {}
-        tot = int(hyb.get("total_threads") or (os.cpu_count() or 1))
-        p_set = set(hyb.get("p_core_indices") or [])
-        e_set = set(hyb.get("e_core_indices") or [])
-        is_hyb = bool(hyb.get("is_hybrid"))
-        max_shown = min(tot, 32)
-        for idx in range(max_shown):
-            tag = "E" if (is_hyb and idx in e_set) else ("P" if (is_hyb and idx in p_set) else "")
-            lbl = f"{idx}{tag}" if (tag and tot <= 20) else f"{idx}"
-            btn = tk.Button(
-                self.cpu_core_btns_frame,
-                text=lbl,
-                font=("Consolas", 7, "bold"),
-                relief="flat",
-                padx=3 if tot <= 16 else 2,
-                pady=1,
-                bd=0,
-                cursor="hand2",
-                command=lambda c_idx=idx: self.toggle_custom_core_idx(c_idx)
-            )
-            btn.pack(side=tk.LEFT, padx=1)
-            self._cpu_core_buttons[idx] = btn
-        self._refresh_custom_cpu_core_buttons_ui()
+        h = str(d.get("help") or "busy")
+        hp = bool(d.get("help_paused"))
+        if h != self.config.get("svc_help") or hp != bool(self.config.get("svc_help_paused", False)):
+            self.config["svc_help"] = h
+            self.config["svc_help_paused"] = hp
+            self.save_tray_prefs()
 
-    def _refresh_custom_cpu_core_buttons_ui(self):
-        if not hasattr(self, "_cpu_core_buttons"):
-            return
-        hyb = self.hybrid_cpu or {}
-        tot = int(hyb.get("total_threads") or (os.cpu_count() or 1))
-        e_set = set(hyb.get("e_core_indices") or [])
-        is_hyb = bool(hyb.get("is_hybrid"))
-        sel = set(self.custom_cores) if self.custom_cores else set(range(tot))
-        for idx, btn in self._cpu_core_buttons.items():
-            if not btn.winfo_exists():
-                continue
-            active = (idx in sel)
-            if active:
-                if is_hyb and idx in e_set:
-                    btn.config(bg="#059669", fg="#ffffff", activebackground="#10b981", activeforeground="#ffffff")
-                else:
-                    btn.config(bg="#0284c7", fg="#ffffff", activebackground="#0ea5e9", activeforeground="#ffffff")
-            else:
-                btn.config(bg="#1e293b", fg="#64748b", activebackground="#334155", activeforeground="#cbd5e1")
+            def _ui():
+                if hasattr(self, "svc_help_var"):
+                    self.svc_help_var.set(h)
+                    self.svc_paused_var.set(hp)
+            self.run_in_main_thread(_ui)
+
+    def svc_state(self) -> dict:
+        """Stav workeru pro servisní úlohy (worker_core.ServiceTaskRunner)."""
+        with self.jobs_lock:
+            busy = bool(self.active_jobs)
+        busy = busy or self.uploading_held_job_id is not None
+        hs = getattr(self, "handshake_state", {}) or {}
+        eff = self.resolve_windows_power_mode()
+        night = str(self.power_mode or "").upper() == "NIGHT" and eff != "FULL"
+        direct = bool(hs.get("verified") and hs.get("inputs_ok")) and not self.is_http_relay_active()
+        return {"ok": bool(self.is_running and not self.update_in_progress and self.config.get("server_url")),
+                "busy": busy, "direct": direct, "hb": str((self.cached_diag or {}).get("hb_version") or ""),
+                "night": night, "cpus": wc.power_mode_cpus(eff, list(range(os.cpu_count() or 1)), self.hybrid_cpu, self.custom_cores),
+                "hb_bin": HANDBRAKE_CLI, "ffmpeg_bin": FFMPEG_CLI or "", "inputs": self.get_inputs_dir(),
+                "version": CURRENT_VERSION}
+
+    def start_service_tasks(self):
+        try:
+            self.svc_runner = wc.ServiceTaskRunner(
+                lambda: self.config.get("server_url", ""), lambda: self.config.get("worker_name", ""), self.svc_state,
+                lambda: LOCAL_TEMP_DIR, log_fn=self.log,
+                tools_acquire_fn=lambda k: (TOOLS.acquire(k, _tool_globals), TOOLS.job_paths(k, _tool_globals))[1],
+                tools_release_fn=TOOLS.release, on_reply_fn=self.on_svc_reply, api_fn=api_request)
+            self.svc_runner.start()
+        except Exception as e:
+            self.log(f"[SVC] {e}")
 
     def apply_custom_cpu_preset(self, preset: str):
         hyb = self.hybrid_cpu or {}
@@ -4439,77 +6691,70 @@ class HandBrakeWorkerApp:
         except Exception as e:
             self.log(f"Open folder error: {e}")
 
+    # ---- konec workeru, vypnutí a uspání počítače (2.16.0-dev.19) ---------------------------------------------------
+    def report_leaving(self, reason: str, budget_s: float = 3.0) -> bool:
+        """Řekne Manageru, proč worker končí: rozdělané převody jdou hned zpět do fronty a pokus se jim nepočítá.
+        Volá se z vlákna okna zpráv (Windows na něj při vypínání čekají) i z hlavního vlákna; stejný důvod jen jednou."""
+        with self._leave_lock:
+            if self._leaving == reason and time.time() - self._leaving_ts < 30:
+                return True
+            self._leaving, self._leaving_ts = reason, time.time()
+            lines = global_log_buffer.drain(100) if global_log_buffer else []
+            ok = wc.report_leaving(self.config.get("server_url"), self.config.get("worker_name"), reason,
+                                   LOCAL_TEMP_DIR, lines, budget_s=budget_s)
+            if not ok and lines:
+                global_log_buffer.requeue(lines)
+            return ok
+
+    def on_system_suspend(self):
+        self._woken_at = 0.0
+        try:
+            self.report_leaving("sleep", budget_s=1.5)
+        except Exception:
+            pass
+
+    def on_windows_session_query(self):
+        """Windows se chystají vypnout nebo odhlásit uživatele. Ještě to může zrušit jiný program, proto se jen
+        poznamená čas – převod, který teď spadne, nejspíš ukončily Windows (_ended_by_windows)."""
+        self._session_query_ts = time.time()
+
+    def on_windows_session_end(self, ending: bool, logoff: bool):
+        if not ending:
+            self._session_query_ts = 0.0             # vypnutí zrušené – worker jede dál
+            return
+        try:
+            self.report_leaving("logoff" if logoff else "shutdown", budget_s=3.0)
+        except Exception:
+            pass
+
+    def _ended_by_windows(self) -> bool:
+        """Skončil převod proto, že se Windows vypínají nebo odhlašují uživatele? Pak to není chyba úlohy."""
+        def _sure():
+            return self._leaving in ("shutdown", "logoff") or wc.windows_session_ending()
+        if _sure():
+            return True
+        if not self._session_query_ts or time.time() - self._session_query_ts > 60:
+            return False
+        t_end = time.time() + 5.0                    # Windows se zeptaly – počkat, jestli opravdu skončí
+        while time.time() < t_end and self._session_query_ts:
+            if _sure():
+                return True
+            time.sleep(0.1)
+        return False
+
     def on_system_wake_up(self):
+        self._leaving = ""
+        again, self._woken_at = time.time() - self._woken_at < 10, time.time()      # Windows probuzení oznamují dvěma zprávami za sebou
         # Po WM_POWERBROADCAST hned nastavit okno kontroly (60 s), aby Windows neuspal PC zpět dřív než Manager odpoví
         self._wake_check_until = time.time() + 60
         self._wake_check_pending = True
         self.update_sleep_prevention_state()
         self.force_update_check = True
+        if again:
+            return
         self.log(wc.T('w_system_resumed_standby_reconnectin'))
+        self.shares.reset()                  # síťové disky se po probuzení teprve připojují
         threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
-
-    def _cancel_options_autohide(self):
-        aid = getattr(self, "_options_autohide_after_id", None)
-        if aid is not None:
-            try:
-                self.root.after_cancel(aid)
-            except Exception:
-                pass
-            self._options_autohide_after_id = None
-        self.options_autohide_remaining = 0
-
-    def reset_options_autohide_timer(self, event=None):
-        if not getattr(self, "options_visible", False) or getattr(self, "needs_manager_url_setup", False):
-            self._cancel_options_autohide()
-            return
-        now = time.time()
-        if event is not None and getattr(event, "type", None) == tk.EventType.Motion:
-            if (now - getattr(self, "_options_last_reset_ts", 0.0)) < 1.0 and self.options_autohide_remaining > 10:
-                return
-        self._options_last_reset_ts = now
-        was_counting = 0 < getattr(self, "options_autohide_remaining", 0) <= 10
-        self.options_autohide_remaining = 60
-        if getattr(self, "_options_autohide_after_id", None) is None:
-            try:
-                self._options_autohide_after_id = self.root.after(1000, self._tick_options_autohide)
-            except Exception:
-                self._options_autohide_after_id = None
-        if was_counting:
-            self.update_opts_btn_label()
-
-    def _tick_options_autohide(self):
-        self._options_autohide_after_id = None
-        if not self.root.winfo_exists():
-            return
-        if not self.options_visible or getattr(self, "needs_manager_url_setup", False):
-            self.options_autohide_remaining = 0
-            self.update_opts_btn_label()
-            return
-        self.options_autohide_remaining = max(0, int(self.options_autohide_remaining or 0) - 1)
-        if self.options_autohide_remaining <= 0:
-            self.options_visible = False
-            self.settings_drawer.pack_forget()
-            self.update_opts_btn_label()
-            self.apply_window_geometry()
-            return
-        if self.options_autohide_remaining <= 10:
-            self.update_opts_btn_label()
-        try:
-            self._options_autohide_after_id = self.root.after(1000, self._tick_options_autohide)
-        except Exception:
-            self._options_autohide_after_id = None
-
-    def update_opts_btn_label(self):
-        if not self.root.winfo_exists():
-            return
-        if self.options_visible:
-            rem = int(getattr(self, "options_autohide_remaining", 0) or 0)
-            if 1 <= rem <= 10:
-                self.opts_btn.config(text=f"{wc.T('w_hide_options')} ({rem}s)")
-            else:
-                self.opts_btn.config(text=wc.T('w_hide_options'))
-        else:
-            self.opts_btn.config(text=wc.T('w_options'))
 
     def refresh_tray_and_window_icon(self, force: bool = False):
         # Kreslí se výhradně v hlavním vlákně a stav se čte až v okamžiku kreslení. Dřív si každé vlákno spočítalo
@@ -4545,12 +6790,11 @@ class HandBrakeWorkerApp:
         any_io = any((d.get("speed_mbps") or 0) > 0 and (d.get("fps_current") or 0) == 0 for d in act_list)
 
         init_checked = bool(getattr(self, "_initial_conn_checked", False))
-        # Upozornění [!] jen při skutečném problému s úložištěm:
-        #  - „error“ = složky Inputs/Outputs nejsou dostupné nebo kontrola selhala (bez něj Manager jen přepnul na
-        #    HTTP relay – úlohy fungují, není důvod k varování),
-        #  - a ne v prvních 90 s po startu: první kontrola po startu / aktualizaci často proběhne dřív, než Windows
-        #    dokončí SMB připojení, a hned další projde (hlášení 2.12.1 a 2.12.3-dev.2 – ikona zbytečně svítila).
-        storage_failed = bool(self.storage_mode() == "problem" and time.time() - getattr(self, "_icon_start_ts", 0) > 90)
+        # Upozornění [!] jen při skutečném problému s úložištěm = zadaná složka není dostupná a worker nedostává úlohy.
+        # Worker bez složek pracuje přes Manager, to problém není. A ne v prvních 90 s po startu (viz storage_view): první
+        # kontrola často proběhne dřív, než Windows připojí sdílené složky, a hned další projde (hlášení 2.12.1, 2.12.3-dev.2).
+        storage_failed = self.storage_view()[0] == "problem"
+        mgr_upd = not self.is_online_state and wc.MGR_UPDATE.active()      # ikona zůstane, jaká byla; proč, je v popisku
 
         if not init_checked and not self.is_online_state:
             # Při startu aplikace (dokud ještě neproběhl první test spojení s Managerem)
@@ -4558,7 +6802,7 @@ class HandBrakeWorkerApp:
             bg_h, brd_h, sym = "#0b1626", "#22d3ee", "HBW"
             dot_h = wc.TITLE_DOT_COLORS["ok"]
             st_tip = wc.T('w_ready_awaiting_manager')
-        elif not self.is_online_state:
+        elif not self.is_online_state and not mgr_upd:
             bg_h, brd_h, sym = "#e11d48", "#fda4af", "!"
             dot_h = wc.TITLE_DOT_COLORS["offline"]
             st_tip = wc.T('w_offline')
@@ -4597,6 +6841,8 @@ class HandBrakeWorkerApp:
             bg_h, brd_h, sym = "#0b1626", "#22d3ee", "HBW"
             dot_h = wc.TITLE_DOT_COLORS["ok"]
             st_tip = wc.T('w_online_idle')
+        if mgr_upd:
+            st_tip = wc.T('wnd_st_mgr_upd')
 
         w_name = self.config.get("worker_name", "Worker")
         tip_full = f"HB Worker [{w_name}] v{CURRENT_VERSION} — {st_tip}"
@@ -4700,27 +6946,6 @@ class HandBrakeWorkerApp:
                         pass
                 _set_win_ico(png_b64)   # už jsme v hlavním vlákně (viz začátek funkce)
 
-    def _populate_main_lang_menu(self):
-        if not hasattr(self, "lang_menu") or not self.lang_menu:
-            return
-        try:
-            self.lang_menu.delete(0, tk.END)
-            available = wc.get_available_langs() if hasattr(wc, "get_available_langs") else [
-                {"code": "cs", "label": "Čeština (CZ)"},
-                {"code": "en", "label": "English (EN)"}
-            ]
-            curr = (wc.get_worker_lang() or "cs").lower()
-            for l_ent in available:
-                c_code = str(l_ent.get("code") or "").lower()
-                c_label = str(l_ent.get("label") or c_code.upper())
-                prefix = "✓  " if c_code == curr else "    "
-                self.lang_menu.add_command(
-                    label=f"{prefix}{c_label}",
-                    command=lambda c=c_code: self.set_ui_language(c)
-                )
-        except Exception:
-            pass
-
     def set_ui_language(self, lang_code: str):
         if not lang_code:
             return
@@ -4743,82 +6968,6 @@ class HandBrakeWorkerApp:
 
         threading.Thread(target=_push_lang, args=(lang_code,), daemon=True).start()
 
-    def refresh_ui_language(self):
-        def _upd():
-            if not self.root.winfo_exists():
-                return
-            lang = wc.get_worker_lang() or "cs"
-            curr_l = lang.upper()
-            if hasattr(self, "lang_mbtn") and self.lang_mbtn:
-                self.lang_mbtn.config(text=f"{curr_l} ▾")
-            self._populate_main_lang_menu()
-            self.refresh_kofi_button()
-            self.lbl_url.config(text="Manager URL:")
-            self.find_mgr_btn.config(text=wc.T('w_find'))
-            if hasattr(self, "lbl_quick_url_prompt"):
-                self.lbl_quick_url_prompt.config(text=wc.T('w_quick_url_prompt'))
-                self.btn_quick_url_save.config(text=wc.T('w_quick_url_save'))
-                self.btn_quick_url_find.config(text=wc.T('w_find'))
-            self.lbl_name.config(text=wc.T('w_worker_name'))
-            self.lbl_in.config(text=wc.T('w_inputs_folder'))
-            self.lbl_out.config(text=wc.T('w_outputs_folder'))
-            self.btn_browse_in.config(text=wc.T('w_browse'))
-            self.btn_browse_out.config(text=wc.T('w_browse'))
-            self.save_btn.config(text=wc.T('w_save_test'))
-            self.pwr_btn.config(text=wc.T('w_power'))
-            self.update_opts_btn_label()
-            self.quit_btn.config(text=wc.T('w_quit'))
-            self.chk_start_tray.config(text=wc.T('w_start_minimized_system_tray'))
-            self.chk_skip_prompt.config(text=wc.T('w_hide_tray_x_without'))
-            self.chk_show_log.config(text=wc.T('w_show_log_console'))
-            if hasattr(self, "uninstall_btn"):
-                self.uninstall_btn.config(text=wc.T('w_uninstall_worker'))
-            if hasattr(self, "open_folder_btn"):
-                self.open_folder_btn.config(text=wc.T('w_open_worker_folder'))
-            if hasattr(self, "lbl_sleep_mode"):
-                self.lbl_sleep_mode.config(text=wc.T('w_sleep_mode_lbl'))
-                self.rb_sleep_encoding.config(text=wc.T('w_sleep_encoding'))
-                self.rb_sleep_always.config(text=wc.T('w_sleep_always'))
-                self.rb_sleep_off.config(text=wc.T('w_sleep_off'))
-                if hasattr(self, "chk_wake_check"):
-                    self.chk_wake_check.config(text=wc.T('w_wake_check'))
-            if hasattr(self, "lbl_custom_cpu"):
-                self.lbl_custom_cpu.config(text=wc.T('w_custom_cpu_lbl'))
-            if hasattr(self, "btn_cpu_p_only"):
-                self.btn_cpu_p_only.config(text=wc.T('w_cpu_preset_p'))
-            if hasattr(self, "btn_cpu_e_only"):
-                self.btn_cpu_e_only.config(text=wc.T('w_cpu_preset_e'))
-            if hasattr(self, "btn_cpu_no_smt"):
-                self.btn_cpu_no_smt.config(text=wc.T('w_cpu_preset_no_smt'))
-            if hasattr(self, "btn_cpu_all"):
-                self.btn_cpu_all.config(text=wc.T('w_cpu_preset_all'))
-            if hasattr(self, "lbl_shortcuts"):
-                self.lbl_shortcuts.config(text=wc.T('w_win_shortcuts_lbl'))
-            if hasattr(self, "chk_desk_sc"):
-                self.chk_desk_sc.config(text=wc.T('w_desk_shortcut_chk'))
-            if hasattr(self, "chk_smenu_sc"):
-                self.chk_smenu_sc.config(text=wc.T('w_smenu_shortcut_chk'))
-            if hasattr(self, "lbl_autostart"):
-                self.lbl_autostart.config(text=wc.T('w_autostart_lbl'))
-                self.rb_auto_off.config(text=wc.T('w_autostart_off_short'))
-                self.rb_auto_after.config(text=wc.T('w_autostart_after_short'))
-                self.rb_auto_before.config(text=wc.T('w_autostart_before_short'))
-                self.update_autostart_desc_label()
-                self.update_autostart_status_ui()
-            self._job_table_headings["file"] = wc.T('w_processed_file')
-            self._job_table_headings["prog"] = wc.T('w_progress')
-            self._job_table_headings["fps"] = wc.T('w_speed_fps')
-            self._job_table_headings["elapsed"] = wc.T('w_elapsed')
-            self._job_table_headings["eta"] = wc.T('w_remaining_eta')
-            self._redraw_job_table()
-            self.update_accept_btn_ui()
-            self.update_pause_encode_btn_ui()
-            self.set_connection_status(self.is_online_state)
-            self.apply_current_power_state_now()
-            self.root.after(40, self._ensure_header_width)
-
-        self.run_in_main_thread(_upd)
-
     def sync_worker_lang(self, lang_code: str):
         if not lang_code:
             return
@@ -4836,48 +6985,6 @@ class HandBrakeWorkerApp:
     def toggle_ui_language(self):
         next_lang = "cs" if wc.get_worker_lang() == "en" else "en"
         self.set_ui_language(next_lang)
-
-    def discover_manager_clicked(self):
-        self.reset_options_autohide_timer()
-        self.log(wc.T('w_searching_hb_cluster_manager'))
-
-        def _run_disc():
-            disc_url, resp = wc.discover_manager_udp()
-            if disc_url:
-                def _apply():
-                    self.url_var.set(disc_url)
-                    self.config["server_url"] = disc_url
-                    if resp and resp.get("ui_lang"):
-                        self.sync_worker_lang(resp.get("ui_lang"))
-                    self.save_config()
-                    self.log(wc.T('w_manager_found_at_v', disc_url, resp.get('version', '?')))
-                self.run_in_main_thread(_apply)
-            else:
-                self.log(wc.T('w_no_manager_responded_udp'))
-
-        threading.Thread(target=_run_disc, daemon=True).start()
-
-    def toggle_options_bar(self):
-        self.options_visible = not self.options_visible
-        if self.options_visible:
-            self.settings_drawer.pack(fill=tk.X, pady=(6, 0))
-            self.reset_options_autohide_timer()
-        else:
-            self._cancel_options_autohide()
-            self.settings_drawer.pack_forget()
-        self.update_opts_btn_label()
-        self.apply_window_geometry()
-
-    def toggle_log_panel(self):
-        self.reset_options_autohide_timer()
-        self.log_visible = bool(self.show_log_var.get())
-        self.config["show_log"] = self.log_visible
-        self.save_tray_prefs()
-        if self.log_visible:
-            self.log_container.pack(fill=tk.BOTH, expand=False)
-        else:
-            self.log_container.pack_forget()
-        self.apply_window_geometry()
 
     def _get_autostart_command_str(self, extra_arg: str = "") -> str:
         if os.path.isfile(LOCAL_LAUNCHER_EXE):
@@ -4901,227 +7008,6 @@ class HandBrakeWorkerApp:
             return "after_login"
         return "off"
 
-    def update_autostart_desc_label(self):
-        if not hasattr(self, "lbl_autostart_desc"):
-            return
-        m = self.autostart_mode_var.get() if hasattr(self, "autostart_mode_var") else self.get_autostart_mode()
-        if m == "after_login":
-            txt = f"ℹ {wc.T('autostart_after_login_title')}: {wc.T('autostart_after_login_desc')}"
-            col = "#38bdf8"
-        elif m == "before_login":
-            txt = f"ℹ {wc.T('autostart_before_login_title')}: {wc.T('autostart_before_login_desc')}"
-            col = "#34d399"
-        else:
-            txt = f"ℹ {wc.T('autostart_off_title')}: {wc.T('autostart_off_desc')}"
-            col = "#94a3b8"
-        self.lbl_autostart_desc.config(text=txt, fg=col)
-
-    def _build_autostart_help_text(self) -> str:
-        return (
-            f"• {wc.T('autostart_off_title')}\n"
-            f"  {wc.T('autostart_off_desc')}\n\n"
-            f"• {wc.T('autostart_after_login_title')}\n"
-            f"  {wc.T('autostart_after_login_desc')}"
-        )
-
-    def _show_autostart_tooltip(self, event=None):
-        self._hide_autostart_tooltip()
-        try:
-            tw = tk.Toplevel(self.root)
-            tw.wm_overrideredirect(True)
-            tw.attributes("-topmost", True)
-            tw.configure(bg="#38bdf8", padx=1, pady=1)
-            x = (event.x_root + 12) if event else (self.root.winfo_rootx() + 80)
-            y = (event.y_root + 18) if event else (self.root.winfo_rooty() + 180)
-            tw.wm_geometry(f"+{x}+{y}")
-            inner = tk.Frame(tw, bg="#0f172a", padx=12, pady=10)
-            inner.pack(fill=tk.BOTH, expand=True)
-            tk.Label(
-                inner, text=wc.T('add_wrk_autostart_hdr'),
-                bg="#0f172a", fg="#38bdf8", font=("Segoe UI", 9, "bold"), anchor=tk.W
-            ).pack(fill=tk.X, pady=(0, 6))
-            tk.Label(
-                inner, text=self._build_autostart_help_text(),
-                bg="#0f172a", fg="#f1f5f9", font=("Segoe UI", 8), justify=tk.LEFT, wraplength=540
-            ).pack(fill=tk.X)
-            self._autostart_tip_win = tw
-        except Exception:
-            pass
-
-    def _hide_autostart_tooltip(self, event=None):
-        if getattr(self, "_autostart_tip_win", None) is not None:
-            try:
-                self._autostart_tip_win.destroy()
-            except Exception:
-                pass
-            self._autostart_tip_win = None
-
-    def show_autostart_help_dialog(self, event=None):
-        self._hide_autostart_tooltip()
-        self.reset_options_autohide_timer()
-        messagebox.showinfo(wc.T('add_wrk_autostart_hdr'), self._build_autostart_help_text())
-
-    def _is_evening_kofi(self) -> bool:
-        try:
-            hr = datetime.datetime.now().hour
-            return hr >= 18 or hr < 5
-        except Exception:
-            return False
-
-    def _kofi_tooltip_text(self) -> str:
-        return wc.T('support_tip_beer') if self._is_evening_kofi() else wc.T('support_tip_coffee')
-
-    def _draw_kofi_canvas(self, hover: bool = False):
-        if not hasattr(self, "kofi_btn") or not self.kofi_btn.winfo_exists():
-            return
-        self._kofi_hover = bool(hover)
-        c = self.kofi_btn
-        c.delete("all")
-        img = self._get_kofi_image(self._is_evening_kofi(), self._kofi_hover)
-        if img is not None:
-            self._kofi_active_img = img
-            c.create_image(14, 13, image=img, anchor=tk.CENTER)
-
-    def _on_kofi_enter(self, event=None):
-        self._draw_kofi_canvas(True)
-        self._show_kofi_tooltip(event)
-
-    def _on_kofi_leave(self, event=None):
-        self._draw_kofi_canvas(False)
-        self._hide_kofi_tooltip(event)
-
-    def refresh_kofi_button(self):
-        try:
-            if hasattr(self, "kofi_btn") and self.kofi_btn.winfo_exists():
-                self._draw_kofi_canvas(getattr(self, "_kofi_hover", False))
-        except Exception:
-            pass
-
-    def _tick_kofi_icon(self):
-        try:
-            if self.root.winfo_exists():
-                self.refresh_kofi_button()
-                self.root.after(60000, self._tick_kofi_icon)
-        except Exception:
-            pass
-
-    def open_kofi_support(self):
-        self._hide_kofi_tooltip()
-        try:
-            webbrowser.open(KOFI_URL)
-        except Exception as e:
-            self.log(f"Ko-fi open error: {e}")
-
-    def _show_title_tooltip(self, event=None):
-        self._show_generic_tooltip(wc.T('w_title_ecosystem_tip'), event, border_col="#38bdf8", fg_col="#bae6fd")
-
-    def _show_kofi_tooltip(self, event=None):
-        self._show_generic_tooltip(self._kofi_tooltip_text(), event, border_col="#fbbf24", fg_col="#fde68a")
-
-    def _show_generic_tooltip(self, text_val: str, event=None, border_col: str = "#fbbf24", fg_col: str = "#fde68a"):
-        self._hide_kofi_tooltip()
-        try:
-            tw = tk.Toplevel(self.root)
-            tw.wm_overrideredirect(True)
-            tw.attributes("-topmost", True)
-            tw.configure(bg=border_col, padx=1, pady=1)
-            x = (event.x_root - 120) if event else (self.root.winfo_rootx() + 560)
-            y = (event.y_root + 18) if event else (self.root.winfo_rooty() + 44)
-            tw.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
-            inner = tk.Frame(tw, bg="#0f172a", padx=10, pady=6)
-            inner.pack(fill=tk.BOTH, expand=True)
-            tk.Label(
-                inner, text=text_val,
-                bg="#0f172a", fg=fg_col, font=("Segoe UI", 8, "bold"), justify=tk.LEFT
-            ).pack(fill=tk.X)
-            self._kofi_tip_win = tw
-        except Exception:
-            pass
-
-    def _hide_kofi_tooltip(self, event=None):
-        if getattr(self, "_kofi_tip_win", None) is not None:
-            try:
-                self._kofi_tip_win.destroy()
-            except Exception:
-                pass
-            self._kofi_tip_win = None
-
-    def update_autostart_status_ui(self):
-        """Ukáže pod volbou spouštění varování a tlačítko opravy, když úloha chybí, je stará nebo čeká UAC."""
-        if not hasattr(self, "autostart_warn_frame") or not self.root.winfo_exists():
-            return
-        mode = self.get_autostart_mode()
-        task_st = str(getattr(self, "_autostart_task_state", "unknown") or "unknown").lower()
-        op_st = str(getattr(self, "_autostart_status", "") or "").lower()
-        op_err = str(getattr(self, "_autostart_last_error", "") or "")
-        can_elev = getattr(self, "_can_elevate", None)
-
-        msg = ""
-        btn_txt = ""
-        btn_enabled = True
-        tone = "warn"
-
-        if op_st == "uac_pending":
-            msg = wc.T("w_autostart_uac_pending_local")
-            btn_txt = wc.T("w_autostart_repair_btn" if mode == "before_login" else "w_autostart_remove_btn")
-            btn_enabled = False
-            tone = "info"
-        elif op_st == "uac_cancelled":
-            msg = wc.T("w_autostart_uac_cancelled_local")
-            btn_txt = wc.T("w_autostart_repair_btn" if mode == "before_login" else "w_autostart_remove_btn")
-        elif op_st == "uac_no_desktop":
-            msg = wc.T("wrk_autostart_uac_no_desktop", self.config.get("worker_name", ""))
-        elif op_st == "no_admin" or (mode == "before_login" and task_st != "ok" and can_elev is False):
-            msg = wc.T("wrk_cap_before_login_no_admin")
-            tone = "err"
-        elif op_st == "failed":
-            msg = wc.T("wrk_cap_autostart_failed", op_err or "?")
-            btn_txt = wc.T("w_autostart_repair_btn" if mode == "before_login" else "w_autostart_remove_btn")
-            tone = "err"
-        elif mode == "before_login" and task_st == "none":
-            msg = wc.T("w_autostart_task_missing_local")
-            btn_txt = wc.T("w_autostart_repair_btn")
-        elif mode == "before_login" and task_st == "legacy":
-            msg = wc.T("w_autostart_task_legacy_local")
-            btn_txt = wc.T("w_autostart_repair_btn")
-        elif mode != "before_login" and task_st in ("ok", "legacy"):
-            msg = wc.T("w_autostart_task_leftover_local")
-            btn_txt = wc.T("w_autostart_remove_btn")
-
-        was_shown = bool(self.autostart_warn_frame.winfo_ismapped())
-        if msg:
-            pal = {
-                "info": ("#0c2238", "#0284c7", "#bae6fd"),
-                "warn": ("#2b1d0e", "#b45309", "#fcd34d"),
-                "err": ("#2b1116", "#be123c", "#fda4af"),
-            }[tone]
-            self.autostart_warn_frame.config(bg=pal[0], highlightbackground=pal[1])
-            self.lbl_autostart_warn.config(text=msg, bg=pal[0], fg=pal[2])
-            if btn_txt and can_elev is not False:
-                self.btn_autostart_repair.config(
-                    text=btn_txt,
-                    state=(tk.NORMAL if btn_enabled else tk.DISABLED),
-                    bg=("#d97706" if btn_enabled else "#334155"),
-                )
-                if not self.btn_autostart_repair.winfo_ismapped():
-                    self.btn_autostart_repair.pack(side=tk.RIGHT, padx=(8, 0))
-            else:
-                self.btn_autostart_repair.pack_forget()
-            if not was_shown:
-                self.autostart_warn_frame.pack(fill=tk.X, pady=(4, 1))
-                if getattr(self, "options_visible", False):
-                    self.apply_window_geometry()
-        else:
-            if was_shown:
-                self.autostart_warn_frame.pack_forget()
-                if getattr(self, "options_visible", False):
-                    self.apply_window_geometry()
-
-    def repair_autostart_task_clicked(self):
-        self.reset_options_autohide_timer()
-        mode = self.get_autostart_mode()
-        threading.Thread(target=self.apply_autostart_mode_in_os, args=(mode, True, True, True), daemon=True).start()
-
     def _retire_before_login_mode(self):
         """Jednorázově (2.12.3): „před přihlášením“ -> „po přihlášení“ a smazat naplánovanou úlohu S4U, která v systému
         způsobuje mazání uložených hesel. Mimo přihlášenou plochu (Session 0) se úloha smazat nedá (UAC) – to udělá
@@ -5140,17 +7026,6 @@ class HandBrakeWorkerApp:
             pass
         on_desktop = (not self.is_bg_boot) and _get_windows_session_id() != 0
         threading.Thread(target=self.apply_autostart_mode_in_os, args=("after_login", True, on_desktop, False), daemon=True).start()
-
-    def on_autostart_mode_changed(self):
-        self.reset_options_autohide_timer()
-        mode = _safe_autostart_mode(self.autostart_mode_var.get())
-        self._autostart_mode_val = mode
-        self.config["autostart_mode"] = mode
-        self.config["run_on_startup"] = (mode == "after_login")
-        self.config["run_before_login"] = (mode == "before_login")
-        self.update_autostart_desc_label()
-        self.save_tray_prefs()
-        threading.Thread(target=self.apply_autostart_mode_in_os, args=(mode, True, True, False), daemon=True).start()
 
     def apply_autostart_mode_in_os(self, mode: str, log_change: bool = True, allow_uac: bool = False, force_task: bool = False):
         with self._autostart_op_lock:
@@ -5304,7 +7179,6 @@ class HandBrakeWorkerApp:
             "tray_minimize": bool(self.config.get("start_in_tray", self.config.get("tray_minimize", False))),
             "sleep_prevention_mode": str(getattr(self, "sleep_prevention_mode", "encoding") or "encoding"),
             "skip_tray_prompt": bool(self.config.get("skip_tray_prompt", False)),
-            "show_log": bool(getattr(self, "log_visible", False)),
             "wake_check": bool(getattr(self, "wake_check", True)),
             "caps": self.get_platform_caps(),
             "ack_ts": int(getattr(self, "last_windows_settings_ack_ts", 0) or 0),
@@ -5354,7 +7228,6 @@ class HandBrakeWorkerApp:
         if sleep_m not in ("encoding", "always", "off"):
             sleep_m = "encoding"
         skip_prompt = bool(pend.get("skip_tray_prompt", self.config.get("skip_tray_prompt", False)))
-        show_log = bool(pend.get("show_log", getattr(self, "log_visible", False)))
         wake_chk = bool(pend.get("wake_check", getattr(self, "wake_check", True)))
 
         self._autostart_mode_val = mode
@@ -5369,7 +7242,6 @@ class HandBrakeWorkerApp:
         self.config["start_in_tray"] = tray_min
         self.config["sleep_prevention_mode"] = sleep_m
         self.config["skip_tray_prompt"] = skip_prompt
-        self.config["show_log"] = show_log
         self.config["wake_check"] = wake_chk
         self.sleep_prevention_mode = sleep_m
         self.wake_check = wake_chk
@@ -5393,7 +7265,6 @@ class HandBrakeWorkerApp:
                 return
             if hasattr(self, "autostart_mode_var"):
                 self.autostart_mode_var.set(mode)
-                self.update_autostart_desc_label()
             if hasattr(self, "start_tray_var"):
                 self.start_tray_var.set(tray_min)
             if hasattr(self, "desk_sc_var"):
@@ -5406,12 +7277,6 @@ class HandBrakeWorkerApp:
                 self.skip_prompt_var.set(skip_prompt)
             if hasattr(self, "wake_check_var"):
                 self.wake_check_var.set(wake_chk)
-            if hasattr(self, "show_log_var") and bool(self.show_log_var.get()) != show_log:
-                self.show_log_var.set(show_log)
-                try:
-                    self.toggle_log_panel()
-                except Exception:
-                    pass
             try:
                 self.update_sleep_prevention_state()
             except Exception:
@@ -5419,7 +7284,7 @@ class HandBrakeWorkerApp:
             self.update_autostart_status_ui()
 
         self.run_in_main_thread(_sync_local_ui)
-        self.log(f"[WINDOWS-SETTINGS] Applied remote startup configuration from Manager (mode={mode}, repair={force_repair}, desktop={desk_lnk}, start_menu={smenu_lnk}, tray={tray_min}, sleep={sleep_m}, wake_check={wake_chk}, no_close_prompt={skip_prompt}, log={show_log}).")
+        self.log(f"[WINDOWS-SETTINGS] Applied remote startup configuration from Manager (mode={mode}, repair={force_repair}, desktop={desk_lnk}, start_menu={smenu_lnk}, tray={tray_min}, sleep={sleep_m}, wake_check={wake_chk}, no_close_prompt={skip_prompt}).")
 
         allow_uac_remote = bool(force_repair or (mode != prev_mode))
 
@@ -5448,15 +7313,6 @@ class HandBrakeWorkerApp:
                 except OSError:
                     pass
 
-    def on_shortcuts_pref_changed(self):
-        self.reset_options_autohide_timer()
-        d_val = bool(self.desk_sc_var.get())
-        s_val = bool(self.smenu_sc_var.get())
-        self.config["desktop_shortcut"] = d_val
-        self.config["start_menu_shortcut"] = s_val
-        self._atomic_save_config()
-        threading.Thread(target=_create_or_remove_windows_shortcuts, args=(APP_ROOT_PATH, d_val, s_val), daemon=True).start()
-
     def on_tray_checkbox_changed(self):
         """Voláno z hlavního Tk vlákna při přepnutí checkboxů tray/skip_prompt."""
         if hasattr(self, "start_tray_var"):
@@ -5465,34 +7321,70 @@ class HandBrakeWorkerApp:
             self._skip_prompt_val = bool(self.skip_prompt_var.get())
         self.save_tray_prefs()
 
-    def save_tray_prefs(self):
-        # Thread-safe: čte pouze čistě Pythonové atributy, nikdy Tk proměnné (lze volat z libovolného vlákna i z __init__).
-        self.reset_options_autohide_timer()
-        st_val = bool(getattr(self, "_start_tray_val", self.config.get("start_in_tray", False)))
-        sp_val = bool(getattr(self, "_skip_prompt_val", self.config.get("skip_tray_prompt", False)))
-        am_val = _safe_autostart_mode(getattr(self, "_autostart_mode_val", self.get_autostart_mode()) or "off")
-        self.config["start_in_tray"] = st_val
-        self.config["tray_minimize"] = st_val
-        self.config["skip_tray_prompt"] = sp_val
-        self.config["autostart_mode"] = am_val
-        self.config["run_on_startup"] = (am_val == "after_login")
-        self.config["run_before_login"] = (am_val == "before_login")
-        self.config["show_log"] = bool(getattr(self, "log_visible", self.config.get("show_log", False)))
-        self.config["show_options_bar"] = False
-        self.config["ui_lang"] = wc.get_worker_lang()
-        self.config["accept_jobs"] = bool(getattr(self, "accept_jobs", self.config.get("accept_jobs", True)))
-        self._atomic_save_config()
-
     def _on_root_state_event(self, _event=None):
-        """Aktualizuje cache stavu okna výhradně z hlavního Tk vlákna."""
+        """Aktualizuje cache stavu okna výhradně z hlavního Tk vlákna; znovu ukázané okno se hned překreslí."""
+        if _event is not None and _event.widget is not self.root:
+            return                                       # <Configure> dostává i každý prvek uvnitř okna
         try:
             st = str(self.root.state() or "").lower()
             if st:
                 self._cached_win_state = st
+            if _event is None or self.win is None:
+                return
+            if _event.type == tk.EventType.Unmap:
+                if not self._win_hidden:
+                    self._hidden_at = time.monotonic()
+                self._win_hidden = True
+            elif _event.type == tk.EventType.Map and st != "iconic":
+                hidden, self._win_hidden = self._win_hidden, False
+                if hidden and not self._painting:
+                    self._show_painted()
+                else:                                    # zvětšení a zmenšení okna hlásí Tk taky jako <Map>
+                    self.win.refresh()
+                    self.win.draw_load()
         except Exception:
             pass
 
+    def _show_painted(self, show=None):
+        """Ukáže okno, až když je celé vykreslené (2.16.0-dev.22). Windows otevřou okno hned, ale každý prvek se do něj kreslí
+        zvlášť a naposledy – po otevření z lišty u hodin nebo z hlavního panelu tak 0,1–0,3 s svítila jen černá plocha.
+        show = čím okno otevřít (z lišty u hodin); bez něj už ho otevřely samy Windows (hlavní panel, start programu)."""
+        self._painting, t0 = True, time.perf_counter()
+        c0, hid = own_process_counters(), time.monotonic() - self._hidden_at
+        front = show is None and window_in_front(self.root)
+        window_cloak(self.root, True)
+        t1 = t2 = t0
+        try:
+            if show is not None:
+                show()
+            apply_windows_dark_titlebar(self.root)
+            t1 = time.perf_counter()
+            self.win.refresh()
+            self.win.draw_load()
+            t2 = time.perf_counter()
+            window_paint_now(self.root)
+        finally:
+            self._painting = False
+            window_cloak(self.root, False)
+        if front and not window_in_front(self.root):
+            self.root.focus_force()                      # kdyby Windows skryté okno mezitím přeskočily, klávesnice zůstane v něm
+        end = time.perf_counter()
+        ms = (end - t0) * 1000
+        if ms > self._paint_ms or ms >= 1000:          # nejpomalejší otevření od startu a každé pomalé, ať se log neplní
+            self._paint_ms = max(self._paint_ms, ms)
+            parts = [round(ms)] + [round(x * 1000) for x in (t1 - t0, t2 - t1, end - t2)]
+            c1 = own_process_counters()
+            if c0 and c1:                                # skryté (min), výpadky stránek, paměť předtím (MB), procesor (ms)
+                write_file_log(wc.T("w_ui_painted_mem", *parts, max(0, round(hid / 60)), c1[0] - c0[0],
+                                    round(c0[1] / 1048576), round((c1[2] - c0[2]) * 1000)))
+            else:
+                write_file_log(wc.T("w_ui_painted", *parts))
+
     def hide_to_tray(self):
+        try:
+            self._win_zoomed = str(self.root.state()) == "zoomed"
+        except Exception:
+            self._win_zoomed = False
         self.is_in_tray = True
         self._cached_win_state = "withdrawn"
         self.root.withdraw()
@@ -5500,17 +7392,22 @@ class HandBrakeWorkerApp:
     def restore_from_tray(self):
         self.is_in_tray = False
         self._cached_win_state = "normal"
-        self.root.deiconify()
-        try:
-            self.root.state("normal")
-        except Exception:
-            pass
-        self.root.lift()
+
+        def _open():
+            self.root.deiconify()
+            try:
+                self.root.state("zoomed" if self._win_zoomed else "normal")
+            except Exception:
+                pass
+            self.root.lift()
+        if str(self.root.state()) in ("normal", "zoomed") and self.root.winfo_viewable():
+            self.root.lift()                             # okno je otevřené, jen za jinými – velikost nechat, jak je
+        else:
+            self._show_painted(_open)
         self.root.focus_force()
-        apply_windows_dark_titlebar(self.root)
         # Windows 11 drží po skrytí do traye starou velkou ikonu v mezipaměti hlavního panelu → znovu nastavit
         # hned a ještě jednou po chvíli (až Explorer tlačítko okna znovu vytvoří).
-        self.refresh_tray_and_window_icon(force=True)
+        self.root.after(1, lambda: self.refresh_tray_and_window_icon(force=True))
         self.root.after(400, lambda: self.refresh_tray_and_window_icon(force=True))
 
     def get_current_window_state_for_ota(self) -> str:
@@ -5594,51 +7491,6 @@ class HandBrakeWorkerApp:
             except Exception:
                 pass
 
-    def on_close_button_clicked(self):
-        if self.skip_prompt_var.get():
-            self.hide_to_tray()
-            return
-
-        dlg = tk.Toplevel(self.root)
-        dlg.title(wc.T('w_minimize_system_tray'))
-        dlg.configure(bg="#0f172a")
-        dlg.geometry("460x185")
-        dlg.resizable(False, False)
-        dlg.transient(self.root)
-        dlg.grab_set()
-        dlg.after(50, lambda: apply_windows_dark_titlebar(dlg))
-
-        tk.Label(
-            dlg,
-            text=wc.T('w_hb_cluster_worker_will'),
-            bg="#0f172a", fg="#f1f5f9", font=("Segoe UI", 9, "bold"), justify=tk.LEFT
-        ).pack(padx=16, pady=(16, 10), anchor=tk.W)
-
-        dont_ask_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            dlg,
-            text=wc.T('w_do_not_show_again'),
-            variable=dont_ask_var
-        ).pack(padx=16, pady=4, anchor=tk.W)
-
-        btn_row = ttk.Frame(dlg, style="Card.TFrame")
-        btn_row.pack(fill=tk.X, padx=16, pady=(14, 10))
-
-        def _confirm_hide():
-            if dont_ask_var.get():
-                self.skip_prompt_var.set(True)
-                self._skip_prompt_val = True
-                self.save_tray_prefs()
-            dlg.destroy()
-            self.hide_to_tray()
-
-        def _quit_now():
-            dlg.destroy()
-            self.request_stop()
-
-        ttk.Button(btn_row, text=wc.T('w_hide_system_tray'), style="Primary.TButton", command=_confirm_hide).pack(side=tk.LEFT)
-        ttk.Button(btn_row, text=wc.T('w_quit_worker'), image=self.icons["stop"], compound=tk.LEFT, style="Danger.TButton", command=_quit_now).pack(side=tk.RIGHT)
-
     def get_cfg_share_dir(self, key: str) -> str:
         """Cesta přesně podle nastavení (zobrazuje se v okně a ukládá do config.json)."""
         return wc.normalize_win_share_path(self.config.get(key)).rstrip("\\/")
@@ -5670,6 +7522,64 @@ class HandBrakeWorkerApp:
             return r.status_code == 200
         except Exception:
             return False
+
+    def _use_manager_url(self, new: str, msg: str):
+        """Nová adresa Manageru, kterou worker zjistil sám: uloží ji a ukáže v poli Připojení (rozepsanou změnu nepřepíše)."""
+        old = str(self.config.get("server_url") or "").rstrip("/")
+        self.config["server_url"] = self.config["manager_url"] = new
+        wc.note_manager_url_change(old, new)
+        self._url_in_use = new
+        self._atomic_save_config()
+        self.log(msg)
+
+        def _ui():
+            if wc.sanitize_manager_url(self.url_var.get()) == old:
+                self.url_var.set(new)
+            self._win_refresh()
+        if getattr(self, "url_var", None) is not None:
+            self.run_in_main_thread(_ui)
+
+    def _note_manager_url(self):
+        """Manager na téhle adrese odpověděl – zapamatovat si ji (viz _look_for_manager)."""
+        cur = str(self.config.get("server_url") or "").rstrip("/")
+        known = self.config.get("known_manager_urls") or []
+        if cur and cur not in known[:1]:
+            self.config["known_manager_urls"] = wc.remember_manager_url(known, cur)
+            self._atomic_save_config()
+
+    def _manager_moved(self, old: str, new: str):
+        """Proxy před Managerem tuhle adresu přesměrovává jinam (wc.http_request novou ověřil) – příště rovnou tam."""
+        cur = str(self.config.get("server_url") or "").rstrip("/")
+        if wc.url_base(cur) == old:
+            self._use_manager_url(new, wc.T('w_mgr_moved', cur, new))
+
+    def _check_manager_url(self):
+        """Po uložení: když na zadané adrese Manager neodpovídá, zkusí totéž jméno za reverse proxy (https bez portu 8383)
+        nebo naopak přímo port 8383 a použije adresu, která funguje."""
+        cur = str(self.config.get("server_url") or "").rstrip("/")
+        real, msg = wc.probe_manager_url(cur), 'w_mgr_moved'
+        if not real:
+            real, msg = next((r for r in map(wc.probe_manager_url, wc.manager_url_variants(cur)) if r), ""), 'w_mgr_url_other'
+        if real and real != cur and str(self.config.get("server_url") or "").rstrip("/") == cur:
+            self._use_manager_url(real, wc.T(msg, cur, real))
+
+    def _look_for_manager(self):
+        """Manager neodpovídá: nejvýš jednou za minutu ho zkusí najít v síti (UDP, chráněno manager_binding.json), a když
+        tam není (notebook jinde než doma), pod stejným jménem za reverse proxy a na adresách, přes které už odpovídal."""
+        if self._url_check or wc.MGR_UPDATE.active() or time.time() - self._last_udp_discovery_ts <= 60.0:
+            return                       # Manager se jen aktualizuje – za chvíli je zpátky na téže adrese
+        self._last_udp_discovery_ts = time.time()
+        try:
+            cur = str(self.config.get("server_url") or "").rstrip("/")
+            disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True)
+            bound_id = wc.bound_manager_id()
+            resp_mid = str((disc_resp or {}).get("manager_id") or "").strip()
+            new = wc.probe_manager_url(disc_url) if disc_url and (not bound_id or not resp_mid or resp_mid == bound_id) else ""
+            new = new or ("" if wc.other_manager_answers() else wc.find_manager_url(cur, self.config.get("known_manager_urls")))
+            if new and new != cur and str(self.config.get("server_url") or "").rstrip("/") == cur:
+                self._use_manager_url(new, wc.T('w_mgr_url_other', cur, new))
+        except Exception:
+            pass
 
     def auto_sync_zero_config_from_manager(self):
         srv = wc.sanitize_manager_url(self.config.get("server_url") or self.config.get("manager_url") or "")
@@ -5710,13 +7620,7 @@ class HandBrakeWorkerApp:
                 if r.status_code == 200:
                     cd = r.json() or {}
                     self.apply_telemetry_prefs_from_server(cd)
-                    changed = False
-                    if not self.config.get("inputs_dir") and cd.get("win_default_inputs_dir"):
-                        self.config["inputs_dir"] = wc.sanitize_path(cd["win_default_inputs_dir"])
-                        changed = True
-                    if not self.config.get("outputs_dir") and cd.get("win_default_outputs_dir"):
-                        self.config["outputs_dir"] = wc.sanitize_path(cd["win_default_outputs_dir"])
-                        changed = True
+                    changed = self._adopt_manager_folders(cd)
                     if cd.get("smb_username") is not None and not (self.config.get("smb_user") or self.config.get("smb_username")):
                         su = str(cd.get("smb_username") or "").strip()
                         self.config["smb_username"] = su
@@ -5818,28 +7722,78 @@ class HandBrakeWorkerApp:
                     self._smb_log_once("noalias:" + key, wc.T("w_smb_alias_none", share_root), log_events)
 
     def is_http_relay_active(self) -> bool:
+        """HTTP relay ručně zapnutý v config.json (platí i se zadanými složkami)."""
         cfg = getattr(self, "config", {}) or {}
         return bool(cfg.get("http_relay_enabled") or cfg.get("use_http_relay") or cfg.get("relay_mode"))
 
-    def storage_mode(self) -> str:
-        """Stav úložiště pro okno a ikonu:
-        'ok'      – složky na NASu dostupné přímo (R/W OK),
-        'relay'   – úlohy jedou přes HTTP relay Manageru: zapnutý v nastavení, worker nemá zadané složky NASu,
-                    nebo na relay přepnul Manager. Není to chyba (vzdálené PC, PC bez přístupu k NASu) → modrá, bez [!],
-        'problem' – složky NASu jsou zadané, ale nejsou dostupné (špatná cesta / účet / NAS) – úlohy sice jedou přes
-                    relay, ale uživatel chtěl přímý přístup → oranžové upozornění,
-        'unknown' – kontrola ještě neproběhla."""
-        hs = getattr(self, "handshake_state", {}) or {}
-        if not hs.get("verified"):
-            return "unknown"
-        if self.is_storage_ok():
-            return "ok"
-        if self.is_http_relay_active():
-            return "relay"
-        paths_set = bool(self.get_cfg_share_dir("inputs_dir") or self.get_cfg_share_dir("outputs_dir"))
-        if not hs.get("error") or not paths_set:
-            return "relay"
-        return "problem"
+    def shares_set(self) -> tuple:
+        """(Inputs, Outputs) – má worker složku zadanou? Nezadaná jde sama přes Manager (2.16.0-dev.20)."""
+        return bool(self.get_cfg_share_dir("inputs_dir")), bool(self.get_cfg_share_dir("outputs_dir"))
+
+    def storage_ready(self) -> bool:
+        """Může worker dostávat úlohy? Složky jsou ověřené, zastoupené Managerem (nezadané, nebo je worker delší dobu
+        nevidí), nebo je ručně zapnutý relay. Nový worker nejdřív počká na výchozí složky z Manageru – bez nich by první
+        úlohu zbytečně vzal přes Manager."""
+        if self.is_storage_ok() or self.is_http_relay_active():
+            return True
+        hs = self.handshake_state or {}
+        return bool(self._mgr_folders_seen and hs.get("verified") and wc.storage_ready(hs, *self.shares_set(), watch=self.shares))
+
+    def _shares_checked(self) -> bool:
+        """Proběhlo poslední ověření složek celé? (Výpadek spojení s Managerem o složkách nic neříká.)"""
+        hs = self.handshake_state or {}
+        return bool(hs.get("verified") and (hs.get("local") or not hs.get("error")))
+
+    def outputs_direct(self) -> bool:
+        """Může worker výsledek zapsat sám? Ne do složky, ve které Manager výsledky nevidí (jiná složka než jeho)."""
+        d, hs = self.get_outputs_dir(), self.handshake_state or {}
+        if not d or (self._shares_checked() and not hs.get("outputs_ok") and not (hs.get("local") or (False, False))[1]):
+            return False
+        return os.path.isdir(d)
+
+    def share_diag(self) -> dict:
+        """Složky pro Manager (karta workeru, Monitoring): vidí je worker přímo? sto_lost = zadané, které zastupuje Manager."""
+        hs = self.handshake_state or {}
+        if self._shares_checked():
+            in_ok, out_ok = bool(hs.get("inputs_ok")), bool(hs.get("outputs_ok"))
+        else:
+            d_in, d_out = self.get_inputs_dir(), self.get_outputs_dir()
+            in_ok, out_ok = bool(d_in and os.path.exists(d_in)), bool(d_out and os.path.exists(d_out))
+        return {"inputs_ok": in_ok, "outputs_ok": out_ok, "nas_dl_ok": in_ok, "nas_out_ok": out_ok, "sto_lost": self.shares.sides()}
+
+    def note_share_switch(self):
+        """Přechod na přenos přes Manager a zpět: řádek do logu, okno a hned i karta workeru na Manageru."""
+        sw = self.shares.switched()
+        if sw is None:
+            return
+        self.log(wc.share_switch_text(sw, self.get_cfg_share_dir("inputs_dir"), self.get_cfg_share_dir("outputs_dir")))
+        if self.cached_diag:
+            self.cached_diag.update(self.share_diag())
+        self._win_refresh()
+        self.refresh_tray_and_window_icon()
+
+    def recheck_shares(self):
+        """Těsně před úlohou a před uložením filmu: nezmizela složka? A vidí už worker tu, kterou zatím zastupuje Manager?"""
+        if self.shares.recheck_due() or wc.shares_gone(self.handshake_state, self.get_inputs_dir(), self.get_outputs_dir()):
+            self.perform_storage_handshake(force_log=False)
+        self.note_share_switch()
+
+    def _folders_from_manager(self):
+        """Složky doplněné z Manageru ukáže v polích Připojení (rozepsanou změnu nepřepíše)."""
+        for var, k in ((self.in_var, "inputs_dir"), (self.out_var, "outputs_dir")):
+            if not str(var.get() or "").strip():
+                var.set(self.get_cfg_share_dir(k))
+
+    def _adopt_manager_folders(self, d: dict) -> bool:
+        """Nezadané složky doplní výchozími z Manageru – kromě těch, které uživatel schválně smazal. True = změna."""
+        off, changed = self.config.get("folders_cleared") or [], False
+        for k, src in (("inputs_dir", "win_default_inputs_dir"), ("outputs_dir", "win_default_outputs_dir")):
+            v = wc.sanitize_path(d.get(src))
+            if v and not self.config.get(k) and k not in off:
+                self.config[k] = v
+                changed = True
+        self._mgr_folders_seen = True
+        return changed
 
     def is_storage_ok(self) -> bool:
         hs = getattr(self, "handshake_state", {}) or {}
@@ -5859,25 +7813,26 @@ class HandBrakeWorkerApp:
             if not srv or not w_name:
                 return
 
+            in_set, out_set = bool(in_dir), bool(out_dir)
+            relay = self.is_http_relay_active()
+            if not in_set and not out_set:                        # bez složek není co ověřovat, všechno jde přes Manager
+                self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False}
+                self.shares.reset()
+                self.set_connection_status(self.is_online_state)
+                if self._mgr_folders_seen and (force_log or self.last_logged_handshake != "relay"):
+                    self.last_logged_handshake = "relay"
+                    self.log(wc.T('w_sto_all_relay'))
+                return
+
             st_check = wc.check_worker_storage_accessible(in_dir, out_dir)
             local_in_ok = bool(st_check.get("inputs_ok"))
             local_out_ok = bool(st_check.get("outputs_ok"))
+            bad = (in_set and not local_in_ok, out_set and not local_out_ok)
+            bad_state = {"error": st_check.get("reason") or "Storage path inaccessible",
+                         "local": bad} if any(bad) else {}        # zjistil to worker sám (složka není dostupná), ne Manager
 
-            if not local_in_ok or not local_out_ok:
-                self.handshake_state = {
-                    "verified": True,
-                    "inputs_ok": local_in_ok,
-                    "outputs_ok": local_out_ok,
-                    "error": st_check.get("reason", "Storage path inaccessible")
-                }
-                self.set_connection_status(self.is_online_state)
-                tup = (local_in_ok, local_out_ok)
-                if force_log or tup != self.last_logged_handshake:
-                    self.last_logged_handshake = tup
-                    reason = st_check.get("reason") or "Inputs/Outputs path inaccessible"
-                    self.log(f"{wc.T('w_manager_online_storage_unreachable')}: {reason}")
-                return
-
+            # Manager se ptá i tehdy, když tu není dostupná žádná složka – řekne, jestli ji vidí aspoň on (jinak ji nemá kdo
+            # zastoupit), a bez spojení s ním se o složkách nic nesoudí (počítač nejspíš jen nemá síť)
             r_init = api_request("POST", f"{srv}/api/workers/handshake", json={"worker_name": w_name, "phase": "init"}, timeout=8)
             if r_init.status_code != 200:
                 self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False, "error": f"Manager handshake HTTP {r_init.status_code}"}
@@ -5889,46 +7844,49 @@ class HandBrakeWorkerApp:
             w_out = idat.get("wrk_out_probe_filename", "")
 
             saw_out = False
-            if m_out and out_dir and os.path.isdir(out_dir):
-                p_out = os.path.join(out_dir, m_out)
-                for _ in range(3):
-                    if os.path.isfile(p_out):
-                        try:
-                            with open(p_out, "r", encoding="utf-8") as f:
-                                if f.read().strip() == token:
-                                    saw_out = True
-                                    break
-                        except Exception:
-                            pass
-                    time.sleep(0.35)
+            if m_out and local_out_ok:
+                # S11 (2.16.0-dev.16): až 12 s, když Outputs dosud fungovalo – Windows si obsah síťové složky pamatuje 10 s
+                # (dřív ~1 s → „HTTP RELAY“); při relay krátce
+                saw_out = wc.wait_probe_token(os.path.join(out_dir, m_out), token, wc.storage_probe_wait_s(self.handshake_state))
 
-            if w_out and out_dir and os.path.isdir(out_dir):
+            if w_out and local_out_ok:
                 try:
                     with open(os.path.join(out_dir, w_out), "w", encoding="utf-8") as f:
                         f.write(token)
                 except Exception:
                     pass
 
-            saw_in = wc.inputs_match_manager(in_dir, idat)    # jména + velikosti vzorku souborů (Manager do Inputs nic nepíše)
+            # jména + velikosti vzorku souborů (Manager do Inputs nic nepíše)
+            saw_in = local_in_ok and wc.inputs_match_manager(in_dir, idat)
 
             r_ver = api_request(
                 "POST", f"{srv}/api/workers/handshake",
                 json={"worker_name": w_name, "phase": "verify", "token": token, "worker_saw_mgr_in": saw_in, "worker_saw_mgr_out": saw_out},
                 timeout=8
             )
+            try:
+                wc.sweep_old_storage_probes(wc.sanitize_path(out_dir))   # úklid zapomenutých zkušebních souborů až po ověření (S11)
+            except Exception:
+                pass
             if r_ver.status_code == 200:
                 vd = r_ver.json()
                 in_ok = bool(vd.get("inputs_ok"))
                 out_ok = bool(vd.get("outputs_ok"))
-                self.handshake_state = {"verified": True, "inputs_ok": in_ok, "outputs_ok": out_ok}
+                free = wc.get_disk_free_gb(out_dir) if out_ok else 0
+                self.handshake_state = {"verified": True, "inputs_ok": in_ok, "outputs_ok": out_ok, "out_free_gb": max(0.0, float(free or 0)), **bad_state}
+                self.shares.note((in_ok, out_ok), (in_set, out_set), (idat.get("sample_inputs_files") != [], bool(m_out)))
                 self.set_connection_status(self.is_online_state)
-                tup = (in_ok, out_ok)
+                tup = (in_ok, out_ok, in_set, out_set) + bad
                 if force_log or tup != self.last_logged_handshake:
                     self.last_logged_handshake = tup
-                    if in_ok and out_ok:
+                    if bad_state:
+                        self.log(f"{wc.T('w_manager_online_storage_unreachable')}: {bad_state['error']}")
+                    elif in_ok and out_ok:
                         self.log(wc.T('w_storage_handshake_ok_inputs'))
                     else:
-                        self.log(wc.T('w_storage_handshake_inputs_outputs', 'OK' if in_ok else 'HTTP RELAY', 'R/W OK' if out_ok else 'HTTP RELAY'))
+                        self.log(wc.T('w_storage_handshake_inputs_outputs', wc.storage_side_text(in_ok, in_set, relay),
+                                      wc.storage_side_text(out_ok, out_set, relay, 'R/W OK')))
+                self.note_share_switch()
             else:
                 self.handshake_state = {"verified": True, "inputs_ok": False, "outputs_ok": False, "error": f"Verify HTTP {r_ver.status_code}"}
                 self.set_connection_status(self.is_online_state)
@@ -5984,10 +7942,6 @@ class HandBrakeWorkerApp:
         mkv_ver = probe_win_binary_version(mm_res, "--version", r"v(\d+\.\d+(?:\.\d+)?)", "OK") if mm_ok else ""
         sz_ver = probe_win_binary_version(sz_res, "i", r"7-Zip\s+(?:[\(\[][^\)\]]+[\)\]]\s+)?(\d+\.\d+)", "OK") if sz_ok else ""
 
-        in_dir = self.get_inputs_dir()
-        out_dir = self.get_outputs_dir()
-        in_ok = bool(in_dir and os.path.exists(in_dir))
-        out_ok = bool(out_dir and os.path.exists(out_dir))
         t_free = 0.0
         try:
             os.makedirs(LOCAL_TEMP_DIR, exist_ok=True)
@@ -6029,10 +7983,7 @@ class HandBrakeWorkerApp:
             "sevenzip_ok": sz_ok,
             "sevenzip_version": sz_ver,
             "sevenzip_md5": wc.compute_file_md5(cp.get("7z") or sz_res),
-            "inputs_ok": in_ok,
-            "outputs_ok": out_ok,
-            "nas_dl_ok": in_ok,
-            "nas_out_ok": out_ok,
+            **self.share_diag(),
             "temp_free_gb": t_free
         }
         return self.cached_diag
@@ -6125,6 +8076,11 @@ class HandBrakeWorkerApp:
                 except Exception:
                     pass
             try:
+                # průběh aktualizace do Manageru (2.16.0-dev.18) – hlášení jde každých 5 s i během ní
+                self.cached_diag["ota"] = wc.update_retry_view(self.update_retry_state)
+            except Exception:
+                pass
+            try:
                 self.cached_diag["gpu"] = self.gpu_probe.snapshot()
             except Exception:
                 pass
@@ -6182,110 +8138,6 @@ class HandBrakeWorkerApp:
         if changed:
             self.save_tray_prefs()
 
-    def _ensure_gpu_tele_panes(self, gpus):
-        """Řádky vytížení grafik v okně (2.15) podle změřených grafik – po dvou vedle sebe jako CPU a RAM. Přestaví se
-        jen při změně počtu nebo výrobců. Volá se v hlavním vlákně (z _draw)."""
-        sig = tuple(str(g.get("vendor") or "").lower() for g in gpus)
-        if sig == self._gpu_tele_sig:
-            return
-        rows_before = (len(self.gpu_tele_panes) + 1) // 2
-        self._gpu_tele_sig = sig
-        for p in self.gpu_tele_panes:
-            try:
-                p["pane"].destroy()
-            except Exception:
-                pass
-        self.gpu_tele_panes = []
-        same_vendor = len(set(sig)) < len(sig)   # dvě grafiky téhož výrobce → očíslovat
-        for i, ven in enumerate(sig):
-            lbl = {"nvidia": "NVIDIA", "intel": "Intel", "amd": "AMD"}.get(ven, "GPU")
-            if same_vendor:
-                lbl += f" {i + 1}"
-            col = i % 2
-            pane = ttk.Frame(self.tele_frame, style="Card.TFrame")
-            pane.grid(row=1 + i // 2, column=col, sticky=tk.EW, padx=(0, 8) if col == 0 else (8, 0), pady=(4, 0))
-            pane.columnconfigure(1, weight=1)
-            ttk.Label(pane, text=f"{lbl}:", style="Card.TLabel").grid(row=0, column=0, sticky=tk.W)
-            cv = tk.Canvas(pane, width=190, height=16, bg="#090d16", highlightthickness=1, highlightbackground="#334155")
-            cv.grid(row=0, column=1, sticky=tk.EW, padx=(6, 8), pady=2)
-            hb_r = cv.create_rectangle(0, 0, 0, 8, fill="#0ea5e9", outline="")
-            sys_r = cv.create_rectangle(0, 10, 0, 16, fill="#cbd5e1", outline="")
-            # text stejně široký jako u CPU (vlevo) / RAM (vpravo), ať pruhy pod sebou končí stejně
-            txt = tk.Label(pane, text="", width=24 if col == 0 else 29, anchor=tk.E, font=("Consolas", 8, "bold"), bg="#0f172a", fg="#38bdf8")
-            txt.grid(row=0, column=2, sticky=tk.E)
-            self.gpu_tele_panes.append({"pane": pane, "cv": cv, "hb": hb_r, "sys": sys_r, "txt": txt})
-        # Popisky (CPU:, RAM:, NVIDIA: …) stejně široké, ať pruhy pod sebou začínají stejně (měří se ve skutečném písmu)
-        try:
-            panes = [self.cpu_pane, self.ram_pane] + [p["pane"] for p in self.gpu_tele_panes]
-            lbls = [w for pn in panes for w in pn.grid_slaves(row=0, column=0)]
-            lw = max(int(w.winfo_reqwidth()) for w in lbls) if (self.gpu_tele_panes and lbls) else 0
-            for pn in panes:
-                pn.columnconfigure(0, minsize=lw)
-        except Exception:
-            pass
-        if (len(self.gpu_tele_panes) + 1) // 2 != rows_before:
-            self.apply_window_geometry()   # okno o řádek vyšší / nižší, ať se tabulka úloh nezmenší
-
-    def _draw_gpu_tele(self, gpus, t_src):
-        """Vytížení grafik v okně (2.15): HB = převody workeru, Sys = celá grafika (nejvytíženější část, jako Správce
-        úloh). Hodnotu, kterou nejde změřit, ukáže jako „–“."""
-        gpus = [g for g in (gpus or []) if isinstance(g, dict)][:4]
-        self._ensure_gpu_tele_panes(gpus)
-
-        def _pct(v):
-            try:
-                return max(0.0, min(100.0, float(v))) if v is not None else None
-            except (TypeError, ValueError):
-                return None
-        for g, p in zip(gpus, self.gpu_tele_panes):
-            util, hb = _pct(g.get("util")), _pct(g.get("hb"))
-            w_cv = max(160, p["cv"].winfo_width())
-            p["cv"].coords(p["hb"], 0, 0, 0 if (t_src == "system" or hb is None) else int(hb / 100.0 * w_cv), 8)
-            p["cv"].coords(p["sys"], 0, 10, 0 if (t_src == "hb" or util is None) else int(util / 100.0 * w_cv), 16)
-            hb_s = "–" if hb is None else f"{hb:.1f}%"
-            sys_s = "–" if util is None else f"{util:.1f}%"
-            if t_src == "hb":
-                txt = f"HB: {hb_s}"
-            elif t_src == "system":
-                txt = f"Sys: {sys_s}"
-            else:
-                txt = f"HB: {hb_s} | Sys: {sys_s}"
-            p["txt"].config(text=txt)
-
-    def update_telemetry_canvas_ui(self, cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb, gpus=None):
-        def _draw():
-            if not self.root.winfo_exists():
-                return
-            t_src = getattr(self, "telemetry_source", "both")
-            r_fmt = getattr(self, "ram_format", "gb_ratio")
-            cpu_txt, ram_txt = wc.format_telemetry_labels(cpu_tot, cpu_hb, ram_usd, ram_tot, ram_hb, t_src, r_fmt)
-            try:
-                self._draw_gpu_tele(gpus, t_src)
-            except Exception:
-                pass
-
-            w_cpu = max(160, self.cpu_bar_canvas.winfo_width())
-            hb_w_cpu = 0 if t_src == "system" else int((min(100.0, cpu_hb) / 100.0) * w_cpu)
-            sys_w_cpu = 0 if t_src == "hb" else int((min(100.0, cpu_tot) / 100.0) * w_cpu)
-            self.cpu_bar_canvas.coords(self.cpu_hb_rect, 0, 0, hb_w_cpu, 8)
-            self.cpu_bar_canvas.coords(self.cpu_sys_rect, 0, 10, sys_w_cpu, 16)
-            col_sys_cpu = "#cbd5e1"  # plné CPU při převodu je normální stav -> vždy neutrální barva
-            self.cpu_bar_canvas.itemconfig(self.cpu_sys_rect, fill=col_sys_cpu)
-            self.cpu_txt_lbl.config(text=cpu_txt)
-
-            w_ram = max(160, self.ram_bar_canvas.winfo_width())
-            hb_ram_pct = (ram_hb / ram_tot) if ram_tot > 0 else 0.0
-            sys_ram_pct = (ram_usd / ram_tot) if ram_tot > 0 else 0.0
-            hb_w_ram = 0 if t_src == "system" else int(min(1.0, hb_ram_pct) * w_ram)
-            sys_w_ram = 0 if t_src == "hb" else int(min(1.0, sys_ram_pct) * w_ram)
-            self.ram_bar_canvas.coords(self.ram_hb_rect, 0, 0, hb_w_ram, 8)
-            self.ram_bar_canvas.coords(self.ram_sys_rect, 0, 10, sys_w_ram, 16)
-            col_sys_ram = "#ef4444" if sys_ram_pct > 0.97 else ("#f59e0b" if sys_ram_pct > 0.90 else "#cbd5e1")
-            self.ram_bar_canvas.itemconfig(self.ram_sys_rect, fill=col_sys_ram)
-            self.ram_txt_lbl.config(text=ram_txt)
-
-        self.run_in_main_thread(_draw)
-
     def resolve_windows_power_mode(self, idle_s=None) -> str:
         """Jednotný výpočet aktivního režimu výkonu (FULL / ECO / HYBRID_ECO / CUSTOM) pro telemetrii, afinitu i HandBrake pools."""
         hyb = self.hybrid_cpu or {}
@@ -6316,27 +8168,11 @@ class HandBrakeWorkerApp:
         for pid in pids:
             apply_process_power_and_affinity(pid, eff_mode, hybrid_info=hyb, custom_cores=self.custom_cores)
 
-        cores = os.cpu_count() or 1
-        eco_t = max(1, cores - 2) if cores >= 4 else cores
-        e_cnt = int(hyb.get("e_core_count") or eco_t)
-        cust_cnt = len(self.custom_cores) if self.custom_cores else cores
-        if self.power_mode == "AUTO":
-            if self.active_eco_state:
-                mode_txt = wc.T('w_mode_auto_eco_t', eco_t, cores)
-            else:
-                mode_txt = wc.T('w_mode_auto_full_t', cores, cores)
-        elif self.power_mode == "CUSTOM":
-            mode_txt = wc.T('w_mode_custom_t', cust_cnt, cores)
-        elif self.power_mode == "NIGHT":
-            night_t = e_cnt if eff_mode == "HYBRID_ECO" else (eco_t if self.active_eco_state else cores)
-            mode_txt = wc.T('w_mode_night_t', night_t, cores)
-        elif self.power_mode == "HYBRID_ECO" and hyb.get("is_hybrid"):
-            mode_txt = wc.T('w_mode_hybrid_eco_t', e_cnt, cores)
-        elif self.power_mode in ("ECO", "HYBRID_ECO"):
-            mode_txt = wc.T('w_mode_eco_forced_t', eco_t, cores)
-        else:
-            mode_txt = wc.T('w_mode_full_100_t', cores, cores)
-        self.run_in_main_thread(lambda: self.power_label.config(text=mode_txt))
+        def _ui():
+            if self.win is not None:
+                self.power_var.set(self.power_mode)
+                self.win.power_changed()
+        self.run_in_main_thread(_ui)
 
     def power_manager_loop(self):
         while self.is_running:
@@ -6417,7 +8253,8 @@ class HandBrakeWorkerApp:
                 orig_d = meta.get("orig_d") or ""
                 out_sz = int(meta.get("out_size_bytes") or 0)
                 self.log(wc.T('w_restoring_held_completed_job', jid, os.path.basename(orig_d)))
-                self.update_job_ui(jid, f"[WAITING DISK] {os.path.basename(orig_d)}", 100.0, f"{out_sz/(1024**3):.1f} GB", wc.T('w_waiting_space_outputs'))
+                self.set_job_info(jid, None, title=os.path.splitext(os.path.basename(orig_d))[0])
+                self.update_job_ui(jid, "hold", 100.0, total_b=out_sz)
                 try:
                     rw = api_request(
                         "POST", f"{self.config['server_url']}/api/jobs/{jid}/waiting_disk",
@@ -6570,7 +8407,7 @@ class HandBrakeWorkerApp:
 
                     def _on_p(prog, spd, copied_b, elap_s, nt):
                         if nt - last_p_ui[0] > 0.6:
-                            self.update_job_ui(jid, f"[{wc.T('w_saving')}] {disp_fn}", prog, f"{spd:.1f} MB/s", f"{copied_b/(1024**3):.1f} / {o_sz/(1024**3):.1f} GB")
+                            self.update_job_ui(jid, "save", prog, speed=spd, done_b=copied_b, total_b=o_sz, elapsed=elap_s)
                             last_p_ui[0] = nt
                         if nt - last_p_ui[1] > 4.0:
                             try:
@@ -6587,14 +8424,20 @@ class HandBrakeWorkerApp:
                                 pass
                             last_p_ui[1] = nt
 
-                    st_dir = self.get_outputs_dir()
-                    if not use_relay_out and st_dir and st_dir.startswith("\\\\") and not os.path.isdir(st_dir):
-                        self.ensure_smb_shares_connected()
-                    if use_relay_out or not (st_dir and os.path.isdir(st_dir)):
+                    if not use_relay_out:
+                        st_dir = self.get_outputs_dir()
+                        if st_dir.startswith("\\\\") and not os.path.isdir(st_dir):
+                            self.ensure_smb_shares_connected()
+                        self.recheck_shares()
+                    by_mgr = use_relay_out or not self.outputs_direct()
+                    own_final = str(meta.get("final_d") or "")
+                    if by_mgr and own_final:
+                        pass                               # film se uložil ještě před výpadkem složky, stačí ho potvrdit
+                    elif by_mgr:
                         if not meta.get("relay_uploaded"):
                             rel_res = wc.relay_upload_output_to_manager(
                                 self.config["server_url"].rstrip("/"), jid, self.config["worker_name"],
-                                w_dest, disp_fn, relay_sub, _chk_c, _on_p
+                                w_dest, disp_fn, relay_sub, _chk_c, _on_p, log_fn=self.log
                             )
                             if rel_res.get("final_dest_path"):
                                 meta["complete_payload"]["final_dest_path"] = rel_res["final_dest_path"]
@@ -6604,7 +8447,6 @@ class HandBrakeWorkerApp:
                         o_refuse = wc.output_target_refusal(orig_d, "", self.get_inputs_dir())
                         if o_refuse:
                             raise RuntimeError(o_refuse)
-                        own_final = str(meta.get("final_d") or "")
                         if own_final and os.path.isfile(own_final) and wc.get_file_size(own_final) == o_sz:
                             final_d = own_final            # doručeno už při minulém pokusu (pád před potvrzením)
                         else:
@@ -6620,6 +8462,7 @@ class HandBrakeWorkerApp:
                     rc = api_request("POST", f"{self.config['server_url']}/api/jobs/{jid}/complete", json=meta["complete_payload"], timeout=10)
                     if rc.status_code == 200:
                         self.log(wc.T('w_id_storage_guard_held', jid))
+                        self.note_job_done(jid, (meta.get("complete_payload") or {}).get("duration_sec") or 0)
                         wc.remove_held_job_meta(j_tmp)
                         with self.held_lock:
                             self.held_jobs.pop(jid, None)
@@ -6648,7 +8491,7 @@ class HandBrakeWorkerApp:
                         shutil.rmtree(j_tmp, ignore_errors=True)
                 except Exception as e:
                     self.log(wc.T('w_id_storage_guard_upload', jid, e))
-                    self.update_job_ui(jid, f"[WAITING DISK] {disp_fn}", 100.0, f"{o_sz/(1024**3):.1f} GB", wc.T('w_waiting_space_outputs'))
+                    self.update_job_ui(jid, "hold", 100.0, total_b=o_sz)
                     try:
                         if os.path.exists(tmp_orig_d):
                             os.remove(tmp_orig_d)
@@ -6670,297 +8513,29 @@ class HandBrakeWorkerApp:
                     if idle_now and self.is_running:
                         self.cleanup_temp_dir()
 
-    def run_in_main_thread(self, func, *args, **kwargs):
+    def run_in_main_thread(self, func, *args, **kwargs) -> bool:
+        """Zavolá funkci v hlavním vlákně okna; False = teď to nejde (okno ještě neběží nebo už se zavírá)."""
         try:
             if self.root and self.root.winfo_exists():
                 self.root.after(0, lambda: func(*args, **kwargs))
+                return True
         except Exception:
             pass
+        return False
 
-    @staticmethod
-    def format_elapsed_hms(sec_val) -> str:
-        s = max(0, int(sec_val or 0))
-        h, rem = divmod(s, 3600)
-        m, sec = divmod(rem, 60)
-        return f"{h:02d}h{m:02d}m{sec:02d}s"
-
-    def _redraw_job_table(self):
-        if not hasattr(self, "job_table_canvas") or not self.job_table_canvas.winfo_exists():
-            return
-        c = self.job_table_canvas
-        c.delete("all")
-        w = max(800, int(c.winfo_width() or 1120))
-        hdr_h = 26
-        row_h = 28
-
-        # Hlavička tabulky (ID, Soubor, Průběh, Rychlost / FPS, Uplynulo, Zbývá (ETA))
-        w_id = 58
-        w_prog = 96
-        w_fps = 138
-        w_elap = 112
-        w_eta = 132
-        w_file = max(240, w - (w_id + w_prog + w_fps + w_elap + w_eta))
-        cols = [
-            ("id", w_id, "center"),
-            ("file", w_file, "w"),
-            ("prog", w_prog, "center"),
-            ("fps", w_fps, "e"),
-            ("elapsed", w_elap, "e"),
-            ("eta", w_eta, "e"),
-        ]
-        c.create_rectangle(0, 0, w, hdr_h, fill="#1e293b", outline="")
-        c.create_line(0, hdr_h - 1, w, hdr_h - 1, fill="#334155")
-        x = 0
-        for key, cw, anch in cols:
-            txt = str(self._job_table_headings.get(key, key))
-            tx = (x + cw // 2) if anch == "center" else ((x + 10) if anch == "w" else (x + cw - 10))
-            c.create_text(tx, hdr_h // 2, text=txt, fill="#94a3b8", font=("Segoe UI", 9, "bold"), anchor=anch)
-            x += cw
-            if key != "eta":
-                c.create_line(x, 4, x, hdr_h - 4, fill="#334155")
-
-        y = hdr_h
-        if not self._job_ui_order:
-            tot_h = int(c.winfo_height() or 112)
-            y_mid = hdr_h + max(35, (tot_h - hdr_h) // 2)
-            if getattr(self, "is_online_state", False):
-                badge_txt = wc.T('w_all_operational_waiting')
-                col_txt = "#10b981"
-            else:
-                badge_txt = wc.T('w_ready_awaiting_manager')
-                col_txt = "#94a3b8"
-            c.create_rectangle(12, y_mid - 16, w - 12, y_mid + 16, fill="#0b1120", outline="#1e293b")
-            c.create_text(w // 2, y_mid, text=badge_txt, fill=col_txt, font=("Segoe UI", 9, "bold"), anchor="center")
-            return
-
-        for idx, sid in enumerate(self._job_ui_order):
-            row = self._job_ui_rows.get(sid)
-            if not row:
-                continue
-            prog_v = max(0.0, min(100.0, float(row.get("prog", 0.0))))
-            bg_row = "#090d16" if idx % 2 == 0 else "#0b1120"
-            c.create_rectangle(0, y, w, y + row_h, fill=bg_row, outline="")
-
-            # Plynulý horizontální progress bar v pozadí celého řádku
-            fill_w = int((prog_v / 100.0) * w)
-            if fill_w > 0:
-                is_paused_r = "[PAUSED" in row.get("file", "").upper() or "[POZASTAV" in row.get("file", "").upper() or "[WAITING" in row.get("file", "").upper()
-                fill_col = "#78350f" if is_paused_r else "#0c4a6e"
-                edge_col = "#f59e0b" if is_paused_r else "#0ea5e9"
-                c.create_rectangle(0, y + 1, fill_w, y + row_h - 1, fill=fill_col, outline="")
-                c.create_rectangle(0, y + row_h - 3, fill_w, y + row_h - 1, fill=edge_col, outline="")
-
-            c.create_line(0, y + row_h - 1, w, y + row_h - 1, fill="#1e293b")
-            vals = {
-                "id": sid,
-                "file": row.get("file", ""),
-                "prog": f"{prog_v:.1f}%",
-                "fps": row.get("fps", ""),
-                "elapsed": row.get("elapsed", "00h00m00s"),
-                "eta": row.get("eta", ""),
-            }
-            max_file_ch = max(24, int(w_file / 7.4))
-            if len(vals["file"]) > max_file_ch:
-                vals["file"] = vals["file"][:max_file_ch - 1] + "…"
-            x = 0
-            for key, cw, anch in cols:
-                tx = (x + cw // 2) if anch == "center" else ((x + 10) if anch == "w" else (x + cw - 10))
-                fg_c = "#38bdf8" if key == "prog" else ("#cbd5e1" if key in ("elapsed", "eta") else "#f1f5f9")
-                c.create_text(tx, y + row_h // 2, text=vals[key], fill=fg_c, font=("Consolas", 9, "bold" if key in ("id", "prog") else "normal"), anchor=anch)
-                x += cw
-            y += row_h
-
-    def update_job_ui(self, job_id, filename, prog, fps_txt, eta_txt, elapsed_sec=None):
-        sid = str(job_id)
-        sfn = str(filename)
-        prog_f = wc.clamp_num(prog, 0.0, 100.0, 0.0)
-        if elapsed_sec is None:
-            with self.jobs_lock:
-                aj_el = (self.active_jobs.get(job_id) or {}).get("elapsed_sec")
-            if aj_el is not None and int(aj_el or 0) > 0:
-                el_s = int(aj_el)
-            else:
-                t0 = self._job_ui_start_ts.setdefault(sid, time.time())
-                el_s = max(0, int(time.time() - t0))
-        else:
-            el_s = max(0, int(elapsed_sec or 0))
-        el_str = self.format_elapsed_hms(el_s)
-
-        def _upd():
-            if sid not in self._job_ui_order:
-                self._job_ui_order.append(sid)
-            self._job_ui_rows[sid] = {
-                "file": sfn,
-                "prog": prog_f,
-                "fps": str(fps_txt or ""),
-                "elapsed": el_str,
-                "eta": str(eta_txt or ""),
-            }
-            self._redraw_job_table()
-
-        self.run_in_main_thread(_upd)
-
-    def remove_job_ui(self, job_id):
-        sid = str(job_id)
-        self._job_ui_start_ts.pop(sid, None)
-
-        def _upd():
-            if sid in self._job_ui_rows:
-                self._job_ui_rows.pop(sid, None)
-            if sid in self._job_ui_order:
-                self._job_ui_order.remove(sid)
-            self._redraw_job_table()
-
-        self.run_in_main_thread(_upd)
-
-    def log(self, message):
-        write_file_log(message)
-
-        def _upd():
-            if self.root.winfo_exists():
-                self.log_text.config(state=tk.NORMAL)
-                self.log_text.insert(tk.END, str(message) + "\n")
-                try:
-                    line_cnt = int(str(self.log_text.index("end-1c")).split(".")[0])
-                    if line_cnt > 2000:
-                        self.log_text.delete("1.0", f"{line_cnt - 1500}.0")
-                except Exception:
-                    pass
-                self.log_text.see(tk.END)
-                self.log_text.config(state=tk.DISABLED)
-
-        self.run_in_main_thread(_upd)
-
-    def _sync_rebind_btn(self):
-        """Tlačítko „Navázat na tento Manager“ jen při odpovědi jiného Manageru."""
-        btn = getattr(self, "rebind_btn", None)
-        if btn is None:
-            return
-        want = bool(wc.foreign_manager_id())
-        try:
-            if want and not self._rebind_btn_shown:
-                btn.pack(side=tk.LEFT, padx=(0, 14), after=self.save_btn)
-                self._rebind_btn_shown = True
-            elif not want and self._rebind_btn_shown:
-                btn.pack_forget()
-                self._rebind_btn_shown = False
-        except Exception:
-            pass
-
-    def rebind_manager_clicked(self):
-        """Uživatel potvrdí, že Manager na nastavené adrese je ten správný → worker se na něj naváže."""
-        f_id = wc.foreign_manager_id()
-        if not f_id:
-            self._sync_rebind_btn()
-            return
-        url = str(self.config.get("server_url") or "")
-        if f_id == "-":
-            # odpověď bez ID (starší Manager) – jde jen zapomenout vazbu; ID se uloží z první odpovědi, která ho má
-            if not messagebox.askyesno(wc.T('w_mgr_bind_title'), wc.T('w_mgr_bind_confirm_noid', url, wc.bound_manager_id()), parent=self.root):
-                return
-            ok = wc.rebind_to_manager("")
-        else:
-            if not messagebox.askyesno(wc.T('w_mgr_bind_title'), wc.T('w_mgr_bind_confirm', url, f_id, wc.bound_manager_id()), parent=self.root):
-                return
-            ok = wc.rebind_to_manager(f_id)
-        if not ok:
-            messagebox.showerror(wc.T('w_mgr_bind_title'), wc.T('w_mgr_bind_failed'), parent=self.root)
-        self._sync_rebind_btn()
-        self.force_update_check = True
-
-    def set_connection_status(self, online, mark_checked: bool = False):
-        if mark_checked:
-            self._initial_conn_checked = True
-        self.is_online_state = bool(online)
-        if online and not getattr(self, "_ever_connected_logged", False):
-            self._ever_connected_logged = True
-            self.log(wc.T('w_init_connected_log'))
-
-        def _upd():
-            self._sync_rebind_btn()
-            if not online and wc.foreign_manager_id():
-                self.status_indicator.itemconfig(self.status_circle, fill="#f59e0b")
-                self.status_label.config(text=wc.T('w_mgr_bind_status_foreign'), foreground="#f59e0b")
-            elif not online:
-                if not getattr(self, "_initial_conn_checked", False):
-                    self.status_indicator.itemconfig(self.status_circle, fill="#38bdf8")
-                    self.status_label.config(text=wc.T('w_ready_awaiting_manager'), foreground="#38bdf8")
-                else:
-                    self.status_indicator.itemconfig(self.status_circle, fill="#ef4444")
-                    self.status_label.config(text=wc.T('w_offline'), foreground="#ef4444")
-            else:
-                if getattr(self, "needs_manager_url_setup", False) or getattr(self, "url_setup_banner_visible", False):
-                    self.needs_manager_url_setup = False
-                    self.show_url_setup_banner(False)
-                st_mode = self.storage_mode()
-                # HTTP relay (zapnutý, bez složek NASu nebo zvolený Managerem) = modrý informativní stav, ne chyba (2.12.3)
-                if st_mode == "relay":
-                    self.status_indicator.itemconfig(self.status_circle, fill="#38bdf8")
-                    self.status_label.config(text=wc.T('w_online_relay'), foreground="#38bdf8")
-                elif st_mode == "problem":
-                    self.status_indicator.itemconfig(self.status_circle, fill="#f59e0b")
-                    self.status_label.config(text=wc.T('w_manager_online_storage_unreachable'), foreground="#f59e0b")
-                elif st_mode == "ok":
-                    self.status_indicator.itemconfig(self.status_circle, fill="#10b981")
-                    self.status_label.config(text=wc.T('w_online_handshake_rw_ok'), foreground="#10b981")
-                else:
-                    self.status_indicator.itemconfig(self.status_circle, fill="#f59e0b")
-                    self.status_label.config(text=wc.T('w_manager_online_storage_unreachable'), foreground="#f59e0b")
-            self.refresh_tray_and_window_icon()
-            if not self._job_ui_order:
-                self._redraw_job_table()
-
-        self.run_in_main_thread(_upd)
-
-    def update_accept_btn_ui(self):
-        def _upd():
-            if self.accept_jobs:
-                self.accept_btn.config(text=wc.T('w_intake'), image=self.icons["play"], style="Success.TButton")
-            else:
-                self.accept_btn.config(text=wc.T('w_intake_paused'), image=self.icons["pause"], style="Warn.TButton")
-            self.refresh_tray_and_window_icon()
-
-        self.run_in_main_thread(_upd)
-
-    def request_stop(self):
-        with self.jobs_lock:
-            act_cnt = len(self.active_jobs)
-        if act_cnt == 0:
-            self.is_running = False
-            set_keep_awake(False)
-            self._remove_own_ipc_state_file()
-            if hasattr(self, "tray_icon"):
-                self.tray_icon.remove()
-            self.root.after(0, self.root.destroy)
-            return
-        self.restore_from_tray()
-        if messagebox.askyesno(
-            wc.T('w_quit_hb_cluster_worker_2'),
-            wc.T('w_encoding_progress_jobs_really', act_cnt)
-        ):
-            self.is_running = False
-            set_keep_awake(False)
-            self._remove_own_ipc_state_file()
-            if hasattr(self, "tray_icon"):
-                self.tray_icon.remove()
-            with self.jobs_lock:
-                for _, jd in self.active_jobs.items():
-                    jd["cancelled"] = True
-                    if jd.get("process"):
-                        try:
-                            wc.kill_process_tree(jd["process"], wait_s=2.0)
-                        except Exception:
-                            pass
-            self.root.after(0, self.root.destroy)
-
-    def prompt_uninstall_worker(self):
-        title = wc.T('w_uninstall_title')
-        msg = wc.T('w_uninstall_confirm_msg')
-        if not messagebox.askyesno(title, msg, parent=self.root):
-            return
-
+    def _stop_work(self, reason: str):
+        """Společný začátek konce (Ukončit, Odinstalovat): odhlásit se u Manageru a ukončit převody i servisní úlohu."""
         self.is_running = False
         set_keep_awake(False)
+        try:
+            self.root.withdraw()             # okno zmizí hned, ať se konec nezdá zaseknutý (Manager má na odpověď ~2 s)
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        self.report_leaving(reason, budget_s=2.5)
+        runner = getattr(self, "svc_runner", None)
+        if runner is not None:
+            runner.stop()           # běžící servisní sken se ukončí dřív, než odinstalace vypne Job Object (2.16.0-dev.6)
         with self.jobs_lock:
             for _, jd in self.active_jobs.items():
                 jd["cancelled"] = True
@@ -6971,84 +8546,22 @@ class HandBrakeWorkerApp:
                         pass
         self._remove_own_ipc_state_file()
 
-        base_d = APP_ROOT_PATH
-        target_path, work_d = _resolve_launcher_target_and_workdir(base_d)
+    def _quit_now(self):
+        if hasattr(self, "tray_icon"):
+            self.tray_icon.remove()
+        self._stop_work("quit")
+        release_worker_single_instance_mutex()      # worker jde hned spustit znovu, i když tenhle ještě uklízí
+        self._when_cleaned(time.time() + 6.0, self.root.destroy)
 
-        try:
-            _create_or_remove_windows_shortcuts(base_d, desktop_enabled=False, start_menu_enabled=False)
-        except Exception:
-            pass
-
-        if os.name == "nt":
-            # Autostart has a fixed name: remove it only when it starts THIS installation (or a deleted one) –
-            # a newer copy of the worker in another folder keeps its autostart.
-            try:
-                my_root = wc.win_install_root(base_d)
-                run_ours = wc.win_ref_is_ours_or_stale(_read_run_key_command(), my_root)
-                _task_cmd = _read_autostart_task_command()
-                task_ours = wc.win_ref_is_ours_or_stale(_task_cmd, my_root) if _task_cmd else (not _find_other_install_root(base_d))
-            except Exception:
-                run_ours = task_ours = True       # helper unavailable → behaviour before 2.12.0
-            if run_ours:
-                try:
-                    k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
-                    try:
-                        winreg.DeleteValue(k, "HBClusterWorker")
-                    except Exception:
-                        pass
-                    winreg.CloseKey(k)
-                except Exception:
-                    pass
-            if task_ours:
-                try:
-                    _delete_before_login_task(allow_uac=True)
-                except Exception:
-                    pass
-            try:
-                _hbw_unregister_install(base_d)
-            except Exception:
-                pass
-
-        cands = [
-            os.path.join(work_d, "Uninstall_Worker.bat"),
-            os.path.join(base_d, "Uninstall_Worker.bat"),
-            os.path.join(os.path.dirname(base_d), "Uninstall_Worker.bat"),
-        ]
-        uninst_bat = None
-        for cb in cands:
-            if os.path.isfile(cb):
-                uninst_bat = cb
-                break
-
-        if hasattr(self, "tray_icon") and self.tray_icon:
-            try:
-                self.tray_icon.remove()
-            except Exception:
-                pass
-
-        # Job Object: vypnout KILL_ON_JOB_CLOSE před spuštěním Uninstall_Worker.bat, jinak by ho Windows zabil spolu s tímto procesem!
-        try:
-            wc.release_windows_kill_on_close_job()
-        except Exception:
-            pass
-
-        if uninst_bat:
-            try:
-                subprocess.Popen(["cmd.exe", "/c", uninst_bat, "--silent"], creationflags=0x08000000)
-            except Exception:
-                pass
+    def _when_cleaned(self, until: float, then):
+        """Okno je schované a převody zastavené; jejich vlákna ještě uklidí kopii zdroje v Temp (desítky GB) a rozepsaný
+        .tmp v Outputs, teprve pak program skončí. Dřív tam obojí zůstalo do dalšího startu workeru."""
+        with self.jobs_lock:
+            busy = bool(self.active_jobs) or self.uploading_held_job_id is not None
+        if busy and time.time() < until:
+            self.root.after(100, self._when_cleaned, until, then)
         else:
-            try:
-                del_cmd = f'ping 127.0.0.1 -n 2 >nul & rmdir /s /q "{work_d}"'
-                subprocess.Popen(["cmd.exe", "/c", del_cmd], creationflags=0x08000000)
-            except Exception:
-                pass
-
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
-        sys.exit(0)
+            self.root.after(0, then)
 
     def load_config(self):
         if os.path.exists(CONFIG_FILE):
@@ -7101,73 +8614,71 @@ class HandBrakeWorkerApp:
             except (OSError, PermissionError, ValueError):
                 pass
 
-    def save_config(self):
-        self.reset_options_autohide_timer()
-        # název ověřit dřív, než se cokoli změní: stávající název (i starší s diakritikou) zůstává,
-        # nový se upraví (é->e, ř->r, mezera->'-'); prázdný výsledek = varování a nic se neuloží
-        cur_wname = str(self.config.get("worker_name") or "")
-        raw_wname = str(self.name_var.get() or "").strip()
-        if raw_wname == cur_wname:
-            new_wname = cur_wname
-        else:
-            new_wname = wc.normalize_worker_name(raw_wname)
-            if not new_wname:
-                try:
-                    messagebox.showwarning(wc.T('w_worker_name').rstrip(': '), wc.T('add_wrk_name_invalid'), parent=self.root)
-                except Exception:
-                    pass
-                self.name_var.set(cur_wname)
-                return
-            if new_wname != raw_wname:
-                try:
-                    messagebox.showinfo(wc.T('w_worker_name').rstrip(': '), wc.T('w_worker_name_adjusted', new_wname), parent=self.root)
-                except Exception:
-                    pass
+    def save_config(self) -> bool:
+        """Uloží pole Připojení a hned ověří spojení i složky. Nový název workeru se upraví (é->e, mezera->'-'), stávající
+        (i starší s diakritikou) zůstává; když z názvu nic nezbude, neuloží se nic (důvod je u pole). True = uloženo."""
+        cur_wname, raw_wname = str(self.config.get("worker_name") or ""), str(self.name_var.get() or "").strip()
+        new_wname = cur_wname if raw_wname == cur_wname else wc.normalize_worker_name(raw_wname)
+        if not new_wname:
+            self._win_refresh()
+            return False
+        if new_wname != raw_wname:
+            self.log(wc.T('w_worker_name_adjusted', new_wname))
         mgr_u = wc.sanitize_manager_url(self.url_var.get())
         self.config["server_url"] = mgr_u
         self.config["manager_url"] = mgr_u
+        wc.note_manager_url_change(self._url_in_use, mgr_u)
         if mgr_u:
+            self._url_in_use = mgr_u
             self.needs_manager_url_setup = False
-            self.show_url_setup_banner(False)
         self.config["worker_name"] = new_wname
         try:
             wc.set_worker_identity(name=self.config["worker_name"])
         except Exception:
             pass
-        self.config["inputs_dir"] = wc.normalize_win_share_path(self.in_var.get())   # NAS\Video -> \\NAS\Video
-        self.config["outputs_dir"] = wc.normalize_win_share_path(self.out_var.get())
-        self.url_var.set(mgr_u)
-        self.name_var.set(self.config["worker_name"])
-        self.in_var.set(self.config["inputs_dir"])
-        self.out_var.set(self.config["outputs_dir"])
+        # Složka, kterou uživatel smazal, zůstane prázdná a přenáší ji Manager – dřív se z Manageru hned doplnila zpátky
+        off = set(self.config.get("folders_cleared") or [])
+        for k, var in (("inputs_dir", self.in_var), ("outputs_dir", self.out_var)):
+            v = wc.normalize_win_share_path(var.get())                               # NAS\Video -> \\NAS\Video
+            if v:
+                off.discard(k)
+            elif self.get_cfg_share_dir(k):
+                off.add(k)
+            self.config[k] = v
+        self.config["folders_cleared"] = sorted(off)
         self.config["inputs_path"] = self.config["inputs_dir"]
         self.config["outputs_path"] = self.config["outputs_dir"]
-        w_lang = wc.get_worker_lang()
-        self.config["lang"] = w_lang
-        self.config["ui_lang"] = w_lang
-        self._start_tray_val = bool(self.start_tray_var.get())
-        self._skip_prompt_val = bool(self.skip_prompt_var.get())
-        self.config["start_in_tray"] = self._start_tray_val
-        self.config["tray_minimize"] = self._start_tray_val
-        self.config["skip_tray_prompt"] = self._skip_prompt_val
-        if hasattr(self, "autostart_mode_var"):
-            self._autostart_mode_val = _safe_autostart_mode(self.autostart_mode_var.get())
-            self.config["autostart_mode"] = self._autostart_mode_val
-            self.config["run_on_startup"] = (self.config["autostart_mode"] == "after_login")
-            self.config["run_before_login"] = (self.config["autostart_mode"] == "before_login")
-        self.config["show_log"] = bool(self.log_visible)
-        self.config["show_options_bar"] = False
-        self.config["accept_jobs"] = bool(self.accept_jobs)
-        self.root.title(f"HB Worker [{self.config['worker_name']}] v{CURRENT_VERSION}")
-        self.hdr_worker_badge.config(text=f" [{self.config['worker_name']}] ")
+        self.config["lang"] = self.config["ui_lang"] = wc.get_worker_lang()
         self._atomic_save_config()
-        self.collect_diagnostics()
+        self.discard_conn()                    # pole ukážou, co se opravdu uložilo
+        self.root.title(f"HB Worker [{self.config['worker_name']}] v{CURRENT_VERSION}")
+        self.handshake_state = {"verified": False, "inputs_ok": False, "outputs_ok": False}
+        self.shares.reset()
+        self._win_refresh()
         self.refresh_tray_and_window_icon()
         self.log(wc.T('w_settings_saved_running_bidirection'))
-        threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": True}, daemon=True).start()
+
+        self._url_check = True
+
+        def _check():
+            try:
+                self._check_manager_url()
+            finally:
+                self._url_check = False
+            self.collect_diagnostics()
+            self.perform_storage_handshake(force_log=True)
+        threading.Thread(target=_check, daemon=True).start()
+        self.force_update_check = True
+        return True
 
     def toggle_accept_jobs(self):
-        self.accept_jobs = not self.accept_jobs
+        self.set_accept_jobs(not self.accept_jobs)
+
+    def set_accept_jobs(self, on: bool):
+        """Příjem úloh zapnout / vypnout (přepínač v okně, nabídka u hodin)."""
+        if bool(on) == bool(self.accept_jobs):
+            return
+        self.accept_jobs = bool(on)
         self.pending_accept_override = self.accept_jobs
         self.save_tray_prefs()
         self.update_accept_btn_ui()
@@ -7187,9 +8698,14 @@ class HandBrakeWorkerApp:
         threading.Thread(target=_sync_en, args=(self.accept_jobs,), daemon=True).start()
 
     def cycle_power_mode(self):
+        """Další režim výkonu (nabídka u hodin)."""
         order = ["AUTO", "FULL", "ECO", "NIGHT", "HYBRID_ECO", "CUSTOM"] if (self.hybrid_cpu or {}).get("is_hybrid") else ["AUTO", "FULL", "ECO", "NIGHT", "CUSTOM"]
-        idx = (order.index(self.power_mode) + 1) % len(order) if self.power_mode in order else 0
-        self.power_mode = order[idx]
+        self.set_power_mode(order[(order.index(self.power_mode) + 1) % len(order)] if self.power_mode in order else order[0])
+
+    def set_power_mode(self, mode: str):
+        if mode not in wc.VALID_POWER_MODES or mode == self.power_mode:
+            return
+        self.power_mode = mode
         self.pending_power_override = self.power_mode
         self.apply_current_power_state_now()
         self.log(wc.T('w_switched_power_mode_sending', self.power_mode))
@@ -7207,18 +8723,16 @@ class HandBrakeWorkerApp:
         threading.Thread(target=_sync, args=(self.power_mode,), daemon=True).start()
 
     def browse_in(self):
-        self.reset_options_autohide_timer()
-        p = filedialog.askdirectory(title=wc.T('w_select_inputs_folder'), initialdir=self.in_var.get())
-        if p:
-            self.in_var.set(os.path.normpath(p))
-            self.reset_options_autohide_timer()
+        self._browse(self.in_var, 'w_select_inputs_folder')
 
     def browse_out(self):
-        self.reset_options_autohide_timer()
-        p = filedialog.askdirectory(title=wc.T('w_select_outputs_folder'), initialdir=self.out_var.get())
+        self._browse(self.out_var, 'w_select_outputs_folder')
+
+    def _browse(self, var, title_key):
+        p = filedialog.askdirectory(title=wc.T(title_key), initialdir=var.get(), parent=self.root)
         if p:
-            self.out_var.set(os.path.normpath(p))
-            self.reset_options_autohide_timer()
+            var.set(os.path.normpath(p))
+
     def heartbeat_loop(self):
         while self.is_running:
             time.sleep(5)
@@ -7229,9 +8743,11 @@ class HandBrakeWorkerApp:
             logs_sent = not new_logs   # audit 2.14.0, nález 8: neodeslané řádky logu se vrátí do fronty
             if not snap:
                 try:
-                    if not self.is_storage_ok() and not self.is_http_relay_active():
+                    self.note_share_switch()
+                    ready = self.storage_ready()
+                    if not ready or self.shares.sides():       # když složku zastupuje Manager, úlohy běží – stačí po minutě
                         now_t = time.time()
-                        if now_t - getattr(self, "_last_storage_retry", 0) > 20:
+                        if now_t - getattr(self, "_last_storage_retry", 0) > (60 if ready else 20):
                             self._last_storage_retry = now_t
                             threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
 
@@ -7241,7 +8757,7 @@ class HandBrakeWorkerApp:
                             "worker_name": self.config["worker_name"],
                             "version": CURRENT_VERSION,
                             "telemetry": st_data,
-                            "storage_ok": bool(self.is_storage_ok() or self.is_http_relay_active()),
+                            "storage_ok": self.storage_ready(),
                             "power_mode_override": self.pending_power_override,
                             "custom_cores_override": self.pending_custom_cores_override,
                             "ui_lang_override": self.pending_lang_override,
@@ -7252,7 +8768,10 @@ class HandBrakeWorkerApp:
                         },
                         timeout=5
                     )
+                    if new_logs and global_log_buffer and not wc.logs_delivered(rp):
+                        global_log_buffer.requeue(new_logs)
                     logs_sent = True
+                    self._ping_fail_n = 0
                     if rp.status_code == 200:
                         self.set_connection_status(True, mark_checked=True)
                         rd = rp.json()
@@ -7326,13 +8845,8 @@ class HandBrakeWorkerApp:
                                 self.config["smb_pass"] = new_p
                                 self.save_tray_prefs()
                                 self.ensure_smb_shares_connected()
-                        if not self.config.get("inputs_dir") and rd.get("win_default_inputs_dir"):
-                            self.config["inputs_dir"] = str(rd["win_default_inputs_dir"]).strip()
-                            self.run_in_main_thread(lambda: self.in_var.set(self.config["inputs_dir"]))
-                            self.save_tray_prefs()
-                        if not self.config.get("outputs_dir") and rd.get("win_default_outputs_dir"):
-                            self.config["outputs_dir"] = str(rd["win_default_outputs_dir"]).strip()
-                            self.run_in_main_thread(lambda: self.out_var.set(self.config["outputs_dir"]))
+                        if self._adopt_manager_folders(rd):
+                            self.run_in_main_thread(self._folders_from_manager)
                             self.save_tray_prefs()
                         rg = rd.get("binary_generation")
                         if rg and int(rg) != TOOLS.current_gen():
@@ -7340,8 +8854,12 @@ class HandBrakeWorkerApp:
                 except Exception as e:
                     if not logs_sent and global_log_buffer and wc.request_not_delivered(e):
                         global_log_buffer.requeue(new_logs)
+                    self._ping_fail_n += 1
+                    if self._ping_fail_n >= 3:
+                        self._look_for_manager()
                 continue
 
+            prog_ok = None                    # bod 8.36: stav spojení i z hlášení průběhu převodu
             for idx_s, (jid, jd) in enumerate(snap):
                 try:
                     r = api_request(
@@ -7363,6 +8881,7 @@ class HandBrakeWorkerApp:
                             "premux_status": jd.get("premux_status", ""),
                             "step_message": jd.get("step_message"),
                             "hb_task": jd.get("hb_task") or {},
+                            "devs": jd.get("devs") or [],          # odchylky od Nastavení (2.16.0-dev.14)
                             "worker_name": self.config["worker_name"],
                             "version": CURRENT_VERSION,
                             "telemetry": st_data,
@@ -7377,8 +8896,11 @@ class HandBrakeWorkerApp:
                         timeout=5
                     )
                     if idx_s == 0:
+                        if new_logs and global_log_buffer and not wc.logs_delivered(r):
+                            global_log_buffer.requeue(new_logs)
                         logs_sent = True
                     if r.status_code == 200:
+                        prog_ok = True
                         rd = r.json()
                         if rd.get("pending_windows_settings"):
                             self.apply_remote_windows_settings(rd.get("pending_windows_settings"))
@@ -7440,9 +8962,22 @@ class HandBrakeWorkerApp:
                                     wc.kill_process_tree(jd["process"], wait_s=2.0)
                                 except Exception:
                                     pass
+                    elif prog_ok is None:
+                        prog_ok = False
                 except Exception as e:
+                    if prog_ok is None:
+                        prog_ok = False
                     if idx_s == 0 and not logs_sent and global_log_buffer and wc.request_not_delivered(e):
                         global_log_buffer.requeue(new_logs)
+            if prog_ok:
+                self._prog_fail_n = 0
+                self.set_connection_status(True, mark_checked=True)
+            elif prog_ok is False:
+                # několik nepovedených hlášení po sobě (~15 s) = Odpojeno; jedno nepovedené nic nemění
+                self._prog_fail_n = int(getattr(self, "_prog_fail_n", 0) or 0) + 1
+                if self._prog_fail_n >= 3:
+                    self.set_connection_status(False, mark_checked=True)
+                    self._look_for_manager()
 
     def flush_logs_now(self, timeout_s: float = 3.0):
         """Před ukončením kvůli aktualizaci odešle zbylé řádky logu hned (audit 2.14.0, nález 8) – jinak by se řádky
@@ -7530,9 +9065,9 @@ class HandBrakeWorkerApp:
 
         target_b = pl_exact_b if pl_exact_b > 0 else expected_bytes
         d_title = f"[PRE-MUX 1/2] {orig_display_name or os.path.basename(iso_path)}"
-        self.update_job_ui(job_id, d_title, 0.0, "7-Zip", wc.T('w_1_2_extracting_iso'))
+        self.update_job_ui(job_id, "premux1")
         self.log(wc.T('w_id_extracting_playlist_clips', job_id, d_title, m_clean, len(clips)))
-        s_cmd = [sz_b, "x", "-y", iso_path, f"-o{ext_d}"] + inc_args
+        s_cmd = [sz_b, "x", "-y", "-bsp1", iso_path, f"-o{ext_d}"] + inc_args
         proc = subprocess.Popen(s_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         with self.jobs_lock:
             if job_id in self.active_jobs:
@@ -7561,39 +9096,52 @@ class HandBrakeWorkerApp:
                     self.active_jobs[job_id]["elapsed_sec"] = elap_s
                     self.active_jobs[job_id]["step_message"] = wc.T('w_pre_mux_1_2')
             if now_t - last_7z_ui[0] > 0.8:
-                eta_lbl = f"1/2: {cur_b/(1024**3):.1f}/{tot_b/(1024**3):.1f} GB" if tot_b > 0 else f"1/2: {cur_b/(1024**3):.1f} GB"
-                self.update_job_ui(job_id, d_title, pct, f"{spd:.1f} MB/s", eta_lbl)
+                self.update_job_ui(job_id, "premux1", pct, speed=spd, done_b=cur_b, total_b=tot_b, elapsed=elap_s)
                 last_7z_ui[0] = now_t
             if int(pct) >= last_7z_ui[1] + 10 and now_t - last_7z_ui[2] > 8.0:
                 self.log(wc.T('w_pre_mux_1_2_2', job_id, f'{pct:.1f}', f'{spd:.1f}', f'{cur_b / 1024 ** 3:.1f}'))
                 last_7z_ui[1] = int(pct)
                 last_7z_ui[2] = now_t
 
-        wc.run_7z_extract_with_disk_progress(proc, ext_d, unique_clips, target_b, _is_canc, _on_7z_prog)
+        rc_7z = wc.run_7z_extract_with_disk_progress(proc, ext_d, unique_clips, target_b, _is_canc, _on_7z_prog)
 
-        clip_file_map = {}
-        for rd, _, fns in os.walk(ext_d):
-            for f in fns:
-                fu = f.upper()
-                if fu.endswith(".M2TS") and fu[:5] in unique_clips:
-                    fp = os.path.join(rd, f)
-                    sz = os.path.getsize(fp)
-                    if sz > 65536:
-                        clip_file_map[fu[:5]] = fp
+        # 2.16.0-dev.14 (V6): kontrola podle přesné velikosti každého klipu z obrazu disku – bez dolní meze (hlavní
+        # playlist může mít vedle filmu i jednosekundový klip o velikosti 30 kB); chybějící klip se vybalí ještě jednou
+        exp_sizes = wc.iso_clip_sizes(sz_b, iso_path, unique_clips)
+        clip_file_map, bad_clips = wc.check_extracted_clips(ext_d, unique_clips, exp_sizes)
+        if bad_clips and not _is_canc(False):
+            self.log(wc.T('w_id_iso_clips_retry', job_id, rc_7z, ", ".join(bad_clips)))
+            r_args = []
+            for cid in bad_clips:
+                r_args.extend([f"-ir!*STREAM/{cid}.m2ts", f"-ir!*STREAM/{cid}.M2TS"])
+            proc = subprocess.Popen([sz_b, "x", "-y", "-bsp1", iso_path, f"-o{ext_d}"] + r_args, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                    creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+            with self.jobs_lock:
+                if job_id in self.active_jobs:
+                    self.active_jobs[job_id]["process"] = proc
+            rc_7z = wc.run_7z_extract_with_disk_progress(proc, ext_d, bad_clips, sum(exp_sizes.get(c, 0) for c in bad_clips),
+                                                         _is_canc, _on_7z_prog)
+            clip_file_map, bad_clips = wc.check_extracted_clips(ext_d, unique_clips, exp_sizes)
 
         ordered_clip_files = [clip_file_map[cid] for cid in clips if cid in clip_file_map]
         ext_b = sum(os.path.getsize(fp) for fp in ordered_clip_files if os.path.isfile(fp))
 
         ref_pl_bytes = pl_exact_b if pl_exact_b > 0 else 0
-        if len(ordered_clip_files) < len(clips) or (ref_pl_bytes > 0 and ext_b < ref_pl_bytes * 0.90):
-            self.log(wc.T('w_id_iso_extraction_integrity', job_id, len(ordered_clip_files), len(clips), f'{ext_b / 1024 ** 3:.2f}'))
+        if bad_clips or len(ordered_clip_files) < len(clips) or (not exp_sizes and ref_pl_bytes > 0 and ext_b < ref_pl_bytes * 0.90):
+            n_ok = len(unique_clips) - len(bad_clips)
+            self.log(wc.T('w_id_iso_extraction_integrity', job_id, n_ok, len(unique_clips), f'{ext_b / 1024 ** 3:.2f}'))
+            self.log(wc.T('w_id_iso_clips_rc', job_id, rc_7z, ", ".join(bad_clips) or "-"))
+            with self.jobs_lock:
+                if job_id in self.active_jobs:
+                    self.active_jobs[job_id]["premux_why"] = {"why": "iso_check", "n": n_ok, "m": len(unique_clips)}
             shutil.rmtree(ext_d, ignore_errors=True)
             return "", 0, []
 
         verified_mpls_p = wc.resolve_bdmv_mpls_path(ext_d, m_clean, require_stream_dir=True) or ext_mpls_p
         return (verified_mpls_p if (verified_mpls_p and os.path.isfile(verified_mpls_p)) else ""), ext_b, ordered_clip_files
 
-    def _run_mkvmerge_process_with_progress(self, job_id: int, mm_cmd: list, p_out: str, expected_bytes: int, d_title: str) -> int:
+    def _run_mkvmerge_process_with_progress(self, job_id: int, mm_cmd: list, p_out: str, expected_bytes: int, d_title: str, errors: list = None) -> int:
         mm_p = subprocess.Popen(
             mm_cmd,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -7628,15 +9176,14 @@ class HandBrakeWorkerApp:
                     self.active_jobs[job_id]["elapsed_sec"] = elap_s
                     self.active_jobs[job_id]["step_message"] = wc.T('w_pre_mux_2_2')
             if now_t - last_mm_ui[0] > 0.8:
-                eta_lbl = f"2/2: {cur_b/(1024**3):.1f}/{tot_b/(1024**3):.1f} GB" if tot_b > 0 else f"2/2: {cur_b/(1024**3):.1f} GB"
-                self.update_job_ui(job_id, d_title, pct, f"{spd:.1f} MB/s", eta_lbl)
+                self.update_job_ui(job_id, "premux2", pct, speed=spd, done_b=cur_b, total_b=tot_b, elapsed=elap_s)
                 last_mm_ui[0] = now_t
             if int(pct) >= last_mm_ui[1] + 10 and now_t - last_mm_ui[2] > 8.0:
                 self.log(wc.T('w_pre_mux_2_2_2', job_id, f'{pct:.1f}', f'{spd:.1f}', f'{cur_b / 1024 ** 3:.1f}'))
                 last_mm_ui[1] = int(pct)
                 last_mm_ui[2] = now_t
 
-        return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog)
+        return wc.run_mkvmerge_with_disk_progress(mm_p, p_out, expected_bytes, _is_canc, _on_mm_prog, errors)
 
     def run_local_mkvmerge_premux(self, job_id: int, orig_source: str, mpls_name: str, job_temp_dir: str, expected_src_bytes: int = 0, orig_display_name: str = "", job_dur_s: float = 0.0, allow_raw_m2ts_fallback: bool = True) -> str:
         jt = TOOLS.job_paths(job_id, _tool_globals)
@@ -7708,9 +9255,10 @@ class HandBrakeWorkerApp:
 
         ref_b = playlist_clips_bytes if playlist_clips_bytes > 0 else expected_src_bytes
         p_out = os.path.join(job_temp_dir, "premux_source.mkv")
-        self.update_job_ui(job_id, d_title, 0.0, "mkvmerge", wc.T('w_2_2_muxing_mkv'))
+        self.update_job_ui(job_id, "premux2")
         self.log(wc.T('w_id_starting_mkvmerge_premux', job_id, d_title, os.path.basename(t_in), len(extracted_clips) or 1))
-        rc = self._run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, d_title)
+        mm_err, why = [], ""
+        rc = self._run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, d_title, mm_err)
 
         if self.is_job_cancelled(job_id):
             shutil.rmtree(iso_clean_d, ignore_errors=True)
@@ -7726,11 +9274,18 @@ class HandBrakeWorkerApp:
             if free_gb_pre >= 0 and free_gb_pre < 2.0:
                 self.log(f"ID {job_id}: Pre-Mux raw M2TS fallback skipped (low temp disk space: {free_gb_pre:.1f} GB)")
             else:
-                self.log(wc.T('w_id_mkvmerge_mpls_returned', job_id, d_title, rc, len(extracted_clips)))
-                direct_cmd = [mm_b, "--gui-mode", "-o", p_out, extracted_clips[0]]
-                for extra_c in extracted_clips[1:]:
-                    direct_cmd.extend(["+", extra_c])
-                rc = self._run_mkvmerge_process_with_progress(job_id, direct_cmd, p_out, ref_b, d_title)
+                # 2.16.0-dev.18: skutečný důvod do logu; krátký klip s jiným formátem (1 s s PCM za dílem s DTS-HD MA) Pre-Mux nezastaví
+                self.log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
+                jn = wc.premux_join_clips(mm_b, t_in, extracted_clips, p_out, job_temp_dir, jt.get("ffprobe"))
+                for k_n, a_n in jn["notes"]:
+                    self.log(wc.T(k_n, job_id, *a_n))
+                why = jn["why"]
+                if jn["cmd"]:
+                    self.log(wc.T('w_id_mkvmerge_mpls_returned', job_id, d_title, rc, len(extracted_clips)))
+                    mm_err = []
+                    rc = self._run_mkvmerge_process_with_progress(job_id, jn["cmd"], p_out, ref_b, d_title, mm_err)
+                    if rc not in (0, 1) and mm_err:
+                        self.log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
 
         shutil.rmtree(iso_clean_d, ignore_errors=True)
 
@@ -7755,6 +9310,9 @@ class HandBrakeWorkerApp:
         except Exception:
             pass
         self.log(wc.T('w_id_mkvmerge_pre_mux', job_id, rc))
+        with self.jobs_lock:
+            if job_id in self.active_jobs:
+                self.active_jobs[job_id]["premux_why"] = {"why": "clips"} if why == "clips" else {"why": "mkvmerge", "rc": rc}
         return ""
     def worker_loop(self):
         l_clean = time.time()
@@ -7788,15 +9346,24 @@ class HandBrakeWorkerApp:
                     try:
                         rv = api_request("GET", f"{self.config['server_url']}/api/update/version", timeout=5)
                         if rv.status_code == 200:
+                            # Bod 8.36: spojení i z kontroly verze – worker, který čeká s aktualizací na konec převodu,
+                            # se na další úlohu neptá, a okno pak hodiny ukazovalo „Odpojeno“
+                            if not self.manager_reachable:
+                                self.manager_reachable = True
+                                wc.sync_locales_from_manager(self.config.get("server_url"), self.log)
+                                self.log(wc.T('w_connection_hb_cluster_manager', self.config['server_url']))
+                                threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
+                            self.set_connection_status(True, mark_checked=True)
                             vd = rv.json()
                             if vd.get("ui_lang"):
                                 self.sync_worker_lang(vd.get("ui_lang"))
                             lv = vd.get("version")
+                            self.manager_version = str(lv or "")
                             self.remote_binary_gen = vd.get("binary_generation")
                             self.remote_win_binaries = (vd.get("binaries") or {}).get("windows")
                             if lv and lv != CURRENT_VERSION:
                                 upd_pend = True
-                                upd_target = str(lv)
+                                upd_target = self.update_target = str(lv)
                     except Exception:
                         pass
                     if self.remote_win_binaries:
@@ -7817,12 +9384,15 @@ class HandBrakeWorkerApp:
 
                 if upd_pend and time.time() < self.update_blocked_until:
                     upd_pend = False
+                if not upd_pend:
+                    self.update_waiting = False
 
                 if upd_pend:
                     with self.held_lock:
                         can_start_upd = (act_cnt == 0 and self.uploading_held_job_id is None)
                         if can_start_upd:
                             self.update_in_progress = True
+                        self.update_waiting = not can_start_upd
                     if can_start_upd:
                         try:
                             self.log(wc.T('w_new_version_detected_server'))
@@ -7833,7 +9403,12 @@ class HandBrakeWorkerApp:
                             res = wc.stage_windows_update(self.config['server_url'], sd, sp, api_request, CURRENT_VERSION,
                                                           selftest_fn=run_ota_selftest, log_fn=self.log)
                             if res.get("ok"):
+                                svc_r = getattr(self, "svc_runner", None)
                                 try:
+                                    # AUD-2.5b (2.16.0-dev.17): běžící servisní úloha (sken, náhledy) se před ukončením
+                                    # vrátí Manageru a uklidí – po vypnutí Job Objectu by HandBrakeCLI / FFmpeg běžel dál
+                                    if svc_r is not None and not svc_r.stop(wait_s=15):
+                                        self.log(wc.T('w_update_svc_still_running'))
                                     wc.flush_held_jobs_metadata(self.held_jobs, self.held_lock, LOCAL_TEMP_DIR)
                                     ota_win_state = self.get_current_window_state_for_ota()
                                     self.config["ota_restore_window_state"] = ota_win_state
@@ -7855,6 +9430,8 @@ class HandBrakeWorkerApp:
                                     os._exit(0)
                                 except Exception as e:
                                     self.log(f"Error starting update_worker.bat: {e}")
+                                    if svc_r is not None and self.is_running:
+                                        svc_r.start()          # aktualizace se nespustila – servisní úlohy běží dál
                                     wc.clear_ota_attempt(sd)
                                     for _n in wc.OTA_FILES_WINDOWS:
                                         try:
@@ -7882,6 +9459,7 @@ class HandBrakeWorkerApp:
                         finally:
                             if self.is_running:
                                 self.update_in_progress = False
+                                wc.set_ota_progress()        # aktualizace se nespustila – ve Frontě Manageru už neběží
                     else:
                         time.sleep(5)
                         continue
@@ -7899,7 +9477,7 @@ class HandBrakeWorkerApp:
                     "running": json.dumps(r_ids),
                     "held": json.dumps(held_ids),
                     "telemetry": json.dumps(st_data),
-                    "storage_ok": "true" if (self.is_storage_ok() or self.is_http_relay_active()) else "false"
+                    "storage_ok": "true" if self.storage_ready() else "false"
                 }
                 if time.time() < self.update_blocked_until:
                     prms["update_blocked"] = "true"
@@ -7916,10 +9494,11 @@ class HandBrakeWorkerApp:
                 if resp.status_code == 200:
                     if not self.manager_reachable:
                         self.manager_reachable = True
-                        wc.sync_locales_from_manager(self.config.get("server_url"))
+                        wc.sync_locales_from_manager(self.config.get("server_url"), self.log)
                         self.log(wc.T('w_connection_hb_cluster_manager', self.config['server_url']))
                         threading.Thread(target=self.perform_storage_handshake, kwargs={"force_log": False}, daemon=True).start()
                     self.set_connection_status(True, mark_checked=True)
+                    self._note_manager_url()
                     d = resp.json()
                     if d.get("pending_windows_settings"):
                         self.apply_remote_windows_settings(d.get("pending_windows_settings"))
@@ -7934,7 +9513,7 @@ class HandBrakeWorkerApp:
                     self.gpu_probe.set_qsv_low_power(d.get("qsv_low_power"))   # test grafiky jako úlohy (2.15)
                     if d.get("update_required") and time.time() >= self.update_blocked_until:
                         upd_pend = True
-                        upd_target = str(d.get("target_version") or upd_target)
+                        upd_target = self.update_target = str(d.get("target_version") or upd_target)
                         continue
                     if d.get("is_enabled") is not None:
                         srv_en = bool(d.get("is_enabled"))
@@ -7969,8 +9548,8 @@ class HandBrakeWorkerApp:
                             self.run_in_main_thread(self._refresh_custom_cpu_core_buttons_ui)
                             self.apply_current_power_state_now()
                     if d.get("job_id"):
-                        if not self.is_storage_ok() and not self.is_http_relay_active():
-                            # Úložiště není dostupné a není zapnut HTTP relay -> novou úlohu nepřijímat
+                        if not self.storage_ready():
+                            # zadaná složka mezitím přestala být dostupná -> novou úlohu nepřijímat
                             jid_rej = d["job_id"]
                             try:
                                 api_request("POST", f"{self.config['server_url']}/api/jobs/{jid_rej}/cancel", json={"worker_name": self.config["worker_name"], "reason": "Storage unreachable"}, timeout=5)
@@ -8003,7 +9582,9 @@ class HandBrakeWorkerApp:
                                 d.get("smart_premux", False), d.get("ineffective_action", "both"),
                                 d.get("ineffective_prefix", "[HIGHER_BITRATE]_"), d.get("ineffective_subfolder", "_HIGHER_BITRATE_THAN_SOURCE"),
                                 str(d.get("burn_in_mode") or "separate"),
-                                str(d.get("dts_hd_mode") or "keep_both")
+                                str(d.get("dts_hd_mode") or "keep_both"),
+                                d.get("encoding_tags") if isinstance(d.get("encoding_tags"), dict) else None,
+                                wc.job_out_dir(d, d["payload"])
                             ),
                             daemon=True
                         )
@@ -8014,27 +9595,12 @@ class HandBrakeWorkerApp:
                     self.set_connection_status(False, mark_checked=True)
 
             except Exception:
-                if self.manager_reachable:
-                    self.manager_reachable = False
-                    self.log(wc.T('w_hb_cluster_manager_temporarily', self.config.get('server_url')))
+                lost = wc.MGR_UPDATE.lost_text(self.config.get('server_url'), self.manager_reachable)
+                self.manager_reachable = False
+                if lost:
+                    self.log(lost)
                 self.set_connection_status(False, mark_checked=True)
-                # Parita s Linuxem: při delším výpadku zkusit každých 60 s UDP objev Manageru (chráněno manager_binding.json)
-                now_d = time.time()
-                if (now_d - float(getattr(self, "_last_udp_discovery_ts", 0.0) or 0.0)) > 60.0:
-                    self._last_udp_discovery_ts = now_d
-                    try:
-                        disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True)
-                        bound_id = wc.bound_manager_id()
-                        resp_mid = str((disc_resp or {}).get("manager_id") or "").strip()
-                        if disc_url and disc_url != self.config.get("server_url"):
-                            if (not bound_id or not resp_mid or resp_mid == bound_id) and self._probe_manager_reachable(disc_url, timeout=3.0):
-                                self.config["server_url"] = disc_url
-                                self.config["manager_url"] = disc_url
-                                self._atomic_save_config()
-                                self.run_in_main_thread(lambda _u=disc_url: self.url_var.set(_u))
-                                self.log(f"[UDP-DISCOVERY] Manager relocated to {disc_url}")
-                    except Exception:
-                        pass
+                self._look_for_manager()
             time.sleep(5)
 
     def check_job_status(self, job_id):
@@ -8086,16 +9652,19 @@ class HandBrakeWorkerApp:
         auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
         lpcm_passthru, smart_premux, ineffective_action="both",
         ineffective_prefix="[HIGHER_BITRATE]_", ineffective_subfolder="_HIGHER_BITRATE_THAN_SOURCE",
-        burn_in_mode="separate", dts_hd_mode="keep_both"
+        burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None, out_parts=None
     ):
+        out_parts = [x for x in (out_parts or []) if x]   # složka výstupu z Nových úloh (2.16.0-dev.5): film s bonusy
         jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
         hb_p = None
         t0 = time.time()
         j_tmp = os.path.join(LOCAL_TEMP_DIR, f"job_{job_id}")
         pm_done = False
+        bd_pl_checked, bd_title_fix = False, 0    # ověření playlistu Blu-ray (jednou na úlohu; oprava čísla titulu)
         pm_stat = ""
         keep_temp_for_disk_hold = False
-        use_relay_mode = False
+        use_relay_mode = False           # výsledek odejde přes Manager
+        src_relay = False                # zdroj přišel přes Manager (leží v Temp, nikam dál se nekopíruje)
         shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
         encode_completed_ok = False
         saved_meta_obj = None
@@ -8129,7 +9698,8 @@ class HandBrakeWorkerApp:
             self.refresh_tray_and_window_icon()
             return
         self.update_pause_encode_btn_ui()
-        self.update_job_ui(job_id, wc.T('w_loading_job'), 0.0, "", wc.T('w_preparing'))
+        self.set_job_info(job_id, payload, verified_rel_source)
+        self.update_job_ui(job_id, "load")
         self.refresh_tray_and_window_icon()
 
         def _check_cancel(remote_check: bool) -> bool:
@@ -8154,15 +9724,17 @@ class HandBrakeWorkerApp:
                 r_src = str(it["Title"]["Path"])
             if not r_src and isinstance(it.get("uiSettings"), dict):
                 r_src = str(it["uiSettings"].get("source") or "")
+            self.recheck_shares()
+            by_mgr = self.shares.relay(0)                         # složku Inputs worker delší dobu nevidí
             orig_s = self.resolve_worker_source_path(r_src, verified_rel_source)
             orig_disp = os.path.basename((orig_s or r_src).replace("\\", "/").rstrip("/")) or f"Job_{job_id}"
 
-            if orig_s and orig_s.startswith("\\\\") and not os.path.exists(orig_s):
+            if not by_mgr and orig_s and orig_s.startswith("\\\\") and not os.path.exists(orig_s):
                 self.ensure_smb_shares_connected()
 
-            if not orig_s or not os.path.exists(orig_s):
-                self.log(wc.T('w_id_source_not_locally', job_id, orig_s))
-                self.update_job_ui(job_id, f"[HTTP RELAY] {orig_disp}", 0.0, "HTTP Relay", wc.T('w_downloading'))
+            if by_mgr or not orig_s or not os.path.exists(orig_s):
+                self.log(wc.T('w_id_source_not_locally', job_id, orig_s) if self.shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
+                self.update_job_ui(job_id, "relay")
                 try:
                     api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/staging", timeout=5)
                 except Exception:
@@ -8180,7 +9752,7 @@ class HandBrakeWorkerApp:
                             self.active_jobs[job_id]["transferred_bytes"] = copied_b
                             self.active_jobs[job_id]["elapsed_sec"] = elap_s
                     if now_t - last_rel_ui[0] > 0.6:
-                        self.update_job_ui(job_id, f"[HTTP RELAY] {orig_disp}", prog, f"{spd:.1f} MB/s", f"Relay: {copied_b/(1024**3):.1f} GB")
+                        self.update_job_ui(job_id, "relay", prog, speed=spd, done_b=copied_b, total_b=int(copied_b * 100.0 / prog) if prog > 0 else 0, elapsed=elap_s)
                         last_rel_ui[0] = now_t
                     if int(prog) >= last_rel_ui[1] + 5 and now_t - last_rel_ui[2] > 5.0:
                         self.log(wc.T('w_http_relay_download_job', job_id, f'{prog:.1f}', f'{spd:.1f}'))
@@ -8190,10 +9762,10 @@ class HandBrakeWorkerApp:
                 try:
                     orig_s = wc.relay_download_source_to_temp(
                         self.config["server_url"].rstrip("/"), job_id, self.config["worker_name"],
-                        relay_s_dir, _check_cancel, _on_rel_dl
+                        relay_s_dir, _check_cancel, _on_rel_dl, log_fn=self.log
                     )
                     orig_disp = os.path.basename(orig_s.rstrip("\\/"))
-                    use_relay_mode = True
+                    src_relay = True
                     use_local_write = True
                 except InterruptedError:
                     raise
@@ -8209,7 +9781,7 @@ class HandBrakeWorkerApp:
                         pass
                     return
 
-            self.update_job_ui(job_id, orig_disp, 0.0, "", wc.T('w_probing_source'))
+            self.update_job_ui(job_id, "probe")
             hb_bin = jt.get("hbcli")
             src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
                 orig_s, job_node, hb_bin, root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
@@ -8234,20 +9806,28 @@ class HandBrakeWorkerApp:
                 d_base = bn_only + ".mkv"
 
             st_p = self.get_outputs_dir()
-            if not st_p or not os.path.isdir(st_p):
+            if not st_p or not self.outputs_direct():
                 use_relay_mode = True
                 use_local_write = True
                 st_p = j_tmp
 
-            orig_d = os.path.normpath(os.path.join(st_p, d_base))
+            orig_d = os.path.normpath(os.path.join(st_p, *out_parts, d_base))
             tmp_orig_d = orig_d + ".tmp"
             if not use_relay_mode:
                 o_refuse = wc.output_target_refusal(orig_d, orig_s, self.get_inputs_dir())
                 if o_refuse:
                     tmp_orig_d = ""                       # nic v cílové složce nemazat ani nevytvářet
                     raise RuntimeError(o_refuse)
+                if out_parts and not use_local_write:     # zápis rovnou do Outputs: složka filmu musí být před převodem
+                    os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+            if out_parts:
+                self.log(wc.T('w_id_out_dir', job_id, "/".join(out_parts)))
 
             base_orig_s = orig_s
+            # Titulky ze souboru přidané v editoru Manageru: cesta na tomto workeru podle složky zdroje (2.16.0-dev.3)
+            srt_missing = wc.remap_external_subtitles(job_node, base_orig_s)
+            if srt_missing:
+                self.log(wc.T('w_id_srt_missing', job_id, ', '.join(srt_missing)))
             base_src_sz = src_sz
             base_phys_sz = phys_sz
             base_v_in = v_in
@@ -8260,6 +9840,13 @@ class HandBrakeWorkerApp:
                 is_nonzero_start_job and wc.job_needs_premux_audio_postproc(job_node, it, lpcm_passthru, dts_hd_mode)
             )
             s_rem, s_stat, lpcm_c = 0, "OK", 0
+            job_devs = []                              # odchylky od Nastavení za běhu (2.16.0-dev.14, R5) → Manager
+            hbo, pic = None, {"level": "skip"}               # výpis HandBrake a kontrola obrazu (2.16.0-dev.29)
+
+            def _set_devs():
+                with self.jobs_lock:
+                    if job_id in self.active_jobs:
+                        self.active_jobs[job_id]["devs"] = list(job_devs)
 
             def _cleanup_premux_retry_artifacts():
                 for _fp in (
@@ -8273,10 +9860,14 @@ class HandBrakeWorkerApp:
                         except Exception:
                             pass
                 shutil.rmtree(os.path.join(j_tmp, "ISO_EXTRACT"), ignore_errors=True)
-                if not use_relay_mode:
+                if not src_relay:
                     shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
 
             for _pm_try in (0, 1):
+                job_devs.clear()
+                with self.jobs_lock:
+                    if job_id in self.active_jobs:
+                        self.active_jobs[job_id].pop("premux_why", None)
                 if _pm_try == 1:
                     _cleanup_premux_retry_artifacts()
                     orig_s = base_orig_s
@@ -8296,7 +9887,7 @@ class HandBrakeWorkerApp:
 
                 do_stg = False
                 s_low = orig_s.lower()
-                if not use_relay_mode:
+                if not src_relay:
                     if staging_mode == "Všechny formáty":
                         do_stg = True
                     elif staging_mode == "Jen ISO" and s_low.endswith(".iso"):
@@ -8315,11 +9906,11 @@ class HandBrakeWorkerApp:
 
                 is_4k_job = wc.is_job_4k_target(job_node, it, orig_s)
                 # Stejný zdroj už kopíruje (nebo zkopírovala) jiná úloha → na kopii není potřeba další místo (D-1)
-                shared_hint = bool(do_stg and not use_relay_mode and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
+                shared_hint = bool(do_stg and wc.SHARED_SOURCES.has_live(wc.shared_source_key(orig_s, phys_sz)))
                 sp_plan = wc.evaluate_disk_space_strategy(
                     LOCAL_TEMP_DIR, st_p, phys_sz, src_sz, is_4k_job,
                     use_local_write, do_stg, eff_try_premux, is_disc, s_low.endswith(".iso"), use_relay_mode,
-                    staging_shared=shared_hint
+                    staging_shared=shared_hint, est_out_bytes=wc.estimate_output_bytes(job_node, src_sz or phys_sz, job_dur_s)
                 )
 
                 if sp_plan["premux_skip_reason"]:
@@ -8379,6 +9970,12 @@ class HandBrakeWorkerApp:
                                     job_node["Source"]["Title"] = 1
                     else:
                         pm_stat = "FALLBACK" if smart_premux else "OFF"
+                    if smart_premux and not pm_done:
+                        with self.jobs_lock:
+                            pm_why = dict((self.active_jobs.get(job_id) or {}).get("premux_why") or {})
+                        job_devs.append({"k": "premux_skip", "p": wc.premux_skip_params(
+                            _pm_try, premux_blocked_partial, eff_try_premux, use_local_write, sp_plan, pm_why)})
+                        _set_devs()
 
                     if job_dur_s > 60.0 and src_sz > 100 * 1024 * 1024:
                         v_in = wc.reconcile_disc_video_bitrate(src_sz, job_dur_s, v_in, a_in)
@@ -8394,14 +9991,11 @@ class HandBrakeWorkerApp:
                             self.active_jobs[job_id]["speed_mbps"] = 0.0
                             self.active_jobs[job_id]["transferred_bytes"] = 0
 
-                ui_m_lbl = f"{orig_disp} [Pre-Mux]" if pm_done else orig_disp
                 w_dest = os.path.normpath(os.path.join(j_tmp, d_base) if use_local_write else tmp_orig_d)
                 os.makedirs(os.path.dirname(w_dest), exist_ok=True)
 
                 if do_stg:
-                    stg_lbl = f"[{wc.T('w_staging_2')}] {ui_m_lbl}"
-
-                    self.update_job_ui(job_id, stg_lbl, 0.0, "", wc.T('w_staging'))
+                    self.update_job_ui(job_id, "copy")
                     try:
                         api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/staging", timeout=5)
                     except Exception:
@@ -8421,7 +10015,7 @@ class HandBrakeWorkerApp:
                                 self.active_jobs[job_id]["elapsed_sec"] = elap_s
                                 self.active_jobs[job_id]["step_message"] = ""
                         if now_t - last_stg_ui[0] > 0.6:
-                            self.update_job_ui(job_id, stg_lbl, prog, f"{spd:.1f} MB/s", f"{copied_b/(1024**3):.1f} / {phys_sz/(1024**3):.1f} GB")
+                            self.update_job_ui(job_id, "copy", prog, speed=spd, done_b=copied_b, total_b=phys_sz, elapsed=elap_s)
                             last_stg_ui[0] = now_t
                         if int(prog) >= last_stg_ui[1] + 5 and now_t - last_stg_ui[2] > 5.0:
                             self.log(wc.T('w_staging_job_mb_s', job_id, f'{prog:.1f}', f'{spd:.1f}', f'{copied_b / 1024 ** 3:.1f}', f'{phys_sz / 1024 ** 3:.1f}'))
@@ -8440,7 +10034,7 @@ class HandBrakeWorkerApp:
                                 self.active_jobs[job_id]["src_size_bytes"] = phys_sz
                                 self.active_jobs[job_id]["step_message"] = wc.T('w_shared_source_step', owner_id)
                         if now_t - last_stg_ui[0] > 0.6:
-                            self.update_job_ui(job_id, stg_lbl, prog, wc.T('w_shared_source_col', owner_id), f"{copied_b/(1024**3):.1f} / {phys_sz/(1024**3):.1f} GB")
+                            self.update_job_ui(job_id, "shared", prog, speed=spd, done_b=copied_b, total_b=phys_sz, note=wc.T('w_shared_source_step', owner_id))
                             last_stg_ui[0] = now_t
 
                     stg_plan_box = [None]
@@ -8506,20 +10100,41 @@ class HandBrakeWorkerApp:
                         self.active_jobs[job_id]["transferred_bytes"] = 0
                         self.active_jobs[job_id]["step_message"] = ""
 
-                enc_lbl = f"[{wc.T('w_encoding')}] {ui_m_lbl}"
-                self.update_job_ui(job_id, enc_lbl, 0.0, "", wc.T('w_starting_hb'))
+                self.update_job_ui(job_id, "start")
                 try:
                     api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/encoding", timeout=5)
                 except Exception:
                     pass
 
+                # Blu-ray: titul na tomto HandBrake musí mít playlist z úlohy (2.16.0-dev.3); Pre-Mux převádí z MKV
+                if not pm_done and bd_pl_checked and bd_title_fix:
+                    wc.set_job_title_number(job_node, bd_title_fix)      # nová kopie úlohy (druhý pokus) – oprava zůstává
+                if not pm_done and not bd_pl_checked:
+                    bd_pl_checked = True
+                    pl_st, pl_msg = wc.verify_bd_playlist_title(hb_bin, orig_s, job_node, root_item=it)
+                    if pl_st in ("renumbered", "duplicate"):
+                        bd_title_fix = wc.job_title_number(job_node)
+                        self.log(wc.T('w_id_bd_title_renumbered' if pl_st == "renumbered" else 'w_id_bd_title_duplicate', job_id, pl_msg))
+                    elif pl_st == "ok":
+                        self.log(wc.T('w_id_bd_playlist_ok', job_id, pl_msg))
+                    elif pl_st == "missing":
+                        raise RuntimeError(wc.T('w_bd_playlist_missing', pl_msg))
+                out_mkv_j = wc.output_is_mkv(w_dest)
+                n_lpcm_drop = wc.apply_lpcm_addon(job_node, lpcm_passthru, out_mkv_j)     # 2.16.0-dev.14 (V1)
+                if n_lpcm_drop:
+                    self.log(wc.T('w_id_lpcm_dropped', job_id, n_lpcm_drop))
                 lpcm_tr = wc.detect_lpcm_audio_tracks_in_source(
                     orig_s, job_node, ffprobe_bin=jt.get("ffprobe"), root_item=it,
-                    lpcm_passthru=(lpcm_passthru and wc.output_is_mkv(w_dest)), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
+                    lpcm_passthru=(lpcm_passthru and out_mkv_j), dts_hd_mode=dts_hd_mode, is_partial_range=is_nonzero_start_job
                 )
                 skip_a = [x["hb_audio_idx"] for x in lpcm_tr]
                 if lpcm_tr:
                     self.log(wc.T('w_id_ffmpeg_audio_tracks', job_id, *wc.ffmpeg_audio_track_counts(lpcm_tr)))
+                n_pcm24 = wc.lpcm_tracks_to_hb_pcm24(job_node, skip_a, lpcm_passthru, out_mkv_j)   # V9: bez Pre-Muxu
+                if n_pcm24:
+                    self.log(wc.T('w_id_lpcm_hb_pcm24', job_id, n_pcm24))
+                    job_devs.append({"k": "lpcm_hb", "info": True, "p": {"n": n_pcm24}})
+                    _set_devs()
 
                 cores_tot = os.cpu_count() or 4
                 hyb = self.hybrid_cpu or {}
@@ -8534,7 +10149,7 @@ class HandBrakeWorkerApp:
                     hb_bin, job_node, orig_s, w_dest,
                     auto_extract_forced_subs, skip_a, root_item=it,
                     eco_mode=(eff_pm in ("ECO", "HYBRID_ECO", "CUSTOM")), eco_threads=eco_t_cmd,
-                    burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode
+                    burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
                 )
                 # Dekódování na grafice (2.15.0-dev.13): dřív na tomto počítači selhalo (C) → dekóduje procesor, kodér
                 # grafiky zůstává. Chyba HandBrake 1.11 s číslem grafiky (A) se týká jen Linuxu – na Windows je číslo správně.
@@ -8566,12 +10181,12 @@ class HandBrakeWorkerApp:
                     l_pct = -1
                     hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
                     hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
-                    enc_lbl = f"[{wc.T('w_encoding')}] {ui_m_lbl}"
+                    dv_err = None
                     with self.jobs_lock:
                         if job_id in self.active_jobs:
                             self.active_jobs[job_id]["hb_task"] = {}
                     e_t0 = time.time()
-                    cur_prog = [0.0]
+                    cur_prog, last_eta = [0.0], [None]
                     write_dir_to_watch = os.path.dirname(os.path.abspath(w_dest))
 
                     def _on_pause_state_cb(status_txt: str):
@@ -8579,10 +10194,7 @@ class HandBrakeWorkerApp:
                             if job_id in self.active_jobs:
                                 self.active_jobs[job_id]["step_message"] = status_txt
                                 self.active_jobs[job_id]["disk_paused"] = bool(status_txt)
-                        if status_txt:
-                            self.update_job_ui(job_id, f"[{wc.T('w_paused')}] {ui_m_lbl}", cur_prog[0], "PAUSED", status_txt)
-                        else:
-                            self.update_job_ui(job_id, enc_lbl, cur_prog[0], "", wc.T('w_resuming'))
+                        self.update_job_ui(job_id, "encode", cur_prog[0], eta=last_eta[0], elapsed=int(time.time() - e_t0))
                         self.update_pause_encode_btn_ui()
                         self.refresh_tray_and_window_icon()
 
@@ -8595,6 +10207,10 @@ class HandBrakeWorkerApp:
                             break
 
                         hbo.feed(ln)
+                        dv_err = hbo.dv_lost(cmd)
+                        if dv_err:
+                            wc.kill_process_tree(hb_p, wait_s=2.0)          # bez Dolby Vision nepřevádět (2.16.0-dev.28)
+                            break
                         if hbt.feed(ln):
                             # jiný krok HandBrake (2.15.0-dev.17): Manager a okno ukážou který, do logu jeden řádek
                             hb_task = hbt.info()
@@ -8603,7 +10219,6 @@ class HandBrakeWorkerApp:
                                 if job_id in self.active_jobs:
                                     self.active_jobs[job_id]["hb_task"] = hb_task
                             step_lbl = wc.hb_task_label(hb_task)
-                            enc_lbl = f"[{step_lbl or wc.T('w_encoding')}] {ui_m_lbl}"
                             if step_lbl:
                                 self.log(wc.T('w_job_hb_step', job_id, step_lbl))
 
@@ -8624,7 +10239,7 @@ class HandBrakeWorkerApp:
                                     self.active_jobs[job_id]["elapsed_sec"] = int(elap)
                                     self.active_jobs[job_id]["eta_sec"] = wc.parse_hb_eta_to_seconds(hbt.eta)
                             if ct - l_ui > 1.0:
-                                self.update_job_ui(job_id, enc_lbl, hbt.pct, "", hbt.eta, elapsed_sec=int(elap))
+                                self.update_job_ui(job_id, "encode", hbt.pct, eta=wc.parse_hb_eta_to_seconds(hbt.eta), elapsed=int(elap))
                                 l_ui = ct
 
                         if m:
@@ -8651,8 +10266,9 @@ class HandBrakeWorkerApp:
                                     self.active_jobs[job_id]["transferred_bytes"] = 0
                                     self.active_jobs[job_id]["is_net_fallback"] = bool(fb_net)
                                     self.active_jobs[job_id]["net_fallback_reason"] = fb_reason
+                            last_eta[0] = eta_s or None
                             if ct - l_ui > 1.0:
-                                self.update_job_ui(job_id, enc_lbl, prog, f"{f_cur:.1f} fps", eta_r, elapsed_sec=int(elap))
+                                self.update_job_ui(job_id, "encode", prog, fps=f_cur, eta=eta_s or None, elapsed=int(elap))
                                 l_ui = ct
 
                             cur_int_pct = int(prog)
@@ -8679,6 +10295,8 @@ class HandBrakeWorkerApp:
 
                     if _check_cancel(True):
                         raise InterruptedError("Cancelled")
+                    if dv_err:
+                        raise dv_err
 
                     # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned
                     # znovu s dekódováním na procesoru; počítač si to pamatuje (do nového testu grafiky), kodér se neblokuje
@@ -8722,9 +10340,10 @@ class HandBrakeWorkerApp:
                         continue
                     raise wc.HandBrakeFailure("Output video file was not created!")
                 encode_completed_ok = True
+                self.update_job_ui(job_id, "finish", 100.0)
 
                 if not lpcm_tr:
-                    if not use_relay_mode:
+                    if not src_relay:
                         shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
                     wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
                     shared_src_e = None
@@ -8742,7 +10361,10 @@ class HandBrakeWorkerApp:
                 if is_mkv_output and ff_p and fp_p:
                     try:
                         do_cln = auto_clean_empty_subs or auto_extract_forced_subs
-                        m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass)
+                        sub_kinds, f_set = wc.mark_forced_subtitles(w_dest, fp_p, jt.get("mkvpropedit"))
+                        m_list, to_rem, n_ass = wc.analyze_subtitle_tracks_packets(ff_p, fp_p, w_dest, do_clean=do_cln, convert_ass=convert_ass, kinds=sub_kinds)
+                        if f_set - set(to_rem):
+                            self.log(wc.T('w_id_forced_flag', job_id, len(f_set - set(to_rem))))
 
                         if to_rem or n_ass or (lpcm_tr and os.path.exists(orig_s)):
                             self.log(wc.T('w_id_post_processing_ffmpeg', job_id, len(to_rem), *wc.ffmpeg_audio_track_counts(lpcm_tr)))
@@ -8768,7 +10390,7 @@ class HandBrakeWorkerApp:
                                     w_dest = t_mkv
                                     wc.rekey_pending_audio_titles(old_w_dest, w_dest)
                                     use_local_write = False
-                                s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
+                                s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, to_rem, job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, kinds=sub_kinds, burn_in_respected=(burn_in_mode == "respect"))
                                 lpcm_c = wc.ffmpeg_audio_track_counts(lpcm_tr)[0]   # štítek „LPCM 1:1“ jen pro LPCM/PCM, ne jádro DTS
                             else:
                                 try:
@@ -8778,7 +10400,7 @@ class HandBrakeWorkerApp:
                                     pass
                                 s_stat = "ERROR"
                         else:
-                            s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, set(), job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, burn_in_respected=(burn_in_mode == "respect"))
+                            s_rem, s_stat = wc.compute_subtitle_postproc_status(m_list, set(), job_node=job_node, auto_extract_forced_subs=auto_extract_forced_subs, kinds=sub_kinds, burn_in_respected=(burn_in_mode == "respect"))
                     except Exception:
                         s_stat = "ANALYZE_ERR"
 
@@ -8809,6 +10431,19 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_stream_audit_skipped', job_id))
                 else:
                     self.log(wc.T('w_id_output_stream_contract', job_id, audit_detail))
+                # Obraz proti zdroji a slibu HandBrake (2.16.0-dev.29): HDR, barvy, bity, Dolby Vision, HDR10+
+                pic = wc.picture_check(hbo, cmd, w_dest, ffprobe_bin=jt.get("ffprobe"),
+                                       disc_dv=wc.job_disc_dv(it) if (is_disc and not pm_done) else 0)
+                if pic["level"] == "error":
+                    encode_completed_ok = False
+                    err_pic_msg = wc.T('w_picture_failed_output', wc.picture_problem_text(pic))
+                    self.log(f"ID {job_id}: {err_pic_msg}")
+                    raise wc.OutputCheckFailure(err_pic_msg)
+                if pic["level"] == "warn":
+                    job_devs.extend(wc.picture_devs(pic))
+                    self.log(wc.T('w_id_picture_warn', job_id, wc.picture_label(pic["out"]), wc.picture_problem_text(pic)))
+                elif pic["level"] == "ok":
+                    self.log(wc.T('w_id_picture_ok', job_id, wc.picture_label(pic["out"])))
                 break
 
             if encode_completed_ok and self.is_running:
@@ -8822,6 +10457,11 @@ class HandBrakeWorkerApp:
                     m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
                     if m_stats_ok:
                         self.log(wc.T('w_id_mkv_track_statistics', job_id))
+                # Technické údaje o převodu v globálních tazích MKV (2.16.0-dev.3) – chyba převod nezastaví
+                if encoding_tags is not None and wc.output_is_mkv(w_dest):
+                    et_ok, et_msg = wc.write_encoding_tags(w_dest, encoding_tags, cmd, "", ffprobe_bin=jt.get("ffprobe"),
+                                                           mkvpropedit_bin=jt.get("mkvpropedit"), hb_bin=jt.get("hbcli"))
+                    self.log(wc.T('w_id_encoding_tags' if et_ok else 'w_id_encoding_tags_failed', job_id, et_msg))
 
                 v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
                 o_sz = wc.get_file_size(w_dest)
@@ -8830,15 +10470,16 @@ class HandBrakeWorkerApp:
                 # Detekce neefektivní komprese (vyšší bitrate než zdroj)
                 is_ineff = (v_in > 0 and v_in != 2500 and v_out >= v_in)
                 f_dest_rep = None
-                relay_sub = ""
+                relay_sub = "/".join(out_parts)
                 if is_ineff and ineffective_action and ineffective_action != "none":
                     f_fn = d_base
                     if ineffective_action in ("prefix", "both") and ineffective_prefix and not f_fn.startswith(ineffective_prefix):
                         f_fn = f"{ineffective_prefix}{f_fn}"
-                    t_odir = st_p
+                    t_odir = os.path.join(st_p, *out_parts)
                     if ineffective_action in ("subfolder", "both") and ineffective_subfolder:
-                        relay_sub = ineffective_subfolder
-                        t_odir = os.path.join(st_p, ineffective_subfolder)
+                        # složka „ke kontrole“ v kořeni Outputs, uvnitř složka filmu (knihovna ji neuvidí, struktura zůstane)
+                        relay_sub = "/".join([ineffective_subfolder] + out_parts)
+                        t_odir = os.path.join(st_p, ineffective_subfolder, *out_parts)
                         if not use_relay_mode:
                             os.makedirs(t_odir, exist_ok=True)
                     d_base = f_fn
@@ -8862,11 +10503,20 @@ class HandBrakeWorkerApp:
                     "lpcm_tracks_muxed": int(lpcm_c),
                     "premux_applied": bool(pm_done),
                     "premux_status": pm_stat,
-                    "final_dest_path": f_dest_rep
+                    "final_dest_path": f_dest_rep,
+                    "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
+                    "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
                 }
 
                 # Koordinace volného místa na výstupu (Storage Guard) a přesun do Outputs
                 if use_local_write:
+                    if not use_relay_mode:
+                        if orig_d.startswith("\\\\") and not os.path.isdir(st_p):
+                            self.ensure_smb_shares_connected()
+                        self.recheck_shares()
+                        if not self.outputs_direct():    # Outputs mezitím zmizelo: hotový film nečeká, odnese ho Manager
+                            use_relay_mode = True
+                            self.log(wc.T('w_id_outputs_by_manager', job_id))
                     slot_allowed = True
                     hold_reason = ""
                     try:
@@ -8897,7 +10547,7 @@ class HandBrakeWorkerApp:
                         wc.save_held_job_meta(j_tmp, meta_obj)
                         with self.held_lock:
                             self.held_jobs[job_id] = meta_obj
-                        self.update_job_ui(job_id, f"[WAITING DISK] {ui_m_lbl}", 100.0, f"{o_sz/(1024**3):.1f} GB", wc.T('w_waiting_space_outputs'))
+                        self.update_job_ui(job_id, "hold", 100.0, total_b=o_sz)
                         keep_temp_for_disk_hold = True
                         return
 
@@ -8910,7 +10560,7 @@ class HandBrakeWorkerApp:
                     except Exception:
                         pass
 
-                    sav_lbl = f"[{wc.T('w_saving')}] {ui_m_lbl}"
+                    self.update_job_ui(job_id, "save", total_b=o_sz)
                     last_cpy_ui = [0.0, -1, 0.0]
 
                     def _on_cpy_prog(prog, spd, copied_b, elap_s, now_t):
@@ -8924,7 +10574,7 @@ class HandBrakeWorkerApp:
                                 self.active_jobs[job_id]["src_size_bytes"] = o_sz
                                 self.active_jobs[job_id]["elapsed_sec"] = elap_s
                         if now_t - last_cpy_ui[0] > 0.6:
-                            self.update_job_ui(job_id, sav_lbl, prog, f"{spd:.1f} MB/s", f"{copied_b/(1024**3):.1f} / {o_sz/(1024**3):.1f} GB")
+                            self.update_job_ui(job_id, "save", prog, speed=spd, done_b=copied_b, total_b=o_sz, elapsed=elap_s)
                             last_cpy_ui[0] = now_t
                         if int(prog) >= last_cpy_ui[1] + 5 and now_t - last_cpy_ui[2] > 5.0:
                             self.log(wc.T('w_copying_outputs_mb_s', f'{prog:.1f}', f'{spd:.1f}'))
@@ -8936,15 +10586,14 @@ class HandBrakeWorkerApp:
                             self.log(wc.T('w_id_uploading_finished_video', job_id))
                             rel_res = wc.relay_upload_output_to_manager(
                                 self.config["server_url"].rstrip("/"), job_id, self.config["worker_name"],
-                                w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog
+                                w_dest, d_base, relay_sub, _check_cancel, _on_cpy_prog, log_fn=self.log
                             )
                             if rel_res.get("final_dest_path"):
                                 complete_pl["final_dest_path"] = rel_res["final_dest_path"]
                             self.log(wc.T('w_id_http_relay_upload', job_id))
                         else:
-                            if orig_d.startswith("\\\\") and not os.path.isdir(os.path.dirname(orig_d)):
-                                self.ensure_smb_shares_connected()
                             self.log(wc.T('w_id_encoding_finished_moving', job_id))
+                            os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                             wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _check_cancel, _on_cpy_prog)
                             final_d = wc.place_output_file(tmp_orig_d, orig_d, job_id)
                             if final_d != orig_d:
@@ -8976,7 +10625,7 @@ class HandBrakeWorkerApp:
                             wc.save_held_job_meta(j_tmp, meta_obj)
                             with self.held_lock:
                                 self.held_jobs[job_id] = meta_obj
-                            self.update_job_ui(job_id, f"[WAITING DISK] {ui_m_lbl}", 100.0, f"{o_sz/(1024**3):.1f} GB", wc.T('w_waiting_space_outputs'))
+                            self.update_job_ui(job_id, "hold", 100.0, total_b=o_sz)
                             try:
                                 api_request(
                                     "POST", f"{self.config['server_url']}/api/jobs/{job_id}/waiting_disk",
@@ -8993,7 +10642,7 @@ class HandBrakeWorkerApp:
                             return
                         raise
                 else:
-                    if orig_d.startswith("\\\\") and not os.path.isdir(os.path.dirname(orig_d)):
+                    if orig_d.startswith("\\\\") and not os.path.isdir(st_p):
                         self.ensure_smb_shares_connected()
                     os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                     if os.path.abspath(w_dest) != os.path.abspath(orig_d):
@@ -9004,6 +10653,7 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_finished_renamed_clean', job_id))
 
                 # Potvrzení dokončení úlohy Manageru
+                confirmed = False
                 while self.is_running:
                     try:
                         r = api_request(
@@ -9012,16 +10662,29 @@ class HandBrakeWorkerApp:
                             timeout=5
                         )
                         if r.status_code == 200:
+                            confirmed = True
                             break
                         if wc.is_own_manager_refusal(r):
                             self.log(f"ID {job_id}: Manager rejected /complete (HTTP {r.status_code}) - stopping retry.")
+                            confirmed = True
                             break
                         time.sleep(5)
                     except Exception:
                         time.sleep(5)
+                if confirmed:
+                    self.note_job_done(job_id, time.time() - t0)
+                if not confirmed and saved_meta_obj:
+                    # worker končí dřív, než Manager dokončení potvrdil: záznam v Temp zůstane a potvrdí se po startu
+                    keep_temp_for_disk_hold = True
 
         except InterruptedError:
-            self.log(wc.T('w_job_cleanly_cancelled_temp', job_id))
+            if saved_meta_obj and not self.is_running and w_dest and os.path.isfile(w_dest):
+                # worker končí uprostřed ukládání hotového filmu (2.16.0-dev.19): film zůstane v Temp a po dalším startu
+                # se uloží – dřív se smazal a film se převáděl znovu
+                self.log(wc.T('w_finished_kept_for_restart', job_id))
+                keep_temp_for_disk_hold = True
+            else:
+                self.log(wc.T('w_job_cleanly_cancelled_temp', job_id))
         except Exception as e:
             if not self.is_job_cancelled(job_id):
                 # Záchrana hotového videa při chybě uložení (mimo selhání auditu stop)
@@ -9040,7 +10703,7 @@ class HandBrakeWorkerApp:
                             "orig_d": orig_d or os.path.join(self.get_outputs_dir() or j_tmp, os.path.basename(w_dest)),
                             "out_size_bytes": int(o_sz),
                             "use_relay_output": use_relay_mode,
-                            "relay_subfolder": "",
+                            "relay_subfolder": "/".join(out_parts),
                             "complete_payload": {
                                 "version": CURRENT_VERSION,
                                 "src_size_bytes": int(src_sz),
@@ -9062,7 +10725,7 @@ class HandBrakeWorkerApp:
                     wc.save_held_job_meta(j_tmp, meta_obj)
                     with self.held_lock:
                         self.held_jobs[job_id] = meta_obj
-                    self.update_job_ui(job_id, f"[WAITING DISK] {os.path.basename(w_dest)}", 100.0, f"{o_sz/(1024**3):.1f} GB", wc.T('w_waiting_space_outputs'))
+                    self.update_job_ui(job_id, "hold", 100.0, total_b=o_sz)
                     try:
                         api_request(
                             "POST", f"{self.config['server_url']}/api/jobs/{job_id}/waiting_disk",
@@ -9072,10 +10735,17 @@ class HandBrakeWorkerApp:
                     except Exception:
                         pass
                     keep_temp_for_disk_hold = True
+                elif self._ended_by_windows():
+                    # HandBrake ukončily Windows při vypínání (2.16.0-dev.19) – není to chyba úlohy, pokus se nepočítá
+                    self.log(wc.T('w_job_ended_by_windows', job_id))
+                    self.report_leaving("shutdown")
                 else:
-                    self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
+                    if isinstance(e, wc.DolbyVisionLost):
+                        self.log(wc.T('w_id_no_dv_' + e.why, job_id, e.profile))
+                    else:
+                        self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
                     try:
-                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_HB_FAILED", "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": wc.job_error_code(e), "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
                     except Exception:
                         pass
         finally:
@@ -9140,7 +10810,7 @@ def run_selftest() -> int:
                    "win_install_root", "win_cmd_worker_target", "win_ref_is_ours_or_stale", "win_same_dir",
                    "win_path_inside", "win_path_inside_garbled", "decode_console_output", "default_ui_lang",
                    "GpuProbe", "job_hw_encoder_name", "GpuLoadMonitor", "HandBrakeFailure", "OutputCheckFailure",
-                   "job_error_phase", "job_range_from_manager"):
+                   "job_error_phase", "job_range_from_manager", "job_card_info", "encoder_short_label", "report_leaving"):
             if not callable(getattr(wc, fn, None)):
                 problems.append(f"worker_core.{fn} missing")
         for m in ("worker_loop", "heartbeat_loop", "collect_diagnostics", "request_update_now", "_ota_after_start"):
@@ -9151,6 +10821,17 @@ def run_selftest() -> int:
                 problems.append("locales.js empty")
         _r = tk.Tk()
         _r.withdraw()
+        # okno z vlastních prvků: od každého druhu jeden (2.16.0-dev.19)
+        _r.configure(bg=TH.bg)                              # prvky berou barvu od rodiče; výchozí barva Windows není #rrggbb
+        _ui = UiKit(_r)
+        _scr = UiScroll(_r, _ui)
+        _card = UiCard(_scr.body, _ui)
+        _card.pack(fill="x")
+        _var, _txt = tk.BooleanVar(_r, True), tk.StringVar(_r, "a")
+        for _w in (UiButton(_card.body, _ui, "a", icon="cog"), UiSwitch(_card.body, _ui, _var),
+                   UiSegment(_card.body, _ui, [("a", "a"), ("b", "b")], _txt), UiEntry(_card.body, _ui, _txt), _UiBanner(_card.body, _ui)):
+            _w.pack()
+        _scr.pack(fill="both", expand=True)
         _r.update_idletasks()
         _r.destroy()
     except Exception as e:
