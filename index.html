@@ -208,6 +208,12 @@ Core UI Architecture:
     .hb-modal-l { max-width: 64rem; }
     .hb-modal-xl { max-width: 72rem; }
     @media (max-width: 639px) { .hb-modal-ov { padding: 0.5rem; } .hb-modal { padding: 1rem; max-height: 94vh; } }
+    /* 2.17.0-dev.2: zvukové filtry u stopy – počet na tlačítku, řádek filtru (popis vlevo, volba vpravo, vlastní nastavení pod nimi) */
+    .hb-af-n { position: absolute; top: -0.4rem; right: -0.2rem; min-width: 0.95rem; height: 0.95rem; padding: 0 0.2rem; border-radius: 9999px;
+               background: #0284c7; color: #fff; font-size: 0.625rem; font-weight: 700; line-height: 0.95rem; text-align: center; }
+    .hb-af-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+    .hb-af-row > .hb-af-wide { grid-column: 1 / -1; }
+    @media (max-width: 639px) { .hb-af-row { grid-template-columns: minmax(0, 1fr); } .hb-af-row > .hb-af-ctl { justify-content: flex-start; } }
     /* tabulky: jedno záhlaví (11 px, velká písmena), řádky 8 / 12 px, řazení kliknutím, akce vpravo vždy vidět */
     .hb-tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.75rem; }
     .hb-tbl > thead > tr > th { padding: 0.5rem 0.75rem; text-align: left; font-size: 0.6875rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #94a3b8; border-bottom: 1px solid #1e293b; white-space: nowrap; vertical-align: bottom; }
@@ -4971,7 +4977,7 @@ Core UI Architecture:
         <!-- filtry -->
         <div class="hb-well py-1.5 space-y-0.5" data-me-sec="filters">
           <div class="hb-me-sec">{{ t('me_sec_filters') }}</div>
-          <div v-for="fk in ['deint', 'denoise', 'sharpen']" :key="'mef' + fk" class="hb-me-row" :class="meTouched(fk) ? 'is-set' : ''" :data-me-row="fk">
+          <div v-for="fk in ['deint', 'denoise', 'deband', 'sharpen'].filter(x => x !== 'deband' || edHas112('deband') || meFilterOpts('deband').length > 1)" :key="'mef' + fk" class="hb-me-row" :class="meTouched(fk) ? 'is-set' : ''" :data-me-row="fk">
             <div class="hb-me-lbl">{{ t('me_f_' + fk) }}</div>
             <div class="flex flex-wrap items-center gap-2 min-w-0">
               <select :name="'me_' + fk" :aria-label="t('me_f_' + fk)" :value="meVal(fk)" @change="meSetVal(fk, $event.target.value)" class="hb-field font-bold" :class="meMixed(fk) ? 'text-amber-200' : ''">
@@ -6278,6 +6284,53 @@ Core UI Architecture:
 
   <!-- MODAL: PROCHÁZET SLOŽKY (PRO VÝBĚR CESTY) -->
   <!-- NOVÉ ÚLOHY (2.16, BETA): výběr zdrojů v Inputs – soubory i složky, složka disku je jeden zdroj -->
+  <!-- ZVUKOVÉ FILTRY STOPY (2.17.0-dev.2): HandBrake 1.12, jen převáděná stopa; pořadí jako v HandBrake (tak se i použijí) -->
+  <div v-if="ed.open && edAfTrack()" v-cloak role="dialog" aria-modal="true" @click.self="ed.af = -1" class="hb-modal-ov z-[60]" data-ed-af>
+    <div class="hb-card hb-modal hb-modal-m space-y-3 text-xs">
+      <div class="hb-modal-head flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="ico-box text-sky-400" v-html="ico('sliders', 'w-5 h-5')"></span>
+            <h3 class="text-base font-bold text-white">{{ t('ed_af_title', edAudioNo(ed.af)) }}</h3>
+            <span class="hb-chip hb-chip-slate">HandBrake 1.12</span>
+          </div>
+          <div class="text-[11px] text-slate-400 mt-1 truncate" data-ed-af-track>{{ (edSumAudio.find(x => x.k === 'a' + ed.af) || {}).text }}</div>
+        </div>
+        <button type="button" @click="ed.af = -1" :aria-label="t('aria_close_modal')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-s hb-btn-ico shrink-0"><span class="ico-box" v-html="ico('x', 'w-4 h-4')"></span></button>
+      </div>
+      <div class="text-[11px] text-slate-400 leading-snug">{{ t('ed_af_intro') }}</div>
+      <div class="space-y-1.5">
+        <div v-for="f in edAfAll()" :key="'af' + f.key" class="hb-well px-3 py-2 hb-af-row gap-x-3 gap-y-1.5" :class="edAfGet(edAfTrack(), f.key) ? '!border-sky-700/80' : ''" :data-ed-af="f.key">
+          <div class="min-w-0">
+            <div class="font-bold" :class="edAfGet(edAfTrack(), f.key) ? 'text-sky-200' : 'text-slate-200'">{{ t('ed_af_n_' + f.key) }}</div>
+            <div class="text-[11px] text-slate-500 leading-snug">{{ t('ed_af_d_' + f.key) }}</div>
+          </div>
+          <div class="hb-af-ctl flex items-center gap-1.5 flex-wrap justify-end">
+            <select :name="'ed_af_' + f.key" :aria-label="t('ed_af_n_' + f.key)" :value="(edAfGet(edAfTrack(), f.key) || {}).Preset || 'off'" @change="edAfSet(f.key, $event.target.value)" class="hb-field">
+              <option value="off">{{ t('ed_off') }}</option>
+              <option value="default">{{ t('ed_default') }}</option>
+              <option v-for="p in f.presets" :key="'afp' + f.key + p" :value="p">{{ edAfPresetName(p) }}</option>
+              <option v-if="f.custom || (edAfGet(edAfTrack(), f.key) || {}).Preset === 'custom'" value="custom">{{ t('ed_custom') }}</option>
+            </select>
+            <select v-if="f.tunes.length && edAfGet(edAfTrack(), f.key) && edAfGet(edAfTrack(), f.key).Preset !== 'custom'" :name="'ed_af_tune_' + f.key" :aria-label="t('ed_flt_tune')"
+                    :value="edAfGet(edAfTrack(), f.key).Tune || 'none'" @change="edAfSetField(f.key, 'Tune', $event.target.value)" class="hb-field">
+              <option v-for="tn in f.tunes" :key="'aft' + f.key + tn" :value="tn">{{ t('ed_af_t_' + tn) }}</option>
+            </select>
+          </div>
+          <input v-if="(edAfGet(edAfTrack(), f.key) || {}).Preset === 'custom'" type="text" :name="'ed_af_custom_' + f.key" :aria-label="t('ed_custom')" :placeholder="f.default"
+                 :value="edAfGet(edAfTrack(), f.key).Custom" @change="edAfSetField(f.key, 'Custom', $event.target.value)" class="hb-field font-mono hb-af-wide w-full">
+          <div v-if="!f.custom && (edAfGet(edAfTrack(), f.key) || {}).Preset === 'custom'" class="hb-af-wide text-amber-300 text-[11px]" data-ed-af-nocustom>{{ t('ed_af_acomp_custom') }}</div>
+        </div>
+      </div>
+      <div class="hb-modal-foot flex items-center justify-between gap-2 border-t border-slate-800 pt-3">
+        <button type="button" @click="edAfClear()" :disabled="!edAfOf(edAfTrack()).length" class="hb-btn hb-btn-sec hb-btn-s" data-ed-af-clear>
+          <span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span><span>{{ t('ed_af_clear') }}</span>
+        </button>
+        <button type="button" @click="ed.af = -1" class="hb-btn hb-btn-pri hb-btn-s" data-ed-af-done><span>{{ t('ed_af_done') }}</span></button>
+      </div>
+    </div>
+  </div>
+
   <!-- EDITOR ÚLOHY (2.16.0-dev.3): nová úloha ze zdroje (Nové úlohy) i čekající úloha ve frontě. Záložky a pojmy jako
        HandBrake GUI; každou změnu přepočítá Manager (rozměry, stopy, kodéry) a ukáže výsledný příkaz HandBrakeCLI. -->
   <div v-if="ed.open" v-cloak role="dialog" aria-modal="true" class="hb-modal-ov p-2 sm:p-4" data-ed>
@@ -6877,14 +6930,26 @@ Core UI Architecture:
                   <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_denoise') }}</label>
                   <select name="ed_denoise" :aria-label="t('ed_flt_denoise')" :value="ed.task.Denoise" @change="edSetDenoise($event.target.value)" class="hb-field">
                     <option :value="0">{{ t('ed_off') }}</option><option :value="2">NLMeans</option><option :value="1">HQDN3D</option>
+                    <!-- 2.17.0-dev.2: BM3D z HandBrake 1.12 – se starším HandBrakeCLI Manageru šedé s vysvětlením -->
+                    <option :value="3" :disabled="!edHas112('bm3d') && Number(ed.task.Denoise) !== 3">{{ edHas112('bm3d') ? 'BM3D' : t('ed_flt_hb112_only', 'BM3D') }}</option>
                   </select>
                   <select v-if="Number(ed.task.Denoise)" name="ed_denoise_preset" :aria-label="t('ed_flt_preset')" :value="edFilterKey(ed.task.DenoisePreset, 'ShortName')" @change="edSetFilterObj('DenoisePreset', $event.target.value, 'ShortName')" class="hb-field">
-                    <option v-for="f in edFilterList(Number(ed.task.Denoise) === 2 ? 'nlmeans' : 'hqdn3d')" :key="'dn' + f.key" :value="f.key">{{ f.name }}</option>
+                    <option v-for="f in edFilterList({ 2: 'nlmeans', 3: 'bm3d' }[Number(ed.task.Denoise)] || 'hqdn3d')" :key="'dn' + f.key" :value="f.key">{{ f.name }}</option>
                   </select>
                   <select v-if="Number(ed.task.Denoise) === 2" name="ed_denoise_tune" :aria-label="t('ed_flt_tune')" :value="edFilterKey(ed.task.DenoiseTune, 'ShortName')" @change="edSetFilterObj('DenoiseTune', $event.target.value, 'ShortName')" class="hb-field">
                     <option v-for="f in edFilterList('nlmeans_tune')" :key="'dt' + f.key" :value="f.key">{{ f.name }}</option>
                   </select>
                   <input v-if="Number(ed.task.Denoise) && edFilterKey(ed.task.DenoisePreset, 'ShortName') === 'custom'" type="text" name="ed_denoise_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomDenoise" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                </div>
+                <!-- 2.17.0-dev.2: Deband (odstranění pruhů v přechodech barev) z HandBrake 1.12 -->
+                <div class="flex flex-wrap items-center gap-2" data-ed-deband>
+                  <label class="text-slate-400 font-bold w-36" :title="t('ed_flt_deband_tip')">{{ t('ed_flt_deband') }}</label>
+                  <select name="ed_deband" :aria-label="t('ed_flt_deband')" :value="edFilterKey(ed.task.DebandPreset) || 'off'" @change="edSetFilterObj('DebandPreset', $event.target.value)" :disabled="!edHas112('deband') && (edFilterKey(ed.task.DebandPreset) || 'off') === 'off'" class="hb-field">
+                    <option v-if="!edHas112('deband')" value="off">{{ t('ed_off') }}</option>
+                    <option v-for="f in edFilterList('deband')" :key="'dbd' + f.key" :value="f.key">{{ f.key === 'off' ? t('ed_off') : f.name }}</option>
+                  </select>
+                  <input v-if="edFilterKey(ed.task.DebandPreset) === 'custom'" type="text" name="ed_deband_custom" :aria-label="t('ed_custom')" v-model="ed.task.CustomDeband" @change="edChanged('')" class="hb-field font-mono flex-1 min-w-[8rem]">
+                  <span v-if="!edHas112('deband')" class="text-[11px] text-slate-500" data-ed-deband-old>{{ t('ed_flt_hb112_mgr', (edOpts || {}).hb_version || '?') }}</span>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">
                   <label class="text-slate-400 font-bold w-36">{{ t('ed_flt_chroma') }}</label>
@@ -7123,7 +7188,7 @@ Core UI Architecture:
                       <template v-else>
                         <td>
                           <select :name="'ed_amix' + i" :aria-label="t('ed_aud_mixdown')" v-model="a.MixDown" @change="edChanged('')" class="hb-field">
-                            <option v-for="mx in (edOpts ? edOpts.mixdowns : [])" :key="'mx' + mx.key" :value="mx.key">{{ mx.name }}</option>
+                            <option v-for="mx in edMixdowns(a)" :key="'mx' + mx.key" :value="mx.key">{{ mx.name }}</option>
                           </select>
                         </td>
                         <td>
@@ -7142,6 +7207,12 @@ Core UI Architecture:
                       </template>
                       <td class="hb-aud-name"><input type="text" :name="'ed_aname' + i" :aria-label="t('ed_aud_name')" :title="a.TrackName || ''" v-model="a.TrackName" @change="edChanged('')" class="hb-field w-full"></td>
                       <td class="hb-col-act">
+                        <!-- 2.17.0-dev.2: zvukové filtry HandBrake 1.12 (jen převáděná stopa) -->
+                        <button type="button" @click="edAfOpen(i)" :disabled="edAudioIsPass(a) || (!edAfAll().length && !edAfOf(a).length)" :title="edAfTip(a)" :aria-label="edAfTip(a)"
+                                class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico relative mr-1" :class="edAfOf(a).length && !edAudioIsPass(a) ? '!text-sky-300' : ''" data-ed-af-btn>
+                          <span class="ico-box" v-html="ico('sliders', 'w-3.5 h-3.5')"></span>
+                          <span v-if="edAfOf(a).length && !edAudioIsPass(a)" class="hb-af-n" data-ed-af-n>{{ edAfOf(a).length }}</span>
+                        </button>
                         <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, -1)" :disabled="!edAudioCanMove(i, -1)" :aria-label="t('ed_move_up')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span></button>
                         <button type="button" @click="edTrackMove(ed.task.AudioTracks, i, 1)" :disabled="!edAudioCanMove(i, 1)" :aria-label="t('ed_move_down')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico"><span class="ico-box" v-html="ico('chevron-down', 'w-3.5 h-3.5')"></span></button>
                         <button type="button" @click="edTrackRemove(ed.task.AudioTracks, i)" :aria-label="t('ed_remove')" class="hb-btn hb-btn-xs hb-btn-ghost hb-btn-ico !text-rose-300"><span class="ico-box" v-html="ico('trash', 'w-3.5 h-3.5')"></span></button>
@@ -7314,7 +7385,7 @@ Core UI Architecture:
             <button type="button" @click="edUseNameNext()" class="hb-btn hb-btn-sec hb-btn-xs" data-ed-name-next>{{ t('ed_queued_use_name', edNameNext()) }}</button>
           </div>
           <div v-for="c in edChecksErr" :key="'ce' + c.code" class="text-rose-300 font-bold"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('x', 'w-3.5 h-3.5')"></span>{{ edCheckText(c) }}</div>
-          <div v-for="c in edChecksOther" :key="'cw' + c.code" :class="c.level === 'warn' ? 'text-amber-300' : 'text-slate-400'"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico(c.level === 'warn' ? 'alert' : 'info', 'w-3.5 h-3.5')"></span>{{ edCheckText(c) }}</div>
+          <div v-for="c in edChecksOther" :key="'cw' + c.code" :class="c.level === 'warn' || (c.code === 'hb112' && !(c.workers || []).length) ? 'text-amber-300' : (c.code === 'hb112' ? 'text-sky-300' : 'text-slate-400')" :data-ed-chk="c.code"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico(c.level === 'warn' || (c.code === 'hb112' && !(c.workers || []).length) ? 'alert' : 'info', 'w-3.5 h-3.5')"></span>{{ edCheckText(c) }}</div>
           <div class="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center sm:justify-end sm:gap-2 pt-1">
             <span v-if="ed.mode === 'draft'" class="hidden sm:inline text-[11px] text-slate-500 mr-auto">{{ t('ed_draft_saved_tip') }}</span>
             <!-- 2.16.0-dev.15 (R7): titul disku (verze filmu, bonus, díl) – Odebrat ho odškrtne trvale; Vrátit výchozí zvlášť -->

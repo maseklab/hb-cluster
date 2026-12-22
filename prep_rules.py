@@ -1052,7 +1052,8 @@ JOB_OPT_ADDONS = ("lpcm", "dts", "forced", "clean")
 _OPT_RES = {
     "enc_preset": re.compile(r"^[A-Za-z0-9_.-]{1,24}$"),
     "deint": re.compile(r"^(off|(bwdif|yadif|decomb):[a-z0-9_]{1,24})$"),
-    "denoise": re.compile(r"^(off|nlmeans:[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?|hqdn3d:[a-z0-9_]{1,24})$"),
+    "denoise": re.compile(r"^(off|nlmeans:[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?|(hqdn3d|bm3d):[a-z0-9_]{1,24})$"),   # bm3d 2.17.0-dev.2
+    "deband": re.compile(r"^(off|default|custom)$"),                          # Deband (HandBrake 1.12, 2.17.0-dev.2)
     "sharpen": re.compile(r"^(off|(unsharp|lapsharp):[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?)$"),
 }
 PRESET_KEY_RE = re.compile(r"^(hbc|hb|user):.{1,190}$")

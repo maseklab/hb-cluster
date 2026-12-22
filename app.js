@@ -342,6 +342,7 @@ const HB_APP = createApp({
             lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, timer: null,
             save: { open: false, name: '', desc: '', replace: false, busy: false },
             queued: [],
+            af: -1,                    // 2.17.0-dev.2: okno zvukových filtrů stopy (index v AudioTracks, -1 = zavřené)
             fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'result', zoom: 'fit', big: null, bigBusy: false, hold: false } },
       edOpts: null,                  // nabídky editoru z HandBrakeCLI Manageru (/api/v2/editor/options)
       edEnc: {},                     // kodér → předvolby, ladění, profily, levely
@@ -1214,6 +1215,7 @@ const HB_APP = createApp({
           dst = this.edLpcmMode(a) === 'keep' ? this.t('prep_audio_lpcm_keep') : (r || dst);
         }
         if (this.edTrackRole(a) === 'ac3') dst += ' · ' + this.t('prep_audio_fb');
+        if (this.edAfOf(a).length && !this.edAudioIsPass(a)) dst += ' · ' + this.t('ed_af_sum', this.edAfOf(a).length);
         // „+ jádro uvnitř“ jako v Přípravě a v detailu úlohy (2.16.0-dev.31, dřív „+ Core“)
         out.push({ k: 'a' + i, n: this.edAudioNo(i), text: src + (merged ? ' ' + this.t('prep_audio_core_merged') : '') + ' → ' + dst, merged });
       });
@@ -1225,7 +1227,8 @@ const HB_APP = createApp({
       const k = (o) => this.edFilterKey(o);
       if (Number(t.Detelecine)) on.push(this.t('ed_flt_detelecine'));
       if (Number(t.DeinterlaceFilter)) on.push(this.t('ed_flt_deint') + ' (' + ['', 'Yadif', 'Decomb', 'Bwdif'][Number(t.DeinterlaceFilter)] + ')');
-      if (Number(t.Denoise)) on.push(this.t('ed_flt_denoise') + ' (' + (Number(t.Denoise) === 2 ? 'NLMeans' : 'HQDN3D') + ')');
+      if (Number(t.Denoise)) on.push(this.t('ed_flt_denoise') + ' (' + ({ 1: 'HQDN3D', 2: 'NLMeans', 3: 'BM3D' }[Number(t.Denoise)] || 'HQDN3D') + ')');
+      if (k(t.DebandPreset) && k(t.DebandPreset) !== 'off') on.push(this.t('ed_flt_deband'));
       if (k(t.ChromaSmooth) && k(t.ChromaSmooth) !== 'off') on.push(this.t('ed_flt_chroma'));
       if (Number(t.Sharpen)) on.push(this.t('ed_flt_sharpen'));
       if (k(t.DeblockPreset) && k(t.DeblockPreset) !== 'off') on.push(this.t('ed_flt_deblock'));
@@ -3130,6 +3133,7 @@ const HB_APP = createApp({
       if (ev.key === 'Escape') {
         if (this.ed?.save?.open) { ev.preventDefault(); this.ed.save.open = false; return; }
         if (this.ed?.closeAsk) { ev.preventDefault(); this.ed.closeAsk = false; return; }   // dotaz při zavření → Zpět
+        if (this.ed?.open && this.ed.af >= 0) { ev.preventDefault(); this.ed.af = -1; return; }   // zvukové filtry stopy (2.17.0-dev.2)
         if (this.ed?.open) { ev.preventDefault(); this.edClose(); return; }
         // okna z 2.16.0-dev.17 (Upravit vybrané, Převést znovu, okno presetu) – Esc dřív nezavíral
         if (this.me?.open) { ev.preventDefault(); this.meClose(); return; }
@@ -6532,7 +6536,7 @@ const HB_APP = createApp({
       if (['deint', 'denoise', 'sharpen'].includes(k)) {
         if (s === 'off') return this.t('ed_off');
         const [fl, pr, tu] = s.split(':');
-        const name = { bwdif: 'Bwdif', yadif: 'Yadif', decomb: 'Decomb', nlmeans: 'NLMeans', hqdn3d: 'HQDN3D', unsharp: 'Unsharp', lapsharp: 'LapSharp' }[fl] || fl;
+        const name = { bwdif: 'Bwdif', yadif: 'Yadif', decomb: 'Decomb', nlmeans: 'NLMeans', hqdn3d: 'HQDN3D', bm3d: 'BM3D', unsharp: 'Unsharp', lapsharp: 'LapSharp' }[fl] || fl;
         // předvolby jako v editoru: odstranění prokládání podle Nastavení (Výchozí, Bob…), ostatní z HandBrakeCLI
         const pl = k === 'deint' ? ((this.deintPresetOpts(fl).find(o => o.k === pr) || {}).label || pr)
           : ((this.edFilterList(fl).find(o => o.key === pr) || {}).name || pr);
@@ -6540,6 +6544,7 @@ const HB_APP = createApp({
         return name + (pl ? ' · ' + pl : '') + (tl ? ' · ' + tl : '');
       }
       if (k === 'crop') return this.t('me_crop_' + s);
+      if (k === 'deband') return this.t({ off: 'ed_off', default: 'ed_default', custom: 'ed_custom' }[s] || 'ed_off');
       return s;
     },
     meAddonVal(k) { const sv = this.me.set['ad_' + k]; return sv !== undefined ? sv : ((this.me.addons[k] || {}).mixed ? '' : 'keep'); },
@@ -6594,7 +6599,7 @@ const HB_APP = createApp({
       if (o.preset) { const p = (this.presets.items || []).find(x => x.key === o.preset); out.push(p ? p.name : o.preset); }
       if (o.quality != null && o.quality !== '') out.push('RF ' + this.prepRfFmt(o.quality));
       if (o.enc_preset) out.push(o.enc_preset);
-      for (const k of ['deint', 'denoise', 'sharpen']) if (o[k]) out.push(o[k] === 'off' ? this.t('me_f_' + k) + ': ' + this.t('ed_off') : this.meValLabel(k, o[k]));
+      for (const k of ['deint', 'denoise', 'deband', 'sharpen']) if (o[k]) out.push(o[k] === 'off' || k === 'deband' ? this.t('me_f_' + k) + ': ' + this.meValLabel(k, o[k]) : this.meValLabel(k, o[k]));
       if (o.crop) out.push(this.t('me_f_crop') + ': ' + this.meValLabel('crop', o.crop));
       if (o.maxres !== undefined) out.push(this.meValLabel('maxres', o.maxres));
       if (o.rules) out.push(o.rules === 'hb' ? this.t('me_rules_hb') : this.t('me_f_rules'));
@@ -6631,7 +6636,9 @@ const HB_APP = createApp({
       // nabídky polí Upravit vybrané (filtry jako v editoru úlohy; současné hodnoty, které v nabídce nejsou, se přidají)
       let out = [];
       if (k === 'deint') out = ['off', ...['bwdif', 'yadif', 'decomb'].flatMap(f => this.deintPresetOpts(f).map(o => f + ':' + o.k))];
-      else if (k === 'denoise') out = ['off', ...['ultralight', 'light', 'medium', 'strong'].map(x => 'nlmeans:' + x + ':none'), ...['ultralight', 'light', 'medium', 'strong'].map(x => 'hqdn3d:' + x)];
+      else if (k === 'denoise') out = ['off', ...['ultralight', 'light', 'medium', 'strong'].map(x => 'nlmeans:' + x + ':none'), ...['ultralight', 'light', 'medium', 'strong'].map(x => 'hqdn3d:' + x),
+                                       ...this.edFilterList('bm3d').filter(f => f.key !== 'custom').map(f => 'bm3d:' + f.key)];      // BM3D (HandBrake 1.12, 2.17.0-dev.2)
+      else if (k === 'deband') out = ['off', ...(this.edHas112('deband') ? ['default'] : [])];
       else if (k === 'sharpen') out = ['off', ...['ultralight', 'light', 'medium', 'strong', 'stronger'].map(x => 'unsharp:' + x), ...['ultralight', 'light', 'medium', 'strong', 'stronger'].map(x => 'lapsharp:' + x)];
       else if (k === 'crop') out = ['auto', 'loose', 'none'];
       else if (k === 'maxres') out = ['', '2160', '1440', '1080', '720', '576', '480'];
@@ -7103,7 +7110,7 @@ const HB_APP = createApp({
       clearInterval(this._edKeepTimer);
       Object.assign(this.ed, { sess: (this.ed.sess || 0) + 1, open: true, mode, id, token: '', loading: true, busy: false, error: '', m: null, task: null,
         outName: '', presetKey: '', dtsMode: '', dtsWas: {}, addonsSet: {}, rebuiltItem: null, tab: 'summary', seq: 0, changed: '', confirm: '',
-        checks: [], lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, queued: [],
+        checks: [], lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, queued: [], af: -1,
         // 2.16.0-dev.17 (N2): další varianta po Do fronty – needFork = první změna založí novou rozpracovanou úlohu,
         // forkOf = id varianty, která ještě není ve frontě; název podle rozdílu proti první odeslané úloze (qTask)
         needFork: false, forkOf: 0, qTask: null, qBase: '', nameManual: false, closeAsk: false, closeNoAsk: false,
@@ -7842,6 +7849,10 @@ const HB_APP = createApp({
       if (!c) return '';
       if (c.code === 'name_in_queue') return this.t('ed_chk_name_in_queue', c.job_id || '?');
       if (c.code === 'hb_version') return this.t('ed_chk_hb_version', c.scan || '?', c.cluster || '?');
+      if (c.code === 'hb112') {
+        const w = c.workers || [];
+        return w.length ? this.t('ed_chk_hb112', this.hbNeedText(c.need), w.join(', ')) : this.t('ed_chk_hb112_none', this.hbNeedText(c.need));
+      }
       const k = 'ed_chk_' + c.code;
       const s = this.t(k);
       return s === k ? c.code : s;
@@ -7918,7 +7929,7 @@ const HB_APP = createApp({
     edSetDenoise(v) {
       const t = this.ed.task;
       t.Denoise = Number(v);
-      t.DenoisePreset = { DisplayName: 'Medium', ShortName: 'medium' };
+      t.DenoisePreset = t.Denoise === 3 ? { DisplayName: 'Default', ShortName: 'default' } : { DisplayName: 'Medium', ShortName: 'medium' };
       t.DenoiseTune = { DisplayName: 'None', ShortName: 'none' };
       this.edChanged('');
     },
@@ -7992,6 +8003,86 @@ const HB_APP = createApp({
       });
     },
     edAudioIsPass(tr) { return Boolean(tr && tr.Encoder && tr.Encoder.IsPassthru); },
+    // --- 2.17.0-dev.2: mixdowny jako v HandBrake GUI – jen ty, které kodér umí a které jde ze zdrojové stopy vyrobit
+    // (libhb hb_mixdown_has_codec_support + hb_mixdown_has_remix_support); zvolený zůstane v nabídce vždy
+    edMixdowns(a) {
+      const all = (this.edOpts && this.edOpts.mixdowns) || [];
+      const enc = ((a && a.Encoder) || {}).ShortName || '';
+      const ok = ((this.edOpts && this.edOpts.mix_enc) || {})[enc];
+      const lay = this.edLayoutMask(this.edAudioSrcTrack(a));
+      return all.filter(m => m.key === a.MixDown || m.key === 'none' || ((!ok || ok.includes(m.key)) && this.edRemixOk(m.key, lay)));
+    },
+    edLayoutMask(s) {
+      // rozložení kanálů zdroje jako maska FFmpeg (worker_core.hb_source_layout_mask); 0 = neznámé
+      const M = { mono: 0x4, stereo: 0x3, '2.1': 0xB, '3.0': 0x7, '3.0(back)': 0x103, '4.0': 0x107, quad: 0x33, 'quad(side)': 0x603, '3.1': 0xF,
+                  '5.0': 0x37, '5.0(side)': 0x607, '4.1': 0x10F, '5.1': 0x3F, '5.1(side)': 0x60F, '6.0': 0x707, '6.0(front)': 0x6C3, hexagonal: 0x137,
+                  '6.1': 0x70F, '6.1(back)': 0x13F, '6.1(front)': 0x6CB, '7.0': 0x637, '7.0(front)': 0x6C7, '7.1': 0x63F, '7.1(wide)': 0xFF,
+                  '7.1(wide-side)': 0x6CF, octagonal: 0x737, downmix: 0x60000000 };
+      const B = { FL: 0x1, FR: 0x2, FC: 0x4, LFE: 0x8, BL: 0x10, BR: 0x20, FLC: 0x40, FRC: 0x80, BC: 0x100, SL: 0x200, SR: 0x400 };
+      const v = String((s || {}).ChannelLayout || '').trim().toLowerCase();
+      if (M[v]) return M[v];
+      const m = String((s || {}).ChannelLayout || '').match(/\(([A-Z]+(?:\+[A-Z]+)+)\)/);
+      if (m && m[1].split('+').every(x => B[x])) return m[1].split('+').reduce((a, x) => a | B[x], 0);
+      const d = String((s || {}).Description || '').match(/\b(\d\.\d) ch\b/);
+      const D = { '1.0': 'mono', '2.0': 'stereo' };
+      return d ? (M[D[d[1]] || d[1]] || 0) : 0;
+    },
+    edRemixOk(mix, lay) {
+      if (!lay) return true;
+      const has = (m) => (lay & m) === m;
+      if (mix === '7point1_sdds' || mix === '5_2_lfe') return has(0x40) && has(0x80) && has(0x3);
+      if (mix === '7point1') return has(0x637);
+      if (mix === '6point1') return has(0x637) || has(0x707) || has(0x137);
+      if (mix === '5point1') return has(0x103) || has(0x603) || has(0x33) || has(0x7);
+      if (mix === '4point0') return has(0x107);
+      if (mix === 'quad') return has(0x603) || has(0x33);
+      if (mix === '3point0') return has(0x7);
+      if (mix === 'dpl1' || mix === 'dpl2') return has(0x103) || has(0x603) || has(0x33) || (mix === 'dpl1' && lay === 0x60000000);
+      if (mix === 'stereo') return lay.toString(2).split('1').length - 1 > 1;
+      if (mix === 'left_only' || mix === 'right_only') return lay === 0x3;
+      return true;
+    },
+    // --- 2.17.0-dev.2: zvukové filtry HandBrake 1.12 u převáděné stopy ([{Name, Preset, Tune, Custom}] jako v úloze)
+    edAfAll() { return (this.edOpts && this.edOpts.afilters) || []; },
+    edAfOf(a) { return Array.isArray(a && a.AudioFilters) ? a.AudioFilters : []; },
+    edAfGet(a, name) { return this.edAfOf(a).find(f => f.Name === name) || null; },
+    edAfTrack() { const i = this.ed.af; return (i >= 0 && this.ed.task) ? (this.ed.task.AudioTracks || [])[i] || null : null; },
+    edAfTip(a) {
+      const on = this.edAfOf(a);
+      if (this.edAudioIsPass(a)) return this.t('ed_af_pass');
+      if (!this.edAfAll().length && !on.length) return this.t('ed_af_hb_old', (this.edOpts || {}).hb_version || '?');
+      return on.length ? this.t('ed_af_btn_n', on.map(f => this.t('ed_af_n_' + f.Name)).join(', ')) : this.t('ed_af_btn');
+    },
+    edAfOpen(i) { this.ed.af = i; },
+    edAfSet(name, preset) {
+      const a = this.edAfTrack();
+      if (!a) return;
+      const def = this.edAfAll().find(f => f.key === name) || {};
+      const list = this.edAfOf(a).filter(f => f.Name !== name);
+      if (preset && preset !== 'off') {
+        const old = this.edAfGet(a, name) || {};
+        list.push({ Name: name, Preset: preset, Tune: name === 'acompressor' ? (old.Tune || '') : '',
+                    Custom: preset === 'custom' ? (old.Custom || def.default || '') : '' });
+      }
+      // pořadí jako v HandBrake (tak se filtry i použijí)
+      const order = this.edAfAll().map(f => f.key);
+      list.sort((x, y) => order.indexOf(x.Name) - order.indexOf(y.Name));
+      if (list.length) a.AudioFilters = list; else delete a.AudioFilters;
+      this.edChanged('');
+    },
+    edAfSetField(name, field, v) {
+      const f = this.edAfGet(this.edAfTrack(), name);
+      if (!f) return;
+      f[field] = field === 'Tune' && v === 'none' ? '' : String(v || '').trim();
+      if (field === 'Custom' && !f.Custom) { this.edAfSet(name, 'off'); return; }
+      this.edChanged('');
+    },
+    edAfClear() {
+      const a = this.edAfTrack();
+      if (a && a.AudioFilters) { delete a.AudioFilters; this.edChanged(''); }
+    },
+    edAfPresetName(p) { const k = 'ed_af_p_' + p; const s = this.t(k); return s === k ? p.charAt(0).toUpperCase() + p.slice(1) : s; },
+    edHas112(kind) { return this.edFilterList(kind).length > 0; },
     // --- 2.16.0-dev.14 (R14): doplňky HB Clusteru – úloha → preset → Nastavení, u každé stopy a kroku značka původu
     origBadge(o) {
       const k = o === 'preset' ? 'preset' : (o === 'manual' ? 'manual' : 'settings');
@@ -8194,6 +8285,7 @@ const HB_APP = createApp({
       tr.Encoder = { ShortName: id, IsPassthru: id.startsWith('copy') };
       tr.Bitrate = 0;
       tr.MixDown = '';
+      if (tr.Encoder.IsPassthru) delete tr.AudioFilters;
       this.edChanged('');
     },
     // Jiná stopa zdroje (2.16.0-dev.27): kopírovaná se kopíruje dál, převáděná dostane mix a datový tok podle nového zdroje,
@@ -10789,6 +10881,18 @@ const HB_APP = createApp({
       if (!frozen && j.status !== 'WAITING_DISK') return null;
       return { head: frozen ? this.t('frozen_lbl') : this.statusLabel(j.status, j), rows: [], note: j.disk_hold_reason || this.t(frozen ? 'frozen_default_msg' : 'waiting_disk_default_msg') };
     },
+    // Co z úlohy umí jen HandBrake 1.12 (hb_compat.job_needs_hb112) srozumitelně: „BM3D, zvukové filtry, mixdown Quadrophonic“
+    hbNeedText(need) {
+      const mx = Object.fromEntries(((this.edOpts || {}).mixdowns || []).map(m => [m.key, m.name]));
+      const one = (x) => {
+        if (x === 'bm3d') return 'BM3D';
+        if (x === 'deband') return 'Deband';
+        if (x === 'audio_filters') return this.t('ed_audio_filters');
+        if (String(x).startsWith('mixdown:')) return 'mixdown ' + ({ '3point0': '3.0', '4point0': '4.0', quad: 'Quadrophonic' }[x.slice(8)] || mx[x.slice(8)] || x.slice(8));
+        return String(x).replace('encoder:', '');
+      };
+      return (need || []).filter(Boolean).map(one).join(', ');
+    },
     translateError(j) {
       if (j.error_code === 'ERR_WORKER_LEFT') {
         const [why, ...rest] = String(j.error_detail || '').split('|');
@@ -10801,9 +10905,7 @@ const HB_APP = createApp({
       }
       if (j.error_code === 'ERR_HB_OLD') {
         const [need, ver, w] = String(j.error_detail || '').split('|');
-        const nm = { bm3d: 'BM3D', deband: 'Deband' };
-        const what = String(need || '').split(',').filter(Boolean).map(x => nm[x] || (x === 'audio_filters' ? this.t('ed_audio_filters') : x.replace('mixdown:', 'mixdown ').replace('encoder:', ''))).join(', ');
-        return this.t('err_hb_old', w || 'worker', ver || '?', what || '?');
+        return this.t('err_hb_old', w || 'worker', ver || '?', this.hbNeedText(String(need || '').split(',')) || '?');
       }
       if (j.error_code === 'ERR_PAUSED_GONE') return this.t('err_paused_gone', j.error_detail || 'worker');
       if (j.error_code === 'ERR_SOURCE_MISSING') return this.t('err_source_missing');

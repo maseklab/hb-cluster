@@ -4,6 +4,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 ## [2.17.0] - Unreleased
 ### Added
 - **HandBrake 1.12:** queues and presets from HandBrake 1.12 keep all their new options – the BM3D and Deband filters, audio filters per track (loudness normalization, dialogue enhance, compressor and others), 3.0, 4.0 and quad mixdowns, and the NVENC H.264 10-bit and Intel QSV VP9 encoders. A job that needs HandBrake 1.12 goes only to a worker that has it and waits with *Waiting for HandBrake 1.12* until one does.
+- **Job editor with HandBrake 1.12 options:** *Filters* offers BM3D denoise and Deband, each converted audio track has its own audio filters (compressor, loudness normalization, dialogue enhance and eight more, explained in plain words), and *Edit selected* can set BM3D and Deband for many jobs at once. The editor says which workers can convert the job; with an older HandBrake on the Manager these options are greyed out with the reason.
+- **Mixdowns like in HandBrake:** the mixdown menu of an audio track lists only what the codec and the source track can really make – before, it listed everything and HandBrake quietly made something else.
 
 ### Fixed
 - **Queues from HandBrake 1.12 on Windows:** HandBrake 1.12 saves filters in a new form and HB Cluster dropped them without a word – deinterlace, denoise, sharpen, deblock, grayscale and colorspace are applied again, jobs already waiting are converted when the Manager starts.

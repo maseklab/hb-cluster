@@ -445,7 +445,48 @@ def _save_disk(cache_dir: str, data: dict):
         pass
 
 
-LISTS_FMT = 2          # 2.17.0-dev.1: verze HandBrake, mixdowny a filtry HandBrake 1.12 (starší mezipaměť se načte znovu)
+LISTS_FMT = 3          # 2.17.0-dev.2: zvukové filtry HandBrake 1.12 (starší mezipaměť se načte znovu); dev.1: verze, mixdowny, filtry
+# Zvukové filtry HandBrake 1.12 (2.17.0-dev.2): pořadí, v jakém je HandBrake na stopu použije, a volba HandBrakeCLI
+AUDIO_FILTERS_UI = (("adeclick", "--adeclick"), ("adeclip", "--adeclip"), ("afftdn", "--afftdn"), ("anlmdn", "--anlmeans"),
+                    ("agate", "--agate"), ("acompressor", "--acompressor"), ("alimiter", "--alimiter"),
+                    ("dialoguenhance", "--dialoguenhance"), ("crossfeed", "--crossfeed"), ("stereowiden", "--stereowiden"),
+                    ("loudnorm", "--loudnorm"))
+# Kompresor: HandBrakeCLI 1.12 vlastní nastavení nepřijme (worker_core.AcompCustomUnsupported) – v editoru jen předvolby
+AUDIO_FILTERS_NO_CUSTOM = ("acompressor",)
+
+
+def _audio_help_block(help_txt: str, opt: str, head: str) -> list:
+    """Řádky pod „Presets:“ / „Tunes:“ / „Default:“ jen ve vlastním popisu volby (zvukové filtry mají odsazení jako
+    popis, proto končí na řádku další volby, ne podle odsazení jako _help_section)."""
+    lines = help_txt.splitlines()
+    for i, ln in enumerate(lines):
+        if not re.match(r"^\s+" + re.escape(opt) + r"(\[=| <|\s|$)", ln):
+            continue
+        out, on = [], False
+        for s_ in lines[i + 1:]:
+            s = s_.strip()
+            if re.match(r"^\s+--", s_) or not s:
+                break
+            if s.endswith(":") and "=" not in s:
+                on = s == head
+                continue
+            if on:
+                out.append(s)
+        return out
+    return []
+
+
+def audio_filters_from_help(help_txt: str) -> list:
+    """Zvukové filtry, které HandBrakeCLI zná (HandBrake 1.12+): [{key, presets, tunes, default, custom}]; starší = []."""
+    out = []
+    for key, opt in AUDIO_FILTERS_UI:
+        if not re.search(r"^\s+" + re.escape(opt) + r"\[=", help_txt, re.M):
+            continue
+        out.append({"key": key, "presets": _audio_help_block(help_txt, opt, "Presets:"),
+                    "tunes": _audio_help_block(help_txt, opt + "-tune", "Tunes:"),
+                    "default": "".join(_audio_help_block(help_txt, opt, "Default:")),
+                    "custom": key not in AUDIO_FILTERS_NO_CUSTOM})
+    return out
 
 
 def hb_lists(hb_bin: str, cache_dir: str = "") -> dict:
@@ -469,6 +510,7 @@ def hb_lists(hb_bin: str, cache_dir: str = "") -> dict:
             "mixdowns": _help_encoders(help_txt, "-6, --mixdown"),
             # filtry HandBrake 1.12: Deband nemá v nápovědě „Presets:“ (jen off / custom / default) – podle volby
             "filter_opts": [k for k in FILTERS_HB112 if re.search(r"^\s+--" + k + r"\[=", help_txt, re.M)],
+            "afilters": audio_filters_from_help(help_txt),
             "video_encoders": _help_encoders(help_txt, "-e, --encoder"),
             "audio_encoders": _help_encoders(help_txt, "-E, --aencoder"),
             "filters": {

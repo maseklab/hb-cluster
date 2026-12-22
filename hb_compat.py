@@ -49,6 +49,47 @@ HB_MIX_CHANNELS = {"mono": 1, "left_only": 1, "right_only": 1, "stereo": 2, "dpl
                    "4point0": 4, "quad": 4, "5point1": 6, "6point1": 7, "7point1": 8, "7point1_sdds": 8}
 HB_MIX_ALIASES = {"6ch": "5point1", "5_2_lfe": "7point1_sdds"}
 HB_MIX_NEW_112 = ("3point0", "4point0", "quad")
+# Které mixdowny kodér umí (libhb hb_mixdown_has_codec_support) – pro nabídku v editoru (2.17.0-dev.2). Kopie z worker_core
+# (HB_ENC_MIXDOWNS_ABOVE_DPL2 a spol.), shodu hlídá t75.
+HB_DPL2_AND_BELOW = ("mono", "left_only", "right_only", "stereo", "dpl1", "dpl2")
+HB_ENC_MIXDOWNS_ABOVE_DPL2 = {
+    "1.11": {
+        "av_aac": ("5point1",), "ac3": ("5point1",), "eac3": ("5point1",), "truehd": ("5point1",), "mp3": (),
+        "ca_aac": ("5point1", "6point1", "7point1", "7point1_sdds"), "ca_haac": ("5point1", "7point1", "7point1_sdds"),
+        "fdk_aac": ("5point1", "7point1"), "fdk_haac": ("5point1", "7point1"),
+        "alac16": ("5point1", "6point1", "7point1_sdds"), "alac24": ("5point1", "6point1", "7point1_sdds"),
+        "flac16": ("5point1", "6point1", "7point1", "7point1_sdds"), "flac24": ("5point1", "6point1", "7point1", "7point1_sdds"),
+        "pcm16": ("5point1", "6point1", "7point1", "7point1_sdds"), "pcm24": ("5point1", "6point1", "7point1", "7point1_sdds"),
+        "opus": ("5point1", "6point1", "7point1"), "vorbis": ("5point1", "6point1", "7point1")},
+    "1.12": {
+        "ac3": ("3point0", "4point0", "quad", "5point1"), "eac3": ("3point0", "4point0", "quad", "5point1"),
+        "ca_aac": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "ca_haac": ("quad", "5point1", "7point1", "7point1_sdds"),
+        "fdk_aac": ("3point0", "4point0", "5point1", "6point1", "7point1"),
+        "fdk_haac": ("3point0", "4point0", "5point1", "6point1", "7point1"),
+        "av_aac": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1"),
+        "alac16": ("3point0", "4point0", "5point1", "6point1", "7point1_sdds"),
+        "alac24": ("3point0", "4point0", "5point1", "6point1", "7point1_sdds"),
+        "flac16": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "flac24": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "pcm16": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "pcm24": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "truehd": ("3point0", "4point0", "5point1"), "mp3": (),
+        "opus": ("3point0", "quad", "5point1", "6point1", "7point1"),
+        "vorbis": ("3point0", "quad", "5point1", "6point1", "7point1")},
+}
+HB_ENC_ALIASES = {"ffaac": "av_aac", "ffac3": "ac3", "lame": "mp3", "libvorbis": "vorbis", "ffflac": "flac16", "ffflac24": "flac24"}
+
+
+def encoder_mixdowns(enc, hb_version="") -> list:
+    """Mixdowny, které kodér zvuku umí (pořadí HandBrake verze hb_version); kopie stopy žádné, neznámý kodér všechny."""
+    rv = rules_ver(hb_version)
+    e = str(enc or "").strip().lower()
+    e = HB_ENC_ALIASES.get(e, e)
+    if e.startswith("copy") or e in ("", "none"):
+        return []
+    above = HB_ENC_MIXDOWNS_ABOVE_DPL2[rv].get(e)
+    return [m for m in HB_MIX_ORDER[rv] if above is None or m in HB_DPL2_AND_BELOW or m in above]
 
 
 def version_tuple(ver):

@@ -776,9 +776,23 @@ def options() -> dict:
             continue
         allowed = have | {"off", "custom", "default", "none"}
         flt[kind] = [{"key": s, "name": d} for d, s in names if s in allowed]
+    hbv = prep.hb_version()
+    # 2.17.0-dev.2: mixdowny podle kodéru (jako HandBrake GUI) a zvukové filtry HandBrake 1.12 (HandBrakeCLI Manageru)
+    mix_enc = {a["ShortName"]: hbx.encoder_mixdowns(a["ShortName"], hbv) for a in audio if not a.get("IsPassthru")}
     return {"video": video, "audio": audio, "mixdowns": [{"key": s, "name": d} for d, s in hc.mixdowns_for(lst.get("mixdowns"))],
             "samplerates": [{"key": n, "rate": r} for n, r in hc.SAMPLERATES], "filters": flt,
-            "containers": hc.CONTAINERS, "bitrates": hc.AUDIO_BITRATES, "hb_version": prep.hb_version()}
+            "containers": hc.CONTAINERS, "bitrates": hc.AUDIO_BITRATES, "hb_version": hbv, "mix_enc": mix_enc,
+            "afilters": list(lst.get("afilters") or [])}
+
+
+WORKER_ONLINE_S = 45                                     # jako „online“ ve stavu workerů (main.py)
+
+
+def workers_with_hb(need: str = "1.12") -> list:
+    """Workery online s HandBrake aspoň need (2.17.0-dev.2: kdo převede úlohu s BM3D, Debandem, zvukovými filtry…)."""
+    now = time.time()
+    return sorted(w for w in list(mc.active_workers.keys())
+                  if now - mc.worker_seen_ts(w) <= WORKER_ONLINE_S and hbx.ver_at_least(mc.worker_hb_version(w), need))
 
 
 def encoder_options(short: str) -> dict:
@@ -1293,6 +1307,10 @@ def checks(item: dict, preset_key: str, exclude_job_id=None, source_abs: str = "
         out.append({"code": "anamorphic_downscale", "level": "warn"})
     if (sti.get("HBC") or {}).get("InterlaceDetected") and not t.get("DeinterlaceFilter"):
         out.append({"code": "interlaced", "level": "info"})
+    # 2.17.0-dev.2: co umí jen HandBrake 1.12 – úlohu převede jen worker s ním (jinak ve frontě počká), jen upozornění
+    need = hbx.job_needs_hb112(t)
+    if need:
+        out.append({"code": "hb112", "level": "info", "need": need, "workers": workers_with_hb("1.12")})
     return out
 
 
@@ -1753,7 +1771,7 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
         ac3_n = pr.apply_track_rules(task, sti, preset, rules, r_orig).get("ac3_added", 0)
     if gopts:
         chg, _skip = _opts_task(task, gopts)
-        if chg or any(k in gopts for k in ("quality", "enc_preset", "deint", "denoise", "sharpen")):
+        if chg or any(k in gopts for k in ("quality", "enc_preset", "deint", "denoise", "deband", "sharpen")):
             task = normalize_task(task, task, sti, chg, "")
     if base_task is not None:                 # verze 1080p: stejné stopy jako hlavní úloha
         task["AudioTracks"] = copy.deepcopy(base_task.get("AudioTracks") or [])
@@ -1875,13 +1893,20 @@ def _opts_task(t: dict, o: dict) -> tuple:
         else:
             parts = o["denoise"].split(":")
             nl = parts[0] == "nlmeans"
-            t["Denoise"] = jb.DN_NLMEANS if nl else jb.DN_HQDN3D
-            t["DenoisePreset"] = hc.filter_obj(parts[0], parts[1], "medium", "ShortName")
+            t["Denoise"] = {"nlmeans": jb.DN_NLMEANS, "bm3d": jb.DN_BM3D}.get(parts[0], jb.DN_HQDN3D)
+            t["DenoisePreset"] = hc.filter_obj(parts[0], parts[1], "default" if parts[0] == "bm3d" else "medium", "ShortName")
             if nl:
                 t["DenoiseTune"] = hc.filter_obj("nlmeans_tune", parts[2] if len(parts) > 2 else "none", "none", "ShortName")
             else:
                 t.pop("DenoiseTune", None)
             t["CustomDenoise"] = ""
+    if "deband" in o:                                  # Deband (HandBrake 1.12, 2.17.0-dev.2); vlastní nastavení zůstane
+        v = o["deband"]
+        if v == "custom" and not str(t.get("CustomDeband") or "").strip():
+            v = "default"
+        t["DebandPreset"] = hc.filter_obj("deband", v, "default")
+        if v != "custom":
+            t["CustomDeband"] = ""
     if "sharpen" in o:
         if o["sharpen"] == "off":
             t["Sharpen"] = jb.SH_OFF
@@ -4061,9 +4086,9 @@ def _drafts_by_ids(ids) -> list:
 # jako „různé – beze změny“; uloží se jen pole, na která uživatel sáhl
 # ==============================================================================
 MULTI_MAX = 500
-MULTI_FIELDS = ("preset", "quality", "enc_preset", "deint", "denoise", "sharpen", "crop", "maxres")
+MULTI_FIELDS = ("preset", "quality", "enc_preset", "deint", "denoise", "deband", "sharpen", "crop", "maxres")
 _DEINT_NAME = {jb.DEINT_YADIF: "yadif", jb.DEINT_DECOMB: "decomb", jb.DEINT_BWDIF: "bwdif"}
-_DN_NAME = {jb.DN_NLMEANS: "nlmeans", jb.DN_HQDN3D: "hqdn3d"}
+_DN_NAME = {jb.DN_NLMEANS: "nlmeans", jb.DN_HQDN3D: "hqdn3d", jb.DN_BM3D: "bm3d"}
 _SH_NAME = {jb.SH_UNSHARP: "unsharp", jb.SH_LAPSHARP: "lapsharp"}
 _CROP_NAME = {jb.CROP_AUTO: "auto", jb.CROP_LOOSE: "loose", jb.CROP_NONE: "none", jb.CROP_CUSTOM: "custom"}
 
@@ -4094,9 +4119,10 @@ def multi_values(task: dict, preset_key: str = "") -> dict:
         "enc_preset": _mshort(t.get("VideoPreset"), "ShortName"),
         "deint": (_DEINT_NAME[di] + ":" + (_mshort(t.get("DeinterlacePreset"), "ShortName", "Key") or "default"))
         if di in _DEINT_NAME else "off",
-        "denoise": (_DN_NAME[dn] + ":" + (_mshort(t.get("DenoisePreset"), "ShortName", "Key") or "medium")
+        "denoise": (_DN_NAME[dn] + ":" + (_mshort(t.get("DenoisePreset"), "ShortName", "Key") or ("default" if dn == jb.DN_BM3D else "medium"))
                     + (":" + (_mshort(t.get("DenoiseTune"), "ShortName", "Key") or "none") if dn == jb.DN_NLMEANS else ""))
         if dn in _DN_NAME else "off",
+        "deband": (_mshort(t.get("DebandPreset"), "Key", "ShortName") or "off").lower(),
         "sharpen": (_SH_NAME[sh] + ":" + (_mshort(t.get("SharpenPreset"), "Key", "ShortName") or "medium")) if sh in _SH_NAME else "off",
         "crop": _CROP_NAME.get(int(crop) if crop is not None else jb.CROP_AUTO, "auto"),
         "maxres": str(mh) if mh > 0 else "",
@@ -4271,7 +4297,7 @@ def multi_apply(draft_ids, opts: dict, remember: dict = None) -> dict:
 
 
 _ME_LABELS = {"preset": "me_f_preset", "quality": "me_f_quality", "enc_preset": "me_f_enc_preset", "deint": "me_f_deint",
-              "denoise": "me_f_denoise", "sharpen": "me_f_sharpen", "crop": "me_f_crop", "maxres": "me_f_maxres",
+              "denoise": "me_f_denoise", "deband": "me_f_deband", "sharpen": "me_f_sharpen", "crop": "me_f_crop", "maxres": "me_f_maxres",
               "rules": "me_f_rules", "ad_lpcm": "ed_addon_lpcm", "ad_dts": "ed_addon_dts", "ad_forced": "ed_addon_forced",
               "ad_clean": "ed_addon_clean", "reviewed": "me_f_reviewed"}
 
