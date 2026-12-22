@@ -241,7 +241,8 @@ def list_presets() -> dict:
         it["hbc_set"] = it["key"] in popts
         it["own_langs"] = it["key"] in own      # jiné jazyky nebo pořadí zvuku než Nastavení (2.16.0-dev.24)
     return {"items": items, "builtin": BUILTINS.status(), "default": getattr(mc.AppState, "prep_default_preset", "auto"),
-            "interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", False)), "hb_version": prep.hb_version()}
+            "interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", False)),
+            "hb_version": prep.hb_version_nowait()}      # bez čekání na HandBrakeCLI (2.17.0-dev.4; web ji z presetů nepoužívá)
 
 
 def get_preset(key: str):
@@ -385,14 +386,14 @@ def rules_for(preset_key: str, preset: dict, job_mode: str = "") -> tuple:
 def _get_preset_raw(key: str):
     k = str(key or "")
     if k.startswith("hbc:"):
-        for x in ps.hbc_presets():
-            if x["key"] == k:
-                d = copy.deepcopy(x["data"])
-                ps.set_languages(d, _rules_now())          # jazyky jen na jednom místě (Nastavení → Příprava, 2.16.0-dev.24)
-                d["PresetDescription"] = ps.hbc_description(x["desc_key"], _lang())
-                return d, _meta(x["key"], x["name"], x["folder"], "hbc", d, d["PresetDescription"], x["desc_key"],
-                                ver=x["gen"])
-        return None, None
+        x = ps.hbc_preset_entry(k)                         # vlastní kopie, bez sestavování všech (2.17.0-dev.4)
+        if x is None:
+            return None, None
+        d = x["data"]
+        ps.set_languages(d, _rules_now())                  # jazyky jen na jednom místě (Nastavení → Příprava, 2.16.0-dev.24)
+        d["PresetDescription"] = ps.hbc_description(x["desc_key"], _lang())
+        return d, _meta(x["key"], x["name"], x["folder"], "hbc", d, d["PresetDescription"], x["desc_key"],
+                        ver=x["gen"])
     if k.startswith("user:"):
         try:
             pid = int(k.split(":", 1)[1])
@@ -731,12 +732,13 @@ def delete_preset(key: str) -> dict:
                 ser.pop("preset", None)
                 src.titles_sel = json.dumps(sel, ensure_ascii=False)
                 n_refs += 1
-    for did in redo:                         # až po úklidu presetu série a dílů – nový preset podle Nastavení a tabulky
-        r = draft_rebuild(did, preset_key="")
-        if not r.get("ok", True) and r.get("error"):
-            with _tx() as db:                # úlohu nejde sestavit (zdroj zmizel…) – aspoň bez odkazu na smazaný preset
-                db.query(models.PrepItem).filter(models.PrepItem.id == did, models.PrepItem.status == "draft").update(
-                    {models.PrepItem.preset_key: ""}, synchronize_session=False)
+    with batch():                            # bez náhledu pro editor, seznam se obnoví jednou (2.17.0-dev.4)
+        for did in redo:                     # až po úklidu presetu série a dílů – nový preset podle Nastavení a tabulky
+            r = draft_rebuild(did, preset_key="")
+            if not r.get("ok", True) and r.get("error"):
+                with _tx() as db:            # úlohu nejde sestavit (zdroj zmizel…) – aspoň bez odkazu na smazaný preset
+                    db.query(models.PrepItem).filter(models.PrepItem.id == did, models.PrepItem.status == "draft").update(
+                        {models.PrepItem.preset_key: ""}, synchronize_session=False)
     if n_refs:
         prep.ENGINE.bump()
     return {"ok": True}
@@ -2123,10 +2125,12 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
             why = {"key": pk2, "reason": "chosen", "verify": False}      # preset vybraný v editoru
         d2.notes = json.dumps(draft_notes(item, pk2, meta, why, rules_on, variant, prev, manual=False, reviewed=reviewed,
                                           tinfo=_tinfo_keep(tinfo)), ensure_ascii=False)
-        extra = _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2)
     if title is not None and prev.get("key") and tinfo.get("key") and tinfo["key"] != prev.get("key"):
         _sel_move(row.id, prev["key"], tinfo["key"])
     prep.ENGINE.bump()
+    if in_batch():
+        return {"ok": True, "id": d.id}
     return model(item, pk2, "draft", d.id, extra=extra)
 
 
@@ -2279,8 +2283,10 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
         d2.preset_key = pk
         d2.notes = json.dumps(draft_notes(item, pk, meta2, None, bool(prev.get("rules_on")), prev.get("variant") or "main",
                                           prev, manual=True if (manual and edited) else None), ensure_ascii=False)
-        extra = _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2)
     prep.ENGINE.bump()
+    if in_batch():
+        return {"ok": True, "id": d.id}
     return model(item, pk, "draft", d.id, extra=extra)
 
 
@@ -2416,6 +2422,86 @@ def drafts_by_source() -> dict:
         if q or ds_:
             out[int(sid)] = {"draft": ds_[0]["id"] if ds_ else None, "queued": q, "drafts": [x["id"] for x in ds_]}
     return out
+
+
+# ------------------------------------------------------------------------------ hromadné akce na pozadí (2.17.0-dev.4)
+# Hromadná akce nad stovkami úloh (preset pro celý seriál) trvala minuty: web po 30 s vzdal a ukázal chybu, i když
+# Manager práci dokončil. Teď běží ve vlákně „prep-task“ s průběhem (task_view – web se ptá každou sekundu, stav je
+# i v seznamu Přípravy, takže ho uvidí i jiný prohlížeč a obnovená stránka). Jen jedna najednou.
+_BATCH = threading.local()
+_task = {"id": 0, "kind": "", "action": "", "value": None, "n": 0, "total": 0, "done": 0, "running": False,
+         "started": 0.0, "ended": 0.0, "result": None}
+_task_lock = threading.Lock()
+_task_ident = [0]
+TASK_KINDS = ("bulk", "multi", "series")
+
+
+def in_batch() -> bool:
+    """Probíhá hromadná akce v tomto vlákně: úpravy úloh nevracejí náhled pro editor (příkaz HandBrakeCLI v samostatném
+    procesu – u stovek úloh většina času) a seznam Přípravy se obnoví jednou na konci."""
+    return bool(getattr(_BATCH, "on", 0))
+
+
+@contextmanager
+def batch():
+    _BATCH.on = getattr(_BATCH, "on", 0) + 1
+    try:
+        with prep.hold_bumps():
+            yield
+    finally:
+        _BATCH.on -= 1
+
+
+def _task_total(n: int):
+    if threading.get_ident() == _task_ident[0]:
+        with _task_lock:
+            _task["total"] = max(0, int(n))
+
+
+def _tick(n: int = 1):
+    if threading.get_ident() == _task_ident[0]:
+        with _task_lock:
+            _task["done"] += n
+
+
+def task_view() -> dict:
+    """Stav poslední hromadné akce: probíhá (kolik z kolika), nebo výsledek té poslední."""
+    with _task_lock:
+        v = {k: _task[k] for k in ("id", "kind", "action", "value", "n", "total", "done", "running", "started", "ended")}
+        v["done"] = min(v["done"], v["total"]) if v["total"] else v["done"]
+        if not _task["running"]:
+            v["result"] = _task["result"]
+        return v
+
+
+def task_start(kind: str, action: str, value, fn, n: int = 0) -> dict:
+    """Spustí hromadnou akci na pozadí. fn() vrací výsledek jako synchronní volání (done, skipped…). n = kolik úloh
+    uživatel vybral (než Manager spočítá přesný počet). Běží-li jiná, {"ok": False, "error": "busy", "task": …}."""
+    with _task_lock:
+        if _task["running"]:
+            busy = True
+        else:
+            busy = False
+            _task.update(id=_task["id"] + 1, kind=str(kind), action=str(action or ""), value=value, n=int(n or 0),
+                         total=int(n or 0), done=0, running=True, started=time.time(), ended=0.0, result=None)
+    if busy:
+        return {"ok": False, "error": "busy", "task": task_view()}
+
+    def run():
+        _task_ident[0] = threading.get_ident()
+        res = None
+        try:
+            with batch():
+                res = fn()
+        except Exception as e:                       # noqa: BLE001 – výsledek musí dostat i web
+            mc.logger.warning(f"prep task {kind}/{action}: {e}")
+            res = {"ok": False, "error": "failed"}
+        finally:
+            _task_ident[0] = 0
+            with _task_lock:
+                _task.update(running=False, ended=time.time(), result=res)
+    threading.Thread(target=run, name="prep-task", daemon=True).start()
+    return {"ok": True, "task": task_view()}
 
 
 # ------------------------------------------------------------------------------ předvyplnění (B1)
@@ -3971,7 +4057,13 @@ def _series_resync(row) -> int:
     return n
 
 
-def series_set(sid: int, on=None, show=None, year=None, season=None, first=None, ep_key=None, ep_no=None, preset=None,
+def series_set(*args, **kw) -> dict:
+    """Viz _series_set_impl; přestavba dílů bez náhledu pro editor a s jedním obnovením seznamu (2.17.0-dev.4)."""
+    with batch():
+        return _series_set_impl(*args, **kw)
+
+
+def _series_set_impl(sid: int, on=None, show=None, year=None, season=None, first=None, ep_key=None, ep_no=None, preset=None,
                confirm: bool = False) -> dict:
     """Seriál na disku (detail zdroje): přepnout Film / Seriál, název seriálu, rok, série, první díl, číslo dílu
     a Preset dílů. Přepnutí zahodí rozpracované úlohy zdroje (ručně upravené jen s potvrzením – confirm)."""
@@ -4279,14 +4371,17 @@ def multi_apply(draft_ids, opts: dict, remember: dict = None) -> dict:
     if o.get("preset") and get_preset(o["preset"])[0] is None:
         return {"ok": False, "error": "preset_not_found"}
     res = {"ok": True, "done": 0, "skipped": []}
-    for did in ids:
-        ch, sk, err = _multi_one(did, o)
-        if err:
-            res["skipped"].append({"draft": did, "why": err})
-        elif sk:
-            res["skipped"].extend({"draft": did, "why": w} for w in sk)
-        if ch:
-            res["done"] += 1
+    _task_total(len(ids))
+    with batch():
+        for did in ids:
+            _tick()
+            ch, sk, err = _multi_one(did, o)
+            if err:
+                res["skipped"].append({"draft": did, "why": err})
+            elif sk:
+                res["skipped"].extend({"draft": did, "why": w} for w in sk)
+            if ch:
+                res["done"] += 1
     if isinstance(remember, dict) and str(remember.get("show") or "").strip():
         res["remembered"] = group_remember(remember.get("show"), remember.get("season"), o).get("ok", False)
     prep.ENGINE.bump()
@@ -4404,7 +4499,14 @@ def _source_drafts(source_ids) -> dict:
 
 
 def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict = None) -> dict:
-    """Hromadná úprava vybraných zdrojů (lišta výběru v Nových úlohách). → {"ok", "done", "skipped": [...], ...}"""
+    """Hromadná úprava vybraných zdrojů (lišta výběru v Nových úlohách). → {"ok", "done", "skipped": [...], ...}
+    Od 2.17.0-dev.4 bez náhledu pro editor u každé úlohy a s jedním obnovením seznamu na konci (batch); na pozadí
+    s průběhem ji spouští task_start."""
+    with batch():
+        return _bulk_impl(action, source_ids, value, draft_ids, value_why)
+
+
+def _bulk_impl(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict = None) -> dict:
     if action not in BULK_ACTIONS:
         return {"ok": False, "error": "bad_action"}
     sids = [int(i) for i in (source_ids or []) if str(i).isdigit()][:2000]
@@ -4415,7 +4517,9 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         return _bulk_queue([int(i) for i in (draft_ids or []) if str(i).isdigit()][:2000], res,
                            force_review=str(value or "") in ("force", "warn"), force_warn=str(value or "") == "warn")
     if action == "add1080":
+        _task_total(len(sids))
         for sid in sids:
+            _tick()
             r = add_1080p_version(sid)
             if r.get("ok"):
                 res["done"] += 1
@@ -4437,6 +4541,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
                 lst.append(d)
             if int(d.source_id) not in sids:
                 sids.append(int(d.source_id))
+    _task_total(sum(len(by_src.get(sid) or []) for sid in sids))
     if action == "preset":
         pk = str(value or "")
         if pk and get_preset(pk)[0] is None:
@@ -4444,6 +4549,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         why = value_why if isinstance(value_why, dict) else {"key": pk, "reason": "chosen", "verify": False}
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 r = draft_rebuild(d.id, preset_key=pk, reviewed=True if pk else None, why=why if pk else None)
                 if r.get("ok"):
                     res["done"] += 1
@@ -4459,6 +4565,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
             return {"ok": False, "error": "bad_value"}
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 t = (json.loads(d.payload or "{}").get("Task")) or {}
                 if int(t.get("VideoEncodeRateType") or 2) != jb.RATE_CQ:
                     res["skipped"].append({"draft": d.id, "why": "bitrate"})
@@ -4471,6 +4578,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         for sid in sids:
             ds_ = sorted(by_src.get(sid) or [], key=lambda x: 0 if (_notes(x).get("variant") or "main") == "main" else 1)
             for d in ds_:
+                _tick()
                 r = _rules_again(d)
                 if r:
                     res["done"] += 1
@@ -4481,6 +4589,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         films = set()
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 if _rename_by_template(d):
                     res["done"] += 1
             r0 = _row_by_id(sid)
@@ -4492,6 +4601,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
     if action == "reviewed":
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 draft_reviewed(d.id)
                 res["done"] += 1
         return res
@@ -4581,7 +4691,9 @@ def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = F
     order = sorted(draft_ids, key=lambda i: 1 if items.get(i) is not None and _notes(items[i]).get("variant") == "extra" else 0)
     t_reasons = {}
     logged = []
+    _task_total(len(order))
     for did in order:
+        _tick()
         d = items.get(did)
         if d is None or d.status != "draft":
             res["skipped"].append({"draft": did, "why": "not_found"})
@@ -4655,7 +4767,13 @@ def _series_sids(k: str, sk: str) -> list:
     return sids
 
 
-def set_series_preset(show: str, season, preset_key: str, apply: bool = True) -> dict:
+def set_series_preset(*args, **kw) -> dict:
+    """Viz _set_series_preset_impl; přestavba dílů bez náhledu pro editor a s jedním obnovením seznamu (2.17.0-dev.4)."""
+    with batch():
+        return _set_series_preset_impl(*args, **kw)
+
+
+def _set_series_preset_impl(show: str, season, preset_key: str, apply: bool = True) -> dict:
     """Preset pro celý seriál (season None) nebo jednu sérii; zapamatuje se pro další díly a použije se na rozpracované
     úlohy dílů v seznamu. 2.16.0-dev.15 (P7): zvolený preset = série zkontrolovaná – díly načtené později jsou rovnou
     Připraveno (kromě dílu, kterému chybí jazyk, který ostatní díly mají – R4). Zrušený preset (R11) se zapomene

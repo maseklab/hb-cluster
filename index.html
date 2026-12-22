@@ -4821,16 +4821,27 @@ Core UI Architecture:
        Smazat a Odebrat); stránka má pod sebou místo, aby lišta nezakryla poslední řádek -->
   <div v-if="selDockTab" v-cloak data-sel-dock :data-sel-dock-tab="selDockTab"
        class="fixed bottom-20 md:bottom-4 left-1/2 -translate-x-1/2 z-50 w-[94%] max-w-5xl bg-slate-950/95 backdrop-blur-md border-2 border-sky-500 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-2xl">
+    <!-- 2.17.0-dev.4: hromadná akce Přípravy na pozadí – co se děje, kolik je hotovo; lišta je vidět i bez výběru
+         (akci spustil jiný prohlížeč, preset série z hlavičky) -->
+    <div v-if="selDockTab === 'prep' && prepTaskOn" class="basis-full flex flex-wrap items-center gap-x-3 gap-y-1.5" :class="prepSelAny ? 'border-b border-slate-800 pb-2.5' : ''" role="status" aria-live="polite" data-prep-task>
+      <span class="ico-box animate-spin text-sky-300 shrink-0" v-html="ico('refresh', 'w-4 h-4')"></span>
+      <span class="text-sm font-bold text-sky-100 min-w-0 truncate" data-prep-task-text>{{ prepTaskText }}</span>
+      <span v-if="prepTaskCount" class="text-xs font-mono font-bold text-slate-200 shrink-0" data-prep-task-n>{{ prepTaskCount }}</span>
+      <div class="flex-1 min-w-[6rem] h-1.5 rounded-full bg-slate-800 overflow-hidden" aria-hidden="true">
+        <div class="h-full rounded-full bg-sky-400 transition-[width] duration-500" :style="{ width: prepTaskPct + '%' }" data-prep-task-bar></div>
+      </div>
+      <span class="basis-full text-[11px] text-slate-400" data-prep-task-hint>{{ t('prep_task_hint') }}</span>
+    </div>
     <!-- 2.16.0-dev.15 (P18): počet jako tichý text (dřív modré pole jako tlačítko), Zrušit výběr jako tlačítko s ×,
          vybrané zdroje schované filtrem / hledáním vidět („+ 2 skryté“) a jdou zrušit -->
-    <div class="flex items-center gap-2.5 flex-wrap">
+    <div v-if="selDockTab !== 'prep' || prepSelAny" class="flex items-center gap-2.5 flex-wrap">
       <span class="text-xs sm:text-sm font-bold text-sky-100" data-sel-dock-count :data-prep-sel-count="selDockTab === 'prep' ? '' : null">{{ selDockCountText }}</span>
       <button v-if="selDockTab === 'prep' && prepSelHidden.length" type="button" @click="selDockClearHidden()" :title="t('sel_hidden_tip')" class="hb-chip hb-chip-amber cursor-pointer inline-flex items-center gap-1" data-sel-dock-hidden>
         {{ t('sel_hidden_n', prepSelHidden.length) }}<span class="ico-box" v-html="ico('x', 'w-3 h-3')"></span></button>
       <button v-if="selDockTab === 'queue'" type="button" @click="selectAllVisibleWaiting" class="hb-link text-xs">{{ t('bulk_select_all') }}</button>
       <button type="button" @click="selDockClear()" class="hb-btn hb-btn-sec hb-btn-s" :aria-label="t('bulk_clear_sel')" data-sel-dock-clear><span class="max-sm:hidden">{{ t('bulk_clear_sel') }}</span><span class="ico-box" v-html="ico('x', 'w-3.5 h-3.5')"></span></button>
     </div>
-    <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap">
+    <div v-if="selDockTab !== 'prep' || prepSelAny" data-hb-pop="end" class="flex items-center gap-2 flex-wrap">
       <!-- Fronta a Hledání -->
       <template v-if="selDockTab === 'queue'">
         <button v-for="bb in bulkBarBtns" :key="bb.act" type="button" @click="triggerBulkAction(bb.act)" :aria-label="t(bb.labelKey)" :data-bulk-act="bb.act"
@@ -4853,16 +4864,16 @@ Core UI Architecture:
       <!-- Nové úlohy: preset, RF a pravidla stop na vybrané úlohy; verze 1080p, název, načtení a odebrání na vybrané zdroje -->
       <div v-else-if="selDockTab === 'prep'" :class="isMobileSettings && selDockMore ? 'is-more' : ''" class="hb-dock-prep flex flex-wrap items-center gap-2" data-prep-bulk>
         <template v-if="!isMobileSettings || selDockMore">
-        <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" :value="prepSelVals.preset === '*' ? '' : prepSelVals.preset" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy) || !prepSelJobIds.length" :title="t('prep_bulk_preset_tip')" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
-          <option value="">{{ prepSelVals.preset === '*' ? t('prep_preset_mixed') : t('prep_bulk_preset') + '…' }}</option>
+        <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" :value="prepSelShown.preset === '*' ? '' : prepSelShown.preset" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy) || !prepSelJobIds.length" :title="t('prep_bulk_preset_tip')" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
+          <option value="">{{ prepSelShown.preset === '*' ? t('prep_preset_mixed') : t('prep_bulk_preset') + '…' }}</option>
           <optgroup v-for="g in edPresetGroups" :key="'bg' + g.label" :label="g.label">
             <option v-for="p in g.items" :key="'bp' + p.key" :value="p.key">{{ p.name }}</option>
           </optgroup>
         </select>
         <!-- 2.16.0-dev.17 (N3): RF okénkem s posuvníkem a číslem (dřív výběr po 0,5) -->
         <button type="button" @click="rfPopOpen($event, 'sel')" :disabled="Boolean(prepBulkBusy) || !prepSelJobIds.length" :aria-label="t('prep_bulk_rf')" :aria-expanded="rfPop.open && rfPop.where === 'sel'"
-                :class="prepSelVals.rf === '*' ? 'text-amber-200' : ''" class="hb-field font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer" data-prep-bulk-rf>
-          <span>{{ prepRfText(prepSelVals) }}</span><span class="ico-box text-slate-400" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span>
+                :class="prepSelShown.rf === '*' ? 'text-amber-200' : ''" class="hb-field font-bold font-mono inline-flex items-center gap-1.5 cursor-pointer" data-prep-bulk-rf>
+          <span>{{ prepRfText(prepSelShown) }}</span><span class="ico-box text-slate-400" v-html="ico('chevron-up', 'w-3.5 h-3.5')"></span>
         </button>
         </template>
         <button v-if="isMobileSettings" type="button" @click="selDockMore = !selDockMore" :aria-label="t('more_actions_btn')" :aria-expanded="Boolean(selDockMore)" :class="selDockMore ? 'is-on' : ''" class="hb-btn-sq hb-dock-main" data-prep-bulk-more>

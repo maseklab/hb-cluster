@@ -296,7 +296,7 @@ const HB_APP = createApp({
       availableLangs: window.HB_AVAILABLE_LANGS || [{code:'en', label:'English'}, {code:'cs', label:'Čeština'}],
       activeTab: 'queue',
       // Nové úlohy (2.16, BETA): zdroje z Inputs načtené Managerem (prep.py), výběr zdrojů a detail
-      prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', clusterHbVersion: '', inputsOk: true, limits: {}, drafts: {} },
+      prep: { items: [], ver: 0, live: {}, engine: {}, loaded: false, hbVersion: '', hbPending: false, clusterHbVersion: '', inputsOk: true, limits: {}, drafts: {} },
       prepSel: [],
       prepSelJobs: [],          // vybrané jednotlivé úlohy (2.16.0-dev.11): bonusy, díly seriálu …
       prepSelLast: null,        // poslední kliknutý zdroj nebo série ('s:' + klíč) – odkud vede úsek Shift + kliknutí
@@ -329,6 +329,10 @@ const HB_APP = createApp({
       prepOpenJobs: {},
       prepOpenSeries: {},
       prepBulkBusy: '',
+      // hromadná akce na pozadí (2.17.0-dev.4): stav z Manageru, zvolená hodnota hned v liště, průběh až po chvilce
+      prepTask: { id: 0, kind: '', action: '', value: null, total: 0, done: 0, running: false },
+      prepTaskPending: null,
+      prepTaskShow: false,
       prepNamingPreview: [],
       ppSearch: '',
       prepDetail: { open: false, id: 0, src: null, error: '', showHidden: false, busy: false, confirm: '', versSel: [], more: false,
@@ -805,7 +809,7 @@ const HB_APP = createApp({
     },
     prepHbWarn() {
       const a = this.prep.hbVersion, b = this.prep.clusterHbVersion;
-      if (!a) return this.prep.loaded ? this.t('prep_hb_missing') : '';
+      if (!a) return (this.prep.loaded && !this.prep.hbPending) ? this.t('prep_hb_missing') : '';
       return (b && a !== b) ? this.t('prep_hb_differs', a, b) : '';
     },
     // Tituly disku jako MakeMKV (2.16.0-dev.5): seznam z Manageru (job_editor.titles_view)
@@ -1470,8 +1474,35 @@ const HB_APP = createApp({
     selDockTab() {
       if ((this.activeTab === 'queue' || this.activeTab === 'search') && this.selectedIds.length) return 'queue';
       if (this.activeTab === 'history' && this.selectedHistoryIds.length) return 'history';
-      if (this.activeTab === 'prep' && this.prepSelAny) return 'prep';
+      if (this.activeTab === 'prep' && (this.prepSelAny || this.prepTaskOn)) return 'prep';
       return '';
+    },
+    // Hromadná akce na pozadí (2.17.0-dev.4): stovky úloh trvají – lišta výběru ukáže, co se děje a kolik je hotovo
+    prepTaskOn() { return Boolean(this.prepTask && this.prepTask.running && this.prepTaskShow); },
+    prepTaskText() {
+      const t = this.prepTask || {};
+      const v = (this.prepTaskPending && this.prepTaskPending.value != null) ? this.prepTaskPending.value : t.value;
+      if (t.kind === 'series') return v ? this.t('prep_task_series', this.presetNameOf(v)) : this.t('prep_task_series_clear');
+      if (t.kind === 'multi') return this.t('prep_task_multi');
+      if (t.action === 'preset') return v ? this.t('prep_task_preset', this.presetNameOf(v)) : this.t('prep_task_preset_dflt');
+      if (t.action === 'rf') return this.t('prep_task_rf', this.prepRfFmt(v));
+      const k = 'prep_task_' + (t.action || '');
+      return this.t(k) !== k ? this.t(k) : this.t('prep_task_any');
+    },
+    prepTaskCount() {
+      const t = this.prepTask || {};
+      return t.total ? this.t('prep_task_n', Math.min(t.done || 0, t.total), t.total) : '';
+    },
+    prepTaskPct() {
+      const t = this.prepTask || {};
+      return t.total ? Math.max(2, Math.min(100, Math.round(100 * (t.done || 0) / t.total))) : 0;
+    },
+    // hodnoty v liště výběru: během akce už zvolený preset / RF (dřív dlouho „různé“, i když se nastavovaly)
+    prepSelShown() {
+      const v = { ...this.prepSelVals }, p = this.prepTaskPending;
+      if (p && p.action === 'preset' && p.value) v.preset = p.value;
+      if (p && p.action === 'rf' && p.value != null && p.value !== '') v.rf = String(Number(p.value));
+      return v;
     },
     prepSelHidden() {
       // vybrané zdroje, které filtr STAV nebo hledání schovává (P18) – lišta je ukáže („+ 2 skryté“), jdou zrušit
@@ -5055,11 +5086,13 @@ const HB_APP = createApp({
         if (!d || !d.ok) return;
         this.prep.live = d.live || {};
         this.prep.engine = d.engine || {};
+        if (d.task) this.prepTaskSync(d.task);
         if (d.drafts) this.prep.drafts = d.drafts;
         if (!d.unchanged) {
           this.prep.items = Array.isArray(d.items) ? d.items : [];
           this.prep.ver = d.ver || 0;
           this.prep.hbVersion = d.hb_version || '';
+          this.prep.hbPending = Boolean(d.hb_pending);
           this.prep.clusterHbVersion = d.cluster_hb_version || '';
           this.prep.inputsOk = d.inputs_ok !== false;
           this.prep.limits = d.limits || {};
@@ -5288,6 +5321,68 @@ const HB_APP = createApp({
       } finally {
         p.adding = false;
       }
+    },
+    presetNameOf(key) {
+      const p = (this.presets.items || []).find(x => x.key === key);
+      return p ? p.name : String(key || '').replace(/^(hbc|hb|user):/, '');
+    },
+    prepTaskSync(t) {
+      // stav hromadné akce ze seznamu Přípravy: běží-li (třeba ji spustil jiný prohlížeč), lišta ukáže průběh hned
+      if (!t) return;
+      const mine = this._prepTaskWait && this._prepTaskWait.id === t.id;
+      this.prepTask = { ...t };
+      if (t.running && !mine) this.prepTaskShow = true;
+      if (t.running && !this._prepTaskPoll) this.prepTaskWatch(700);
+    },
+    prepTaskWatch(ms) {
+      // dotaz na průběh: hned po spuštění častěji (krátká akce skončí bez mihnutí lišty), pak každých 0,7 s
+      clearTimeout(this._prepTaskPoll);
+      this._prepTaskPoll = setTimeout(async () => {
+        const r = await this.apiFetch('/api/v2/prep/task', { cache: 'no-store' }, 10000);
+        const d = r.ok ? await r.json().catch(() => null) : null;
+        const t = d && d.task;
+        this._prepTaskPoll = null;
+        if (!t) { this.prepTaskWatch(3000); return; }               // Manager se zrovna restartuje – zkusit za chvíli
+        this.prepTask = { ...t };
+        if (t.running) { this.prepTaskWatch(700); return; }
+        const w = this._prepTaskWait;
+        this._prepTaskWait = null;
+        clearTimeout(this._prepTaskShowT);
+        await this.prepFetchFresh();                               // lišta a řádky už s novými hodnotami
+        this.prepTaskShow = false;
+        if (w) w.resolve(w.id === t.id ? (t.result || { ok: false }) : null);
+      }, ms == null ? 700 : ms);
+    },
+    async prepFetchFresh() {
+      // seznam načtený až po konci akce (běžící načtení mohlo začít dřív a mít ještě staré hodnoty)
+      for (let i = 0; i < 100 && this._prepFetching; i++) await new Promise(r => setTimeout(r, 50));
+      await this.prepFetch(true);
+    },
+    async prepTaskRun(url, body, pending, errToast = true) {
+      // 2.17.0-dev.4: hromadná akce běží na Manageru na pozadí – odpověď hned, průběh v liště výběru, výsledek po konci.
+      // Dřív web po 30 s vzdal („Akce se nepodařila“), i když Manager práci dokončil.
+      if (this._prepTaskWait) { this.toast(this.t('toast_prep_task_busy'), 'warn'); return null; }
+      const r = await this.apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...(body || {}), background: true }) }, 30000);
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 409 && d.error === 'busy') {
+        if (d.task) this.prepTaskSync(d.task);
+        this.toast(this.t('toast_prep_task_busy'), 'warn');
+        return null;
+      }
+      if (!r.ok || !d.ok || !d.task) {
+        if (errToast) this.toast(this.t('toast_prep_failed'), 'error');
+        return errToast ? null : (d.ok === false ? d : null);
+      }
+      this.prepTaskPending = pending || null;
+      this.prepTask = { ...d.task };
+      clearTimeout(this._prepTaskShowT);
+      this._prepTaskShowT = setTimeout(() => { if (this.prepTask.running) this.prepTaskShow = true; }, 400);
+      const res = await new Promise(resolve => { this._prepTaskWait = { id: d.task.id, resolve }; this.prepTaskWatch(150); });
+      this.prepTaskPending = null;
+      if (!res) { this.toast(this.t('toast_prep_task_lost'), 'error'); return null; }
+      if (!res.ok && errToast) { this.toast(this.t('toast_prep_failed'), 'error'); return null; }
+      return res;
     },
     async prepPost(url, body) {
       const r = await this.apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, 30000);
@@ -6271,7 +6366,14 @@ const HB_APP = createApp({
     },
     async prepSeriesSetPreset(g, key, whole) {
       // prázdná volba (2.16.0-dev.15, R11) = zrušit preset série: zapamatovaný preset pryč, díly s výchozím presetem
-      const d = await this.prepPost('/api/v2/prep/series', { show: g.show, season: whole ? null : g.season, preset_key: key || '' });
+      if (this.prepBulkBusy) return;
+      this.prepBulkBusy = 'series';
+      let d = null;
+      try {
+        d = await this.prepTaskRun('/api/v2/prep/series', { show: g.show, season: whole ? null : g.season, preset_key: key || '' }, { action: 'series', value: key || '' });
+      } finally {
+        this.prepBulkBusy = '';
+      }
       if (d) this.toast(key ? this.t(whole ? 'toast_prep_series_show' : 'toast_prep_series_season', d.applied || 0) : this.t('toast_prep_series_cleared', d.applied || 0), 'success');
       this.prepFetch(true);
     },
@@ -6324,7 +6426,7 @@ const HB_APP = createApp({
         if (filmsOnly) body = { action, ids: ids.slice(), draft_ids: (scope ? [] : this.prepSelJobs).slice(), value: value == null ? null : value };
         else if (onJobs) body = { action, draft_ids: drafts.slice(), value: value == null ? null : value };
         else body = { action, ids: ids.slice(), value: value == null ? null : value };
-        const d = await this.prepPost('/api/v2/prep/bulk', body);
+        const d = await this.prepTaskRun('/api/v2/prep/bulk', body, { action, value: value == null ? null : value });
         if (d) {
           const sk = (d.skipped || []).length;
           this.toast(this.t('toast_prep_bulk_' + action, d.done || 0) + (sk ? ' ' + this.t('toast_prep_bulk_skipped', sk) : '')
@@ -6342,7 +6444,7 @@ const HB_APP = createApp({
       this.prepBulkBusy = 'queue';
       try {
         const val = force === 'warn' ? 'warn' : (force ? 'force' : '');
-        const d = await this.prepPost('/api/v2/prep/bulk', { action: 'queue', draft_ids: ids, ...(val ? { value: val } : {}) });
+        const d = await this.prepTaskRun('/api/v2/prep/bulk', { action: 'queue', draft_ids: ids, ...(val ? { value: val } : {}) }, { action: 'queue' });
         if (d) {
           // 2.16.0-dev.31: úlohu jen s varováním (výsledek už v Outputs, stejný název ve frontě) pošle druhé kliknutí do 8 s –
           // dřív se tiše přeskočila, i když řádek ukazoval Připraveno
@@ -6609,19 +6711,30 @@ const HB_APP = createApp({
     async meApply() {
       // uloží jen pole, na která uživatel sáhl; Zapamatovat = i pro díly načtené později (série / seriál)
       const me = this.me;
-      if (!this.meChanged.length || me.busy) return;
+      if (!this.meChanged.length || me.busy || this.prepBulkBusy) return;
       me.busy = true;
       const body = { draft_ids: me.ids, set: { ...me.set } };
       if (me.remember && me.group) body.remember = { show: me.group.show, season: me.group.season == null ? null : me.group.season };
-      const res = await this.edPost('/api/v2/prep/multi/apply', body, 600000);
-      me.busy = false;
-      if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
-      const sk = new Set((res.d.skipped || []).map(x => x.draft)).size;
-      this.toast(this.t('me_saved_n', res.d.done || 0) + (res.d.remembered ? ' · ' + this.t('me_remembered', me.group.label) : ''),
+      const grp = me.group;
+      // 2.17.0-dev.4: běží na pozadí – okno se zavře hned po spuštění, průběh je v liště výběru
+      this.prepBulkBusy = 'multi';
+      let d = null;
+      try {
+        const run = this.prepTaskRun('/api/v2/prep/multi/apply', body, { action: 'multi' }, false);
+        await this.$nextTick();
+        if (this._prepTaskWait) { me.open = false; this.prepDetailReturn(); }
+        d = await run;
+      } finally {
+        me.busy = false;
+        this.prepBulkBusy = '';
+      }
+      if (!d) return;
+      if (!d.ok) { this.toast(this.edErrText(d.error || d.detail), 'error'); return; }
+      const sk = new Set((d.skipped || []).map(x => x.draft)).size;
+      this.toast(this.t('me_saved_n', d.done || 0) + (d.remembered && grp ? ' · ' + this.t('me_remembered', grp.label) : ''),
         sk ? 'warn' : 'success');
       if (sk) this.toast(this.t('me_skipped_n', sk), 'warn');
-      me.open = false;
-      this.prepDetailReturn();
+      if (me.open) { me.open = false; this.prepDetailReturn(); }
       this.prepFetch(true);
       this.fetchState?.(true);
     },

@@ -994,6 +994,10 @@ def startup_event():
         mc.logger.warning(f"storage probe start failed: {e}")
     try:
         prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
+        # 2.17.0-dev.4: nástroje Manageru (staticx – na NASu sekundy) se vyzkouší hned po startu na pozadí, potom vestavěné
+        # presety HandBrake; dřív to čekalo na první otevření webu (stav, Příprava i presety stály)
+        mc.warm_manager_tools(after=lambda: je.BUILTINS.ensure())
+        prep.warm_up()                            # verze HandBrakeCLI a přehled úloh na pozadí
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
     try:
@@ -2177,6 +2181,7 @@ def api_v2_prep_add(data: PrepAddData):
 def api_v2_prep_sources(since: int = 0):
     svc.note_web()                               # otevřená Příprava: workery se ptají na skeny častěji (2.16.0-dev.19)
     res = prep.list_sources(since)
+    res["task"] = je.task_view()                 # hromadná akce na pozadí – i pro jiný prohlížeč a obnovenou stránku
     try:
         res["drafts"] = je.drafts_by_source()
     except Exception:
@@ -2572,6 +2577,7 @@ class PrepMultiApplyData(BaseModel):
     draft_ids: List[int] = []
     set: Dict = {}
     remember: Optional[Dict] = None
+    background: bool = False       # 2.17.0-dev.4
 
 
 @fastapi_app.post("/api/v2/prep/multi/apply")
@@ -2583,7 +2589,11 @@ def api_v2_prep_multi_apply(data: PrepMultiApplyData):
         se = rem.get("season")
         rem = {"show": str(rem.get("show") or "")[:300],
                "season": int(se) if str(se if se is not None else "").isdigit() else None}
-    res = je.multi_apply((data.draft_ids or [])[:PREP_MAX_IDS], data.set or {}, rem)
+    dids, opts = (data.draft_ids or [])[:PREP_MAX_IDS], data.set or {}
+    if data.background:
+        res = je.task_start("multi", "multi", None, lambda: je.multi_apply(dids, opts, rem), n=len(dids))
+        return res if res.get("ok") else JSONResponse(res, status_code=409)
+    res = je.multi_apply(dids, opts, rem)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
@@ -2628,14 +2638,29 @@ class PrepBulkData(BaseModel):
     ids: List[int] = []
     draft_ids: List[int] = []
     value: Optional[Union[str, float, int]] = None
+    background: bool = False       # 2.17.0-dev.4: na pozadí s průběhem (web od dev.4), bez něj jako dřív
 
 
 @fastapi_app.post("/api/v2/prep/bulk")
 def api_v2_prep_bulk(data: PrepBulkData):
     """Hromadné úpravy vybraných zdrojů (Nové úlohy, 2.16.0-dev.4): preset, RF, pravidla stop znovu, verze 1080p,
     název podle šablony, Do fronty (jen Připraveno, v pořadí tabulky)."""
-    res = je.bulk(str(data.action or ""), (data.ids or [])[:PREP_MAX_IDS], data.value, (data.draft_ids or [])[:PREP_MAX_IDS])
+    action, ids, dids = str(data.action or ""), (data.ids or [])[:PREP_MAX_IDS], (data.draft_ids or [])[:PREP_MAX_IDS]
+    if data.background:
+        # 2.17.0-dev.4: stovky úloh trvají minuty – web dostane odpověď hned a průběh si čte z /api/v2/prep/task
+        if action not in je.BULK_ACTIONS:
+            return JSONResponse({"ok": False, "error": "bad_action"}, status_code=400)
+        res = je.task_start("bulk", action, data.value, lambda: je.bulk(action, ids, data.value, dids),
+                            n=len(dids) or len(ids))
+        return res if res.get("ok") else JSONResponse(res, status_code=409)
+    res = je.bulk(action, ids, data.value, dids)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.get("/api/v2/prep/task")
+def api_v2_prep_task():
+    """Hromadná akce Přípravy na pozadí (2.17.0-dev.4): probíhá (kolik z kolika), nebo výsledek té poslední."""
+    return {"ok": True, "task": je.task_view()}
 
 
 class PrepNamingData(BaseModel):
@@ -2657,12 +2682,17 @@ class PrepSeriesPresetData(BaseModel):
     show: str
     season: Optional[int] = None
     preset_key: str = ""
+    background: bool = False       # 2.17.0-dev.4
 
 
 @fastapi_app.post("/api/v2/prep/series")
 def api_v2_prep_series(data: PrepSeriesPresetData):
     """Preset pro celý seriál nebo jednu sérii (zapamatuje se pro další díly, 2.16.0-dev.4)."""
-    res = je.set_series_preset(str(data.show or "")[:300], data.season, str(data.preset_key or "")[:200])
+    show, pk = str(data.show or "")[:300], str(data.preset_key or "")[:200]
+    if data.background:
+        res = je.task_start("series", "series", pk, lambda: je.set_series_preset(show, data.season, pk))
+        return res if res.get("ok") else JSONResponse(res, status_code=409)
+    res = je.set_series_preset(show, data.season, pk)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 

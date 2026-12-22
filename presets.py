@@ -204,6 +204,18 @@ def hbc_presets() -> list:
     return out
 
 
+_HBC_BY_KEY = {}
+
+
+def hbc_preset_entry(key: str):
+    """Jeden preset HB Clusteru jako položka hbc_presets() (vlastní kopie) nebo None. Sestaví se jednou – dřív každé
+    hledání presetu sestavilo a zkopírovalo všechny (hromadný preset pro stovky úloh, 2.17.0-dev.4)."""
+    if not _HBC_BY_KEY:
+        _HBC_BY_KEY.update({x["key"]: x for x in hbc_presets()})
+    x = _HBC_BY_KEY.get(str(key or ""))
+    return copy.deepcopy(x) if x is not None else None
+
+
 LANGUAGE_KEYS = ("AudioLanguageList", "SubtitleLanguageList")
 
 

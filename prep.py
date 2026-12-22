@@ -27,6 +27,7 @@ import shutil
 import hashlib
 import datetime
 import threading
+from contextlib import contextmanager
 import subprocess
 from collections import deque
 
@@ -712,8 +713,13 @@ _hb_version_bg = threading.Lock()
 
 def hb_version_nowait() -> str:
     """Verze HandBrake jen z mezipaměti; když ještě není známá (první dotaz po startu – HandBrakeCLI --version trvá
-    i několik sekund), zjistí se na pozadí a seznam Nových úloh na ni nečeká (2.16.0-dev.4)."""
-    hb = hb_binary()
+    i několik sekund), zjistí se na pozadí a seznam Nových úloh na ni nečeká (2.16.0-dev.4). Od 2.17.0-dev.4 nečeká
+    ani na první zkoušku, jestli HandBrakeCLI Manageru jde spustit (resolve_manager_own_tool – dřív v požadavku)."""
+    known, own = mc.manager_own_tool_cached("hbcli")
+    if not known:
+        _hb_version_bg_start()
+        return ""
+    hb = own or shutil.which("HandBrakeCLI") or ""
     if not hb:
         return ""
     try:
@@ -723,15 +729,56 @@ def hb_version_nowait() -> str:
         return ""
     if key in _hb_version_cache and (_hb_version_cache[key] or time.monotonic() < _hb_version_retry_at.get(key, 0)):
         return _hb_version_cache[key]
+    _hb_version_bg_start()
+    return ""
+
+
+def _hb_version_bg_start():
+    """Zkouška HandBrakeCLI a jeho verze na pozadí (jen jedna najednou); po ní se seznam Přípravy obnoví."""
     if _hb_version_bg.acquire(blocking=False):
         def run():
             try:
-                hb_version(hb)
+                hb_version(hb_binary())
+            except Exception as e:                       # noqa: BLE001 – na pozadí nikdy nespadnout
+                mc.logger.warning(f"prep: HandBrakeCLI version: {e}")
             finally:
                 _hb_version_bg.release()
                 ENGINE.bump()
         threading.Thread(target=run, name="prep-hb-version", daemon=True).start()
-    return ""
+
+
+def warm_up():
+    """Po startu Manageru (2.17.0-dev.4): zkouška HandBrakeCLI, jeho verze a přehled úloh na pozadí, ať první
+    otevření Přípravy nečeká (HandBrakeCLI ze sady je zabalený staticx – na NASu se spouští sekundy)."""
+    _hb_version_bg_start()
+    threading.Thread(target=lambda: _safe_index(), name="prep-warm", daemon=True).start()
+
+
+def _safe_index():
+    try:
+        job_source_index(force=True)
+    except Exception as e:                               # noqa: BLE001
+        mc.logger.warning(f"prep: warm-up index: {e}")
+
+
+_HOLD = threading.local()
+
+
+@contextmanager
+def hold_bumps():
+    """Hromadná akce (2.17.0-dev.4): změny v tomto vlákně zvýší verzi seznamu jen jednou na konci – dřív každá úloha
+    zvlášť a otevřená Příprava pak během akce znovu a znovu stahovala celý seznam."""
+    n = getattr(_HOLD, "n", 0)
+    _HOLD.n = n + 1
+    if not n:
+        _HOLD.pending = False
+    try:
+        yield
+    finally:
+        _HOLD.n = n
+        if not n and getattr(_HOLD, "pending", False):
+            _HOLD.pending = False
+            ENGINE.bump()
 
 
 def kill_tree(p, grace: float = 5.0):
@@ -1581,6 +1628,9 @@ class _Engine:
         return self.active.get(who)
 
     def bump(self):
+        if getattr(_HOLD, "n", 0):          # hromadná akce v tomto vlákně (hold_bumps): jedno zvýšení až na konci
+            _HOLD.pending = True
+            return
         with self.lock:
             self.ver += 1
 
@@ -2991,6 +3041,8 @@ def list_sources(since: int = 0) -> dict:
     return {"ok": True, "ver": lv["ver"], "items": items, "live": {str(k): v for k, v in lv["active"].items()},
             "engine": {k: lv[k] for k in ("read_q", "scan_q", "parallel", "running")},
             "hb_version": hbv, "cluster_hb_version": _cluster_hb_version(),
+            # verze se teprve zjišťuje (první dotaz po startu, 2.17.0-dev.4) – web neukáže „Manager nemá HandBrakeCLI“
+            "hb_pending": (not hbv) and _hb_version_bg.locked(),
             "inputs_ok": bool(mc.STORAGE.get("inputs").get("exists")),     # z hlídání na pozadí (2.17.0-dev.3)
             "limits": {"max_sources": MAX_SOURCES_TOTAL, "previews": HB_PREVIEWS, "min_duration": HB_MIN_DURATION},
             "clean": {"auto": bool(getattr(mc.AppState, "prep_auto_clean", True)),

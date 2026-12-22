@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -2814,6 +2814,73 @@ def resolve_manager_own_tool(tool: str):
     return p if ok else None
 
 
+def manager_own_tool_cached(tool: str):
+    """(známo, cesta) bez spuštění nástroje (2.17.0-dev.4): známo = zkouška resolve_manager_own_tool už proběhla pro
+    tento soubor (nebo nástroj Manager nemá); cesta = vlastní nástroj, který jde spustit, jinak None. Pro dotazy webu,
+    které na první zkoušku HandBrakeCLI (staticx, na NASu sekundy) čekat nesmějí."""
+    p = resolve_manager_binary_path(MANAGER_LINUX_SET, tool) if MANAGER_LINUX_SET else None
+    if not p:
+        return True, None
+    try:
+        st = os.stat(p)
+        key = (st.st_mtime, st.st_size)
+    except Exception:
+        return True, None
+    rec = _own_tool_ok_cache.get(p)
+    if rec and rec[0] == key:
+        return True, (p if rec[1] else None)
+    return False, None
+
+
+_own_tool_bg = set()
+_own_tool_bg_lock = threading.Lock()
+
+
+def manager_own_tool_nowait(tool: str):
+    """Jako resolve_manager_own_tool, ale bez čekání (2.17.0-dev.4): když zkouška ještě neproběhla, spustí ji na pozadí
+    a vrátí soubor ze sady (předpoklad, že jde spustit – za pár sekund se to ověří). Pro dotazy webu (stav)."""
+    known, path = manager_own_tool_cached(tool)
+    if known:
+        return path
+    _own_tool_bg_start(tool)
+    return resolve_manager_binary_path(MANAGER_LINUX_SET, tool) if MANAGER_LINUX_SET else None
+
+
+def _own_tool_bg_start(tool: str):
+    with _own_tool_bg_lock:
+        if tool in _own_tool_bg:
+            return
+        _own_tool_bg.add(tool)
+
+    def run():
+        try:
+            resolve_manager_own_tool(tool)
+        except Exception as e:                       # noqa: BLE001 – na pozadí nikdy nespadnout
+            logger.warning(f"tool check {tool}: {e}")
+        finally:
+            with _own_tool_bg_lock:
+                _own_tool_bg.discard(tool)
+    threading.Thread(target=run, name=f"tool-check-{tool}", daemon=True).start()
+
+
+def warm_manager_tools(after=None):
+    """Po startu Manageru (2.17.0-dev.4): zkouška nástrojů Manageru na pozadí hned, ne až při prvním otevření webu –
+    nástroje ze sady jsou zabalené staticx a na NASu se první spuštění počítá na sekundy (stav, Příprava i presety na
+    ni čekaly). after() se zavolá po zkouškách (vestavěné presety HandBrake, verze pro Přípravu)."""
+    def run():
+        for t in ("hbcli", "ffprobe", "7z"):
+            try:
+                resolve_manager_own_tool(t)
+            except Exception as e:                   # noqa: BLE001
+                logger.warning(f"tool check {t}: {e}")
+        if after:
+            try:
+                after()
+            except Exception as e:                   # noqa: BLE001
+                logger.warning(f"warm-up: {e}")
+    threading.Thread(target=run, name="manager-warm", daemon=True).start()
+
+
 def get_file_md5_cached(filepath):
     if not filepath or not os.path.isfile(filepath):
         return None, 0
@@ -3024,8 +3091,9 @@ def get_manager_engine_status(manifest: dict):
     lin = (manifest.get(MANAGER_LINUX_SET) or {}) if MANAGER_LINUX_SET else {}
     hb_m, fp_m, sz_m = lin.get("hbcli") or {}, lin.get("ffprobe") or {}, lin.get("7z") or {}
 
-    # Centrální = Manager ho opravdu používá (prošel zkouškou spuštění); jinak se ukáže systémový (audit 2.13.0)
-    hb_c, fp_c, sz_c = resolve_manager_own_tool("hbcli"), resolve_manager_own_tool("ffprobe"), resolve_manager_own_tool("7z")
+    # Centrální = Manager ho opravdu používá (prošel zkouškou spuštění); jinak se ukáže systémový (audit 2.13.0).
+    # Stav webu na zkoušku nečeká (2.17.0-dev.4): dokud neproběhla, počítá se se souborem ze sady a zkouška běží na pozadí
+    hb_c, fp_c, sz_c = manager_own_tool_nowait("hbcli"), manager_own_tool_nowait("ffprobe"), manager_own_tool_nowait("7z")
     hb_p = hb_c or shutil.which("HandBrakeCLI")
     fp_p = fp_c or shutil.which("ffprobe")
     sz_p = sz_c or shutil.which("7zz") or shutil.which("7z")
