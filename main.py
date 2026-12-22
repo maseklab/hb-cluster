@@ -994,7 +994,7 @@ def startup_event():
         mc.logger.warning(f"storage probe start failed: {e}")
     try:
         prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
-        # 2.17.0-dev.4: nástroje Manageru (staticx – na NASu sekundy) se vyzkouší hned po startu na pozadí, potom vestavěné
+        # 2.17.0-dev.4: nástroje Manageru (první spuštění na NASu trvá sekundy) se vyzkouší hned po startu na pozadí, potom vestavěné
         # presety HandBrake; dřív to čekalo na první otevření webu (stav, Příprava i presety stály)
         mc.warm_manager_tools(after=lambda: je.BUILTINS.ensure())
         prep.warm_up()                            # verze HandBrakeCLI a přehled úloh na pozadí

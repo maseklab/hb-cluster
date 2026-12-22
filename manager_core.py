@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.5"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -2817,7 +2817,7 @@ def resolve_manager_own_tool(tool: str):
 def manager_own_tool_cached(tool: str):
     """(známo, cesta) bez spuštění nástroje (2.17.0-dev.4): známo = zkouška resolve_manager_own_tool už proběhla pro
     tento soubor (nebo nástroj Manager nemá); cesta = vlastní nástroj, který jde spustit, jinak None. Pro dotazy webu,
-    které na první zkoušku HandBrakeCLI (staticx, na NASu sekundy) čekat nesmějí."""
+    které na první zkoušku HandBrakeCLI (na NASu sekundy) čekat nesmějí."""
     p = resolve_manager_binary_path(MANAGER_LINUX_SET, tool) if MANAGER_LINUX_SET else None
     if not p:
         return True, None
@@ -2865,8 +2865,8 @@ def _own_tool_bg_start(tool: str):
 
 def warm_manager_tools(after=None):
     """Po startu Manageru (2.17.0-dev.4): zkouška nástrojů Manageru na pozadí hned, ne až při prvním otevření webu –
-    nástroje ze sady jsou zabalené staticx a na NASu se první spuštění počítá na sekundy (stav, Příprava i presety na
-    ni čekaly). after() se zavolá po zkouškách (vestavěné presety HandBrake, verze pro Přípravu)."""
+    nástroje ze sady se na NASu při prvním spuštění rozbalují a trvá to sekundy (stav, Příprava i presety na
+    to čekaly). after() se zavolá po zkouškách (vestavěné presety HandBrake, verze pro Přípravu)."""
     def run():
         for t in ("hbcli", "ffprobe", "7z"):
             try:
