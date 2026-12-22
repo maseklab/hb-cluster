@@ -507,6 +507,8 @@ const HB_APP = createApp({
         ghcr_images: { manager: 'ghcr.io/maseklab/hb-manager:latest', worker: 'ghcr.io/maseklab/hb-worker:latest', project_url: 'https://github.com/maseklab/hb-cluster' },
         kofi_url: 'https://ko-fi.com/maseklab',
         storage_mounts: {},
+        nas_volumes: [],
+        nas_stall: {},
         settings: {
           ui_lang: 'en',
           onboarding_done: false,
@@ -522,7 +524,7 @@ const HB_APP = createApp({
           default_staging_mode: 'Všechny formáty', default_power_mode: 'AUTO',
           default_use_local_temp: true, default_prioritize_4k: false,
           telemetry_source: 'both', worker_cpu_source: 'both', worker_ram_source: 'both', ram_format: 'gb_ratio',
-          min_free_output_gb: 10.0, continue_encoding_on_disk_full: true,
+          min_free_output_gb: 10.0, nas_low_pct: 2.0, continue_encoding_on_disk_full: true,
           win_default_inputs_dir: '', win_default_outputs_dir: '',
           smb_username: '', smb_password: '',
           linux_default_inputs_dir: '/mnt/nas/inputs', linux_default_outputs_dir: '/mnt/nas/outputs', linux_default_temp_dir: '/mnt/nvme/hb_temp'
@@ -2569,8 +2571,39 @@ const HB_APP = createApp({
     },
     cardMoveButtons() { return this.isMobileSettings ? this.moveButtons.filter(m => m.act === 'up' || m.act === 'down') : this.moveButtons; },
     mobileHeaderNotices() { return [this.headerClusterUpdateNotice].filter(Boolean).concat(this.headerOperationalNotices); },
+    // NAS nestíhá / téměř plný svazek (2.17.0-dev.3)
+    nasStall() {
+      const s = this.state?.nas_stall;
+      if (!s || !s.since) return null;
+      const now = Number(this.state?.server_time || 0) || Math.floor(Date.now() / 1000);
+      return { since: s.since, where: s.where || 'data', secs: Math.max(0, now - Number(s.since)) };
+    },
+    nasLowVols() { return (this.state?.nas_volumes || []).filter(v => v && v.low && v.total_gb > 0); },
     headerOperationalNotices() {
       const items = [];
+      if (this.nasStall) {
+        items.push({
+          id: 'nas_stall',
+          cls: 'bg-rose-600 hover:bg-rose-500 text-white font-mono font-bold',
+          icon: 'alert',
+          text: this.t('hdr_nas_stall', this.formatElapsedShort(this.nasStall.secs)),
+          title: this.t('nas_stall_sub'),
+          action: 'open_storage',
+          disabled: false
+        });
+      }
+      if (this.nasLowVols.length && !this.nasStall) {      // v hlavičce jen jeden štítek NASu (pruhy v obsahu ukážou oba)
+        const v = this.nasLowVols[0];
+        items.push({
+          id: 'nas_low',
+          cls: 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-mono font-bold',
+          icon: 'alert',
+          text: this.t('hdr_nas_low', this.nasPct(v.free_pct)),
+          title: this.nasLowText(v),
+          action: 'open_storage',
+          disabled: false
+        });
+      }
       if (this.secWkPending.length > 0) {
         items.push({
           id: 'wk_pending',
@@ -2945,6 +2978,21 @@ const HB_APP = createApp({
       this.otaWentDown = false;
       this.otaClientStart = 0;
     },
+    nasPct(p) {
+      const n = Number(p || 0);
+      const txt = n < 1 ? n.toFixed(2) : (n < 10 ? n.toFixed(1) : String(Math.round(n)));
+      return this.uiLang === 'cs' ? txt.replace('.', ',') : txt;
+    },
+    nasSize(gb) {
+      const n = Number(gb || 0);
+      const txt = n >= 1024 ? (n / 1024).toFixed(1) + ' TB' : (n >= 100 ? String(Math.round(n)) : n.toFixed(1)) + ' GB';
+      return this.uiLang === 'cs' ? txt.replace('.', ',') : txt;
+    },
+    nasDirs(v) {
+      const d = (v && v.dirs) || [];
+      return d.length > 1 ? this.t('nas_dirs_both') : (d[0] === 'inputs' ? 'Inputs' : 'Outputs');
+    },
+    nasLowText(v) { return this.t('nas_low_text', this.nasDirs(v), this.nasSize(v.free_gb), this.nasSize(v.total_gb), this.nasPct(v.free_pct)); },
     formatElapsedShort(sec) {
       const s = Math.max(0, Math.round(Number(sec) || 0));
       if (s < 60) return `${s} s`;
@@ -3454,7 +3502,7 @@ const HB_APP = createApp({
         key: 'hbcli',
         label: hbMiss ? (bld ? '⬇ HBCLI: Download...' : '! HBCLI: MISSING') : (hbPend ? 'HBCLI: Sync...' : `HBCLI: v${String(d.hb_version).replace(/^v/, '')}${hbSync ? ' ✓' : ''}`),
         cls: hbMiss ? (bld ? 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse' : 'bg-rose-950 border-rose-500 text-rose-200 hb-sync-pulse') : (hbPend ? 'bg-sky-950 border-sky-500 text-sky-200 hb-sync-pulse' : 'bg-emerald-950 border-emerald-800 text-emerald-300'),
-        tooltip: `HandBrakeCLI ${hbMiss ? 'MISSING' : ('v' + String(d.hb_version).replace(/^v/, ''))} | x265 ${d.x265_version || '4.1'}\nMD5: ${d.hb_md5 || 'N/A'}`
+        tooltip: `HandBrakeCLI ${hbMiss ? 'MISSING' : ('v' + String(d.hb_version).replace(/^v/, ''))} | x265 ${d.x265_version || '?'}\nMD5: ${d.hb_md5 || 'N/A'}`
       });
 
       const ffC = bins.ffmpeg || {};
@@ -4396,6 +4444,7 @@ const HB_APP = createApp({
       else if (notif.action === 'open_queue') this.switchTab('queue');
       else if (notif.action === 'open_disk_hold') { this.switchTab('queue'); this.filterStatus = 'WAITING_DISK'; }
       else if (notif.action === 'open_binaries') this.switchTab('settings', 'binaries');
+      else if (notif.action === 'open_storage') { this.switchTab('settings', 'smb'); this.secScrollTo('nasGuardCard'); }
     },
     openOnboardingWizard(step = 1) {
       const s = this.state.settings || {};

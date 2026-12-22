@@ -126,6 +126,121 @@ def _atomic_write_json(path: str, data, mode: int = 0o600):
         raise
 
 
+class JsonSaver:
+    """Ukládání security.json a worker_keys.json na pozadí (2.17.0-dev.3). Obsah se zachytí hned (text JSON), soubor zapíše
+    vlákno; když disk nestíhá, nečeká nikdo jiný. Dřív se klíče workerů ukládaly přímo v kontrole požadavků (middleware
+    běží ve smyčce serveru): jeden zaseklý zápis zastavil celý web i všechny workery (22. 12. 2026, plný svazek NASu).
+    Na zápis se nečeká nikde (ukládá se pod zámkem úložiště, který čte i smyčka serveru), jen při vypnutí Manageru."""
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._pending = {}              # cesta → (text, mode, číslo)
+        self._queued = {}               # cesta → poslední zařazené číslo
+        self._seq = 0
+        self._done = {}                 # cesta → poslední zapsané číslo
+        self._th = None
+        self.busy_since = 0.0
+
+    def put(self, path: str, data, mode: int = 0o600) -> int:
+        txt = json.dumps(data, ensure_ascii=False, indent=1)
+        with self._cv:
+            self._seq += 1
+            self._pending[path] = (txt, mode, self._seq)
+            self._queued[path] = self._seq
+            seq = self._seq
+            self._cv.notify()
+        if self._th is None or not self._th.is_alive():
+            self._th = threading.Thread(target=self._loop, name="hb-json-saver", daemon=True)
+            self._th.start()
+        return seq
+
+    def last(self, path: str) -> int:
+        with self._cv:
+            return self._queued.get(path, 0)
+
+    def wait(self, path: str, seq: int, timeout: float) -> bool:
+        end = time.monotonic() + max(0.0, timeout)
+        with self._cv:
+            while self._done.get(path, 0) < seq:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cv.wait(min(left, 0.2))
+        return True
+
+    def _loop(self):
+        while True:
+            with self._cv:
+                while not self._pending:
+                    self._cv.wait(5)
+                path, (txt, mode, seq) = next(iter(self._pending.items()))
+                self._pending.pop(path, None)
+            self.busy_since = time.time()
+            try:
+                _atomic_write_text(path, txt, mode)
+            except Exception:
+                pass
+            finally:
+                self.busy_since = 0.0
+            with self._cv:
+                self._done[path] = max(self._done.get(path, 0), seq)
+                self._cv.notify_all()
+
+
+def _atomic_write_text(path: str, txt: str, mode: int = 0o600):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(txt)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        try:
+            os.chmod(tmp, mode)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
+SAVER = JsonSaver()
+
+
+def _waits_saved(fn):
+    """Akce z webu (vlákno API, ne smyčka serveru): po jejím skončení – mimo zámek úložiště – počkat na zápis souboru,
+    nejvýš 2 s. Po návratu je soubor uložený jako dřív; zaseklý disk akci zdrží nejvýš o 2 s."""
+    def wrapped(self, *a, **kw):
+        res = fn(self, *a, **kw)
+        try:
+            self.wait_saved(2.0)
+        except Exception:
+            pass
+        return res
+    wrapped.__name__ = fn.__name__
+    wrapped.__doc__ = fn.__doc__
+    return wrapped
+
+
+def _flush_saver_at_exit():
+    with SAVER._cv:
+        pend = list(SAVER._queued.items())
+    for p, seq in pend:
+        SAVER.wait(p, seq, 3.0)
+
+
+import atexit  # noqa: E402
+atexit.register(_flush_saver_at_exit)
+
+
 def cross_site_refusal(method: str, path: str, headers) -> str:
     """Vrátí důvod odmítnutí požadavku z cizího webu, nebo "" = v pořádku."""
     p = path or "/"
@@ -365,9 +480,12 @@ class SecurityStore:
     def save(self):
         with self.lock:
             try:
-                _atomic_write_json(self.path, self.data, mode=0o600)
+                SAVER.put(self.path, self.data, 0o600)          # zápis na pozadí (2.17.0-dev.3)
             except Exception as e:
                 self.log(_tr("sec_log_secjson_save", e))
+
+    def wait_saved(self, timeout: float = 3.0) -> bool:
+        return SAVER.wait(self.path, SAVER.last(self.path), timeout)
 
     def check_reset_flag(self) -> bool:
         """Soubor /data/reset_admin_password = zapomenuté heslo → vypnout zabezpečení."""
@@ -537,6 +655,7 @@ class SecurityStore:
             return True
         return self.is_home_request(request)
 
+    @_waits_saved
     def create_session(self, request, remember: bool) -> str:
         tok = secrets.token_urlsafe(32)
         now = time.time()
@@ -556,6 +675,7 @@ class SecurityStore:
             self.save()
         return tok
 
+    @_waits_saved
     def drop_session_token(self, tok: str):
         if not tok:
             return
@@ -563,6 +683,7 @@ class SecurityStore:
             if self.data["sessions"].pop(_sha(tok), None) is not None:
                 self.save()
 
+    @_waits_saved
     def drop_device(self, dev_id: str) -> bool:
         with self.lock:
             for k, s in list(self.data["sessions"].items()):
@@ -572,6 +693,7 @@ class SecurityStore:
                     return True
         return False
 
+    @_waits_saved
     def drop_other_devices(self, request) -> int:
         cur = _sha(request.cookies.get(SESSION_COOKIE) or "")
         with self.lock:
@@ -661,6 +783,7 @@ class SecurityStore:
             "public_stats": bool(self.data.get("public_stats", True)),
         }
 
+    @_waits_saved
     def enable(self, pw: str):
         with self.lock:
             self.data["password"] = hash_password(pw)
@@ -668,6 +791,7 @@ class SecurityStore:
             self.data["sessions"] = {}
             self.save()
 
+    @_waits_saved
     def disable(self):
         with self.lock:
             self.data["enabled"] = False
@@ -676,6 +800,7 @@ class SecurityStore:
             self.data["passkeys"] = []
             self.save()
 
+    @_waits_saved
     def set_password(self, pw: str, request, logout_others: bool):
         with self.lock:
             self.data["password"] = hash_password(pw)
@@ -687,6 +812,7 @@ class SecurityStore:
     def check_password(self, pw: str) -> bool:
         return verify_password(pw or "", self.data.get("password"))
 
+    @_waits_saved
     def set_network_options(self, home_bypass, home_networks, behind_proxy, trusted_proxies, public_stats=None, trust_cf_header=None):
         with self.lock:
             if public_stats is not None:
@@ -758,21 +884,23 @@ class WorkerRegistry:
             return
         self.join_tokens = {k: v for k, v in self.join_tokens.items() if float(v.get("expires") or 0) > now}
         try:
-            _atomic_write_json(
-                self.path,
-                {"keys": self.keys, "approval": self.approval, "auto_until": self.auto_until,
-                 "join_tokens": self.join_tokens},
-                mode=0o600,
-            )
+            # 2.17.0-dev.3: zápis na pozadí (volá se i z kontroly požadavků ve smyčce serveru)
+            SAVER.put(self.path, {"keys": self.keys, "approval": self.approval, "auto_until": self.auto_until,
+                                  "join_tokens": self.join_tokens}, 0o600)
             self._saved_at = now
             self._dirty_at = 0.0
         except Exception as e:
             self.log(_tr("sec_log_keys_save", e))
 
-    def flush(self):
+    def wait_saved(self, timeout: float = 2.0) -> bool:
+        return SAVER.wait(self.path, SAVER.last(self.path), timeout)
+
+    def flush(self, timeout: float = 3.0) -> bool:
+        """Uložit neuložené (vypnutí Manageru) a počkat na zápis – nejvýš timeout s, zaseklý disk vypnutí nezdrží."""
         with self.lock:
             if self._dirty_at:
                 self._save(force=True)
+        return SAVER.wait(self.path, SAVER.last(self.path), timeout)
 
     def _find(self, rec_id: str):
         for kh, r in self.keys.items():
@@ -909,6 +1037,7 @@ class WorkerRegistry:
             return "ok" if st == "approved" else st
 
     # ------------------------------------------------------------- nastavení
+    @_waits_saved
     def set_approval(self, on: bool):
         with self.lock:
             self.approval = bool(on)
@@ -931,17 +1060,20 @@ class WorkerRegistry:
                 self.log(_tr("sec_log_appr_off"))
             self._save(force=True)
 
+    @_waits_saved
     def start_auto_window(self) -> float:
         with self.lock:
             self.auto_until = time.time() + self.AUTO_WINDOW_SEC
             self._save(force=True)
             return self.auto_until
 
+    @_waits_saved
     def stop_auto_window(self):
         with self.lock:
             self.auto_until = 0.0
             self._save(force=True)
 
+    @_waits_saved
     def act(self, rec_id: str, action: str) -> dict:
         """approve | reject | ignore | remove."""
         with self.lock:
@@ -969,6 +1101,7 @@ class WorkerRegistry:
             self._save(force=True)
             return {"ok": True, "action": action, "name": name}
 
+    @_waits_saved
     def remove_by_name(self, name: str) -> int:
         """Smazání workeru z karty s volbou „Zrušit i schválení“ (2.15.0-dev.15): odebere klíče vázané na toto jméno
         (bound_name, u záznamů bez navázání jméno). Běží-li worker dál, se zapnutým schvalováním se ohlásí jako nový čekající."""
@@ -986,6 +1119,7 @@ class WorkerRegistry:
             return len(ks)
 
     # ------------------------------------------- jednorázový kód (balíček z průvodce)
+    @_waits_saved
     def new_join_token(self, join: bool) -> dict:
         import secrets as _s
         tok = _s.token_urlsafe(24)

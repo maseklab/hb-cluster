@@ -2990,7 +2990,8 @@ def list_sources(since: int = 0) -> dict:
     hbv = hb_version_nowait()
     return {"ok": True, "ver": lv["ver"], "items": items, "live": {str(k): v for k, v in lv["active"].items()},
             "engine": {k: lv[k] for k in ("read_q", "scan_q", "parallel", "running")},
-            "hb_version": hbv, "cluster_hb_version": _cluster_hb_version(), "inputs_ok": os.path.isdir(inputs_root()),
+            "hb_version": hbv, "cluster_hb_version": _cluster_hb_version(),
+            "inputs_ok": bool(mc.STORAGE.get("inputs").get("exists")),     # z hlídání na pozadí (2.17.0-dev.3)
             "limits": {"max_sources": MAX_SOURCES_TOTAL, "previews": HB_PREVIEWS, "min_duration": HB_MIN_DURATION},
             "clean": {"auto": bool(getattr(mc.AppState, "prep_auto_clean", True)),
                       "days": int(getattr(mc.AppState, "prep_auto_clean_days", 7) or 7)}}

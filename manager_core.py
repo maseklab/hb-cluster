@@ -16,6 +16,7 @@ import socket
 import struct
 import hashlib
 import logging
+import logging.handlers
 import datetime
 import threading
 import subprocess
@@ -51,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -288,6 +289,11 @@ def configure_database_pool_and_wal():
         run_sqlite_pragma("PRAGMA journal_mode=WAL")
     except Exception:
         pass
+    try:
+        import database as _dbm
+        _dbm.warm_pool()                   # spojení předem (2.17.0-dev.3) – nová na zaseklém disku visí
+    except Exception:
+        pass
 
 
 def safe_chmod_777(path_str: str):
@@ -437,6 +443,7 @@ class AppState:
     default_use_local_temp = True
     default_prioritize_4k = False
     min_free_output_gb = 10.0
+    nas_low_pct = 2.0                    # upozornit, když na svazku s Inputs / Outputs zbývá méně % (0 = nehlídat), 2.17.0-dev.3
     continue_encoding_on_disk_full = True
     telemetry_source = "both"
     worker_cpu_source = "both"
@@ -588,25 +595,177 @@ def _trim_log_file(path: str):
         wf.write(tail_bytes)
 
 
+class LogFileWriter:
+    """Zápis logů na disk na pozadí (2.17.0-dev.3). Řádek jde hned do paměti (Živé logy) a do fronty; soubor zapisuje jen
+    tohle vlákno. Když disk nestíhá (22. 12. 2026: plný svazek btrfs, zápisy visely minuty), čeká jen ono – dřív visel
+    každý, kdo psal do logu (dotazy workerů i webu, pod jedním zámkem), a s ním celý Manager.
+    Operace: ("a", cesta, [řádky]), ("t", cesta) = vyprázdnit, ("f", funkce) = vlastní práce se souborem (přepis bez řádků
+    jednoho workeru). Fronta má strop; co se nevejde, se do souboru nezapíše (v paměti a ve Živých logech zůstane)."""
+    MAX_QUEUED = 20000
+    STALL_S = 20.0
+
+    def __init__(self):
+        self._q = deque()
+        self._cv = threading.Condition()
+        self._th = None
+        self._busy_since = 0.0           # od kdy trvá právě běžící zápis (0 = nic se nezapisuje)
+        self._busy_path = ""
+        self._dropped = 0
+        self._seq = 0                    # počet zařazených operací
+        self._done = 0                   # počet dokončených operací
+
+    def _ensure(self):
+        if self._th is None or not self._th.is_alive():
+            self._th = threading.Thread(target=self._loop, name="hb-log-writer", daemon=True)
+            self._th.start()
+
+    def put(self, op) -> int:
+        with self._cv:
+            if len(self._q) >= self.MAX_QUEUED and op[0] == "a":
+                self._dropped += len(op[2])
+                return self._seq
+            self._q.append(op)
+            self._seq += 1
+            seq = self._seq
+            self._cv.notify()
+        self._ensure()
+        return seq
+
+    def wait(self, seq: int = 0, timeout: float = 2.0) -> bool:
+        """Počká, až se zapíše všechno do operace seq (0 = všechno zařazené). False = nestihlo se (disk nestíhá)."""
+        end = time.monotonic() + max(0.0, timeout)
+        with self._cv:
+            seq = seq or self._seq
+            while self._done < seq:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cv.wait(min(left, 0.2))
+        return True
+
+    def stall(self) -> dict:
+        """Visí zápis na disk déle než STALL_S? {"since": čas, "path": soubor} nebo {}."""
+        b = self._busy_since
+        if b and time.time() - b > self.STALL_S:
+            return {"since": int(b), "path": self._busy_path}
+        return {}
+
+    def _loop(self):
+        while True:
+            with self._cv:
+                while not self._q:
+                    self._cv.wait(5)
+                batch = []
+                while self._q and len(batch) < 500:
+                    batch.append(self._q.popleft())
+                dropped, self._dropped = self._dropped, 0
+            if dropped:
+                batch.append(("a", MANAGER_LOG_FILE, [time.strftime("[%Y-%m-%d %H:%M:%S] [MANAGER] ") + T("api_log_lines_dropped", dropped)]))
+            # sloučit po sobě jdoucí přidání do téhož souboru (jedno otevření souboru na dávku)
+            merged = []
+            for op in batch:
+                if op[0] == "a" and merged and merged[-1][0] == "a" and merged[-1][1] == op[1]:
+                    merged[-1][2].extend(op[2])
+                else:
+                    merged.append((op[0], op[1], list(op[2])) if op[0] == "a" else op)
+            for op in merged:
+                self._busy_path = op[1] if op[0] in ("a", "t") else ""
+                self._busy_since = time.time()
+                try:
+                    if op[0] == "a":
+                        _trim_log_file(op[1])
+                        with open(op[1], "a", encoding="utf-8") as f:
+                            f.write("".join(x + "\n" for x in op[2]))
+                        safe_chmod_777(op[1])
+                    elif op[0] == "t":
+                        if os.path.isfile(op[1]):
+                            open(op[1], "w", encoding="utf-8").close()
+                            safe_chmod_777(op[1])
+                    elif op[0] == "f":
+                        op[1]()
+                except Exception:
+                    pass
+                finally:
+                    self._busy_since = 0.0
+            with self._cv:
+                self._done += len(batch) - (1 if dropped else 0)
+                self._cv.notify_all()
+
+
+LOG_WRITER = LogFileWriter()
+import atexit  # noqa: E402
+atexit.register(lambda: LOG_WRITER.wait(0, 3.0))    # skript nebo test, který skončí hned po zápisu: řádky do souboru
+
+
+def one_line(msg) -> str:
+    """Víceřádková zpráva (chyba SQLAlchemy, výpis nástroje) na jeden řádek – v souboru logu se po restartu Manageru
+    pokračovací řádky bez času řadily na začátek (bod 8.56)."""
+    s = str(msg or "")
+    if "\n" not in s and "\r" not in s:
+        return s
+    return " · ".join(x.strip() for x in s.splitlines() if x.strip())
+
+
 class RingBufferLogHandler(logging.Handler):
     def emit(self, record):
         try:
-            msg = self.format(record)
+            msg = one_line(self.format(record))
             with logs_lock:
                 manager_log_buffer.append(msg)
-            try:
-                _trim_log_file(MANAGER_LOG_FILE)
-                with open(MANAGER_LOG_FILE, "a", encoding="utf-8") as f:
-                    f.write(msg + "\n")
-                safe_chmod_777(MANAGER_LOG_FILE)
-            except Exception:
-                pass
+            LOG_WRITER.put(("a", MANAGER_LOG_FILE, [msg]))
         except Exception:
             pass
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("HBClusterManager")
+
+
+class _DropQueueHandler(logging.handlers.QueueHandler):
+    """QueueHandler, který při plné frontě řádek zahodí (nečeká a nic nevypisuje). Záznam předá beze změny – formátuje
+    ho až původní výpis ve vlákně (formát uvicornu potřebuje původní args)."""
+
+    def enqueue(self, record):
+        try:
+            self.queue.put_nowait(record)
+        except queue.Full:
+            pass
+
+    def prepare(self, record):
+        return record
+
+
+_console_listeners = {}
+_console_lock = threading.Lock()
+
+
+def async_console_logging(names=("", "uvicorn", "uvicorn.error", "uvicorn.access")) -> int:
+    """Výpis do konzole (log kontejneru v Dockeru / Arcane / Portaineru) přes frontu a vlastní vlákno (2.17.0-dev.3).
+    Docker log kontejneru ukládá na disk; když disk nestíhá, přestane ho odebírat a kdo vypisuje, čeká – i smyčka
+    serveru (záznam o každém požadavku), a s ní celý web. Teď čeká jen vlákno výpisu; při plné frontě se řádky zahodí.
+    Každý logger má vlastní frontu (řádek se vypíše jen jeho výpisem). Volá se po startu uvicornu (výpisy si nastavuje sám)."""
+    moved_n = 0
+    with _console_lock:
+        for n in names:
+            lg = logging.getLogger(n)
+            streams = [h for h in lg.handlers if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)]
+            if not streams:
+                continue
+            q_ = queue.Queue(maxsize=20000)
+            for h in streams:
+                lg.removeHandler(h)
+            lg.addHandler(_DropQueueHandler(q_))
+            lis = logging.handlers.QueueListener(q_, *streams, respect_handler_level=True)
+            lis.start()
+            old = _console_listeners.get(n)
+            _console_listeners[n] = lis
+            moved_n += len(streams)
+            if old is not None:
+                try:
+                    old.stop()
+                except Exception:
+                    pass
+    return moved_n
 
 _ring_handler = RingBufferLogHandler()
 _ring_handler.setFormatter(logging.Formatter("[%(asctime)s] [MANAGER] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
@@ -660,15 +819,7 @@ def _persist_worker_log_lines(rows: list):
     """Řádky logu workerů do souboru (jméno workeru TAB řádek) – po restartu Manageru se načtou zpět."""
     if not rows:
         return
-    try:
-        with _worker_log_file_lock:
-            _trim_log_file(WORKER_LOGS_FILE)
-            with open(WORKER_LOGS_FILE, "a", encoding="utf-8") as f:
-                for w_name, line in rows:
-                    f.write(f"{w_name}\t{line}\n")
-            safe_chmod_777(WORKER_LOGS_FILE)
-    except Exception:
-        pass
+    LOG_WRITER.put(("a", WORKER_LOGS_FILE, [f"{w_name}\t{line}" for w_name, line in rows]))
 
 
 def append_worker_logs(worker_name: str, lines: list):
@@ -709,7 +860,9 @@ def _read_log_tail(path: str, max_lines: int, max_bytes: int = 1024 * 1024) -> l
 
 def load_persisted_logs():
     """Po startu Manageru vrátí do Živých logů poslední řádky ze souborů (Manager i workery).
-    Všechno, co je v paměti, je už i v souborech (zápis jde hned po přidání do paměti), takže se paměť jen nahradí."""
+    Všechno, co je v paměti, je už i v souborech (zápis jde hned po přidání do paměti), takže se paměť jen nahradí.
+    Zápis jde přes vlákno (2.17.0-dev.3) – nejdřív počkat, až zapíše řádky ze začátku startu (nejvýš 3 s)."""
+    LOG_WRITER.wait(0, 3.0)
     mgr_lines = _read_log_tail(MANAGER_LOG_FILE, manager_log_buffer.maxlen or 500)
     w_rows = []
     for raw in _read_log_tail(WORKER_LOGS_FILE, 4000, max_bytes=1536 * 1024):
@@ -752,26 +905,17 @@ def get_worker_logs_snapshot(worker_name: str = "ALL") -> dict:
 def clear_logs_buffer(target: str = "all"):
     # 2.16.0-dev.14 (S1): chybu úklidu souboru zapsat až po uvolnění logs_lock – logger.warning
     # by v RingBufferLogHandler žádal tentýž (nereentrantní) zámek a celé logování by zamrzlo
-    err = None
+    # 2.17.0-dev.3: soubory upravuje vlákno zápisu logů ve stejném pořadí jako zápisy (nic se nevrátí, nic nepřibude
+    # z dřívějška); tady se na ně čeká nejvýš 2 s, když disk nestíhá, akce webu přesto hned skončí
+    seq = 0
     with logs_lock:
         if target in ("all", "manager"):
             manager_log_buffer.clear()
-            try:
-                if os.path.isfile(MANAGER_LOG_FILE):
-                    open(MANAGER_LOG_FILE, "w", encoding="utf-8").close()
-                    safe_chmod_777(MANAGER_LOG_FILE)
-            except Exception:
-                pass
+            seq = LOG_WRITER.put(("t", MANAGER_LOG_FILE))
         if target in ("all", "ALL", "workers"):
             worker_logs_store.clear()
             combined_worker_logs.clear()
-            try:
-                with _worker_log_file_lock:
-                    if os.path.isfile(WORKER_LOGS_FILE):
-                        open(WORKER_LOGS_FILE, "w", encoding="utf-8").close()
-                        safe_chmod_777(WORKER_LOGS_FILE)
-            except Exception:
-                pass
+            seq = LOG_WRITER.put(("t", WORKER_LOGS_FILE))
         elif target in worker_logs_store:
             worker_logs_store[target].clear()
             tag = f"[{target}]"
@@ -779,14 +923,19 @@ def clear_logs_buffer(target: str = "all"):
             combined_worker_logs.clear()
             combined_worker_logs.extend(kept)
             # I ze souboru (audit 2.14.0, nález 7) – jinak by se řádky workeru po restartu Manageru vrátily
-            err = _drop_worker_from_log_file(target)
-    if err:
-        logger.warning(f"Worker log file cleanup failed ({target}): {err}")
+
+            def _drop(t=target):
+                err = _drop_worker_from_log_file(t)
+                if err:
+                    logger.warning(f"Worker log file cleanup failed ({t}): {err}")
+            seq = LOG_WRITER.put(("f", _drop))
+    if seq:
+        LOG_WRITER.wait(seq, 2.0)
 
 
 def _drop_worker_from_log_file(worker_name: str):
     """Přepíše cluster_workers.log bez řádků jednoho workeru (řádek = jméno TAB text, jméno jako v _persist_worker_log_lines).
-    Nic nezapisuje do logu (volá se pod logs_lock) – chybu vrátí jako text, None = v pořádku."""
+    Volá ho vlákno zápisu logů (2.17.0-dev.3) – chybu vrátí jako text, None = v pořádku."""
     w_clean = re.sub(r"[\t\r\n]+", " ", str(worker_name or "")).strip()
     if not w_clean:
         return None
@@ -807,6 +956,10 @@ def _drop_worker_from_log_file(worker_name: str):
     except Exception as e:
         return str(e) or e.__class__.__name__
     return None
+
+
+UDP_LOG_EVERY_S = 600.0     # 22. 12. 2026: worker, který Manager nemohl přes web dosáhnout, hledal ho každou minutu
+                            # dvě hodiny – řádky „Odpovězeno workeru“ vytlačily z Živých logů všechno ostatní
 
 
 def udp_discovery_responder_loop():
@@ -841,7 +994,7 @@ def udp_discovery_responder_loop():
                     "manager_id": MANAGER_ID
                 }).encode("utf-8")
                 sock.sendto(reply, addr)
-                if now_t - last_log.get(ip, 0.0) >= 60.0:
+                if now_t - last_log.get(ip, 0.0) >= UDP_LOG_EVERY_S:   # do logu jednou za 10 min na adresu (2.17.0-dev.3)
                     last_log[ip] = now_t
                     append_manager_log(
                         T("mgr_udp_discovery_answered_discovery", ip)
@@ -1108,7 +1261,7 @@ CONFIG_KEYS = (
     "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
-    "default_prioritize_4k", "min_free_output_gb", "continue_encoding_on_disk_full",
+    "default_prioritize_4k", "min_free_output_gb", "nas_low_pct", "continue_encoding_on_disk_full",
     "telemetry_source", "worker_cpu_source", "worker_ram_source", "ram_format",
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
@@ -1394,7 +1547,9 @@ def _set_ota_progress(step: int, percent: float, info: dict = None):
     for k in ("layers_done", "layers_total", "mb_done", "mb_total"):
         if k in info:
             pr[k] = info[k]
-    if step == 2 and int(pr.get("layers_total") or 0) > 0:
+    if info.get("detail"):
+        pr["detail"] = str(info["detail"])
+    elif step == 2 and int(pr.get("layers_total") or 0) > 0:
         pr["detail"] = T("ota_prog_layers_fmt", pr.get("layers_done", 0), pr.get("layers_total", 0),
                          f"{float(pr.get('mb_done') or 0):.0f}", f"{float(pr.get('mb_total') or 0):.0f}")
     elif step:
@@ -1500,8 +1655,9 @@ def list_db_backups() -> list:
     return out
 
 
-def backup_database(kind: str = "daily") -> str:
-    """Vytvoří zálohu databáze a smaže nejstarší nad limit. Vrací název souboru ("" = nepovedlo se)."""
+def backup_database(kind: str = "daily", progress_fn=None) -> str:
+    """Vytvoří zálohu databáze a smaže nejstarší nad limit. Vrací název souboru ("" = nepovedlo se).
+    progress_fn(0..1) = průběh (záloha před aktualizací, 2.17.0-dev.3 – na vytíženém NASu trvala i 2 minuty)."""
     import sqlite3
     if kind not in BACKUP_KEEP:
         kind = "daily"
@@ -1518,7 +1674,15 @@ def backup_database(kind: str = "daily") -> str:
         try:
             dst_c = sqlite3.connect(dst + ".tmp")
             try:
-                src_c.backup(dst_c)
+                if progress_fn:
+                    def _bk(status, remaining, total):
+                        try:
+                            progress_fn(1.0 - (remaining / total) if total else 1.0)
+                        except Exception:
+                            pass
+                    src_c.backup(dst_c, pages=256, progress=_bk)
+                else:
+                    src_c.backup(dst_c)
             finally:
                 dst_c.close()
         finally:
@@ -1645,7 +1809,6 @@ def perform_cluster_self_update(reason: str = "manual") -> dict:
             return {"ok": True, "started": False, "already_running": True, "phase": st.get("phase")}
         if reason == "auto" and manager_update_blocked(st.get("remote_version") or ""):
             return {"ok": False, "detail": "blocked"}
-        backup_database("update")          # D2: záloha DB před každou aktualizací Manageru
         st["updating"] = True
         st["phase"] = "pulling"
         st["last_error"] = ""
@@ -1660,6 +1823,10 @@ def perform_cluster_self_update(reason: str = "manual") -> dict:
         ua = f"HB-Cluster-Manager/{MANAGER_VERSION}"
         target = str(st.get("remote_version") or "")
         try:
+            # D2: záloha DB před každou aktualizací Manageru – na pozadí s průběhem (2.17.0-dev.3; dřív v požadavku
+            # tlačítka, web na vytíženém NASu skoro 2 minuty nic neukázal)
+            _set_ota_progress(1, 1.0, {"detail": T("ota_prog_backup", 0)})
+            backup_database("update", progress_fn=lambda f: _set_ota_progress(1, 1.0 + 4.0 * f, {"detail": T("ota_prog_backup", int(f * 100))}))
             mgr_image = get_manager_image()
             append_manager_log(T("mgr_ghcr_pull_started", mgr_image, reason))
             res = dsu.trigger_self_recreate(
@@ -1729,14 +1896,140 @@ orphaned_disk_missing_since = {} # job_id -> first_missing_ts
 disk_hold_entered_ts = {}        # job_id -> ts when WAITING_DISK was entered
 
 
-def get_output_storage_telemetry() -> dict:
-    out_dir = get_manager_outputs_dir()
-    free_b, total_b = 0, 0
+class StorageProbe:
+    """Složky Inputs a Outputs na NASu (2.17.0-dev.3): existence, zápis, volné místo a jestli disk vůbec odpovídá – zjišťuje
+    vlákno na pozadí každých PERIOD_S, web (stav, Příprava) jen čte poslední výsledek. Dřív se to zjišťovalo přímo v dotazu
+    webu: když disk NASu visel (22. 12. 2026, plný svazek btrfs), visel i stav a web zůstal prázdný.
+    Každé čtení běží ve vlastním vlákně; trvá-li déle než SLOW_S, je složka „neodpovídá“ (od kdy) a další čtení té složky
+    se nespustí, dokud to visící nedoběhne (vlákna se nehromadí)."""
+    PERIOD_S = 10.0
+    SLOW_S = 8.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.res = {}           # "inputs" / "outputs" → {ts, exists, writable, total, free, dev}
+        self.running = {}       # "inputs" / "outputs" → začátek běžícího čtení
+        self._th = None
+
+    def dirs(self) -> dict:
+        return {"inputs": get_manager_inputs_dir(), "outputs": get_manager_outputs_dir()}
+
+    @staticmethod
+    def _read(path: str, want_write: bool) -> dict:
+        r = {"ts": time.time(), "exists": False, "writable": False, "total": 0, "free": 0, "dev": None}
+        try:
+            st = os.stat(path)
+            r["exists"] = os.path.isdir(path)
+            r["dev"] = int(st.st_dev)
+            r["writable"] = bool(want_write and os.access(path, os.W_OK))
+            u = shutil.disk_usage(path)
+            r["total"], r["free"] = int(u.total), int(u.free)
+        except Exception:
+            pass
+        return r
+
+    def _probe_one(self, key: str, path: str):
+        try:
+            r = self._read(path, key == "outputs")
+            with self.lock:
+                self.res[key] = r
+        finally:
+            with self.lock:
+                self.running.pop(key, None)
+
+    def probe(self, wait_s: float = 0.0):
+        ths = []
+        for key, path in self.dirs().items():
+            with self.lock:
+                if key in self.running:
+                    continue                  # předchozí čtení ještě visí
+                self.running[key] = time.time()
+            th = threading.Thread(target=self._probe_one, args=(key, path), name=f"hb-storage-{key}", daemon=True)
+            th.start()
+            ths.append(th)
+        end = time.time() + wait_s
+        for th in ths:
+            th.join(max(0.0, end - time.time()))
+
+    def _loop(self):
+        while True:
+            try:
+                self.probe(0)
+            except Exception:
+                pass
+            time.sleep(self.PERIOD_S)
+
+    def start(self):
+        self.probe(5.0)                       # první výsledek hned (stav po startu nemá ukázat „není připojeno“)
+        if self._th is None or not self._th.is_alive():
+            self._th = threading.Thread(target=self._loop, name="hb-storage-probe", daemon=True)
+            self._th.start()
+
+    def get(self, key: str) -> dict:
+        with self.lock:
+            r = dict(self.res.get(key) or {})
+            since = self.running.get(key)
+        if not r:                             # ještě nic (testy bez startu Manageru): přečíst hned
+            r = self._read(self.dirs()[key], key == "outputs")
+            with self.lock:
+                self.res.setdefault(key, r)
+        r["stalled_since"] = int(since) if since and time.time() - since > self.SLOW_S else 0
+        return r
+
+
+STORAGE = StorageProbe()
+
+
+def nas_volumes_view() -> list:
+    """Svazky s Inputs a Outputs pro web: místo a jestli odpovídají. Leží-li obě složky na tomtéž svazku, je jeden řádek.
+    low = zbývá méně než Nastavení nas_low_pct (0 = nehlídat)."""
+    pct_lim = float(getattr(AppState, "nas_low_pct", 2.0) or 0)
+    out, seen = [], {}
+    for key in ("inputs", "outputs"):
+        r = STORAGE.get(key)
+        tot, free = int(r.get("total") or 0), int(r.get("free") or 0)
+        dev = r.get("dev")
+        if dev is not None and dev in seen and tot and seen[dev]["total_gb"] == round(tot / 1024 ** 3, 1):
+            seen[dev]["dirs"].append(key)
+            seen[dev]["stalled_since"] = max(seen[dev]["stalled_since"], int(r.get("stalled_since") or 0))
+            continue
+        pct = round(free * 100.0 / tot, 2) if tot else None
+        v = {"dirs": [key], "total_gb": round(tot / 1024 ** 3, 1), "free_gb": round(free / 1024 ** 3, 1), "free_pct": pct,
+             "low": bool(pct_lim > 0 and pct is not None and pct < pct_lim), "stalled_since": int(r.get("stalled_since") or 0),
+             "exists": bool(r.get("exists"))}
+        out.append(v)
+        if dev is not None:
+            seen[dev] = v
+    return out
+
+
+def nas_stall_view() -> dict:
+    """Nestíhá disk? Nejstarší z: čtení Inputs / Outputs, zápis logu do /data, uložení klíčů workerů a přihlášení.
+    {"since": čas, "where": inputs | outputs | data} nebo {}."""
+    cands = []
+    for key in ("inputs", "outputs"):
+        st_ = STORAGE.get(key).get("stalled_since")
+        if st_:
+            cands.append((st_, key))
+    lw = LOG_WRITER.stall()
+    if lw:
+        cands.append((lw["since"], "data"))
     try:
-        if os.path.exists(out_dir):
-            total_b, _, free_b = shutil.disk_usage(out_dir)
+        import security as _sec
+        b = float(_sec.SAVER.busy_since or 0)
+        if b and time.time() - b > LogFileWriter.STALL_S:
+            cands.append((int(b), "data"))
     except Exception:
         pass
+    if not cands:
+        return {}
+    since, where = min(cands)
+    return {"since": int(since), "where": where}
+
+
+def get_output_storage_telemetry() -> dict:
+    r = STORAGE.get("outputs")             # 2.17.0-dev.3: z hlídání na pozadí, dotaz webu na disk nesahá
+    free_b, total_b = int(r.get("free") or 0), int(r.get("total") or 0)
 
     now_t = time.time()
     with upload_reservation_lock:

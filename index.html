@@ -227,7 +227,9 @@ Core UI Architecture:
     .hb-aud-src { width: 64%; max-width: 0; min-width: 17em; }
     .hb-aud-name { width: 36%; max-width: 0; min-width: 11em; }
     .hb-aud-src > div { flex-wrap: wrap; }
-    .hb-aud-src select { flex: 1 1 13em; }
+    /* 2.17.0-dev.3: sloupec akcí má od dev.2 i tlačítko zvukových filtrů – výběr zdroje se zúží dřív, než štítek „jádro je
+       uvnitř“ a Rozdělit spadnou na druhý řádek (řádek sloučené DTS-HD MA byl vyšší než ostatní) */
+    .hb-aud-src select { flex: 1 1 10em; }
     .hb-tbl[data-ed-aud-tbl] .hb-col-act { background: #090d16; }
     /* 2.16.0-dev.31 (VZ-01): v Přípravě v užším okně tlačítka vpravo leží přes sloupec Stav – buňka má podklad karty a stejný
        nádech jako řádek (vybraný, série, úloha, najetí myší), aby text pod tlačítky neprosvítal */
@@ -981,6 +983,29 @@ Core UI Architecture:
   <div class="flex-1 w-full relative flex flex-col">
   <div class="flex-1 max-w-[1640px] w-full mx-auto px-2.5 sm:px-5 pt-4 pb-24 md:pb-4 flex flex-col items-start">
     <main :class="selDockTab ? 'pb-28' : ''" class="flex-1 min-w-0 max-w-[1600px] w-full">
+
+      <!-- NAS NESTÍHÁ / TÉMĚŘ PLNÝ SVAZEK (2.17.0-dev.3) -->
+      <div v-if="nasStall" data-nas-stall class="mb-4 bg-gradient-to-r from-rose-950/90 via-slate-900 to-rose-950/70 border-2 border-rose-500 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+        <div class="space-y-0.5 min-w-0">
+          <div class="text-sm font-black text-white flex items-center gap-2 flex-wrap">
+            <span class="bg-rose-500 text-white text-xs font-black px-2 py-0.5 rounded flex items-center gap-1 hb-sync-pulse"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('nas_stall_badge') }}</span></span>
+            <span>{{ t('nas_stall_text', formatElapsedShort(nasStall.secs), t('nas_where_' + nasStall.where)) }}</span>
+          </div>
+          <div class="text-xs text-rose-200">{{ t('nas_stall_sub') }}</div>
+        </div>
+      </div>
+      <div v-for="v in nasLowVols" :key="'nl' + v.dirs.join()" data-nas-low class="mb-4 bg-gradient-to-r from-amber-950/90 via-slate-900 to-amber-950/60 border-2 border-amber-400 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+        <div class="space-y-0.5 min-w-0 flex-1">
+          <div class="text-sm font-black text-white flex items-center gap-2 flex-wrap">
+            <span class="bg-amber-400 text-slate-950 text-xs font-black px-2 py-0.5 rounded flex items-center gap-1"><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('nas_low_badge') }}</span></span>
+            <span>{{ nasLowText(v) }}</span>
+          </div>
+          <div class="text-xs text-amber-200">{{ t('nas_low_sub') }}</div>
+        </div>
+        <button type="button" @click="handleHeaderNotificationClick({ action: 'open_storage' })" class="hb-btn hb-btn-sec hb-btn-s shrink-0">
+          <span class="ico-box" v-html="ico('settings', 'w-4 h-4')"></span><span>{{ t('nas_low_btn') }}</span>
+        </button>
+      </div>
 
       <div v-if="state.output_storage?.is_low_space || totalWaitingDiskCount > 0" class="mb-4 bg-gradient-to-r from-amber-950/90 via-slate-900 to-rose-950/80 border-2 border-amber-400 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg">
         <div class="space-y-0.5">
@@ -4141,6 +4166,19 @@ Core UI Architecture:
                   <span class="text-[11px] text-slate-400">{{ t('set_guard_min_desc') }}</span>
                 </div>
                 <input type="number" name="min_free_output_gb" :aria-label="t('aria_out_reserve_gb')" min="1" max="500" step="1" v-model.number="state.settings.min_free_output_gb" @keydown.enter="saveGlobalSettings()" class="hb-field-lg font-mono font-bold text-sky-300">
+              </div>
+              <div id="nasGuardCard" class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center hb-well p-3">
+                <div>
+                  <label class="block text-xs font-bold text-slate-200">{{ t('set_nas_low_lbl') }}</label>
+                  <span class="text-[11px] text-slate-400">{{ t('set_nas_low_desc') }}</span>
+                  <div v-for="v in (state.nas_volumes || [])" :key="'nv' + v.dirs.join()" v-show="v.total_gb > 0" class="text-[11px] font-mono mt-1" :class="v.low ? 'text-amber-300' : 'text-slate-500'">
+                    {{ nasDirs(v) }}: {{ nasSize(v.free_gb) }} / {{ nasSize(v.total_gb) }} ({{ nasPct(v.free_pct) }} %)
+                  </div>
+                </div>
+                <div class="flex items-center gap-2">
+                  <input type="number" name="nas_low_pct" :aria-label="t('aria_nas_low_pct')" min="0" max="50" step="0.5" v-model.number="state.settings.nas_low_pct" @keydown.enter="saveGlobalSettings()" class="hb-field-lg font-mono font-bold text-sky-300">
+                  <span class="text-sm text-slate-400 font-mono">%</span>
+                </div>
               </div>
               <div class="hb-set">
                 <button type="button" role="switch" :aria-checked="Boolean(state.settings.continue_encoding_on_disk_full)" @click="state.settings.continue_encoding_on_disk_full = !state.settings.continue_encoding_on_disk_full; saveGlobalSettings()" class="w-full text-left flex items-start gap-3 cursor-pointer pt-1">

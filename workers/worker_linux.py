@@ -1070,18 +1070,9 @@ def extract_x265_version(hb_path):
     ck = ("x265",) + (_get_bin_cache_key(hb_path) or (hb_path,))
     if ck in _bin_probe_cache:
         return _bin_probe_cache[ck]
-    try:
-        with open(hb_path, "rb") as f:
-            rb = f.read()
-        ms = re.search(rb"HEVC encoder version (\d+\.\d+)", rb)
-        if ms:
-            ver = ms.group(1).decode("utf-8", errors="ignore")
-            _bin_probe_cache[ck] = ver
-            return ver
-    except Exception:
-        pass
-    _bin_probe_cache[ck] = "4.1"
-    return "4.1"
+    ver = wc.extract_x265_version(hb_path) or "?"      # z binárky, jinak podle verze HandBrake (2.17.0-dev.3; dřív „4.1“)
+    _bin_probe_cache[ck] = ver
+    return ver
 
 
 def _read_cgroup_cpu_quota_cores():

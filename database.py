@@ -72,14 +72,42 @@ DATA_DIR_PERSISTENT = (not IN_CONTAINER) or _on_mounted_volume(DATA_DIR)
 DB_PATH = os.path.join(DATA_DIR, "cluster.db")
 SQLALCHEMY_DATABASE_URL = f"sqlite:///{DB_PATH}"
 
+# 2.17.0-dev.3: spojení se otevírají předem (warm_pool) a zůstávají otevřená. Nové spojení k SQLite mění vlastníka souboru
+# -shm (proces běží jako root) a to na zaseklém disku visí stejně jako zápis – web pak nedostal spojení ani pro čtení.
+POOL_SIZE = 40
+POOL_WARM = 32
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
     connect_args={"check_same_thread": False, "timeout": 30.0},
-    pool_size=20,
+    pool_size=POOL_SIZE,
     max_overflow=40,
     pool_timeout=60.0,
     pool_pre_ping=True,
 )
+
+
+def warm_pool(n: int = POOL_WARM) -> int:
+    """Otevře n spojení a vrátí je do poolu (zůstanou otevřená pro chvíle, kdy disk nestíhá). Vrací počet."""
+    conns = []
+    try:
+        for _ in range(max(0, min(int(n), POOL_SIZE))):
+            c = engine.raw_connection()
+            conns.append(c)
+            cur = c.cursor()            # první čtení otevře i soubory -wal a -shm (jinak až při prvním dotazu)
+            try:
+                cur.execute("SELECT count(*) FROM sqlite_master")
+                cur.fetchall()
+            finally:
+                cur.close()
+    except Exception:
+        pass
+    finally:
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+    return len(conns)
 
 # Per-thread SQLite transaction mode: True -> BEGIN IMMEDIATE (wait up to busy_timeout instead of immediate SQLITE_BUSY).
 _tx_local = threading.local()
@@ -91,12 +119,20 @@ def set_tx_immediate(enabled: bool) -> bool:
     return prev
 
 
+_wal_set = [False]
+
+
 @event.listens_for(engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, connection_record):
     # Disable pysqlite implicit BEGIN so SQLAlchemy's "begin" event controls BEGIN vs BEGIN IMMEDIATE cleanly.
     dbapi_connection.isolation_level = None
     cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL")
+    if not _wal_set[0]:
+        # 2.17.0-dev.3: režim WAL je uložený v souboru databáze – stačí jednou. Dřív ho nastavovalo každé nové spojení
+        # a čekalo přitom na zámek zápisu: když zápis visel (disk NASu nestíhal), nová spojení pro čtení (web) visela
+        # s ním a stav, Dokončené ani Příprava se nenačetly.
+        cursor.execute("PRAGMA journal_mode=WAL")
+        _wal_set[0] = str((cursor.fetchone() or [""])[0]).lower() == "wal"
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=30000")
     cursor.execute("PRAGMA cache_size=-16000")

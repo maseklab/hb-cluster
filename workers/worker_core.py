@@ -246,8 +246,26 @@ def rekey_pending_audio_titles(old_dest: str, new_dest: str):
             _pending_audio_titles[os.path.abspath(new_dest)] = val
 
 
+# x265 ve vydaných HandBrake (ověřeno převodem: „x265 [info]: HEVC encoder version …“). V binárce je verze x265 jen jako
+# samostatný řetězec, ve zkomprimovaném HandBrakeCLI pro Linux (staticx) vůbec – podle textu ji nejde najít (do
+# 2.17.0-dev.2 ukazoval worker vždy „4.1“, HandBrake 1.12.0 má x265 4.4).
+X265_BY_HB = {"1.12": "4.4", "1.11": "4.1", "1.10": "4.1", "1.9": "4.1", "1.8": "4.0"}
+
+
+def x265_for_hb(hb_ver: str) -> str:
+    """Verze x265 podle verze HandBrake („1.12.0“ → „4.4“); novější HandBrake, který tabulka nezná → „?“, neznámá → ""."""
+    m = re.match(r"^(\d+)\.(\d+)", str(hb_ver or ""))
+    if not m:
+        return ""
+    mm = f"{int(m.group(1))}.{int(m.group(2))}"
+    if mm in X265_BY_HB:
+        return X265_BY_HB[mm]
+    return "?" if (int(m.group(1)), int(m.group(2))) > (1, 12) else ""
+
+
 def extract_x265_version(hb_bin: str) -> str:
-    """Zjistí verzi vestavěného x265 přímo z binárky HandBrakeCLI (s keší podle velikosti a času změny)."""
+    """Verze vestavěného x265 v HandBrakeCLI (s keší podle velikosti a času změny): z textu binárky, jinak podle verze
+    HandBrake (2.17.0-dev.3)."""
     if not hb_bin or not os.path.isfile(hb_bin):
         return ""
     try:
@@ -259,6 +277,9 @@ def extract_x265_version(hb_bin: str) -> str:
             raw = f.read()
         m = re.search(rb"HEVC encoder version (\d+\.\d+(?:\+\d+)?)", raw)
         ver = m.group(1).decode("ascii", errors="ignore").split("+")[0] if m else ""
+        del raw
+        if not ver:
+            ver = x265_for_hb(hb_cli_version(hb_bin))
         if len(_x265_ver_cache) > 16:
             _x265_ver_cache.clear()
         _x265_ver_cache[ck] = ver
