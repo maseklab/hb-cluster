@@ -347,7 +347,7 @@ const HB_APP = createApp({
             save: { open: false, name: '', desc: '', replace: false, busy: false },
             queued: [],
             af: -1,                    // 2.17.0-dev.2: okno zvukových filtrů stopy (index v AudioTracks, -1 = zavřené)
-            fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'result', zoom: 'fit', big: null, bigBusy: false, hold: false } },
+            fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'result', zoom: 'fit', big: null, alt: null, bigBusy: false, hold: false, drag: false } },
       edOpts: null,                  // nabídky editoru z HandBrakeCLI Manageru (/api/v2/editor/options)
       edEnc: {},                     // kodér → předvolby, ladění, profily, levely
       edJobForce: 0,                 // úloha otevřená jinde: druhé kliknutí na Upravit ji otevře i tak
@@ -541,6 +541,8 @@ const HB_APP = createApp({
         analytics: {}
       },
       historyList: [],
+      historyTotal: -1,            // kolik dokončených úloh je v databázi (-1 = ještě se nenačetly; při načítání po částech víc než historyList)
+      historyLoading: false,
       logsData: { manager_logs: [], workers_with_logs: [], selected_worker: 'ALL', worker_logs: [] },
       changelogText: '',
       inspectModal: { open: false, data: null },
@@ -1945,7 +1947,7 @@ const HB_APP = createApp({
     },
     filterShownInfo() {
       const qAll = (this.state.queue || []).length;
-      if (this.activeTab === 'history') return { shown: this.sortedHistory.length, total: this.historyList.length };
+      if (this.activeTab === 'history') return { shown: this.sortedHistory.length, total: this.historyLoading ? this.historyTotal : this.historyList.length };
       if (this.activeTab === 'search') return { shown: this.filteredQueue.length + this.sortedHistory.length + this.searchPrepItems.length, total: qAll + this.historyList.length + (this.searchInPrep ? (this.prep.items || []).length : 0) };
       return { shown: this.filteredQueue.length, total: qAll };
     },
@@ -4781,9 +4783,13 @@ const HB_APP = createApp({
       }).filter(Boolean);
     },
     // Skutečné stopy hotového souboru (j.out – od workeru 2.16.0-dev.18) vedle plánu: ok = true / false, null = nejde ověřit
+    // Příznaky stopy v hotovém souboru (2.17.0-dev.7): pro neslyšící, původní, komentář, popis pro nevidomé
+    outTrackFlags(t) {
+      return ['hearing_impaired', 'original', 'comment', 'visual_impaired'].filter(k => ((t || {}).fl || []).includes(k)).map(k => (k === 'hearing_impaired' ? 'SDH' : this.t('trk_fl_' + k)));
+    },
     outTrackLabel(t) {
       const ch = { 1: '1.0', 2: '2.0', 6: '5.1', 7: '6.1', 8: '7.1' }[t.ch] || (t.ch ? t.ch + ' ch' : '');
-      return [t.codec, ch, t.br && !/^(LPCM|FLAC|ALAC|DTS-HD MA|TrueHD)/.test(t.codec) ? t.br : ''].filter(Boolean).join(' ');
+      return [t.codec, ch, t.br && !/^(LPCM|FLAC|ALAC|DTS-HD MA|TrueHD)/.test(t.codec) ? t.br : ''].filter(Boolean).join(' ') + this.outTrackFlags(t).map(x => ' · ' + x).join('');
     },
     planChecked(j) {
       const rows = this.planRows(j);
@@ -4882,7 +4888,7 @@ const HB_APP = createApp({
       const fl = (x) => [x.forced ? this.t('prep_sub_forced') : '', x.sdh ? 'SDH' : '', x.burn ? this.t('prep_sub_burn') : ''].filter(Boolean).join(' ');
       this.planSubPairs(j).forEach(({ p, t }, i) => {
         rows.push({ k: 's' + i, ico: 'subs', lang: p ? (p.lang === 'fas' ? this.t('prep_sub_fas') : p.lang || 'und') : (t && t.lang) || '', src: p ? this.t('plan_sub_src') : '–', how: p ? (p.burn ? this.t('prep_sub_burn') : this.t('plan_how_copy')) : this.t('plan_sub_added'),
-          out: p ? (fl(p) || this.t('plan_sub_full')) : '–', real: t ? [t.codec, t.forced ? this.t('prep_sub_forced') : ''].filter(Boolean).join(' ') : (rs && !(p && p.burn) ? this.t('plan_sub_none') : ''), ok: t ? true : null });
+          out: p ? (fl(p) || this.t('plan_sub_full')) : '–', real: t ? [t.codec, t.forced ? this.t('prep_sub_forced') : ''].filter(Boolean).join(' ') + this.outTrackFlags(t).map(x => ' · ' + x).join('') : (rs && !(p && p.burn) ? this.t('plan_sub_none') : ''), ok: t ? true : null });
       });
       return rows;
     },
@@ -7278,7 +7284,7 @@ const HB_APP = createApp({
         needFork: false, forkOf: 0, qTask: null, qBase: '', nameManual: false, closeAsk: false, closeNoAsk: false,
         save: { open: false, name: '', desc: '', replace: false, busy: false },
         // 2.16.0-dev.17 (N4): náhled výchozí Po převodu, kliknutí nebo podržení = Původní
-        fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'result', zoom: 'fit', big: null, bigBusy: false, hold: false } });
+        fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'result', zoom: 'fit', big: null, alt: null, bigBusy: false, hold: false, drag: false } });
       clearTimeout(this._edFrTimer);
       clearTimeout(this._edBigTimer);
       this._edSentSeq = 0;           // nový editor: nic neodeslaného (zavření bez úprav úlohu nemění – 2.16.0-dev.4)
@@ -7827,20 +7833,23 @@ const HB_APP = createApp({
       const fr = this.ed.fr;
       const n = (fr.frames || []).length;
       if (!n) return;
+      this.edPanKeep();
       fr.i = (Number(i) + n) % n;
       const hit = this._edBigCache && this._edBigCache.get(this.edBigKey(fr.i, this.edBigView()));
-      if (hit) { fr.big = hit; fr.bigBusy = false; this.edFramePrefetch(); return; }
+      if (hit) { fr.big = hit; fr.bigBusy = false; this.edPanApply(); this.edFramePrefetch(); this.edFrameAltLoad(); return; }
       this.edFrameBigLoad();
     },
     edFrameSet(mode, zoom) {
       const fr = this.ed.fr;
       const before = this.edBigView();
+      this.edPanKeep();
       if (mode) fr.mode = mode;
+      if (zoom && zoom !== fr.zoom) this._edPanAt = null;            // 100 % začíná uprostřed obrazu
       if (zoom) fr.zoom = zoom;
       // přizpůsobit oknu: velký snímek je vždy Po převodu (Původní = snímek editoru), takže přepnutí nic nenačítá
-      if (this.edBigView() === before && fr.big && fr.big.i === fr.i) return;
+      if (this.edBigView() === before && fr.big && fr.big.i === fr.i) { this.edPanApply(); this.edFrameAltLoad(); return; }
       const hit = this._edBigCache && this._edBigCache.get(this.edBigKey(fr.i, this.edBigView()));
-      if (hit) { fr.big = hit; return; }
+      if (hit) { fr.big = hit; this.edPanApply(); this.edFrameAltLoad(); return; }
       this.edFrameBigLoad();
     },
     // který velký snímek je potřeba: 100 % = zvolený pohled, přizpůsobit oknu = vždy Po převodu (2.16.0-dev.17, N4)
@@ -7876,6 +7885,7 @@ const HB_APP = createApp({
       clearTimeout(this._edBigTimer);
       const seq = (this._edBigSeq = (this._edBigSeq || 0) + 1);
       const id = ed.id, i = fr.i, view = this.edBigView();
+      if (fr.big && fr.big.view === view) this.edPanKeep();                // změna ořezu nebo rozměru
       fr.bigBusy = true;
       const r = await this.apiFetch('/api/v2/prep/frames/view', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...this.edFramesReq(), i, view, geo: view === 'result' ? this.edGeo : null }) }, 60000).catch(() => null);
@@ -7899,7 +7909,9 @@ const HB_APP = createApp({
       if (res.state === 'ready') {
         this._edBigCache = this._edBigCache || new Map();
         this._edBigCache.set(this.edBigKey(i, view), fr.big);
+        this.edPanApply();
         this.edFramePrefetch();
+        this.edFrameAltLoad();
       }
     },
     // 2.16.0-dev.17 (N4): náhled výchozí Po převodu; podržení = Původní jen po dobu stisku, krátké kliknutí přepne
@@ -7915,6 +7927,94 @@ const HB_APP = createApp({
       if (quick) this.edFrameSet(this.ed.fr.mode === 'result' ? 'source' : 'result');
     },
     edFrameLeave() { this.ed.fr.hold = false; },
+    // 100 % (2.17.0-dev.7): tažení myší posouvá obraz v rámečku, krátké kliknutí přepne Po převodu / Původní, podržení bez
+    // pohybu ukáže druhý pohled jen po dobu stisku. Na dotyku posouvá prst (prohlížeč sám), klepnutí přepne.
+    edFrame100() {
+      const fr = this.ed.fr, a = fr.alt;
+      return fr.hold && fr.big && a && a.i === fr.i && a.view !== fr.big.view && a.key === this.edBigKey(fr.i, a.view) ? a : fr.big;
+    },
+    edPanDown(ev) {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      const box = ev.currentTarget.closest('[data-ed-fr-view]');
+      if (!box) return;
+      clearTimeout(this._edPanTimer);
+      const p = this._edPan = { box, x: ev.clientX, y: ev.clientY, l: box.scrollLeft, t: box.scrollTop, at: Date.now(), moved: false, touch: ev.pointerType === 'touch' };
+      if (!p.touch) { try { ev.currentTarget.setPointerCapture(ev.pointerId); } catch (e) { /* nic */ } }
+      this._edPanTimer = setTimeout(() => { if (this._edPan === p && !p.moved) { this.edPanSave(box); this.ed.fr.hold = true; this.edPanApply(); } }, 280);
+    },
+    edPanMove(ev) {
+      const p = this._edPan;
+      if (!p) return;
+      const dx = ev.clientX - p.x, dy = ev.clientY - p.y;
+      if (!p.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+      if (!p.moved) {
+        p.moved = true;
+        clearTimeout(this._edPanTimer);
+        if (this.ed.fr.hold) { p.l = p.box.scrollLeft; p.t = p.box.scrollTop; p.x = ev.clientX; p.y = ev.clientY; }
+        this.ed.fr.drag = !p.touch;
+        return;
+      }
+      if (p.touch) return;
+      p.box.scrollLeft = p.l - dx;
+      p.box.scrollTop = p.t - dy;
+    },
+    edPanUp(cancel) {
+      const p = this._edPan, fr = this.ed.fr;
+      clearTimeout(this._edPanTimer);
+      this._edPan = null;
+      fr.drag = false;
+      if (!p) return;
+      const held = fr.hold;
+      this.edPanSave(p.box);
+      fr.hold = false;
+      if (!cancel && !p.moved && !held) this.edFrameSet(fr.mode === 'result' ? 'source' : 'result');
+      else if (held) this.edPanApply();
+    },
+    // Místo filmu uprostřed rámečku (0–1 v obraze po ořezu), aby přepnutí pohledu i snímku zůstalo na stejném místě
+    edPanCrop(big) {
+      const c = big && big.view === 'source' ? this.edCropBox : null;
+      return c ? { l: c.l / 100, t: c.t / 100, w: Math.max(0.05, 1 - (c.l + c.r) / 100), h: Math.max(0.05, 1 - (c.t + c.b) / 100) } : { l: 0, t: 0, w: 1, h: 1 };
+    },
+    edPanSave(box) {
+      if (this.ed.fr.zoom !== '100' || !box || !box.scrollWidth) return;
+      const c = this.edPanCrop(this.edFrame100());
+      this._edPanAt = { x: ((box.scrollLeft + box.clientWidth / 2) / box.scrollWidth - c.l) / c.w, y: ((box.scrollTop + box.clientHeight / 2) / box.scrollHeight - c.t) / c.h };
+    },
+    // Kolečko, posuvník nebo prst posouvá prohlížeč sám – místo si zapamatovat, než se snímek nebo pohled vymění
+    edPanKeep() {
+      const fr = this.ed.fr;
+      if (fr.zoom === '100' && fr.big && fr.big.state === 'ready' && !fr.hold) this.edPanSave(this.edFramesEl && this.edFramesEl.querySelector('[data-ed-fr-view]'));
+    },
+    edPanApply() {
+      this.$nextTick(() => {
+        const box = this.edFramesEl && this.edFramesEl.querySelector('[data-ed-fr-view]');
+        if (!box || this.ed.fr.zoom !== '100') return;
+        const c = this.edPanCrop(this.edFrame100()), at = this._edPanAt || { x: 0.5, y: 0.5 };
+        box.scrollLeft = Math.max(0, (c.l + at.x * c.w) * box.scrollWidth - box.clientWidth / 2);
+        box.scrollTop = Math.max(0, (c.t + at.y * c.h) * box.scrollHeight - box.clientHeight / 2);
+      });
+    },
+    async edFrameAltLoad() {
+      // 100 %: druhý pohled téhož snímku předem, ať ho podržení ukáže hned
+      const ed = this.ed, fr = ed.fr;
+      if (!ed.open || fr.state !== 'ready' || fr.zoom !== '100') return;
+      const view = this.edBigView() === 'result' ? 'source' : 'result', i = fr.i, id = ed.id, key = this.edBigKey(i, view);
+      const hit = this._edBigCache && this._edBigCache.get(key);
+      if (hit) { fr.alt = { ...hit, key }; return; }
+      if (this._edAltKey === key) return;                 // už se připravuje
+      this._edAltKey = key;
+      const r = await this.apiFetch('/api/v2/prep/frames/view', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...this.edFramesReq(), i, view, geo: view === 'result' ? this.edGeo : null }) }, 60000).catch(() => null);
+      this._edAltKey = '';
+      const res = r && r.ok ? await r.json().catch(() => ({})) : null;
+      if (!ed.open || ed.id !== id || !res || res.state !== 'ready' || !res.url) return;
+      const img = new Image();
+      img.src = res.url;
+      await img.decode().catch(() => null);
+      this._edBigCache = this._edBigCache || new Map();
+      this._edBigCache.set(key, { ...res, view, i });
+      if (ed.id === id && fr.i === i) fr.alt = { ...res, view, i, key };
+    },
     // 2.16.0-dev.17 (N2): další varianta z otevřeného editoru – stejný název jako už odeslaná úloha → návrh „ - v2“
     edNameTaken() { return !this.ed.needFork && (this.ed.queued || []).some(q => q.name === this.ed.outName + ((this.ed.m && this.ed.m.out_ext) || '')); },
     edNameNext() { return this.edNameAuto() || (String(this.ed.outName || '') + ' - v' + ((this.ed.queued || []).length + 1)); },
@@ -7924,7 +8024,7 @@ const HB_APP = createApp({
       // 100 %: jeden bod snímku = jeden bod obrazovky (i na displeji s větším měřítkem)
       if (!big || !big.w || this.ed.fr.zoom !== '100') return {};
       const dpr = window.devicePixelRatio || 1;
-      return { width: (big.w / dpr) + 'px', maxWidth: 'none', height: 'auto' };
+      return { width: (big.w / dpr) + 'px', maxWidth: 'none', height: big.h ? (big.h / dpr) + 'px' : 'auto' };
     },
     // Výška náhledu v Rozměrech (2.16.0-dev.7): na širokém okně je náhled vlevo „přilepený“ nahoře a má se vejít celý
     // i s pásem snímků. Viditelná výška těla editoru se mění s patičkou (kontroly, varování), zbytek karty náhledu s textem
@@ -7961,14 +8061,6 @@ const HB_APP = createApp({
       if (!(avail > 0) || !(rest >= 0)) return;
       const v = Math.max(192, Math.floor(avail - rest - 6)) + 'px';
       if (body.style.getPropertyValue('--ed-frame-max') !== v) body.style.setProperty('--ed-frame-max', v);
-    },
-    edFrameCenter(ev) {
-      // 100 %: po načtení snímku posunout výřez doprostřed (jinak by byl vidět jen levý horní roh)
-      if (this.ed.fr.zoom !== '100') return;
-      const box = ev && ev.target && ev.target.closest ? ev.target.closest('[data-ed-fr-view]') : null;
-      if (!box) return;
-      box.scrollLeft = Math.max(0, (box.scrollWidth - box.clientWidth) / 2);
-      box.scrollTop = Math.max(0, (box.scrollHeight - box.clientHeight) / 2);
     },
     edFrameTime(f) { return f && f.pos != null ? this.prepFmtDur(f.pos) : ''; },
     async framesUsageLoad() {
@@ -9562,16 +9654,41 @@ const HB_APP = createApp({
         }
       }
     },
-    async fetchHistory() {
-      try {
-        const r = await this.apiFetch('/api/v2/history', { cache: 'no-store' });
-        if (r.ok) {
-          const d = await r.json();
-          // Zmrazený seznam: Vue nevytváří hluboké reaktivní proxy pro tisíce řádků historie
-          // (položky se v UI nikdy nemutují) -> výrazně rychlejší render záložky Dokončené.
-          this.historyList = Object.freeze((d.history || []).map(h => Object.freeze(h)));
-        }
-      } catch (e) {}
+    // Dokončené po částech (2.17.0-dev.7): první stránka se ukáže hned, starší úlohy se dočtou na pozadí a co už stránka má,
+    // se znovu nestahuje (dřív vždy celá historie najednou, na NASu s tisícem úloh dlouhé čekání). Slib skončí, až je seznam
+    // celý; další volání během načítání počká na jedno nové kolo.
+    fetchHistory() {
+      if (this._histRun) {
+        if (!this._histNext) this._histNext = this._histRun.then(() => { this._histNext = null; return this.fetchHistory(); });
+        return this._histNext;
+      }
+      this._histRun = this.historySync().catch(() => {}).then(() => { this._histRun = null; this.historyLoading = false; });
+      return this._histRun;
+    },
+    async historySync() {
+      const page = async (off, n, ids) => {
+        const r = await this.apiFetch(`/api/v2/history?limit=${n}&offset=${off}${ids ? '&with_ids=1' : ''}`, { cache: 'no-store' });
+        return r.ok ? r.json() : null;
+      };
+      const d = await page(0, 50, true);
+      if (!d || !Array.isArray(d.ids)) return;
+      const have = new Map(this.historyList.map(h => [h.id, h]));
+      const take = (rows) => (rows || []).forEach(h => have.set(h.id, Object.freeze(h)));
+      take(d.history);
+      // Zmrazený seznam: Vue nevytváří hluboké reaktivní proxy pro tisíce řádků historie
+      // (položky se v UI nikdy nemutují) -> výrazně rychlejší render záložky Dokončené.
+      const show = () => { this.historyList = Object.freeze(d.ids.filter(id => have.has(id)).map(id => have.get(id))); };
+      this.historyTotal = d.ids.length;
+      this.historyLoading = d.ids.some(id => !have.has(id));
+      show();
+      const STEP = 250;
+      for (let off = 0; off < d.ids.length; off += STEP) {
+        if (d.ids.slice(off, off + STEP).every(id => have.has(id))) continue;
+        const x = await page(off, STEP);
+        if (!x) return;
+        take(x.history);
+        show();
+      }
     },
     isSettingsEditLocked() {
       if (this.settingsDirty || this.isSavingSettings) return true;

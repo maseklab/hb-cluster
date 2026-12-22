@@ -5032,6 +5032,9 @@ class WorkerWindow:
         self._field(b, "name", wc.T("wnd_f_name"), a.name_var)
         self._field(b, "in", wc.T("wnd_f_in"), a.in_var, (wc.T("wnd_pick"), "folder", a.browse_in))
         self._field(b, "out", wc.T("wnd_f_out"), a.out_var, (wc.T("wnd_pick"), "folder", a.browse_out))
+        # 2.17.0-dev.7: smazané nebo přepsané složky vrátit na ty z Nastavení Manageru
+        UiButton(b, self.ui, wc.T("wnd_mgr_folders"), icon="refresh", size="s", command=a.folders_from_manager_clicked,
+                 tip=wc.T("wnd_mgr_folders_tip")).pack(anchor="w", pady=(self.ui.px(12), 0))
 
     def _refresh_unsaved(self):
         """Lišta „Neuložené změny“ u Připojení."""
@@ -6085,7 +6088,8 @@ class HandBrakeWorkerApp:
         self.log(wc.T('w_searching_hb_cluster_manager'))
 
         def _run_disc():
-            disc_url, resp = wc.discover_manager_udp()
+            cur = wc.sanitize_manager_url(self.config.get("server_url") or "")
+            disc_url, resp = wc.discover_manager_udp(known=[cur, *(self.config.get("known_manager_urls") or [])])
             if disc_url:
                 def _apply():
                     self.url_var.set(disc_url)
@@ -6097,7 +6101,17 @@ class HandBrakeWorkerApp:
                 self.run_in_main_thread(_apply)
             else:
                 self.log(wc.T('w_no_manager_responded_udp'))
-                self.run_in_main_thread(lambda: self.win.dialog(wc.T("wnd_nofind_t"), wc.T("wnd_nofind_d"), [(wc.T("wnd_understood"), "check", "pri", None)], icon="search"))
+                # 2.17.0-dev.7: hledání v síti nic nenašlo, ale worker svůj Manager na dosavadní adrese má → říct to
+                real = wc.probe_manager_url(cur) if cur else ""
+                other = ((resp or {}).get("_foreign_managers") or [""])[0]
+                if real:
+                    self.log(wc.T('w_find_have_mgr', real))
+                    args = (wc.T("wnd_find_have_t"), wc.T("wnd_find_have_d", real)), dict(icon="check", tone="info")
+                elif other:
+                    args = (wc.T("wnd_nofind_t"), wc.T("wnd_nofind_other", other)), dict(icon="search")
+                else:
+                    args = (wc.T("wnd_nofind_t"), wc.T("wnd_nofind_d")), dict(icon="search")
+                self.run_in_main_thread(lambda: self.win.dialog(*args[0], [(wc.T("wnd_understood"), "check", "pri", None)], **args[1]))
 
         threading.Thread(target=_run_disc, daemon=True).start()
 
@@ -7571,7 +7585,7 @@ class HandBrakeWorkerApp:
         self._last_udp_discovery_ts = time.time()
         try:
             cur = str(self.config.get("server_url") or "").rstrip("/")
-            disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True)
+            disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True, known=[cur])
             bound_id = wc.bound_manager_id()
             resp_mid = str((disc_resp or {}).get("manager_id") or "").strip()
             new = wc.probe_manager_url(disc_url) if disc_url and (not bound_id or not resp_mid or resp_mid == bound_id) else ""
@@ -7783,6 +7797,36 @@ class HandBrakeWorkerApp:
         for var, k in ((self.in_var, "inputs_dir"), (self.out_var, "outputs_dir")):
             if not str(var.get() or "").strip():
                 var.set(self.get_cfg_share_dir(k))
+
+    def folders_from_manager_clicked(self):
+        """Do polí Připojení doplní složky nastavené v Manageru (i ty, které uživatel dřív smazal) – uloží je až Uložit a ověřit.
+        Přihlášení k NASu si worker z Manageru bere průběžně sám."""
+        url = wc.sanitize_manager_url(self.config.get("server_url") or "")
+
+        def _run():
+            d = None
+            try:
+                r = api_request("GET", f"{url}/api/workers/{self.config.get('worker_name') or socket.gethostname()}/config", timeout=6)
+                d = r.json() if r.status_code == 200 else None
+            except Exception:
+                d = None
+            self.run_in_main_thread(lambda: _apply(d))
+
+        def _apply(d):
+            got = [(var, wc.sanitize_path((d or {}).get(k))) for var, k in ((self.in_var, "win_default_inputs_dir"), (self.out_var, "win_default_outputs_dir"))]
+            ok = [(wc.T("wnd_understood"), "check", "pri", None)]
+            if not isinstance(d, dict):
+                self.win.dialog(wc.T("wnd_mgr_folders"), wc.T("wnd_mgr_folders_err", url or "?"), ok)
+            elif not any(v for _var, v in got):
+                self.win.dialog(wc.T("wnd_mgr_folders"), wc.T("wnd_mgr_folders_none"), ok, icon="folder", tone="info")
+            elif all(str(var.get() or "").strip() == v for var, v in got if v):
+                self.win.dialog(wc.T("wnd_mgr_folders"), wc.T("wnd_mgr_folders_same"), ok, icon="check", tone="info")
+            else:
+                for var, v in got:
+                    if v:
+                        var.set(v)
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _adopt_manager_folders(self, d: dict) -> bool:
         """Nezadané složky doplní výchozími z Manageru – kromě těch, které uživatel schválně smazal. True = změna."""

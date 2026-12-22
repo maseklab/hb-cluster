@@ -30,6 +30,7 @@ import hb_encoders as hbe  # po manager_core – ten přidá složku workers do 
 import prep_rules as pr
 
 KEYS = ("lpcm", "dts", "forced", "clean")
+TRACK_FLAGS = ("hearing_impaired", "original", "comment", "visual_impaired")      # = klíče worker_core.TRACK_FLAGS
 DTS_MODES = ("keep_both", "merge")
 ORIGINS = ("settings", "preset", "manual")
 NO_PREMUX_MIN_WORKER = "2.16.0-dev.14"     # „Převést bez Pre-Muxu“ a ruční LPCM 1:1 u stopy (copy:pcm) umí worker od dev.14
@@ -373,12 +374,16 @@ def out_tracks(d) -> str:
         # MKV může mít kód B („cze“), plán má T („ces“)
         v = _s(x, 8).lower().split("-")[0]
         return ds_lang.get(v, v) or "und"
+    def _fl(x):
+        # příznaky stopy ze zdroje (2.17.0-dev.7): pro neslyšící, původní, komentář, popis pro nevidomé
+        lst = [k for k in TRACK_FLAGS if isinstance(x.get("fl"), list) and k in x["fl"]]
+        return {"fl": lst} if lst else {}
     from disc_structure import _LANG_B_TO_T as ds_lang
     a = [{"lang": _lg(x.get("lang")), "codec": _s(x.get("codec"), 24), "ch": _i(x.get("ch")), "br": _i(x.get("br")),
-          "title": _s(x.get("title"), 80), "def": bool(x.get("def"))}
+          "title": _s(x.get("title"), 80), "def": bool(x.get("def")), **_fl(x)}
          for x in (d.get("audio") or [])[:40] if isinstance(x, dict)]
     b = [{"lang": _lg(x.get("lang")), "codec": _s(x.get("codec"), 24), "title": _s(x.get("title"), 80),
-          "forced": bool(x.get("forced")), "def": bool(x.get("def"))}
+          "forced": bool(x.get("forced")), "def": bool(x.get("def")), **_fl(x)}
          for x in (d.get("subs") or [])[:60] if isinstance(x, dict)]
     # obraz (2.16.0-dev.29): zdroj, slib HandBrake a hotový soubor z kontroly obrazu workeru (picture_check)
     def _pic(x):

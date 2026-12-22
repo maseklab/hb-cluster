@@ -4990,7 +4990,11 @@ def api_v2_get_history(
     preset: str = "",
     sort: str = "completed_at",
     dir: str = "desc",
+    with_ids: int = 0,
 ):
+    """Dokončené úlohy. Web je bere po částech (limit, offset – 2.17.0-dev.7): první stránka je hned, zbytek na pozadí;
+    with_ids=1 přidá čísla všech úloh v pořadí, podle kterých web pozná, co už má a co mezitím zmizelo. Čísla a počet jdou
+    jen z indexu, celé řádky (za velkým zadáním úlohy) se čtou jen pro vrácenou část. limit=0 = všechno najednou."""
     with db_scope() as db:
         q_base = (
             db.query(models.Job)
@@ -5040,7 +5044,11 @@ def api_v2_get_history(
             q_ordered = q_ordered.limit(eff_limit)
 
         rows = [mc.serialize_job(j) for j in q_ordered.all()]
-        return {"history": rows, "total": total, "limit": eff_limit, "offset": eff_offset}
+        out = {"history": rows, "total": total, "limit": eff_limit, "offset": eff_offset}
+        if with_ids:
+            out["ids"] = [x[0] for x in q_base.with_entities(models.Job.id).order_by(
+                models.Job.completed_at.desc(), models.Job.id.desc()).all()]
+        return out
 
 
 @fastapi_app.get("/api/v2/jobs/{job_id}/inspect")

@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.7"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -971,7 +971,9 @@ def udp_discovery_responder_loop():
         logger.warning(f"UDP Discovery responder error on port {UDP_DISCOVERY_PORT}: {e}")
         return
 
-    last_reply = {}   # ip -> ts (max 1 odpověď / s na IP)
+    # (ip, port) -> ts, max 1 odpověď / s. V kontejneru přicházejí všesměrové dotazy všech počítačů z adresy brány Dockeru –
+    # jen podle IP by dotaz druhého počítače v téže sekundě zůstal bez odpovědi (2.17.0-dev.7).
+    last_reply = {}
     last_log = {}     # ip -> ts (max 1 zápis do logu / min na IP)
     while True:
         try:
@@ -980,12 +982,12 @@ def udp_discovery_responder_loop():
             if msg.startswith("HB_DISCOVER_MANAGER_V1"):
                 ip = str(addr[0] if addr else "")
                 now_t = time.time()
-                if now_t - last_reply.get(ip, 0.0) < 1.0:
+                if now_t - last_reply.get(addr, 0.0) < 1.0:
                     continue
                 if len(last_reply) > 1024:
                     last_reply.clear()
                     last_log.clear()
-                last_reply[ip] = now_t
+                last_reply[addr] = now_t
                 reply = json.dumps({
                     "magic": "HB_MANAGER_HERE",
                     "port": UDP_DISCOVERY_PORT,

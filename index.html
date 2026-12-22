@@ -181,6 +181,11 @@ Core UI Architecture:
     /* 2.16.0-dev.17 (N3): okénko RF nad tlačítkem (lišta výběru, detail zdroje) */
     .hb-rfpop { position: fixed; z-index: 70; width: min(22rem, calc(100vw - 1rem)); transform: translate(-50%, calc(-100% - 10px)); }
     /* 2.16.0-dev.17 (N4): náhled – co je vidět a nápověda podržení */
+    /* Dolní lišta na mobilu (2.17.0-dev.7): Chrome na Androidu mění safe-area-inset-bottom, jak se jeho vlastní dolní lišta schovává
+       a vrací. Jako okraj lišty měnil její výšku a lišta poskakovala – výška je proto stálá (největší okraj) a mění se jen poloha.
+       Prohlížeč bez safe-area-max-inset-bottom (Safari, starší Chrome): bottom 0 a okraj jako dřív. */
+    .hb-mnav { --hb-sab: env(safe-area-max-inset-bottom, env(safe-area-inset-bottom, 0px));
+      bottom: calc(env(safe-area-inset-bottom, 0px) - var(--hb-sab)); padding-bottom: var(--hb-sab); }
     .hb-fr-badge { position: absolute; top: 0.5rem; left: 0.5rem; background: rgba(2, 6, 23, 0.82); border: 1px solid #334155; color: #e2e8f0; font-size: 11px; font-weight: 700; border-radius: 0.375rem; padding: 0.15rem 0.5rem; pointer-events: none; }
     .hb-fr-badge.is-src { border-color: #b45309; color: #fcd34d; }
     .hb-fr-hint { position: absolute; bottom: 0.5rem; left: 50%; transform: translateX(-50%); background: rgba(2, 6, 23, 0.7); color: #94a3b8; font-size: 11px; border-radius: 999px; padding: 0.15rem 0.6rem; pointer-events: none; white-space: nowrap; }
@@ -1112,7 +1117,8 @@ Core UI Architecture:
           <div v-else-if="activeTab === 'history'" class="flex flex-wrap items-center justify-between gap-2 min-h-[32px]">
             <div class="flex items-center gap-1.5 flex-wrap">
               <span class="hb-eyebrow mr-1">{{ t('status_lbl') }}</span>
-              <span class="hb-pill hb-pill-emerald cursor-default"><span class="hb-pill-l">{{ t('completed_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ sortedHistory.length }} / {{ historyList.length }}</span></span>
+              <span class="hb-pill hb-pill-emerald cursor-default"><span class="hb-pill-l">{{ t('completed_lbl') }}<span class="hb-pill-sep">:</span></span><span class="hb-pill-n">{{ sortedHistory.length }} / {{ historyLoading ? historyTotal : historyList.length }}</span></span>
+              <span v-if="historyLoading" class="inline-flex items-center gap-1.5 text-xs text-slate-400" role="status" data-hist-loading><span class="ico-box animate-spin" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('hist_loading_older', historyList.length, historyTotal) }}</span>
             </div>
             <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap ml-auto">
               <button type="button" @click="toggleHistorySearch()" :aria-label="t('hist_search_tip')" :aria-expanded="isSearchPanelOpen ? 'true' : 'false'"
@@ -1578,7 +1584,7 @@ Core UI Architecture:
 
               <!-- ŘÁDKY DOKONČENÝCH ÚLOH (DYNAMICKÉ PŘESKLÁDÁNÍ NA UŽŠÍCH OKNECH PODOBNĚ JAKO VE FRONTĚ) -->
               <div class="divide-y divide-slate-800/70 text-xs">
-                <div v-if="stateLoaded && paginatedHistory.length === 0" class="p-8 text-center text-slate-400 italic">{{ t('empty_queue_msg') }}</div>
+                <div v-if="stateLoaded && historyTotal >= 0 && !historyLoading && paginatedHistory.length === 0" class="p-8 text-center text-slate-400 italic">{{ t('empty_queue_msg') }}</div>
                 <div v-for="h in paginatedHistory" :key="h.id" :data-hist-row="h.id" :class="flashJob === h.id ? 'hb-flash' : ''" class="p-3 hover:bg-slate-800/40 transition flex flex-col lg:flex-row lg:items-center justify-between gap-3 w-full">
                   <div class="flex items-start sm:items-center gap-2.5 flex-1 min-w-0">
                     <div class="w-5 shrink-0 pt-1 sm:pt-0 flex items-center">
@@ -6793,11 +6799,13 @@ Core UI Architecture:
                         <div class="text-amber-300"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ framesErrText(ed.fr.big.err) }}</div>
                         <button type="button" @click="edFrameBigLoad()" class="hb-link">{{ t('frames_retry') }}</button>
                       </div>
-                      <div v-else class="relative inline-block m-auto" :class="ed.fr.zoom === 'fit' ? 'max-w-full' : 'shrink-0'">
-                        <img :src="ed.fr.big.url" :alt="t('ed_frames_alt', ed.fr.i + 1)" :style="edFrameImgStyle(ed.fr.big)" :class="[ed.fr.zoom === 'fit' ? 'block max-w-full max-h-[54vh] hb-fr-max w-auto h-auto' : 'block', ed.fr.bigBusy ? 'opacity-60 transition-opacity' : '']" @load="edFrameCenter($event)" data-ed-fr-big>
+                      <!-- 2.17.0-dev.7: tažení posouvá, kliknutí přepne Po převodu / Původní, podržení ukáže druhý pohled -->
+                      <div v-else class="relative inline-block m-auto shrink-0 select-none" :class="ed.fr.drag ? 'cursor-grabbing' : 'cursor-grab'"
+                           @pointerdown="edPanDown($event)" @pointermove="edPanMove($event)" @pointerup="edPanUp()" @pointercancel="edPanUp(true)" @dragstart.prevent @contextmenu.prevent data-ed-fr-pan>
+                        <img :src="edFrame100().url" :alt="t('ed_frames_alt', ed.fr.i + 1)" draggable="false" :style="edFrameImgStyle(edFrame100())" class="block" :class="ed.fr.bigBusy ? 'opacity-60 transition-opacity' : ''" @load="edPanApply()" data-ed-fr-big>
                         <!-- 2.16.0-dev.15 (GUI-2.1.7e): po změně ořezu nebo rozměru se snímek skládá znovu – ukazatel načítání -->
                         <div v-if="ed.fr.bigBusy" class="absolute top-2 right-2 bg-slate-950/85 border border-sky-700 text-sky-300 text-[11px] font-bold rounded-md px-2 py-1 flex items-center gap-1.5" data-ed-fr-busy><span class="ico-box animate-spin" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('frames_updating') }}</div>
-                        <template v-if="ed.fr.big.view === 'source' && edCropBox && edCropBox.any">
+                        <template v-if="edFrame100().view === 'source' && edCropBox && edCropBox.any">
                           <div class="hb-crop-band" :style="{ top: 0, left: 0, right: 0, height: edCropBox.t + '%' }"></div>
                           <div class="hb-crop-band" :style="{ bottom: 0, left: 0, right: 0, height: edCropBox.b + '%' }"></div>
                           <div class="hb-crop-band" :style="{ top: edCropBox.t + '%', bottom: edCropBox.b + '%', left: 0, width: edCropBox.l + '%' }"></div>
@@ -6808,6 +6816,10 @@ Core UI Architecture:
                     </template>
                   </template>
                 </div>
+                <template v-if="ed.fr.zoom === '100' && ed.fr.state === 'ready' && ed.fr.big && ed.fr.big.state === 'ready'">
+                  <span class="hb-fr-badge" :class="edFrame100().view === 'source' ? 'is-src' : ''" data-ed-fr-shown100>{{ edFrame100().view === 'source' ? t('ed_frames_source') : t('ed_frames_result') }}</span>
+                  <span v-if="!ed.fr.hold && !ed.fr.drag" class="hb-fr-hint !bottom-5">{{ t(ed.fr.mode === 'result' ? 'ed_frames_pan_hint' : 'ed_frames_pan_back') }}</span>
+                </template>
                 <template v-if="ed.fr.state === 'ready' && ed.fr.frames.length > 1">
                   <button type="button" @click="edFrameGo(ed.fr.i - 1)" :aria-label="t('ed_frames_prev')" class="absolute left-1.5 top-1/2 -translate-y-1/2 bg-slate-900/80 hover:bg-slate-800 border border-slate-600 text-white rounded-full w-8 h-8 flex items-center justify-center cursor-pointer" data-ed-fr-prev>‹</button>
                   <button type="button" @click="edFrameGo(ed.fr.i + 1)" :aria-label="t('ed_frames_next')" class="absolute right-1.5 top-1/2 -translate-y-1/2 bg-slate-900/80 hover:bg-slate-800 border border-slate-600 text-white rounded-full w-8 h-8 flex items-center justify-center cursor-pointer" data-ed-fr-next>›</button>
@@ -8257,7 +8269,7 @@ Core UI Architecture:
 
   <!-- TOAST NOTIFIKACE -->
   <!-- MOBIL: SPODNÍ LIŠTA ZÁLOŽEK (jen na úzkých displejích, horní lišta záložek je tam skrytá) -->
-  <nav v-cloak class="md:hidden fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 backdrop-blur border-t border-slate-800 shadow-[0_-4px_16px_rgba(0,0,0,0.45)]" style="padding-bottom: env(safe-area-inset-bottom);" :aria-label="t('aria_mobile_nav')">
+  <nav v-cloak class="md:hidden fixed inset-x-0 z-40 bg-slate-950/95 backdrop-blur border-t border-slate-800 shadow-[0_-4px_16px_rgba(0,0,0,0.45)] hb-mnav" :aria-label="t('aria_mobile_nav')">
     <div v-if="mobileMoreOpen" class="fixed inset-0 -z-10" @click="mobileMoreOpen = false"></div>
     <div v-if="mobileMoreOpen" class="absolute bottom-full right-2 mb-2 w-56 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-1.5 flex flex-col gap-0.5">
       <button v-for="mi in mobileMoreItems" :key="'mm-' + mi.id" type="button" @click="mobileMoreOpen = false; switchTab(mi.id)"

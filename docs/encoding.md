@@ -21,7 +21,7 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 - **LPCM** – copy the original LPCM audio losslessly.
 - **DTS-HD MA & DTS core** – by default keeps tracks exactly as selected in HandBrake (extracting the DTS core when Pre-Mux is enabled); optionally merges duplicate DTS Core + DTS-HD MA pairs of the same language into a single DTS-HD MA track (beta; ~1.3 GB saved per 2h movie, Plex extracts the core on the fly).
 - **Clean subtitles** – analyse subtitle packets and drop empty or duplicate tracks.
-- **Forced subtitles** – create a separate forced track during encoding and remove it again if it stays empty. Forced subtitles always get the *forced* flag in the MKV – also those that are forced in the source or in a file named `Film.en.forced.srt` – so players turn them on by themselves; HandBrake alone does not write it.
+- **Forced subtitles** – create a separate forced track during encoding and remove it again if it stays empty. Forced subtitles always get the *forced* flag in the MKV – also those that are forced in the source or in a file named `Film.en.forced.srt` – so players turn them on by themselves; HandBrake alone does not write it. The *hearing impaired* (SDH), *original language*, *commentary* and *audio description* flags of a source file are kept the same way.
 - **ASS / SSA → SRT** – for players that cannot render ASS and burn it in (e.g. Plex on a TV). *Keep ASS and add SRT* puts SRT first and keeps the original default / forced flags; *Replace* keeps only SRT.
 - **MKV statistics** – write exact track statistics into the MKV header (`mkvpropedit`).
 

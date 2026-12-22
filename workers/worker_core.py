@@ -23,6 +23,7 @@ from ctypes import wintypes
 import functools
 import glob
 import hashlib
+import ipaddress
 import threading
 import subprocess
 import sys
@@ -226,6 +227,7 @@ local_md5_cache = {}
 _pending_audio_titles = {}
 _pending_audio_titles_lock = threading.Lock()
 _pending_sub_forced = {}           # vynucené titulky výstupu HandBrake (mark_forced_subtitles), stejný zámek jako názvy zvuku
+_pending_audio_flags = {}          # příznaky zvukových stop ze zdroje podle pořadí ve výstupu (sync_mkv_audio_titles), stejný zámek
 _x265_ver_cache = {}
 
 
@@ -235,6 +237,7 @@ def clear_pending_audio_titles(working_dest: str):
     with _pending_audio_titles_lock:
         _pending_audio_titles.pop(os.path.abspath(working_dest), None)
         _pending_sub_forced.pop(os.path.abspath(working_dest), None)
+        _pending_audio_flags.pop(os.path.abspath(working_dest), None)
 
 
 def rekey_pending_audio_titles(old_dest: str, new_dest: str):
@@ -244,6 +247,9 @@ def rekey_pending_audio_titles(old_dest: str, new_dest: str):
         val = _pending_audio_titles.pop(os.path.abspath(old_dest), None)
         if val is not None:
             _pending_audio_titles[os.path.abspath(new_dest)] = val
+        fl = _pending_audio_flags.pop(os.path.abspath(old_dest), None)
+        if fl is not None:
+            _pending_audio_flags[os.path.abspath(new_dest)] = fl
 
 
 # x265 ve vydaných HandBrake (ověřeno převodem: „x265 [info]: HEVC encoder version …“). V binárce je verze x265 jen jako
@@ -3183,6 +3189,66 @@ SUB_FORCED_NAME_RE = re.compile(r"(?<!non-)(?<!non )(?<!not )\bforced\b|vynucen|
 SUB_FILE_FORCED_RE = re.compile(r".[^a-z]forced(?:[^a-z0-9]{1,3}[a-z0-9-]{2,5}){0,2}[^a-z0-9]*$", re.I)
 
 
+# Příznaky stop, které HandBrake do MKV nepřenáší (2.17.0-dev.7): pro neslyšící (SDH), původní jazyk, komentář a popis pro
+# nevidomé. Klíč = název u FFmpeg (ffprobe i -disposition), hodnota = mkvpropedit. Vynucené řeší mark_forced_subtitles.
+TRACK_FLAGS = {"hearing_impaired": "flag-hearing-impaired", "original": "flag-original", "comment": "flag-commentary",
+               "visual_impaired": "flag-visual-impaired"}
+# Podle názvu stopy jen to, co je v něm jednoznačné („HI“ ne – může jít o hindštinu)
+SUB_SDH_NAME_RE = re.compile(r"(?<![a-z])(?:sdh|cc|hoh)(?![a-z])|hearing.?impaired|neslyš|hörgeschädigt", re.I)
+SUB_FILE_SDH_RE = re.compile(r".[^a-z](?:sdh|cc)(?:[^a-z0-9]{1,3}[a-z0-9-]{2,5}){0,2}[^a-z0-9]*$", re.I)
+
+
+def _disp_flags(disp) -> list:
+    return [k for k in TRACK_FLAGS if (disp or {}).get(k)] if isinstance(disp, dict) else []
+
+
+def _ffprobe_track_flags(path: str, ffprobe_bin: str):
+    """Zvukové a titulkové stopy souboru v pořadí: {"audio" / "subtitle": [{"lang", "title", "flags"}]}; None = nejde přečíst."""
+    try:
+        res = subprocess.run([ffprobe_bin, "-v", "error", "-show_entries", "stream=index,codec_type:stream_disposition="
+                              + ",".join(TRACK_FLAGS) + ":stream_tags=language,title", "-of", "json", path],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                             creationflags=SubprocFlags())
+        if res.returncode != 0:
+            return None
+        out = {"audio": [], "subtitle": []}
+        for x in json.loads(res.stdout or "{}").get("streams") or []:
+            if x.get("codec_type") in out:
+                tg = x.get("tags") or {}
+                out[x["codec_type"]].append({"lang": str(tg.get("language") or "und"), "title": str(tg.get("title") or ""),
+                                             "flags": _disp_flags(x.get("disposition"))})
+        return out
+    except Exception:
+        return None
+
+
+def source_track_flags(s_info: dict, t_alist: list, t_slist: list, src_path: str, ffprobe_bin: str) -> tuple:
+    """Příznaky stop zdroje podle čísla stopy HandBrake: ({číslo: [příznaky]} zvuk, totéž titulky). Jen soubor – disky
+    takové příznaky nemají. Když počet nebo jazyky stop v souboru nesedí se skenem, nic (nikdy nehádat)."""
+    if not ffprobe_bin or not os.path.isfile(src_path or "") or str(src_path).lower().endswith(".iso"):
+        return {}, {}
+    act = _ffprobe_track_flags(src_path, ffprobe_bin)
+    if not act:
+        return {}, {}
+
+    def pair(items, sts):
+        rows = []
+        for i, x in enumerate(items if isinstance(items, list) else [], start=1):
+            # Foreign Audio Scan a skryté titulky z obrazu (CC608, CC708) v souboru jako stopa nejsou
+            if not isinstance(x, dict) or x.get("IsFakeForeignAudioScanTrack") or x.get("TrackNumber") == 0 or x.get("SubtitleType") in (1, 2):
+                continue
+            rows.append((int(x.get("TrackNumber") or i), _norm_lang_group(str(x.get("LanguageCode") or x.get("Language") or ""), "")))
+        if len(rows) != len(sts):
+            return {}
+        for (_n, lg), a in zip(rows, sts):
+            al = _norm_lang_group(a["lang"], "")
+            if "und" not in (lg, al) and lg != al:
+                return {}
+        return {n: a["flags"] for (n, _lg), a in zip(rows, sts) if a["flags"]}
+
+    return pair(t_alist, act["audio"]), pair(t_slist, act["subtitle"])
+
+
 def source_forced_subtitles(s_info: dict, src_path: str = "", ffprobe_bin: str = "") -> set:
     """Čísla titulků zdroje (TrackNumber HandBrake), které mají ve zdroji příznak „vynucené“. Úloha z Přípravy je nese
     v SourceTitleInfo.HBC.SubForced; u fronty z HandBrake GUI se přečtou ze souboru (src_path), když počet titulků sedí."""
@@ -3209,17 +3275,17 @@ def subtitle_forced_in_source(t: dict, forced_nums: set) -> bool:
 
 
 def _ffprobe_subtitles(path: str, ffprobe_bin: str) -> list:
-    """Titulkové stopy souboru v pořadí: [{"lang", "title", "forced"}] ([] i při chybě)."""
+    """Titulkové stopy souboru v pořadí: [{"lang", "title", "forced", "flags"}] ([] i při chybě)."""
     try:
         res = subprocess.run([ffprobe_bin, "-v", "error", "-select_streams", "s", "-show_entries",
-                              "stream=index:stream_disposition=forced:stream_tags=language,title", "-of", "json", path],
+                              "stream=index:stream_disposition=forced," + ",".join(TRACK_FLAGS) + ":stream_tags=language,title", "-of", "json", path],
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                              creationflags=SubprocFlags())
         sts = json.loads(res.stdout or "{}").get("streams") or [] if res.returncode == 0 else []
     except Exception:
         return []
     return [{"lang": str((x.get("tags") or {}).get("language") or "und"), "title": str((x.get("tags") or {}).get("title") or ""),
-             "forced": bool((x.get("disposition") or {}).get("forced"))} for x in sts]
+             "forced": bool((x.get("disposition") or {}).get("forced")), "flags": _disp_flags(x.get("disposition"))} for x in sts]
 
 
 def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bin: str = None) -> tuple:
@@ -3227,7 +3293,8 @@ def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bi
     název a pořadí stopy, a přehrávač (Plex, Kodi…) je pak sám nezapne. Volá se hned po HandBrake – post-processing už
     příznaky jen opíše. → (druh každé titulkové stopy výstupu: "" běžná / "src" vynucená už ve zdroji / "only" jen vynucené
     podle úlohy / "copy" přidaná kopie jen vynucených / "fas" Foreign Audio Scan, pořadí stop, kterým se příznak doplnil);
-    ([], prázdné) = stopy výstupu nejde s jistotou přiřadit, nic se nemění."""
+    ([], prázdné) = stopy výstupu nejde s jistotou přiřadit, nic se nemění.
+    Ve stejném běhu mkvpropedit doplní i příznaky ze zdroje (pro neslyšící, původní, komentář – 2.17.0-dev.7)."""
     if not mkv_path:
         return [], set()
     with _pending_audio_titles_lock:
@@ -3245,18 +3312,49 @@ def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bi
             return [], set()
     kinds = [x["k"] for x in exp]
     todo = [i for i, (k, a) in enumerate(zip(kinds, act)) if k and not a["forced"]]
+    more = {i: fl for i, (x, a) in enumerate(zip(exp, act)) if (fl := [f for f in x.get("f") or [] if f not in a["flags"]])}
     mp_b = mkvpropedit_bin or shutil.which("mkvpropedit") or shutil.which("mkvpropedit.exe")
-    if not todo or not mp_b:
+    if not (todo or more) or not mp_b:
         return kinds, set()
     cmd = [mp_b, mkv_path]
-    for i in todo:
-        cmd += ["--edit", f"track:s{i + 1}", "--set", "flag-forced=1"]
+    for i in sorted({*todo, *more}):
+        cmd += ["--edit", f"track:s{i + 1}"]
+        for f in (["flag-forced"] if i in todo else []) + [TRACK_FLAGS[f] for f in more.get(i, ())]:
+            cmd += ["--set", f + "=1"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                              creationflags=SubprocFlags())
         return kinds, set(todo) if res.returncode in (0, 1) else set()      # 1 = jen varování mkvpropedit
     except Exception:
         return kinds, set()
+
+
+def mark_audio_flags(mkv_path: str, mkvpropedit_bin: str):
+    """Příznaky zvukových stop ze zdroje (původní, komentář, popis pro nevidomé, pro neslyšící) do hotového MKV
+    (2.17.0-dev.7) – až po post-processingu, kdy je pořadí stop konečné. Když počet nebo jazyky stop nesedí, nic."""
+    abs_p = os.path.abspath(mkv_path)
+    with _pending_audio_titles_lock:
+        exp = _pending_audio_flags.pop(abs_p, None)
+    if not exp or not any(x["f"] for x in exp):
+        return
+    fp_b = (_resolve_sibling_tool(mkvpropedit_bin, ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe", "ffprobe.exe"))
+            or shutil.which("ffprobe") or shutil.which("ffprobe.exe"))
+    act = ((_ffprobe_track_flags(mkv_path, fp_b) if fp_b else None) or {}).get("audio") or []
+    if len(act) != len(exp):
+        return
+    cmd = [mkvpropedit_bin, mkv_path]
+    for i, (x, a) in enumerate(zip(exp, act), start=1):
+        lg = _norm_lang_group(a["lang"], "")
+        if "und" not in (x["lang"], lg) and x["lang"] != lg:
+            return
+        add = [TRACK_FLAGS[f] for f in x["f"] if f not in a["flags"]]
+        if add:
+            cmd += ["--edit", f"track:a{i}"] + [y for f in add for y in ("--set", f + "=1")]
+    if len(cmd) > 2:
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=SubprocFlags())
+        except Exception:
+            pass
 
 
 def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
@@ -3270,6 +3368,7 @@ def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
     mp_b = mkvpropedit_bin or shutil.which("mkvpropedit") or shutil.which("mkvpropedit.exe")
     if not mp_b:
         return
+    mark_audio_flags(mkv_path, mp_b)
     try:
         cmd = [mp_b, mkv_path]
         for idx, title_val in enumerate(desired_list, start=1):
@@ -3885,7 +3984,45 @@ def get_worker_network_info(server_url: str) -> dict:
     return data
 
 
-def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, prefer_bound: bool = True):
+def _iface_ipv4() -> list:
+    """[(adresa, maska)] síťových rozhraní počítače, která právě běží (bez 127.x a 169.254.x)."""
+    out = []
+    try:
+        import psutil
+        st = psutil.net_if_stats() or {}
+        for nic, addrs in (psutil.net_if_addrs() or {}).items():
+            if nic in st and not st[nic].isup:
+                continue
+            out += [(str(a.address), str(a.netmask or "255.255.255.0")) for a in addrs
+                    if getattr(a, "family", None) == socket.AF_INET and a.address and not str(a.address).startswith(("127.", "169.254."))]
+    except Exception:
+        pass
+    return out
+
+
+def discovery_targets(known=()) -> list:
+    """Kam poslat dotaz na Manager (2.17.0-dev.7): všesměrově do sítě každého rozhraní a přímo na stroje, na kterých Manager
+    už odpovídal. Samotné 255.255.255.255 odešle Windows jen jedním rozhraním – se zapnutou VPN (WARP) nebo virtuální sítí
+    (Hyper-V, WSL) to nemusí být domácí síť a hledání pak nic nenajde, i když Manager běží."""
+    out = ["255.255.255.255"]
+    for ip, mask in _iface_ipv4():
+        try:
+            net = ipaddress.ip_interface(f"{ip}/{mask}").network
+            if net.prefixlen < 31:
+                out.append(str(net.broadcast_address))
+        except ValueError:
+            continue
+    for u in list(known or ())[:5]:
+        try:
+            host = urllib.parse.urlsplit(sanitize_manager_url(u)).hostname or ""
+            if host:
+                out.append(socket.gethostbyname(host))
+        except (OSError, ValueError):
+            continue
+    return list(dict.fromkeys(out))
+
+
+def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, prefer_bound: bool = True, known=()):
     sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -3893,7 +4030,7 @@ def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, p
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
         pkt = b"HB_DISCOVER_MANAGER_V1"
-        targets = {"255.255.255.255"}
+        targets = set(discovery_targets(known))
         try:
             s_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s_probe.connect(("8.8.8.8", 80))
@@ -3905,12 +4042,15 @@ def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, p
         except Exception:
             pass
 
-        for t_ip in targets:
-            try:
-                sock.sendto(pkt, (t_ip, int(port)))
-            except Exception:
-                pass
+        def _ask():
+            for t_ip in targets:
+                try:
+                    sock.sendto(pkt, (t_ip, int(port)))
+                except Exception:
+                    pass
 
+        _ask()
+        again = time.time() + 1.1                       # ztracený dotaz (Wi-Fi) – jednou zopakovat; Manager odpovídá nejvýš 1× za sekundu
         bound_id = bound_manager_id() if prefer_bound else ""
         found = {}   # url -> resp
         deadline = time.time() + max(0.3, float(timeout))
@@ -3922,11 +4062,19 @@ def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, p
                 rem = min(rem, (first_seen_ts + 0.6) - time.time())
             if rem <= 0.0:
                 break
+            if again and not found:
+                rem = min(rem, max(0.05, again - time.time()))
             sock.settimeout(max(0.05, rem))
             try:
                 data, addr = sock.recvfrom(1024)
             except socket.timeout:
+                if again and not found:
+                    again = 0.0
+                    _ask()
+                    continue
                 break
+            except ConnectionResetError:                 # Windows: na jedné z přímo dotázaných adres nikdo neposlouchá
+                continue
             try:
                 resp = json.loads((data or b"{}").decode("utf-8", errors="ignore"))
             except Exception:
@@ -7547,13 +7695,16 @@ def output_tracks(file_path: str, ffprobe_bin: str = None):
     try:
         cmd = [fp_b, "-v", "error", "-show_entries",
                "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_tags=language,title,BPS,BPS-eng:"
-               "stream_disposition=default,forced", "-of", "json", file_path]
+               "stream_disposition=default,forced," + ",".join(TRACK_FLAGS), "-of", "json", file_path]
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, creationflags=SubprocFlags())
         out = {"audio": [], "subs": []}
         for st in json.loads(res.stdout or "{}").get("streams") or []:
             tags, dsp = st.get("tags") or {}, st.get("disposition") or {}
             cn, prof = str(st.get("codec_name") or "").lower(), str(st.get("profile") or "")
             row = {"lang": str(tags.get("language") or "und"), "title": str(tags.get("title") or "")[:80], "def": bool(dsp.get("default"))}
+            fl = _disp_flags(dsp)
+            if fl:
+                row["fl"] = fl                         # příznaky ze zdroje (2.17.0-dev.7)
             if st.get("codec_type") == "audio":
                 if cn == "dts":
                     up = prof.upper()
@@ -8672,7 +8823,7 @@ def build_postproc_ffmpeg_cmd(
         if idx in to_rem:
             continue
         is_ass = m["codec"] in ("ass", "ssa")
-        sub_flags = [f for f, on in (("default", m.get("disp_default")), ("forced", m.get("disp_forced"))) if on]
+        sub_flags = [f for f, on in (("default", m.get("disp_default")), ("forced", m.get("disp_forced"))) if on] + list(m.get("disp_more") or [])
         sub_disp = "+".join(sub_flags) if sub_flags else "0"
         if convert_ass and is_ass and keep_both:
             # SRT kopie PŘED původní ASS: stejný jazyk, název s „(SRT)“, příznaky výchozí / vynucené
@@ -8832,7 +8983,7 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
     jako samostatnou stopu, třeba jinak uložené (2.16.0-dev.28)."""
     p_cmd = [
         ffprobe_path, "-v", "error", "-select_streams", "s",
-        "-show_entries", "stream=index,codec_name:stream_disposition=default,forced:stream_tags=language,title,NUMBER_OF_BYTES,NUMBER_OF_BYTES-eng,NUMBER_OF_FRAMES",
+        "-show_entries", "stream=index,codec_name:stream_disposition=default,forced," + ",".join(TRACK_FLAGS) + ":stream_tags=language,title,NUMBER_OF_BYTES,NUMBER_OF_BYTES-eng,NUMBER_OF_FRAMES",
         "-of", "json", file_path
     ]
     res = subprocess.run(p_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=SubprocFlags())
@@ -8936,6 +9087,7 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
             "s_idx": s_idx, "codec": codec, "lang": lang, "title": title,
             "is_forced": is_f, "total_bytes": tot_b, "content_sig": c_sig, "is_empty": is_emp,
             "disp_default": bool(disp.get("default")), "disp_forced": bool(disp.get("forced")),
+            "disp_more": _disp_flags(disp),                              # pro neslyšící, původní, komentář (2.17.0-dev.7)
             "pics": [] if s_idx in scan_failed_subs else pics,          # (čas v ms, velikost) každého paketu
         })
 
@@ -9954,6 +10106,7 @@ def build_hb_cmd_from_windows_json(
     premux_audio, premux_subs = probe_premux_streams_info(orig_source, ffprobe_bin=sibling_fp or None) if is_premux_src else ([], [])
 
     a_tr, a_en, a_mx, a_br, a_aq, a_nm, a_sr, a_gn, a_dr = [], [], [], [], [], [], [], [], []
+    out_a_src = []                 # číslo zdrojové stopy každé stopy výstupu – příznaky (mark_audio_flags)
     a_fl = []                      # zvukové filtry výstupních stop (HandBrake 1.12, 2.17.0-dev.1)
     ordered_audio_titles = []
     seen_premux_passthru = set()
@@ -10032,6 +10185,7 @@ def build_hb_cmd_from_windows_json(
 
         if idx in skip_a:
             ordered_audio_titles.append(tn)
+            out_a_src.append((int(s_tr), sc))
             continue
 
         if is_premux_src and is_p:
@@ -10098,10 +10252,18 @@ def build_hb_cmd_from_windows_json(
 
         a_nm.append(hb_cli_list_item(tn))
         ordered_audio_titles.append(tn)
+        out_a_src.append((int(s_tr), sc))
+
+    # Příznaky stop ze zdroje (2.17.0-dev.7): soubor se čte jen při převodu, ne pro náhled příkazu v editoru (marker_dir "")
+    src_a_flags, src_s_flags = ({}, {}) if (is_premux_src or not working_dest or marker_dir == "") else source_track_flags(
+        s_info, t_alist, t_meta.get("SubtitleList") or s_info.get("Subtitles") or [], str(orig_source or ""), sibling_fp)
 
     if working_dest:
         with _pending_audio_titles_lock:
             _pending_audio_titles[os.path.abspath(working_dest)] = list(ordered_audio_titles)
+            _pending_audio_flags[os.path.abspath(working_dest)] = [
+                {"f": src_a_flags.get(n, []), "lang": _norm_lang_group(str(x.get("LanguageCode") or x.get("Language") or ""), "")}
+                for n, x in out_a_src]
 
     if a_tr:
         cli.extend(["-a", ",".join(a_tr), "-E", ",".join(a_en)])
@@ -10346,13 +10508,22 @@ def build_hb_cmd_from_windows_json(
             so = t.get("SourceTrack") or t.get("ScannedTrack") or {}
             k = ("fas" if t.get("_is_fas") else "copy" if t.get("_auto_forced") else "only" if t.get("Forced")
                  else "src" if t.get("_src_forced") else "")
-            sub_kinds.append({"k": k, "lang": _norm_lang_group(str(so.get("LanguageCode") or so.get("Language") or ""),
-                                                               str(so.get("Name") or so.get("Language") or ""))})
+            try:
+                fl = list(src_s_flags.get(int(so.get("TrackNumber") or t.get("Track") or 0), []))
+            except (TypeError, ValueError):
+                fl = []
+            if "hearing_impaired" not in fl and any(SUB_SDH_NAME_RE.search(str(x)) for x in (so.get("Name"), job_subtitle_track_name(t)) if x):
+                fl.append("hearing_impaired")
+            if k in ("fas", "copy", "only"):          # jen vynucené z titulků pro neslyšící už pro neslyšící nejsou
+                fl = [x for x in fl if x != "hearing_impaired"]
+            sub_kinds.append({"k": k, "f": fl, "lang": _norm_lang_group(str(so.get("LanguageCode") or so.get("Language") or ""),
+                                                                        str(so.get("Name") or so.get("Language") or ""))})
         for x in ext_srt_tracks + ext_ssa_tracks:
             if not x["burn"]:
                 k = "src" if (SUB_FORCED_NAME_RE.search(x["name"] or "") or SUB_FILE_FORCED_RE.search(
                     os.path.splitext(os.path.basename(x["path"]))[0])) else ""
-                sub_kinds.append({"k": k, "lang": _norm_lang_group(x["lang"], "")})
+                sdh = SUB_SDH_NAME_RE.search(x["name"] or "") or SUB_FILE_SDH_RE.search(os.path.splitext(os.path.basename(x["path"]))[0])
+                sub_kinds.append({"k": k, "f": ["hearing_impaired"] if sdh else [], "lang": _norm_lang_group(x["lang"], "")})
         with _pending_audio_titles_lock:
             _pending_sub_forced[os.path.abspath(working_dest)] = sub_kinds
 

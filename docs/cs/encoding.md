@@ -21,7 +21,7 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 - **LPCM** – bezztrátově zkopírovat původní LPCM zvuk.
 - **DTS-HD MA a DTS jádro** – ve výchozím stavu ponechá stopy přesně podle HandBrake (v Pre-Muxu vyextrahuje DTS jádro); volitelně sloučí duplicitní dvojici DTS jádro + DTS-HD MA téhož jazyka do jedné DTS-HD MA stopy (beta; úspora ~1,3 GB na dvouhodinový film, Plex si jádro vytáhne za běhu).
 - **Čištění titulků** – analyzovat pakety titulků a odstranit prázdné nebo duplicitní stopy.
-- **Vynucené titulky** – při kódování vytvořit samostatnou stopu forced a odstranit ji, pokud zůstane prázdná. Vynucené titulky mají v MKV vždy příznak *vynucené* – i ty, které ho mají ve zdroji nebo jsou v souboru s názvem `Film.cs.forced.srt` –, takže je přehrávač zapne sám; samotný HandBrake ho nezapisuje.
+- **Vynucené titulky** – při kódování vytvořit samostatnou stopu forced a odstranit ji, pokud zůstane prázdná. Vynucené titulky mají v MKV vždy příznak *vynucené* – i ty, které ho mají ve zdroji nebo jsou v souboru s názvem `Film.cs.forced.srt` –, takže je přehrávač zapne sám; samotný HandBrake ho nezapisuje. Stejně se zachovají i příznaky *pro neslyšící* (SDH), *původní jazyk*, *komentář* a *popis pro nevidomé* ze zdrojového souboru.
 - **ASS / SSA → SRT** – pro přehrávače, které ASS neumí a vypalují ho do obrazu (např. Plex na televizi). *Ponechat ASS a přidat SRT* dá SRT na první místo a převezme původní příznaky výchozí / vynucené; *Nahradit* ponechá jen SRT.
 - **Statistiky MKV** – zapsat přesné statistiky stop do hlavičky MKV (`mkvpropedit`).
 
