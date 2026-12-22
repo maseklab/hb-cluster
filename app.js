@@ -9023,13 +9023,6 @@ const HB_APP = createApp({
       this.$nextTick(() => this.syncPulseAnimations());
       this.pushNavHistory();
     },
-    buildNavHash(tab, section, mobileSetList) {
-      const t = tab || 'queue';
-      if (t === 'settings') {
-        return mobileSetList ? '#settings' : `#settings/${section || 'general'}`;
-      }
-      return `#${t}`;
-    },
     parseNavHash() {
       if (typeof window === 'undefined') return null;
       const raw = String(window.location.hash || '').replace(/^#\/?/, '').trim();
@@ -9057,10 +9050,53 @@ const HB_APP = createApp({
       if (!replace && cur && cur.hbNav && !cur.modal && cur.tab === st.tab && cur.section === st.section && Boolean(cur.mobileSetList) === st.mobileSetList) {
         return;
       }
-      const hash = this.buildNavHash(st.tab, st.section, st.mobileSetList);
       try {
-        window.history[replace ? 'replaceState' : 'pushState'](st, '', hash);
+        window.history[replace ? 'replaceState' : 'pushState'](st, '', this.navUrl());
       } catch (e) {}
+    },
+    // 2.17.0-dev.5: adresa v prohlížeči zůstává čistá (jen cesta, bez „?v=…“ a „#záložka“). Záložka je jen v historii
+    // prohlížeče (Zpět, F5); odkaz „/#workers“ nebo „/#settings/security“ (okno Windows workeru, readme_images) ji dál otevře.
+    navUrl() {
+      return (typeof window !== 'undefined' && window.location && window.location.pathname) || '/';
+    },
+    navCleanUrl() {
+      try {
+        if (window.location.search || window.location.hash) window.history.replaceState(window.history.state, '', this.navUrl());
+      } catch (e) {}
+    },
+    navFromHistory() {
+      // Obnovení stránky (F5) nebo návrat z jiné stránky: záložka z uložené historie; nové otevření adresy = Fronta jako dřív.
+      try {
+        const nav = (window.performance && performance.getEntriesByType) ? performance.getEntriesByType('navigation')[0] : null;
+        if (!nav || (nav.type !== 'reload' && nav.type !== 'back_forward')) return null;
+        const st = window.history.state;
+        const validTabs = ['queue', 'prep', 'history', 'search', 'workers', 'monitoring', 'logs', 'settings'];
+        if (!st || !st.hbNav || !validTabs.includes(st.tab)) return null;
+        const section = SETTINGS_SECTIONS.includes(st.section) ? st.section : 'general';
+        return { tab: st.tab, section, mobileSetList: Boolean(st.mobileSetList) };
+      } catch (e) {
+        return null;
+      }
+    },
+    navApply(st) {
+      this._applyingPopState = true;
+      try {
+        if (st.tab === 'settings') {
+          this.switchTab('settings', st.mobileSetList ? null : (st.section || 'general'));
+          this.mobileSetList = Boolean(st.mobileSetList);
+        } else {
+          this.switchTab(st.tab || 'queue');
+        }
+      } finally {
+        this._applyingPopState = false;
+      }
+    },
+    onHashChange() {
+      // Odkaz s „#…“ na už otevřené stránce (popstate ho obvykle zpracuje dřív a adresu vyčistí – pak tu není co dělat).
+      if (typeof window === 'undefined' || !window.location.hash) return;
+      const st = this.parseNavHash();
+      if (st) this.navApply(st);
+      this.pushNavHistory(true);
     },
     pushModalHistory() {
       if (typeof window === 'undefined' || !window.history || this._applyingPopState) return;
@@ -9074,7 +9110,7 @@ const HB_APP = createApp({
         mobileSetList: Boolean(this.mobileSetList)
       };
       try {
-        window.history.pushState(st, '', this.buildNavHash(st.tab, st.section, st.mobileSetList));
+        window.history.pushState(st, '', this.navUrl());
       } catch (e) {}
     },
     onPopState(ev) {
@@ -9093,19 +9129,11 @@ const HB_APP = createApp({
       if (this.moreActionsOpen) { this.closeMoreActions(); return; }
       if (this.mobileMoreOpen) { this.mobileMoreOpen = false; return; }
 
-      const st = (ev && ev.state && ev.state.hbNav) ? ev.state : this.parseNavHash();
-      if (!st) return;
-      this._applyingPopState = true;
-      try {
-        if (st.tab === 'settings') {
-          this.switchTab('settings', st.mobileSetList ? null : (st.section || 'general'));
-          this.mobileSetList = Boolean(st.mobileSetList);
-        } else {
-          this.switchTab(st.tab || 'queue');
-        }
-      } finally {
-        this._applyingPopState = false;
-      }
+      const fromState = Boolean(ev && ev.state && ev.state.hbNav);
+      const st = fromState ? ev.state : this.parseNavHash();
+      if (!st) { this.navCleanUrl(); return; }
+      this.navApply(st);
+      if (!fromState) this.pushNavHistory(true);   // přišlo z „#…“ v adrese – záložku uložit do historie, adresu vyčistit
     },
     // ---------------------------------------------------------------- ZABEZPEČENÍ (krok 1: přihlášení do webu)
     _secErrMsg(d) {
@@ -11195,21 +11223,10 @@ const HB_APP = createApp({
     window.addEventListener('resize', this.checkHeaderWorkersOverflow);
     window.addEventListener('keydown', this.onGlobalKeyDown);
     window.addEventListener('popstate', this.onPopState);
-    const initNav = this.parseNavHash();
-    if (initNav) {
-      this._applyingPopState = true;
-      try {
-        if (initNav.tab === 'settings') {
-          this.switchTab('settings', initNav.mobileSetList ? null : initNav.section);
-          this.mobileSetList = Boolean(initNav.mobileSetList);
-        } else if (initNav.tab !== 'queue') {
-          this.switchTab(initNav.tab);
-        }
-      } finally {
-        this._applyingPopState = false;
-      }
-    }
-    this.pushNavHistory(true);
+    window.addEventListener('hashchange', this.onHashChange);
+    const initNav = this.parseNavHash() || this.navFromHistory();
+    if (initNav && (initNav.tab !== 'queue')) this.navApply(initNav);
+    this.pushNavHistory(true);                       // i vyčistí adresu (?v=… po aktualizaci, #záložka z odkazu)
     window.addEventListener('scroll', this.hideAllFloatingTips, true);
     window.addEventListener('dragenter', this.onWindowDragEnter, false);
     window.addEventListener('dragover', this.onWindowDragOver, false);
@@ -11246,6 +11263,7 @@ const HB_APP = createApp({
     window.removeEventListener('resize', this.checkHeaderWorkersOverflow);
     window.removeEventListener('keydown', this.onGlobalKeyDown);
     window.removeEventListener('popstate', this.onPopState);
+    window.removeEventListener('hashchange', this.onHashChange);
     window.removeEventListener('scroll', this.hideAllFloatingTips, true);
     window.removeEventListener('dragenter', this.onWindowDragEnter, false);
     window.removeEventListener('dragover', this.onWindowDragOver, false);
