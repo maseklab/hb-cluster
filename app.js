@@ -5,6 +5,57 @@
 const { createApp } = Vue;
 // Sekce Nastavení – JEDINÝ seznam (používá setSettingsSection i obnova sekce po načtení stavu v fetchState)
 const SETTINGS_SECTIONS = ['general', 'appearance', 'video', 'prep', 'smb', 'binaries', 'security', 'about'];
+// Rozšířené možnosti v Nastavení (2.17.0-dev.11, bod 8.48): stránka → [klíč = data-adv v index.html, název volby, liší se od
+// výchozí?]. Bez zapnutých rozšířených možností stránka řekne, kolik jich je a které jsou změněné.
+const SET_ADV = {
+  appearance: [
+    ['logo', 'set_logo_motion', v => v.logoMotion !== 'on'],
+    ['telem', 'set_cpu_source_lbl', v => (v.setS.worker_cpu_source || 'both') !== 'both'],
+    ['telem', 'set_ram_source_lbl', v => (v.setS.worker_ram_source || 'both') !== 'both'],
+    ['telem', 'set_ram_format_lbl', v => (v.setS.ram_format || 'gb_ratio') !== 'gb_ratio']
+  ],
+  video: [                                   // co nastavuje zvolený profil (Doporučeno / Přesně jako HandBrake), není změna
+    ['cleansubs', 'set_cleansubs_title', v => Boolean(v.setS.auto_clean_empty_subs) !== v.setProfile.auto_clean_empty_subs],
+    ['forced', 'set_forced_title', v => Boolean(v.setS.auto_extract_forced_subs) !== v.setProfile.auto_extract_forced_subs],
+    ['burn', 'set_burn_title', v => (v.setS.burn_in_subs || 'respect') !== 'respect'],
+    ['ineff_names', 'set_ineff_names', v => (v.setS.ineffective_action || 'none') !== 'none' && (v.setS.ineffective_prefix !== '[HIGHER_BITRATE]_' || v.setS.ineffective_subfolder !== '_HIGHER_BITRATE_THAN_SOURCE')],
+    ['mkvstats', 'set_mkv_stats_title', v => Boolean(v.setS.write_mkv_stats) !== v.setProfile.write_mkv_stats],
+    ['enctags', 'set_enctags_title', v => v.setS.write_encoding_tags === false],
+    ['gpuhw', 'set_gpu_hwdec_title', v => v.setS.gpu_hw_decode === false],
+    ['qsvlp', 'set_qsv_lp_title', v => v.setS.qsv_low_power === false]
+  ],
+  prep: [
+    ['ac3br', 'set_prep_ac3_br2', v => v.prepAc3Br2 !== '320'],
+    ['ac3br', 'set_prep_ac3_br', v => v.prepAc3Br !== '448'],
+    ['ac3br', 'set_prep_ac3_dts', v => v.prepRules.ac3_dts === false],
+    ['ac3br', 'set_prep_ac3_reuse', v => v.prepRules.ac3_reuse === false],
+    ['aorder', 'set_prep_aorder_title', v => (v.prepRules.audio_order || 'quality') !== 'quality'],
+    ['suborder', 'set_prep_suborder_title', v => v.prepRules.sub_order === false],
+    ['scope', 'set_prep_scope_title', v => (v.prepRules.scope || 'hbc_user') !== 'hbc_user'],
+    ['ptab', 'set_ptab_title', v => v.ppDefaultSel === 'auto' && v.prepTableEdited],
+    ['years', 'set_years_title', v => v.ppDefaultSel === 'auto' && (v.prepYears.analog_until !== PREP_YEARS_DEFAULT.analog_until || v.prepYears.verify_until !== PREP_YEARS_DEFAULT.verify_until)],
+    ['folder_tpl', 'set_prep_folder_tpl', v => (v.setS.prep_folder_tpl || '{title} ({year})') !== '{title} ({year})'],
+    ['ep_tpl', 'set_prep_ep_tpl', v => (v.setS.prep_episode_tpl || v.prepEpisodeTplDefault) !== v.prepEpisodeTplDefault],
+    ['series_year', 'set_prep_series_year', v => Boolean(v.setS.prep_series_year)],
+    ['bcheck', 'set_prep_bcheck_title', v => (v.setS.prep_bonus_check || 'off') !== 'off'],
+    ['bpreset', 'set_prep_bpreset_title', v => (v.setS.prep_bonus_preset || 'digital') !== 'digital'],
+    ['sextras', 'set_prep_ser_extras', v => (v.setS.prep_series_extras || 'folder') !== 'folder'],
+    ['short', 'set_prep_short_title', v => (Number(v.setS.prep_short_s) || 120) !== 120],
+    ['interlace', 'pp_interlace_title', v => v.videoProfile !== 'handbrake' && v.setS.prep_interlace_auto === false],
+    ['deint', 'ed_flt_deint', v => { const c = v.deintCfg(); return c.filter !== 'bwdif' || c.preset !== 'default' || c.comb !== 'default'; }],
+    ['where', 'set_prep_where_title', v => (v.setS.prep_scan_where || 'auto') !== 'auto'],
+    ['parallel', 'prep_parallel_lbl', v => (Number(v.setS.prep_scan_parallel) || 2) !== 2],
+    ['frames', 'set_frames_title', v => (Number(v.setS.prep_frames_cache_mb) || 500) !== 500],
+    ['clean', 'set_prep_clean_title', v => v.setS.prep_auto_clean === false || (Number(v.setS.prep_auto_clean_days) || 7) !== 7],
+    ['edclose', 'set_prep_ed_close_title', v => (v.setS.prep_ed_close || 'ask') !== 'ask']
+  ],
+  smb: [
+    ['nas_low', 'set_nas_low_short', v => Number(v.setS.nas_low_pct ?? 2) !== 2],
+    ['guard_cont', 'set_guard_cont_title', v => v.setS.continue_encoding_on_disk_full === false]
+  ],
+  binaries: [['toolset_hand', 'set_manual_upload_adv', () => false]],
+  security: [['secnet', 'sec_card_network', v => Boolean(v.secInfo.home_bypass || v.secInfo.behind_proxy || v.secInfo.public_stats === false)]]
+};
 const RUNNING_STATES = ['IN_PROGRESS', 'STAGING', 'PREMUX', 'COPYING'];
 // Úlohy, které jde ve Frontě upravit (job_editor.EDITABLE_JOB_STATUSES); od 2.16.0-dev.31 i zastavené a chybné
 const JOB_EDITABLE_STATES = ['WAITING', 'PAUSED', 'CANCELLED', 'ERROR'];
@@ -457,6 +508,9 @@ const HB_APP = createApp({
       otaNow: Date.now(),
       otaWentDown: false,
       settingsDirty: false,
+      setAdvPref: false,              // Nastavení: ukazovat i rozšířené možnosti (2.17.0-dev.11); setAdvPeek = jen teď (odkaz na skrytou volbu)
+      setAdvPeek: false,
+      helpOpen: {},                   // Nastavení: která vysvětlení jsou otevřená přes „?“ (klíč textu → true)
       helpDetailed: false,            // Nastavení: u všech voleb celý popis (2.16.0-dev.18, N6)
       isSavingSettings: false,
       smbSettingsTest: { running: false, result: null },
@@ -2509,6 +2563,20 @@ const HB_APP = createApp({
         return { title: b.title, html };
       });
     },
+    // ---- Rozšířené možnosti v Nastavení (2.17.0-dev.11)
+    setS() { return (this.state && this.state.settings) || {}; },
+    setAdv() { return this.setAdvPref || this.setAdvPeek; },
+    setProfile() { return this.videoProfileValues(this.videoProfile === 'handbrake' ? 'handbrake' : 'recommended'); },
+    // tabulka „Který preset kdy“ upravená jinak než přepínačem kodeku (H.265 / AV1 a odkud je zrno)
+    prepTableEdited() {
+      const t = this.prepTable, base = k => String(k || '').replace(/^hbc:AV1 /, 'hbc:').replace(/ Original Grain$/, '');
+      return this.prepTableCodec === '' || PREP_TABLE_RES.some(r => PREP_TABLE_KINDS.some(k => base(t[r][k]) !== PREP_TABLE_DEFAULT[r][k]));
+    },
+    setAdvInfo() {
+      const l = SET_ADV[this.state.settingsSection] || [];
+      return { total: l.length, changed: l.filter(x => { try { return x[2](this); } catch (e) { return false; } }).map(x => ({ k: x[0], name: this.t(x[1]) })) };
+    },
+    toolsetNeedsHand() { const s = this.state.toolset || {}; return Boolean(s.error || s.check_error); },   // bez internetu je ruční nahrání jediná cesta
     settingsNavItems() {
       return [
         { id: 'general', icon: 'sliders', label: this.t('set_nav_general'), desc: this.t('set_nav_general_sub') },
@@ -4385,6 +4453,7 @@ const HB_APP = createApp({
       if (take('sidebar_side')) this.sidebarSide = p.sidebar_side === 'left' ? 'left' : 'right';
       if (take('logo_motion')) this.logoMotion = ['on', 'events', 'off'].includes(p.logo_motion) ? p.logo_motion : 'on';
       if (take('help_detailed')) this.helpDetailed = Boolean(p.help_detailed);
+      if (take('set_advanced')) this.setAdvPref = Boolean(p.set_advanced);
       if (take('card_dest')) this.cardShowDestPath = Boolean(p.card_dest);
       if (take('card_preset')) this.cardShowPreset = Boolean(p.card_preset);
       if (take('card_tech')) this.cardShowTechBadges = Boolean(p.card_tech);
@@ -4479,7 +4548,7 @@ const HB_APP = createApp({
       else if (notif.action === 'open_queue') this.switchTab('queue');
       else if (notif.action === 'open_disk_hold') { this.switchTab('queue'); this.filterStatus = 'WAITING_DISK'; }
       else if (notif.action === 'open_binaries') this.switchTab('settings', 'binaries');
-      else if (notif.action === 'open_storage') { this.switchTab('settings', 'smb'); this.secScrollTo('nasGuardCard'); }
+      else if (notif.action === 'open_storage') { this.switchTab('settings', 'smb'); this.setAdvGo('nas_low'); }
     },
     openOnboardingWizard(step = 1) {
       const s = this.state.settings || {};
@@ -9475,6 +9544,25 @@ const HB_APP = createApp({
       window.scrollTo({ top: 0 });
       this.pushNavHistory();
     },
+    helpOn(k) { return this.helpDetailed || Boolean(this.helpOpen[k]); },
+    helpToggle(k) { this.helpOpen[k] = !this.helpOpen[k]; },
+    setAdvToggle() {
+      const on = !this.setAdv;
+      this.setAdvPeek = false;
+      this.setAdvPref = on;
+      this.saveUiPref('set_advanced', on);
+    },
+    // Odkaz na volbu, která může být mezi rozšířenými: ukáže je jen teď (nastavení se nemění), najede k ní a zvýrazní ji
+    setAdvGo(key) {
+      if (!this.setAdv) this.setAdvPeek = true;
+      this.$nextTick(() => setTimeout(() => {
+        const el = document.querySelector(`[data-adv="${key}"]`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.add('is-flash');
+        setTimeout(() => el.classList.remove('is-flash'), 1800);
+      }, 60));
+    },
     setSettingsSection(sec) {
       // „Historie změn“ je součástí sekce „O aplikaci“
       const toChangelog = (sec === 'changelog');
@@ -9482,6 +9570,7 @@ const HB_APP = createApp({
       if (!this.state) this.state = {};
       const prevSec = this.state.settingsSection;
       this.state.settingsSection = SETTINGS_SECTIONS.includes(sec) ? sec : 'general';
+      if (prevSec !== this.state.settingsSection) { this.setAdvPeek = false; this.helpOpen = {}; }
       if (prevSec === 'security' && this.state.settingsSection !== 'security' && this.secNetDirty) {
         this.toast(this.t('toast_sec_net_unsaved'), 'warn');
       }
@@ -11395,18 +11484,24 @@ const HB_APP = createApp({
 // Součásti webu (2.16.0-dev.18). R = kořenová aplikace (data, překlady, pomocné funkce).
 // hb-job-tech: 3. řádek karty úlohy – preset, kodér, kvalita, počet zvukových stop a titulků výsledku (podrobnosti v popisku,
 // tentýž plán jako v Přípravě a v editoru), Pre-Mux a odchylky od Nastavení. Stejně ve Frontě i v Dokončených (N7, N9).
-HB_APP.component('hb-help', {
-  // Popis volby v Nastavení (2.16.0-dev.18, N6): má-li text krátkou verzi (klíč + „_short“), ukáže ji a celý text dá pod „?“
+HB_APP.component('hb-q', {
+  // „?“ hned za názvem volby (2.17.0-dev.11): vysvětlení otevře a zavře; s Podrobnou nápovědou jsou vidět všechna a „?“ zmizí
   props: { k: { type: String, required: true }, a: { type: Array, default: () => [] } },
-  data() { return { open: false }; },
   computed: {
     R() { return this.$root; },
-    full() { return this.R.t(this.k, ...this.a); },
-    short() { const key = this.k + '_short'; const s = this.R.t(key, ...this.a); return s !== key ? s : ''; },
-    head() { return this.short.slice(0, this.short.lastIndexOf(' ') + 1); },
-    last() { return this.short.slice(this.short.lastIndexOf(' ') + 1); }          // poslední slovo a „?“ se nerozdělí
+    open() { return Boolean(this.R.helpOpen[this.k]); }
   },
-  template: `<div class="hb-help" :data-help="k"><template v-if="!short || R.helpDetailed">{{ full }}</template><template v-else><span>{{ head }}<span class="whitespace-nowrap">{{ last }}<button type="button" class="hb-help-q" :class="open ? 'is-on' : ''" :aria-expanded="open" :aria-label="R.t('help_more')" :title="open ? null : full" @click.stop.prevent="open = !open">?</button></span></span><div v-if="open" class="hb-help-more">{{ full }}</div></template></div>`
+  template: `<button v-if="!R.helpDetailed" type="button" class="hb-help-q" :data-help-q="k" :class="open ? 'is-on' : ''" :aria-expanded="open" :aria-label="R.t('help_more')" :title="open ? null : R.t(k, ...a)" @click.stop.prevent="R.helpToggle(k)">?</button>`
+});
+HB_APP.component('hb-help', {
+  // Vysvětlení volby: nic, dokud ho neotevře „?“ (hb-q se stejným k, nebo k v o); always = vždy (rozbalovací část, průvodce)
+  props: { k: { type: String, required: true }, a: { type: Array, default: () => [] }, o: { type: String, default: '' }, always: { type: Boolean, default: false } },
+  computed: {
+    R() { return this.$root; },
+    all() { return this.always || this.R.helpDetailed; },
+    show() { return this.all || this.R.helpOn(this.o || this.k); }
+  },
+  template: `<div v-if="show" class="hb-help" :class="all ? '' : 'hb-help-more'" :data-help="k">{{ R.t(k, ...a) }}</div>`
 });
 
 // Štítek stavu v Přípravě (2.16.0-dev.28): má-li úlohu (st.job), vede kliknutím na ni do Fronty nebo do Dokončených

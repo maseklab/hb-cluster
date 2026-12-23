@@ -27,7 +27,7 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 
 **Vypalované titulky** (zaškrtnuté *Burn In* v HandBrake) se ve výchozím stavu vypálí do obrazu přesně jako v HandBrake; můžete je ale přepnout tak, aby zůstaly jako samostatná vypínatelná stopa. Úloha s těmito titulky má ve frontě štítek **Burn-in**.
 
-Vše se nastavuje v **Nastavení → Zpracování videa**.
+Vše se nastavuje v **Nastavení → Zpracování videa**. Každá stránka Nastavení ukáže nejdřív volby, které potřebuje většina lidí; zbytek zobrazí *Rozšířené možnosti* pod nabídkou a stránka řekne, když se některá z nich liší od výchozí. Otazník za názvem volby ji vysvětlí, *Podrobná nápověda* ukáže všechna vysvětlení najednou.
 
 ## Jazyky zvuku a titulků
 
@@ -42,7 +42,7 @@ Preset může mít vlastní pravidla (ozubené kolečko u presetu v okně *Prese
 
 ## H.265, nebo AV1
 
-Presety HB Clusteru jsou v obou kodecích. *Nastavení → Příprava → Který preset kdy → Kodek* přepne celou tabulku najednou; do každého políčka jde dál dát jakýkoli jiný preset a u každé úlohy ho jde změnit.
+Presety HB Clusteru jsou v obou kodecích. *Nastavení → Příprava → Kodek* je přepne všechny najednou. Který preset film dostane, určuje tabulka *Který preset kdy* (*Rozšířené možnosti*) – do každého políčka jde dát jakýkoli jiný preset a u každé úlohy ho jde změnit.
 
 | | Presety H.265 | Presety AV1 |
 |---|---|---|
@@ -67,7 +67,7 @@ V clusteru běží i úlohy připravené v HandBrake s kodérem grafické karty 
 
 - **Jen přesně ten kodér.** Úloha jde jen na worker, který si vyzkoušel přesně kodér z úlohy. Nikdy se nepřepne na jiný kodér ani na procesor a úlohy pro procesor pod ní ve frontě nečekají. Každá úloha má štítek *CPU*, *NVIDIA*, *Intel* nebo *AMD*; dokud ji žádný worker nemůže vzít, štítek řekne proč – *Není worker pro …* (kodér si nevyzkoušel žádný worker), nebo na který worker čeká a co mu brání, např. *Pracovni-PC spí* nebo *Desktop má 0 slotů grafiky*.
 - **Workery si grafiku vyzkouší.** Každý worker najde své grafické karty a každý kodér grafiky, který jeho HandBrakeCLI nabízí, zkusí na 2sekundovém zkušebním videu. Část **Grafika** na kartě workeru (záložka Workery) ukazuje karty a kodéry, které fungují nebo nefungují (po najetí myší důvod). Test se sám zopakuje po změně HandBrakeCLI, grafiky nebo ovladače a na počítači s grafikou Intel i po změně *Intel QSV Low Power* (Quick Sync se zkouší stejně, jak poběží úlohy); **Otestovat znovu** ho spustí hned. Když HandBrake během testu spadne, worker to zkusí ještě jednou, než kodér označí jako nefunkční. Když HandBrake s kodérem selže, worker na ten kodér nedostane další úlohu, dokud ho znovu neotestuje – udělá to sám, jakmile bude grafika volná (nejdéle za 30 minut; Otestovat znovu pauzu ukončí hned). Nepovedené kopírování, uložení nebo kontrola výstupu kodér nezastaví, stejně jako úloha, která selže na dvou workerech – tehdy je chyba v úloze, ne v kodéru.
-- **Přesně jako HandBrake.** Úloha se převede stejně jako v HandBrake GUI. Dvě předvolby HandBrake se do exportované fronty neukládají – *dekódovat zdroj na grafické kartě* a *Intel QSV Low Power* – nastavte je proto v **Nastavení → Zpracování videa** stejně jako ve svém HandBrake (obě jsou jako v HandBrake ve výchozím stavu zapnuté).
+- **Přesně jako HandBrake.** Úloha se převede stejně jako v HandBrake GUI. Dvě předvolby HandBrake se do exportované fronty neukládají – *dekódovat zdroj na grafické kartě* a *Intel QSV Low Power* – nastavte je proto v **Nastavení → Zpracování videa** (*Rozšířené možnosti*) stejně jako ve svém HandBrake (obě jsou jako v HandBrake ve výchozím stavu zapnuté).
 - **AMD a HandBrake 1.11.** HandBrake 1.11 spadne, když kodér AMD nedostane předvolbu kodéru (ve vývojové verzi HandBrake je to opravené). Úlohy z HandBrake GUI předvolbu mají vždycky. Když ji úloha nemá, worker doplní tu, kterou použije opravený HandBrake – *balanced* pro H.264, *quality* pro H.265, *high quality* pro AV1 – takže výsledek je stejný. Test grafiky používá *balanced*, výchozí předvolbu HandBrake.
 - **Sloty grafiky.** Úlohy pro grafiku nezabírají sloty procesoru: každá grafická karta má vlastní sloty, nastavíte je u každé karty zvlášť v části *Grafika* na kartě workeru (výchozí 1 úloha na kartu, 0 = karta úlohy nebere). Worker s grafikou NVIDIA i Intel tak může najednou převádět na každé kartě jednu úlohu a k tomu úlohy na procesoru. Nastavení *Rozlišení* na kartě workeru a pravidlo 4 slotů pro 4K platí jen pro úlohy na procesoru – úlohu pro grafiku v jakémkoli rozlišení dostane každý worker, který si její kodér vyzkoušel.
 - **Monitoring** ukazuje vedle CPU a RAM i vytížení každé grafické karty (celá karta a úlohy HB Cluster, graf za 5 minut).
@@ -109,7 +109,7 @@ Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a
 - Manager stáhne jen platformy, které cluster používá (svoji a platformu každého workeru), ověří SHA-256 archivu i každého souboru a rozdá nástroje workerům. Když se připojí worker jiné platformy, Manager stáhne tuto platformu téže sady; dokud worker nástroje nemá, ukazuje *Čeká na nástroje*.
 - **Všechny workery převádějí stejnými verzemi:** worker dostane filmy jen s nástroji ze sady. Obraz workeru ani Windows worker jiné nainstalované kopie HandBrake nebo FFmpeg nepoužijí.
 - **Která sada:** vydání Manageru používá sadu, se kterou bylo otestované. Když je na GitHubu novější sada několik dní, obvykle následuje malé vydání, které mění jen sadu nástrojů (např. 2.15.1), takže kanál `:latest` dostane nové verze nástrojů bez čekání na další verzi HB Cluster. Vývojový kanál (`:dev`) sleduje nejnovější sadu na GitHubu – automaticky, nebo jedním klepnutím, když je vypnuté *Přecházet na nové sady nástrojů automaticky* (**Nastavení → Nástroje**). Přechod nic nepřeruší: workery si novou sadu stáhnou hned, i když převádějí; rozběhnuté převody doběhnou s nástroji, se kterými začaly (všechny kroky jednoho filmu z jedné sady), a nové už poběží s novou sadou.
-- **Bez internetu** nahrajte archiv každé platformy ručně v **Nastavení → Nástroje → Pokročilé** (z vydání `tools-…` na GitHubu); s `tools.json` téže sady ho Manager ověří.
+- **Bez internetu** nahrajte archiv každé platformy ručně v **Nastavení → Nástroje** (*Rozšířené možnosti*) (z vydání `tools-…` na GitHubu); s `tools.json` téže sady ho Manager ověří.
 
 ## Fronta, monitoring a statistiky
 

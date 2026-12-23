@@ -115,7 +115,7 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 | Část | Běží na | Poznámka |
 |---|---|---|
-| **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. Sadu nástrojů stahuje z GitHubu (bez internetu ji nahrajte v **Nastavení → Nástroje → Pokročilé**). |
+| **HB Manager** | Docker na Linuxu (amd64; arm64 v **betě**) – NAS, domácí server, PC, Raspberry Pi | Vyzkoušeno na Debianu a Synology DSM. Doporučený `network_mode: host`. Sadu nástrojů stahuje z GitHubu (bez internetu ji nahrajte v **Nastavení → Nástroje** (*Rozšířené možnosti*)). |
 | **Linux worker** | Docker na Linuxu (amd64; arm64 v **betě**) | Compose vygeneruje Manager. Kódovací nástroje dostává od Manageru. Převod na grafické kartě (beta): NVIDIA, Intel (x86-64) – viz [Grafika](docs/cs/workers.md#grafika-beta) a [ARM (beta)](docs/cs/workers.md#arm-arm64--beta). |
 | **Windows worker** | Windows 10 / 11 (x64) | Přenosný balíček z Manageru; kódovací nástroje dostává od Manageru. Python se při prvním spuštění doinstaluje sám, jen pokud v počítači chybí. Převod na grafické kartě (beta): NVIDIA, Intel, AMD. |
 | **Prohlížeč** | Aktuální Chrome, Edge, Firefox, Safari – počítač i mobil | Jde nainstalovat jako aplikace (PWA). |

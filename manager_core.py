@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.10"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.11"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1221,6 +1221,7 @@ UI_PREF_DEFAULTS = {
     "tips_seen": [],               # jednorázové tipy v záložkách, které už uživatel zavřel
     "logo_motion": "on",           # pohyb loga v hlavičce: on / events (jen při událostech) / off
     "help_detailed": False,        # Nastavení: u všech voleb celý popis místo krátkého s „?“ (2.16.0-dev.18)
+    "set_advanced": False,         # Nastavení: ukazovat i rozšířené možnosti (2.17.0-dev.11)
 }
 UI_PER_PAGE_CHOICES = (25, 50, 100, 250, 10000)   # 10000 = „Vše“
 

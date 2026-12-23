@@ -27,7 +27,7 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 
 **Burned-in subtitles** (*Burn In* ticked in HandBrake) are burned into the picture by default, exactly as in HandBrake; you can keep them as a separate track instead. A job with such subtitles shows a **Burn-in** badge in the queue.
 
-All of this is set in **Settings → Video Processing**.
+All of this is set in **Settings → Video Processing**. Each page of Settings first shows the options most people need; *Advanced options* under the menu shows the rest, and a page says when one of them differs from the default. The *?* next to an option explains it, *Detailed help* shows all explanations at once.
 
 ## Audio and subtitle languages
 
@@ -42,7 +42,7 @@ A preset can have its own rules (the cog next to it in *Presets*) – for exampl
 
 ## H.265 or AV1
 
-The HB Cluster presets come in both codecs. *Settings → Prepare → Which preset when → Codec* switches the whole table at once; every cell can still get any other preset, and a job can always use another one.
+The HB Cluster presets come in both codecs. *Settings → Prepare → Codec* switches all of them at once. Which preset a film gets is in the *Which preset when* table (*Advanced options*) – every cell can get any other preset, and a job can always use another one.
 
 | | H.265 presets | AV1 presets |
 |---|---|---|
@@ -67,7 +67,7 @@ Jobs prepared in HandBrake with a graphics card encoder – **NVIDIA NVENC**, **
 
 - **Only the exact encoder.** A job goes only to a worker that has tested exactly the encoder from the job. It never switches to another encoder or to the CPU, and CPU jobs below it in the queue are not held up. Every job shows a *CPU*, *NVIDIA*, *Intel* or *AMD* badge; while no worker can take it, a badge says why – *No worker for …* (no worker has tested the encoder) or the worker it waits for and what stops it, e.g. *Work-PC is asleep* or *Desktop has 0 graphics card slots*.
 - **Workers test their graphics cards.** Each worker finds its graphics cards and tries every graphics card encoder its HandBrakeCLI offers on a 2-second test video. The **Graphics** part of the worker card (Workers tab) shows the cards and the encoders that work or do not (hover for the reason). The test repeats by itself after a HandBrakeCLI, graphics card or driver change and, on a computer with an Intel card, after you change *Intel QSV Low Power mode* (Quick Sync is tested the same way the jobs run); **Test again** runs it on demand. If HandBrake crashes during the test, the worker tries once more before it marks the encoder as not working. When HandBrake fails with an encoder, the worker gets no jobs for that encoder until it has tested it again – it does so by itself as soon as the card is free (at most 30 minutes; Test again ends the pause right away). A failed copy, save or output check does not pause the encoder, and neither does a job that fails on two workers – then the job is at fault, not the encoder.
-- **Exactly like HandBrake.** The job is converted like the HandBrake GUI does it. Two HandBrake preferences are not stored in the exported queue – *decode the source on the graphics card* and *Intel QSV Low Power mode* – so set them in **Settings → Video Processing** the same way as in your HandBrake (both are on by default, as in HandBrake).
+- **Exactly like HandBrake.** The job is converted like the HandBrake GUI does it. Two HandBrake preferences are not stored in the exported queue – *decode the source on the graphics card* and *Intel QSV Low Power mode* – so set them in **Settings → Video Processing** (*Advanced options*) the same way as in your HandBrake (both are on by default, as in HandBrake).
 - **AMD and HandBrake 1.11.** HandBrake 1.11 crashes when an AMD encoder gets no encoder preset (fixed in the development version of HandBrake). Jobs from the HandBrake GUI always have a preset. When a job has none, the worker adds the one a fixed HandBrake uses – *balanced* for H.264, *quality* for H.265, *high quality* for AV1 – so the result is the same. The graphics test uses *balanced*, the HandBrake default.
 - **Graphics card slots.** Graphics card jobs do not take CPU slots: every graphics card has its own slots, set separately for each card in the *Graphics* part of the worker card (default 1 job per card, 0 = that card takes no jobs). A worker with an NVIDIA and an Intel card can run a job on each card and CPU jobs at the same time. The worker's *Resolution* setting and the 4-slot rule for 4K apply to CPU jobs only – a graphics card job of any resolution can go to any worker that tested its encoder.
 - **Monitoring** shows the load of each graphics card next to CPU and RAM (whole card and HB Cluster jobs, 5-minute graph).
@@ -109,7 +109,7 @@ The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip**
 - The Manager downloads only the platforms the cluster uses (its own and the platform of every worker), checks the SHA-256 of the archive and of every file, and hands the tools out to the workers. When a worker of another platform joins, the Manager downloads that platform of the same set; until the worker has the tools, it shows *Waiting for tools*.
 - **All workers encode with the same versions:** a worker gets films only with the tools of the set. Neither the worker image nor a Windows worker uses other installed copies of HandBrake or FFmpeg.
 - **Which set:** a Manager release uses the set it was tested with. When a newer set has been on GitHub for a few days, a small release that changes only the tool set usually follows (for example 2.15.1), so the `:latest` channel gets new versions of the tools without waiting for the next HB Cluster version. The development channel (`:dev`) follows the newest set on GitHub – automatically, or with a click when *Switch to new tool sets automatically* is off (**Settings → Tools**). Switching interrupts nothing: workers download the new set right away, even while encoding; running encodes finish with the tools they started with (all steps of one film use one set) and new encodes use the new set.
-- **Without internet**, upload the archive of each platform manually in **Settings → Tools → Advanced** (from the `tools-…` release on GitHub); with `tools.json` of the set the Manager verifies it.
+- **Without internet**, upload the archive of each platform manually in **Settings → Tools** (*Advanced options*) (from the `tools-…` release on GitHub); with `tools.json` of the set the Manager verifies it.
 
 ## Queue, monitoring and statistics
 

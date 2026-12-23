@@ -11,6 +11,9 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - ***Folders from the Manager*** in the Windows worker window (Settings → Connection) fills the Inputs and Outputs folders set in the Manager back in after you deleted or changed them.
 - **NAS warnings:** a bar and a header label tell you when the NAS disk stops answering (since when, and whether it is Inputs, Outputs or the Manager data) and when the volume with Inputs or Outputs is almost full; the limit (2 % by default) is in Settings → Storage & Network.
 
+### Changed
+- **Simpler Settings:** every page shows the options most people need, sorted by topic, and the rest appears with *Advanced options* under the menu – a page says when one of its hidden options differs from the default. Explanations are behind the *?* next to an option, or all visible at once with *Detailed help*.
+
 ### Fixed
 - **Manager on a slow or almost full NAS:** when the NAS disk could not keep up for minutes (for example a nearly full btrfs volume), the web interface stopped answering – the queue, finished jobs and logs stayed empty – and workers lost the Manager. Logs, saved worker keys and the container log are now written in the background, free space is checked in the background, and workers can no longer take up all of the Manager's threads, so the web keeps working and everything continues on its own once the disk answers.
 - **Backup before a Manager update** runs in the background with progress – on a busy NAS it took up to two minutes with no response in the web.
