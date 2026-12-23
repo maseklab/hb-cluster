@@ -40,11 +40,11 @@
 **HB Cluster** spojí vaše počítače s Windows a Linuxem do jednoho kódovacího clusteru pro HandBrake. Úlohy si připravíte přímo ve webovém rozhraní **HB Manageru** (beta) – načtete filmy a Blu-ray disky z NASu, u každého zkontrolujete navržený preset a stopy a pošlete je do fronty – nebo v klasickém desktopovém **HandBrake**, jehož vyexportovanou frontu `.json` přetáhnete do Manageru. Manager práci rozdělí mezi všechny dostupné stroje, pohlídá ji a hotové `.mkv` uloží tam, kam patří.
 
 - 🎯 **Vaše nastavení pro každý film** – nic nerozhoduje jedno společné pravidlo, každá úloha si nese přesně to, co jste nastavili, v prohlížeči nebo v HandBrake. Jde i celá složka s jedním presetem.
-- 🧭 **Příprava úloh v prohlížeči (beta)** – tituly disku jako v MakeMKV (hlavní film, jiné střihy, bonusy, díly seriálu), vaše jazyky zvuku a titulků jako pravidla, presety H.265 i AV1 pro filmy *Analog* a *Digital*, názvy pro Plex, Jellyfin, Emby nebo Kodi a editor úlohy s volbami HandBrake GUI.
+- 🧭 **Příprava úloh v prohlížeči (beta)** – tituly disku jako v MakeMKV (hlavní film, jiné střihy, bonusy, díly seriálu), vaše jazyky zvuku a titulků jako pravidla, presety H.265 i AV1 pro filmy *Analog* a *Digital*, názvy pro Plex, Jellyfin, Emby nebo Kodi a editor úlohy s volbami HandBrake GUI včetně filtrů BM3D a Deband a zvukových filtrů z HandBrake 1.12.
 - 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru, i na ARM jako Raspberry Pi (beta); fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
-- 🎮 **I na grafické kartě (beta)** – NVIDIA NVENC a Intel Quick Sync ve Windows i Linux workerech, AMD ve Windows. Úlohu dostane jen worker, který si přesně její kodér vyzkoušel, a každá grafika má vlastní sloty – worker tak může převádět na procesoru i na grafice zároveň.
+- 🎮 **I na grafické kartě (beta)** – NVIDIA NVENC a Intel Quick Sync ve Windows i Linux workerech, AMD ve Windows. Úlohu dostane jen worker, který si přesně její kodér vyzkoušel, a každá grafika má vlastní sloty – worker tak může převádět na procesoru i na grafice zároveň. Když grafika při čtení zdroje vynechá snímky, worker to pozná a film převede znovu s dekódováním na procesoru.
 - 🧰 **Stejné nástroje na všech workerech** – HandBrakeCLI, FFmpeg, MKVToolNix a 7-Zip přicházejí jako jedna sada nástrojů, kterou z oficiálních zdrojů sestavuje a testuje GitHub Actions v tomto repozitáři. Manager ji ověří a rozdá workerům, takže celý cluster převádí se stejnými verzemi; nové verze nástrojů můžou přijít i bez čekání na další verzi HB Cluster.
-- 💿 **Blu-ray složky a `.iso`, HDR a Dolby Vision** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, vynucené titulky, které přehrávač zapne sám; po každém převodu worker porovná HDR10, HDR10+, Dolby Vision, barvy a bitovou hloubku se zdrojem.
+- 💿 **Blu-ray složky a `.iso` (i obrazy, které HandBrake neotevře), HDR a Dolby Vision** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, vynucené titulky, které přehrávač zapne sám, zachované příznaky SDH a komentáře; po každém převodu worker porovná HDR10, HDR10+, Dolby Vision, barvy a bitovou hloubku se zdrojem.
 - 📱 **Ovládání z jednoho místa** – fronta s odhady času, které se učí z dokončených úloh, monitoring procesoru, paměti i grafik, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace.
 - 🔄 **Aktualizuje se sám** – Manager i workery jedním klepnutím (nebo automaticky); workery napřed dokončí rozpracovanou úlohu.
 - 🔒 **Přihlášení do webu a schvalování workerů** – heslo, passkeys, schvalování nových workerů. Doporučené v úvodním průvodci (v důvěryhodné domácí síti jde vypnout), viz [Zabezpečení](docs/cs/security.md).
@@ -102,6 +102,8 @@ services:
 Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (balíček pro Windows, compose pro Linux, sloty, režimy výkonu).
 
 ## Ukázky
+
+<p align="center"><img src="docs/screenshots/prepare.png" alt="Příprava – filmy z NASu s navrženým presetem, zvukem a titulky" width="900"></p>
 
 | Monitoring | Workery | Mobil |
 |---|---|---|

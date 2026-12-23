@@ -3,7 +3,7 @@ FROM python:3.11-slim-bookworm
 LABEL org.opencontainers.image.title="HB Cluster Linux Worker"
 LABEL org.opencontainers.image.description="HB Cluster Dedicated Headless Linux Video Encoding Worker"
 LABEL org.opencontainers.image.source="https://github.com/maseklab/hb-cluster"
-LABEL org.opencontainers.image.version="2.17.0-dev.11"
+LABEL org.opencontainers.image.version="2.17.0-dev.12"
 LABEL com.centurylinklabs.watchtower.enable="false"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -13,12 +13,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Opravy balíčků Debianu (2.17.0-dev.12): „apt-get upgrade“ při sestavení. Vrstva s balíčky je velká, proto se obnoví jen se změnou
+# data níže – přepisuje ho scripts/release.py při vydání. Dev verze ji berou z mezipaměti a při aktualizaci se znovu nestahuje.
+ARG DEBIAN_REFRESH=2026-12-23
 # Nástroje (HandBrakeCLI, FFmpeg, MKVToolNix, 7-Zip) obraz nemá: dává je Manager ze sady nástrojů (2.15),
 # stažené z vydání tools-… na GitHubu – všechny workery tak převádějí stejnými verzemi.
 # Grafika (2.15, jen amd64): Intel Quick Sync potřebuje ovladač Intel media (kódování umí jen balíček non-free)
 # a runtime oneVPL; HandBrakeCLI ze sady si je načte za běhu. Ovladač NVIDIA do kontejneru dodá NVIDIA Container
 # Toolkit z hostitele – NVIDIA_DRIVER_CAPABILITIES říká, že kromě výpočtů potřebujeme i video (NVENC / NVDEC).
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN echo "Debian packages as of ${DEBIAN_REFRESH}" && apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
     && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
@@ -33,7 +37,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 COPY requirements-worker.txt /app/requirements-worker.txt
-RUN pip install --no-cache-dir -r /app/requirements-worker.txt
+# Instalátor Pythonu (pip, setuptools, wheel) je potřeba jen při sestavení – v běžícím kontejneru ho nic nepoužívá
+RUN pip install --no-cache-dir -r /app/requirements-worker.txt \
+    && python -m pip uninstall -y setuptools wheel pip
 
 COPY workers/ /app/workers/
 COPY VERSION LICENSE THIRD-PARTY-NOTICES.md /app/

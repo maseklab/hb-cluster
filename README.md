@@ -40,11 +40,11 @@
 **HB Cluster** turns your Windows and Linux computers into one HandBrake encoding cluster. You prepare jobs right in the **HB Manager** web interface (beta) – load films and Blu-ray discs from your NAS, check the suggested preset and tracks for each one and send them to the queue – or in the familiar desktop **HandBrake**, whose exported `.json` queue you drop into the Manager. The Manager splits the work across all available machines, watches it, and the finished `.mkv` files end up where they belong.
 
 - 🎯 **Your settings, per title** – nothing is decided by a global rule; every job keeps exactly what you set, in the browser or in HandBrake. A whole folder with one preset works too.
-- 🧭 **Prepare jobs in the browser (beta)** – disc titles like in MakeMKV (main film, other cuts, bonuses, TV series episodes), your audio and subtitle languages as rules, H.265 and AV1 presets for *Analog* and *Digital* films, names for Plex, Jellyfin, Emby or Kodi, and a job editor with the options of the HandBrake GUI.
+- 🧭 **Prepare jobs in the browser (beta)** – disc titles like in MakeMKV (main film, other cuts, bonuses, TV series episodes), your audio and subtitle languages as rules, H.265 and AV1 presets for *Analog* and *Digital* films, names for Plex, Jellyfin, Emby or Kodi, and a job editor with the options of the HandBrake GUI, including the BM3D, Deband and audio filters of HandBrake 1.12.
 - 🖥️ **All your machines at once** – Windows PCs and laptops, Linux servers in Docker, also on ARM such as a Raspberry Pi (beta); your queue is distributed across workers by **weighted slots** (4K = 4, 1080p = 2, SD = 1), with AUTO / ECO / E-core / NIGHT power modes so your desktop stays usable. *(Splitting one movie across workers is planned as Turbo mode.)*
-- 🎮 **Graphics cards too (beta)** – NVIDIA NVENC and Intel Quick Sync on Windows and Linux workers, AMD on Windows. A job goes only to a worker that has tested exactly its encoder, and every card has its own slots – a worker can encode on its CPU and its graphics card at the same time.
+- 🎮 **Graphics cards too (beta)** – NVIDIA NVENC and Intel Quick Sync on Windows and Linux workers, AMD on Windows. A job goes only to a worker that has tested exactly its encoder, and every card has its own slots – a worker can encode on its CPU and its graphics card at the same time. If a card skips frames while reading the source, the worker notices and encodes the film again with decoding on the processor.
 - 🧰 **The same tools on every worker** – HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip come as one tool set, built from the official sources and tested by GitHub Actions in this repository. The Manager verifies it and hands it out, so the whole cluster encodes with the same versions; new tool versions can come without waiting for the next HB Cluster version.
-- 💿 **Blu-ray folders and `.iso`, HDR and Dolby Vision** – playlist (`.MPLS`) selection and optional Smart Pre-Mux (beta), lossless LPCM, DTS core, forced subtitles that players turn on by themselves; after every conversion the worker checks HDR10, HDR10+, Dolby Vision, colors and bit depth against the source.
+- 💿 **Blu-ray folders and `.iso` (also images that HandBrake cannot open), HDR and Dolby Vision** – playlist (`.MPLS`) selection and optional Smart Pre-Mux (beta), lossless LPCM, DTS core, forced subtitles that players turn on by themselves, SDH and commentary flags kept; after every conversion the worker checks HDR10, HDR10+, Dolby Vision, colors and bit depth against the source.
 - 📱 **One place to control it** – queue with time estimates that learn from finished jobs, monitoring of CPU, RAM and graphics cards, live logs, statistics; works on a phone and installs as an app.
 - 🔄 **Updates itself** – Manager and workers update with one click (or automatically); workers finish their current job first.
 - 🔒 **Web sign-in & worker approval** – password, passkeys, approval of new workers. Recommended in the first-run wizard (can be turned off for a trusted home LAN), see [Security](docs/security.md).
@@ -102,6 +102,8 @@ services:
 Then add workers from the Manager – see **[Workers](docs/workers.md)** (Windows package, Linux compose, slots, power modes).
 
 ## Screenshots
+
+<p align="center"><img src="docs/screenshots/prepare.png" alt="Prepare – films from the NAS with suggested presets, audio and subtitles" width="900"></p>
 
 | Monitoring | Workers | Phone |
 |---|---|---|

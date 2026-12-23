@@ -3675,10 +3675,11 @@ const HB_APP = createApp({
       if (!w?.tools_platform) return this.t('w_waits_tools_tip_none');
       return this.t('w_waits_tools_tip', this.toolsetPlatformLabel(w.tools_platform));
     },
-    // Monitoring: platformu ukázat, když ji cluster potřebuje nebo pro ni Manager nástroje má
+    // Monitoring: platformu ukázat, když ji cluster potřebuje nebo pro ni Manager má sadu; zbylé soubory bez sady, které
+    // nikdo nepoužívá, ne (2.17.0-dev.12)
     toolsetPlatformShown(p) {
       const pl = (this.state.toolset?.platforms || {})[p] || {};
-      return Boolean(pl.needed || (this.state.binaries?.[p]?.hbcli?.available));
+      return Boolean(pl.needed || (pl.set && this.state.binaries?.[p]?.hbcli?.available));
     },
     toolsetPlatformLabel(p) {
       return ({ linux: 'Linux x86-64', linux_arm64: 'Linux ARM64', windows: 'Windows x64' })[p] || String(p || '?');
@@ -3696,6 +3697,8 @@ const HB_APP = createApp({
     },
     toolsetPlatformBadge(p) {
       const pl = (this.state.toolset?.platforms || {})[p] || {};
+      // Platforma, kterou žádný stroj clusteru nepoužívá: žádné varování o souborech, které tam zbyly z dřívějška (2.17.0-dev.12)
+      if (!pl.needed && ['unknown_origin', 'other_set', 'damaged'].includes(pl.state)) return { cls: 'bg-slate-900 border-slate-700 text-slate-400', text: this.t('ts_pl_not_needed') };
       switch (pl.state) {
         case 'ok': return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('ts_pl_ok') };
         case 'downloading': return { cls: 'bg-sky-950 border-sky-400 text-sky-200 hb-sync-pulse', text: `${this.t('ts_pl_downloading')} ${this.toolsetProgressPct} %` };
