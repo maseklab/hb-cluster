@@ -3994,13 +3994,15 @@ const HB_APP = createApp({
       this.gpuPmOpen = { ...this.gpuPmOpen, [k]: !this.gpuPmOpen[k] };
     },
     // Dekóduje procesor místo grafiky (2.15.0-dev.13): 'hb' = tento HandBrake na Linuxu neumí dekódovat přes Quick Sync,
-    // 'failed' = dekódování na grafice tu selhalo. Jen když je dekódování na grafice zapnuté a výrobce má funkční kodér.
+    // 'failed' = dekódování na grafice tu selhalo, 'lost' = grafika u vyjmenovaných formátů vynechávala snímky (2.17.0-dev.9).
+    // Jen když je dekódování na grafice zapnuté a výrobce má funkční kodér.
     gpuHwdecWhy(w, g) {
       if (this.state?.settings?.gpu_hw_decode === false) return '';
       const why = w?.gpu?.hwdec?.[g?.key];
       if (!why || !(g?.encoders || []).some(e => e.ok)) return '';
-      return why === 'hb' ? 'hb' : 'failed';
+      return why === 'hb' || why === 'lost' ? why : 'failed';
     },
+    gpuHwdecFmt(w, g) { return (w?.gpu?.hwdec_fmt?.[g?.key] || []).join(', '); },
     workerGpuStatus(w) {
       const g = w?.gpu;
       if (!g) return null;

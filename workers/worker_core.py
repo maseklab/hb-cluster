@@ -10685,6 +10685,18 @@ _HB_ERR_PREFIX_RE = re.compile(r"^ERROR:\s*")
 _HB_PROGRESS_RE = re.compile(r"Encoding: task \d+ of \d+, (\d+(?:\.\d+)?) %")
 _HB_ZERO_FRAMES_RE = re.compile(r"decoder done: 0 frames|sync: got 0 frames")
 _HB_WORK_RESULT_RE = re.compile(r"work result = (\d+)")
+# Ztracené snímky (2.17.0-dev.9): čím HandBrake zdroj dekóduje („+ decoder: qsv hevc 10-bit (p010le, sw)“, bez grafiky
+# „+ decoder: hevc 10-bit (yuv420p10le)“), chyby dekodéru obrazu a kolik snímků vyšlo
+_HB_DECODER_RE = re.compile(r"\+ decoder: (?:(\w+) (?:hwaccel )?)?(\w+) (\d+)-bit \(")
+_HB_DECODER_DONE_RE = re.compile(r"(\w+?)(?:_(?:qsv|cuvid|amf|mf|v4l2m2m|rkmpp))?-decoder done: (\d+) frames, (\d+) decoder errors")
+_HB_FRAMES_RE = re.compile(r"sync: got (\d+) frames, (-?\d+) expected")
+_HB_FPS_MIN_RE = re.compile(r"sync: framerate min (\d+(?:\.\d+)?) fps")
+HB_VIDEO_DECODERS = {"h264": "H.264", "hevc": "H.265", "av1": "AV1", "libdav1d": "AV1", "libaom": "AV1", "vp9": "VP9", "vp8": "VP8",
+                     "vvc": "H.266", "mpeg2video": "MPEG-2", "mpeg2": "MPEG-2", "mpeg1video": "MPEG-1", "mpeg4": "MPEG-4", "vc1": "VC-1",
+                     "wmv3": "VC-1", "h263": "H.263", "prores": "ProRes"}
+HB_LOST_ERRORS_MIN = 10            # méně chyb dekodéru = nejvýš pár snímků, kvůli kterým se film znovu nepřevádí
+HB_LOST_HOLE_FPS = 1.0             # díra v obraze: jeden snímek delší než sekunda …
+HB_LOST_HOLE_SHARE = 0.95          # … a chybí přes 5 % snímků
 _HB_DV_RE = re.compile(r"(scan: |\+ )dolby vision configuration record: .*?profile: (\d+).*?compatibility id: (\d+)")
 _HB_LAST_TASK_RE = re.compile(r"Encoding: task (\d+) of \1, (\d+\.\d+) %")
 HB_DV_ENCODERS = ("x265_10bit", "svt_av1_10bit", "vt_h265_10bit")    # jen tyhle kodéry HandBrake Dolby Vision zapíšou
@@ -10766,6 +10778,44 @@ class HbOutput:
         # Obraz (2.16.0-dev.29): co HandBrake ve zdroji našel (řádky „scan: …“) a co do výsledku zapíše („+ …“)
         self.pic_src, self.pic_exp, self.pic_enc = {}, {}, ""
         self.dv_nolib = False
+        # Dekódování a snímky (2.17.0-dev.9): dec_hw „qsv“ / „nvdec“ / "" = procesor, dec_fmt „hevc 10-bit“
+        self.dec_hw, self.dec_fmt = "", ""
+        self.dec_errors = 0
+        self.frames_got = self.frames_exp = None
+        self.fps_min = None
+
+    def _feed_decoder(self, cln):
+        if "+ decoder: " in cln:
+            m = _HB_DECODER_RE.search(cln)
+            if m and m.group(2) in HB_VIDEO_DECODERS:
+                self.dec_hw, self.dec_fmt = (m.group(1) or "").lower(), f"{m.group(2)} {m.group(3)}-bit"
+            return
+        m = _HB_DECODER_DONE_RE.search(cln)
+        if m:
+            if m.group(1) in HB_VIDEO_DECODERS:             # dekodéry zvuku hlásí totéž
+                self.dec_errors = max(self.dec_errors, int(m.group(3)))
+            return
+        m = _HB_FRAMES_RE.search(cln)
+        if m:
+            self.frames_got, self.frames_exp = int(m.group(1)), int(m.group(2))
+            return
+        m = _HB_FPS_MIN_RE.search(cln)
+        if m:
+            self.fps_min = float(m.group(1))
+
+    def frames_lost(self):
+        """Vynechal dekodér grafiky snímky? (2.17.0-dev.9) HandBrake při tom skončí s kódem 0 a film se zasekává: Quick Sync
+        udělal u 4K H.265 906 chyb a ze 1440 snímků zbylo 822. Pozná se to z chyb dekodéru, nebo když je v obraze díra přes
+        sekundu a chybí víc než 5 % snímků (samotný menší počet nic neznamená – odhad HandBrake je u proměnné snímkové
+        frekvence a u částí filmu vyšší). None = v pořádku nebo zdroj četl procesor."""
+        if self.dec_fmt and not self.dec_hw:
+            return None
+        got, exp = self.frames_got, self.frames_exp or 0
+        hole = (got is not None and exp > 0 and got < exp * HB_LOST_HOLE_SHARE
+                and self.fps_min is not None and self.fps_min < HB_LOST_HOLE_FPS)
+        if self.dec_errors < HB_LOST_ERRORS_MIN and not hole:
+            return None
+        return {"fmt": self.dec_fmt, "errors": self.dec_errors, "got": got, "exp": exp}
 
     def dv_lost(self, cmd):
         """Přijde převod o Dolby Vision? (2.16.0-dev.28) Ptá se po každém řádku; odpoví jednou, když začne samotný převod –
@@ -10844,6 +10894,8 @@ class HbOutput:
                 pass
         if _HB_ZERO_FRAMES_RE.search(cln):
             self.zero_frames = True
+        if "decoder" in cln or "sync: " in cln:
+            self._feed_decoder(cln)
         m = _HB_WORK_RESULT_RE.search(cln)
         if m:
             self.work_result = int(m.group(1))
@@ -10871,6 +10923,53 @@ class HbOutput:
         if self.max_pct > 0.0:
             return False
         return bool(self.zero_frames or self.work_result == 3 or any(_HB_HWDEV_ERR_RE.search(e) for e in self.errors))
+
+
+def video_format_label(fmt: str) -> str:
+    """„hevc 10-bit“ → „H.265 10-bit“, „h264 8-bit“ → „H.264“ (8 bitů se nepíše)."""
+    name, _, bits = str(fmt or "").partition(" ")
+    lab = HB_VIDEO_DECODERS.get(name, name.upper())
+    return lab if bits in ("", "8-bit") else f"{lab} {bits}"
+
+
+def hw_decode_known_lossy(hwd, hbo, probe) -> bool:
+    """Za běhu, jakmile HandBrake vypíše dekodér: formát, u kterého grafika tohoto počítače vynechává snímky?"""
+    return bool(hwd.get("used") and hbo.dec_hw and probe is not None and probe.hwdec_lossy(hwd.get("vendor"), hbo.dec_fmt))
+
+
+def hw_decode_retry_reason(hwd, hbo, returncode, known=False) -> str:
+    """Má se právě skončený převod zopakovat s dekódováním na procesoru? (volají oba workery po prvním pokusu)
+    "known" = tenhle formát grafika na tomto počítači čte špatně (převod se zastavil hned po rozpoznání zdroje),
+    "start" = dekódování se vůbec nerozběhlo (C, 2.15.0-dev.13), "lost" = grafika vynechala snímky (2.17.0-dev.9),
+    "" = ne."""
+    if not (hwd or {}).get("used"):
+        return ""
+    if known:
+        return "known"
+    if returncode != 0 and hbo.hw_decode_start_failure():
+        return "start"
+    return "lost" if hbo.frames_lost() else ""
+
+
+def hw_decode_lost_result(first, hbo) -> dict:
+    """Po zopakování s procesorem: čí to byla chyba? first = frames_lost() z pokusu s grafikou, hbo = výpis druhého pokusu.
+    who: "source" = zdroj je poškozený, chyby dekodéru hlásí i procesor (n = chyb), "gpu" = procesor je bez chyb a snímků je
+    s ním víc (n = kolik jich grafika vynechala z m), "same" = vyšlo totéž, film je v pořádku.
+    remember = chybovala jen grafika → formát si zapamatovat, aby se další film nemusel převádět dvakrát."""
+    got1, got2 = first.get("got"), hbo.frames_got
+    if hbo.dec_errors >= HB_LOST_ERRORS_MIN:
+        return {"who": "source", "n": hbo.dec_errors, "m": got2 or 0, "remember": False}
+    lost = max(0, got2 - got1) if got1 is not None and got2 is not None else 0
+    if lost >= HB_LOST_ERRORS_MIN:
+        return {"who": "gpu", "n": lost, "m": got2, "remember": bool(first.get("fmt"))}
+    return {"who": "same", "n": 0, "m": got2 or 0, "remember": bool(first.get("fmt")) and (first.get("errors") or 0) >= HB_LOST_ERRORS_MIN}
+
+
+def hw_decode_lost_estimate(first) -> tuple:
+    """(kolik snímků grafika vynechala, z kolika) – odhad po prvním pokusu, než je hotový ten druhý."""
+    got, exp = first.get("got"), first.get("exp") or 0
+    miss = max(0, exp - got) if got is not None else 0
+    return (miss or first.get("errors") or 0), exp
 
 
 # ==============================================================================
@@ -12133,6 +12232,23 @@ class GpuProbe:
             self._result = res
         self._save(res)
 
+    # Vynechané snímky (2.17.0-dev.9): paměť po formátech („hevc 10-bit“) – jiné formáty grafika čte dál. Zapisuje se, až
+    # když převod s procesorem potvrdí, že chyba byla v grafice; platí stejně dlouho jako hwdec_off.
+    def hwdec_lossy(self, vendor, fmt) -> bool:
+        with self._lock:
+            return bool(vendor and fmt) and fmt in ((self._result.get("hwdec_fmt") or {}).get(vendor) or {})
+
+    def note_hwdec_lossy(self, vendor, fmt, lost: int = 0, total: int = 0):
+        if not vendor or not fmt:
+            return
+        with self._lock:
+            res = dict(self._result or {})
+            allf = {v: dict(f) for v, f in (res.get("hwdec_fmt") or {}).items() if isinstance(f, dict)}
+            allf.setdefault(vendor, {})[str(fmt)[:40]] = {"ts": int(time.time()), "lost": int(lost), "total": int(total)}
+            res["hwdec_fmt"] = allf
+            self._result = res
+        self._save(res)
+
     def devices(self):
         """Poslední zjištěné grafiky (kopie), None = ještě nezjištěno / nejde zjistit."""
         with self._lock:
@@ -12168,7 +12284,11 @@ class GpuProbe:
                 out["prog"] = list(self._prog)
             # Dekóduje procesor místo grafiky (2.15.0-dev.13): „hb“ = tento HandBrake na Linuxu neumí Quick Sync a obejít
             # to nejde (A bez B), „failed“ = dekódování na grafice tu selhalo (C). Karta to ukáže, když je dekódování zapnuté.
+            # „lost“ (2.17.0-dev.9) = jen vyjmenované formáty, u kterých grafika vynechávala snímky.
             hwdec = {}
+            for v, f in (res.get("hwdec_fmt") or {}).items():
+                if v in GPU_VENDOR_NAMES and isinstance(f, dict) and f:
+                    hwdec[v] = {"off": True, "why": "lost", "fmt": sorted({video_format_label(x) for x in f})[:6]}
             for v in (res.get("hwdec_off") or {}):
                 if v in GPU_VENDOR_NAMES:
                     hwdec[v] = {"off": True, "why": "failed"}

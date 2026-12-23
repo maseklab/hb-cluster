@@ -10280,7 +10280,7 @@ class HandBrakeWorkerApp:
                     l_pct = -1
                     hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
                     hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
-                    dv_err = None
+                    dv_err, hd_known = None, False
                     with self.jobs_lock:
                         if job_id in self.active_jobs:
                             self.active_jobs[job_id]["hb_task"] = {}
@@ -10309,6 +10309,10 @@ class HandBrakeWorkerApp:
                         dv_err = hbo.dv_lost(cmd)
                         if dv_err:
                             wc.kill_process_tree(hb_p, wait_s=2.0)          # bez Dolby Vision nepřevádět (2.16.0-dev.28)
+                            break
+                        if _hd_try == 0 and wc.hw_decode_known_lossy(hwd, hbo, self.gpu_probe):
+                            hd_known = True                     # tenhle formát grafika čte špatně (2.17.0-dev.9) → rovnou procesorem
+                            wc.kill_process_tree(hb_p, wait_s=2.0)
                             break
                         if hbt.feed(ln):
                             # jiný krok HandBrake (2.15.0-dev.17): Manager a okno ukážou který, do logu jeden řádek
@@ -10397,16 +10401,27 @@ class HandBrakeWorkerApp:
                     if dv_err:
                         raise dv_err
 
-                    # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned
-                    # znovu s dekódováním na procesoru; počítač si to pamatuje (do nového testu grafiky), kodér se neblokuje
-                    if (_hd_try == 0 and hb_p.returncode != 0 and self.is_running and hwd["used"]
-                            and hbo.hw_decode_start_failure()):
-                        self.log(wc.T('w_id_hwdec_retry_cpu', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
-                        if hbo.errors:
-                            self.log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
-                        self.gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                    # Zopakovat s dekódováním na procesoru (kodér grafiky zůstává): dekódování se nerozběhlo – počítač si to pamatuje
+                    # do nového testu grafiky (C, 2.15.0-dev.13), grafika vynechala snímky, nebo je to o tomto formátu už známo (2.17.0-dev.9)
+                    hd_why = wc.hw_decode_retry_reason(hwd, hbo, hb_p.returncode, hd_known) if (_hd_try == 0 and self.is_running) else ""
+                    if hd_why:
+                        hd_ven = wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])
+                        hd_lost = None
+                        if hd_why == "start":
+                            self.log(wc.T('w_id_hwdec_retry_cpu', job_id, hd_ven))
+                            if hbo.errors:
+                                self.log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
+                            self.gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                        elif hd_why == "known":
+                            self.log(wc.T('w_id_hwdec_known_lossy', job_id, hd_ven, wc.video_format_label(hbo.dec_fmt)))
+                        else:
+                            hd_lost = hbo.frames_lost()
+                            hd_n, hd_m = wc.hw_decode_lost_estimate(hd_lost)
+                            self.log(wc.T('w_id_hwdec_lost', job_id, hd_ven, hd_n, hd_m, hd_lost["errors"]))
+                            job_devs.append({"k": "hwdec_retry", "info": True, "p": {"n": hd_n, "m": hd_m}})
+                            _set_devs()
                         cmd = wc.hb_cmd_without_hw_decode(cmd)
-                        hwd = dict(hwd, used=False, retried=True)
+                        hwd = dict(hwd, used=False, retried=hd_why, lost=hd_lost, cwd="")
                         try:
                             if os.path.isfile(w_dest):
                                 os.remove(w_dest)
@@ -10417,7 +10432,24 @@ class HandBrakeWorkerApp:
                                 self.active_jobs[job_id]["progress"] = 0.0
                         self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
                         continue
-                    if _hd_try == 1 and hb_p.returncode != 0 and self.is_running and hbo.max_pct <= 0.0:
+                    if hwd.get("lost") and hb_p.returncode == 0 and self.is_running:
+                        # s procesorem je hotovo: vynechala snímky grafika, nebo je poškozený zdroj?
+                        hd_ven = wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])
+                        hd_res = wc.hw_decode_lost_result(hwd["lost"], hbo)
+                        job_devs[:] = [d for d in job_devs if d.get("k") != "hwdec_retry"]
+                        if hd_res["who"] == "gpu":
+                            self.log(wc.T('w_id_hwdec_lost_gpu', job_id, hd_ven, hd_res["n"], hd_res["m"]))
+                            job_devs.append({"k": "hwdec_lost", "info": True, "p": {"n": hd_res["n"], "m": hd_res["m"]}})
+                        elif hd_res["who"] == "source":
+                            self.log(wc.T('w_id_hwdec_lost_source', job_id, hd_res["n"]))
+                            job_devs.append({"k": "src_errors", "p": {"n": hd_res["n"]}})
+                        else:
+                            self.log(wc.T('w_id_hwdec_lost_same', job_id))
+                        if hd_res["remember"]:
+                            self.gpu_probe.note_hwdec_lossy(hwd["vendor"], hwd["lost"]["fmt"], hd_res["n"], hd_res["m"])
+                            self.log(wc.T('w_id_hwdec_lost_remember', job_id, wc.video_format_label(hwd["lost"]["fmt"])))
+                        _set_devs()
+                    if hwd.get("retried") == "start" and hb_p.returncode != 0 and self.is_running and hbo.max_pct <= 0.0:
                         # ani s procesorem se převod nerozběhl → příčina není v dekódování, paměť zrušit
                         self.gpu_probe.clear_hwdec_failure(hwd["vendor"])
                         self.log(wc.T('w_id_hwdec_retry_failed', job_id))

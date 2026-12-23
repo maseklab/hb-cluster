@@ -72,7 +72,7 @@ A Linux worker on an x86-64 computer can encode on an **NVIDIA** (NVENC) or **In
       cap_add:                  # optional: total load of the Intel graphics on the worker card – see below
         - PERFMON
   ```
-  HandBrake 1.11 cannot decode through Quick Sync on Linux (a HandBrake bug, fixed in its development version: it gives the graphics card's number where a device path belongs). The worker works around it – HandBrake runs from a folder of the job with a link to the Intel graphics device – so decoding on the graphics card works. The workaround is used only with HandBrake 1.11 and older; if it cannot be used, the source is decoded on the processor and the worker card shows *decodes on CPU*.
+  HandBrake 1.11 cannot decode through Quick Sync on Linux (a HandBrake bug, fixed in version 1.12: it gives the graphics card's number where a device path belongs). The worker works around it – HandBrake runs from a folder of the job with a link to the Intel graphics device – so decoding on the graphics card works. The workaround is used only with HandBrake 1.11 and older; if it cannot be used, the source is decoded on the processor and the worker card shows *decodes on CPU*.
 - **NVIDIA** – first install the NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the computer. Check: `docker run --rm --gpus all ubuntu nvidia-smi` lists the graphics card. Then:
   ```yaml
       deploy:
@@ -90,7 +90,7 @@ On a computer with both Intel and NVIDIA graphics (for example a laptop) choose 
 
 After the start the worker tests its graphics card encoders – see the *Graphics* part of the worker card. It tests again by itself when HandBrakeCLI starts offering other encoders, for example after you pass the graphics card to the container. When the computer has a graphics card that the container cannot use, *How to enable* on the card shows the lines for the compose file, ready to copy; when HandBrakeCLI offers no graphics card encoders, the card shows its reason. Without the PERFMON permission, *How to enable* next to the load bar of Intel graphics shows the line to add; on Debian the computer needs one more setting (see *Total load of Intel graphics* below). Compose changes take effect only when the container is created again (`docker compose up -d`, or redeploy the stack in Portainer or Dockge) – a restart keeps the old settings.
 
-If decoding on the graphics card fails right at the start of an encode, the worker encodes the film again with decoding on the processor and keeps decoding on the processor (the card shows *decodes on CPU*) until HandBrake or the graphics driver changes or you click *Test again*. ARM workers encode on the CPU only.
+If decoding on the graphics card fails right at the start of an encode, the worker encodes the film again with decoding on the processor and keeps decoding on the processor (the card shows *decodes on CPU*) until HandBrake or the graphics driver changes or you click *Test again*. After every encode the worker also checks that the graphics card did not skip frames – some graphics cards do that with some formats, HandBrake reports success and the film would stutter. Such a film is encoded again with decoding on the processor (the job shows *converted again*) and this computer then reads that format on the processor, for example *H.265 10-bit: decodes on CPU*; other formats still go through the graphics card. ARM workers encode on the CPU only.
 
 #### Total load of Intel graphics (optional)
 

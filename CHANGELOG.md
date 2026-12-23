@@ -27,6 +27,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Output check with HandBrake 1.12:** audio channels are expected exactly as HandBrake 1.12 makes them – a 3.0, 4.0 or quad track is no longer taken for a failed 5.1, and AAC now keeps 6.1 and 7.1.
 - **Presets from HandBrake 1.12** can be imported – they were refused as too new.
 - **Tool set for ARM:** it builds again with HandBrake 1.12.
+- **Frames lost when the graphics card decodes the source:** with some sources (seen with 4K H.265 and Intel Quick Sync) the graphics card skips a large part of the frames while HandBrake reports success, and the film stutters. The worker now checks this after every encode, encodes such a film again with decoding on the processor and from then on reads that format on the processor; the worker card and the job say so.
+- **HB Cluster presets for H.265 give the same result with HandBrake 1.12 as before:** its new x265 changed what the *slow* and *slower* presets mean, so the picture got slightly worse at the same RF. The presets now carry the original values; prepared and waiting jobs that use them are updated too.
 
 ## [2.16.0] - 2026-12-21
 ### Added

@@ -1013,6 +1013,10 @@ def startup_event():
     except Exception as e:
         mc.logger.warning(f"prep source links repair failed: {e}")
     try:
+        je.refresh_hbc_presets()                  # úlohy z presetů HB Clusteru starší generace (2.17.0-dev.9)
+    except Exception as e:
+        mc.logger.warning(f"HB Cluster presets refresh failed: {e}")
+    try:
         je.start_autofill()                       # předvyplnění úloh u načtených zdrojů (dávka, 2.16.0-dev.4)
     except Exception as e:
         mc.logger.warning(f"prep autofill start failed: {e}")

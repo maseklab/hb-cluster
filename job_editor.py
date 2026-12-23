@@ -28,6 +28,8 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 
+from sqlalchemy import String, cast
+
 import models
 import manager_core as mc
 import addons as ad
@@ -5052,6 +5054,7 @@ def job_copy_open(job_id: int) -> dict:
     item = copy.deepcopy(j.hb_json_payload or {})
     if not isinstance(item.get("Task"), dict) or not isinstance(item.get("SourceTitleInfo"), dict):
         return {"ok": False, "error": "unsupported_format"}
+    ps.refresh_task(item)                         # preset HB Clusteru starší generace → dnešní volby kodéru (2.17.0-dev.9)
     token = uuid.uuid4().hex
     with _lock:
         now = time.time()
@@ -5088,8 +5091,9 @@ def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode:
         if j.status not in COPY_JOB_STATUSES:
             return {"ok": False, "error": "not_finished", "status": j.status}
         rebuilt = _is_rebuilt(rebuilt_item)
-        item = _apply_edits(_job_base_item(j, rebuilt, preset_key, out_name), task, out_name,
-                            dts_mode, "", preset_key, addons)
+        base_item = _job_base_item(j, rebuilt, preset_key, out_name)
+        ps.refresh_task(base_item)                # jako při otevření – ať k volbám z editoru sedí i generace presetu
+        item = _apply_edits(base_item, task, out_name, dts_mode, "", preset_key, addons)
         old_pk = _job_preset_key(copy.deepcopy(j.hb_json_payload or {}))
         if preset_key and (rebuilt or preset_key != old_pk):
             _set_preset_ref(item, preset_key, get_preset(preset_key)[1])
@@ -5271,6 +5275,32 @@ def worker_supports_out_dir(version: str) -> bool:
 def worker_supports_iso_own(version: str) -> bool:
     """Worker umí vybalit ISO, které HandBrake neotevře (2.17.0-dev.8 a novější)."""
     return _worker_at_least(version, ISO_OWN_MIN_WORKER)
+
+
+def refresh_hbc_presets() -> int:
+    """Při startu (2.17.0-dev.9): rozpracované úlohy a úlohy, které ve Frontě čekají nebo stojí, vytvořené presetem HB
+    Clusteru starší generace dostanou jeho dnešní volby kodéru – jinak by se dál převáděly po staru a v editoru by se
+    ukazovaly jako „(Modified)“. Volby, které si uživatel změnil, zůstanou. Vrátí počet upravených úloh."""
+    n = 0
+    with _tx() as db:
+        for r in db.query(models.PrepItem).filter(models.PrepItem.status == "draft", models.PrepItem.preset_key.like("hbc:%")).all():
+            try:
+                item = json.loads(r.payload or "{}")
+            except ValueError:
+                continue
+            if ps.refresh_task(item, r.preset_key):
+                r.payload = json.dumps(item, ensure_ascii=False)
+                n += 1
+        for j in db.query(models.Job).filter(models.Job.status.in_(EDITABLE_JOB_STATUSES),
+                                             cast(models.Job.hb_json_payload, String).like('%"preset_key": "hbc:%')).all():
+            if ps.refresh_task(j.hb_json_payload, test=True):
+                pl = copy.deepcopy(dict(j.hb_json_payload))
+                ps.refresh_task(pl)
+                j.hb_json_payload = pl
+                n += 1
+    if n:
+        mc.append_manager_log(mc.T("prep_log_presets_refreshed", n))
+    return n
 
 
 ENC_TAG_PRESET_MAX = 200

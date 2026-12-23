@@ -2826,8 +2826,8 @@ Core UI Architecture:
                   <span class="font-semibold text-slate-200 min-w-0" :title="g.tip || ''">{{ gpuModelShort(g) }}</span>
                   <span v-if="g.noAccess" :title="t('wrk_gpu_no_access_tip')" class="hb-chip hb-chip-amber cursor-help shrink-0">{{ t('wrk_gpu_no_access') }}</span>
                   <!-- DEKÓDUJE PROCESOR (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování / dekódování na grafice tu selhalo -->
-                  <span v-if="gpuHwdecWhy(w, g)" :title="t('wrk_gpu_hwdec_tip_' + gpuHwdecWhy(w, g))" data-gpu-hwdec
-                        class="border border-slate-600 text-slate-300 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help shrink-0 inline-flex items-center gap-1"><span class="ico-box" v-html="ico('cpu', 'w-3.5 h-3.5')"></span>{{ t('wrk_gpu_hwdec_cpu') }}</span>
+                  <span v-if="gpuHwdecWhy(w, g)" :title="t('wrk_gpu_hwdec_tip_' + gpuHwdecWhy(w, g), gpuHwdecFmt(w, g))" data-gpu-hwdec
+                        class="border border-slate-600 text-slate-300 text-[11px] font-bold px-1.5 py-0.5 rounded cursor-help shrink-0 inline-flex items-center gap-1"><span class="ico-box" v-html="ico('cpu', 'w-3.5 h-3.5')"></span>{{ gpuHwdecWhy(w, g) === 'lost' ? t('wrk_gpu_hwdec_cpu_fmt', gpuHwdecFmt(w, g)) : t('wrk_gpu_hwdec_cpu') }}</span>
                   <!-- JAK ZAPNOUT (2.15.0-dev.11): Linux worker, grafika Intel / NVIDIA bez přístupu – návod se otevře až po kliknutí -->
                   <button v-if="workerGpuFix(w, g)" type="button" @click="toggleGpuFix(w, g)" :aria-expanded="gpuFixOpen[gpuFixKey(w, g)] ? 'true' : 'false'" data-gpu-fix-btn
                           :class="gpuFixOpen[gpuFixKey(w, g)] ? 'is-on' : ''"

@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.8"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.9"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3802,13 +3802,16 @@ def worker_gpu_summary(w_name: str, telem: dict = None):
     prog = gpu.get("prog") if isinstance(gpu.get("prog"), list) and len(gpu.get("prog")) == 2 else None
     # Dekóduje procesor místo grafiky (2.15.0-dev.13): „hb“ = HandBrake 1.11 na Linuxu neumí Quick Sync dekódování,
     # „failed“ = dekódování na grafice na tomto workeru selhalo (do nového testu grafiky). Karta to ukáže u výrobce.
-    hwdec = {}
+    # „lost“ (2.17.0-dev.9) = jen formáty v hwdec_fmt, u kterých grafika vynechávala snímky.
+    hwdec, hwdec_fmt = {}, {}
     raw_hd = gpu.get("hwdec") if isinstance(gpu.get("hwdec"), dict) else {}
     for v, r in raw_hd.items():
         if v in hbe.GPU_DEVICES and isinstance(r, dict) and r.get("off") is True:
-            hwdec[v] = "hb" if r.get("why") == "hb" else "failed"
+            hwdec[v] = r.get("why") if r.get("why") in ("hb", "lost") else "failed"
+            if hwdec[v] == "lost":
+                hwdec_fmt[v] = [str(x)[:24] for x in (r.get("fmt") if isinstance(r.get("fmt"), list) else [])[:6]]
     return {"state": state, "ts": int(gpu.get("ts") or 0), "devices": devs, "encoders": encs,
-            "why": str(gpu.get("why") or "")[:120], "prog": prog, "hwdec": hwdec}
+            "why": str(gpu.get("why") or "")[:120], "prog": prog, "hwdec": hwdec, "hwdec_fmt": hwdec_fmt}
 
 
 def worker_waits_for_update(w: dict, now: float = None) -> bool:
@@ -6931,6 +6934,15 @@ def reset_job_for_requeue(job, priority=None, reset_attempts: bool = False, clea
     job.is_net_fallback = False
     setattr(job, "net_fallback_reason", None)
     setattr(job, "disk_hold_reason", "")
+    try:
+        # úloha z presetu HB Clusteru starší generace (2.17.0-dev.9), hlavně dokončená „Znovu do fronty“: dnešní volby kodéru
+        import presets as _ps
+        if _ps.refresh_task(job.hb_json_payload, test=True):
+            pl = copy.deepcopy(dict(job.hb_json_payload))
+            _ps.refresh_task(pl)
+            job.hb_json_payload = pl
+    except Exception:
+        pass
     if getattr(job, "hbc_out", None) or '"st"' in str(getattr(job, "hbc_devs", None) or ""):
         # dokončená úloha znovu do fronty (2.16.0-dev.18): skutečné stopy a zmrazené odchylky patří předchozímu převodu,
         # kroky plánu se zase řídí Nastavením
