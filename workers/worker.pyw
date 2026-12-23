@@ -9709,6 +9709,7 @@ class HandBrakeWorkerApp:
         keep_temp_for_disk_hold = False
         use_relay_mode = False           # výsledek odejde přes Manager
         src_relay = False                # zdroj přišel přes Manager (leží v Temp, nikam dál se nekopíruje)
+        iso_own = ""                     # ISO, které HandBrake neotevře – titul se z něj vybalí do Temp (2.17.0-dev.8)
         shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
         encode_completed_ok = False
         saved_meta_obj = None
@@ -9825,6 +9826,56 @@ class HandBrakeWorkerApp:
                         pass
                     return
 
+            iso_src_d = os.path.join(j_tmp, "ISO_SRC")
+            last_iso = [0.0, -1, 0.0]
+
+            def _on_iso_prog(prog, spd, copied_b, elap_s, now_t):
+                tot_b = int(copied_b * 100.0 / prog) if prog > 0 else 0
+                with self.jobs_lock:
+                    if job_id in self.active_jobs:
+                        self.active_jobs[job_id].update(progress=prog, fps_current=0.0, fps_avg=0.0, speed_mbps=round(spd, 2), transferred_bytes=copied_b,
+                                                        src_size_bytes=tot_b, elapsed_sec=elap_s, step_message=wc.T('w_iso_own_step'))
+                if now_t - last_iso[0] > 0.6:
+                    self.update_job_ui(job_id, "copy", prog, speed=spd, done_b=copied_b, total_b=tot_b, elapsed=elap_s, note=wc.T('w_iso_own_step'))
+                    last_iso[0] = now_t
+                if int(prog) >= last_iso[1] + 10 and now_t - last_iso[2] > 8.0:
+                    self.log(wc.T('w_id_iso_own_prog', job_id, f'{prog:.0f}', f'{spd:.0f}'))
+                    last_iso[1], last_iso[2] = int(prog), now_t
+
+            def _unpack_iso() -> str:
+                """Titul úlohy z ISO, které HandBrake ani 7-Zip neotevřou, do Temp – dál se převádí jako Blu-ray ve složce."""
+                self.update_job_ui(job_id, "copy", note=wc.T('w_iso_own_step'))
+                try:
+                    api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/staging", timeout=5)
+                except Exception:
+                    pass
+                last_iso[0], last_iso[1], last_iso[2] = 0.0, -1, 0.0
+                self.log(wc.T('w_id_iso_own', job_id, os.path.basename(iso_own), wc.expected_bd_playlist(job_node, it)))
+                out_d = wc.iso_unpack_for_job(iso_own, iso_src_d, job_id, wc.expected_bd_playlist(job_node, it), _check_cancel, _on_iso_prog)
+                with self.jobs_lock:
+                    if job_id in self.active_jobs:
+                        self.active_jobs[job_id].update(progress=0.0, speed_mbps=0.0, transferred_bytes=0, step_message="")
+                return out_d
+
+            if wc.expected_bd_playlist(job_node, it) and wc.iso_needs_own_reader(orig_s):
+                iso_own = orig_s
+                try:
+                    orig_s = _unpack_iso()
+                except OSError as iso_err:
+                    if getattr(iso_err, "errno", 0) != errno.ENOSPC and getattr(iso_err, "winerror", 0) != 112:
+                        raise
+                    self.log(wc.T('w_id_iso_own_no_space', job_id, iso_err))
+                    try:
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_WORKER_DISK_FULL", "error_detail": str(iso_err)[-250:], "version": CURRENT_VERSION}, timeout=5)
+                    except Exception:
+                        pass
+                    return
+                if src_relay:                         # stažený obraz už není potřeba, vybalený titul zůstane do konce převodu
+                    try:
+                        os.remove(iso_own)
+                    except OSError:
+                        pass
+
             self.update_job_ui(job_id, "probe")
             hb_bin = jt.get("hbcli")
             src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
@@ -9858,7 +9909,7 @@ class HandBrakeWorkerApp:
             orig_d = os.path.normpath(os.path.join(st_p, *out_parts, d_base))
             tmp_orig_d = orig_d + ".tmp"
             if not use_relay_mode:
-                o_refuse = wc.output_target_refusal(orig_d, orig_s, self.get_inputs_dir())
+                o_refuse = wc.output_target_refusal(orig_d, iso_own or orig_s, self.get_inputs_dir())
                 if o_refuse:
                     tmp_orig_d = ""                       # nic v cílové složce nemazat ani nevytvářet
                     raise RuntimeError(o_refuse)
@@ -9869,7 +9920,7 @@ class HandBrakeWorkerApp:
 
             base_orig_s = orig_s
             # Titulky ze souboru přidané v editoru Manageru: cesta na tomto workeru podle složky zdroje (2.16.0-dev.3)
-            srt_missing = wc.remap_external_subtitles(job_node, base_orig_s)
+            srt_missing = wc.remap_external_subtitles(job_node, iso_own or base_orig_s)
             if srt_missing:
                 self.log(wc.T('w_id_srt_missing', job_id, ', '.join(srt_missing)))
             base_src_sz = src_sz
@@ -9915,6 +9966,8 @@ class HandBrakeWorkerApp:
                 if _pm_try == 1:
                     _cleanup_premux_retry_artifacts()
                     orig_s = base_orig_s
+                    if iso_own and not os.path.isdir(orig_s):
+                        orig_s = base_orig_s = _unpack_iso()  # po Pre-Muxu se smazal, ať v Temp nezabírá místo dvakrát
                     src_sz = base_src_sz
                     phys_sz = base_phys_sz
                     v_in = base_v_in
@@ -9931,7 +9984,7 @@ class HandBrakeWorkerApp:
 
                 do_stg = False
                 s_low = orig_s.lower()
-                if not src_relay:
+                if not src_relay and not iso_own:
                     if staging_mode == "Všechny formáty":
                         do_stg = True
                     elif staging_mode == "Jen ISO" and s_low.endswith(".iso"):
@@ -10009,6 +10062,8 @@ class HandBrakeWorkerApp:
                                 pm_stat = "OK"
                                 if pm_p.startswith(j_tmp):
                                     do_stg = False
+                                if iso_own and not src_relay:
+                                    shutil.rmtree(iso_src_d, ignore_errors=True)
                                 job_node["Title"] = 1
                                 if isinstance(job_node.get("Source"), dict):
                                     job_node["Source"]["Title"] = 1
@@ -10389,6 +10444,8 @@ class HandBrakeWorkerApp:
                 if not lpcm_tr:
                     if not src_relay:
                         shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                    if iso_own and (_pm_try == 1 or not pm_done):
+                        shutil.rmtree(iso_src_d, ignore_errors=True)
                     wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
                     shared_src_e = None
                     pm_tmp_f = os.path.join(j_tmp, "premux_source.mkv")

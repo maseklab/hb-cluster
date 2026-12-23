@@ -3603,11 +3603,14 @@ def _get_next_job_locked(
             # zápisové transakce pod zámkem přidělování
             old_out = not je.worker_supports_out_dir(version)
             old_pcm = not ad.worker_version_ok(version)
-            if (old_out or old_pcm) and wait_list:
+            old_iso = not je.worker_supports_iso_own(version)     # ISO, které HandBrake neotevře (2.17.0-dev.8)
+            if (old_out or old_pcm or old_iso) and wait_list:
                 pl_map = dict(db.query(models.Job.id, models.Job.hb_json_payload)
                               .filter(models.Job.id.in_([j.id for j in wait_list])).all())
                 if old_out:
                     wait_list = [j for j in wait_list if not je.job_has_out_dir(pl_map.get(j.id))]
+                if old_iso:
+                    wait_list = [j for j in wait_list if not je.job_has_iso_own(pl_map.get(j.id))]
                 if old_pcm:
                     wait_list = [j for j in wait_list
                                  if ad.worker_ok_for(pl_map.get(j.id), version, bool(getattr(j, "no_premux", False)))]

@@ -5734,6 +5734,7 @@ const HB_APP = createApp({
       if (w.includes('numbering_handbrake')) out.push({ k: 'n', label: this.t('prep_warn_numbering'), tip: this.t('prep_warn_numbering_tip') });
       if (w.includes('hb_version_differs')) out.push({ k: 'v', label: this.t('prep_warn_hbver'), tip: this.t('prep_hb_differs', row?.info?.hb_version || '?', this.prep.clusterHbVersion || '?') });
       // ISO, které 7-Zip neotevře (2.16.0-dev.31): HandBrake ho přečetl jako jeden soubor, nebo jako disk
+      if (w.includes('iso_own')) out.push({ k: 'io', label: this.t('prep_warn_iso_own'), tip: this.t('prep_warn_iso_own_tip'), info: true });
       if (w.includes('iso_raw')) out.push({ k: 'ir', label: this.t('prep_warn_iso_raw'), tip: this.t('prep_warn_iso_raw_tip') });
       if (w.includes('iso_7z')) out.push({ k: 'i7', label: this.t('prep_warn_iso_7z'), tip: this.t('prep_warn_iso_7z_tip') });
       return out;

@@ -79,6 +79,8 @@ A fast graphics card encoder often waits for the source: HandBrake reads the fil
 
 Sources can be single video files, **Blu-ray folders (`BDMV`)** or **`.iso` images**. The worker reads the selected playlist (`.MPLS`). With **Smart Pre-Mux** (beta, off by default) the worker first extracts the selected playlist and its clip info (from an `.iso` with 7-Zip), joins it with `mkvmerge` on its local disk and then encodes the result.
 
+Some releases have an `.iso` with a non-standard file system that neither HandBrake nor 7-Zip can open, although Windows reads it. HB Cluster reads such an image on its own; Prepare marks it *Unpacked before encoding*. The worker first unpacks the selected title from the image into its Temp and then works with it like with a Blu-ray folder, with or without Smart Pre-Mux. It takes a few minutes more and about a quarter more free space in Temp than the film has on the disc (twice as much with Smart Pre-Mux). Only workers from version 2.17.0 take these jobs.
+
 On a UHD Blu-ray, Dolby Vision is in a second video stream. HandBrake does not see it when it converts straight from the disc, so the film gets only HDR10. Smart Pre-Mux joins both streams into one, and HandBrake turns it into Dolby Vision profile 8.1, which every TV with Dolby Vision plays. A disc job converted without Pre-Mux says so on its card.
 
 ## HDR and Dolby Vision

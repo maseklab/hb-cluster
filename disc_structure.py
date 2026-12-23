@@ -810,9 +810,13 @@ def iso_disc_kind(listing: list) -> str:
     return ""
 
 
-def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeout: float = 180, proc_cb=None) -> dict:
+def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeout: float = 180, proc_cb=None,
+                unpacked: bool = False) -> dict:
     """Struktura Blu-ray v ISO: 7-Zip vybere jen malé soubory (playlisty, popisy klipů, index, název disku)
-    do dočasné složky v /data (zdroj se nemění); velikosti klipů jsou ze seznamu obsahu."""
+    do dočasné složky v /data (zdroj se nemění); velikosti klipů jsou ze seznamu obsahu.
+    unpacked (2.17.0-dev.8): malé soubory už v tmp_dir jsou (iso_local.py – obraz, který 7-Zip neotevře)."""
+    def extract(paths):
+        return (0, b"", b"") if unpacked else _run([sz_bin, "x", "-y", "-bd", "-sccUTF-8", f"-o{tmp_dir}", iso, "--"] + paths, timeout, proc_cb)
     listing = listing if listing is not None else list_iso(iso, sz_bin, proc_cb=proc_cb)
     want, mpls_order, sizes = [], [], {}
     for it in listing:
@@ -840,7 +844,7 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
     os.makedirs(tmp_dir, exist_ok=True)
     tmp_real = os.path.realpath(tmp_dir)
     if want:
-        rc, out, err = _run([sz_bin, "x", "-y", "-bd", "-sccUTF-8", f"-o{tmp_dir}", iso, "--"] + want, timeout, proc_cb)
+        rc, out, err = extract(want)
         if rc not in (0, 1):
             raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"7-Zip rc={rc}")
 
@@ -874,7 +878,7 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
         paths = [backups[n] for n in names if n in backups][:2000]
         if not paths:
             return {}
-        rc, out, err = _run([sz_bin, "x", "-y", "-bd", "-sccUTF-8", f"-o{tmp_dir}", iso, "--"] + paths, timeout, proc_cb)
+        rc, out, err = extract(paths)
         return {os.path.basename(p): rd(p) for p in paths} if rc in (0, 1) else {}
     return bd_structure(mpls_files, clpi, sizes, idx, meta, backup)
 

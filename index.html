@@ -1986,7 +1986,7 @@ Core UI Architecture:
                         <div class="text-[10px] text-slate-400 font-mono">{{ prepLiveText(row) }}</div>
                       </div>
                       <div v-for="ln in prepStateLines(row)" :key="ln.k" :class="ln.cls" class="text-[11px] mt-1 break-words hb-clamp2" :title="ln.text">{{ ln.text }}</div>
-                      <div v-for="w in prepWarnings(row)" :key="w.k" :title="w.tip" class="text-[11px] text-amber-300 mt-1"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span>{{ w.label }}</div>
+                      <div v-for="w in prepWarnings(row)" :key="w.k" :title="w.tip" class="text-[11px] mt-1" :class="w.info ? 'text-slate-400' : 'text-amber-300'"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico(w.info ? 'info' : 'alert', 'w-3.5 h-3.5')"></span>{{ w.label }}</div>
                       <button v-if="prepSeriesOfRow(row) && prepSeriesMissLang([row])" type="button" @click.stop="prepSeriesConfirm(prepSeriesOfRow(row), prepSeriesMissLang([row]))"
                               :class="prepConfirm === 'sc:' + prepSeriesOfRow(row).show + '|' + prepSeriesOfRow(row).season ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-sec'"
                               :title="t('prep_series_confirm_tip', prepLangFull(prepSeriesMissLang([row])))" class="hb-btn hb-btn-xs mt-1.5 block" data-prep-series-confirm>
@@ -7900,7 +7900,7 @@ Core UI Architecture:
                   class="hb-link">{{ t('prep_open_job', jid) }}</button>
         </div>
         <div v-if="prepDetail.src.status === 'error'" class="bg-rose-950/60 border border-rose-600 text-rose-200 px-3 py-2 rounded-lg break-words">{{ prepErrText(prepDetail.src) }}</div>
-        <div v-for="w in prepWarnings(prepDetail.src)" :key="'dw' + w.k" class="bg-amber-950/50 border border-amber-600/80 text-amber-200 px-3 py-2 rounded-lg"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico('alert', 'w-3.5 h-3.5')"></span><strong>{{ w.label }}</strong> – {{ w.tip }}</div>
+        <div v-for="w in prepWarnings(prepDetail.src)" :key="'dw' + w.k" class="border px-3 py-2 rounded-lg" :class="w.info ? 'bg-slate-900 border-slate-700 text-slate-300' : 'bg-amber-950/50 border-amber-600/80 text-amber-200'"><span class="ico-box inline-flex align-middle -mt-0.5 mr-1" v-html="ico(w.info ? 'info' : 'alert', 'w-3.5 h-3.5')"></span><strong>{{ w.label }}</strong> – {{ w.tip }}</div>
 
         <div v-if="prepMain(prepDetail.src)" class="space-y-2">
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">

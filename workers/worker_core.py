@@ -13255,6 +13255,7 @@ class UdfImage:
             raise FramesError("udf", "no volume")
         if struct.unpack_from("<I", lvd, 212)[0] != FRAMES_SECTOR:
             raise FramesError("udf", "block size")
+        self.label = _udf_name(lvd[84:84 + min(lvd[211], 127)]).strip()[:100]      # název disku (jako ho ukazuje HandBrake)
         p = 440
         for _ in range(min(struct.unpack_from("<I", lvd, 268)[0], 16)):
             mtype, mlen = lvd[p], lvd[p + 1]
@@ -13325,10 +13326,12 @@ class UdfImage:
 
     def _meta_extents(self, m) -> list:
         """Metadatový oddíl: jeho bloky popisuje metadatový soubor ve fyzickém oddílu (poškozený → zrcadlo)."""
-        for loc in (m["loc"], m["mirror"]):
+        for i, loc in enumerate((m["loc"], m["mirror"])):
             try:
                 b = self._sect(self._phys(m["pnum"], loc))
                 t = _udf_tag(b)
+                if i == 0 and t:
+                    m["tag"] = t[0]                                  # 266 podle normy; 261 viz iso_needs_own_reader
                 if not t or t[0] not in (261, 266):
                     continue
                 _size, exts = self._fe_extents(b, ("phys", m["pnum"]))
@@ -13741,6 +13744,209 @@ def frames_bd_spots(reader, playlist: int, positions) -> tuple:
             continue
         out.append((m2ts, a, ln))
     return out, t
+
+
+# ------------------------------------------------------------------------------ ISO, které HandBrake ani 7-Zip neotevřou
+# (2.17.0-dev.8) Některá vydání Blu-ray mají popis metadatového souboru UDF zapsaný starším způsobem (File Entry, značka 261,
+# místo Extended File Entry, 266). Obraz je v pořádku a Windows i UdfImage ho přečtou, ale knihovna Blu-ray v HandBrake
+# (libudfread) i 7-Zip ho odmítnou. Potřebné soubory disku se proto přečtou odtud do složky BDMV a HandBrake i mkvmerge dostanou ji:
+#   sken v Přípravě (Manager, iso_local.py) – klipy jen v místech náhledů, zbytek souboru je „díra“, která nezabírá místo;
+#   převod (oba workery, iso_unpack_for_job) – celé klipy titulu do Temp, dál stejně jako Blu-ray ve složce.
+ISO_COPY_CHUNK = 8 << 20
+ISO_SMALL_MAX = 32 << 20               # playlisty, popisy klipů, index, názvy disku
+ISO_TREE_MAX = 20000
+ISO_MIN_PREVIEWS = 3                   # HandBrake 1.12 dělá nejméně 3 náhledy, i když se mu řekne míň
+
+
+def iso_needs_own_reader(path: str) -> bool:
+    """Blu-ray v ISO, které HandBrake ani 7-Zip neotevřou, ale UdfImage ano. Čte jen pár sektorů."""
+    if not str(path or "").lower().endswith(".iso") or not os.path.isfile(path):
+        return False
+    try:
+        with UdfImage(path) as u:
+            return any(m["kind"] == "meta" and m.get("tag") != 266 for m in u.maps) and u.find("BDMV/index.bdmv") is not None
+    except (FramesError, OSError):
+        return False
+
+
+def iso_tree(u, skip=("JAR", "BDJO", "AUXDATA")) -> list:
+    """Obsah složky BDMV v obrazu: [{"path", "size", "dir"}] v pořadí na disku (stejný tvar jako výpis 7-Zipu)."""
+    out = []
+
+    def walk(ref, pre, depth):
+        for name, is_dir, icb in u.listdir(ref).values():
+            if len(out) >= ISO_TREE_MAX:
+                return
+            if name in (".", "..") or "/" in name or "\\" in name:
+                continue
+            rel = f"{pre}/{name}"
+            if is_dir:
+                out.append({"path": rel, "size": 0, "dir": True})
+                if depth < 3 and name.upper() not in skip:
+                    walk(icb, rel, depth + 1)
+            else:
+                out.append({"path": rel, "size": int(u._entry(*icb, data=True)[0]), "dir": False})
+
+    for name, is_dir, icb in u.listdir(u.root).values():
+        if is_dir and name.upper() == "BDMV":
+            out.append({"path": name, "size": 0, "dir": True})
+            walk(icb, name, 1)
+    return out
+
+
+def iso_copy_file(u, rel: str, dst: str, ranges: list = None, on_bytes=None) -> int:
+    """Soubor z obrazu do dst. ranges = [(od, do)] jen tyhle úseky – zbytek zůstane jako díra (soubor má plnou velikost).
+    on_bytes(počet) po každém kusu (smí vyvolat výjimku = konec). Vrací zapsané bajty; zkrácený obraz → OSError."""
+    hit = u.find(rel)
+    if not hit:
+        raise FramesError("udf", rel)
+    size, exts = hit
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    done = 0
+    with open(dst, "wb") as f:
+        if exts and exts[0][0] == "embedded":
+            f.write(exts[0][1][:size])
+            return size
+        if ranges is not None:
+            f.truncate(size)
+        pos = 0
+        for start, ln in exts:
+            ln = min(ln, size - pos)
+            for a, b in ([(0, size)] if ranges is None else ranges):
+                a, b = max(a, pos), min(b, pos + ln)
+                if a >= b:
+                    continue
+                u.f.seek(start + (a - pos))
+                f.seek(a)
+                while a < b:
+                    d = u.f.read(min(ISO_COPY_CHUNK, b - a))
+                    if not d:
+                        raise OSError(errno.EIO, f"{os.path.basename(rel)}: {a} / {size}")
+                    f.write(d)
+                    a += len(d)
+                    done += len(d)
+                    if on_bytes is not None:
+                        on_bytes(len(d))
+            pos += ln
+        if pos < size:
+            raise OSError(errno.EIO, f"{os.path.basename(rel)}: {pos} / {size}")
+    return done
+
+
+def iso_copy_small(u, out_dir: str, tree: list, backup: bool = False) -> dict:
+    """Playlisty, popisy klipů, index a názvy disku do složky out_dir (backup: i záložní playlisty). → {"00800": obsah playlistu}."""
+    pls = {}
+    for it in tree:
+        up = it["path"].upper().split("/")
+        if it["dir"] or it["size"] > ISO_SMALL_MAX:
+            continue
+        if len(up) == 2 or (len(up) == 3 and up[1] in ("PLAYLIST", "CLIPINF")) or (len(up) == 4 and up[1:3] == ["META", "DL"] and up[3].endswith(".XML")) or \
+                (backup and len(up) == 4 and up[1:3] == ["BACKUP", "PLAYLIST"]):
+            dst = os.path.join(out_dir, *it["path"].split("/"))
+            iso_copy_file(u, it["path"], dst)
+            if up[1] == "PLAYLIST" and up[-1].endswith(".MPLS"):
+                with open(dst, "rb") as f:
+                    pls[up[-1][:-5]] = f.read()
+    return pls
+
+
+def iso_scan_view(iso: str, out_dir: str, items: list, scale: float = 1.0) -> dict:
+    """Složka BDMV pro sken HandBrake: items = [(playlist, počet náhledů)]. Klipy mají plnou velikost, ale data jen v místech,
+    kam HandBrake při skenu skočí (náhled i z n = i / (n + 1) délky titulu, od nejbližšího klíčového snímku), asi 6 sekund filmu –
+    na obraz i všechny zvukové stopy. → {"bytes"}; disk bez podpory děr → OSError."""
+    reader = _FramesIso(iso)
+    try:
+        u = reader.u
+        tree = iso_tree(u)
+        pls = iso_copy_small(u, out_dir, tree)
+        streams = {it["path"].split("/")[-1][:5]: it for it in tree if not it["dir"] and it["path"].upper().startswith("BDMV/STREAM/")
+                   and it["path"].upper().endswith(".M2TS")}
+        want = {}
+        for playlist, n in items:
+            its = frames_mpls_items(pls.get(f"{int(playlist):05d}") or b"")
+            dur = sum(b - a for _c, a, b in its) / FRAMES_T45
+            if not its or dur <= 0:
+                continue
+            size = sum(streams[c]["size"] for c in {c for c, _a, _b in its} if c in streams)
+            rate = size / dur
+            fwd, back = (int(max(lo, min(hi, rate * sec)) * scale) for lo, hi, sec in ((16 << 20, 96 << 20, 4.5), (4 << 20, 24 << 20, 1.5)))
+            n = max(ISO_MIN_PREVIEWS, int(n))
+            for sp in frames_bd_spots(reader, int(playlist), [dur * (i + 1) / (n + 1.0) for i in range(n)])[0]:
+                if sp is not None:
+                    want.setdefault(sp[0].split("/")[-1][:5], []).append((max(0, sp[1] - back) // 6144 * 6144, sp[1] + fwd))
+        total, checked = 0, False
+        for clip, rng in want.items():
+            it = streams.get(clip)
+            if it is None:
+                continue
+            merged = []
+            for a, b in sorted((a, min(b, it["size"])) for a, b in rng):
+                if merged and a <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+                else:
+                    merged.append((a, b))
+            dst = os.path.join(out_dir, *it["path"].split("/"))
+            if not checked and it["size"] > (256 << 20):
+                checked = True                                       # disk bez děr by zabral celou velikost klipu
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as f:
+                    f.truncate(it["size"])
+                if getattr(os.stat(dst), "st_blocks", 1 << 40) * 512 > (64 << 20):
+                    os.remove(dst)
+                    raise OSError(errno.ENOTSUP, "the folder does not support sparse files")
+            total += iso_copy_file(u, it["path"], dst, merged)
+        return {"bytes": total}
+    finally:
+        reader.close()
+
+
+def iso_unpack_for_job(iso: str, dst_dir: str, job_id: int, playlist: str, is_cancelled_fn, on_progress_fn) -> str:
+    """Titul Blu-ray (playlist „00800“) z obrazu, který HandBrake neotevře, do složky dst_dir – klipy celé. Vrací kořen disku.
+    Málo místa v Temp → OSError ENOSPC (jako stažení zdroje přes Manager), zrušená úloha → InterruptedError."""
+    # délka cesty: pod Windows nejvýš 260 znaků i s „BDMV\\STREAM\\00000.m2ts“
+    root = os.path.join(dst_dir, os.path.splitext(os.path.basename(iso))[0][:60].strip(" .") or "disc")
+    shutil.rmtree(dst_dir, ignore_errors=True)
+    os.makedirs(root, exist_ok=True)
+    try:
+        with UdfImage(iso) as u:
+            tree = iso_tree(u)
+            clips = {c for c, _a, _b in frames_mpls_items(iso_copy_small(u, root, tree).get(playlist) or b"")}
+            files = [it for it in tree if not it["dir"] and it["path"].upper().startswith("BDMV/STREAM/") and
+                     it["path"].upper().endswith(".M2TS") and it["path"].split("/")[-1][:5] in clips]
+            if not clips or len(files) < len(clips):
+                raise FramesError("no_playlist", f"{playlist}.mpls")
+            total, gb = sum(it["size"] for it in files), 1024 ** 3
+            need_b = total + min(10 * gb, total // 4) + gb // 2      # klipy a místo na převod
+            with _relay_todo_lock:
+                free_b = shutil.disk_usage(root).free - sum(v for k, v in _RELAY_TODO.items() if k != job_id)
+                if free_b < need_b:
+                    raise OSError(errno.ENOSPC, T('w_relay_no_space', f'{max(0, free_b) / gb:.1f}', f'{need_b / gb:.1f}', f'{total / gb:.1f}'))
+                _RELAY_TODO[job_id] = total
+            done, t0, last = [0], time.time(), [0.0, time.time()]
+
+            def _on_bytes(n):
+                now_t = time.time()
+                done[0] += n
+                _RELAY_TODO[job_id] = max(0, total - done[0])
+                remote = now_t - last[1] >= RELAY_REMOTE_CHECK_S
+                if remote:
+                    last[1] = now_t
+                if is_cancelled_fn(remote):
+                    raise InterruptedError("Cancelled")
+                if now_t - last[0] >= 0.5 or done[0] >= total:
+                    last[0] = now_t
+                    elap = max(0.001, now_t - t0)
+                    on_progress_fn(done[0] * 100.0 / max(1, total), done[0] / elap / (1024 * 1024), done[0], int(elap), now_t)
+
+            for it in files:
+                iso_copy_file(u, it["path"], os.path.join(root, *it["path"].split("/")), on_bytes=_on_bytes)
+        return root
+    except BaseException:
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        raise
+    finally:
+        with _relay_todo_lock:
+            _RELAY_TODO.pop(job_id, None)
 
 
 # ------------------------------------------------------------------------------ DVD: IFO, buňky, VOBU

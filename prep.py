@@ -24,6 +24,7 @@ import time
 import uuid
 import signal
 import shutil
+import sys
 import hashlib
 import datetime
 import threading
@@ -77,6 +78,7 @@ MAX_DEPTH = 16
 MAX_BROWSE_ENTRIES = 2000
 
 HB_PREVIEWS = 10                    # jako HandBrake GUI (Předvolby → Pokročilé → počet náhledů při skenu)
+ISO_LIST_PREVIEWS = 3               # totéž u ISO z vlastní čtečky – HandBrake 1.12 dělá nejméně 3 náhledy (2.17.0-dev.8)
 HB_MIN_DURATION = 10                # jako HandBrake GUI (nejkratší titul v sekundách)
 HB_LIST_PREVIEWS = 2                # rychlý sken celého Blu-ray jen kvůli číslům titulů (s 1 náhledem HandBrake titul
                                     # „zkouší víc“ a může ho vynechat)
@@ -830,6 +832,66 @@ def _decode_json_after(text: str, marker: str):
         return obj
     except ValueError:
         return None
+
+
+def _iso_local(req: dict, on_proc=None, timeout: float = 600) -> dict:
+    """iso_local.py – Blu-ray v ISO, které 7-Zip ani HandBrake neotevřou (2.17.0-dev.8). → výsledek, při chybě {"ok": False, "err"}."""
+    cmd = _nice_prefix() + [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "iso_local.py")]
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as e:
+        return {"ok": False, "err": str(e)[:300]}
+    if on_proc:
+        on_proc(p)
+    killer = threading.Timer(timeout, lambda: kill_tree(p))
+    killer.daemon = True
+    killer.start()
+    try:
+        out, err = p.communicate(json.dumps(req).encode("utf-8"))
+        res = json.loads(out.decode("utf-8", "replace") or "{}") if p.returncode == 0 else {}
+        return res if isinstance(res, dict) and res else {"ok": False, "err": (err or b"").decode("utf-8", "replace").strip()[-300:] or f"rc={p.returncode}"}
+    except (OSError, ValueError) as e:
+        kill_tree(p, grace=2.0)
+        return {"ok": False, "err": str(e)[:300]}
+    finally:
+        killer.cancel()
+        if on_proc:
+            on_proc(None)
+
+
+def _iso_own_order(listing: list, tmp: str) -> list:
+    """Playlisty v pořadí, v jakém je ve složce uvidí HandBrake (sken i převod čtou složku, ne obraz) – podle něj se
+    odhadují čísla titulů. Ostatní položky beze změny."""
+    try:
+        pos = {e.name: i for i, e in enumerate(os.scandir(os.path.join(tmp, "BDMV", "PLAYLIST")))}
+    except OSError:
+        return listing
+    is_pl = lambda it: it["path"].upper().startswith("BDMV/PLAYLIST/")  # noqa: E731
+    return [it for it in listing if not is_pl(it)] + sorted((it for it in listing if is_pl(it)), key=lambda it: pos.get(os.path.basename(it["path"]), 1 << 30))
+
+
+def _iso_own_scan(abs_p: str, data: dict, title: int, items: list, previews: int, on_proc, on_progress, stop) -> dict:
+    """Sken titulu (0 = všech) z ISO, které HandBrake neotevře: malá složka disku s daty jen v místech náhledů → stejný sken
+    jako vždy. Když na obraz nebo zvuk data nestačila, ještě jednou s delšími úseky."""
+    r = {"ok": False, "titles": [], "main_feature": 0, "rc": -1, "err": "", "ms": 0, "cancelled": False}
+    t0 = time.monotonic()
+    for scale in (1.0, 3.0):
+        view = os.path.join(TMP_DIR, f"isoview-{uuid.uuid4().hex[:12]}")
+        try:
+            v = _iso_local({"op": "view", "src": abs_p, "out": view, "items": items, "scale": scale}, on_proc)
+            if stop and stop():
+                return dict(r, cancelled=True, err="cancelled")
+            if not v.get("ok"):
+                return dict(r, err=str(v.get("err") or "")[:300])
+            r = run_hb_scan(view, title, previews, 0, on_proc, on_progress, should_stop=stop)
+        finally:
+            shutil.rmtree(view, ignore_errors=True)
+        if r["titles"] or r["cancelled"]:
+            break
+    name = (data.get("iso_own") or {}).get("label") or os.path.splitext(os.path.basename(abs_p))[0]
+    r["titles"] = [dict(x, Path=abs_p, Name=name) if isinstance(x, dict) else x for x in r["titles"]]
+    r["ms"] = int((time.monotonic() - t0) * 1000)
+    return r
 
 
 def run_hb_scan(src: str, title: int, previews: int, min_duration: int, on_proc=None, on_progress=None,
@@ -1896,7 +1958,7 @@ class _Engine:
             return
         key = cache_key(row["rel"], kind, fp, hb_ver)
         cached = cache_load(key)
-        if cached and cached.get("complete"):
+        if cached and cached.get("complete") and not cached.get("iso_7z"):      # ISO, které 7-Zip neotevřel, zkusit znovu
             info = build_info(cached)
             tm = dict(cached.get("timings") or {})
             tm["cache"] = True
@@ -1929,11 +1991,20 @@ class _Engine:
                         raise
                     data["iso_7z"] = str(e).strip()[-300:]
                     listing = []
+                tmp = os.path.join(TMP_DIR, f"iso-{sid}-{uuid.uuid4().hex[:8]}")
+                if data.get("iso_7z"):
+                    # 2.17.0-dev.8: Blu-ray, které neotevře ani HandBrake, přečte vlastní čtečka (iso_local.py)
+                    own = _iso_local({"op": "tree", "src": abs_p, "out": tmp}, on_proc)
+                    if own.get("ok"):
+                        listing = _iso_own_order(own.get("listing") or [], tmp)
+                        data["iso_own"] = {"label": str(own.get("label") or "")[:200]}
+                        data.pop("iso_7z")
+                    elif not str(own.get("err") or "").startswith("not_needed"):
+                        data["iso_7z"] = (data["iso_7z"] + " · UDF: " + str(own.get("err") or "?"))[-300:]
                 disc = ds.iso_disc_kind(listing)
                 if disc == "bd":
-                    tmp = os.path.join(TMP_DIR, f"iso-{sid}-{uuid.uuid4().hex[:8]}")
                     try:
-                        data["structure"] = ds.read_bd_iso(abs_p, sz, tmp, listing, proc_cb=on_proc)
+                        data["structure"] = ds.read_bd_iso(abs_p, sz, tmp, listing, proc_cb=on_proc, unpacked=bool(data.get("iso_own")))
                     finally:
                         shutil.rmtree(tmp, ignore_errors=True)
                     data["kind"] = "iso_bd"
@@ -2134,6 +2205,11 @@ class _Engine:
                 cache_prune()
         except OSError as e:
             mc.logger.warning(f"prep: cache save failed: {e}")
+        if data.get("iso_own") and ON_DISC_OPENED is not None:
+            try:
+                ON_DISC_OPENED(sid)                   # dřív jeden soubor bez jazyků, teď disk (2.17.0-dev.8)
+            except Exception as e:
+                mc.logger.warning(f"prep: disc opened {sid}: {e}")
         self._set_status([sid], "ready", "", info=json.dumps(info, ensure_ascii=False), timings=json.dumps(timings),
                          cache_key=key, kind=data["kind"])
         row = self._row(sid) or {}
@@ -2144,8 +2220,11 @@ class _Engine:
         """Čísla titulů HandBrake se liší od odhadu (jiné pořadí souborů na disku, jiná verze libbluray): rychlý sken
         celého disku (2 náhledy) → skutečná čísla všech titulů. Už ověřené tituly ve skenu zůstávají (mají svoje číslo)."""
         st = data.get("structure") or {}
-        r = run_hb_scan(abs_p, 0, HB_LIST_PREVIEWS, 0, on_proc, lambda *a: self._progress(sid if who is None else who, *a),
-                        should_stop=stop)
+        prog = lambda *a: self._progress(sid if who is None else who, *a)  # noqa: E731
+        if data.get("iso_own"):
+            r = _iso_own_scan(abs_p, data, 0, [(t["num"], ISO_LIST_PREVIEWS) for t in st.get("titles") or []], ISO_LIST_PREVIEWS, on_proc, prog, stop)
+        else:
+            r = run_hb_scan(abs_p, 0, HB_LIST_PREVIEWS, 0, on_proc, prog, should_stop=stop)
         hbres.setdefault("runs", []).append({"t": 0, "ms": r["ms"], "rc": r["rc"], "list": True})
         if not r["titles"]:
             return False
@@ -2177,7 +2256,8 @@ class _Engine:
                 "list_previews": HB_LIST_PREVIEWS}
         res = svc.run("bd_title", sid, data.get("rel") or "", args, prio, hb_version(), should_stop=stop,
                       on_status=lambda st, w: self._svc_status(who, st, w),
-                      on_frac=lambda fr: prog(0, 0, 0, 0, fr), local_fn=local, cls=_scan_class(data))
+                      on_frac=lambda fr: prog(0, 0, 0, 0, fr), local_fn=local, cls=_scan_class(data),
+                      only_local=bool(data.get("iso_own")))      # obraz pro HandBrake připraví jen Manager (2.17.0-dev.8)
         if not isinstance(res, dict) or res.get("cancelled"):
             return None
         if res.get("_local"):
@@ -2228,9 +2308,11 @@ class _Engine:
             n = t.get("hb")
             if not n or stop():
                 return None
-            r = run_hb_scan(abs_p, int(n), HB_PREVIEWS, 0, on_proc,
-                            lambda a, b, cc, d, e, _s=step: self._progress(sid if who is None else who, a, b, cc, d, e, _s, steps),
-                            should_stop=stop)
+            prog = lambda a, b, cc, d, e, _s=step: self._progress(sid if who is None else who, a, b, cc, d, e, _s, steps)  # noqa: E731
+            if data.get("iso_own"):
+                r = _iso_own_scan(abs_p, data, int(n), [(t["num"], HB_PREVIEWS)], HB_PREVIEWS, on_proc, prog, stop)
+            else:
+                r = run_hb_scan(abs_p, int(n), HB_PREVIEWS, 0, on_proc, prog, should_stop=stop)
             hbres.setdefault("runs", []).append({"t": int(n), "ms": r["ms"], "rc": r["rc"]})
             tj = r["titles"][0] if r["titles"] else None
             if tj is not None and int(tj.get("Playlist", -1)) == int(t["num"]):
@@ -2493,6 +2575,8 @@ def build_info(data: dict) -> dict:
         info["warnings"].append("interlaced")
     if hbres.get("numbering") == "handbrake" and st.get("disc") == "bd":
         info["warnings"].append("numbering_handbrake")
+    if data.get("iso_own") and st.get("disc") == "bd":
+        info["warnings"].append("iso_own")             # převod ho nejdřív celý vybalí do Temp workeru (2.17.0-dev.8)
     if data.get("iso_7z") and titles_hb:
         # ISO, které 7-Zip neotevře (2.16.0-dev.31): HandBrake ho přečetl sám – jako disk (knihovna Blu-ray), nebo
         # jako jeden soubor (bez kapitol a jazyků stop); Pre-Mux u takového obrazu nepoběží
@@ -2820,6 +2904,8 @@ PREFILL_ERRORS = {}
 # Po skenu zaškrtnutého titulu (2.16.0-dev.5): hook(id zdroje) – job_editor sem dá spuštění předvyplnění
 # (prep ho nemůže importovat)
 ON_TITLES_SCANNED = None
+# ISO, které HandBrake neotevře, přečetla jako disk vlastní čtečka (2.17.0-dev.8): hook(id zdroje) před stavem „ready“
+ON_DISC_OPENED = None
 
 
 def _drafts_by_source(db, sids=None) -> dict:

@@ -79,6 +79,8 @@ Rychlý kodér grafiky často čeká na zdroj: HandBrake čte film z NASu jen ta
 
 Zdrojem může být jeden video soubor, **Blu-ray složka (`BDMV`)** nebo **obraz `.iso`**. Worker čte vybraný playlist (`.MPLS`). Se **Smart Pre-Mux** (beta, ve výchozím stavu vypnuté) worker nejdřív vyjme vybraný playlist a jeho informace o klipech (z `.iso` přes 7-Zip), spojí je přes `mkvmerge` na svém lokálním disku a teprve výsledek převede.
 
+Některá vydání mají `.iso` s nestandardním souborovým systémem, který HandBrake ani 7-Zip neotevřou, i když ho Windows přečtou. HB Cluster si takový obraz přečte sám; Příprava ho označí *Před převodem se vybalí*. Worker vybraný titul nejdřív z obrazu vybalí do svého Tempu a dál s ním pracuje jako s Blu-ray ve složce, se Smart Pre-Mux i bez něj. Trvá to pár minut navíc a v Tempu je potřeba asi o čtvrtinu víc volného místa, než kolik má film na disku (se Smart Pre-Mux dvojnásobek). Takové úlohy berou jen workery od verze 2.17.0.
+
 Dolby Vision je na UHD Blu-ray ve druhé obrazové stopě. HandBrake ji při převodu přímo z disku nevidí, film tak má jen HDR10. Smart Pre-Mux obě stopy spojí do jedné a HandBrake z ní udělá Dolby Vision profil 8.1, který přehraje každá televize s Dolby Vision. Disková úloha převedená bez Pre-Muxu to má na kartě napsané.
 
 ## HDR a Dolby Vision

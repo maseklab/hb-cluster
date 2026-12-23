@@ -1803,6 +1803,8 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     hdr_mark(hbc, task, None, True)
     if _title_disc_dv(data, title):
         hbc["disc_dv"] = 7                      # worker: Dolby Vision zůstane jen s Pre-Muxem (kontrola obrazu)
+    if data.get("iso_own"):
+        hbc["iso_own"] = 1                      # ISO, které HandBrake neotevře – jen worker, který ho umí vybalit (2.17.0-dev.8)
     item = jb.build_item(sti, task, name, abs_src, hbc)
     if preset_key:
         _set_preset_ref(item, preset_key, meta)
@@ -5226,6 +5228,7 @@ def job_dts_mode(payload) -> str:
 
 
 OUT_DIR_MIN_WORKER = "2.16.0-dev.5"
+ISO_OWN_MIN_WORKER = "2.17.0-dev.8"
 
 
 def job_out_dir(payload) -> str:
@@ -5246,12 +5249,28 @@ def job_has_out_dir(payload) -> bool:
     return bool(job_out_dir(payload))
 
 
-def worker_supports_out_dir(version: str) -> bool:
-    """Worker umí složku výstupu (2.16.0-dev.5 a novější)."""
+def job_has_iso_own(payload) -> bool:
+    """Zdroj je ISO, které HandBrake ani 7-Zip neotevřou a worker ho musí vybalit (2.17.0-dev.8)."""
+    it = payload[0] if isinstance(payload, list) and payload and isinstance(payload[0], dict) else payload
+    hbc = it.get("HBCluster") if isinstance(it, dict) else None
+    return bool(isinstance(hbc, dict) and hbc.get("iso_own"))
+
+
+def _worker_at_least(version: str, need: str) -> bool:
     try:
-        return mc._version_tuple(str(version or "")) >= mc._version_tuple(OUT_DIR_MIN_WORKER)
+        return mc._version_tuple(str(version or "")) >= mc._version_tuple(need)
     except Exception:
         return False
+
+
+def worker_supports_out_dir(version: str) -> bool:
+    """Worker umí složku výstupu (2.16.0-dev.5 a novější)."""
+    return _worker_at_least(version, OUT_DIR_MIN_WORKER)
+
+
+def worker_supports_iso_own(version: str) -> bool:
+    """Worker umí vybalit ISO, které HandBrake neotevře (2.17.0-dev.8 a novější)."""
+    return _worker_at_least(version, ISO_OWN_MIN_WORKER)
 
 
 ENC_TAG_PRESET_MAX = 200
@@ -5361,3 +5380,26 @@ def naming_preview(naming: dict, folder_tpl: str = None) -> list:
 
 # sken zaškrtnutého titulu doběhl → výběr titulů zdroje znovu (úloha z naskenovaného titulu), 2.16.0-dev.5
 prep.ON_TITLES_SCANNED = _on_titles_scanned
+
+
+def _on_disc_opened(sid: int):
+    """ISO, které HandBrake neotevře, se čte jako disk (2.17.0-dev.8). Rozpracované úlohy z dřívějšího čtení (jeden soubor
+    bez playlistu, jazyků a kapitol) k němu nepatří – jiná čísla a pořadí stop. Zahodí se, předvyplnění hned založí nové."""
+    n = 0
+    with _draft_lock, _tx() as db:
+        for d in db.query(models.PrepItem).filter(models.PrepItem.source_id == int(sid), models.PrepItem.status == "draft").all():
+            try:
+                sti = json.loads(d.payload or "{}").get("SourceTitleInfo") or {}
+            except (ValueError, AttributeError):
+                sti = {}
+            if not sti.get("Playlist"):
+                db.delete(d)
+                n += 1
+        row = _source_row(db, sid)
+        name = (row.name or row.rel_path or "?") if row is not None else "?"
+    if n:
+        mc.append_manager_log(mc.T("prep_log_disc_reread", name, n))
+        mark_dirty([sid])
+
+
+prep.ON_DISC_OPENED = _on_disc_opened
