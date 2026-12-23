@@ -10250,9 +10250,8 @@ class HandBrakeWorkerApp:
                     eco_mode=(eff_pm in ("ECO", "HYBRID_ECO", "CUSTOM")), eco_threads=eco_t_cmd,
                     burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
                 )
-                # Dekódování na grafice (2.15.0-dev.13): dřív na tomto počítači selhalo (C) → dekóduje procesor, kodér
-                # grafiky zůstává. Chyba HandBrake 1.11 s číslem grafiky (A) se týká jen Linuxu – na Windows je číslo správně.
-                cmd, hwd = wc.plan_hw_decode(cmd, "", self.gpu_probe)
+                # Dekódování na grafice (2.15.0-dev.13): když na tomto počítači dřív selhalo, dekóduje procesor, kodér grafiky zůstává
+                cmd, hwd = wc.plan_hw_decode(cmd, self.gpu_probe)
                 if hwd["skipped"]:
                     self.log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
                 self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
@@ -10421,7 +10420,7 @@ class HandBrakeWorkerApp:
                             job_devs.append({"k": "hwdec_retry", "info": True, "p": {"n": hd_n, "m": hd_m}})
                             _set_devs()
                         cmd = wc.hb_cmd_without_hw_decode(cmd)
-                        hwd = dict(hwd, used=False, retried=hd_why, lost=hd_lost, cwd="")
+                        hwd = dict(hwd, used=False, retried=hd_why, lost=hd_lost)
                         try:
                             if os.path.isfile(w_dest):
                                 os.remove(w_dest)

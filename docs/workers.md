@@ -72,7 +72,6 @@ A Linux worker on an x86-64 computer can encode on an **NVIDIA** (NVENC) or **In
       cap_add:                  # optional: total load of the Intel graphics on the worker card – see below
         - PERFMON
   ```
-  HandBrake 1.11 cannot decode through Quick Sync on Linux (a HandBrake bug, fixed in version 1.12: it gives the graphics card's number where a device path belongs). The worker works around it – HandBrake runs from a folder of the job with a link to the Intel graphics device – so decoding on the graphics card works. The workaround is used only with HandBrake 1.11 and older; if it cannot be used, the source is decoded on the processor and the worker card shows *decodes on CPU*.
 - **NVIDIA** – first install the NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the computer. Check: `docker run --rm --gpus all ubuntu nvidia-smi` lists the graphics card. Then:
   ```yaml
       deploy:

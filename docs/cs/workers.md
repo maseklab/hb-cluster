@@ -72,7 +72,6 @@ Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC
       cap_add:                  # volitelné: celkové vytížení grafiky Intel na kartě workeru – viz níže
         - PERFMON
   ```
-  HandBrake 1.11 na Linuxu neumí dekódovat přes Quick Sync (chyba HandBrake, opravená ve verzi 1.12: místo cesty k zařízení předá číslo grafiky). Worker ji obchází – HandBrake spouští ze složky úlohy s odkazem na zařízení grafiky Intel – takže dekódování na grafice funguje. Obejití se použije jen s HandBrake 1.11 a starším; když ho použít nejde, dekóduje zdroj procesor a karta workeru ukazuje *dekóduje procesor*.
 - **NVIDIA** – nejdřív na počítač nainstalujte ovladač NVIDIA a [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Ověření: `docker run --rm --gpus all ubuntu nvidia-smi` vypíše grafiku. Pak:
   ```yaml
       deploy:

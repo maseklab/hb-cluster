@@ -2736,22 +2736,17 @@ def process_job_thread(
                 eco_mode=is_eco_start, eco_threads=eco_t_start,
                 burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
             )
-            # Dekódování na grafice (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování (A) → obezlička B
-            # (HandBrake běží ze složky úlohy s odkazem „0“ na grafiku Intel; ODSTRANIT s opravou HandBrake), jinak / když na
-            # tomto workeru dekódování na grafice dřív selhalo (C) dekóduje procesor, kodér grafiky zůstává
-            hb_ver_job = test_hb_binary(jt.get("hbcli"))[1] if jt.get("hbcli") else ""
-            cmd, hwd = wc.plan_hw_decode(cmd, hb_ver_job, gpu_probe, qsv_dir_fn=lambda: wc.hb_qsv_device_dir(j_tmp))
+            hb_ver_job = test_hb_binary(jt.get("hbcli"))[1] if jt.get("hbcli") else ""        # do technických údajů v MKV
+            # Dekódování na grafice (2.15.0-dev.13): když na tomto workeru dřív selhalo, dekóduje procesor, kodér grafiky zůstává
+            cmd, hwd = wc.plan_hw_decode(cmd, gpu_probe)
             if hwd["skipped"]:
                 log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
-            elif hwd["workaround"]:
-                log(wc.T('w_id_hwdec_workaround', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"]), hb_ver_job))
             log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
 
             for _hd_try in (0, 1):
                 # env: složky s knihovnami ovladače NVIDIA mimo standardní místa (WSL 2 aj.) – jinak je HandBrakeCLI nenačte (2.15.0-dev.11)
-                # cwd: obezlička B – složka s odkazem „0“ na grafiku Intel (jen HandBrake 1.11 + Quick Sync dekódování)
                 hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace',
-                                        env=wc.hb_subprocess_env(), cwd=hwd.get("cwd") or None)
+                                        env=wc.hb_subprocess_env())
                 with jobs_lock:
                     if job_id not in active_jobs or active_jobs[job_id].get("cancelled"):
                         wc.kill_process_tree(hb_p)
@@ -2883,7 +2878,7 @@ def process_job_thread(
                         job_devs.append({"k": "hwdec_retry", "info": True, "p": {"n": hd_n, "m": hd_m}})
                         _set_devs()
                     cmd = wc.hb_cmd_without_hw_decode(cmd)
-                    hwd = dict(hwd, used=False, retried=hd_why, lost=hd_lost, cwd="")
+                    hwd = dict(hwd, used=False, retried=hd_why, lost=hd_lost)
                     try:
                         if os.path.isfile(w_dest):
                             os.remove(w_dest)
@@ -3795,8 +3790,7 @@ if __name__ == "__main__":
     restore_held_jobs_on_startup()
     try:
         gpu_probe = wc.GpuProbe(WORKER_DATA_DIR, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
-                                busy_fn=_gpu_job_running, log_fn=log,
-                                hb_version_fn=lambda p: test_hb_binary(p)[1])   # verze HandBrake → karta (2.15.0-dev.13)
+                                busy_fn=_gpu_job_running, log_fn=log)
         gpu_probe.start()
         gpu_load = wc.GpuLoadMonitor(devices_fn=gpu_probe.devices)
         gpu_load.start()

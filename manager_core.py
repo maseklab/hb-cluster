@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.9"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.10"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3800,14 +3800,13 @@ def worker_gpu_summary(w_name: str, telem: dict = None):
     if not devs and not encs and state in ("no_gpu", "pending", ""):
         return None
     prog = gpu.get("prog") if isinstance(gpu.get("prog"), list) and len(gpu.get("prog")) == 2 else None
-    # Dekóduje procesor místo grafiky (2.15.0-dev.13): „hb“ = HandBrake 1.11 na Linuxu neumí Quick Sync dekódování,
-    # „failed“ = dekódování na grafice na tomto workeru selhalo (do nového testu grafiky). Karta to ukáže u výrobce.
-    # „lost“ (2.17.0-dev.9) = jen formáty v hwdec_fmt, u kterých grafika vynechávala snímky.
+    # Dekóduje procesor místo grafiky (2.15.0-dev.13): „failed“ = dekódování na grafice na tomto workeru selhalo (do nového
+    # testu grafiky). Karta to ukáže u výrobce. „lost“ (2.17.0-dev.9) = jen formáty v hwdec_fmt, u kterých grafika vynechávala snímky.
     hwdec, hwdec_fmt = {}, {}
     raw_hd = gpu.get("hwdec") if isinstance(gpu.get("hwdec"), dict) else {}
     for v, r in raw_hd.items():
         if v in hbe.GPU_DEVICES and isinstance(r, dict) and r.get("off") is True:
-            hwdec[v] = r.get("why") if r.get("why") in ("hb", "lost") else "failed"
+            hwdec[v] = "lost" if r.get("why") == "lost" else "failed"
             if hwdec[v] == "lost":
                 hwdec_fmt[v] = [str(x)[:24] for x in (r.get("fmt") if isinstance(r.get("fmt"), list) else [])[:6]]
     return {"state": state, "ts": int(gpu.get("ts") or 0), "devices": devs, "encoders": encs,

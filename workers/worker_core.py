@@ -11311,58 +11311,7 @@ def hb_task_label(info) -> str:
     return f"{name} {n}/{of}" if of > 1 else name
 
 
-# HandBrake 1.11.x na Linuxu (chyba A): s „--enable-hw-decoding qsv“ si libhb nastaví číslo grafiky (adaptér 0) a FFmpeg
-# ho předá jako zařízení VAAPI, které čeká cestu k uzlu (/dev/dri/renderD128) → „No VA display found for device 0“.
-# Dekodér se pak přepne na procesor, ale kodér Quick Sync (totéž číslo) se nespustí: chyba 3 hned na začátku. Bez
-# dekódování na grafice zůstane číslo -1 a FFmpeg si grafiku Intel najde sám. Opraveno v HandBrake master (commit
-# 2b3466cda9, 11/2026: „pass the DRM render node as the QSV child device on Linux“), větev 1.11.x opravu nemá.
-HB_LINUX_QSV_DECODE_MIN = (1, 12)
 HW_DECODE_VENDOR = {"qsv": "intel", "nvdec": "nvidia"}
-# ------------------------------------------------------------------------------------------------------------------------
-# OBEZLIČKA B (2.15.0-dev.13) – ODSTRANIT, AŽ VYJDE HANDBRAKE S OPRAVOU (commit 2b3466cda9 = první vydání z master, nejspíš
-# 1.12). Kontrola v testech (t30 E8) to při každé dev verzi hlídá; postup odstranění je v CLAUDE.md („Obezličky k odstranění“).
-# Číslo grafiky „0“, které HandBrake 1.11.x předá FFmpegu, FFmpeg otevře jako soubor v aktuální složce. Worker proto HandBrake
-# spouští ze složky úlohy, kde je odkaz „0“ (a „1“…) na uzel grafiky Intel (/dev/dri/renderD128 …) – dekódování na grafice
-# pak funguje. Ověřeno 5. 12. 2026 s HandBrake 1.11.2 na integrované grafice Intel (4K HEVC 10-bit → qsv_h265_10bit): stejná
-# rychlost, procesor ~0,8 jádra místo ~3,5. Když by obezlička selhala, převod se zopakuje s dekódováním na procesoru (C).
-# S HandBrake od HB_LINUX_QSV_DECODE_MIN se nepoužije vůbec (hw_decode_blocked_by_hb), takže je neškodná i zapomenutá.
-HB_QSV_DEV_DIRNAME = "hb_qsv_dev"
-
-
-def intel_render_nodes(sys_drm: str = "/sys/class/drm", dev_dri: str = "/dev/dri") -> list:
-    """Uzly grafik Intel, které kontejner má (/dev/dri/renderD128 …), podle čísla – v pořadí čísel grafik HandBrake."""
-    try:
-        names = sorted((n for n in os.listdir(sys_drm) if re.match(r"^renderD\d+$", n)), key=lambda n: int(n[7:]))
-    except Exception:
-        return []
-    out = []
-    for n in names:
-        ven = _read_small(os.path.join(sys_drm, n, "device", "vendor")).lower().replace("0x", "")
-        node = os.path.join(dev_dri, n)
-        if ven == "8086" and os.path.exists(node):
-            out.append(node)
-    return out
-
-
-def hb_qsv_device_dir(base_dir: str, nodes=None) -> str:
-    """Obezlička B: složka s odkazy „0“, „1“… na uzly grafik Intel; z ní se HandBrake spustí. "" = nejde (není grafika Intel,
-    nejde zapisovat)."""
-    nodes = intel_render_nodes() if nodes is None else list(nodes)
-    if not nodes or not base_dir:
-        return ""
-    d = os.path.join(base_dir, HB_QSV_DEV_DIRNAME)
-    try:
-        os.makedirs(d, exist_ok=True)
-        for i, node in enumerate(nodes):
-            lp = os.path.join(d, str(i))
-            if os.path.islink(lp) and os.readlink(lp) == node:
-                continue
-            if os.path.lexists(lp):
-                os.remove(lp)
-            os.symlink(node, lp)
-        return d
-    except Exception:
-        return ""
 
 
 def hb_version_tuple(ver):
@@ -11401,38 +11350,14 @@ def hb_cmd_without_hw_decode(cmd) -> list:
     return out
 
 
-def hw_decode_blocked_by_hb(dec, hb_version, is_linux=None) -> bool:
-    """A: Quick Sync dekódování na Linuxu s HandBrake bez opravy (1.11.x a starší). Neznámá verze (noční build, vlastní
-    sestavení) se za chybnou nepovažuje – kdyby dekódování selhalo, převod se zopakuje s procesorem (C)."""
-    if is_linux is None:
-        is_linux = sys.platform.startswith("linux")
-    if str(dec or "").lower() != "qsv" or not is_linux:
-        return False
-    vt = hb_version_tuple(hb_version)
-    return vt is not None and vt[:2] < HB_LINUX_QSV_DECODE_MIN
-
-
-def plan_hw_decode(cmd, hb_version="", probe=None, is_linux=None, qsv_dir_fn=None):
-    """Před spuštěním převodu: (příkaz, info). Dekódování na grafice se vynechá, když na tomto workeru dřív selhalo
-    (C, skipped="failed"), nebo když ho tento HandBrake na Linuxu neumí a obejít to nejde (A, skipped="hb"). Jde-li to
-    obejít (B, qsv_dir_fn vrátí složku s odkazy na grafiku Intel), dekódování zůstane a HandBrake se spustí z té složky
-    (info["cwd"]). info: dec, vendor, used (převod dekóduje na grafice), skipped, cwd, workaround."""
+def plan_hw_decode(cmd, probe=None):
+    """Před spuštěním převodu: (příkaz, info). Dekódování na grafice se vynechá, když na tomto workeru dřív selhalo hned na
+    začátku (skipped="failed"). info: dec, vendor, used (převod dekóduje na grafice), skipped."""
     dec = hb_cmd_hw_decode(cmd)
-    info = {"dec": dec, "vendor": HW_DECODE_VENDOR.get(dec, ""), "used": bool(dec), "skipped": "", "cwd": "", "workaround": False}
-    if not dec:
-        return list(cmd or []), info
-    why = ""
-    blocked = hw_decode_blocked_by_hb(dec, hb_version, is_linux)
-    qdir = (qsv_dir_fn() or "") if (blocked and qsv_dir_fn is not None) else ""
-    if blocked and not qdir:
-        why = "hb"
-    elif probe is not None and info["vendor"] and probe.hwdec_failed(info["vendor"]):
-        why = "failed"
-    if why:
-        info.update(used=False, skipped=why)
+    info = {"dec": dec, "vendor": HW_DECODE_VENDOR.get(dec, ""), "used": bool(dec), "skipped": ""}
+    if dec and probe is not None and info["vendor"] and probe.hwdec_failed(info["vendor"]):
+        info.update(used=False, skipped="failed")
         return hb_cmd_without_hw_decode(cmd), info
-    if qdir:
-        info.update(cwd=qdir, workaround=True)
     return list(cmd or []), info
 
 
@@ -11935,13 +11860,8 @@ class GpuProbe:
     na grafice (test počká, nepřekáží jí). snapshot() jde do telemetrie jako diag["gpu"]."""
 
     def __init__(self, store_dir: str, tools_fn, busy_fn=None, log_fn=None, start_delay_s: float = 20.0,
-                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None, hint_fn=None, libdirs_fn=None,
-                 hb_version_fn=None, render_nodes_fn=None):
+                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None, hint_fn=None, libdirs_fn=None):
         self.path = os.path.join(store_dir or ".", GPU_PROBE_FILE)
-        self.hb_version_fn = hb_version_fn      # verze HandBrakeCLI (Linux worker) – kvůli chybě A u dekódování (2.15.0-dev.13)
-        self._hb_ver = ""
-        self.render_nodes_fn = render_nodes_fn or intel_render_nodes
-        self._qsv_wa = False                    # obezlička B jde použít (kontejner má grafiku Intel) – ODSTRANIT s opravou HandBrake
         self.tools_fn = tools_fn
         self.busy_fn = busy_fn or (lambda: False)
         self.log_fn = log_fn or (lambda m: None)
@@ -12045,20 +11965,6 @@ class GpuProbe:
         """Jedno kolo: zjistí změny a případně spustí test. True = test proběhl."""
         now = time.time() if now is None else now
         hb, ff, fp = self._tools()
-        if hb and self.hb_version_fn is not None:
-            try:
-                ver = str(self.hb_version_fn(hb) or "")
-            except Exception:
-                ver = ""
-            wa = False
-            if hw_decode_blocked_by_hb("qsv", ver):
-                try:
-                    wa = bool(self.render_nodes_fn())
-                except Exception:
-                    wa = False
-            with self._lock:
-                self._hb_ver = ver
-                self._qsv_wa = wa
         with self._lock:
             force = self._force
         if not hb:
@@ -12234,6 +12140,8 @@ class GpuProbe:
 
     # Vynechané snímky (2.17.0-dev.9): paměť po formátech („hevc 10-bit“) – jiné formáty grafika čte dál. Zapisuje se, až
     # když převod s procesorem potvrdí, že chyba byla v grafice; platí stejně dlouho jako hwdec_off.
+    # Platí pro každý převod toho formátu, i když to u dalšího může projít: je to náhodné. Měření 23. 12. 2026 (Quick Sync,
+    # 4K H.265, tentýž film): ze sedmi převodů ztratilo snímky pět, od začátku filmu i od prostředka, HandBrake 1.11.2 i 1.12.
     def hwdec_lossy(self, vendor, fmt) -> bool:
         with self._lock:
             return bool(vendor and fmt) and fmt in ((self._result.get("hwdec_fmt") or {}).get(vendor) or {})
@@ -12282,9 +12190,8 @@ class GpuProbe:
                 out["why"] = str(res.get("why"))[:GPU_WHY_MAX]
             if self._prog:
                 out["prog"] = list(self._prog)
-            # Dekóduje procesor místo grafiky (2.15.0-dev.13): „hb“ = tento HandBrake na Linuxu neumí Quick Sync a obejít
-            # to nejde (A bez B), „failed“ = dekódování na grafice tu selhalo (C). Karta to ukáže, když je dekódování zapnuté.
-            # „lost“ (2.17.0-dev.9) = jen vyjmenované formáty, u kterých grafika vynechávala snímky.
+            # Dekóduje procesor místo grafiky (2.15.0-dev.13): „failed“ = dekódování na grafice tu selhalo. Karta to ukáže,
+            # když je dekódování zapnuté. „lost“ (2.17.0-dev.9) = jen vyjmenované formáty, u kterých grafika vynechávala snímky.
             hwdec = {}
             for v, f in (res.get("hwdec_fmt") or {}).items():
                 if v in GPU_VENDOR_NAMES and isinstance(f, dict) and f:
@@ -12292,9 +12199,6 @@ class GpuProbe:
             for v in (res.get("hwdec_off") or {}):
                 if v in GPU_VENDOR_NAMES:
                     hwdec[v] = {"off": True, "why": "failed"}
-            if hw_decode_blocked_by_hb("qsv", self._hb_ver) and not self._qsv_wa and any(
-                    isinstance(d, dict) and d.get("vendor") == "intel" for d in (devs or [])):
-                hwdec["intel"] = {"off": True, "why": "hb"}
             if hwdec:
                 out["hwdec"] = hwdec
         return out
