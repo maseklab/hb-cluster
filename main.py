@@ -2552,6 +2552,13 @@ def api_v2_prep_draft_delete(did: int):
     return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") == "confirm" else 400)
 
 
+@fastapi_app.post("/api/v2/prep/drafts/remove")
+def api_v2_prep_drafts_remove(data: PrepIdsData):
+    """Koš v liště výběru: jen vybrané úlohy (2.17.0-dev.13); celé zdroje odebírá /api/v2/prep/remove."""
+    res = je.drafts_remove((data.ids or [])[:PREP_MAX_IDS])
+    return res if res.get("ok") else JSONResponse(res, status_code=404)
+
+
 @fastapi_app.post("/api/v2/prep/draft/{did}/reset")
 def api_v2_prep_draft_reset(did: int):
     """Vrátit výchozí (2.16.0-dev.15, R7): úloha znovu z výchozího presetu a pravidel stop, titul zůstane zaškrtnutý."""

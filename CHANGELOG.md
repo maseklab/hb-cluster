@@ -20,7 +20,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Hundreds of jobs in Prepare:** changing the preset, RF or track rules of a whole series and sending it to the queue takes seconds instead of minutes and shows its progress; before, it could end with *The action failed* although it was done.
 - **Filters from exported queues:** deinterlace, denoise, sharpen and other filters are no longer lost in queues from HandBrake 1.12 on Windows, from the Linux GUI and in queues exported for the CLI.
 - ***Completed* with a thousand jobs** and Prepare after a Manager restart open right away.
-- **Smaller fixes:** a clean address bar, moving the 100 % preview in the job editor with the mouse, and a bottom bar on phones that no longer jumps in Chrome.
+- **Smaller fixes:** the bin in *Prepare* also removes single selected jobs of a film, a clean address bar, moving the 100 % preview in the job editor with the mouse, and a bottom bar on phones that no longer jumps in Chrome.
 
 ## [2.16.0] - 2026-12-21
 ### Added

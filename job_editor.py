@@ -1979,6 +1979,13 @@ def _insert_draft(db, row, title, preset_key, item, notes) -> models.PrepItem:
     d2.title, d2.preset_key, d2.payload = int(title), preset_key, json.dumps(item, ensure_ascii=False)
     d2.out_name, d2.status, d2.updated_at = _out_name_of(item)[0], "draft", _now()
     d2.notes = json.dumps(notes, ensure_ascii=False)
+    if (notes.get("variant") or "main") == "main" and '"main_gone"' in (row.titles_sel or ""):
+        # odebraná hlavní úloha (drafts_remove) je zpátky – zdroj se zase chová jako dřív
+        r = db.query(models.PrepSource).filter(models.PrepSource.id == row.id).first()
+        if r is not None:
+            sel = sel_of(r)
+            sel.pop("main_gone", None)
+            r.titles_sel = json.dumps(sel, ensure_ascii=False)
     db.flush()
     return d2
 
@@ -2390,6 +2397,61 @@ def draft_delete(draft_id: int) -> dict:
     prep.ENGINE.bump()
     trigger_autofill()
     return {"ok": True, "removed": "title" if variant in ("cut", "extra", "episode") and key else "draft"}
+
+
+def drafts_remove(draft_ids) -> dict:
+    """Koš v liště výběru nad jednotlivými úlohami (2.17.0-dev.13): odeberou se jen vybrané rozpracované úlohy, ostatní
+    úlohy zdroje (i ve frontě a převedené) zůstanou. Odebraná se nesmí sama založit znovu:
+    - titul disku (verze filmu, bonus, díl) → draft_delete (titul se odškrtne, když nemá jinou úlohu);
+    - hlavní úloha, když má zdroj ještě jinou (další varianta, ve frontě, převedená) → zmizí, předvyplnění ji nezakládá;
+    - hlavní úloha filmu, ze kterého zůstává jen verze 1080p → zmizí a zdroj si to pamatuje (titles_sel main_gone);
+    - hlavní úloha disku bez další úlohy → titul se odškrtne v seznamu titulů;
+    - soubor, kterému nezůstane žádná úloha → odebere se ze seznamu celý (jako Odebrat ze seznamu)."""
+    ids = {int(i) for i in draft_ids or []}
+    db = SessionLocal()
+    try:
+        by_src = {}
+        for did, sid in db.query(models.PrepItem.id, models.PrepItem.source_id).filter(
+                models.PrepItem.id.in_(list(ids)), models.PrepItem.status == "draft").order_by(models.PrepItem.id).all():
+            by_src.setdefault(int(sid), []).append(int(did))
+    finally:
+        db.close()
+    if not by_src:
+        return {"ok": False, "error": "not_found"}
+    idx = prep.job_source_index(force=True)
+    n, gone, wake = 0, [], False
+    for sid, dids in by_src.items():
+        row = _row_by_id(sid)
+        items = _source_items(sid)[0]
+        mk = prep.job_marks_for(row.rel_path, idx) if row is not None else {}
+        sent = bool(mk.get("queued") or mk.get("done"))     # stejná podmínka jako autofill_pass (chybná úloha se nepočítá)
+        rest = [d for d in items if d.status == "draft" and d.id not in ids]
+        if row is None or (row.kind == "file" and not rest and not sent):
+            gone.append(sid)                      # souboru nezbyla žádná úloha (nebo zdroj už v seznamu není)
+            n += len(dids)
+            continue
+        for d in [x for x in items if x.id in dids]:
+            nt = _notes(d)
+            variant, key = nt.get("variant") or "main", str(nt.get("key") or "")
+            if variant in ("cut", "extra", "episode"):
+                n += 1 if draft_delete(d.id).get("ok") else 0
+                continue
+            only1080 = variant == "main" and not sent and rest and not any((_notes(x).get("variant") or "main") == "main" for x in rest)
+            keep1080 = only1080 and any(_notes(x).get("variant") == "1080p" and str(_notes(x).get("key") or "") == key for x in rest)
+            if _drop_drafts([d], True):
+                continue
+            n += 1
+            if keep1080:
+                _sel_write(sid, lambda s: s.update({"main_gone": True}))
+            elif variant == "main" and not sent and (only1080 or not rest) and key:
+                r = titles_set(sid, key, on=False, confirm=True)
+                wake = wake or not r.get("ok")
+    if gone:
+        prep.remove(gone)
+    prep.ENGINE.bump()
+    if wake:
+        trigger_autofill()
+    return {"ok": True, "count": n, "sources": len(gone)}
 
 
 def draft_reset(draft_id: int) -> dict:
@@ -2944,8 +3006,8 @@ def film_row_of(row):
 def _main_off(sel: dict) -> bool:
     """Hlavní film se nezakládá: bonusový disk, seriál na disku (2.16.0-dev.11), nebo hlavní film odškrtnutý v seznamu
     titulů (bez čtení mezipaměti)."""
-    if sel.get("bonus_of") or (sel.get("series") or {}).get("on"):
-        return True
+    if sel.get("bonus_of") or (sel.get("series") or {}).get("on") or sel.get("main_gone"):
+        return True                                # main_gone: z filmu zůstala jen verze 1080p (drafts_remove, 2.17.0-dev.13)
     mk = ((sel.get("sum") or {}).get("main")) or ""
     return bool(mk) and ((sel.get("t") or {}).get(mk) or {}).get("on") is False
 
@@ -3572,6 +3634,8 @@ def titles_set(sid: int, key: str, on=None, kind=None, name=None, edition=None, 
             t.setdefault(k, {})["on"] = False
         for k in turn_on:
             t.setdefault(k, {})["on"] = True
+        if cls.get("main") in turn_on:
+            s2.pop("main_gone", None)
         ent = t.setdefault(key, {})
         if pa in ("whole", "scenes"):
             ent["pa"] = pa
@@ -3624,6 +3688,7 @@ def titles_versions(sid: int, keys, confirm: bool = False) -> dict:
         for k in vers:
             t.setdefault(k, {})["on"] = k in want
         s2["cuts_ok"] = True
+        s2.pop("main_gone", None)
     sel = _sel_write(row.id, fn)
     # edice: při víc verzích dostanou další verze návrh (Theatrical / Extended Cut …), hlavní film žádnou
     rn = []

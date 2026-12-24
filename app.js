@@ -1193,6 +1193,16 @@ const HB_APP = createApp({
       }
       return this.prepScopeVals(out);
     },
+    // Koš v liště (2.17.0-dev.13): celé vybrané zdroje a k tomu jednotlivě vybrané úlohy ostatních zdrojů
+    prepSelLoose() {
+      const sel = new Set(this.prepSel), own = new Set();
+      for (const r of (this.prep.items || [])) if (sel.has(r.id)) for (const j of r.jobs || []) own.add(j.draft);
+      return this.prepSelJobs.filter(d => !own.has(d));
+    },
+    prepRemoveText() {
+      if (this.prepSel.length || !this.prepSelLoose.length) return this.t('prep_remove_btn');
+      return this.prepSelLoose.length > 1 ? this.t('prep_remove_jobs_btn', this.prepSelLoose.length) : this.t('prep_remove_job_btn');
+    },
     prepSelAny() { return this.prepSel.length > 0 || this.prepSelJobs.length > 0; },
     // 2.16.0-dev.17 (N3): posuvník RF v okénku – doprava vyšší kvalita (nižší RF) jako editor a HandBrake
     rfPopSlider: {
@@ -1447,6 +1457,16 @@ const HB_APP = createApp({
     edIsVariant() { return Boolean(this.ed.m && this.ed.m.variant && this.ed.m.variant !== 'main'); },
     // titul disku (další verze filmu, bonus, díl) – Odebrat ho odškrtne trvale, Vrátit výchozí je zvlášť (R7)
     edIsTitleVariant() { return Boolean(this.ed.m && ['cut', 'extra', 'episode'].includes(this.ed.m.variant)); },
+    // hlavní úloha filmu, který má ještě jinou (další varianta, ve frontě, převedená): Odebrat ji opravdu odebere, znovu
+    // se nezaloží – tlačítko se proto nejmenuje Vrátit výchozí (2.17.0-dev.13)
+    edIsSpare() {
+      if (!this.ed.m || this.ed.mode !== 'draft' || this.edIsVariant) return false;
+      const r = (this.prep.items || []).find(x => (x.jobs || []).some(j => j.draft === this.ed.id));
+      if (!r) return false;
+      const st = r.state || {};
+      return Boolean((st.queued_ids || []).length || st.done_job || (st.counts && st.counts.done)
+        || (r.jobs || []).some(j => j.draft !== this.ed.id && (j.variant || 'main') === 'main'));
+    },
     edChecksErr() { return (this.ed.checks || []).filter(c => c.level === 'error'); },
     edChecksOther() { return (this.ed.checks || []).filter(c => c.level !== 'error'); },
     edPresetGroups() {
@@ -5493,8 +5513,15 @@ const HB_APP = createApp({
         return;
       }
       this.prepConfirm = '';
-      const ids = this.prepSel.slice();
-      const d = await this.prepPost('/api/v2/prep/remove', { ids });
+      const ids = this.prepSel.slice(), drafts = this.prepSelLoose.slice();
+      if (drafts.length) {                 // jednotlivě vybrané úlohy: zbytek filmu v seznamu zůstane (2.17.0-dev.13)
+        const j = await this.prepPost('/api/v2/prep/drafts/remove', { ids: drafts });
+        if (j) {
+          this.toast(this.t('toast_prep_jobs_removed', j.count), 'info');
+          this.prepSelJobs = this.prepSelJobs.filter(x => !drafts.includes(x));
+        }
+      }
+      const d = ids.length ? await this.prepPost('/api/v2/prep/remove', { ids }) : null;
       if (d) {
         this.toast(this.t('toast_prep_removed', d.count), 'info');
         this.prepSel = [];

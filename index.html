@@ -5123,10 +5123,10 @@ Core UI Architecture:
         <button v-if="prepSelBusy" type="button" @click="prepCancel(false)" :aria-label="t('prep_cancel_btn')" class="group hb-btn-sq hb-sq-warn">
           <span class="ico-box" v-html="ico('stop-sign')"></span><span class="hb-btn-expand">{{ t('prep_cancel_btn') }}</span>
         </button>
-        <button type="button" @click="prepRemove()" :disabled="!prepSel.length" :aria-label="t('prep_remove_btn')"
+        <button type="button" @click="prepRemove()" :disabled="!prepSel.length && !prepSelLoose.length" :aria-label="prepRemoveText"
                 :class="prepConfirm === 'remove' ? 'is-armed hb-sync-pulse' : 'hb-sq-danger'" class="group hb-btn-sq" data-prep-bulk-remove>
           <span class="ico-box" v-html="ico('trash')"></span>
-          <span :class="prepConfirm === 'remove' ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirm === 'remove' ? t('confirm_click_again') : t('prep_remove_btn') }}</span>
+          <span :class="prepConfirm === 'remove' ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirm === 'remove' ? t('confirm_click_again') : prepRemoveText }}</span>
         </button>
         </template>
         <span class="hb-tb-sep" aria-hidden="true"></span>
@@ -7668,9 +7668,9 @@ Core UI Architecture:
             <button v-if="ed.mode === 'draft' && edIsTitleVariant && !(ed.queued && ed.queued.length)" type="button" @click="edResetDraft()" :title="t('ed_reset_title_tip')"
                     :class="ed.confirm === 'reset' ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-sec'"
                     class="hb-btn" data-ed-reset>{{ ed.confirm === 'reset' ? t('confirm_click_again') : t('ed_discard_btn') }}</button>
-            <button v-if="ed.mode === 'draft' && !(ed.queued && ed.queued.length)" type="button" @click="edDiscardDraft()" :title="edIsTitleVariant ? t('ed_remove_title_tip') : (edIsVariant ? t('ed_discard_variant_tip') : t('ed_discard_tip'))"
+            <button v-if="ed.mode === 'draft' && !(ed.queued && ed.queued.length)" type="button" @click="edDiscardDraft()" :title="edIsTitleVariant ? t('ed_remove_title_tip') : (edIsSpare ? t('ed_remove_job_tip') : edIsVariant ? t('ed_discard_variant_tip') : t('ed_discard_tip'))"
                     :class="ed.confirm === 'discard' ? 'hb-btn-danger is-armed hb-sync-pulse' : 'hb-btn-danger'"
-                    class="hb-btn" data-ed-discard>{{ ed.confirm === 'discard' ? t('confirm_click_again') : (edIsTitleVariant ? t('ed_remove_title_btn') : (edIsVariant ? t('ed_discard_variant_btn') : t('ed_discard_btn'))) }}</button>
+                    class="hb-btn" data-ed-discard>{{ ed.confirm === 'discard' ? t('confirm_click_again') : (edIsTitleVariant ? t('ed_remove_title_btn') : (edIsSpare ? t('prep_remove_job_btn') : edIsVariant ? t('ed_discard_variant_btn') : t('ed_discard_btn'))) }}</button>
             <button type="button" @click="edClose()" class="hb-btn hb-btn-sec">{{ ed.mode === 'draft' ? t('prep_close_btn') : t('ed_cancel_btn') }}</button>
             <button v-if="ed.mode === 'draft'" type="button" @click="edQueue(true)" :disabled="!edCanQueue" :title="t('ed_queue_next_tip')"
                     :class="ed.confirm === 'queue_next' ? 'hb-btn-warn is-armed-warn hb-sync-pulse' : 'hb-btn-sec'"
