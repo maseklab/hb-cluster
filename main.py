@@ -4970,6 +4970,13 @@ def api_v2_get_logs(worker_name: str = "ALL"):
     return mc.get_worker_logs_snapshot(worker_name)
 
 
+@fastapi_app.get("/api/v2/logs/history")
+def api_v2_logs_history(hours: float = 24.0, job_id: int = 0):
+    """Starší řádky logů ze souborů (2.17.0-dev.14): Živé logy → Období (hours), detail úlohy → Log úlohy (job_id)."""
+    d = mc.read_log_history(min(max(hours, 1.0), mc.LOG_KEEP_DAYS * 24.0), max(0, job_id))
+    return d if "error" not in d else JSONResponse(d, status_code=503)
+
+
 @fastapi_app.post("/api/v2/logs/clear")
 def api_v2_clear_logs(req: V2ClearLogsRequest):
     mc.clear_logs_buffer(req.target)

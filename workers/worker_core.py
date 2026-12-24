@@ -2098,6 +2098,34 @@ def _assign_stn_audio_languages(a_list: list, stn_a_list: list):
             si += 1
 
 
+def ffprobe_streams_json(cmd: list, timeout: int = 15) -> tuple:
+    """Spustí ffprobe (cmd s výstupem JSON, soubor poslední) → (kód, data). ffprobe sám čte jen začátek souboru (asi 5 MB nebo
+    5 s); začíná-li stopa DTS později, vrátí jen „dts“ bez druhu a z DTS-HD MA by se stalo obyčejné DTS (2.17.0-dev.14:
+    The Little Things – zvuk až za 6,5 MB dat 4K obrazu → po Pre-Muxu „copy:dts“, HandBrake stopu vynechal a film se
+    převáděl znovu z disku; V.H.S. 2 – prvních 8 s bez zvuku → planý štítek „Liší se od plánu“). U takové stopy
+    (DTS bez druhu, zvuk bez počtu kanálů) se soubor přečte ještě jednou a dál."""
+    kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=SubprocFlags())
+    res = subprocess.run(cmd, timeout=timeout, **kw)
+    d = json.loads(res.stdout or "{}") if res.returncode == 0 else {}
+
+    def vague(x):
+        return any(s.get("codec_name") and (s.get("codec_type") or "audio") == "audio"
+                   and ((s.get("codec_name") == "dts" and str(s.get("profile") or "unknown").lower() == "unknown") or not int(s.get("channels") or 0))
+                   for s in x.get("streams") or [])
+    if vague(d):
+        try:
+            r2 = subprocess.run([cmd[0], *FFPROBE_FAR, *cmd[1:]], timeout=timeout + 45, **kw)
+            d2 = json.loads(r2.stdout or "{}") if r2.returncode == 0 else {}
+            if len(d2.get("streams") or []) >= len(d.get("streams") or []):
+                d = d2
+        except Exception:
+            pass                             # druhé čtení se nepovedlo – platí první
+    return res.returncode, d
+
+
+FFPROBE_FAR = ("-probesize", "256M", "-analyzeduration", "90M")
+
+
 def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
     fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
     if not fp_b or not mkv_path or not os.path.isfile(mkv_path) or mkv_path.lower().endswith(".iso"):
@@ -2111,10 +2139,10 @@ def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
             "-show_entries", "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_disposition=default,forced:stream_tags=language,title,BPS,BPS-eng",
             "-of", "json", mkv_path
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=SubprocFlags())
-        if res.returncode != 0:
+        rc, d = ffprobe_streams_json(cmd, 15)
+        if rc != 0:
             return [], []
-        streams = (json.loads(res.stdout or "{}")).get("streams") or []
+        streams = d.get("streams") or []
         a_list, s_list = [], []
         a_pos, s_pos = 1, 1
         for st in streams:
@@ -3068,10 +3096,9 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             "-show_entries", "format=duration:stream=index,codec_type,codec_name,profile,channels:stream_tags=language,title",
             "-of", "json", mkv_path
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, creationflags=SubprocFlags())
-        if res.returncode != 0:
-            return False, f"ffprobe failed on output (rc={res.returncode})"
-        d = json.loads(res.stdout or "{}")
+        rc, d = ffprobe_streams_json(cmd, 25)
+        if rc != 0:
+            return False, f"ffprobe failed on output (rc={rc})"
         streams = d.get("streams") or []
         out_dur = float((d.get("format") or {}).get("duration") or 0.0)
         exp_dur = extract_job_duration_seconds(job_node, r_it)
@@ -7696,9 +7723,9 @@ def output_tracks(file_path: str, ffprobe_bin: str = None):
         cmd = [fp_b, "-v", "error", "-show_entries",
                "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_tags=language,title,BPS,BPS-eng:"
                "stream_disposition=default,forced," + ",".join(TRACK_FLAGS), "-of", "json", file_path]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, creationflags=SubprocFlags())
+        _, d = ffprobe_streams_json(cmd, 25)
         out = {"audio": [], "subs": []}
-        for st in json.loads(res.stdout or "{}").get("streams") or []:
+        for st in d.get("streams") or []:
             tags, dsp = st.get("tags") or {}, st.get("disposition") or {}
             cn, prof = str(st.get("codec_name") or "").lower(), str(st.get("profile") or "")
             row = {"lang": str(tags.get("language") or "und"), "title": str(tags.get("title") or "")[:80], "def": bool(dsp.get("default"))}
@@ -7743,8 +7770,7 @@ def probe_media_bitrates(file_path: str, ffprobe_bin: str = None):
             "-show_entries", "format=bit_rate,duration,size:stream=index,codec_type,codec_name,profile,bit_rate,channels,sample_rate,bits_per_raw_sample,bits_per_sample:stream_tags=BPS,BPS-eng,NUMBER_OF_BYTES,NUMBER_OF_BYTES-eng,DURATION,DURATION-eng",
             "-of", "json", tgt
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=SubprocFlags())
-        d = json.loads(res.stdout or "{}")
+        _, d = ffprobe_streams_json(cmd, 15)
         sts = d.get("streams") or []
         fmt = d.get("format") or {}
 
@@ -8571,8 +8597,7 @@ def detect_lpcm_audio_tracks_in_source(
             "-show_entries", "stream=index,codec_name,profile,channels,bits_per_raw_sample,bits_per_sample:stream_tags=language,title",
             "-of", "json", source_path
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, creationflags=SubprocFlags())
-        a_sts = (json.loads(res.stdout or "{}")).get("streams") or []
+        a_sts = ffprobe_streams_json(cmd, 10)[1].get("streams") or []
         if not a_sts:
             return []
 

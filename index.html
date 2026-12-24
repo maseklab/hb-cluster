@@ -470,6 +470,7 @@ Core UI Architecture:
     @keyframes hbSavedIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
     .hb-hdr-note, .hb-hdr-note.font-mono { font-family: inherit; font-size: 11.5px; letter-spacing: -0.01em; }
     .hb-kpi { font-size: clamp(1rem, 1.25vw, 1.5rem); line-height: 1.35; }   /* Monitoring: šest ukazatelů vedle sebe i na notebooku */
+    .hb-log-day { position: sticky; top: -0.5rem; z-index: 1; margin: 0 -0.75rem; padding: 0.3rem 0.75rem; background: #0b1220; border-bottom: 1px solid #1e293b; color: #94a3b8; font-weight: 700; }
     .hb-log-msg { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
     .hb-btn-stop { display: inline-flex; align-items: center; justify-content: center; position: relative; flex-shrink: 0; width: 2rem; height: 2rem; border-radius: 0.5rem; border: 1px solid #881337; background: rgba(136, 19, 55, 0.28); color: #fb7185; transition: background-color .15s, border-color .15s, color .15s; cursor: pointer; }
     .hb-btn-stop:hover:not(:disabled) { background: #be123c; border-color: #f43f5e; color: #ffffff; }
@@ -3221,6 +3222,16 @@ Core UI Architecture:
               </button>
             </div>
           </div>
+          <!-- období (2.17.0-dev.14): Teď = paměť Manageru, jinak soubory logů za posledních N dní; Stáhnout a Kopírovat berou celé období -->
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5" data-logs-range>
+            <span class="hb-eyebrow mr-1">{{ t('logs_range_lbl') }}<span class="hidden sm:inline">:</span></span>
+            <div class="hb-seg" role="group" :aria-label="t('logs_range_lbl')">
+              <button v-for="r in logsRanges" :key="'lr-' + r.k" type="button" @click="setLogsRange(r.k)" :aria-pressed="logsRange === r.k ? 'true' : 'false'" :class="logsRange === r.k ? 'is-on' : ''" :data-range="r.k">{{ r.label }}</button>
+            </div>
+            <span v-if="logsHist.loading" class="inline-flex items-center gap-1.5 text-xs text-sky-300"><span class="ico-box animate-spin" v-html="ico('refresh', 'w-3.5 h-3.5')"></span>{{ t('logs_range_loading') }}</span>
+            <span v-else-if="logsHist.err" class="text-xs font-semibold text-rose-300" data-logs-range-err>{{ t('logs_range_err') }} <button type="button" @click="fetchLogHistory()" class="hb-link">{{ t('logs_range_retry') }}</button></span>
+            <span v-else class="text-xs text-slate-400" data-logs-count>{{ logsCountText }}<template v-if="logsHist.truncated && logsRange !== 'live'"> · {{ t('logs_range_cut') }}</template></span>
+          </div>
           <div v-if="logsSearchShown" class="relative" data-logs-search-row>
             <span class="ico-box absolute left-2.5 top-1/2 -translate-y-1/2 text-sky-400 pointer-events-none" v-html="ico('search', 'w-3.5 h-3.5')"></span>
             <input name="logs_search" ref="logsSearchInput" :aria-label="t('aria_filter_logs')" v-model="logsSearchQuery" @keydown.esc="logsSearchQuery = ''" type="text" :placeholder="t('logs_search_ph')" class="w-full hb-field pl-8 pr-7">
@@ -3232,11 +3243,17 @@ Core UI Architecture:
         <div class="hb-card p-0 relative">
           <div ref="logsContainer" @scroll="onLogsScroll"
                class="h-[68vh] min-h-[320px] overflow-y-auto font-mono text-[11px] sm:text-xs leading-relaxed px-3 py-2 bg-slate-950/70 rounded-xl">
-            <div v-for="ln in visibleLogEntries" :key="ln.key" class="flex flex-wrap sm:flex-nowrap items-center sm:items-start gap-x-2 py-1 sm:py-0.5 border-b border-slate-900/70">
+            <div v-if="filteredLogEntries.length > visibleLogEntries.length" class="text-center py-2">
+              <button type="button" @click="logsShowOlder()" class="hb-btn hb-btn-s" data-logs-older>{{ t('logs_show_older', filteredLogEntries.length - visibleLogEntries.length) }}</button>
+            </div>
+            <template v-for="(ln, li) in visibleLogEntries" :key="ln.key">
+            <div v-if="ln.date && (li === 0 || visibleLogEntries[li - 1].date !== ln.date)" class="hb-log-day" data-logs-day>{{ logDayLabel(ln) }}</div>
+            <div class="flex flex-wrap sm:flex-nowrap items-center sm:items-start gap-x-2 py-1 sm:py-0.5 border-b border-slate-900/70" data-logs-row>
               <span class="text-slate-500 shrink-0 tabular-nums">{{ ln.time }}</span>
               <span class="shrink-0 px-1.5 rounded text-[10px] font-bold text-slate-950" :style="{ backgroundColor: logSourceColor(ln.src) }">{{ ln.src === 'MANAGER' ? 'MGR' : ln.src }}</span>
               <span :class="ln.lvl === 'err' ? 'text-rose-300' : (ln.lvl === 'warn' ? 'text-amber-300' : 'text-slate-200')" class="hb-log-msg w-full sm:w-auto">{{ ln.msg }}</span>
             </div>
+            </template>
             <div v-if="!visibleLogEntries.length" class="text-slate-500 italic py-10 text-center">{{ t('logs_empty_filtered') }}</div>
           </div>
           <button v-if="logsNewCount > 0" type="button" @click="scrollLogsToBottom()"
@@ -5408,6 +5425,28 @@ Core UI Architecture:
           <div v-for="pp in [[t('modal_source'), j.source_path, t('copy_lbl_source')], [t('modal_dest'), j.dest_path, t('copy_lbl_dest')]]" :key="pp[0]" class="flex items-start gap-2">
             <span class="text-slate-400 shrink-0 w-16">{{ pp[0] }}</span><span class="text-slate-200 break-all font-mono flex-1 min-w-0">{{ pp[1] }}</span>
             <button type="button" @click="copyPath(pp[1], pp[2])" :aria-label="t('copy_lbl_path')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs hb-btn-ico shrink-0"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span></button>
+          </div>
+        </div>
+        <!-- Log úlohy (2.17.0-dev.14): všechny zprávy Manageru a workeru k tomuto filmu ze souborů logu -->
+        <div class="hb-well p-3" data-inspect-log>
+          <div class="flex items-center justify-between gap-2">
+            <button type="button" @click="toggleJobLog(j.id)" :aria-expanded="inspectLog.open ? 'true' : 'false'" class="flex items-center gap-1.5 font-bold text-slate-300 hover:text-white cursor-pointer" data-inspect-log-btn>
+              <span class="ico-box transition-transform" :class="inspectLog.open ? 'rotate-90' : ''" v-html="ico('chevron-right', 'w-3.5 h-3.5')"></span>{{ t('insp_log') }}
+            </button>
+            <button v-if="inspectLog.rows.length" type="button" @click="copyJobLog()" :aria-label="t('logs_copy_btn')" class="hb-btn hb-btn-ghost hb-btn-mute hb-btn-xs"><span class="ico-box" v-html="ico('copy', 'w-3.5 h-3.5')"></span>{{ t('logs_copy_btn') }}</button>
+          </div>
+          <div v-if="inspectLog.open" class="mt-2 max-h-80 overflow-y-auto font-mono text-[11px] leading-relaxed" data-inspect-log-body>
+            <div v-if="inspectLog.loading" class="text-sky-300 py-2">{{ t('logs_range_loading') }}</div>
+            <div v-else-if="inspectLog.err" class="text-rose-300 py-2">{{ t('logs_range_err') }}</div>
+            <div v-else-if="!inspectLog.rows.length" class="text-slate-400 py-2">{{ t('insp_log_none') }}</div>
+            <template v-for="(ln, li) in inspectLog.rows" :key="ln.key">
+              <div v-if="ln.date && (li === 0 || inspectLog.rows[li - 1].date !== ln.date)" class="text-slate-400 font-bold pt-1.5">{{ logDayLabel(ln) }}</div>
+              <div class="flex items-start gap-x-2 py-0.5">
+                <span class="text-slate-500 shrink-0 tabular-nums">{{ ln.time }}</span>
+                <span class="shrink-0 px-1.5 rounded text-[10px] font-bold text-slate-950" :style="{ backgroundColor: logSourceColor(ln.src) }">{{ ln.src === 'MANAGER' ? 'MGR' : ln.src }}</span>
+                <span :class="ln.lvl === 'err' ? 'text-rose-300' : (ln.lvl === 'warn' ? 'text-amber-300' : 'text-slate-200')" class="hb-log-msg">{{ ln.msg }}</span>
+              </div>
+            </template>
           </div>
         </div>
         <details class="hb-well p-3" data-inspect-tech>

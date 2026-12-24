@@ -56,6 +56,10 @@ const SET_ADV = {
   binaries: [['toolset_hand', 'set_manual_upload_adv', () => false]],
   security: [['secnet', 'sec_card_network', v => Boolean(v.secInfo.home_bypass || v.secInfo.behind_proxy || v.secInfo.public_stats === false)]]
 };
+// Živé logy: řádek průběhu převodu, kopírování, Pre-Muxu… („51.0% (8.0 fps, …)“, „20.1 % (409 MB/s)“) – stejný vzor jako
+// manager_core.LOG_PROGRESS_RE (hlídá t87); LOGS_PAGE = kolik nejnovějších řádků se vykreslí najednou
+const LOG_PROGRESS_RE = /\d ?% \([\d.,]+ (?:fps|MB\/s)/;
+const LOGS_PAGE = 2000;
 const RUNNING_STATES = ['IN_PROGRESS', 'STAGING', 'PREMUX', 'COPYING'];
 // Úlohy, které jde ve Frontě upravit (job_editor.EDITABLE_JOB_STATUSES); od 2.16.0-dev.31 i zastavené a chybné
 const JOB_EDITABLE_STATES = ['WAITING', 'PAUSED', 'CANCELLED', 'ERROR'];
@@ -541,6 +545,10 @@ const HB_APP = createApp({
       logsSearchOpen: false,         // Živé logy: hledání pod ikonou lupy (2.16.0-dev.13)
       logsOnlyErrors: false,
       logsHideProgress: false,
+      logsRange: 'live',             // Období Živých logů: live (paměť Manageru) / 1 / 7 / 30 dní ze souborů (2.17.0-dev.14)
+      logsShown: LOGS_PAGE,          // kolik nejnovějších řádků je vykreslených (Zobrazit starší přidá další)
+      logsHist: { mgr: [], wrk: [], from: 0, loading: false, err: false, truncated: false },
+      inspectLog: { id: 0, open: false, loading: false, err: false, rows: [] },
       moveButtons: [
         { act: 'to_top', ico: 'chevron-double-up', tipKey: 'mv_to_top' },
         { act: 'up', ico: 'chevron-up', tipKey: 'mv_up' },
@@ -1678,58 +1686,25 @@ const HB_APP = createApp({
     },
     // Živé logy: jedna časová osa z Manageru i všech workerů. Řádky mají tvar "[YYYY-MM-DD HH:MM:SS] [ZDROJ] zpráva".
     allLogEntries() {
-      const re = /^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\]\s*\[([^\]]+)\]\s*([\s\S]*)$/;
-      const errRe = /(chyba|error|selhal|failed|critical|kritick|exception|traceback|✗)/i;
-      const warnRe = /(warn|varování|timeout|odkládám|deferring|pauza|paused|waiting_disk|storage guard|přeskočen|skipped|nedostupn|unreachable|retry|zkusím)/i;
-      const seenKeys = new Map();
-      const hashLine = (str) => {
-        let h = 2166136261;
-        for (let i = 0; i < str.length; i++) {
-          h ^= str.charCodeAt(i);
-          h = Math.imul(h, 16777619);
-        }
-        return (h >>> 0).toString(36);
-      };
-      // Časy v logu jsou v místním čase toho, kdo je zapsal (Manager v kontejneru bez TZ = UTC, Windows worker = čas PC).
-      // Pro společnou časovou osu se přepočítají na čas tohoto prohlížeče (posuny hlásí Manager a workery, 2.14).
-      // S10 (2.16.0-dev.16, AUD-5.5c): posuny času z logTzKey (text) – stav se mění každé 2 s, ale přepočet celého logu
-      // (až 2000 řádků) jen když se změní posuny nebo samotný log (dřív dvakrát každé 2 s)
-      const tz = JSON.parse(this.logTzKey || '{"m":null,"w":[]}');
-      const mgrOff = tz.m;
-      const wkOff = new Map(tz.w);
-      const pad2 = (n) => String(n).padStart(2, '0');
-      const toEpoch = (date, time, src) => {
-        const [y, mo, d] = date.split('-').map(Number);
-        const [h, mi, se] = time.split(':').map(Number);
-        const off = src === 'MANAGER' ? mgrOff : (wkOff.has(src) ? wkOff.get(src) : null);
-        if (off === null) return new Date(y, mo - 1, d, h, mi, se).getTime();
-        return Date.UTC(y, mo - 1, d, h, mi, se) - off * 60000;
-      };
-      const parse = (raw, fallbackSrc) => {
-        const s = String(raw || '');
-        const m = s.match(re);
-        const src = m ? m[3].trim() : fallbackSrc;
-        const msg = m ? m[4] : s;
-        let ep = 0, time = '', date = '';
-        if (m) {
-          ep = toEpoch(m[1], m[2], src);
-          const dt = new Date(ep);
-          if (Number.isFinite(ep) && !isNaN(dt.getTime())) {
-            time = pad2(dt.getHours()) + ':' + pad2(dt.getMinutes()) + ':' + pad2(dt.getSeconds());
-            date = dt.getFullYear() + '-' + pad2(dt.getMonth() + 1) + '-' + pad2(dt.getDate());
-          } else {
-            ep = 0; time = m[2]; date = m[1];
-          }
-        }
-        const lvl = errRe.test(msg) ? 'err' : (warnRe.test(msg) ? 'warn' : 'info');
-        const baseKey = fallbackSrc + '-' + hashLine(s) + '-' + s.length;
-        const occ = (seenKeys.get(baseKey) || 0) + 1;
-        seenKeys.set(baseKey, occ);
-        return { ts: date ? (date + ' ' + time) : '', ep, time, date, src, msg, lvl, raw: s, key: baseKey + '-' + occ };
-      };
-      const mgr = (this.logsData?.manager_logs || []).map((l) => parse(l, 'MANAGER'));
-      const wrk = (this.logsData?.worker_logs || []).map((l) => parse(l, 'W'));
-      return mgr.concat(wrk).map((e, i) => ({ ...e, ord: i })).sort((a, b) => (a.ep === b.ep ? a.ord - b.ord : a.ep - b.ep));
+      const p = this.logParser();
+      const seen = this.logsRange === 'live' ? null : this.histLogRaw;
+      const src = (list, fb) => (list || []).filter(l => !seen || !seen.has(l)).map(l => p(l, fb));
+      const live = src(this.logsData?.manager_logs, 'MANAGER').concat(src(this.logsData?.worker_logs, 'W'));
+      // živá paměť sahá u tichého workeru dál než zvolené období – starší řádky nepřidávat
+      return this.sortLogEntries(seen ? this.histLogEntries.concat(live.filter(e => !e.ep || e.ep >= this.logsHist.from)) : live);
+    },
+    // Starší řádky ze souborů Manageru (Období, 2.17.0-dev.14) – rozebrané jednou, živé řádky se k nim jen přidávají
+    histLogEntries() {
+      const p = this.logParser(), h = this.logsHist;
+      return h.mgr.map(l => p(l, 'MANAGER')).concat(h.wrk.map(l => p(l, 'W')));
+    },
+    histLogRaw() { return new Set(this.logsHist.mgr.concat(this.logsHist.wrk)); },
+    logsRanges() { return ['live', '1', '7', '30'].map(k => ({ k, label: this.t('logs_range_' + k) })); },
+    logsCountText() {
+      const n = this.filteredLogEntries.length;
+      const first = this.filteredLogEntries.find(e => e.ep);
+      const num = n.toLocaleString(this.uiLang === 'cs' ? 'cs-CZ' : 'en-US');
+      return first ? this.t('logs_count_since', num, this.formatDateTime(first.ep)) : this.t('logs_count', num);
     },
     // Posuny času Manageru a workerů pro Živé logy jako text: computed allLogEntries se přepočítá jen při změně (Vue 3.4+
     // nespouští závislé computed, když se hodnota nezměnila) – S10 (2.16.0-dev.16, AUD-5.5c)
@@ -1797,22 +1772,21 @@ const HB_APP = createApp({
       (this.logsData?.workers_with_logs || []).forEach(n => names.add(n));
       return ['MANAGER'].concat(Array.from(names).filter(n => n && n !== 'MANAGER').sort());
     },
-    logsFilterSig() { return [this.logSources.join(), this.logsSearchQuery, this.logsOnlyErrors, this.logsHideProgress].join('|'); },
+    logsFilterSig() { return [this.logSources.join(), this.logsSearchQuery, this.logsOnlyErrors, this.logsHideProgress, this.logsRange].join('|'); },
     logsSrcNames() { return (this.logSources || []).map(s => (s === 'MANAGER' ? 'HB Manager' : s)).join(', '); },
     logsClearLabel() { return this.logSources.length ? this.t('logs_clear_sel_btn', this.logsSrcNames) : this.t('logs_clear_all_btn'); },
     logsClearConfirm() { return this.logSources.length ? this.t('logs_clear_sel_confirm', this.logsSrcNames) : this.t('logs_clear_confirm'); },
-    visibleLogEntries() {
+    visibleLogEntries() { const a = this.filteredLogEntries; return a.length > this.logsShown ? a.slice(-this.logsShown) : a; },
+    filteredLogEntries() {
       const on = new Set(this.logSources || []);
       const q = (this.logsSearchQuery || '').toLowerCase().trim();
-      const progRe = /(Stav úlohy\s+\d+:|Job\s+\d+\s+progress:|Stahování úlohy\s+\d+:|Staging job\s+\d+:|HTTP Relay stahování|HTTP Relay download|Kopírování do [Oo]utputs:|Copying to [Oo]utputs:|Pre-Mux\s+[12]\/2)/i;
-      const out = this.allLogEntries.filter(e => {
+      return this.allLogEntries.filter(e => {
         if (on.size > 0 && !on.has(e.src)) return false;
         if (this.logsOnlyErrors && e.lvl === 'info') return false;
-        if (this.logsHideProgress && progRe.test(e.msg)) return false;
+        if (this.logsHideProgress && e.pr) return false;
         if (q && !e.raw.toLowerCase().includes(q)) return false;
         return true;
       });
-      return out.length > 2000 ? out.slice(-2000) : out;
     },
     monitoringKpis() {
       const cs = this.clusterStats;
@@ -2783,7 +2757,7 @@ const HB_APP = createApp({
   },
   watch: {
     // 2.16.0-dev.18 (N11): po změně zdrojů, hledání a filtrů se počítadlo nových řádků počítá znovu
-    logsFilterSig() { this.logsNewCount = 0; this.confirmingClearLogs = false; if (this.logsAutoScroll && !this.logsUserScrolled) this.scrollLogsToBottom(); },
+    logsFilterSig() { this.logsNewCount = 0; this.logsShown = LOGS_PAGE; this.confirmingClearLogs = false; if (this.logsAutoScroll && !this.logsUserScrolled) this.scrollLogsToBottom(); },
     // mobil: lišta výběru se u nového výběru ukáže zase sbalená (2.16.0-dev.18, N10)
     selDockTab() { this.selDockMore = false; },
     // S10 (2.16.0-dev.16, REV-R2): hledání v Přípravě filtruje 150 ms po posledním znaku (při stovkách zdrojů se tabulka
@@ -3196,19 +3170,6 @@ const HB_APP = createApp({
         el.type = 'image/svg+xml';
         el.href = 'data:image/svg+xml;utf8,' + encodeURIComponent(svgStr);
       } catch (e) {}
-    },
-    filterLogLinesArray(lines) {
-      if (!Array.isArray(lines)) return [];
-      const q = (this.logsSearchQuery || '').toLowerCase().trim();
-      const errRe = /(chyba|error|selhal|failed|warn|varování|timeout|nenalezen|missing|waiting_disk|storage guard|kritická|critical|rescue|přeskočen|skipped|vypnut|disabled|audit|pauza|frozen)/i;
-      const progRe = /(Stav úlohy\s+\d+:|Job\s+\d+\s+progress:|Stahování úlohy\s+\d+:|Staging job\s+\d+:|HTTP Relay stahování|HTTP Relay download|Kopírování do [Oo]utputs:|Copying to [Oo]utputs:|Pre-Mux\s+[12]\/2)/i;
-      return lines.filter(ln => {
-        const s = String(ln || '');
-        if (this.logsHideProgress && progRe.test(s)) return false;
-        if (this.logsOnlyErrors && !errRe.test(s)) return false;
-        if (q && !s.toLowerCase().includes(q)) return false;
-        return true;
-      });
     },
     async saveLanguagePref() {
       this.langLockUntil = Date.now() + 3000;
@@ -9197,7 +9158,7 @@ const HB_APP = createApp({
         this.$nextTick(() => this.pruneUnavailableFilters());
       }
       if (t === 'changelog') this.fetchChangelog();
-      if (t === 'logs') this.fetchLogs();
+      if (t === 'logs') { this.fetchLogs(); this.fetchLogHistory(); }
       if (t === 'prep') this.prepFetch(true).then(() => this.prepSchedule());
       if (t === 'queue') {
         this.searchInQueue = true;
@@ -9848,6 +9809,112 @@ const HB_APP = createApp({
     async fetchChangelog() {
       try { const r = await this.apiFetch('/api/v2/changelog'); if (r.ok) { const d = await r.json(); this.changelogText = d.markdown || ''; } } catch (e) {}
     },
+    // Řádek logu „[RRRR-MM-DD HH:MM:SS] [ZDROJ] zpráva“ → položka časové osy (Živé logy i Log úlohy v detailu)
+    logParser() {
+      const re = /^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\]\s*\[([^\]]+)\]\s*([\s\S]*)$/;
+      const errRe = /(chyba|error|selhal|failed|critical|kritick|exception|traceback|✗)/i;
+      const warnRe = /(warn|varování|timeout|odkládám|deferring|pauza|paused|waiting_disk|storage guard|přeskočen|skipped|nedostupn|unreachable|retry|zkusím)/i;
+      const seenKeys = new Map();
+      const hashLine = (str) => {
+        let h = 2166136261;
+        for (let i = 0; i < str.length; i++) {
+          h ^= str.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return (h >>> 0).toString(36);
+      };
+      // Časy v logu jsou v místním čase toho, kdo je zapsal (Manager v kontejneru bez TZ = UTC, Windows worker = čas PC).
+      // Pro společnou časovou osu se přepočítají na čas tohoto prohlížeče (posuny hlásí Manager a workery, 2.14).
+      // S10 (2.16.0-dev.16, AUD-5.5c): posuny času z logTzKey (text) – stav se mění každé 2 s, ale přepočet celého logu
+      // (až 2000 řádků) jen když se změní posuny nebo samotný log (dřív dvakrát každé 2 s)
+      const tz = JSON.parse(this.logTzKey || '{"m":null,"w":[]}');
+      const mgrOff = tz.m;
+      const wkOff = new Map(tz.w);
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const toEpoch = (date, time, src) => {
+        const [y, mo, d] = date.split('-').map(Number);
+        const [h, mi, se] = time.split(':').map(Number);
+        const off = src === 'MANAGER' ? mgrOff : (wkOff.has(src) ? wkOff.get(src) : null);
+        if (off === null) return new Date(y, mo - 1, d, h, mi, se).getTime();
+        return Date.UTC(y, mo - 1, d, h, mi, se) - off * 60000;
+      };
+      const parse = (raw, fallbackSrc) => {
+        const s = String(raw || '');
+        const m = s.match(re);
+        const src = m ? m[3].trim() : fallbackSrc;
+        const msg = m ? m[4] : s;
+        let ep = 0, time = '', date = '';
+        if (m) {
+          ep = toEpoch(m[1], m[2], src);
+          const dt = new Date(ep);
+          if (Number.isFinite(ep) && !isNaN(dt.getTime())) {
+            time = pad2(dt.getHours()) + ':' + pad2(dt.getMinutes()) + ':' + pad2(dt.getSeconds());
+            date = dt.getFullYear() + '-' + pad2(dt.getMonth() + 1) + '-' + pad2(dt.getDate());
+          } else {
+            ep = 0; time = m[2]; date = m[1];
+          }
+        }
+        const lvl = errRe.test(msg) ? 'err' : (warnRe.test(msg) ? 'warn' : 'info');
+        const baseKey = fallbackSrc + '-' + hashLine(s) + '-' + s.length;
+        const occ = (seenKeys.get(baseKey) || 0) + 1;
+        seenKeys.set(baseKey, occ);
+        return { ts: date ? (date + ' ' + time) : '', ep, time, date, src, msg, lvl, pr: LOG_PROGRESS_RE.test(msg), raw: s, key: baseKey + '-' + occ };
+      };
+      return parse;
+    },
+    sortLogEntries(list) { return list.map((e, i) => ({ ...e, ord: i })).sort((a, b) => (a.ep === b.ep ? a.ord - b.ord : a.ep - b.ep)); },
+    async setLogsRange(k) {
+      this.logsRange = k;
+      this.logsShown = LOGS_PAGE;
+      this.logsNewCount = 0;
+      if (k === 'live') { this.logsHist = { ...this.logsHist, mgr: [], wrk: [], err: false, truncated: false }; this.scrollLogsToBottom(); return; }
+      await this.fetchLogHistory();
+      this.scrollLogsToBottom();
+    },
+    async fetchLogHistory() {
+      const k = this.logsRange;
+      if (k === 'live') return;
+      const seq = this._logHistSeq = (this._logHistSeq || 0) + 1;
+      this.logsHist = { ...this.logsHist, loading: true, err: false };
+      let d = null;
+      try {
+        const r = await this.apiFetch(`/api/v2/logs/history?hours=${Number(k) * 24}`, { cache: 'no-store' });
+        if (r && r.ok) d = await r.json();
+      } catch (e) { d = null; }
+      if (seq !== this._logHistSeq || this.logsRange !== k) return;     // mezitím jiné období
+      this.logsHist = d ? { mgr: Object.freeze(d.manager || []), wrk: Object.freeze(d.workers || []), from: Date.now() - Number(k) * 86400000, truncated: Boolean(d.truncated), loading: false, err: false }
+        : { ...this.logsHist, loading: false, err: true };
+    },
+    logsShowOlder() {
+      const el = this.$refs.logsContainer;
+      const h = el ? el.scrollHeight : 0, top = el ? el.scrollTop : 0;
+      this.logsShown += LOGS_PAGE;
+      this.$nextTick(() => { if (el) el.scrollTop = top + el.scrollHeight - h; });      // čtený řádek zůstane na místě
+    },
+    // Log jedné úlohy v jejím detailu (2.17.0-dev.14): Manager i worker, bez řádků s procenty, i u hotové úlohy
+    async toggleJobLog(jid) {
+      const L = this.inspectLog;
+      if (L.open) { this.inspectLog = { id: 0, open: false, loading: false, err: false, rows: [] }; return; }
+      this.inspectLog = { id: jid, open: true, loading: true, err: false, rows: [] };
+      let d = null;
+      try {
+        const r = await this.apiFetch(`/api/v2/logs/history?job_id=${jid}`, { cache: 'no-store' });
+        if (r && r.ok) d = await r.json();
+      } catch (e) { d = null; }
+      if (this.inspectLog.id !== jid || !this.inspectLog.open) return;
+      const p = this.logParser();
+      const rows = d ? this.sortLogEntries((d.manager || []).map(l => p(l, 'MANAGER')).concat((d.workers || []).map(l => p(l, 'W')))) : [];
+      this.inspectLog = { id: jid, open: true, loading: false, err: !d, rows: Object.freeze(rows) };
+    },
+    logDayLabel(e) {
+      const d = new Date(e.ep);
+      return isNaN(d.getTime()) ? e.date : d.toLocaleDateString(this.uiLang === 'cs' ? 'cs-CZ' : 'en-GB', { weekday: 'long', day: 'numeric', month: 'numeric', year: 'numeric' });
+    },
+    logEntryText(e) { return (e.date && e.time) ? `[${e.date} ${e.time}] [${e.src}] ${e.msg}` : e.raw; },
+    copyJobLog() {
+      const rows = this.inspectLog.rows;
+      if (rows.length) this.copyPath(rows.map(e => this.logEntryText(e)).join('\n'), '', this.t('toast_logs_copied', rows.length));
+    },
     async fetchLogs() {
       if (this.isFetchingLogs) return;
       this.isFetchingLogs = true;
@@ -9996,7 +10063,7 @@ const HB_APP = createApp({
       try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { tzName = ''; }
       const tzLbl = `UTC${offMin < 0 ? '-' : '+'}${pad2(offMin / 60)}:${pad2(offMin % 60)}${tzName ? ' (' + tzName + ')' : ''}`;
       const head = '# ' + this.t('logs_download_tz', tzLbl);
-      const lines = [head].concat(this.visibleLogEntries.map(e => (e.date && e.time) ? `[${e.date} ${e.time}] [${e.src}] ${e.msg}` : e.raw)).join('\n') + '\n';
+      const lines = [head].concat(this.filteredLogEntries.map(e => this.logEntryText(e))).join('\n') + '\n';
       const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
       const d = new Date();
       const pad = (n) => String(n).padStart(2, '0');
@@ -10008,9 +10075,9 @@ const HB_APP = createApp({
     },
     escHtml(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); },
     copyLogs() {
-      const txt = this.visibleLogEntries.map(e => (e.date && e.time) ? `[${e.date} ${e.time}] [${e.src}] ${e.msg}` : e.raw).join('\n');
+      const txt = this.filteredLogEntries.map(e => this.logEntryText(e)).join('\n');
       if (!txt) return;
-      this.copyPath(txt, '', this.t('toast_logs_copied', this.visibleLogEntries.length));
+      this.copyPath(txt, '', this.t('toast_logs_copied', this.filteredLogEntries.length));
       this.copiedKey = 'logs';
       clearTimeout(this._copiedTimer);
       this._copiedTimer = setTimeout(() => { if (this.copiedKey === 'logs') this.copiedKey = ''; }, 2200);
@@ -10035,6 +10102,7 @@ const HB_APP = createApp({
       if (ok) this.toast(this.t('toast_logs_cleared')); else this.toast(this.t('toast_action_failed'), 'error');
       this.logsNewCount = 0;
       this.fetchLogs();
+      this.fetchLogHistory();
     },
     triggerDestructiveAction(jid, act) {
       if (Date.now() < this.rowShiftFreezeUntil) return;
@@ -10195,7 +10263,7 @@ const HB_APP = createApp({
     },
     async inspectJob(jid) {
       const r = await this.apiFetch(`/api/v2/jobs/${jid}/inspect`);
-      if (r.ok) { this.inspectModal.data = await r.json(); this.inspectModal.open = true; this.pushModalHistory(); }
+      if (r.ok) { this.inspectLog = { id: 0, open: false, loading: false, err: false, rows: [] }; this.inspectModal.data = await r.json(); this.inspectModal.open = true; this.pushModalHistory(); }
     },
     async openDuplicatesModal() {
       const r = await this.apiFetch('/api/v2/jobs/duplicates');

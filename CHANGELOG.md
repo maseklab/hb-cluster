@@ -7,6 +7,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **New options in the job editor:** *Filters* offers BM3D denoise and Deband (also in *Edit selected* for many jobs), every converted audio track has its own filters such as loudness normalization, dialogue enhance and a compressor, and the mixdown menu lists only what the codec and the source track can really make.
 - **Blu-ray `.iso` images that nothing else opens:** some releases use a non-standard file system that neither HandBrake nor 7-Zip can read. HB Cluster reads their titles, languages and Dolby Vision on its own, and the worker unpacks the film before encoding. Use *Read again* on such a source you added earlier.
 - **Track flags from the source:** *hearing impaired* (SDH), *original language*, *commentary* and *audio description* flags of a source file are written into the result, so players choose the right track by themselves.
+- **Log history:** *Live logs* go back up to 30 days (now, 24 hours, 7 or 30 days), and the details of a job have its own *Job log* – everything the Manager and the worker wrote about that film, also after it is done.
 - **NAS warnings:** a bar tells you when the NAS disk stops answering and when the volume with Inputs or Outputs is almost full (Settings → Storage & Network).
 
 ### Changed
@@ -18,6 +19,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Frames lost when the graphics card decodes the source:** with some sources (seen with 4K H.265 and Intel Quick Sync) the card skipped a large part of the frames while HandBrake reported success, and the film stuttered. The worker now checks every encode, encodes such a film again with decoding on the processor and remembers it for that format. Films encoded this way with an older version are worth checking.
 - **Manager on a slow or almost full NAS:** the web interface keeps answering and workers no longer lose the Manager when the disk cannot keep up, and the backup before an update runs in the background with progress.
 - **Hundreds of jobs in Prepare:** changing the preset, RF or track rules of a whole series and sending it to the queue takes seconds instead of minutes and shows its progress; before, it could end with *The action failed* although it was done.
+- **DTS-HD MA that starts later in the film:** the worker took such a track for plain DTS, so after Pre-Mux it could be missing and the film was encoded a second time directly from the disc, or a good film was marked *Differs from the plan*.
 - **Filters from exported queues:** deinterlace, denoise, sharpen and other filters are no longer lost in queues from HandBrake 1.12 on Windows, from the Linux GUI and in queues exported for the CLI.
 - ***Completed* with a thousand jobs** and Prepare after a Manager restart open right away.
 - **Smaller fixes:** the bin in *Prepare* also removes single selected jobs of a film, a clean address bar, moving the 100 % preview in the job editor with the mouse, and a bottom bar on phones that no longer jumps in Chrome.

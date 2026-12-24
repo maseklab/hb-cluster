@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.13"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.14"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -576,23 +576,103 @@ combined_worker_logs = deque(maxlen=800)
 logs_lock = threading.Lock()
 
 
-LOG_FILE_MAX_BYTES = 5 * 1024 * 1024
-LOG_FILE_KEEP_BYTES = 2 * 1024 * 1024
+# Historie logů (2.17.0-dev.14, přání autora 24. 12.: „alespoň týden zpět“). Soubory cluster_manager.log a cluster_workers.log
+# drží LOG_KEEP_DAYS dní; řádky průběhu (procenta – u rychlého workeru přes 90 % logu) jen LOG_PROGRESS_KEEP_H hodin. Dřív se
+# soubor nad 5 MB zkrátil na poslední 2 MB bez ohledu na stáří. Čas v řádku je místní čas toho, kdo ho psal – na posunu
+# několika hodin tady nezáleží.
+LOG_KEEP_DAYS = 30
+LOG_PROGRESS_KEEP_H = 24
+LOG_FILE_MAX_BYTES = 30 * 1024 * 1024        # pojistka: víc soubor nemá nikdy, pak zůstanou jen nejnovější řádky
+LOG_COMPACT_GROW = 5 * 1024 * 1024           # úklid jednou denně, nebo když soubor o tolik naroste
+LOG_HISTORY_MAX_LINES = 60000
+LOG_PROGRESS_RE = re.compile(r"\d ?% \([\d.,]+ (?:fps|MB/s)")     # stejný vzor má app.js (LOG_PROGRESS_RE) – hlídá t87
+_LOG_TS_RE = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\]")
 _worker_log_file_lock = threading.Lock()
+_log_compacted = {}                          # cesta → (den posledního úklidu, velikost po něm); jen vlákno zápisu logů
 
 
-def _trim_log_file(path: str):
-    """Soubor logu nad 5 MB zkrátí na posledních ~2 MB (od začátku celého řádku)."""
-    if not os.path.isfile(path) or os.path.getsize(path) <= LOG_FILE_MAX_BYTES:
+def _trim_log_file(path: str, force: bool = False):
+    """Úklid souboru logu před zápisem (volá ho vlákno zápisu): řádky starší než LOG_KEEP_DAYS a starší průběh pryč."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
         return
-    with open(path, "rb") as rf:
-        rf.seek(-LOG_FILE_KEEP_BYTES, os.SEEK_END)
-        tail_bytes = rf.read()
-    nl_idx = tail_bytes.find(b"\n")
-    if nl_idx != -1:
-        tail_bytes = tail_bytes[nl_idx + 1:]
-    with open(path, "wb") as wf:
-        wf.write(tail_bytes)
+    today = time.strftime("%Y-%m-%d")
+    day, base = _log_compacted.get(path, ("", 0))
+    if not force and day == today and size <= base + LOG_COMPACT_GROW:
+        return
+    now = time.time()
+    fmt = "%Y-%m-%d %H:%M:%S"
+    oldest = time.strftime(fmt, time.localtime(now - LOG_KEEP_DAYS * 86400))
+    prog = time.strftime(fmt, time.localtime(now - LOG_PROGRESS_KEEP_H * 3600))
+    tmp = path + ".tmp"
+    ts = ""
+    kept = dropped = 0
+    with open(path, "r", encoding="utf-8", errors="replace", newline="\n") as rf, open(tmp, "w", encoding="utf-8", newline="\n") as wf:
+        for ln in rf:
+            m = _LOG_TS_RE.search(ln[:140])
+            ts = m.group(1) if m else ts      # řádek bez času patří k předchozímu
+            if ts and (ts < oldest or (ts < prog and LOG_PROGRESS_RE.search(ln))):
+                dropped += 1
+                continue
+            wf.write(ln if ln.endswith("\n") else ln + "\n")
+            kept += 1
+    out_size = os.path.getsize(tmp)
+    if out_size > LOG_FILE_MAX_BYTES:         # ani tak se nevejde: jen nejnovější dvě třetiny stropu, od začátku řádku
+        with open(tmp, "rb") as rf:
+            rf.seek(-(LOG_FILE_MAX_BYTES * 2 // 3), os.SEEK_END)
+            tail = rf.read()
+        with open(tmp, "wb") as wf:
+            wf.write(tail[tail.find(b"\n") + 1:])
+        out_size, dropped = os.path.getsize(tmp), dropped + 1
+    if dropped:
+        os.replace(tmp, path)
+        safe_chmod_777(path)
+    else:
+        os.remove(tmp)
+    _log_compacted[path] = (today, out_size)
+
+
+_log_read_slots = threading.BoundedSemaphore(2)   # zaseklý disk nesmí zabrat víc vláken webu
+
+
+def read_log_history(hours: float = 24.0, job_id: int = 0) -> dict:
+    """Řádky logu Manageru a workerů ze souborů za posledních hours hodin, nebo všechny k jedné úloze (job_id, bez průběhu).
+    {"manager": [...], "workers": [...], "truncated": bool} – workers v pořadí souboru, řádek nese [čas] [worker]."""
+    if not _log_read_slots.acquire(timeout=1.0):
+        return {"error": "busy"}
+    try:
+        LOG_WRITER.wait(0, 1.0)
+        since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - max(0.1, float(hours)) * 3600)) if not job_id else ""
+        jre = re.compile(rf"(?:#|\b(?:ID|job|úloh\w*) ?#?){int(job_id)}(?!\d)", re.IGNORECASE) if job_id else None
+        out = {"truncated": False}
+        for key, path in (("manager", MANAGER_LOG_FILE), ("workers", WORKER_LOGS_FILE)):
+            rows, ts = deque(maxlen=LOG_HISTORY_MAX_LINES), ""
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    for ln in f:
+                        if key == "workers":
+                            _, sep, ln = ln.partition("\t")
+                            if not sep:
+                                continue
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        if jre is not None:
+                            if jre.search(ln) and not LOG_PROGRESS_RE.search(ln):
+                                rows.append(ln)
+                            continue
+                        m = _LOG_TS_RE.match(ln)
+                        ts = m.group(1) if m else ts
+                        if ts >= since:
+                            out["truncated"] = out["truncated"] or len(rows) == rows.maxlen
+                            rows.append(ln)
+            except FileNotFoundError:
+                pass
+            out[key] = list(rows)
+        return out
+    finally:
+        _log_read_slots.release()
 
 
 class LogFileWriter:
