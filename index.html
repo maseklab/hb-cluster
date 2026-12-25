@@ -7685,7 +7685,7 @@ Core UI Architecture:
         <div class="hb-ed-foot border-t border-slate-800 px-3 sm:px-4 pt-2 sm:pt-3 pb-3 sm:pb-4 space-y-1.5 sm:space-y-2">
           <div class="flex flex-wrap items-center gap-2">
             <label class="hidden sm:inline text-slate-400 font-bold">{{ t('ed_out_name') }}</label>
-            <input type="text" name="ed_out_name" :aria-label="t('ed_out_name')" v-model="ed.outName" @input="edChanged('name')" spellcheck="false" class="hb-field font-mono flex-1 min-w-[12rem]">
+            <input type="text" name="ed_out_name" :aria-label="t('ed_out_name')" v-model="ed.outName" @input="edChanged('name')" @blur="edNameBlur()" spellcheck="false" class="hb-field font-mono flex-1 min-w-[12rem]">
             <span class="font-mono text-slate-400">{{ ed.m.out_ext }}</span>
           </div>
           <div v-if="ed.lockLost" class="bg-rose-950/60 border border-rose-600 text-rose-200 font-bold px-3 py-2 rounded-lg">{{ t('ed_lock_lost') }}</div>

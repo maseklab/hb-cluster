@@ -2332,6 +2332,9 @@ def draft_queue(draft_id: int, force: bool = False, log: bool = True) -> dict:
         vk = _source_vkbps(row)
         if vk:                               # P14: datový tok obrazu ze zdroje → Fronta ho ukáže hned (ne „Neměřeno“)
             item.setdefault("HBCluster", {})["src_vkbps"] = vk
+        sz = int((_struct_title(_data, int(d.title or 1)) or {}).get("size") or 0)
+        if sz > 0:                           # 2.17.0-dev.16: velikost titulu disku → velikost a datový tok ve Frontě hned
+            item.setdefault("HBCluster", {})["src_title"] = {"num": int(d.title or 1), "bytes": sz}
         h = hashlib.md5(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
         added, _skipped = mc.import_queue_payloads_to_db([item], log=False)
         with _tx() as db:
@@ -4524,6 +4527,7 @@ def draft_fork(draft_id: int) -> dict:
     item = json.loads(d.payload or "{}")
     hbo = item.get("HBCluster") or {}
     hbo.pop("src_vkbps", None)
+    hbo.pop("src_title", None)
     notes = dict(_notes(d))
     notes["fork_of"] = int(d.id)
     notes["reviewed"] = True                 # uživatel úlohu prošel v editoru

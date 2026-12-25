@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.15"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.16"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -4578,6 +4578,11 @@ def inspect_bluray_playlist_bytes(source_path: str, mpls_name: str = "", min_val
             if len(buf) >= 65536:
                 efe_sz, efe_pos = {}, {}
                 b_len = len(buf)
+                part_lba = 0                         # začátek oddílu na disku (Partition Descriptor, tag 5)
+                for pos in range(32 * 2048, min(b_len - 2048, 512 * 2048), 2048):
+                    if struct.unpack_from("<H", buf, pos)[0] == 5 and struct.unpack_from("<I", buf, pos + 12)[0] == pos // 2048:
+                        part_lba = struct.unpack_from("<I", buf, pos + 188)[0]
+                        break
                 for pos in range(0, b_len - 2048, 2048):
                     tid = struct.unpack_from("<H", buf, pos)[0]
                     if tid in (261, 266):
@@ -4611,7 +4616,9 @@ def inspect_bluray_playlist_bytes(source_path: str, mpls_name: str = "", min_val
                             mbuf = buf[adoff:adoff + min(efe_sz[mpls_lbn], 16384)]
                         elif iflags in (0, 1) and adoff + 8 <= b_len:
                             adlbn = struct.unpack_from("<I", buf, adoff + 4)[0]
-                            tpos = epos + ((adlbn - mpls_lbn) * 2048)
+                            # 2.17.0-dev.16: od začátku oddílu, ne od záznamu souboru – ten leží v metadatovém souboru (UDF 2.50)
+                            # a posun ukazoval na jiný playlist (Er Ist Wieder Da: 24 MB místo 21,8 GB)
+                            tpos = (part_lba + adlbn) * 2048 if part_lba else -1
                             if 0 <= tpos < b_len - 2048 and buf[tpos:tpos + 4] == b"MPLS":
                                 mbuf = buf[tpos:tpos + min(efe_sz[mpls_lbn], 65536)]
 
@@ -4619,7 +4626,7 @@ def inspect_bluray_playlist_bytes(source_path: str, mpls_name: str = "", min_val
                             clips = parse_mpls_playitem_clips_only(mbuf)
                             if clips and all(cid in m2ts_map for cid in clips):
                                 tot_b = sum(m2ts_map.get(cid, 0) for cid in clips)
-                                if tot_b >= eff_min:
+                                if tot_b >= max(eff_min, min_valid_bytes):      # menší, než film může mít → ověří 7-Zip
                                     with media_cache_lock:
                                         _lru_set(iso_playlist_size_cache, ck, tot_b, ISO_SIZE_CACHE_MAX)
                                     return tot_b
@@ -5533,6 +5540,13 @@ def populate_job_static_metadata(job: models.Job, allow_disk_probe: bool = True)
         job.is_disc_source = bool(is_disc)
 
         min_valid_sz = 100 * 1024 * 1024 if dur_s >= 1200 else 1024 * 1024
+        # 2.17.0-dev.16: úloha z Přípravy nese velikost titulu disku ze struktury (i u ISO, které 7-Zip neotevře)
+        if is_disc and (job.src_size_bytes or 0) < min_valid_sz and isinstance(pl, dict):
+            sb = (pl.get("HBCluster") or {}).get("src_title") if isinstance(pl.get("HBCluster"), dict) else None
+            if isinstance(sb, dict) and _to_int(sb.get("num")) == _to_int(extract_title_and_range_from_job_node(j_node, pl)[0]):
+                sv = _to_int(sb.get("bytes"))
+                if min_valid_sz <= sv <= 1024 ** 4:
+                    job.src_size_bytes = sv
         if not job.src_size_bytes or job.src_size_bytes < min_valid_sz:
             if pl:
                 t_num, _, _ = extract_title_and_range_from_job_node(j_node, pl)

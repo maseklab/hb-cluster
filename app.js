@@ -7326,7 +7326,10 @@ const HB_APP = createApp({
       ed.m = m;
       if (!keepTask) {
         ed.task = JSON.parse(JSON.stringify(m.item.Task || {}));
-        ed.outName = m.out_name || '';
+        // 2.17.0-dev.16: do názvu, který uživatel právě píše, nesahat – Manager vrací název uklizený (bez mezery a tečky
+        // na konci) a mezera mizela pod rukama; uklidí se po odchodu z pole (edNameBlur)
+        const el = document.activeElement;
+        if (!(el && el.name === 'ed_out_name' && prevM)) ed.outName = m.out_name || '';
       }
       ed.presetKey = m.preset_key || '';
       ed.dtsMode = ((m.item.HBCluster || {}).dts_hd_mode) || m.dts_setting || 'keep_both';
@@ -7421,6 +7424,10 @@ const HB_APP = createApp({
       this.ed.confirm = '';
       clearTimeout(this.ed.timer);
       this.ed.timer = setTimeout(() => this.edSend(), kind === 'name' ? 600 : 350);
+    },
+    edNameBlur() {
+      const ed = this.ed;
+      if (ed.m && ed.m.out_name && !ed.inflight && ed.seq === this._edSentSeq) ed.outName = ed.m.out_name;      // jinak ho doplní odpověď
     },
     _edUpdateReq(ed) {
       const body = { task: ed.task, out_name: ed.outName, dts_mode: ed.dtsMode, addons: ed.addonsSet || {}, changed: ed.changed };

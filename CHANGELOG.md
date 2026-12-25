@@ -22,7 +22,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **DTS-HD MA that starts later in the film:** the worker took such a track for plain DTS, so after Pre-Mux it could be missing and the film was encoded a second time directly from the disc, or a good film was marked *Differs from the plan*.
 - **Filters from exported queues:** deinterlace, denoise, sharpen and other filters are no longer lost in queues from HandBrake 1.12 on Windows, from the Linux GUI and in queues exported for the CLI.
 - ***Completed* with a thousand jobs** and Prepare after a Manager restart open right away.
-- **Smaller fixes:** the completion time in *Completed* is in your time zone (it was shown in UTC), the bin in *Prepare* also removes single selected jobs of a film, a clean address bar, moving the 100 % preview in the job editor with the mouse, and a bottom bar on phones that no longer jumps in Chrome.
+- **Smaller fixes:** the completion time in *Completed* is in your time zone (it was shown in UTC), a space typed in the output name of the job editor no longer disappears, waiting Blu-ray jobs show the right source size and bitrate, the bin in *Prepare* also removes single selected jobs of a film, a clean address bar, moving the 100 % preview in the job editor with the mouse, and a bottom bar on phones that no longer jumps in Chrome.
 
 ## [2.16.0] - 2026-12-21
 ### Added
