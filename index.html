@@ -519,7 +519,7 @@ Core UI Architecture:
     .hb-field { background: #090d16; border: 1px solid #334155; border-radius: 0.5rem; padding: 0.375rem 0.65rem; font-size: 0.75rem; color: #f8fafc; outline: none; }
     /* 2.16.0-dev.31: výběr má text vždy na jednom řádku a dlouhý končí „…“ (celý je v bublině / v nabídce). Některé prohlížeče
        text ve výběru zalamují a druhý řádek pak přetékal pod rámeček (editor → Zvuk v užším okně, 19. 12.) */
-    select:not([multiple]):not([size]) { white-space: nowrap; text-overflow: ellipsis; }
+    select:not([multiple]):not([size]) { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
     /* Editor úlohy (2.16.0-dev.7): písmo podle velikosti obrazovky – 12 px v malém okně, ~14 px na Full HD, nejvýš 15,5 px.
        Velikosti z Tailwindu se uvnitř editoru počítají z tohoto základu (em), aby rostlo všechno stejně.
        Dvě třídy (.hb-card.hb-ed), protože Tailwind se načítá až za těmito styly a jeho .text-xs by jinak vyhrál. */

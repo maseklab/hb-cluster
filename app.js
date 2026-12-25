@@ -233,7 +233,7 @@ const PREP_HARD_REVIEW = ['no_preset', 'prefill_failed', 'cuts', 'no_titles'];
 // 2.16.0-dev.17 (N3): rozsah posuvníku RF v okénku lišty výběru a detailu (číslo jde zapsat i mimo něj, 0–51)
 const RF_POP_MIN = 10, RF_POP_MAX = 30;
 // 2.16.0-dev.17 (N1): pole editoru Upravit vybrané (pořadí = pořadí v okně)
-const ME_FIELDS = ['preset', 'quality', 'enc_preset', 'deint', 'denoise', 'sharpen', 'crop', 'maxres'];
+const ME_FIELDS = ['preset', 'quality', 'enc_preset', 'deint', 'denoise', 'deband', 'sharpen', 'crop', 'maxres'];   // stejná pole jako job_editor.MULTI_FIELDS
 const ME_ADDONS = ['lpcm', 'dts', 'forced', 'clean'];
 const SVG_ICONS = {
   'pencil': '<path stroke-linecap="round" stroke-linejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0115.75 21H5.25A2.25 2.25 0 013 18.75V8.25A2.25 2.25 0 015.25 6H10"/>',

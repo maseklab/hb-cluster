@@ -52,7 +52,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0-dev.14"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.17.0-dev.15"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -5289,6 +5289,11 @@ def get_job_duplicate_key(job):
     return key
 
 
+def utc_iso(dt):
+    """Čas z databáze (UTC bez pásma) pro web – s „Z“, jinak ho prohlížeč bere jako místní a ukáže o hodinu či dvě méně."""
+    return dt.isoformat() + "Z" if dt else None
+
+
 def get_completed_duplicate_index(db_session) -> dict:
     """klíč duplicity -> poslední dokončená úloha se stejným klíčem. Přepočítá se jen při změně historie a bez načítání JSONů."""
     try:
@@ -5326,7 +5331,7 @@ def get_completed_duplicate_index(db_session) -> dict:
             continue
         idx[dk] = {
             "id": jid,
-            "completed_at": comp_at.isoformat() if comp_at else None,
+            "completed_at": utc_iso(comp_at),
             "worker": w_name or "",
             "dest": dest_p or "",
         }
@@ -7485,8 +7490,8 @@ def serialize_job(j: models.Job) -> dict:
         "src_size_bytes": src_b,
         "out_size_bytes": out_b,
         "duration_sec": int(j.duration_sec or 0),
-        "completed_at": j.completed_at.isoformat() if j.completed_at else (j.created_at.isoformat() if j.created_at else None),
-        "created_at": j.created_at.isoformat() if j.created_at else None,
+        "completed_at": utc_iso(j.completed_at or j.created_at),
+        "created_at": utc_iso(j.created_at),
         "subs_removed": int(j.subs_removed or 0),
         "subs_status": j.subs_status or "",
         "error_code": j.error_code or "",
