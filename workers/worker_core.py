@@ -968,6 +968,26 @@ ISO_LANG_GROUPS = {
     "ron": {"ron", "rum", "ro", "romanian"},
     "ell": {"ell", "gre", "el", "greek"},
 }
+ISO_LANG_GROUPS["ron"] |= {"mo", "mol"}
+ISO_LANG_GROUPS["zho"] |= {"cmn", "yue"}
+# Ostatní jazyky ISO 639 (2.17.0-dev.17): dvoupísmenný kód / kód HandBrake / starší nebo knihovnický kód (ten píše MKV).
+# Bez nich byla třeba arabština „neznámý jazyk“, dostala po Pre-Muxu jazyk podle pořadí na disku a film měl místo druhých
+# českých titulků arabské – a kontrola po převodu neznámý jazyk přeskočila.
+_ISO_LANG_OTHER = (
+    "aa/aar ab/abk af/afr ak/aka am/amh ar/ara an/arg as/asm av/ava ae/ave ay/aym az/aze ba/bak bm/bam be/bel "
+    "bn/ben bi/bis bo/bod/tib bs/bos br/bre bg/bul ca/cat ch/cha ce/che cu/chu cv/chv kw/cor co/cos cr/cre "
+    "cy/cym/wel dv/div dz/dzo eo/epo et/est eu/eus/baq ee/ewe fo/fao fa/fas/per fj/fij fy/fry ff/ful gd/gla "
+    "ga/gle gl/glg gv/glv gn/grn gu/guj ht/hat ha/hau sh/hbs he/heb hz/her hi/hin ho/hmo hr/hrv hy/hye/arm ig/ibo "
+    "io/ido ii/iii iu/iku ie/ile ia/ina id/ind ik/ipk is/isl/ice jv/jav kl/kal kn/kan ks/kas ka/kat/geo kr/kau "
+    "kk/kaz km/khm ki/kik rw/kin ky/kir kv/kom kg/kon kj/kua ku/kur lo/lao la/lat lv/lav li/lim ln/lin lt/lit "
+    "lb/ltz lu/lub lg/lug mh/mah ml/mal mr/mar mk/mkd/mac mg/mlg mt/mlt mn/mon mi/mri/mao ms/msa/may my/mya/bur "
+    "na/nau nv/nav nr/nbl nd/nde ng/ndo ne/nep ny/nya oc/oci oj/oji or/ori om/orm os/oss pa/pan pi/pli ps/pus "
+    "qu/que rm/roh rn/run sg/sag sa/san si/sin sl/slv se/sme sm/smo sn/sna sd/snd so/som st/sot sq/sqi/alb sc/srd "
+    "sr/srp ss/ssw su/sun sw/swa ty/tah ta/tam tt/tat te/tel tg/tgk tl/tgl th/tha ti/tir to/ton tn/tsn ts/tso "
+    "tk/tuk tr/tur tw/twi ug/uig uk/ukr ur/urd uz/uzb ve/ven vi/vie vo/vol wa/wln wo/wol xh/xho yi/yid yo/yor "
+    "za/zha zu/zul iw/heb in/ind ji/yid jw/jav fil/tgl scr/hrv scc/srp "
+)
+_LANG_BY_CODE = {c: x.split("/")[1] for x in _ISO_LANG_OTHER.split() for c in x.split("/")}
 
 
 def set_worker_lang(lang_code: str) -> str:
@@ -1399,10 +1419,14 @@ def SubprocFlags(low_prio: bool = False) -> int:
 
 
 def _norm_lang_group(lang_code: str, text_hint: str = "") -> str:
-    clean_c = re.sub(r"[^a-z]", "", str(lang_code or "").lower())
+    raw_c = str(lang_code or "").strip().lower()
+    clean_c = re.sub(r"[^a-z]", "", raw_c)
     for canon, grp in ISO_LANG_GROUPS.items():
         if clean_c in grp:
             return canon
+    base_c = re.split(r"[^a-z]", raw_c, maxsplit=1)[0]        # „ar-EG“ = arabština
+    if base_c in _LANG_BY_CODE:
+        return _LANG_BY_CODE[base_c]
     combined = f"{lang_code or ''} {text_hint or ''}".lower()
     for canon, grp in ISO_LANG_GROUPS.items():
         for w in grp:
@@ -2126,6 +2150,41 @@ def ffprobe_streams_json(cmd: list, timeout: int = 15) -> tuple:
 FFPROBE_FAR = ("-probesize", "256M", "-analyzeduration", "90M")
 
 
+def _track_source_pid(tags: dict) -> int:
+    """Číslo stopy na disku (PID), které mkvmerge zapisuje do MKV jako SOURCE_ID („001203“, šestnáctkově); 0 = není."""
+    for k, v in (tags or {}).items():
+        if str(k).upper().split("-")[0] == "SOURCE_ID":
+            try:
+                return int(str(v).strip(), 16) & 0xFFFF
+            except ValueError:
+                return 0
+    return 0
+
+
+def _match_stn_by_pid(tracks: list, stn_list: list) -> bool:
+    """Přiřadí stopám po Pre-Muxu řádek tabulky stop playlistu podle čísla stopy na disku (2.17.0-dev.17). Stopa, kterou
+    playlist neuvádí, je skrytá („hidden“): mkvmerge ji zkopíruje, ale HandBrake ji ve skenu disku nemá a úloha ji chtít
+    nemůže. False = čísla nejsou nebo nesedí a platí pořadí jako dřív."""
+    by_pid = {int(x.get("pid") or 0): i for i, x in enumerate(stn_list or []) if x.get("pid")}
+    if not tracks or not by_pid or not all(t.get("pid") for t in tracks) or not any(t["pid"] in by_pid for t in tracks):
+        return False
+    for t in tracks:
+        i = by_pid.get(t["pid"])
+        t["hidden"] = i is None
+        if i is None:
+            continue
+        t["stn_idx"] = i
+        lg = stn_list[i].get("lang_grp") or "und"
+        if lg != "und":
+            t["lang_grp"], t["raw_lang"] = lg, stn_list[i].get("raw_lang") or lg
+    return True
+
+
+def _stn_order(tracks: list) -> list:
+    """Stopy v pořadí playlistu (tak je čísluje HandBrake), skryté až za nimi – pro pořadí v rámci jazyka."""
+    return sorted(tracks, key=lambda t: (bool(t.get("hidden")), t.get("stn_idx", 0)))
+
+
 def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
     fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
     if not fp_b or not mkv_path or not os.path.isfile(mkv_path) or mkv_path.lower().endswith(".iso"):
@@ -2136,7 +2195,7 @@ def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
     try:
         cmd = [
             fp_b, "-v", "error",
-            "-show_entries", "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_disposition=default,forced:stream_tags=language,title,BPS,BPS-eng",
+            "-show_entries", "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_disposition=default,forced:stream_tags=language,title,BPS,BPS-eng,SOURCE_ID,SOURCE_ID-eng",
             "-of", "json", mkv_path
         ]
         rc, d = ffprobe_streams_json(cmd, 15)
@@ -2173,15 +2232,11 @@ def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
                     "channels": ch,
                     "kbps": kbps,
                     "title": title,
+                    "pid": _track_source_pid(tgs),
                 })
                 a_pos += 1
             elif ct == "subtitle":
                 lang_g = _norm_lang_group(lg, title)
-                if lang_g == "und" and (s_pos - 1) < len(stn_s_list):
-                    stn_item = stn_s_list[s_pos - 1]
-                    if stn_item.get("lang_grp") and stn_item["lang_grp"] != "und":
-                        lang_g = stn_item["lang_grp"]
-                        lg = stn_item.get("raw_lang") or lang_g
                 s_list.append({
                     "hb_track": s_pos,
                     "zero_idx": s_pos - 1,
@@ -2192,20 +2247,28 @@ def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
                     "title": title,
                     "forced": bool(disp.get("forced")) or ("forced" in title.lower()),
                     "default": bool(disp.get("default")),
+                    "pid": _track_source_pid(tgs),
                 })
                 s_pos += 1
 
-        _assign_stn_audio_languages(a_list, stn_a_list)
+        # Podle čísla stopy na disku (PID) přesně, jinak jako dřív podle pořadí (2.17.0-dev.17)
+        if not _match_stn_by_pid(a_list, stn_a_list):
+            _assign_stn_audio_languages(a_list, stn_a_list)
+        if not _match_stn_by_pid(s_list, stn_s_list) and len(s_list) <= len(stn_s_list):
+            for st, stn_item in zip(s_list, stn_s_list):
+                if st["lang_grp"] == "und" and (stn_item.get("lang_grp") or "und") != "und":
+                    st["lang_grp"] = stn_item["lang_grp"]
+                    st["raw_lang"] = stn_item.get("raw_lang") or st["lang_grp"]
 
         # Doplníme pořadí v rámci jazyka/kodeku pro spolehlivé párování při více stejnojazyčných stopách
         a_ord_map = {}
-        for st in a_list:
+        for st in _stn_order(a_list):
             ak = (st["lang_grp"], st["family"])
             st["spec_ord"] = a_ord_map.get(ak, 0)
             a_ord_map[ak] = st["spec_ord"] + 1
 
         s_ord_map = {}
-        for st in s_list:
+        for st in _stn_order(s_list):
             sk = st["lang_grp"]
             st["lang_ord"] = s_ord_map.get(sk, 0)
             s_ord_map[sk] = st["lang_ord"] + 1
@@ -2270,6 +2333,8 @@ def match_premux_audio_stream(
 
         if used_audio_modes and (st["hb_track"], mode_key) in used_audio_modes:
             score -= 120
+        if st.get("hidden"):
+            score -= 200
 
         if score > best_score:
             best_score = score
@@ -2320,6 +2385,8 @@ def match_premux_sub_stream(
 
         if st["hb_track"] in used_tracks:
             score -= 120
+        if st.get("hidden"):
+            score -= 200
 
         if score > best_score:
             best_score = score
@@ -3199,7 +3266,9 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             if fas_lang_ok and first_audio_lang and first_audio_lang != "und":
                 exp_s_langs.add(first_audio_lang)
             act_s_langs = {s["lang_grp"] for s in act_subs if s["lang_grp"] != "und"}
-            if exp_s_langs and act_s_langs and not act_s_langs.issubset(exp_s_langs):
+            # Stopy úlohy bez známého jazyka mohou mít v souboru jazyk, který zná až mkvmerge
+            n_und = sum(1 for s in exp_subs if s["lang_grp"] == "und")
+            if exp_s_langs and act_s_langs and len(act_s_langs - exp_s_langs) > n_und:
                 errors.append(f"Subtitle languages {act_s_langs} != expected {exp_s_langs}")
 
         if errors:
