@@ -1070,18 +1070,9 @@ def extract_x265_version(hb_path):
     ck = ("x265",) + (_get_bin_cache_key(hb_path) or (hb_path,))
     if ck in _bin_probe_cache:
         return _bin_probe_cache[ck]
-    try:
-        with open(hb_path, "rb") as f:
-            rb = f.read()
-        ms = re.search(rb"HEVC encoder version (\d+\.\d+)", rb)
-        if ms:
-            ver = ms.group(1).decode("utf-8", errors="ignore")
-            _bin_probe_cache[ck] = ver
-            return ver
-    except Exception:
-        pass
-    _bin_probe_cache[ck] = "4.1"
-    return "4.1"
+    ver = wc.extract_x265_version(hb_path) or "?"      # z binárky, jinak podle verze HandBrake (2.17.0-dev.3; dřív „4.1“)
+    _bin_probe_cache[ck] = ver
+    return ver
 
 
 def _read_cgroup_cpu_quota_cores():
@@ -2267,6 +2258,7 @@ def process_job_thread(
     pm_stat = ""
     use_relay_mode = False       # výsledek odejde přes Manager
     src_relay = False            # zdroj přišel přes Manager (leží v Temp, nikam dál se nekopíruje)
+    iso_own = ""                 # ISO, které HandBrake neotevře – titul se z něj vybalí do Temp (2.17.0-dev.8)
     shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
 
     def _check_cancel(remote_check: bool) -> bool:
@@ -2336,6 +2328,51 @@ def process_job_thread(
                     pass
                 return
 
+        iso_src_d = os.path.join(j_tmp, "ISO_SRC")
+        last_iso_log = [0.0, -1]
+
+        def _on_iso_prog(prog, spd, copied_b, elap_s, now_t):
+            with jobs_lock:
+                if job_id in active_jobs:
+                    active_jobs[job_id].update(progress=prog, fps_current=0.0, fps_avg=0.0, speed_mbps=round(spd, 2), transferred_bytes=copied_b,
+                                               src_size_bytes=int(copied_b * 100.0 / prog) if prog > 0 else 0, elapsed_sec=elap_s, step_message=wc.T('w_iso_own_step'))
+            if int(prog) >= last_iso_log[1] + 10 and now_t - last_iso_log[0] > 8.0:
+                log(wc.T('w_id_iso_own_prog', job_id, f'{prog:.0f}', f'{spd:.0f}'))
+                last_iso_log[0], last_iso_log[1] = now_t, int(prog)
+
+        def _unpack_iso() -> str:
+            """Titul úlohy z ISO, které HandBrake ani 7-Zip neotevřou, do Temp – dál se převádí jako Blu-ray ve složce."""
+            try:
+                api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/staging", timeout=5)
+            except Exception:
+                pass
+            last_iso_log[0], last_iso_log[1] = 0.0, -1
+            log(wc.T('w_id_iso_own', job_id, os.path.basename(iso_own), wc.expected_bd_playlist(job_node, it)))
+            out_d = wc.iso_unpack_for_job(iso_own, iso_src_d, job_id, wc.expected_bd_playlist(job_node, it), _check_cancel, _on_iso_prog)
+            with jobs_lock:
+                if job_id in active_jobs:
+                    active_jobs[job_id].update(progress=0.0, speed_mbps=0.0, transferred_bytes=0, step_message="")
+            return out_d
+
+        if wc.expected_bd_playlist(job_node, it) and wc.iso_needs_own_reader(orig_s):
+            iso_own = orig_s
+            try:
+                orig_s = _unpack_iso()
+            except OSError as iso_err:
+                if getattr(iso_err, "errno", 0) != errno.ENOSPC:
+                    raise
+                log(wc.T('w_id_iso_own_no_space', job_id, iso_err))
+                try:
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_WORKER_DISK_FULL", "error_detail": str(iso_err)[-250:], "version": CURRENT_VERSION}, timeout=5)
+                except Exception:
+                    pass
+                return
+            if src_relay:                             # stažený obraz už není potřeba, vybalený titul zůstane do konce převodu
+                try:
+                    os.remove(iso_own)
+                except OSError:
+                    pass
+
         src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
             hb_source_view(orig_s, j_tmp), job_node, jt.get("hbcli"), root_item=it, ffprobe_bin=jt.get("ffprobe"), sevenzip_bin=jt.get("7z")
         )
@@ -2366,7 +2403,7 @@ def process_job_thread(
         orig_d = os.path.normpath(os.path.join(out_r, *out_parts, d_base))
         tmp_orig_d = orig_d + ".tmp"
         if not use_relay_mode:
-            o_refuse = wc.output_target_refusal(orig_d, orig_s, get_linux_inputs_dir())
+            o_refuse = wc.output_target_refusal(orig_d, iso_own or orig_s, get_linux_inputs_dir())
             if o_refuse:
                 tmp_orig_d = ""                       # nic v cílové složce nemazat ani nevytvářet
                 raise RuntimeError(o_refuse)
@@ -2377,7 +2414,7 @@ def process_job_thread(
 
         base_orig_s = orig_s
         # Titulky ze souboru přidané v editoru Manageru: cesta na tomto workeru podle složky zdroje (2.16.0-dev.3)
-        srt_missing = wc.remap_external_subtitles(job_node, base_orig_s)
+        srt_missing = wc.remap_external_subtitles(job_node, iso_own or base_orig_s)
         if srt_missing:
             log(wc.T('w_id_srt_missing', job_id, ', '.join(srt_missing)))
         base_src_sz = src_sz
@@ -2423,6 +2460,8 @@ def process_job_thread(
             if _pm_try == 1:
                 _cleanup_premux_retry_artifacts()
                 orig_s = base_orig_s
+                if iso_own and not os.path.isdir(orig_s):
+                    orig_s = base_orig_s = _unpack_iso()      # po Pre-Muxu se smazal, ať v Temp nezabírá místo dvakrát
                 src_sz = base_src_sz
                 phys_sz = base_phys_sz
                 v_in = base_v_in
@@ -2439,7 +2478,7 @@ def process_job_thread(
 
             do_stg = False
             s_low = orig_s.lower()
-            if not src_relay:
+            if not src_relay and not iso_own:
                 if staging_mode == "Všechny formáty":
                     do_stg = True
                 elif staging_mode == "Jen ISO" and s_low.endswith(".iso"):
@@ -2516,6 +2555,8 @@ def process_job_thread(
                             pm_stat = "OK"
                             if pm_p.startswith(j_tmp):
                                 do_stg = False
+                            if iso_own and not src_relay:
+                                shutil.rmtree(iso_src_d, ignore_errors=True)
                             job_node["Title"] = 1
                             if isinstance(job_node.get("Source"), dict):
                                 job_node["Source"]["Title"] = 1
@@ -2695,22 +2736,17 @@ def process_job_thread(
                 eco_mode=is_eco_start, eco_threads=eco_t_start,
                 burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
             )
-            # Dekódování na grafice (2.15.0-dev.13): HandBrake 1.11 na Linuxu neumí Quick Sync dekódování (A) → obezlička B
-            # (HandBrake běží ze složky úlohy s odkazem „0“ na grafiku Intel; ODSTRANIT s opravou HandBrake), jinak / když na
-            # tomto workeru dekódování na grafice dřív selhalo (C) dekóduje procesor, kodér grafiky zůstává
-            hb_ver_job = test_hb_binary(jt.get("hbcli"))[1] if jt.get("hbcli") else ""
-            cmd, hwd = wc.plan_hw_decode(cmd, hb_ver_job, gpu_probe, qsv_dir_fn=lambda: wc.hb_qsv_device_dir(j_tmp))
+            hb_ver_job = test_hb_binary(jt.get("hbcli"))[1] if jt.get("hbcli") else ""        # do technických údajů v MKV
+            # Dekódování na grafice (2.15.0-dev.13): když na tomto workeru dřív selhalo, dekóduje procesor, kodér grafiky zůstává
+            cmd, hwd = wc.plan_hw_decode(cmd, gpu_probe)
             if hwd["skipped"]:
                 log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
-            elif hwd["workaround"]:
-                log(wc.T('w_id_hwdec_workaround', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"]), hb_ver_job))
             log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
 
             for _hd_try in (0, 1):
                 # env: složky s knihovnami ovladače NVIDIA mimo standardní místa (WSL 2 aj.) – jinak je HandBrakeCLI nenačte (2.15.0-dev.11)
-                # cwd: obezlička B – složka s odkazem „0“ na grafiku Intel (jen HandBrake 1.11 + Quick Sync dekódování)
                 hb_p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8', errors='replace',
-                                        env=wc.hb_subprocess_env(), cwd=hwd.get("cwd") or None)
+                                        env=wc.hb_subprocess_env())
                 with jobs_lock:
                     if job_id not in active_jobs or active_jobs[job_id].get("cancelled"):
                         wc.kill_process_tree(hb_p)
@@ -2724,7 +2760,7 @@ def process_job_thread(
                 l_pct = -1
                 hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
                 hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
-                dv_err = None
+                dv_err, hd_known = None, False
                 with jobs_lock:
                     if job_id in active_jobs:
                         active_jobs[job_id]["hb_task"] = {}
@@ -2745,6 +2781,10 @@ def process_job_thread(
                     dv_err = hbo.dv_lost(cmd)
                     if dv_err:
                         wc.kill_process_tree(hb_p)          # bez Dolby Vision nepřevádět (2.16.0-dev.28)
+                        break
+                    if _hd_try == 0 and wc.hw_decode_known_lossy(hwd, hbo, gpu_probe):
+                        hd_known = True                     # tenhle formát grafika čte špatně (2.17.0-dev.9) → rovnou procesorem
+                        wc.kill_process_tree(hb_p)
                         break
                     if hbt.feed(ln):
                         # jiný krok HandBrake (2.15.0-dev.17): Manager ukáže který, do logu jeden řádek
@@ -2817,17 +2857,28 @@ def process_job_thread(
                 if dv_err:
                     raise dv_err
 
-                # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned znovu
-                # s dekódováním na procesoru; worker si to pamatuje (do nového testu grafiky), kodér se neblokuje
-                if (_hd_try == 0 and hb_p.returncode != 0 and is_running and hwd["used"]
-                        and hbo.hw_decode_start_failure()):
-                    log(wc.T('w_id_hwdec_retry_cpu', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
-                    if hbo.errors:
-                        log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
-                    if gpu_probe is not None:
-                        gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                # Zopakovat s dekódováním na procesoru (kodér grafiky zůstává): dekódování se nerozběhlo – počítač si to pamatuje
+                # do nového testu grafiky (C, 2.15.0-dev.13), grafika vynechala snímky, nebo je to o tomto formátu už známo (2.17.0-dev.9)
+                hd_why = wc.hw_decode_retry_reason(hwd, hbo, hb_p.returncode, hd_known) if (_hd_try == 0 and is_running) else ""
+                if hd_why:
+                    hd_ven = wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])
+                    hd_lost = None
+                    if hd_why == "start":
+                        log(wc.T('w_id_hwdec_retry_cpu', job_id, hd_ven))
+                        if hbo.errors:
+                            log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
+                        if gpu_probe is not None:
+                            gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                    elif hd_why == "known":
+                        log(wc.T('w_id_hwdec_known_lossy', job_id, hd_ven, wc.video_format_label(hbo.dec_fmt)))
+                    else:
+                        hd_lost = hbo.frames_lost()
+                        hd_n, hd_m = wc.hw_decode_lost_estimate(hd_lost)
+                        log(wc.T('w_id_hwdec_lost', job_id, hd_ven, hd_n, hd_m, hd_lost["errors"]))
+                        job_devs.append({"k": "hwdec_retry", "info": True, "p": {"n": hd_n, "m": hd_m}})
+                        _set_devs()
                     cmd = wc.hb_cmd_without_hw_decode(cmd)
-                    hwd = dict(hwd, used=False, retried=True, cwd="")
+                    hwd = dict(hwd, used=False, retried=hd_why, lost=hd_lost)
                     try:
                         if os.path.isfile(w_dest):
                             os.remove(w_dest)
@@ -2838,7 +2889,24 @@ def process_job_thread(
                             active_jobs[job_id]["progress"] = 0.0
                     log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
                     continue
-                if (_hd_try == 1 and hb_p.returncode != 0 and is_running and hbo.max_pct <= 0.0
+                if hwd.get("lost") and hb_p.returncode == 0 and is_running:
+                    # s procesorem je hotovo: vynechala snímky grafika, nebo je poškozený zdroj?
+                    hd_ven = wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])
+                    hd_res = wc.hw_decode_lost_result(hwd["lost"], hbo)
+                    job_devs[:] = [d for d in job_devs if d.get("k") != "hwdec_retry"]
+                    if hd_res["who"] == "gpu":
+                        log(wc.T('w_id_hwdec_lost_gpu', job_id, hd_ven, hd_res["n"], hd_res["m"]))
+                        job_devs.append({"k": "hwdec_lost", "info": True, "p": {"n": hd_res["n"], "m": hd_res["m"]}})
+                    elif hd_res["who"] == "source":
+                        log(wc.T('w_id_hwdec_lost_source', job_id, hd_res["n"]))
+                        job_devs.append({"k": "src_errors", "p": {"n": hd_res["n"]}})
+                    else:
+                        log(wc.T('w_id_hwdec_lost_same', job_id))
+                    if hd_res["remember"] and gpu_probe is not None:
+                        gpu_probe.note_hwdec_lossy(hwd["vendor"], hwd["lost"]["fmt"], hd_res["n"], hd_res["m"])
+                        log(wc.T('w_id_hwdec_lost_remember', job_id, wc.video_format_label(hwd["lost"]["fmt"])))
+                    _set_devs()
+                if (hwd.get("retried") == "start" and hb_p.returncode != 0 and is_running and hbo.max_pct <= 0.0
                         and gpu_probe is not None):
                     # ani s procesorem se převod nerozběhl → příčina není v dekódování, paměť zrušit
                     gpu_probe.clear_hwdec_failure(hwd["vendor"])
@@ -2865,6 +2933,8 @@ def process_job_thread(
             if not lpcm_tr:
                 if not src_relay:
                     shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                if iso_own and (_pm_try == 1 or not pm_done):
+                    shutil.rmtree(iso_src_d, ignore_errors=True)
                 wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
                 shared_src_e = None
                 pm_tmp_f = os.path.join(j_tmp, "premux_source.mkv")
@@ -3720,8 +3790,7 @@ if __name__ == "__main__":
     restore_held_jobs_on_startup()
     try:
         gpu_probe = wc.GpuProbe(WORKER_DATA_DIR, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
-                                busy_fn=_gpu_job_running, log_fn=log,
-                                hb_version_fn=lambda p: test_hb_binary(p)[1])   # verze HandBrake → karta (2.15.0-dev.13)
+                                busy_fn=_gpu_job_running, log_fn=log)
         gpu_probe.start()
         gpu_load = wc.GpuLoadMonitor(devices_fn=gpu_probe.devices)
         gpu_load.start()

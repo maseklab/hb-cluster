@@ -22,7 +22,7 @@
 
 **Okno workeru** vypadá jako Manager v prohlížeči a má tři záložky. Příjem úloh, režim výkonu, *Pozastavit převody* a *Ukončit* jsou vždy nahoře, vytížení počítače dole.
 - **Převody** – každá úloha má kartu: film, zdroj, co worker právě dělá, rychlost a zbývající čas. Když je potřeba něco udělat (složky nejsou dostupné, worker čeká na schválení, odpovídá jiný Manager), pruh nahoře řekne co a má u sebe správné tlačítko.
-- **Nastavení** – *Připojení* (adresa Manageru, jméno workeru, složky Inputs a Outputs; ukládá se tlačítkem *Uložit a ověřit*), *Spouštění a okno*, *Výkon a spánek* (režim výkonu i s vybranými jádry, bránění uspání, buzení), *Příprava* (pomoc se skeny a náhledy) a *Program* (test grafiky, složka workeru, odinstalace). Vše kromě připojení se uloží hned.
+- **Nastavení** – *Připojení* (adresa Manageru, jméno workeru, složky Inputs a Outputs; *Složky z Manageru* doplní ty nastavené v Manageru; ukládá se tlačítkem *Uložit a ověřit*), *Spouštění a okno*, *Výkon a spánek* (režim výkonu i s vybranými jádry, bránění uspání, buzení), *Příprava* (pomoc se skeny a náhledy) a *Program* (test grafiky, složka workeru, odinstalace). Vše kromě připojení se uloží hned.
 - **Log** – stejný log jako *Živé logy* v Manageru, s filtrem na převody a chyby.
 
 **Když počítač vypínáte nebo uspáváte a když worker ukončíte**, řekne to worker nejdřív Manageru. Jeho úlohy se hned vrátí na začátek fronty, může je převzít jiný worker a neúspěšný pokus se nepočítá; karta workeru ukáže důvod. Po probuzení počítače worker v převodu pokračuje, pokud si úlohu mezitím nikdo nevzal. Hotový film, který worker ještě nestihl uložit do Outputs, zůstane na jeho disku a uloží se po příštím spuštění. Stejně se chová Linux worker při zastavení kontejneru. Výpadek proudu nebo sítě worker ohlásit nemůže – tam Manager čeká 5 minut jako dřív.
@@ -72,7 +72,6 @@ Linux worker na počítači x86-64 umí převádět na grafice **NVIDIA** (NVENC
       cap_add:                  # volitelné: celkové vytížení grafiky Intel na kartě workeru – viz níže
         - PERFMON
   ```
-  HandBrake 1.11 na Linuxu neumí dekódovat přes Quick Sync (chyba HandBrake, opravená v jeho vývojové verzi: místo cesty k zařízení předá číslo grafiky). Worker ji obchází – HandBrake spouští ze složky úlohy s odkazem na zařízení grafiky Intel – takže dekódování na grafice funguje. Obejití se použije jen s HandBrake 1.11 a starším; když ho použít nejde, dekóduje zdroj procesor a karta workeru ukazuje *dekóduje procesor*.
 - **NVIDIA** – nejdřív na počítač nainstalujte ovladač NVIDIA a [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Ověření: `docker run --rm --gpus all ubuntu nvidia-smi` vypíše grafiku. Pak:
   ```yaml
       deploy:
@@ -90,7 +89,7 @@ Na počítači s grafikou Intel i NVIDIA (třeba notebook) zvolte obě: compose 
 
 Po startu worker vyzkouší kodéry grafiky – viz část *Grafika* na kartě workeru. Znovu je vyzkouší sám, když HandBrakeCLI začne nabízet jiné kodéry, třeba po předání grafiky kontejneru. Když má počítač grafiku, kterou kontejner nemůže použít, ukáže *Jak zapnout* na kartě řádky do compose ke zkopírování; když HandBrakeCLI kodéry grafiky nenabízí, karta ukáže jeho důvod. Bez oprávnění PERFMON ukáže *Jak zapnout* u pruhu vytížení grafiky Intel řádek, který chybí; na Debianu je navíc potřeba jedno nastavení počítače (viz *Celkové vytížení grafiky Intel* níže). Změny v compose platí až po novém vytvoření kontejneru (`docker compose up -d`, v Portaineru nebo Dockge stack znovu nasaďte) – restart nechá staré nastavení.
 
-Když dekódování na grafice selže hned na začátku převodu, worker film převede znovu s dekódováním na procesoru a dál dekóduje procesorem (karta ukazuje *dekóduje procesor*), dokud se nezmění HandBrake nebo ovladač grafiky nebo dokud nekliknete na *Otestovat znovu*. ARM workery převádějí jen na procesoru.
+Když dekódování na grafice selže hned na začátku převodu, worker film převede znovu s dekódováním na procesoru a dál dekóduje procesorem (karta ukazuje *dekóduje procesor*), dokud se nezmění HandBrake nebo ovladač grafiky nebo dokud nekliknete na *Otestovat znovu*. Worker také po každém převodu zkontroluje, jestli grafika nevynechala snímky – některé grafiky to u některých formátů dělají, HandBrake při tom hlásí úspěch a film by se zasekával. Takový film převede znovu s dekódováním na procesoru (úloha má štítek *převedeno znovu*) a tento formát pak na tomhle počítači čte procesorem, třeba *H.265 10-bit: dekóduje procesor*; ostatní formáty čte dál grafika. ARM workery převádějí jen na procesoru.
 
 #### Celkové vytížení grafiky Intel (volitelné)
 

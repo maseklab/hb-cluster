@@ -23,6 +23,7 @@ from ctypes import wintypes
 import functools
 import glob
 import hashlib
+import ipaddress
 import threading
 import subprocess
 import sys
@@ -226,6 +227,7 @@ local_md5_cache = {}
 _pending_audio_titles = {}
 _pending_audio_titles_lock = threading.Lock()
 _pending_sub_forced = {}           # vynucené titulky výstupu HandBrake (mark_forced_subtitles), stejný zámek jako názvy zvuku
+_pending_audio_flags = {}          # příznaky zvukových stop ze zdroje podle pořadí ve výstupu (sync_mkv_audio_titles), stejný zámek
 _x265_ver_cache = {}
 
 
@@ -235,6 +237,7 @@ def clear_pending_audio_titles(working_dest: str):
     with _pending_audio_titles_lock:
         _pending_audio_titles.pop(os.path.abspath(working_dest), None)
         _pending_sub_forced.pop(os.path.abspath(working_dest), None)
+        _pending_audio_flags.pop(os.path.abspath(working_dest), None)
 
 
 def rekey_pending_audio_titles(old_dest: str, new_dest: str):
@@ -244,10 +247,31 @@ def rekey_pending_audio_titles(old_dest: str, new_dest: str):
         val = _pending_audio_titles.pop(os.path.abspath(old_dest), None)
         if val is not None:
             _pending_audio_titles[os.path.abspath(new_dest)] = val
+        fl = _pending_audio_flags.pop(os.path.abspath(old_dest), None)
+        if fl is not None:
+            _pending_audio_flags[os.path.abspath(new_dest)] = fl
+
+
+# x265 ve vydaných HandBrake (ověřeno převodem: „x265 [info]: HEVC encoder version …“). V binárce je verze x265 jen jako
+# samostatný řetězec, ve zkomprimovaném HandBrakeCLI pro Linux (staticx) vůbec – podle textu ji nejde najít (do
+# 2.17.0-dev.2 ukazoval worker vždy „4.1“, HandBrake 1.12.0 má x265 4.4).
+X265_BY_HB = {"1.12": "4.4", "1.11": "4.1", "1.10": "4.1", "1.9": "4.1", "1.8": "4.0"}
+
+
+def x265_for_hb(hb_ver: str) -> str:
+    """Verze x265 podle verze HandBrake („1.12.0“ → „4.4“); novější HandBrake, který tabulka nezná → „?“, neznámá → ""."""
+    m = re.match(r"^(\d+)\.(\d+)", str(hb_ver or ""))
+    if not m:
+        return ""
+    mm = f"{int(m.group(1))}.{int(m.group(2))}"
+    if mm in X265_BY_HB:
+        return X265_BY_HB[mm]
+    return "?" if (int(m.group(1)), int(m.group(2))) > (1, 12) else ""
 
 
 def extract_x265_version(hb_bin: str) -> str:
-    """Zjistí verzi vestavěného x265 přímo z binárky HandBrakeCLI (s keší podle velikosti a času změny)."""
+    """Verze vestavěného x265 v HandBrakeCLI (s keší podle velikosti a času změny): z textu binárky, jinak podle verze
+    HandBrake (2.17.0-dev.3)."""
     if not hb_bin or not os.path.isfile(hb_bin):
         return ""
     try:
@@ -259,6 +283,9 @@ def extract_x265_version(hb_bin: str) -> str:
             raw = f.read()
         m = re.search(rb"HEVC encoder version (\d+\.\d+(?:\+\d+)?)", raw)
         ver = m.group(1).decode("ascii", errors="ignore").split("+")[0] if m else ""
+        del raw
+        if not ver:
+            ver = x265_for_hb(hb_cli_version(hb_bin))
         if len(_x265_ver_cache) > 16:
             _x265_ver_cache.clear()
         _x265_ver_cache[ck] = ver
@@ -941,6 +968,26 @@ ISO_LANG_GROUPS = {
     "ron": {"ron", "rum", "ro", "romanian"},
     "ell": {"ell", "gre", "el", "greek"},
 }
+ISO_LANG_GROUPS["ron"] |= {"mo", "mol"}
+ISO_LANG_GROUPS["zho"] |= {"cmn", "yue"}
+# Ostatní jazyky ISO 639 (2.17.0-dev.17): dvoupísmenný kód / kód HandBrake / starší nebo knihovnický kód (ten píše MKV).
+# Bez nich byla třeba arabština „neznámý jazyk“, dostala po Pre-Muxu jazyk podle pořadí na disku a film měl místo druhých
+# českých titulků arabské – a kontrola po převodu neznámý jazyk přeskočila.
+_ISO_LANG_OTHER = (
+    "aa/aar ab/abk af/afr ak/aka am/amh ar/ara an/arg as/asm av/ava ae/ave ay/aym az/aze ba/bak bm/bam be/bel "
+    "bn/ben bi/bis bo/bod/tib bs/bos br/bre bg/bul ca/cat ch/cha ce/che cu/chu cv/chv kw/cor co/cos cr/cre "
+    "cy/cym/wel dv/div dz/dzo eo/epo et/est eu/eus/baq ee/ewe fo/fao fa/fas/per fj/fij fy/fry ff/ful gd/gla "
+    "ga/gle gl/glg gv/glv gn/grn gu/guj ht/hat ha/hau sh/hbs he/heb hz/her hi/hin ho/hmo hr/hrv hy/hye/arm ig/ibo "
+    "io/ido ii/iii iu/iku ie/ile ia/ina id/ind ik/ipk is/isl/ice jv/jav kl/kal kn/kan ks/kas ka/kat/geo kr/kau "
+    "kk/kaz km/khm ki/kik rw/kin ky/kir kv/kom kg/kon kj/kua ku/kur lo/lao la/lat lv/lav li/lim ln/lin lt/lit "
+    "lb/ltz lu/lub lg/lug mh/mah ml/mal mr/mar mk/mkd/mac mg/mlg mt/mlt mn/mon mi/mri/mao ms/msa/may my/mya/bur "
+    "na/nau nv/nav nr/nbl nd/nde ng/ndo ne/nep ny/nya oc/oci oj/oji or/ori om/orm os/oss pa/pan pi/pli ps/pus "
+    "qu/que rm/roh rn/run sg/sag sa/san si/sin sl/slv se/sme sm/smo sn/sna sd/snd so/som st/sot sq/sqi/alb sc/srd "
+    "sr/srp ss/ssw su/sun sw/swa ty/tah ta/tam tt/tat te/tel tg/tgk tl/tgl th/tha ti/tir to/ton tn/tsn ts/tso "
+    "tk/tuk tr/tur tw/twi ug/uig uk/ukr ur/urd uz/uzb ve/ven vi/vie vo/vol wa/wln wo/wol xh/xho yi/yid yo/yor "
+    "za/zha zu/zul iw/heb in/ind ji/yid jw/jav fil/tgl scr/hrv scc/srp "
+)
+_LANG_BY_CODE = {c: x.split("/")[1] for x in _ISO_LANG_OTHER.split() for c in x.split("/")}
 
 
 def set_worker_lang(lang_code: str) -> str:
@@ -1372,10 +1419,14 @@ def SubprocFlags(low_prio: bool = False) -> int:
 
 
 def _norm_lang_group(lang_code: str, text_hint: str = "") -> str:
-    clean_c = re.sub(r"[^a-z]", "", str(lang_code or "").lower())
+    raw_c = str(lang_code or "").strip().lower()
+    clean_c = re.sub(r"[^a-z]", "", raw_c)
     for canon, grp in ISO_LANG_GROUPS.items():
         if clean_c in grp:
             return canon
+    base_c = re.split(r"[^a-z]", raw_c, maxsplit=1)[0]        # „ar-EG“ = arabština
+    if base_c in _LANG_BY_CODE:
+        return _LANG_BY_CODE[base_c]
     combined = f"{lang_code or ''} {text_hint or ''}".lower()
     for canon, grp in ISO_LANG_GROUPS.items():
         for w in grp:
@@ -1894,7 +1945,7 @@ def is_job_partial_range(job_node: dict, root_item: dict = None):
     return False, False
 
 
-def _extract_job_audio_spec(t: dict, idx: int, is_libhb_a: bool, t_alist: list) -> dict:
+def _extract_job_audio_spec(t: dict, idx: int, is_libhb_a: bool, t_alist: list, libhb_ver: str = "1.11") -> dict:
     sc = t.get("ScannedTrack") or t.get("SourceTrack") or {}
     tr = t.get("Track")
     if tr is not None and is_libhb_a and "ScannedTrack" not in t and "SourceTrack" not in t:
@@ -1916,10 +1967,10 @@ def _extract_job_audio_spec(t: dict, idx: int, is_libhb_a: bool, t_alist: list) 
     out_fam = _passthru_target_family(es_low, src_fam) if is_p else _norm_codec_family(es_low, "")
 
     mx = t.get("MixDown") or t.get("Mixdown")
-    mx_s = mx.get("ShortName", "auto") if isinstance(mx, dict) else str(mx or "auto").lower()
-    ch = 6 if ("5.1" in desc or (not is_p and ("5point1" in mx_s or mx == 7))) else (
-        8 if ("7.1" in desc or (not is_p and ("7point1" in mx_s or mx in (9, 10)))) else (
-            2 if ("2.0" in desc or "stereo" in desc.lower() or (not is_p and ("stereo" in mx_s or mx == 4))) else (
+    mx_n = hb_mixdown_name(mx, libhb_ver if is_libhb_a else "1.11")
+    ch = 6 if ("5.1" in desc or (not is_p and mx_n == "5point1")) else (
+        8 if ("7.1" in desc or (not is_p and mx_n in ("7point1", "7point1_sdds"))) else (
+            2 if ("2.0" in desc or "stereo" in desc.lower() or (not is_p and mx_n == "stereo")) else (
                 5 if "5.0" in desc else 0
             )
         )
@@ -1954,10 +2005,11 @@ def find_redundant_dts_core_indices(job_node: dict, root_item: dict = None) -> s
     if is_libhb_a:
         raw_a = (job_node.get("Audio") or {}).get("AudioList") if isinstance(job_node.get("Audio"), dict) else []
 
+    lv = libhb_json_version(job_node, r_it) if is_libhb_a else "1.11"
     specs = []
     for idx, t in enumerate(raw_a or []):
         if isinstance(t, dict):
-            sp = _extract_job_audio_spec(t, idx, is_libhb_a, t_alist)
+            sp = _extract_job_audio_spec(t, idx, is_libhb_a, t_alist, lv)
             sp["idx"] = idx
             specs.append(sp)
 
@@ -2018,7 +2070,7 @@ def job_needs_premux_audio_postproc(job_node: dict, root_item: dict = None, lpcm
     for idx, t in enumerate(raw_a or []):
         if not isinstance(t, dict) or idx in redundant_dts:
             continue
-        sp = _extract_job_audio_spec(t, idx, is_libhb_a, t_alist)
+        sp = _extract_job_audio_spec(t, idx, is_libhb_a, t_alist, libhb_json_version(job_node, r_it) if is_libhb_a else "1.11")
         if not sp["is_passthru"]:
             continue
         # LPCM 1:1 u úlohy od půlky filmu dělá od 2.16.0-dev.14 HandBrake (PCM 24 bit, lpcm_tracks_to_hb_pcm24) –
@@ -2070,6 +2122,69 @@ def _assign_stn_audio_languages(a_list: list, stn_a_list: list):
             si += 1
 
 
+def ffprobe_streams_json(cmd: list, timeout: int = 15) -> tuple:
+    """Spustí ffprobe (cmd s výstupem JSON, soubor poslední) → (kód, data). ffprobe sám čte jen začátek souboru (asi 5 MB nebo
+    5 s); začíná-li stopa DTS později, vrátí jen „dts“ bez druhu a z DTS-HD MA by se stalo obyčejné DTS (2.17.0-dev.14:
+    The Little Things – zvuk až za 6,5 MB dat 4K obrazu → po Pre-Muxu „copy:dts“, HandBrake stopu vynechal a film se
+    převáděl znovu z disku; V.H.S. 2 – prvních 8 s bez zvuku → planý štítek „Liší se od plánu“). U takové stopy
+    (DTS bez druhu, zvuk bez počtu kanálů) se soubor přečte ještě jednou a dál."""
+    kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=SubprocFlags())
+    res = subprocess.run(cmd, timeout=timeout, **kw)
+    d = json.loads(res.stdout or "{}") if res.returncode == 0 else {}
+
+    def vague(x):
+        return any(s.get("codec_name") and (s.get("codec_type") or "audio") == "audio"
+                   and ((s.get("codec_name") == "dts" and str(s.get("profile") or "unknown").lower() == "unknown") or not int(s.get("channels") or 0))
+                   for s in x.get("streams") or [])
+    if vague(d):
+        try:
+            r2 = subprocess.run([cmd[0], *FFPROBE_FAR, *cmd[1:]], timeout=timeout + 45, **kw)
+            d2 = json.loads(r2.stdout or "{}") if r2.returncode == 0 else {}
+            if len(d2.get("streams") or []) >= len(d.get("streams") or []):
+                d = d2
+        except Exception:
+            pass                             # druhé čtení se nepovedlo – platí první
+    return res.returncode, d
+
+
+FFPROBE_FAR = ("-probesize", "256M", "-analyzeduration", "90M")
+
+
+def _track_source_pid(tags: dict) -> int:
+    """Číslo stopy na disku (PID), které mkvmerge zapisuje do MKV jako SOURCE_ID („001203“, šestnáctkově); 0 = není."""
+    for k, v in (tags or {}).items():
+        if str(k).upper().split("-")[0] == "SOURCE_ID":
+            try:
+                return int(str(v).strip(), 16) & 0xFFFF
+            except ValueError:
+                return 0
+    return 0
+
+
+def _match_stn_by_pid(tracks: list, stn_list: list) -> bool:
+    """Přiřadí stopám po Pre-Muxu řádek tabulky stop playlistu podle čísla stopy na disku (2.17.0-dev.17). Stopa, kterou
+    playlist neuvádí, je skrytá („hidden“): mkvmerge ji zkopíruje, ale HandBrake ji ve skenu disku nemá a úloha ji chtít
+    nemůže. False = čísla nejsou nebo nesedí a platí pořadí jako dřív."""
+    by_pid = {int(x.get("pid") or 0): i for i, x in enumerate(stn_list or []) if x.get("pid")}
+    if not tracks or not by_pid or not all(t.get("pid") for t in tracks) or not any(t["pid"] in by_pid for t in tracks):
+        return False
+    for t in tracks:
+        i = by_pid.get(t["pid"])
+        t["hidden"] = i is None
+        if i is None:
+            continue
+        t["stn_idx"] = i
+        lg = stn_list[i].get("lang_grp") or "und"
+        if lg != "und":
+            t["lang_grp"], t["raw_lang"] = lg, stn_list[i].get("raw_lang") or lg
+    return True
+
+
+def _stn_order(tracks: list) -> list:
+    """Stopy v pořadí playlistu (tak je čísluje HandBrake), skryté až za nimi – pro pořadí v rámci jazyka."""
+    return sorted(tracks, key=lambda t: (bool(t.get("hidden")), t.get("stn_idx", 0)))
+
+
 def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
     fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
     if not fp_b or not mkv_path or not os.path.isfile(mkv_path) or mkv_path.lower().endswith(".iso"):
@@ -2080,13 +2195,13 @@ def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
     try:
         cmd = [
             fp_b, "-v", "error",
-            "-show_entries", "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_disposition=default,forced:stream_tags=language,title,BPS,BPS-eng",
+            "-show_entries", "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_disposition=default,forced:stream_tags=language,title,BPS,BPS-eng,SOURCE_ID,SOURCE_ID-eng",
             "-of", "json", mkv_path
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=SubprocFlags())
-        if res.returncode != 0:
+        rc, d = ffprobe_streams_json(cmd, 15)
+        if rc != 0:
             return [], []
-        streams = (json.loads(res.stdout or "{}")).get("streams") or []
+        streams = d.get("streams") or []
         a_list, s_list = [], []
         a_pos, s_pos = 1, 1
         for st in streams:
@@ -2117,15 +2232,11 @@ def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
                     "channels": ch,
                     "kbps": kbps,
                     "title": title,
+                    "pid": _track_source_pid(tgs),
                 })
                 a_pos += 1
             elif ct == "subtitle":
                 lang_g = _norm_lang_group(lg, title)
-                if lang_g == "und" and (s_pos - 1) < len(stn_s_list):
-                    stn_item = stn_s_list[s_pos - 1]
-                    if stn_item.get("lang_grp") and stn_item["lang_grp"] != "und":
-                        lang_g = stn_item["lang_grp"]
-                        lg = stn_item.get("raw_lang") or lang_g
                 s_list.append({
                     "hb_track": s_pos,
                     "zero_idx": s_pos - 1,
@@ -2136,20 +2247,28 @@ def probe_premux_streams_info(mkv_path: str, ffprobe_bin: str = None):
                     "title": title,
                     "forced": bool(disp.get("forced")) or ("forced" in title.lower()),
                     "default": bool(disp.get("default")),
+                    "pid": _track_source_pid(tgs),
                 })
                 s_pos += 1
 
-        _assign_stn_audio_languages(a_list, stn_a_list)
+        # Podle čísla stopy na disku (PID) přesně, jinak jako dřív podle pořadí (2.17.0-dev.17)
+        if not _match_stn_by_pid(a_list, stn_a_list):
+            _assign_stn_audio_languages(a_list, stn_a_list)
+        if not _match_stn_by_pid(s_list, stn_s_list) and len(s_list) <= len(stn_s_list):
+            for st, stn_item in zip(s_list, stn_s_list):
+                if st["lang_grp"] == "und" and (stn_item.get("lang_grp") or "und") != "und":
+                    st["lang_grp"] = stn_item["lang_grp"]
+                    st["raw_lang"] = stn_item.get("raw_lang") or st["lang_grp"]
 
         # Doplníme pořadí v rámci jazyka/kodeku pro spolehlivé párování při více stejnojazyčných stopách
         a_ord_map = {}
-        for st in a_list:
+        for st in _stn_order(a_list):
             ak = (st["lang_grp"], st["family"])
             st["spec_ord"] = a_ord_map.get(ak, 0)
             a_ord_map[ak] = st["spec_ord"] + 1
 
         s_ord_map = {}
-        for st in s_list:
+        for st in _stn_order(s_list):
             sk = st["lang_grp"]
             st["lang_ord"] = s_ord_map.get(sk, 0)
             s_ord_map[sk] = st["lang_ord"] + 1
@@ -2214,6 +2333,8 @@ def match_premux_audio_stream(
 
         if used_audio_modes and (st["hb_track"], mode_key) in used_audio_modes:
             score -= 120
+        if st.get("hidden"):
+            score -= 200
 
         if score > best_score:
             best_score = score
@@ -2264,6 +2385,8 @@ def match_premux_sub_stream(
 
         if st["hb_track"] in used_tracks:
             score -= 120
+        if st.get("hidden"):
+            score -= 200
 
         if score > best_score:
             best_score = score
@@ -2290,21 +2413,54 @@ def output_is_mkv(path: str) -> bool:
     return output_media_ext(path) == ".mkv"
 
 
-# Kanály převáděné zvukové stopy přesně podle HandBrake 1.11 (2.15.0-dev.18). libhb/work.c: zadaný mixdown upraví na
-# hb_mixdown_get_best(enkodér, rozložení zdroje, mixdown) = nejvyšší, který enkodér umí a jde ze zdroje vyrobit (nejvýš
-# zadaný); automatický (žádný) nahradí hb_mixdown_get_default = totéž se stropem podle enkodéru. Tabulky z libhb/common.c.
-HB_MIXDOWN_IDS = {"mono": 1, "left_only": 2, "right_only": 3, "stereo": 4, "dpl1": 5, "dpl2": 6, "5point1": 7, "6ch": 7,
-                  "6point1": 8, "7point1": 9, "5_2_lfe": 10}
-HB_MIXDOWN_ID_CHANNELS = {1: 1, 2: 1, 3: 1, 4: 2, 5: 2, 6: 2, 7: 6, 8: 7, 9: 8, 10: 8}
+# Kanály převáděné zvukové stopy přesně podle HandBrake (2.15.0-dev.18; HandBrake 1.12 od 2.17.0-dev.1). libhb/work.c:
+# zadaný mixdown upraví na hb_mixdown_get_best(enkodér, rozložení zdroje, mixdown) = nejvyšší, který enkodér umí a jde
+# ze zdroje vyrobit (nejvýš zadaný); automatický (žádný) nahradí hb_mixdown_get_default = totéž se stropem podle
+# enkodéru. Tabulky z libhb/common.c obou verzí. HandBrake 1.12 přidal mixdowny 3.0, 4.0 a quad a přečísloval je
+# (5.1 je 10 místo 7) – v libhb JSON jsou čísla, proto pořadí podle verze. „7.1 (5F/2R/LFE)“ se v 1.12 jmenuje
+# „7.1 (SDDS)“ (7point1_sdds); starý název 5_2_lfe přijme HandBrakeCLI obou verzí, proto ho překladač posílá vždy.
+HB_112 = (1, 12)
+HB_MIX_ORDER = {
+    "1.11": ("mono", "left_only", "right_only", "stereo", "dpl1", "dpl2", "5point1", "6point1", "7point1", "7point1_sdds"),
+    "1.12": ("mono", "left_only", "right_only", "stereo", "dpl1", "dpl2", "3point0", "4point0", "quad", "5point1",
+             "6point1", "7point1", "7point1_sdds"),
+}
+HB_MIX_CHANNELS = {"mono": 1, "left_only": 1, "right_only": 1, "stereo": 2, "dpl1": 2, "dpl2": 2, "3point0": 3,
+                   "4point0": 4, "quad": 4, "5point1": 6, "6point1": 7, "7point1": 8, "7point1_sdds": 8}
+HB_MIX_ALIASES = {"6ch": "5point1", "5_2_lfe": "7point1_sdds"}
+HB_MIX_NEW_112 = ("3point0", "4point0", "quad")            # mixdowny, které HandBrake do 1.11 vůbec nezná
+HB_MIX_CLI_NAME = {"7point1_sdds": "5_2_lfe"}               # tak je přijme HandBrakeCLI 1.11 i 1.12
+_HB_DPL2_AND_BELOW = ("mono", "left_only", "right_only", "stereo", "dpl1", "dpl2")
 # hb_mixdown_has_codec_support: mixdowny nad Dolby Pro Logic II, které enkodér umí (do Dolby Pro Logic II umí všechny)
 HB_ENC_MIXDOWNS_ABOVE_DPL2 = {
-    "av_aac": (7,), "ac3": (7,), "eac3": (7,), "truehd": (7,), "mp3": (),
-    "ca_aac": (7, 8, 9, 10), "ca_haac": (7, 9, 10), "fdk_aac": (7, 9), "fdk_haac": (7, 9),
-    "alac16": (7, 8, 10), "alac24": (7, 8, 10), "flac16": (7, 8, 9, 10), "flac24": (7, 8, 9, 10),
-    "pcm16": (7, 8, 9, 10), "pcm24": (7, 8, 9, 10), "opus": (7, 8, 9), "vorbis": (7, 8, 9)}
+    "1.11": {
+        "av_aac": ("5point1",), "ac3": ("5point1",), "eac3": ("5point1",), "truehd": ("5point1",), "mp3": (),
+        "ca_aac": ("5point1", "6point1", "7point1", "7point1_sdds"), "ca_haac": ("5point1", "7point1", "7point1_sdds"),
+        "fdk_aac": ("5point1", "7point1"), "fdk_haac": ("5point1", "7point1"),
+        "alac16": ("5point1", "6point1", "7point1_sdds"), "alac24": ("5point1", "6point1", "7point1_sdds"),
+        "flac16": ("5point1", "6point1", "7point1", "7point1_sdds"), "flac24": ("5point1", "6point1", "7point1", "7point1_sdds"),
+        "pcm16": ("5point1", "6point1", "7point1", "7point1_sdds"), "pcm24": ("5point1", "6point1", "7point1", "7point1_sdds"),
+        "opus": ("5point1", "6point1", "7point1"), "vorbis": ("5point1", "6point1", "7point1")},
+    "1.12": {
+        "ac3": ("3point0", "4point0", "quad", "5point1"), "eac3": ("3point0", "4point0", "quad", "5point1"),
+        "ca_aac": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "ca_haac": ("quad", "5point1", "7point1", "7point1_sdds"),
+        "fdk_aac": ("3point0", "4point0", "5point1", "6point1", "7point1"),
+        "fdk_haac": ("3point0", "4point0", "5point1", "6point1", "7point1"),
+        "av_aac": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1"),
+        "alac16": ("3point0", "4point0", "5point1", "6point1", "7point1_sdds"),
+        "alac24": ("3point0", "4point0", "5point1", "6point1", "7point1_sdds"),
+        "flac16": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "flac24": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "pcm16": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "pcm24": ("3point0", "4point0", "quad", "5point1", "6point1", "7point1", "7point1_sdds"),
+        "truehd": ("3point0", "4point0", "5point1"), "mp3": (),
+        "opus": ("3point0", "quad", "5point1", "6point1", "7point1"),
+        "vorbis": ("3point0", "quad", "5point1", "6point1", "7point1")},
+}
 HB_ENC_ALIASES = {"ffaac": "av_aac", "ffac3": "ac3", "lame": "mp3", "libvorbis": "vorbis", "ffflac": "flac16", "ffflac24": "flac24"}
 # hb_mixdown_get_default: strop automatického mixdownu – (E-)AC-3 a TrueHD 5.1, MP3 a Vorbis Dolby Pro Logic II, ostatní 7.1
-HB_ENC_DEFAULT_MIXDOWN = {"ac3": 7, "eac3": 7, "truehd": 7, "mp3": 6, "vorbis": 6}
+HB_ENC_DEFAULT_MIXDOWN = {"ac3": "5point1", "eac3": "5point1", "truehd": "5point1", "mp3": "dpl2", "vorbis": "dpl2"}
 # Rozložení zdroje jako maska kanálů FFmpeg (FL 1, FR 2, FC 4, LFE 8, BL 0x10, BR 0x20, FLC 0x40, FRC 0x80, BC 0x100,
 # SL 0x200, SR 0x400): název z prohlídky HandBrake („ChannelLayout“ ve frontě GUI i v libhb JSON), jinak „5.1 ch“ z popisu.
 HB_LAYOUT_MASKS = {
@@ -2314,26 +2470,45 @@ HB_LAYOUT_MASKS = {
     "7.1(wide)": 0xFF, "7.1(wide-side)": 0x6CF, "octagonal": 0x737, "downmix": 0x60000000}
 HB_DESC_LAYOUTS = {"1.0": "mono", "2.0": "stereo", "2.1": "2.1", "3.0": "3.0", "3.1": "3.1", "4.0": "4.0", "4.1": "4.1",
                    "5.0": "5.0", "5.1": "5.1", "6.0": "6.0", "6.1": "6.1", "7.0": "7.0", "7.1": "7.1"}
+# Rozložení s jiným pořadím kanálů hlásí HandBrake jako „7 channels (FL+FR+FC+LFE+SL+SR+BC)“ (2.17.0-dev.1) – maska z názvů
+HB_CHANNEL_BITS = {"FL": 0x1, "FR": 0x2, "FC": 0x4, "LFE": 0x8, "BL": 0x10, "BR": 0x20, "FLC": 0x40, "FRC": 0x80, "BC": 0x100,
+                   "SL": 0x200, "SR": 0x400}
+# Spuštěná verze HandBrakeCLI (2.17.0-dev.1): nastaví ji překladač podle binárky úlohy (i do root_item jako
+# „_hbc_hb“), kontrola výsledku pak počítá kanály podle stejné verze. Neznámá = pravidla HandBrake 1.11.
+_HB_RUN_VER = {"v": ""}
 
 
-def hb_mixdown_id(mx) -> int:
-    """Číslo mixdownu HandBrake (1 mono … 4 stereo … 7 5.1, 8 6.1, 9 7.1, 10 7.1 5F/2R/LFE) z fronty GUI ({"ShortName"},
-    text) i z libhb JSON (číslo); 0 = automatický / žádný / neznámý."""
+def hb_rules_ver(hb_version=None) -> str:
+    """„1.12“ pro HandBrake 1.12 a novější, jinak „1.11“ (i neznámá verze – sada nástrojů do 2.16)."""
+    vt = hb_version_tuple(hb_version if hb_version is not None else _HB_RUN_VER["v"])
+    return "1.12" if (vt is not None and vt[:2] >= HB_112) else "1.11"
+
+
+def hb_mixdown_name(mx, libhb_ver: str = "1.11") -> str:
+    """Kanonický název mixdownu (mono … 5point1 … 7point1_sdds) z fronty GUI ({"ShortName"}, text) i z libhb JSON
+    (číslo – podle verze, která JSON vytvořila); "" = automatický / žádný / neznámý."""
     if isinstance(mx, dict):
         mx = mx.get("ShortName") or mx.get("Id") or mx.get("Name")
-    if isinstance(mx, bool):
-        return 0
-    if isinstance(mx, int):
-        return mx if mx in HB_MIXDOWN_ID_CHANNELS else 0
-    s = str(mx or "").strip().lower()
-    if s.isdigit():
-        return int(s) if int(s) in HB_MIXDOWN_ID_CHANNELS else 0
-    return HB_MIXDOWN_IDS.get(s, 0)
+    if isinstance(mx, bool) or mx is None:
+        return ""
+    s = str(mx).strip().lower()
+    if re.fullmatch(r"-?\d+", s):
+        order = HB_MIX_ORDER.get(libhb_ver) or HB_MIX_ORDER["1.11"]
+        n = int(s)
+        return order[n - 1] if 1 <= n <= len(order) else ""
+    s = HB_MIX_ALIASES.get(s, s)
+    return s if s in HB_MIX_CHANNELS else ""
 
 
-def hb_mixdown_channels(mx) -> int:
+def hb_mixdown_channels(mx, libhb_ver: str = "1.11") -> int:
     """Počet kanálů zadaného mixdownu HandBrake; 0 = automatický / žádný / neznámý."""
-    return HB_MIXDOWN_ID_CHANNELS.get(hb_mixdown_id(mx), 0)
+    return HB_MIX_CHANNELS.get(hb_mixdown_name(mx, libhb_ver), 0)
+
+
+def hb_mixdown_cli(mx, libhb_ver: str = "1.11") -> str:
+    """Mixdown pro HandBrakeCLI (--mixdown); "" = automatický / neznámý."""
+    n = hb_mixdown_name(mx, libhb_ver)
+    return HB_MIX_CLI_NAME.get(n, n)
 
 
 def hb_source_layout_mask(scanned: dict, desc: str = "") -> int:
@@ -2345,49 +2520,458 @@ def hb_source_layout_mask(scanned: dict, desc: str = "") -> int:
             return v
         if isinstance(v, str) and v.strip().lower() in HB_LAYOUT_MASKS:
             return HB_LAYOUT_MASKS[v.strip().lower()]
+        mc_ = re.search(r"\(([A-Z]+(?:\+[A-Z]+)+)\)", v) if isinstance(v, str) else None
+        if mc_ and all(x in HB_CHANNEL_BITS for x in mc_.group(1).split("+")):
+            mask = 0
+            for x in mc_.group(1).split("+"):
+                mask |= HB_CHANNEL_BITS[x]
+            return mask
     m = re.search(r"\b(\d\.\d) ch\b", str(desc or ""))
     return HB_LAYOUT_MASKS.get(HB_DESC_LAYOUTS.get(m.group(1), ""), 0) if m else 0
 
 
-def _hb_mixdown_from_layout_ok(mix: int, lay: int) -> bool:
+def _hb_mixdown_from_layout_ok(mix: str, lay: int) -> bool:
     """hb_mixdown_has_remix_support: jde mixdown ze zdroje s tímto rozložením vyrobit? (neznámé rozložení = ano)"""
     if not lay:
         return True
     has = lambda m: (lay & m) == m
-    if mix == 10:
+    if mix == "7point1_sdds":
         return has(0x40) and has(0x80) and has(0x3)
-    if mix == 9:
+    if mix == "7point1":
         return has(0x637)
-    if mix == 8:
+    if mix == "6point1":
         return has(0x637) or has(0x707) or has(0x137)
-    if mix == 7:
+    if mix == "5point1":
         return has(0x103) or has(0x603) or has(0x33) or has(0x7)
-    if mix in (5, 6):
-        return has(0x103) or has(0x603) or has(0x33) or (mix == 5 and lay == 0x60000000)
-    if mix == 4:
+    if mix == "4point0":
+        return has(0x107)
+    if mix == "quad":
+        return has(0x603) or has(0x33)
+    if mix == "3point0":
+        return has(0x7)
+    if mix in ("dpl1", "dpl2"):
+        return has(0x103) or has(0x603) or has(0x33) or (mix == "dpl1" and lay == 0x60000000)
+    if mix == "stereo":
         return bin(lay).count("1") > 1
-    if mix in (2, 3):
+    if mix in ("left_only", "right_only"):
         return lay == 0x3
-    return mix == 1
+    return mix == "mono"
 
 
-def hb_encoded_audio_channels(encoder, mixdown, scanned: dict = None, desc: str = "") -> int:
-    """Kanály převáděné stopy, jak je HandBrake 1.11 skutečně vyrobí; 0 = nelze určit (automatický mixdown u neznámého
-    enkodéru nebo zdroje)."""
+def hb_encoded_audio_channels(encoder, mixdown, scanned: dict = None, desc: str = "", hb_version=None,
+                              libhb_ver: str = "1.11") -> int:
+    """Kanály převáděné stopy, jak je HandBrake skutečně vyrobí (pravidla verze hb_version – jinak spuštěné, viz
+    _HB_RUN_VER); 0 = nelze určit (automatický mixdown u neznámého enkodéru nebo zdroje). libhb_ver = číslování
+    mixdownu, když je v úloze číslo (libhb JSON)."""
+    rv = hb_rules_ver(hb_version)
+    order = HB_MIX_ORDER[rv]
     enc = str((encoder.get("ShortName") if isinstance(encoder, dict) else encoder) or "").strip().lower()
     enc = HB_ENC_ALIASES.get(enc, enc)
-    above = HB_ENC_MIXDOWNS_ABOVE_DPL2.get(enc)
+    above = HB_ENC_MIXDOWNS_ABOVE_DPL2[rv].get(enc)
     lay = hb_source_layout_mask(scanned, desc)
-    req = hb_mixdown_id(mixdown)
+    req = hb_mixdown_name(mixdown, libhb_ver)
+    if req and req not in order:
+        return 0                              # mixdown, který tahle verze HandBrake nezná (3.0 / 4.0 / quad v 1.11)
     if not req:
         if above is None or not lay:
             return 0
-        req = HB_ENC_DEFAULT_MIXDOWN.get(enc, 9)
-    best = 0
-    for mix in range(1, req + 1):            # hb_mixdown_get_best: vzestupně, poslední vyhovující
-        if (above is None or mix <= 6 or mix in above) and _hb_mixdown_from_layout_ok(mix, lay):
+        req = HB_ENC_DEFAULT_MIXDOWN.get(enc, "7point1")
+    best = ""
+    for mix in order[:order.index(req) + 1]:  # hb_mixdown_get_best: vzestupně, poslední vyhovující
+        if (above is None or mix in _HB_DPL2_AND_BELOW or mix in above) and _hb_mixdown_from_layout_ok(mix, lay):
             best = mix
-    return HB_MIXDOWN_ID_CHANNELS.get(best, 0)
+    return HB_MIX_CHANNELS.get(best, 0)
+
+
+# ------------------------------------------------------------------------------
+# Fronty a úlohy z HandBrake 1.12 (2.17.0-dev.1)
+# ------------------------------------------------------------------------------
+# libhb JSON (export fronty pro CLI z GUI, fronta Linux GUI) má filtry jako čísla HB_FILTER_* (libhb/handbrake/common.h).
+# HandBrake 1.12 přidal ADAPTER, DEBAND a BM3D a další čísla posunul (ořez a změna velikosti 20 → 23, VFR 11 → 12…).
+# Verzi JSON nenese: pozná se podle filtru ořezu (je v každé úloze z GUI), zvukových filtrů a čísel mixdownu nad 10.
+LIBHB_FILTER_NAMES = {
+    "1.11": (None, "first", "adapter_vt", "detelecine", "comb_detect", "comb_detect_vt", "decomb", "yadif", "yadif_vt",
+             "bwdif", "bwdif_vt", "vfr", "deblock", "hqdn3d", "nlmeans", "chroma_smooth", "chroma_smooth_vt", "rotate",
+             "rotate_vt", "render_sub", "crop_scale", "crop_scale_vt", "lapsharp", "lapsharp_vt", "unsharp", "unsharp_vt",
+             "grayscale", "grayscale_vt", "pad", "pad_vt", "colorspace", "format", "rpu", "avfilter"),
+    "1.12": (None, "first", "adapter", "adapter_vt", "detelecine", "comb_detect", "comb_detect_vt", "decomb", "yadif",
+             "yadif_vt", "bwdif", "bwdif_vt", "vfr", "deblock", "deband", "hqdn3d", "bm3d", "nlmeans", "chroma_smooth",
+             "chroma_smooth_vt", "rotate", "rotate_vt", "render_sub", "crop_scale", "crop_scale_vt", "lapsharp",
+             "lapsharp_vt", "unsharp", "unsharp_vt", "grayscale", "grayscale_vt", "pad", "pad_vt", "colorspace", "format",
+             "rpu", "avfilter"),
+}
+# Zvukové filtry HandBrake 1.12 (HB_AUDIO_FILTER_*, od 10002): název ve frontě / v presetu → volba HandBrakeCLI
+LIBHB_AUDIO_FILTER_IDS = {10002: "adeclick", 10003: "adeclip", 10004: "afftdn", 10005: "anlmdn", 10006: "agate",
+                          10007: "acompressor", 10008: "alimiter", 10009: "dialoguenhance", 10010: "crossfeed",
+                          10011: "stereowiden", 10012: "loudnorm"}
+AUDIO_FILTER_CLI = {"adeclick": "--adeclick", "adeclip": "--adeclip", "afftdn": "--afftdn", "anlmdn": "--anlmeans",
+                    "agate": "--agate", "acompressor": "--acompressor", "alimiter": "--alimiter",
+                    "dialoguenhance": "--dialoguenhance", "crossfeed": "--crossfeed", "stereowiden": "--stereowiden",
+                    "loudnorm": "--loudnorm"}
+AUDIO_FILTER_TUNED = ("acompressor",)            # jen kompresor má i ladění (--acompressor-tune)
+# Filtr libhb → volba HandBrakeCLI s vlastním nastavením „klíč=hodnota:…“ (libhb JSON bez nastavení GUI)
+LIBHB_FILTER_CLI = {"detelecine": "--detelecine", "comb_detect": "--comb-detect", "decomb": "--decomb",
+                    "yadif": "--deinterlace", "bwdif": "--bwdif", "deblock": "--deblock", "deband": "--deband",
+                    "hqdn3d": "--hqdn3d", "bm3d": "--bm3d", "nlmeans": "--nlmeans", "chroma_smooth": "--chroma-smooth",
+                    "lapsharp": "--lapsharp", "unsharp": "--unsharp", "colorspace": "--colorspace"}
+HB_ONLY_112_FILTERS = ("deband", "bm3d")
+HB_ENC_112 = ("nvenc_h264_10bit", "qsv_vp9", "qsv_vp9_10bit")   # video kodéry, které HandBrake do 1.11 nezná
+# Kompresor zvuku: HandBrakeCLI 1.12 vlastní nastavení kompresoru nepřijme (test.c předá libhb předvolbu NULL místo
+# „custom“ → „Invalid audio filter settings“ a stopu převede bez kompresoru s návratovým kódem 0). Nastavení, které je
+# rozepsanou předvolbou (libhb JSON, „Custom“ se stejnými hodnotami), se proto pošle jako předvolba a ladění –
+# libhb/param.c generate_acompressor_settings. Jiné vlastní nastavení → chyba úlohy (AcompCustomUnsupported).
+ACOMPRESSOR_PRESETS = {
+    ("nightmode", "none"): "level_in=1:mode=0:threshold=0.063:ratio=4:attack=10:release=200:makeup=2.2:knee=2.82843:link=0:detection=1:level_sc=1:mix=1",
+    ("light", "none"): "level_in=1:mode=0:threshold=0.177:ratio=1.5:attack=20:release=250:makeup=1:knee=2.82843:link=0:detection=1:level_sc=1:mix=1",
+    ("moderate", "none"): "level_in=1:mode=0:threshold=0.125:ratio=3:attack=20:release=250:makeup=1.41:knee=2.82843:link=0:detection=1:level_sc=1:mix=1",
+    ("strong", "none"): "level_in=1:mode=0:threshold=0.063:ratio=4:attack=10:release=250:makeup=1:knee=2.82843:link=0:detection=1:level_sc=1:mix=1",
+    ("default", "none"): "level_in=1:mode=0:threshold=0.125:ratio=2:attack=20:release=250:makeup=1:knee=2.82843:link=0:detection=1:level_sc=1:mix=1",
+    ("light", "voice"): "level_in=1:mode=0:threshold=0.125:ratio=2:attack=10:release=200:makeup=1.41:knee=2:link=0:detection=1:level_sc=1:mix=1",
+    ("moderate", "voice"): "level_in=1:mode=0:threshold=0.089:ratio=3:attack=7:release=180:makeup=2:knee=2:link=0:detection=1:level_sc=1:mix=1",
+    ("strong", "voice"): "level_in=1:mode=0:threshold=0.063:ratio=4:attack=5:release=150:makeup=1.41:knee=1.5:link=0:detection=1:level_sc=1:mix=1",
+    ("default", "voice"): "level_in=1:mode=0:threshold=0.1:ratio=2.5:attack=8:release=180:makeup=1.7:knee=2:link=0:detection=1:level_sc=1:mix=1",
+    ("light", "music"): "level_in=1:mode=0:threshold=0.25:ratio=1.5:attack=30:release=300:makeup=1:knee=4:link=0:detection=1:level_sc=1:mix=1",
+    ("moderate", "music"): "level_in=1:mode=0:threshold=0.177:ratio=2:attack=25:release=300:makeup=1.2:knee=4:link=0:detection=1:level_sc=1:mix=1",
+    ("strong", "music"): "level_in=1:mode=0:threshold=0.125:ratio=2.5:attack=20:release=250:makeup=1:knee=4:link=0:detection=1:level_sc=1:mix=1",
+    ("default", "music"): "level_in=1:mode=0:threshold=0.177:ratio=1.75:attack=27:release=300:makeup=1.1:knee=4:link=0:detection=1:level_sc=1:mix=1",
+}
+
+
+class AcompCustomUnsupported(ValueError):
+    """Vlastní nastavení kompresoru zvuku, které HandBrakeCLI 1.12 neumí předat (viz ACOMPRESSOR_PRESETS)."""
+
+    def __str__(self):
+        try:
+            return T("w_acomp_custom")
+        except Exception:                      # noqa: BLE001
+            return "HandBrakeCLI cannot take custom audio compressor settings"
+
+
+def _settings_floats(txt: str) -> dict:
+    out = {}
+    for part in str(txt or "").split(":"):
+        k, _, v = part.partition("=")
+        try:
+            out[k.strip()] = float(v)
+        except ValueError:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def acompressor_preset_of(custom: str):
+    """(předvolba, ladění) kompresoru, jehož rozepsané nastavení je custom; None = jiné nastavení."""
+    want = _settings_floats(custom)
+    for key, txt in ACOMPRESSOR_PRESETS.items():
+        if _settings_floats(txt) == want:
+            return key
+    return None
+# Filtry v novém tvaru fronty Windows GUI 1.12 (Task.VideoFilters: HandBrakeFilterChoice.ShortName jako
+# HandBrakeFilterHelpers.GetHandBrakeFilters) – číslo FilterId je už podle HandBrake 1.12
+GUI_FILTER_NAMES = {"combdetect": "comb_detect", "chromasmooth": "chroma_smooth", "colourspace": "colorspace"}
+DN_BM3D = 3                                       # Denoise = 3: BM3D (GUI do 1.11 znalo jen 0 / 1 hqdn3d / 2 nlmeans)
+
+
+class HbTooOld(ValueError):
+    """Úloha potřebuje novější HandBrake, než má worker (filtr nebo mixdown z HandBrake 1.12). need = seznam
+    z job_needs_hb112, do Manageru jde jako error_detail (kód ERR_HB_OLD); text výjimky je věta do logu workeru."""
+
+    def __init__(self, need, hb_version: str = ""):
+        self.need = [str(x) for x in (need or [])]
+        self.hb_version = str(hb_version or "")
+        super().__init__(", ".join(self.need))
+
+    def __str__(self):
+        names = {"bm3d": "BM3D", "deband": "Deband", "audio_filters": "audio filters"}
+        what = ", ".join(names.get(x, x.replace("mixdown:", "mixdown ").replace("encoder:", "")) for x in self.need)
+        try:
+            return T("w_hb_old_detail", self.hb_version or "?", what)
+        except Exception:                      # noqa: BLE001 – text výjimky nesmí spadnout
+            return f"HandBrake {self.hb_version or '?'}: {what} needs HandBrake 1.12"
+
+
+def _flt_list(node) -> list:
+    f = node.get("Filters") if isinstance(node, dict) and isinstance(node.get("Filters"), dict) else {}
+    return [x for x in (f.get("FilterList") or []) if isinstance(x, dict)]
+
+
+def libhb_json_version(job_node: dict, root_item: dict = None, hb_version=None) -> str:
+    """Číslování libhb JSON: „1.11“ nebo „1.12“. Manager ho při importu zapíše do HBCluster.libhb; jinak podle filtru
+    ořezu (CROP_SCALE 20/21 = 1.11, 23/24 = 1.12), zvukových filtrů a mixdownu; nakonec podle spuštěného HandBrake."""
+    r = root_item if isinstance(root_item, dict) else {}
+    hbc = r.get("HBCluster") if isinstance(r.get("HBCluster"), dict) else {}
+    v = str(hbc.get("libhb") or "")
+    if v in HB_MIX_ORDER:
+        return v
+    jn = job_node if isinstance(job_node, dict) else {}
+    for f in _flt_list(jn):
+        st = f.get("Settings") if isinstance(f.get("Settings"), dict) else {}
+        if any(str(k).startswith("crop-") for k in st):
+            try:
+                fid = int(f.get("ID"))
+            except (TypeError, ValueError):
+                continue
+            if fid in (20, 21):
+                return "1.11"
+            if fid in (23, 24):
+                return "1.12"
+    aud = jn.get("Audio") if isinstance(jn.get("Audio"), dict) else {}
+    for a in (aud.get("AudioList") or []):
+        if not isinstance(a, dict):
+            continue
+        if a.get("FilterList"):
+            return "1.12"
+        try:
+            if int(a.get("Mixdown")) > 10:
+                return "1.12"
+        except (TypeError, ValueError):
+            pass
+    return hb_rules_ver(hb_version)
+
+
+def libhb_filter_name(fid, ver: str = "1.11") -> str:
+    try:
+        i = int(fid)
+    except (TypeError, ValueError):
+        return ""
+    names = LIBHB_FILTER_NAMES.get(ver) or LIBHB_FILTER_NAMES["1.11"]
+    return (names[i] or "") if 0 <= i < len(names) else ""
+
+
+def libhb_filters_by_name(job_node: dict, ver: str) -> dict:
+    """Filtry libhb JSON podle názvu: {"crop_scale": {nastavení}, "vfr": {…}, …} (první výskyt)."""
+    out = {}
+    for f in _flt_list(job_node):
+        n = libhb_filter_name(f.get("ID"), ver)
+        if n and n not in out:
+            out[n] = f.get("Settings") if isinstance(f.get("Settings"), dict) else {}
+    return out
+
+
+def filter_settings_text(st) -> str:
+    """Nastavení filtru libhb ({"mode": 7, …}) jako vlastní nastavení HandBrakeCLI „mode=7:…“."""
+    if isinstance(st, str):
+        return st.strip()
+    if not isinstance(st, dict):
+        return ""
+    parts = []
+    for k, v in st.items():
+        if isinstance(v, bool):
+            v = 1 if v else 0
+        parts.append(f"{k}={v}")
+    return ":".join(parts)
+
+
+def _gui_key(v, field="Key") -> str:
+    if isinstance(v, dict):
+        v = v.get(field) or v.get("Key") or v.get("ShortName") or ""
+    return str(v or "").strip().lower()
+
+
+def _gui_obj(v, field: str = "Key") -> dict:
+    k = _gui_key(v)
+    disp = (v.get("DisplayName") if isinstance(v, dict) else "") or k.capitalize()
+    return {"DisplayName": disp, field: k}
+
+
+def gui_filter_short_name(f: dict) -> str:
+    """Název filtru z položky Task.VideoFilters / AudioFilters fronty Windows GUI 1.12 (nebo kompaktní položky HB Clusteru)."""
+    if not isinstance(f, dict):
+        return ""
+    ch = f.get("HandBrakeFilterChoice") if isinstance(f.get("HandBrakeFilterChoice"), dict) else {}
+    n = str(ch.get("ShortName") or f.get("ShortName") or f.get("Name") or "").strip().lower()
+    if not n:
+        try:
+            fid = int(f.get("FilterId") if f.get("FilterId") is not None else ch.get("FilterId"))
+        except (TypeError, ValueError):
+            fid = 0
+        n = LIBHB_AUDIO_FILTER_IDS.get(fid) or libhb_filter_name(fid, "1.12")
+    return GUI_FILTER_NAMES.get(n, n)
+
+
+def gui_task_video_filters_to_fields(task: dict) -> dict:
+    """Fronta Windows GUI 1.12: filtry jsou seznam Task.VideoFilters (jeden filtr z každé skupiny). Převede je na pole
+    úlohy, jak je zná zbytek HB Clusteru (formát GUI do 1.11): DeinterlaceFilter, Denoise (3 = BM3D), DeblockPreset…
+    a nové DebandPreset / CustomDeband. Seznam z úlohy zmizí. Úlohu bez VideoFilters vrátí beze změny."""
+    t = task if isinstance(task, dict) else {}
+    vf = t.get("VideoFilters")
+    if not isinstance(vf, list):
+        return t
+    off = lambda: {"DisplayName": "Off", "Key": "off"}
+    t.update({"DeinterlaceFilter": 0, "CombDetect": 0, "Detelecine": 0, "Denoise": 0, "Sharpen": 0, "Grayscale": False,
+              "DeblockPreset": off(), "ChromaSmooth": off(), "Colourspace": off(), "DebandPreset": off()})
+    for k in ("DeinterlacePreset", "DenoisePreset", "DenoiseTune", "SharpenPreset", "SharpenTune", "DeblockTune",
+              "ChromaSmoothTune"):
+        t.pop(k, None)
+    for k in ("CustomDeinterlaceSettings", "CustomCombDetect", "CustomDetelecine", "CustomDenoise", "SharpenCustom",
+              "CustomDeblock", "CustomColourspace", "CustomChromaSmooth", "CustomDeband"):
+        t[k] = ""
+    for f in vf:
+        n = gui_filter_short_name(f)
+        pk, tk = _gui_key(f.get("Preset")), _gui_key(f.get("Tune"))
+        cust = str(f.get("CustomOptions") or "").strip()
+        if not n or pk == "off":
+            continue
+        if n in ("decomb", "yadif", "bwdif"):
+            t["DeinterlaceFilter"] = {"yadif": 1, "decomb": 2, "bwdif": 3}[n]
+            t["DeinterlacePreset"] = {"DisplayName": _gui_obj(f.get("Preset"))["DisplayName"], "ShortName": pk or "default"}
+            t["CustomDeinterlaceSettings"] = cust
+        elif n == "comb_detect":
+            t["CombDetect"] = {"custom": 1, "default": 2, "permissive": 3, "fast": 4}.get(pk, 2)
+            t["CustomCombDetect"] = cust
+        elif n == "detelecine":
+            t["Detelecine"] = 1 if pk == "custom" else 2
+            t["CustomDetelecine"] = cust
+        elif n in ("hqdn3d", "nlmeans", "bm3d"):
+            t["Denoise"] = {"hqdn3d": 1, "nlmeans": 2, "bm3d": DN_BM3D}[n]
+            t["DenoisePreset"] = {"DisplayName": _gui_obj(f.get("Preset"))["DisplayName"], "ShortName": pk or "medium"}
+            if n == "nlmeans":
+                t["DenoiseTune"] = {"DisplayName": _gui_obj(f.get("Tune"))["DisplayName"], "ShortName": tk or "none"}
+            t["CustomDenoise"] = cust
+        elif n in ("unsharp", "lapsharp"):
+            t["Sharpen"] = 1 if n == "unsharp" else 2
+            t["SharpenPreset"] = _gui_obj(f.get("Preset"))
+            t["SharpenTune"] = _gui_obj(f.get("Tune")) if tk else {"DisplayName": "None", "Key": "none"}
+            t["SharpenCustom"] = cust
+        elif n == "deblock":
+            t["DeblockPreset"] = _gui_obj(f.get("Preset"))
+            if tk:
+                t["DeblockTune"] = _gui_obj(f.get("Tune"))
+            t["CustomDeblock"] = cust
+        elif n == "deband":
+            t["DebandPreset"] = _gui_obj(f.get("Preset"))
+            t["CustomDeband"] = cust
+        elif n == "chroma_smooth":
+            t["ChromaSmooth"] = _gui_obj(f.get("Preset"))
+            t["ChromaSmoothTune"] = _gui_obj(f.get("Tune")) if tk else {"DisplayName": "None", "Key": "none"}
+            t["CustomChromaSmooth"] = cust
+        elif n == "colorspace":
+            t["Colourspace"] = _gui_obj(f.get("Preset"))
+            t["CustomColourspace"] = cust
+        elif n == "grayscale":
+            t["Grayscale"] = True
+    t.pop("VideoFilters", None)
+    return t
+
+
+def compact_audio_filters(lst) -> list:
+    """Zvukové filtry stopy jako krátký seznam [{"Name", "Preset", "Tune", "Custom"}] – z fronty Windows GUI 1.12
+    (AudioTrack.AudioFilters), z presetu (AudioFilterList) i z vlastního tvaru HB Clusteru. Neznámé filtry vynechá."""
+    out = []
+    for f in (lst if isinstance(lst, list) else []):
+        if not isinstance(f, dict):
+            continue
+        if "AudioFilterName" in f:
+            n = str(f.get("AudioFilterName") or "").strip().lower()
+            pk, tk, cust = (str(f.get("AudioFilterPreset") or "").strip().lower(),
+                            str(f.get("AudioFilterTune") or "").strip().lower(), str(f.get("AudioFilterCustom") or "").strip())
+        else:
+            n = gui_filter_short_name(f)
+            pk = _gui_key(f.get("Preset")) if not isinstance(f.get("Preset"), str) else f["Preset"].strip().lower()
+            tk = _gui_key(f.get("Tune")) if not isinstance(f.get("Tune"), str) else f["Tune"].strip().lower()
+            cust = str(f.get("Custom") if f.get("Custom") is not None else (f.get("CustomOptions") or "")).strip()
+        if n not in AUDIO_FILTER_CLI or not pk or pk == "off" or (pk == "custom" and not cust):
+            continue
+        if any(x["Name"] == n for x in out):
+            continue
+        out.append({"Name": n, "Preset": pk, "Tune": tk if (n in AUDIO_FILTER_TUNED and tk not in ("", "none")) else "",
+                    "Custom": cust if pk == "custom" else ""})
+    return out
+
+
+def libhb_audio_filters(track: dict) -> list:
+    """Zvukové filtry stopy libhb JSON (FilterList [{ID 1000x, Settings}]) jako krátký seznam s vlastním nastavením."""
+    out = []
+    for f in (track.get("FilterList") if isinstance(track, dict) and isinstance(track.get("FilterList"), list) else []):
+        if not isinstance(f, dict):
+            continue
+        try:
+            n = LIBHB_AUDIO_FILTER_IDS.get(int(f.get("ID")), "")
+        except (TypeError, ValueError):
+            n = ""
+        txt = filter_settings_text(f.get("Settings"))
+        if n and txt and not any(x["Name"] == n for x in out):
+            out.append({"Name": n, "Preset": "custom", "Tune": "", "Custom": txt})
+    return out
+
+
+def audio_filters_cli(per_track: list) -> list:
+    """Volby HandBrakeCLI pro zvukové filtry: --loudnorm=default,,custom… – jedna hodnota na výstupní stopu (prázdná =
+    stopa bez filtru), u kompresoru i ladění. HandBrakeCLI jedinou hodnotu použije pro všechny stopy, proto se u víc
+    stop vždy vypíšou všechny (i prázdné)."""
+    n = len(per_track or [])
+    names = []
+    for lst in (per_track or []):
+        for f in (lst or []):
+            if f["Name"] not in names:
+                names.append(f["Name"])
+    out = []
+    for name in [k for k in AUDIO_FILTER_CLI if k in names]:
+        vals, tunes = [], []
+        for lst in per_track:
+            f = next((x for x in (lst or []) if x["Name"] == name), None)
+            if f and name == "acompressor" and f["Preset"] == "custom":
+                pt = acompressor_preset_of(f["Custom"])
+                if pt is None:
+                    raise AcompCustomUnsupported(f["Custom"])
+                f = dict(f, Preset=pt[0], Tune="" if pt[1] == "none" else pt[1], Custom="")
+            vals.append("" if not f else hb_cli_list_item(f["Custom"] if f["Preset"] == "custom" else f["Preset"]))
+            tunes.append("" if not f else f.get("Tune") or "")
+        if n < 1:
+            continue
+        out.append(f"{AUDIO_FILTER_CLI[name]}={','.join(vals)}")
+        if name in AUDIO_FILTER_TUNED and any(tunes):
+            out.append(f"{AUDIO_FILTER_CLI[name]}-tune={','.join(tunes)}")
+    return out
+
+
+def job_needs_hb112(job_node: dict, root_item: dict = None) -> list:
+    """Co z úlohy umí jen HandBrake 1.12 a novější: ["bm3d", "deband", "audio_filters", "mixdown:quad"…]; [] = nic."""
+    jn = job_node if isinstance(job_node, dict) else {}
+    need = []
+    vf = jn.get("VideoFilters")
+    if isinstance(vf, list):
+        for f in vf:
+            n = gui_filter_short_name(f)
+            if n in HB_ONLY_112_FILTERS and _gui_key(f.get("Preset")) != "off" and n not in need:
+                need.append(n)
+    if _int_or(jn.get("Denoise"), 0) == DN_BM3D and "bm3d" not in need:
+        need.append("bm3d")
+    if _gui_key(jn.get("DebandPreset")) not in ("", "off") and "deband" not in need:
+        need.append("deband")
+    ver = None
+    for f in _flt_list(jn):
+        if ver is None:
+            ver = libhb_json_version(jn, root_item)
+        n = libhb_filter_name(f.get("ID"), ver)
+        if n in HB_ONLY_112_FILTERS and n not in need:
+            need.append(n)
+    venc = jn.get("VideoEncoder")
+    if venc is None and isinstance(jn.get("Video"), dict):
+        venc = jn["Video"].get("Encoder")             # libhb JSON
+    venc = _gui_key(venc, "ShortName")
+    if venc in HB_ENC_112:
+        need.append("encoder:" + venc)
+    tracks = jn.get("AudioTracks")
+    lv = "1.11"
+    if not isinstance(tracks, list):
+        tracks = (jn.get("Audio") or {}).get("AudioList") if isinstance(jn.get("Audio"), dict) else []
+        lv = ver or libhb_json_version(jn, root_item)
+    for t in (tracks or []):
+        if not isinstance(t, dict):
+            continue
+        if (compact_audio_filters(t.get("AudioFilters")) or libhb_audio_filters(t)) and "audio_filters" not in need:
+            need.append("audio_filters")
+        m = hb_mixdown_name(t.get("MixDown") if t.get("MixDown") is not None else t.get("Mixdown"), lv)
+        if m in HB_MIX_NEW_112 and ("mixdown:" + m) not in need:
+            need.append("mixdown:" + m)
+    return need
+
+
+def _int_or(v, d=0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return d
 
 
 # Auto Passthru (2.15.0-dev.19) jako HandBrake 1.11 (libhb/common.c hb_autopassthru_get_encoder): stopa se zkopíruje jen tehdy,
@@ -2432,7 +3016,7 @@ def _job_audio_fallback_raw(job_node: dict) -> str:
 
 def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict = None, ffprobe_bin: str = None, auto_clean_empty_subs: bool = True,
                                   burn_in_respected: bool = False, dts_hd_mode: str = "keep_both", premux_used: bool = False,
-                                  lpcm_tracks: list = None):
+                                  lpcm_tracks: list = None, hb_version: str = None):
     """burn_in_respected (R1): vypálené titulky ve výstupu jako stopa nejsou – nepočítají se do očekávaných.
     dts_hd_mode: 'merge' vynechává nadbytečné DTS jádro, pokud úloha současně obsahuje DTS-HD MA téhož jazyka.
     premux_used: výstup vznikl z Pre-Mux zdroje – nepodporovaný passthru tam řeší Pre-Mux (např. DTS jádro), ne záložní enkodér.
@@ -2456,6 +3040,9 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
     redundant_dts_idxs = find_redundant_dts_core_indices(job_node, r_it) if merge_dts else set()
     gui_fb_enc = gui_audio_fallback_encoder(job_node)
     fb_raw = _job_audio_fallback_raw(job_node)
+    # verze HandBrake, která převáděla (zapsal ji překladač do root_item), jinak naposledy spuštěná (2.17.0-dev.1)
+    run_hb = hb_version if hb_version is not None else (str(r_it.get("_hbc_hb") or "") or None)
+    lv_a = libhb_json_version(job_node, r_it, run_hb) if is_libhb_a else "1.11"
     out_mp4 = output_media_ext(mkv_path) in (".mp4", ".m4v")
     copy_fams = [x for x in audio_copy_mask_from_job(job_node).split(",") if x]
     lpcm_fam = {}
@@ -2513,12 +3100,13 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             out_fam = _norm_codec_family(es, "")
 
         mx = t.get("MixDown") or t.get("Mixdown")
-        mx_s = mx.get("ShortName", "auto") if isinstance(mx, dict) else str(mx or "auto").lower()
+        mx_n = hb_mixdown_name(mx, lv_a)
         # Převáděná stopa (2.15.0-dev.18): kanály jako v HandBrake – zvolený mixdown (u automatického výchozí podle enkodéru),
         # jen co enkodér umí a co jde ze zdroje vyrobit; 7.1 převedené na AAC stereo má 2 kanály. Popis zdroje u passthru.
-        ch_exp = 0 if is_p else hb_encoded_audio_channels(es, mx, sc, desc)
+        # Pravidla podle verze HandBrake, která převáděla (2.17.0-dev.1: AAC v 1.12 umí 6.1 a 7.1, nové mixdowny).
+        ch_exp = 0 if is_p else hb_encoded_audio_channels(es, mx, sc, desc, hb_version=run_hb, libhb_ver=lv_a)
         if not ch_exp:
-            ch_exp = 6 if ("5.1" in desc or "5point1" in mx_s or mx == 7) else (8 if ("7.1" in desc or "7point1" in mx_s or mx in (9, 10)) else (2 if ("2.0" in desc or "stereo" in mx_s or mx == 4) else 0))
+            ch_exp = 6 if ("5.1" in desc or mx_n == "5point1") else (8 if ("7.1" in desc or mx_n in ("7point1", "7point1_sdds")) else (2 if ("2.0" in desc or mx_n == "stereo") else 0))
 
         exp_audio.append({
             "lang_grp": lg_grp,
@@ -2575,10 +3163,9 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             "-show_entries", "format=duration:stream=index,codec_type,codec_name,profile,channels:stream_tags=language,title",
             "-of", "json", mkv_path
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, creationflags=SubprocFlags())
-        if res.returncode != 0:
-            return False, f"ffprobe failed on output (rc={res.returncode})"
-        d = json.loads(res.stdout or "{}")
+        rc, d = ffprobe_streams_json(cmd, 25)
+        if rc != 0:
+            return False, f"ffprobe failed on output (rc={rc})"
         streams = d.get("streams") or []
         out_dur = float((d.get("format") or {}).get("duration") or 0.0)
         exp_dur = extract_job_duration_seconds(job_node, r_it)
@@ -2679,7 +3266,9 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
             if fas_lang_ok and first_audio_lang and first_audio_lang != "und":
                 exp_s_langs.add(first_audio_lang)
             act_s_langs = {s["lang_grp"] for s in act_subs if s["lang_grp"] != "und"}
-            if exp_s_langs and act_s_langs and not act_s_langs.issubset(exp_s_langs):
+            # Stopy úlohy bez známého jazyka mohou mít v souboru jazyk, který zná až mkvmerge
+            n_und = sum(1 for s in exp_subs if s["lang_grp"] == "und")
+            if exp_s_langs and act_s_langs and len(act_s_langs - exp_s_langs) > n_und:
                 errors.append(f"Subtitle languages {act_s_langs} != expected {exp_s_langs}")
 
         if errors:
@@ -2694,6 +3283,66 @@ SUB_FORCED_NAME_RE = re.compile(r"(?<!non-)(?<!non )(?<!not )\bforced\b|vynucen|
 # Titulky ze souboru: „forced“ až na konci názvu („Film.cs.forced.srt“) – ne film, který se tak jmenuje. Stejné jako
 # prep_rules.SUB_FILE_FORCED_RE (plán úlohy).
 SUB_FILE_FORCED_RE = re.compile(r".[^a-z]forced(?:[^a-z0-9]{1,3}[a-z0-9-]{2,5}){0,2}[^a-z0-9]*$", re.I)
+
+
+# Příznaky stop, které HandBrake do MKV nepřenáší (2.17.0-dev.7): pro neslyšící (SDH), původní jazyk, komentář a popis pro
+# nevidomé. Klíč = název u FFmpeg (ffprobe i -disposition), hodnota = mkvpropedit. Vynucené řeší mark_forced_subtitles.
+TRACK_FLAGS = {"hearing_impaired": "flag-hearing-impaired", "original": "flag-original", "comment": "flag-commentary",
+               "visual_impaired": "flag-visual-impaired"}
+# Podle názvu stopy jen to, co je v něm jednoznačné („HI“ ne – může jít o hindštinu)
+SUB_SDH_NAME_RE = re.compile(r"(?<![a-z])(?:sdh|cc|hoh)(?![a-z])|hearing.?impaired|neslyš|hörgeschädigt", re.I)
+SUB_FILE_SDH_RE = re.compile(r".[^a-z](?:sdh|cc)(?:[^a-z0-9]{1,3}[a-z0-9-]{2,5}){0,2}[^a-z0-9]*$", re.I)
+
+
+def _disp_flags(disp) -> list:
+    return [k for k in TRACK_FLAGS if (disp or {}).get(k)] if isinstance(disp, dict) else []
+
+
+def _ffprobe_track_flags(path: str, ffprobe_bin: str):
+    """Zvukové a titulkové stopy souboru v pořadí: {"audio" / "subtitle": [{"lang", "title", "flags"}]}; None = nejde přečíst."""
+    try:
+        res = subprocess.run([ffprobe_bin, "-v", "error", "-show_entries", "stream=index,codec_type:stream_disposition="
+                              + ",".join(TRACK_FLAGS) + ":stream_tags=language,title", "-of", "json", path],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                             creationflags=SubprocFlags())
+        if res.returncode != 0:
+            return None
+        out = {"audio": [], "subtitle": []}
+        for x in json.loads(res.stdout or "{}").get("streams") or []:
+            if x.get("codec_type") in out:
+                tg = x.get("tags") or {}
+                out[x["codec_type"]].append({"lang": str(tg.get("language") or "und"), "title": str(tg.get("title") or ""),
+                                             "flags": _disp_flags(x.get("disposition"))})
+        return out
+    except Exception:
+        return None
+
+
+def source_track_flags(s_info: dict, t_alist: list, t_slist: list, src_path: str, ffprobe_bin: str) -> tuple:
+    """Příznaky stop zdroje podle čísla stopy HandBrake: ({číslo: [příznaky]} zvuk, totéž titulky). Jen soubor – disky
+    takové příznaky nemají. Když počet nebo jazyky stop v souboru nesedí se skenem, nic (nikdy nehádat)."""
+    if not ffprobe_bin or not os.path.isfile(src_path or "") or str(src_path).lower().endswith(".iso"):
+        return {}, {}
+    act = _ffprobe_track_flags(src_path, ffprobe_bin)
+    if not act:
+        return {}, {}
+
+    def pair(items, sts):
+        rows = []
+        for i, x in enumerate(items if isinstance(items, list) else [], start=1):
+            # Foreign Audio Scan a skryté titulky z obrazu (CC608, CC708) v souboru jako stopa nejsou
+            if not isinstance(x, dict) or x.get("IsFakeForeignAudioScanTrack") or x.get("TrackNumber") == 0 or x.get("SubtitleType") in (1, 2):
+                continue
+            rows.append((int(x.get("TrackNumber") or i), _norm_lang_group(str(x.get("LanguageCode") or x.get("Language") or ""), "")))
+        if len(rows) != len(sts):
+            return {}
+        for (_n, lg), a in zip(rows, sts):
+            al = _norm_lang_group(a["lang"], "")
+            if "und" not in (lg, al) and lg != al:
+                return {}
+        return {n: a["flags"] for (n, _lg), a in zip(rows, sts) if a["flags"]}
+
+    return pair(t_alist, act["audio"]), pair(t_slist, act["subtitle"])
 
 
 def source_forced_subtitles(s_info: dict, src_path: str = "", ffprobe_bin: str = "") -> set:
@@ -2722,17 +3371,17 @@ def subtitle_forced_in_source(t: dict, forced_nums: set) -> bool:
 
 
 def _ffprobe_subtitles(path: str, ffprobe_bin: str) -> list:
-    """Titulkové stopy souboru v pořadí: [{"lang", "title", "forced"}] ([] i při chybě)."""
+    """Titulkové stopy souboru v pořadí: [{"lang", "title", "forced", "flags"}] ([] i při chybě)."""
     try:
         res = subprocess.run([ffprobe_bin, "-v", "error", "-select_streams", "s", "-show_entries",
-                              "stream=index:stream_disposition=forced:stream_tags=language,title", "-of", "json", path],
+                              "stream=index:stream_disposition=forced," + ",".join(TRACK_FLAGS) + ":stream_tags=language,title", "-of", "json", path],
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                              creationflags=SubprocFlags())
         sts = json.loads(res.stdout or "{}").get("streams") or [] if res.returncode == 0 else []
     except Exception:
         return []
     return [{"lang": str((x.get("tags") or {}).get("language") or "und"), "title": str((x.get("tags") or {}).get("title") or ""),
-             "forced": bool((x.get("disposition") or {}).get("forced"))} for x in sts]
+             "forced": bool((x.get("disposition") or {}).get("forced")), "flags": _disp_flags(x.get("disposition"))} for x in sts]
 
 
 def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bin: str = None) -> tuple:
@@ -2740,7 +3389,8 @@ def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bi
     název a pořadí stopy, a přehrávač (Plex, Kodi…) je pak sám nezapne. Volá se hned po HandBrake – post-processing už
     příznaky jen opíše. → (druh každé titulkové stopy výstupu: "" běžná / "src" vynucená už ve zdroji / "only" jen vynucené
     podle úlohy / "copy" přidaná kopie jen vynucených / "fas" Foreign Audio Scan, pořadí stop, kterým se příznak doplnil);
-    ([], prázdné) = stopy výstupu nejde s jistotou přiřadit, nic se nemění."""
+    ([], prázdné) = stopy výstupu nejde s jistotou přiřadit, nic se nemění.
+    Ve stejném běhu mkvpropedit doplní i příznaky ze zdroje (pro neslyšící, původní, komentář – 2.17.0-dev.7)."""
     if not mkv_path:
         return [], set()
     with _pending_audio_titles_lock:
@@ -2758,18 +3408,49 @@ def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bi
             return [], set()
     kinds = [x["k"] for x in exp]
     todo = [i for i, (k, a) in enumerate(zip(kinds, act)) if k and not a["forced"]]
+    more = {i: fl for i, (x, a) in enumerate(zip(exp, act)) if (fl := [f for f in x.get("f") or [] if f not in a["flags"]])}
     mp_b = mkvpropedit_bin or shutil.which("mkvpropedit") or shutil.which("mkvpropedit.exe")
-    if not todo or not mp_b:
+    if not (todo or more) or not mp_b:
         return kinds, set()
     cmd = [mp_b, mkv_path]
-    for i in todo:
-        cmd += ["--edit", f"track:s{i + 1}", "--set", "flag-forced=1"]
+    for i in sorted({*todo, *more}):
+        cmd += ["--edit", f"track:s{i + 1}"]
+        for f in (["flag-forced"] if i in todo else []) + [TRACK_FLAGS[f] for f in more.get(i, ())]:
+            cmd += ["--set", f + "=1"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                              creationflags=SubprocFlags())
         return kinds, set(todo) if res.returncode in (0, 1) else set()      # 1 = jen varování mkvpropedit
     except Exception:
         return kinds, set()
+
+
+def mark_audio_flags(mkv_path: str, mkvpropedit_bin: str):
+    """Příznaky zvukových stop ze zdroje (původní, komentář, popis pro nevidomé, pro neslyšící) do hotového MKV
+    (2.17.0-dev.7) – až po post-processingu, kdy je pořadí stop konečné. Když počet nebo jazyky stop nesedí, nic."""
+    abs_p = os.path.abspath(mkv_path)
+    with _pending_audio_titles_lock:
+        exp = _pending_audio_flags.pop(abs_p, None)
+    if not exp or not any(x["f"] for x in exp):
+        return
+    fp_b = (_resolve_sibling_tool(mkvpropedit_bin, ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe", "ffprobe.exe"))
+            or shutil.which("ffprobe") or shutil.which("ffprobe.exe"))
+    act = ((_ffprobe_track_flags(mkv_path, fp_b) if fp_b else None) or {}).get("audio") or []
+    if len(act) != len(exp):
+        return
+    cmd = [mkvpropedit_bin, mkv_path]
+    for i, (x, a) in enumerate(zip(exp, act), start=1):
+        lg = _norm_lang_group(a["lang"], "")
+        if "und" not in (x["lang"], lg) and x["lang"] != lg:
+            return
+        add = [TRACK_FLAGS[f] for f in x["f"] if f not in a["flags"]]
+        if add:
+            cmd += ["--edit", f"track:a{i}"] + [y for f in add for y in ("--set", f + "=1")]
+    if len(cmd) > 2:
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=SubprocFlags())
+        except Exception:
+            pass
 
 
 def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
@@ -2783,6 +3464,7 @@ def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
     mp_b = mkvpropedit_bin or shutil.which("mkvpropedit") or shutil.which("mkvpropedit.exe")
     if not mp_b:
         return
+    mark_audio_flags(mkv_path, mp_b)
     try:
         cmd = [mp_b, mkv_path]
         for idx, title_val in enumerate(desired_list, start=1):
@@ -3398,7 +4080,45 @@ def get_worker_network_info(server_url: str) -> dict:
     return data
 
 
-def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, prefer_bound: bool = True):
+def _iface_ipv4() -> list:
+    """[(adresa, maska)] síťových rozhraní počítače, která právě běží (bez 127.x a 169.254.x)."""
+    out = []
+    try:
+        import psutil
+        st = psutil.net_if_stats() or {}
+        for nic, addrs in (psutil.net_if_addrs() or {}).items():
+            if nic in st and not st[nic].isup:
+                continue
+            out += [(str(a.address), str(a.netmask or "255.255.255.0")) for a in addrs
+                    if getattr(a, "family", None) == socket.AF_INET and a.address and not str(a.address).startswith(("127.", "169.254."))]
+    except Exception:
+        pass
+    return out
+
+
+def discovery_targets(known=()) -> list:
+    """Kam poslat dotaz na Manager (2.17.0-dev.7): všesměrově do sítě každého rozhraní a přímo na stroje, na kterých Manager
+    už odpovídal. Samotné 255.255.255.255 odešle Windows jen jedním rozhraním – se zapnutou VPN (WARP) nebo virtuální sítí
+    (Hyper-V, WSL) to nemusí být domácí síť a hledání pak nic nenajde, i když Manager běží."""
+    out = ["255.255.255.255"]
+    for ip, mask in _iface_ipv4():
+        try:
+            net = ipaddress.ip_interface(f"{ip}/{mask}").network
+            if net.prefixlen < 31:
+                out.append(str(net.broadcast_address))
+        except ValueError:
+            continue
+    for u in list(known or ())[:5]:
+        try:
+            host = urllib.parse.urlsplit(sanitize_manager_url(u)).hostname or ""
+            if host:
+                out.append(socket.gethostbyname(host))
+        except (OSError, ValueError):
+            continue
+    return list(dict.fromkeys(out))
+
+
+def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, prefer_bound: bool = True, known=()):
     sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -3406,7 +4126,7 @@ def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, p
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
         pkt = b"HB_DISCOVER_MANAGER_V1"
-        targets = {"255.255.255.255"}
+        targets = set(discovery_targets(known))
         try:
             s_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s_probe.connect(("8.8.8.8", 80))
@@ -3418,12 +4138,15 @@ def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, p
         except Exception:
             pass
 
-        for t_ip in targets:
-            try:
-                sock.sendto(pkt, (t_ip, int(port)))
-            except Exception:
-                pass
+        def _ask():
+            for t_ip in targets:
+                try:
+                    sock.sendto(pkt, (t_ip, int(port)))
+                except Exception:
+                    pass
 
+        _ask()
+        again = time.time() + 1.1                       # ztracený dotaz (Wi-Fi) – jednou zopakovat; Manager odpovídá nejvýš 1× za sekundu
         bound_id = bound_manager_id() if prefer_bound else ""
         found = {}   # url -> resp
         deadline = time.time() + max(0.3, float(timeout))
@@ -3435,11 +4158,19 @@ def discover_manager_udp(port: int = UDP_DISCOVERY_PORT, timeout: float = 2.5, p
                 rem = min(rem, (first_seen_ts + 0.6) - time.time())
             if rem <= 0.0:
                 break
+            if again and not found:
+                rem = min(rem, max(0.05, again - time.time()))
             sock.settimeout(max(0.05, rem))
             try:
                 data, addr = sock.recvfrom(1024)
             except socket.timeout:
+                if again and not found:
+                    again = 0.0
+                    _ask()
+                    continue
                 break
+            except ConnectionResetError:                 # Windows: na jedné z přímo dotázaných adres nikdo neposlouchá
+                continue
             try:
                 resp = json.loads((data or b"{}").decode("utf-8", errors="ignore"))
             except Exception:
@@ -7060,13 +7791,16 @@ def output_tracks(file_path: str, ffprobe_bin: str = None):
     try:
         cmd = [fp_b, "-v", "error", "-show_entries",
                "stream=index,codec_type,codec_name,profile,channels,bit_rate:stream_tags=language,title,BPS,BPS-eng:"
-               "stream_disposition=default,forced", "-of", "json", file_path]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25, creationflags=SubprocFlags())
+               "stream_disposition=default,forced," + ",".join(TRACK_FLAGS), "-of", "json", file_path]
+        _, d = ffprobe_streams_json(cmd, 25)
         out = {"audio": [], "subs": []}
-        for st in json.loads(res.stdout or "{}").get("streams") or []:
+        for st in d.get("streams") or []:
             tags, dsp = st.get("tags") or {}, st.get("disposition") or {}
             cn, prof = str(st.get("codec_name") or "").lower(), str(st.get("profile") or "")
             row = {"lang": str(tags.get("language") or "und"), "title": str(tags.get("title") or "")[:80], "def": bool(dsp.get("default"))}
+            fl = _disp_flags(dsp)
+            if fl:
+                row["fl"] = fl                         # příznaky ze zdroje (2.17.0-dev.7)
             if st.get("codec_type") == "audio":
                 if cn == "dts":
                     up = prof.upper()
@@ -7105,8 +7839,7 @@ def probe_media_bitrates(file_path: str, ffprobe_bin: str = None):
             "-show_entries", "format=bit_rate,duration,size:stream=index,codec_type,codec_name,profile,bit_rate,channels,sample_rate,bits_per_raw_sample,bits_per_sample:stream_tags=BPS,BPS-eng,NUMBER_OF_BYTES,NUMBER_OF_BYTES-eng,DURATION,DURATION-eng",
             "-of", "json", tgt
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=SubprocFlags())
-        d = json.loads(res.stdout or "{}")
+        _, d = ffprobe_streams_json(cmd, 15)
         sts = d.get("streams") or []
         fmt = d.get("format") or {}
 
@@ -7554,7 +8287,8 @@ _hb_cli_ver_cache = {}
 _ENC_FILTERS = (("--bwdif", "deint", "bwdif:default"), ("--decomb", "deint", "decomb:default"),
                 ("--deinterlace", "deint", "yadif:default"), ("--comb-detect", "comb", "default"),
                 ("--detelecine", "detelecine", "default"), ("--nlmeans", "denoise", "nlmeans:medium"),
-                ("--hqdn3d", "denoise", "hqdn3d:medium"), ("--deblock", "deblock", "default"),
+                ("--hqdn3d", "denoise", "hqdn3d:medium"), ("--bm3d", "denoise", "bm3d:default"),
+                ("--deblock", "deblock", "default"), ("--deband", "deband", "default"),
                 ("--unsharp", "sharpen", "unsharp:medium"), ("--lapsharp", "sharpen", "lapsharp:medium"),
                 ("--chroma-smooth", "chroma_smooth", "medium"), ("--grayscale", "grayscale", "on"),
                 ("--colorspace", "colorspace", "default"))
@@ -7683,7 +8417,8 @@ def _enc_filter_parts(args) -> list:
                     kind = {"--deinterlace": "yadif"}.get(opt, kind)
                 found[name] = (kind + ":" + v) if (kind and v) else (v or dflt)
     out = []
-    for name in ("deint", "comb", "detelecine", "denoise", "deblock", "sharpen", "chroma_smooth", "grayscale", "colorspace"):
+    for name in ("deint", "comb", "detelecine", "denoise", "deblock", "deband", "sharpen", "chroma_smooth", "grayscale",
+                 "colorspace"):
         if name in found:
             out.append(f"{name}={found[name]}" + (f"/{tunes[name]}" if name in tunes else ""))
     return out
@@ -7931,8 +8666,7 @@ def detect_lpcm_audio_tracks_in_source(
             "-show_entries", "stream=index,codec_name,profile,channels,bits_per_raw_sample,bits_per_sample:stream_tags=language,title",
             "-of", "json", source_path
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, creationflags=SubprocFlags())
-        a_sts = (json.loads(res.stdout or "{}")).get("streams") or []
+        a_sts = ffprobe_streams_json(cmd, 10)[1].get("streams") or []
         if not a_sts:
             return []
 
@@ -8183,7 +8917,7 @@ def build_postproc_ffmpeg_cmd(
         if idx in to_rem:
             continue
         is_ass = m["codec"] in ("ass", "ssa")
-        sub_flags = [f for f, on in (("default", m.get("disp_default")), ("forced", m.get("disp_forced"))) if on]
+        sub_flags = [f for f, on in (("default", m.get("disp_default")), ("forced", m.get("disp_forced"))) if on] + list(m.get("disp_more") or [])
         sub_disp = "+".join(sub_flags) if sub_flags else "0"
         if convert_ass and is_ass and keep_both:
             # SRT kopie PŘED původní ASS: stejný jazyk, název s „(SRT)“, příznaky výchozí / vynucené
@@ -8343,7 +9077,7 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
     jako samostatnou stopu, třeba jinak uložené (2.16.0-dev.28)."""
     p_cmd = [
         ffprobe_path, "-v", "error", "-select_streams", "s",
-        "-show_entries", "stream=index,codec_name:stream_disposition=default,forced:stream_tags=language,title,NUMBER_OF_BYTES,NUMBER_OF_BYTES-eng,NUMBER_OF_FRAMES",
+        "-show_entries", "stream=index,codec_name:stream_disposition=default,forced," + ",".join(TRACK_FLAGS) + ":stream_tags=language,title,NUMBER_OF_BYTES,NUMBER_OF_BYTES-eng,NUMBER_OF_FRAMES",
         "-of", "json", file_path
     ]
     res = subprocess.run(p_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=SubprocFlags())
@@ -8447,6 +9181,7 @@ def analyze_subtitle_tracks_packets(ffmpeg_path: str, ffprobe_path: str, file_pa
             "s_idx": s_idx, "codec": codec, "lang": lang, "title": title,
             "is_forced": is_f, "total_bytes": tot_b, "content_sig": c_sig, "is_empty": is_emp,
             "disp_default": bool(disp.get("default")), "disp_forced": bool(disp.get("forced")),
+            "disp_more": _disp_flags(disp),                              # pro neslyšící, původní, komentář (2.17.0-dev.7)
             "pics": [] if s_idx in scan_failed_subs else pics,          # (čas v ms, velikost) každého paketu
         })
 
@@ -8988,18 +9723,33 @@ def build_hb_cmd_from_windows_json(
     eco_threads: int = 0,
     burn_in_mode: str = "separate",
     dts_hd_mode: str = "keep_both",
-    marker_dir=None
+    marker_dir=None,
+    hb_version=None
 ):
     """marker_dir (2.16.0-dev.3): složka úlohy pro soubor s názvy kapitol (zapíše se jen, když se názvy liší od zdroje);
     "" = náhled v editoru Manageru (bez zápisu), None = názvy kapitol se nepředávají (chování do 2.16.0-dev.2).
     burn_in_mode (R1, Nastavení → Video): "respect" = titulky s Burn In z HandBrake GUI se vypálí do obrazu,
     "separate" = uloží se jako samostatná stopa (chování do dev.43; i když Manager volbu neposílá).
-    dts_hd_mode: "keep_both" = podle HandBrake GUI, "merge" = vynechá nadbytečné DTS jádro, pokud je současně DTS-HD MA."""
+    dts_hd_mode: "keep_both" = podle HandBrake GUI, "merge" = vynechá nadbytečné DTS jádro, pokud je současně DTS-HD MA.
+    hb_version (2.17.0-dev.1): verze HandBrakeCLI, pro kterou se příkaz skládá (náhled v Manageru); jinak se zjistí
+    z hb_bin. Úloha s filtrem nebo mixdownem z HandBrake 1.12 a starší HandBrake → HbTooOld."""
     if not isinstance(job_node, dict):
         job_node = {}
     skip_a = set(skip_audio_indices or [])
     r_item = root_item if isinstance(root_item, dict) else {}
     ui_cfg = r_item.get("uiSettings") if isinstance(r_item.get("uiSettings"), dict) else {}
+    # HandBrake 1.12 (2.17.0-dev.1): verze spuštěného HandBrake (kontrola výsledku podle ní počítá kanály zvuku),
+    # fronta Windows GUI 1.12 (Task.VideoFilters) na pole úlohy, jak je zná zbytek převodníku
+    hb_ver = str(hb_version if hb_version is not None else (hb_cli_version(hb_bin) if hb_bin else "") or "")
+    if hb_ver:
+        _HB_RUN_VER["v"] = hb_ver
+        if isinstance(root_item, dict):
+            root_item["_hbc_hb"] = hb_ver
+    gui_task_video_filters_to_fields(job_node)
+    need_112 = job_needs_hb112(job_node, r_item)
+    if need_112 and hb_ver and hb_rules_ver(hb_ver) != "1.12":
+        raise HbTooOld(need_112, hb_ver)
+    lv_json = libhb_json_version(job_node, r_item, hb_ver or None)
     t_meta = r_item.get("Title") if isinstance(r_item.get("Title"), dict) else {}
     s_info = r_item.get("SourceTitleInfo") if isinstance(r_item.get("SourceTitleInfo"), dict) else {}
 
@@ -9070,15 +9820,10 @@ def build_hb_cmd_from_windows_json(
                 dur_f = max(1, ei - (si or 0))
                 cli.extend(["--stop-at", f"frames:{dur_f}"])
 
-    # Extrakce libhb FilterList podle ID (20/21=CROP_SCALE, 11=VFR, 17/18=ROTATE, 26/27=GRAYSCALE, 28/29=PAD)
-    flt_by_id = {}
-    if isinstance(f_arr, list):
-        for flt in f_arr:
-            if isinstance(flt, dict) and isinstance(flt.get("Settings"), dict):
-                fid = flt.get("ID")
-                if fid is not None:
-                    flt_by_id[int(fid)] = flt["Settings"]
-    flt_crop_scale = flt_by_id.get(20) or flt_by_id.get(21) or {}
+    # Filtry libhb JSON podle názvu: čísla HB_FILTER_* se liší podle verze HandBrake, která JSON vytvořila (2.17.0-dev.1;
+    # do 2.16 napevno 1.11: 20/21 = ořez a změna velikosti, 11 = VFR, 17/18 = otočení, 26/27 = odstíny šedi, 28/29 = okraje)
+    flt_named = libhb_filters_by_name(job_node, lv_json) if isinstance(f_arr, list) else {}
+    flt_crop_scale = flt_named.get("crop_scale") or flt_named.get("crop_scale_vt") or {}
 
     mw = job_node.get("MaxWidth") or pic_d.get("MaxWidth") or ui_cfg.get("PictureWidth") or pic_d.get("Width")
     mh = job_node.get("MaxHeight") or pic_d.get("MaxHeight") or ui_cfg.get("PictureHeight") or pic_d.get("Height")
@@ -9143,14 +9888,14 @@ def build_hb_cmd_from_windows_json(
     else:
         cli.append("--auto-anamorphic")
 
-    flt_rot = flt_by_id.get(17) or flt_by_id.get(18) or {}
+    flt_rot = flt_named.get("rotate") or flt_named.get("rotate_vt") or {}
     rot_a = int(job_node.get("Rotation") or ui_cfg.get("rotate") or flt_rot.get("angle") or 0)
     hf_v = 1 if (job_node.get("FlipVideo") or ui_cfg.get("hflip") or flt_rot.get("hflip")) else 0
     if rot_a != 0 or hf_v != 0:
         cli.append(f"--rotate=angle={rot_a}:hflip={hf_v}")
 
     pad_o = job_node.get("Padding")
-    flt_pad = flt_by_id.get(28) or flt_by_id.get(29) or {}
+    flt_pad = flt_named.get("pad") or flt_named.get("pad_vt") or {}
     if isinstance(pad_o, dict) and pad_o.get("Mode", 0) != 0:
         pt, pb, pl, pr = int(pad_o.get("Y", 0)), int(pad_o.get("Bottom", 0)), int(pad_o.get("X", 0)), int(pad_o.get("Right", 0))
         pc = str(pad_o.get("Color") or "black")
@@ -9227,7 +9972,7 @@ def build_hb_cmd_from_windows_json(
         if job_node.get("TurboAnalysisPass") or vid_d.get("Turbo"):
             cli.append("--turbo")
 
-    flt_vfr = flt_by_id.get(11) or {}
+    flt_vfr = flt_named.get("vfr") or {}
     fm = job_node.get("FramerateMode")
     if fm is None:
         if "mode" in flt_vfr:
@@ -9291,7 +10036,7 @@ def build_hb_cmd_from_windows_json(
             cli.append("--hdr-dynamic-metadata=dolbyvision")
         # 6 (vše) = výchozí chování CLI
 
-    if job_node.get("Grayscale") or vid_d.get("Grayscale") or ui_cfg.get("VideoGrayScale") or (26 in flt_by_id) or (27 in flt_by_id):
+    if job_node.get("Grayscale") or vid_d.get("Grayscale") or ui_cfg.get("VideoGrayScale") or ("grayscale" in flt_named) or ("grayscale_vt" in flt_named):
         cli.append("--grayscale")
 
     ex_a = job_node.get("ExtraAdvancedArguments") or job_node.get("AdvancedEncoderOptions") or vid_d.get("Options") or ui_cfg.get("VideoOptionExtra") or ""
@@ -9383,6 +10128,20 @@ def build_hb_cmd_from_windows_json(
         cli.append(f"--nlmeans={dn_val}" if dn_val else "--nlmeans")
         if not is_dn_c and dn_t and dn_t.lower() != "none":
             cli.extend(["--nlmeans-tune", dn_t])
+    elif dns == DN_BM3D or udns == "bm3d":
+        # BM3D (HandBrake 1.12, 2.17.0-dev.1): fronta Windows GUI 1.12 (Denoise = 3 z Task.VideoFilters), preset 1.12
+        cli.append(f"--bm3d={dn_val}" if dn_val else "--bm3d")
+    ubm = str(ui_cfg.get("PictureBM3DPreset") or "").strip().lower()
+    if ubm and ubm != "off" and not (dns == DN_BM3D or udns == "bm3d"):
+        # preset HandBrake 1.12 může mít BM3D i samostatně (libhb preset.c: PictureBM3DPreset vedle PictureDenoiseFilter)
+        ubc = str(ui_cfg.get("PictureBM3DCustom") or "").strip()
+        cli.append(f"--bm3d={ubc}" if (ubm == "custom" and ubc) else (f"--bm3d={ubm}" if ubm not in ("default", "custom") else "--bm3d"))
+
+    # Deband (HandBrake 1.12, 2.17.0-dev.1): DebandPreset / CustomDeband (z fronty GUI 1.12 nebo presetu), uiSettings
+    dbd = _gui_key(job_node.get("DebandPreset")) if job_node.get("DebandPreset") is not None else str(ui_cfg.get("PictureDebandPreset") or "off").strip().lower()
+    if dbd and dbd not in ("off", "none", "0"):
+        cdbd = str(job_node.get("CustomDeband") or ui_cfg.get("PictureDebandCustom") or "").strip()
+        cli.append(f"--deband={cdbd}" if (dbd == "custom" and cdbd) else (f"--deband={dbd}" if dbd not in ("default", "custom") else "--deband"))
 
     csm = job_node.get("ChromaSmooth", {}).get("Key", "off") if isinstance(job_node.get("ChromaSmooth"), dict) else str(ui_cfg.get("PictureChromaSmoothPreset") or "off")
     if csm and csm.lower() not in ("off", "none", "0"):
@@ -9428,15 +10187,25 @@ def build_hb_cmd_from_windows_json(
         ccsp = job_node.get("CustomColourspace") or ui_cfg.get("PictureColorspaceCustom") or ""
         cli.append(f"--colorspace={ccsp if (csp.lower() == 'custom' and ccsp) else csp}")
 
+    if not gui_task and not ui_cfg and flt_named:
+        # libhb JSON bez nastavení GUI (export fronty pro CLI, 2.17.0-dev.1): filtry přesně podle FilterList – vlastní
+        # nastavení „klíč=hodnota:…“ je totéž, co z nich libhb udělá. Do 2.16 se z tohoto tvaru bral jen ořez, změna
+        # velikosti, otočení, okraje, VFR a odstíny šedi – ostatní filtry se ztratily.
+        for name, opt in LIBHB_FILTER_CLI.items():
+            if name in flt_named:
+                txt = filter_settings_text(flt_named[name])
+                cli.append(f"{opt}={txt}" if txt else opt)
+
     sibling_fp = _resolve_sibling_tool(hb_bin, ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe", "ffprobe.exe"))
     premux_audio, premux_subs = probe_premux_streams_info(orig_source, ffprobe_bin=sibling_fp or None) if is_premux_src else ([], [])
 
     a_tr, a_en, a_mx, a_br, a_aq, a_nm, a_sr, a_gn, a_dr = [], [], [], [], [], [], [], [], []
+    out_a_src = []                 # číslo zdrojové stopy každé stopy výstupu – příznaky (mark_audio_flags)
+    a_fl = []                      # zvukové filtry výstupních stop (HandBrake 1.12, 2.17.0-dev.1)
     ordered_audio_titles = []
     seen_premux_passthru = set()
     used_premux_audio_modes = set()
-    # Přesná tabulka HB_AMIXDOWN z libhb (hb.dll): 4=stereo, 7=5point1, 9=7point1, 10=5_2_lfe
-    mx_map = {1: "mono", 2: "left_only", 3: "right_only", 4: "stereo", 5: "dpl1", 6: "dpl2", 7: "5point1", 8: "6point1", 9: "7point1", 10: "5_2_lfe"}
+    # Mixdown z libhb JSON je číslo HB_AMIXDOWN_* – podle verze HandBrake, která JSON vytvořila (hb_mixdown_cli)
     t_alist = t_meta.get("AudioList") or s_info.get("AudioTracks") or []
     src_audio_ord_map = _build_source_audio_ord_map(t_alist)
 
@@ -9510,6 +10279,7 @@ def build_hb_cmd_from_windows_json(
 
         if idx in skip_a:
             ordered_audio_titles.append(tn)
+            out_a_src.append((int(s_tr), sc))
             continue
 
         if is_premux_src and is_p:
@@ -9526,13 +10296,16 @@ def build_hb_cmd_from_windows_json(
             mxs = "auto"
         elif forced_ac3_from_premux:
             mxs = "stereo" if exp_ch_hint == 2 else "5point1"
-        elif isinstance(mx, dict):
-            mxs = mx.get("ShortName", "auto")
-        elif isinstance(mx, int):
-            mxs = mx_map.get(mx, "auto")
         else:
-            mxs = str(mx) if (mx and str(mx).lower() != "none") else "auto"
+            mxs = hb_mixdown_cli(mx, lv_json if is_libhb_a else "1.11")
+            if not mxs:
+                raw_mx = mx.get("ShortName") if isinstance(mx, dict) else mx
+                raw_s = str(raw_mx or "").strip()
+                # neznámý název nechat HandBrake (odmítne ho s chybou); automatický / „none“ = výchozí
+                mxs = raw_s if (raw_s and raw_s.lower() not in ("none", "auto") and not raw_s.lstrip("-").isdigit()) else "auto"
         a_mx.append(mxs)
+        a_fl.append([] if (is_p or forced_ac3_from_premux) else
+                    (compact_audio_filters(t.get("AudioFilters")) or (libhb_audio_filters(t) if is_libhb_a else [])))
 
         br = t.get("Bitrate")
         aq_v = t.get("Quality")
@@ -9573,10 +10346,18 @@ def build_hb_cmd_from_windows_json(
 
         a_nm.append(hb_cli_list_item(tn))
         ordered_audio_titles.append(tn)
+        out_a_src.append((int(s_tr), sc))
+
+    # Příznaky stop ze zdroje (2.17.0-dev.7): soubor se čte jen při převodu, ne pro náhled příkazu v editoru (marker_dir "")
+    src_a_flags, src_s_flags = ({}, {}) if (is_premux_src or not working_dest or marker_dir == "") else source_track_flags(
+        s_info, t_alist, t_meta.get("SubtitleList") or s_info.get("Subtitles") or [], str(orig_source or ""), sibling_fp)
 
     if working_dest:
         with _pending_audio_titles_lock:
             _pending_audio_titles[os.path.abspath(working_dest)] = list(ordered_audio_titles)
+            _pending_audio_flags[os.path.abspath(working_dest)] = [
+                {"f": src_a_flags.get(n, []), "lang": _norm_lang_group(str(x.get("LanguageCode") or x.get("Language") or ""), "")}
+                for n, x in out_a_src]
 
     if a_tr:
         cli.extend(["-a", ",".join(a_tr), "-E", ",".join(a_en)])
@@ -9594,6 +10375,8 @@ def build_hb_cmd_from_windows_json(
             cli.extend(["--gain", ",".join(a_gn)])
         if any(d != "0" for d in a_dr):
             cli.extend(["--drc", ",".join(a_dr)])
+        if any(a_fl):
+            cli.extend(audio_filters_cli(a_fl))
         cli.extend(["-A", ",".join(a_nm)])
         # HandBrakeCLI by stopám bez názvu doplnil název ze zdroje nebo „Stereo“ / „Surround“ (výchozí preset CLI) –
         # názvy ale už rozhodla fronta HandBrake (2.15.0-dev.20)
@@ -9819,13 +10602,22 @@ def build_hb_cmd_from_windows_json(
             so = t.get("SourceTrack") or t.get("ScannedTrack") or {}
             k = ("fas" if t.get("_is_fas") else "copy" if t.get("_auto_forced") else "only" if t.get("Forced")
                  else "src" if t.get("_src_forced") else "")
-            sub_kinds.append({"k": k, "lang": _norm_lang_group(str(so.get("LanguageCode") or so.get("Language") or ""),
-                                                               str(so.get("Name") or so.get("Language") or ""))})
+            try:
+                fl = list(src_s_flags.get(int(so.get("TrackNumber") or t.get("Track") or 0), []))
+            except (TypeError, ValueError):
+                fl = []
+            if "hearing_impaired" not in fl and any(SUB_SDH_NAME_RE.search(str(x)) for x in (so.get("Name"), job_subtitle_track_name(t)) if x):
+                fl.append("hearing_impaired")
+            if k in ("fas", "copy", "only"):          # jen vynucené z titulků pro neslyšící už pro neslyšící nejsou
+                fl = [x for x in fl if x != "hearing_impaired"]
+            sub_kinds.append({"k": k, "f": fl, "lang": _norm_lang_group(str(so.get("LanguageCode") or so.get("Language") or ""),
+                                                                        str(so.get("Name") or so.get("Language") or ""))})
         for x in ext_srt_tracks + ext_ssa_tracks:
             if not x["burn"]:
                 k = "src" if (SUB_FORCED_NAME_RE.search(x["name"] or "") or SUB_FILE_FORCED_RE.search(
                     os.path.splitext(os.path.basename(x["path"]))[0])) else ""
-                sub_kinds.append({"k": k, "lang": _norm_lang_group(x["lang"], "")})
+                sdh = SUB_SDH_NAME_RE.search(x["name"] or "") or SUB_FILE_SDH_RE.search(os.path.splitext(os.path.basename(x["path"]))[0])
+                sub_kinds.append({"k": k, "f": ["hearing_impaired"] if sdh else [], "lang": _norm_lang_group(x["lang"], "")})
         with _pending_audio_titles_lock:
             _pending_sub_forced[os.path.abspath(working_dest)] = sub_kinds
 
@@ -9957,6 +10749,8 @@ class DolbyVisionLost(RuntimeError):
 
 
 def job_error_code(exc) -> str:
+    if isinstance(exc, HbTooOld):
+        return "ERR_HB_OLD"                 # úloha potřebuje HandBrake 1.12 (2.17.0-dev.1) – Manager ji vrátí do fronty
     return "ERR_NO_DV" if isinstance(exc, DolbyVisionLost) else "ERR_HB_FAILED"
 
 
@@ -9985,6 +10779,18 @@ _HB_ERR_PREFIX_RE = re.compile(r"^ERROR:\s*")
 _HB_PROGRESS_RE = re.compile(r"Encoding: task \d+ of \d+, (\d+(?:\.\d+)?) %")
 _HB_ZERO_FRAMES_RE = re.compile(r"decoder done: 0 frames|sync: got 0 frames")
 _HB_WORK_RESULT_RE = re.compile(r"work result = (\d+)")
+# Ztracené snímky (2.17.0-dev.9): čím HandBrake zdroj dekóduje („+ decoder: qsv hevc 10-bit (p010le, sw)“, bez grafiky
+# „+ decoder: hevc 10-bit (yuv420p10le)“), chyby dekodéru obrazu a kolik snímků vyšlo
+_HB_DECODER_RE = re.compile(r"\+ decoder: (?:(\w+) (?:hwaccel )?)?(\w+) (\d+)-bit \(")
+_HB_DECODER_DONE_RE = re.compile(r"(\w+?)(?:_(?:qsv|cuvid|amf|mf|v4l2m2m|rkmpp))?-decoder done: (\d+) frames, (\d+) decoder errors")
+_HB_FRAMES_RE = re.compile(r"sync: got (\d+) frames, (-?\d+) expected")
+_HB_FPS_MIN_RE = re.compile(r"sync: framerate min (\d+(?:\.\d+)?) fps")
+HB_VIDEO_DECODERS = {"h264": "H.264", "hevc": "H.265", "av1": "AV1", "libdav1d": "AV1", "libaom": "AV1", "vp9": "VP9", "vp8": "VP8",
+                     "vvc": "H.266", "mpeg2video": "MPEG-2", "mpeg2": "MPEG-2", "mpeg1video": "MPEG-1", "mpeg4": "MPEG-4", "vc1": "VC-1",
+                     "wmv3": "VC-1", "h263": "H.263", "prores": "ProRes"}
+HB_LOST_ERRORS_MIN = 10            # méně chyb dekodéru = nejvýš pár snímků, kvůli kterým se film znovu nepřevádí
+HB_LOST_HOLE_FPS = 1.0             # díra v obraze: jeden snímek delší než sekunda …
+HB_LOST_HOLE_SHARE = 0.95          # … a chybí přes 5 % snímků
 _HB_DV_RE = re.compile(r"(scan: |\+ )dolby vision configuration record: .*?profile: (\d+).*?compatibility id: (\d+)")
 _HB_LAST_TASK_RE = re.compile(r"Encoding: task (\d+) of \1, (\d+\.\d+) %")
 HB_DV_ENCODERS = ("x265_10bit", "svt_av1_10bit", "vt_h265_10bit")    # jen tyhle kodéry HandBrake Dolby Vision zapíšou
@@ -10066,6 +10872,44 @@ class HbOutput:
         # Obraz (2.16.0-dev.29): co HandBrake ve zdroji našel (řádky „scan: …“) a co do výsledku zapíše („+ …“)
         self.pic_src, self.pic_exp, self.pic_enc = {}, {}, ""
         self.dv_nolib = False
+        # Dekódování a snímky (2.17.0-dev.9): dec_hw „qsv“ / „nvdec“ / "" = procesor, dec_fmt „hevc 10-bit“
+        self.dec_hw, self.dec_fmt = "", ""
+        self.dec_errors = 0
+        self.frames_got = self.frames_exp = None
+        self.fps_min = None
+
+    def _feed_decoder(self, cln):
+        if "+ decoder: " in cln:
+            m = _HB_DECODER_RE.search(cln)
+            if m and m.group(2) in HB_VIDEO_DECODERS:
+                self.dec_hw, self.dec_fmt = (m.group(1) or "").lower(), f"{m.group(2)} {m.group(3)}-bit"
+            return
+        m = _HB_DECODER_DONE_RE.search(cln)
+        if m:
+            if m.group(1) in HB_VIDEO_DECODERS:             # dekodéry zvuku hlásí totéž
+                self.dec_errors = max(self.dec_errors, int(m.group(3)))
+            return
+        m = _HB_FRAMES_RE.search(cln)
+        if m:
+            self.frames_got, self.frames_exp = int(m.group(1)), int(m.group(2))
+            return
+        m = _HB_FPS_MIN_RE.search(cln)
+        if m:
+            self.fps_min = float(m.group(1))
+
+    def frames_lost(self):
+        """Vynechal dekodér grafiky snímky? (2.17.0-dev.9) HandBrake při tom skončí s kódem 0 a film se zasekává: Quick Sync
+        udělal u 4K H.265 906 chyb a ze 1440 snímků zbylo 822. Pozná se to z chyb dekodéru, nebo když je v obraze díra přes
+        sekundu a chybí víc než 5 % snímků (samotný menší počet nic neznamená – odhad HandBrake je u proměnné snímkové
+        frekvence a u částí filmu vyšší). None = v pořádku nebo zdroj četl procesor."""
+        if self.dec_fmt and not self.dec_hw:
+            return None
+        got, exp = self.frames_got, self.frames_exp or 0
+        hole = (got is not None and exp > 0 and got < exp * HB_LOST_HOLE_SHARE
+                and self.fps_min is not None and self.fps_min < HB_LOST_HOLE_FPS)
+        if self.dec_errors < HB_LOST_ERRORS_MIN and not hole:
+            return None
+        return {"fmt": self.dec_fmt, "errors": self.dec_errors, "got": got, "exp": exp}
 
     def dv_lost(self, cmd):
         """Přijde převod o Dolby Vision? (2.16.0-dev.28) Ptá se po každém řádku; odpoví jednou, když začne samotný převod –
@@ -10144,6 +10988,8 @@ class HbOutput:
                 pass
         if _HB_ZERO_FRAMES_RE.search(cln):
             self.zero_frames = True
+        if "decoder" in cln or "sync: " in cln:
+            self._feed_decoder(cln)
         m = _HB_WORK_RESULT_RE.search(cln)
         if m:
             self.work_result = int(m.group(1))
@@ -10171,6 +11017,53 @@ class HbOutput:
         if self.max_pct > 0.0:
             return False
         return bool(self.zero_frames or self.work_result == 3 or any(_HB_HWDEV_ERR_RE.search(e) for e in self.errors))
+
+
+def video_format_label(fmt: str) -> str:
+    """„hevc 10-bit“ → „H.265 10-bit“, „h264 8-bit“ → „H.264“ (8 bitů se nepíše)."""
+    name, _, bits = str(fmt or "").partition(" ")
+    lab = HB_VIDEO_DECODERS.get(name, name.upper())
+    return lab if bits in ("", "8-bit") else f"{lab} {bits}"
+
+
+def hw_decode_known_lossy(hwd, hbo, probe) -> bool:
+    """Za běhu, jakmile HandBrake vypíše dekodér: formát, u kterého grafika tohoto počítače vynechává snímky?"""
+    return bool(hwd.get("used") and hbo.dec_hw and probe is not None and probe.hwdec_lossy(hwd.get("vendor"), hbo.dec_fmt))
+
+
+def hw_decode_retry_reason(hwd, hbo, returncode, known=False) -> str:
+    """Má se právě skončený převod zopakovat s dekódováním na procesoru? (volají oba workery po prvním pokusu)
+    "known" = tenhle formát grafika na tomto počítači čte špatně (převod se zastavil hned po rozpoznání zdroje),
+    "start" = dekódování se vůbec nerozběhlo (C, 2.15.0-dev.13), "lost" = grafika vynechala snímky (2.17.0-dev.9),
+    "" = ne."""
+    if not (hwd or {}).get("used"):
+        return ""
+    if known:
+        return "known"
+    if returncode != 0 and hbo.hw_decode_start_failure():
+        return "start"
+    return "lost" if hbo.frames_lost() else ""
+
+
+def hw_decode_lost_result(first, hbo) -> dict:
+    """Po zopakování s procesorem: čí to byla chyba? first = frames_lost() z pokusu s grafikou, hbo = výpis druhého pokusu.
+    who: "source" = zdroj je poškozený, chyby dekodéru hlásí i procesor (n = chyb), "gpu" = procesor je bez chyb a snímků je
+    s ním víc (n = kolik jich grafika vynechala z m), "same" = vyšlo totéž, film je v pořádku.
+    remember = chybovala jen grafika → formát si zapamatovat, aby se další film nemusel převádět dvakrát."""
+    got1, got2 = first.get("got"), hbo.frames_got
+    if hbo.dec_errors >= HB_LOST_ERRORS_MIN:
+        return {"who": "source", "n": hbo.dec_errors, "m": got2 or 0, "remember": False}
+    lost = max(0, got2 - got1) if got1 is not None and got2 is not None else 0
+    if lost >= HB_LOST_ERRORS_MIN:
+        return {"who": "gpu", "n": lost, "m": got2, "remember": bool(first.get("fmt"))}
+    return {"who": "same", "n": 0, "m": got2 or 0, "remember": bool(first.get("fmt")) and (first.get("errors") or 0) >= HB_LOST_ERRORS_MIN}
+
+
+def hw_decode_lost_estimate(first) -> tuple:
+    """(kolik snímků grafika vynechala, z kolika) – odhad po prvním pokusu, než je hotový ten druhý."""
+    got, exp = first.get("got"), first.get("exp") or 0
+    miss = max(0, exp - got) if got is not None else 0
+    return (miss or first.get("errors") or 0), exp
 
 
 # ==============================================================================
@@ -10422,6 +11315,8 @@ def job_error_detail(exc, limit: int = HB_ERROR_DETAIL_MAX) -> str:
     """Text chyby pro Manager (pole error_detail, nejvýš limit znaků). Dlouhé hlášení HandBrake se zkrátí uprostřed –
     začátek (kód, od 2.15.0-dev.16 i pojmenovaný pád, chybové řádky) zůstane, z konce výstupu jen poslední znaky.
     Jinak jako dřív (posledních limit)."""
+    if isinstance(exc, HbTooOld):
+        return ",".join(exc.need)[:limit]       # co úloha z HandBrake 1.12 potřebuje (2.17.0-dev.1) – Manager to rozepíše
     s = str(exc or "")
     if len(s) <= limit:
         return s
@@ -10510,58 +11405,7 @@ def hb_task_label(info) -> str:
     return f"{name} {n}/{of}" if of > 1 else name
 
 
-# HandBrake 1.11.x na Linuxu (chyba A): s „--enable-hw-decoding qsv“ si libhb nastaví číslo grafiky (adaptér 0) a FFmpeg
-# ho předá jako zařízení VAAPI, které čeká cestu k uzlu (/dev/dri/renderD128) → „No VA display found for device 0“.
-# Dekodér se pak přepne na procesor, ale kodér Quick Sync (totéž číslo) se nespustí: chyba 3 hned na začátku. Bez
-# dekódování na grafice zůstane číslo -1 a FFmpeg si grafiku Intel najde sám. Opraveno v HandBrake master (commit
-# 2b3466cda9, 11/2026: „pass the DRM render node as the QSV child device on Linux“), větev 1.11.x opravu nemá.
-HB_LINUX_QSV_DECODE_MIN = (1, 12)
 HW_DECODE_VENDOR = {"qsv": "intel", "nvdec": "nvidia"}
-# ------------------------------------------------------------------------------------------------------------------------
-# OBEZLIČKA B (2.15.0-dev.13) – ODSTRANIT, AŽ VYJDE HANDBRAKE S OPRAVOU (commit 2b3466cda9 = první vydání z master, nejspíš
-# 1.12). Kontrola v testech (t30 E8) to při každé dev verzi hlídá; postup odstranění je v CLAUDE.md („Obezličky k odstranění“).
-# Číslo grafiky „0“, které HandBrake 1.11.x předá FFmpegu, FFmpeg otevře jako soubor v aktuální složce. Worker proto HandBrake
-# spouští ze složky úlohy, kde je odkaz „0“ (a „1“…) na uzel grafiky Intel (/dev/dri/renderD128 …) – dekódování na grafice
-# pak funguje. Ověřeno 5. 12. 2026 s HandBrake 1.11.2 na integrované grafice Intel (4K HEVC 10-bit → qsv_h265_10bit): stejná
-# rychlost, procesor ~0,8 jádra místo ~3,5. Když by obezlička selhala, převod se zopakuje s dekódováním na procesoru (C).
-# S HandBrake od HB_LINUX_QSV_DECODE_MIN se nepoužije vůbec (hw_decode_blocked_by_hb), takže je neškodná i zapomenutá.
-HB_QSV_DEV_DIRNAME = "hb_qsv_dev"
-
-
-def intel_render_nodes(sys_drm: str = "/sys/class/drm", dev_dri: str = "/dev/dri") -> list:
-    """Uzly grafik Intel, které kontejner má (/dev/dri/renderD128 …), podle čísla – v pořadí čísel grafik HandBrake."""
-    try:
-        names = sorted((n for n in os.listdir(sys_drm) if re.match(r"^renderD\d+$", n)), key=lambda n: int(n[7:]))
-    except Exception:
-        return []
-    out = []
-    for n in names:
-        ven = _read_small(os.path.join(sys_drm, n, "device", "vendor")).lower().replace("0x", "")
-        node = os.path.join(dev_dri, n)
-        if ven == "8086" and os.path.exists(node):
-            out.append(node)
-    return out
-
-
-def hb_qsv_device_dir(base_dir: str, nodes=None) -> str:
-    """Obezlička B: složka s odkazy „0“, „1“… na uzly grafik Intel; z ní se HandBrake spustí. "" = nejde (není grafika Intel,
-    nejde zapisovat)."""
-    nodes = intel_render_nodes() if nodes is None else list(nodes)
-    if not nodes or not base_dir:
-        return ""
-    d = os.path.join(base_dir, HB_QSV_DEV_DIRNAME)
-    try:
-        os.makedirs(d, exist_ok=True)
-        for i, node in enumerate(nodes):
-            lp = os.path.join(d, str(i))
-            if os.path.islink(lp) and os.readlink(lp) == node:
-                continue
-            if os.path.lexists(lp):
-                os.remove(lp)
-            os.symlink(node, lp)
-        return d
-    except Exception:
-        return ""
 
 
 def hb_version_tuple(ver):
@@ -10600,38 +11444,14 @@ def hb_cmd_without_hw_decode(cmd) -> list:
     return out
 
 
-def hw_decode_blocked_by_hb(dec, hb_version, is_linux=None) -> bool:
-    """A: Quick Sync dekódování na Linuxu s HandBrake bez opravy (1.11.x a starší). Neznámá verze (noční build, vlastní
-    sestavení) se za chybnou nepovažuje – kdyby dekódování selhalo, převod se zopakuje s procesorem (C)."""
-    if is_linux is None:
-        is_linux = sys.platform.startswith("linux")
-    if str(dec or "").lower() != "qsv" or not is_linux:
-        return False
-    vt = hb_version_tuple(hb_version)
-    return vt is not None and vt[:2] < HB_LINUX_QSV_DECODE_MIN
-
-
-def plan_hw_decode(cmd, hb_version="", probe=None, is_linux=None, qsv_dir_fn=None):
-    """Před spuštěním převodu: (příkaz, info). Dekódování na grafice se vynechá, když na tomto workeru dřív selhalo
-    (C, skipped="failed"), nebo když ho tento HandBrake na Linuxu neumí a obejít to nejde (A, skipped="hb"). Jde-li to
-    obejít (B, qsv_dir_fn vrátí složku s odkazy na grafiku Intel), dekódování zůstane a HandBrake se spustí z té složky
-    (info["cwd"]). info: dec, vendor, used (převod dekóduje na grafice), skipped, cwd, workaround."""
+def plan_hw_decode(cmd, probe=None):
+    """Před spuštěním převodu: (příkaz, info). Dekódování na grafice se vynechá, když na tomto workeru dřív selhalo hned na
+    začátku (skipped="failed"). info: dec, vendor, used (převod dekóduje na grafice), skipped."""
     dec = hb_cmd_hw_decode(cmd)
-    info = {"dec": dec, "vendor": HW_DECODE_VENDOR.get(dec, ""), "used": bool(dec), "skipped": "", "cwd": "", "workaround": False}
-    if not dec:
-        return list(cmd or []), info
-    why = ""
-    blocked = hw_decode_blocked_by_hb(dec, hb_version, is_linux)
-    qdir = (qsv_dir_fn() or "") if (blocked and qsv_dir_fn is not None) else ""
-    if blocked and not qdir:
-        why = "hb"
-    elif probe is not None and info["vendor"] and probe.hwdec_failed(info["vendor"]):
-        why = "failed"
-    if why:
-        info.update(used=False, skipped=why)
+    info = {"dec": dec, "vendor": HW_DECODE_VENDOR.get(dec, ""), "used": bool(dec), "skipped": ""}
+    if dec and probe is not None and info["vendor"] and probe.hwdec_failed(info["vendor"]):
+        info.update(used=False, skipped="failed")
         return hb_cmd_without_hw_decode(cmd), info
-    if qdir:
-        info.update(cwd=qdir, workaround=True)
     return list(cmd or []), info
 
 
@@ -11134,13 +11954,8 @@ class GpuProbe:
     na grafice (test počká, nepřekáží jí). snapshot() jde do telemetrie jako diag["gpu"]."""
 
     def __init__(self, store_dir: str, tools_fn, busy_fn=None, log_fn=None, start_delay_s: float = 20.0,
-                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None, hint_fn=None, libdirs_fn=None,
-                 hb_version_fn=None, render_nodes_fn=None):
+                 detect_fn=None, list_fn=None, probe_fn=None, sample_fn=None, hint_fn=None, libdirs_fn=None):
         self.path = os.path.join(store_dir or ".", GPU_PROBE_FILE)
-        self.hb_version_fn = hb_version_fn      # verze HandBrakeCLI (Linux worker) – kvůli chybě A u dekódování (2.15.0-dev.13)
-        self._hb_ver = ""
-        self.render_nodes_fn = render_nodes_fn or intel_render_nodes
-        self._qsv_wa = False                    # obezlička B jde použít (kontejner má grafiku Intel) – ODSTRANIT s opravou HandBrake
         self.tools_fn = tools_fn
         self.busy_fn = busy_fn or (lambda: False)
         self.log_fn = log_fn or (lambda m: None)
@@ -11244,20 +12059,6 @@ class GpuProbe:
         """Jedno kolo: zjistí změny a případně spustí test. True = test proběhl."""
         now = time.time() if now is None else now
         hb, ff, fp = self._tools()
-        if hb and self.hb_version_fn is not None:
-            try:
-                ver = str(self.hb_version_fn(hb) or "")
-            except Exception:
-                ver = ""
-            wa = False
-            if hw_decode_blocked_by_hb("qsv", ver):
-                try:
-                    wa = bool(self.render_nodes_fn())
-                except Exception:
-                    wa = False
-            with self._lock:
-                self._hb_ver = ver
-                self._qsv_wa = wa
         with self._lock:
             force = self._force
         if not hb:
@@ -11431,6 +12232,25 @@ class GpuProbe:
             self._result = res
         self._save(res)
 
+    # Vynechané snímky (2.17.0-dev.9): paměť po formátech („hevc 10-bit“) – jiné formáty grafika čte dál. Zapisuje se, až
+    # když převod s procesorem potvrdí, že chyba byla v grafice; platí stejně dlouho jako hwdec_off.
+    # Platí pro každý převod toho formátu, i když to u dalšího může projít: je to náhodné. Měření 23. 12. 2026 (Quick Sync,
+    # 4K H.265, tentýž film): ze sedmi převodů ztratilo snímky pět, od začátku filmu i od prostředka, HandBrake 1.11.2 i 1.12.
+    def hwdec_lossy(self, vendor, fmt) -> bool:
+        with self._lock:
+            return bool(vendor and fmt) and fmt in ((self._result.get("hwdec_fmt") or {}).get(vendor) or {})
+
+    def note_hwdec_lossy(self, vendor, fmt, lost: int = 0, total: int = 0):
+        if not vendor or not fmt:
+            return
+        with self._lock:
+            res = dict(self._result or {})
+            allf = {v: dict(f) for v, f in (res.get("hwdec_fmt") or {}).items() if isinstance(f, dict)}
+            allf.setdefault(vendor, {})[str(fmt)[:40]] = {"ts": int(time.time()), "lost": int(lost), "total": int(total)}
+            res["hwdec_fmt"] = allf
+            self._result = res
+        self._save(res)
+
     def devices(self):
         """Poslední zjištěné grafiky (kopie), None = ještě nezjištěno / nejde zjistit."""
         with self._lock:
@@ -11464,15 +12284,15 @@ class GpuProbe:
                 out["why"] = str(res.get("why"))[:GPU_WHY_MAX]
             if self._prog:
                 out["prog"] = list(self._prog)
-            # Dekóduje procesor místo grafiky (2.15.0-dev.13): „hb“ = tento HandBrake na Linuxu neumí Quick Sync a obejít
-            # to nejde (A bez B), „failed“ = dekódování na grafice tu selhalo (C). Karta to ukáže, když je dekódování zapnuté.
+            # Dekóduje procesor místo grafiky (2.15.0-dev.13): „failed“ = dekódování na grafice tu selhalo. Karta to ukáže,
+            # když je dekódování zapnuté. „lost“ (2.17.0-dev.9) = jen vyjmenované formáty, u kterých grafika vynechávala snímky.
             hwdec = {}
+            for v, f in (res.get("hwdec_fmt") or {}).items():
+                if v in GPU_VENDOR_NAMES and isinstance(f, dict) and f:
+                    hwdec[v] = {"off": True, "why": "lost", "fmt": sorted({video_format_label(x) for x in f})[:6]}
             for v in (res.get("hwdec_off") or {}):
                 if v in GPU_VENDOR_NAMES:
                     hwdec[v] = {"off": True, "why": "failed"}
-            if hw_decode_blocked_by_hb("qsv", self._hb_ver) and not self._qsv_wa and any(
-                    isinstance(d, dict) and d.get("vendor") == "intel" for d in (devs or [])):
-                hwdec["intel"] = {"off": True, "why": "hb"}
             if hwdec:
                 out["hwdec"] = hwdec
         return out
@@ -12553,6 +13373,7 @@ class UdfImage:
             raise FramesError("udf", "no volume")
         if struct.unpack_from("<I", lvd, 212)[0] != FRAMES_SECTOR:
             raise FramesError("udf", "block size")
+        self.label = _udf_name(lvd[84:84 + min(lvd[211], 127)]).strip()[:100]      # název disku (jako ho ukazuje HandBrake)
         p = 440
         for _ in range(min(struct.unpack_from("<I", lvd, 268)[0], 16)):
             mtype, mlen = lvd[p], lvd[p + 1]
@@ -12623,10 +13444,12 @@ class UdfImage:
 
     def _meta_extents(self, m) -> list:
         """Metadatový oddíl: jeho bloky popisuje metadatový soubor ve fyzickém oddílu (poškozený → zrcadlo)."""
-        for loc in (m["loc"], m["mirror"]):
+        for i, loc in enumerate((m["loc"], m["mirror"])):
             try:
                 b = self._sect(self._phys(m["pnum"], loc))
                 t = _udf_tag(b)
+                if i == 0 and t:
+                    m["tag"] = t[0]                                  # 266 podle normy; 261 viz iso_needs_own_reader
                 if not t or t[0] not in (261, 266):
                     continue
                 _size, exts = self._fe_extents(b, ("phys", m["pnum"]))
@@ -13039,6 +13862,209 @@ def frames_bd_spots(reader, playlist: int, positions) -> tuple:
             continue
         out.append((m2ts, a, ln))
     return out, t
+
+
+# ------------------------------------------------------------------------------ ISO, které HandBrake ani 7-Zip neotevřou
+# (2.17.0-dev.8) Některá vydání Blu-ray mají popis metadatového souboru UDF zapsaný starším způsobem (File Entry, značka 261,
+# místo Extended File Entry, 266). Obraz je v pořádku a Windows i UdfImage ho přečtou, ale knihovna Blu-ray v HandBrake
+# (libudfread) i 7-Zip ho odmítnou. Potřebné soubory disku se proto přečtou odtud do složky BDMV a HandBrake i mkvmerge dostanou ji:
+#   sken v Přípravě (Manager, iso_local.py) – klipy jen v místech náhledů, zbytek souboru je „díra“, která nezabírá místo;
+#   převod (oba workery, iso_unpack_for_job) – celé klipy titulu do Temp, dál stejně jako Blu-ray ve složce.
+ISO_COPY_CHUNK = 8 << 20
+ISO_SMALL_MAX = 32 << 20               # playlisty, popisy klipů, index, názvy disku
+ISO_TREE_MAX = 20000
+ISO_MIN_PREVIEWS = 3                   # HandBrake 1.12 dělá nejméně 3 náhledy, i když se mu řekne míň
+
+
+def iso_needs_own_reader(path: str) -> bool:
+    """Blu-ray v ISO, které HandBrake ani 7-Zip neotevřou, ale UdfImage ano. Čte jen pár sektorů."""
+    if not str(path or "").lower().endswith(".iso") or not os.path.isfile(path):
+        return False
+    try:
+        with UdfImage(path) as u:
+            return any(m["kind"] == "meta" and m.get("tag") != 266 for m in u.maps) and u.find("BDMV/index.bdmv") is not None
+    except (FramesError, OSError):
+        return False
+
+
+def iso_tree(u, skip=("JAR", "BDJO", "AUXDATA")) -> list:
+    """Obsah složky BDMV v obrazu: [{"path", "size", "dir"}] v pořadí na disku (stejný tvar jako výpis 7-Zipu)."""
+    out = []
+
+    def walk(ref, pre, depth):
+        for name, is_dir, icb in u.listdir(ref).values():
+            if len(out) >= ISO_TREE_MAX:
+                return
+            if name in (".", "..") or "/" in name or "\\" in name:
+                continue
+            rel = f"{pre}/{name}"
+            if is_dir:
+                out.append({"path": rel, "size": 0, "dir": True})
+                if depth < 3 and name.upper() not in skip:
+                    walk(icb, rel, depth + 1)
+            else:
+                out.append({"path": rel, "size": int(u._entry(*icb, data=True)[0]), "dir": False})
+
+    for name, is_dir, icb in u.listdir(u.root).values():
+        if is_dir and name.upper() == "BDMV":
+            out.append({"path": name, "size": 0, "dir": True})
+            walk(icb, name, 1)
+    return out
+
+
+def iso_copy_file(u, rel: str, dst: str, ranges: list = None, on_bytes=None) -> int:
+    """Soubor z obrazu do dst. ranges = [(od, do)] jen tyhle úseky – zbytek zůstane jako díra (soubor má plnou velikost).
+    on_bytes(počet) po každém kusu (smí vyvolat výjimku = konec). Vrací zapsané bajty; zkrácený obraz → OSError."""
+    hit = u.find(rel)
+    if not hit:
+        raise FramesError("udf", rel)
+    size, exts = hit
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    done = 0
+    with open(dst, "wb") as f:
+        if exts and exts[0][0] == "embedded":
+            f.write(exts[0][1][:size])
+            return size
+        if ranges is not None:
+            f.truncate(size)
+        pos = 0
+        for start, ln in exts:
+            ln = min(ln, size - pos)
+            for a, b in ([(0, size)] if ranges is None else ranges):
+                a, b = max(a, pos), min(b, pos + ln)
+                if a >= b:
+                    continue
+                u.f.seek(start + (a - pos))
+                f.seek(a)
+                while a < b:
+                    d = u.f.read(min(ISO_COPY_CHUNK, b - a))
+                    if not d:
+                        raise OSError(errno.EIO, f"{os.path.basename(rel)}: {a} / {size}")
+                    f.write(d)
+                    a += len(d)
+                    done += len(d)
+                    if on_bytes is not None:
+                        on_bytes(len(d))
+            pos += ln
+        if pos < size:
+            raise OSError(errno.EIO, f"{os.path.basename(rel)}: {pos} / {size}")
+    return done
+
+
+def iso_copy_small(u, out_dir: str, tree: list, backup: bool = False) -> dict:
+    """Playlisty, popisy klipů, index a názvy disku do složky out_dir (backup: i záložní playlisty). → {"00800": obsah playlistu}."""
+    pls = {}
+    for it in tree:
+        up = it["path"].upper().split("/")
+        if it["dir"] or it["size"] > ISO_SMALL_MAX:
+            continue
+        if len(up) == 2 or (len(up) == 3 and up[1] in ("PLAYLIST", "CLIPINF")) or (len(up) == 4 and up[1:3] == ["META", "DL"] and up[3].endswith(".XML")) or \
+                (backup and len(up) == 4 and up[1:3] == ["BACKUP", "PLAYLIST"]):
+            dst = os.path.join(out_dir, *it["path"].split("/"))
+            iso_copy_file(u, it["path"], dst)
+            if up[1] == "PLAYLIST" and up[-1].endswith(".MPLS"):
+                with open(dst, "rb") as f:
+                    pls[up[-1][:-5]] = f.read()
+    return pls
+
+
+def iso_scan_view(iso: str, out_dir: str, items: list, scale: float = 1.0) -> dict:
+    """Složka BDMV pro sken HandBrake: items = [(playlist, počet náhledů)]. Klipy mají plnou velikost, ale data jen v místech,
+    kam HandBrake při skenu skočí (náhled i z n = i / (n + 1) délky titulu, od nejbližšího klíčového snímku), asi 6 sekund filmu –
+    na obraz i všechny zvukové stopy. → {"bytes"}; disk bez podpory děr → OSError."""
+    reader = _FramesIso(iso)
+    try:
+        u = reader.u
+        tree = iso_tree(u)
+        pls = iso_copy_small(u, out_dir, tree)
+        streams = {it["path"].split("/")[-1][:5]: it for it in tree if not it["dir"] and it["path"].upper().startswith("BDMV/STREAM/")
+                   and it["path"].upper().endswith(".M2TS")}
+        want = {}
+        for playlist, n in items:
+            its = frames_mpls_items(pls.get(f"{int(playlist):05d}") or b"")
+            dur = sum(b - a for _c, a, b in its) / FRAMES_T45
+            if not its or dur <= 0:
+                continue
+            size = sum(streams[c]["size"] for c in {c for c, _a, _b in its} if c in streams)
+            rate = size / dur
+            fwd, back = (int(max(lo, min(hi, rate * sec)) * scale) for lo, hi, sec in ((16 << 20, 96 << 20, 4.5), (4 << 20, 24 << 20, 1.5)))
+            n = max(ISO_MIN_PREVIEWS, int(n))
+            for sp in frames_bd_spots(reader, int(playlist), [dur * (i + 1) / (n + 1.0) for i in range(n)])[0]:
+                if sp is not None:
+                    want.setdefault(sp[0].split("/")[-1][:5], []).append((max(0, sp[1] - back) // 6144 * 6144, sp[1] + fwd))
+        total, checked = 0, False
+        for clip, rng in want.items():
+            it = streams.get(clip)
+            if it is None:
+                continue
+            merged = []
+            for a, b in sorted((a, min(b, it["size"])) for a, b in rng):
+                if merged and a <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+                else:
+                    merged.append((a, b))
+            dst = os.path.join(out_dir, *it["path"].split("/"))
+            if not checked and it["size"] > (256 << 20):
+                checked = True                                       # disk bez děr by zabral celou velikost klipu
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as f:
+                    f.truncate(it["size"])
+                if getattr(os.stat(dst), "st_blocks", 1 << 40) * 512 > (64 << 20):
+                    os.remove(dst)
+                    raise OSError(errno.ENOTSUP, "the folder does not support sparse files")
+            total += iso_copy_file(u, it["path"], dst, merged)
+        return {"bytes": total}
+    finally:
+        reader.close()
+
+
+def iso_unpack_for_job(iso: str, dst_dir: str, job_id: int, playlist: str, is_cancelled_fn, on_progress_fn) -> str:
+    """Titul Blu-ray (playlist „00800“) z obrazu, který HandBrake neotevře, do složky dst_dir – klipy celé. Vrací kořen disku.
+    Málo místa v Temp → OSError ENOSPC (jako stažení zdroje přes Manager), zrušená úloha → InterruptedError."""
+    # délka cesty: pod Windows nejvýš 260 znaků i s „BDMV\\STREAM\\00000.m2ts“
+    root = os.path.join(dst_dir, os.path.splitext(os.path.basename(iso))[0][:60].strip(" .") or "disc")
+    shutil.rmtree(dst_dir, ignore_errors=True)
+    os.makedirs(root, exist_ok=True)
+    try:
+        with UdfImage(iso) as u:
+            tree = iso_tree(u)
+            clips = {c for c, _a, _b in frames_mpls_items(iso_copy_small(u, root, tree).get(playlist) or b"")}
+            files = [it for it in tree if not it["dir"] and it["path"].upper().startswith("BDMV/STREAM/") and
+                     it["path"].upper().endswith(".M2TS") and it["path"].split("/")[-1][:5] in clips]
+            if not clips or len(files) < len(clips):
+                raise FramesError("no_playlist", f"{playlist}.mpls")
+            total, gb = sum(it["size"] for it in files), 1024 ** 3
+            need_b = total + min(10 * gb, total // 4) + gb // 2      # klipy a místo na převod
+            with _relay_todo_lock:
+                free_b = shutil.disk_usage(root).free - sum(v for k, v in _RELAY_TODO.items() if k != job_id)
+                if free_b < need_b:
+                    raise OSError(errno.ENOSPC, T('w_relay_no_space', f'{max(0, free_b) / gb:.1f}', f'{need_b / gb:.1f}', f'{total / gb:.1f}'))
+                _RELAY_TODO[job_id] = total
+            done, t0, last = [0], time.time(), [0.0, time.time()]
+
+            def _on_bytes(n):
+                now_t = time.time()
+                done[0] += n
+                _RELAY_TODO[job_id] = max(0, total - done[0])
+                remote = now_t - last[1] >= RELAY_REMOTE_CHECK_S
+                if remote:
+                    last[1] = now_t
+                if is_cancelled_fn(remote):
+                    raise InterruptedError("Cancelled")
+                if now_t - last[0] >= 0.5 or done[0] >= total:
+                    last[0] = now_t
+                    elap = max(0.001, now_t - t0)
+                    on_progress_fn(done[0] * 100.0 / max(1, total), done[0] / elap / (1024 * 1024), done[0], int(elap), now_t)
+
+            for it in files:
+                iso_copy_file(u, it["path"], os.path.join(root, *it["path"].split("/")), on_bytes=_on_bytes)
+        return root
+    except BaseException:
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        raise
+    finally:
+        with _relay_todo_lock:
+            _RELAY_TODO.pop(job_id, None)
 
 
 # ------------------------------------------------------------------------------ DVD: IFO, buňky, VOBU

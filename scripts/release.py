@@ -16,7 +16,8 @@ Kroky:
      commity, které na GitHubu nejsou, vydání se zastaví). Na main mohou být automatická vydání jen s novou sadou
      nástrojů (workflow Tools release, X.Y.Z+1) – obsazenou verzi skript odmítne a navrhne další volnou.
   3. scripts/bump_version.py <verze>, sada nástrojů (bod 5), pak odznaky docs/badges (release.svg = verze,
-     tools.svg = verze HandBrake a FFmpeg ze sady; scripts/badges.py)
+     tools.svg = verze HandBrake a FFmpeg ze sady; scripts/badges.py) a datum DEBIAN_REFRESH v obou Dockerfile
+     (= datum vydání: obrazy vydání dostanou poslední opravy balíčků Debianu, dev verze mezi vydáními ne)
   4. CHANGELOG.md: "## [<verze>] - Unreleased" -> "## [<verze>] - <datum>" (sekce verze musí existovat);
      sekce automatických vydání z main, které v dev chybí, se převezmou (pod vydávanou verzi)
   5. toolset.json = nejnovější zveřejněná sada nástrojů (tools.json z GitHubu, kontroly jako Manager);
@@ -207,6 +208,20 @@ def choose_toolset(mode: str, file_path: str) -> tuple:
     return rel["raw"], rel["tag"], desc
 
 
+DEBIAN_REFRESH_RE = re.compile(r"^(ARG DEBIAN_REFRESH=)(\S+)$", re.M)
+
+
+def refresh_debian(date_s: str) -> None:
+    """Datum v obou Dockerfile = datum vydání; tím se vrstva s balíčky Debianu sestaví znovu (apt-get upgrade)."""
+    for rel in ("Dockerfile.manager", "Dockerfile.worker"):
+        txt, crlf = _read_text(ROOT / rel)
+        new, n = DEBIAN_REFRESH_RE.subn(rf"\g<1>{date_s}", txt)
+        if n != 1:
+            raise SystemExit(f"[x] {rel}: čekám právě jeden řádek ARG DEBIAN_REFRESH=…, je jich {n}")
+        if new != txt:
+            _write_text(ROOT / rel, new, crlf)
+
+
 def _release_badge(ver: str) -> None:
     # odznak „release“ v README je lokální SVG (README nezávisí na shields.io)
     import badges
@@ -263,6 +278,8 @@ def main() -> int:
     # 3.–5. verze, sada nástrojů, odznaky (release + tools – verze ze sady), CHANGELOG
     step(apply, f"scripts/bump_version.py {ver}",
          lambda: subprocess.run([sys.executable, str(ROOT / "scripts" / "bump_version.py"), ver], cwd=ROOT, check=True))
+    step(apply, f"Dockerfile.manager, Dockerfile.worker: opravy balíčků Debianu k {date_s} (DEBIAN_REFRESH)",
+         lambda: refresh_debian(date_s))
     cur_set = tools_release.branch_set(ROOT)[0]
     if raw_ts is None:
         print(f"[=] toolset.json: {cur_set or 'žádná sada'} {ts_desc}")

@@ -31,6 +31,7 @@ import time
 import hb_catalog as hc
 
 PRESET_VERSION = {"VersionMajor": 72, "VersionMicro": 0, "VersionMinor": 0}   # HandBrake 1.11 (formát presetů)
+PRESET_VERSION_KNOWN = 78         # HandBrake 1.12 (2.17.0-dev.1): nejnovější formát presetů, který HB Cluster zná
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_IMPORT_PRESETS = 500
 NAME_MAX = 80
@@ -52,7 +53,16 @@ HBC_FOLDER = "HB Cluster"
 #     (17 / 18 – obraz se na televizi zvětšuje 2–4×) a anamorfní rozměry Automaticky (s Žádné by 16:9 PAL DVD
 #     720 × 576 vyšlo 720 × 404). Nejvýš 1920 × 1080 jako 1080p – zdroj „pod 700 řádků“ může být i 1280 × 536
 #     a nesmí se zmenšit. Prokládané DVD řeší Nastavení „Prokládaný zdroj: zapnout odstranění prokládání rovnou“.
+#   - generace 2 (2.17.0-dev.9, autor 23. 12. 2026): x265 4.4 (HandBrake 1.12) změnil vlastní předvolby – slow má bframes 8
+#     místo 4 a b-pyramid 2 místo 1, slower b-pyramid 2 místo 1 a intra-64x64. Při stejném RF pak vychází horší obraz
+#     (Digital by na stejnou kvalitu potřeboval o 15–21 % větší soubor). Presety proto mají původní hodnoty napsané:
+#     s HandBrake 1.11 se nemění nic, s 1.12 je nastavení x265 stejné jako s 1.11.
 # ------------------------------------------------------------------------------
+_X265_OLD = {"digital": "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1",                                   # generace 1
+             "analog": "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1:qcomp=0.65",
+             "purist": "no-sao=1:aq-mode=3:psy-rd=2.0:psy-rdoq=1.5:deblock=-1,-1:qcomp=0.65"}
+_X265_SLOW = ":b-pyramid=1:bframes=4"                       # hodnoty předvolby slow z x265 v HandBrake 1.11
+_X265_SLOWER = ":b-pyramid=1:intra-64x64=0"                 # totéž pro slower (bframes 8 má v obou)
 _HBC_BASE = {
     "AlignAVStart": False, "AudioAutomaticNamingBehavior": "unnamed",
     "AudioCopyMask": ["copy:aac", "copy:ac3", "copy:eac3", "copy:truehd", "copy:dts", "copy:dtshd", "copy:opus", "copy:flac"],
@@ -80,13 +90,13 @@ _HBC_BASE = {
     "SubtitleBurnDVDSub": False, "SubtitleLanguageList": ["any"], "SubtitleTrackNamePassthru": True,
     "SubtitleTrackSelectionBehavior": "all", "Type": 1, "VideoAvgBitrate": 0, "VideoColorMatrixCode": 0,
     "VideoColorRange": "auto", "VideoEncoder": "x265_10bit", "VideoFramerateMode": "vfr", "VideoGrayScale": False,
-    "VideoLevel": "auto", "VideoMultiPass": True, "VideoOptionExtra": "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1",
+    "VideoLevel": "auto", "VideoMultiPass": True, "VideoOptionExtra": _X265_OLD["digital"] + _X265_SLOW,
     "VideoPasshtruHDRDynamicMetadata": "all", "VideoPreset": "slow", "VideoProfile": "auto", "VideoQualitySlider": 20,
     "VideoQualityType": 2, "VideoScaler": "swscale", "VideoTune": "", "VideoTurboMultiPass": False,
     "x264UseAdvancedOptions": False,
 }
-_ANALOG_X265 = "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1:qcomp=0.65"
-_PURIST_X265 = "no-sao=1:aq-mode=3:psy-rd=2.0:psy-rdoq=1.5:deblock=-1,-1:qcomp=0.65"
+_ANALOG_X265 = _X265_OLD["analog"] + _X265_SLOW
+_PURIST_X265 = _X265_OLD["purist"] + _X265_SLOWER
 _P1080 = {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "off"}
 _PSD = {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "auto"}
 # ------------------------------------------------------------------------------
@@ -137,10 +147,14 @@ _HBC_DEFS = [
 ]
 # Generace presetů HB Clusteru – zapisuje se do výsledného MKV (tag ENCODING_PRESET_VER). Při změně parametrů
 # presetu zvýšit o 1 (t43 hlídá otisk parametrů každé generace).
-HBC_GEN = {"4K Analog": 1, "4K Digital": 1, "1080p Analog": 1, "1080p Digital": 1, "SD Analog": 1, "SD Digital": 1,
-           "4K Purist": 1, "AV1 4K Analog": 1, "AV1 4K Analog Original Grain": 1, "AV1 4K Digital": 1, "AV1 1080p Analog": 1,
+HBC_GEN = {"4K Analog": 2, "4K Digital": 2, "1080p Analog": 2, "1080p Digital": 2, "SD Analog": 2, "SD Digital": 2,
+           "4K Purist": 2, "AV1 4K Analog": 1, "AV1 4K Analog Original Grain": 1, "AV1 4K Digital": 1, "AV1 1080p Analog": 1,
            "AV1 1080p Analog Original Grain": 1, "AV1 1080p Digital": 1, "AV1 SD Analog": 1, "AV1 SD Analog Original Grain": 1,
            "AV1 SD Digital": 1}
+# Volby kodéru starších generací: úloha z presetu této generace, která je má beze změny, dostane při startu Manageru dnešní
+# (job_editor.refresh_hbc_presets) – {název: {generace: volby}}
+HBC_OLD_EXTRA = {n: {1: _X265_OLD["purist" if n.endswith("Purist") else "analog" if n.endswith("Analog") else "digital"]}
+                 for n, g in HBC_GEN.items() if g == 2}
 # Popisy pro export a pro případ, že web locales nemá (česky / anglicky)
 HBC_DESC = {
     "preset_desc_hbc_4k_analog": (
@@ -201,6 +215,40 @@ def hbc_presets() -> list:
         out.append({"key": "hbc:" + name, "name": name, "folder": HBC_FOLDER, "kind": "hbc", "desc_key": dkey,
                     "data": p, "set": "av1" if p["VideoEncoder"].startswith("svt_av1") else "x265", "gen": HBC_GEN.get(name, 1)})
     return out
+
+
+_HBC_BY_KEY = {}
+
+
+def hbc_preset_entry(key: str):
+    """Jeden preset HB Clusteru jako položka hbc_presets() (vlastní kopie) nebo None. Sestaví se jednou – dřív každé
+    hledání presetu sestavilo a zkopírovalo všechny (hromadný preset pro stovky úloh, 2.17.0-dev.4)."""
+    if not _HBC_BY_KEY:
+        _HBC_BY_KEY.update({x["key"]: x for x in hbc_presets()})
+    x = _HBC_BY_KEY.get(str(key or ""))
+    return copy.deepcopy(x) if x is not None else None
+
+
+def refresh_task(item: dict, preset_key: str = "", test: bool = False) -> bool:
+    """Úloha z presetu HB Clusteru starší generace: volby kodéru, které si uživatel nezměnil, převede na dnešní generaci
+    a číslo generace opraví. True = změněno (test = jen zjistit, nic neměnit)."""
+    hbo = item.get("HBCluster") if isinstance(item, dict) else None
+    t = item.get("Task") if isinstance(item, dict) else None
+    if not isinstance(hbo, dict) or not isinstance(t, dict):
+        return False
+    key = str(hbo.get("preset_key") or preset_key or "")
+    name = key[4:] if key.startswith("hbc:") else ""
+    try:
+        old = HBC_OLD_EXTRA.get(name, {}).get(int(hbo.get("preset_ver") or 0))
+    except (TypeError, ValueError):
+        return False
+    if old is None or str(t.get("ExtraAdvancedArguments") or "") != old:
+        return False
+    if test:
+        return True
+    t["ExtraAdvancedArguments"] = str(hbc_preset_entry(key)["data"]["VideoOptionExtra"])
+    hbo["preset_ver"] = HBC_GEN[name]
+    return True
 
 
 LANGUAGE_KEYS = ("AudioLanguageList", "SubtitleLanguageList")
@@ -561,7 +609,7 @@ def export_doc(presets: list, version: dict = None) -> dict:
 _DEINT_NAME = {0: "off", 1: "yadif", 2: "decomb", 3: "bwdif"}
 _COMB_NAME = {0: "off", 1: "custom", 2: "default", 3: "permissive", 4: "fast"}
 _DETEL_NAME = {0: "off", 1: "custom", 2: "default"}
-_DN_NAME = {0: "off", 1: "hqdn3d", 2: "nlmeans"}
+_DN_NAME = {0: "off", 1: "hqdn3d", 2: "nlmeans", 3: "bm3d"}      # 3 = BM3D (HandBrake 1.12, 2.17.0-dev.1)
 _SH_NAME = {0: "off", 1: "unsharp", 2: "lapsharp"}
 _FR_NAME = {0: "cfr", 1: "pfr", 2: "vfr"}
 _HDR_NAME = {0: "none", 2: "hdr10plus", 4: "dolbyvision", 6: "all"}
@@ -618,6 +666,10 @@ def preset_from_task(task: dict, base: dict, name: str, description: str = "") -
     p["PictureDeblockPreset"] = _k(t.get("DeblockPreset"), "Key", "off")
     p["PictureDeblockTune"] = _k(t.get("DeblockTune"), "Key", "medium")
     p["PictureDeblockCustom"] = str(t.get("CustomDeblock") or "")
+    dbd = _k(t.get("DebandPreset"), "Key", "off")
+    if dbd != "off" or "PictureDebandPreset" in p:        # Deband (HandBrake 1.12, 2.17.0-dev.1)
+        p["PictureDebandPreset"] = dbd
+        p["PictureDebandCustom"] = str(t.get("CustomDeband") or "")
     p["PictureSharpenFilter"] = _SH_NAME.get(int(t.get("Sharpen") or 0), "off")
     p["PictureSharpenPreset"] = _k(t.get("SharpenPreset"), "Key", "medium")
     p["PictureSharpenTune"] = _k(t.get("SharpenTune"), "Key", "none")
@@ -660,7 +712,8 @@ def preset_from_task(task: dict, base: dict, name: str, description: str = "") -
 # Klíče presetu, podle kterých GUI pozná „Upraveno“ (obraz, filtry, video – ne výběr stop)
 MODIFIED_KEYS = ("FileFormat", "PictureWidth", "PictureHeight", "PictureCropMode", "PictureKeepRatio", "PictureAllowUpscaling",
                  "PictureUseMaximumSize", "PicturePAR", "PicturePadMode", "VideoGrayScale", "PictureColorspacePreset",
-                 "PictureChromaSmoothPreset", "PictureDeblockPreset", "PictureSharpenFilter", "PictureDeinterlaceFilter",
+                 "PictureChromaSmoothPreset", "PictureDeblockPreset", "PictureDebandPreset", "PictureSharpenFilter",
+                 "PictureDeinterlaceFilter",
                  "PictureDetelecine", "PictureDenoiseFilter", "VideoEncoder", "VideoQualityType", "VideoQualitySlider",
                  "VideoAvgBitrate", "VideoPreset", "VideoTune", "VideoProfile", "VideoLevel", "VideoOptionExtra",
                  "VideoFramerate", "VideoFramerateMode", "ChapterMarkers", "Optimize", "AlignAVStart")
@@ -679,6 +732,7 @@ def modified_keys(task: dict, preset: dict) -> list:
              "PictureColorspacePreset": ("Colourspace", "CustomColourspace"),
              "PictureChromaSmoothPreset": ("ChromaSmooth", "ChromaSmoothTune", "CustomChromaSmooth"),
              "PictureDeblockPreset": ("DeblockPreset", "DeblockTune"),
+             "PictureDebandPreset": ("DebandPreset", "CustomDeband"),
              "PictureSharpenFilter": ("Sharpen", "SharpenPreset", "SharpenTune", "SharpenCustom"),
              "PictureDeinterlaceFilter": ("DeinterlaceFilter", "DeinterlacePreset", "CombDetect"),
              "PictureDetelecine": ("Detelecine",), "PictureDenoiseFilter": ("Denoise", "DenoisePreset", "DenoiseTune"),

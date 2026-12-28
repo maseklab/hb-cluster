@@ -142,6 +142,11 @@ if want hb; then
     # NVENC je v HandBrake zapnutý už ve výchozím stavu; AMD VCE na Linuxu běží jen s ovladačem AMD (AMF).
     HB_PKGS+=(libva-dev libdrm-dev clang llvm)
     HB_FLAGS+=(--enable-qsv --enable-nvenc --enable-nvdec --enable-vce)
+  else
+    # HandBrake 1.12 zapíná NVDEC ve výchozím stavu a FFmpeg pak potřebuje clang (--enable-cuda-llvm). Na arm64 ho
+    # sada nemá a nikdy neměla (do 1.11 byl NVDEC ve výchozím stavu vypnutý) – sestavení 21. 12. 2026 spadlo na
+    # konfiguraci FFmpeg. Výslovně vypnout, ať sada pro arm64 zůstane stejná jako dosud.
+    HB_FLAGS+=(--disable-nvdec)
   fi
   apt_install "${HB_PKGS[@]}"
   HB_TAR="HandBrake-$HB_VERSION-source.tar.bz2"
@@ -163,6 +168,7 @@ if want hb; then
   feat() { sed -n "s/^FEATURE\.$1[[:space:]]*=[[:space:]]*\([01]\)[[:space:]]*$/\1/p" build/GNUmakefile | tail -n 1; }
   REQUIRED="x265 numa libdovi"
   [ "$ARCH" = "amd64" ] && REQUIRED="$REQUIRED qsv nvenc nvdec vce"
+  [ "$ARCH" = "amd64" ] || [ "$(feat nvdec)" != "1" ] || fail "HandBrake configure: FEATURE.nvdec must be off on $ARCH"
   for f in $REQUIRED; do
     [ "$(feat "$f")" = "1" ] || fail "HandBrake configure: FEATURE.$f is not enabled"
   done

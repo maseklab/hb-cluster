@@ -1,6 +1,30 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.17.0] - 2026-12-28
+### Added
+- **HandBrake 1.12:** the tool set moves to HandBrake 1.12.0 (x265 4.4, SVT-AV1 4.3.1). Queues and presets from HandBrake 1.12 keep all their new options – BM3D and Deband filters, audio filters per track, 3.0, 4.0 and quad mixdowns, NVENC H.264 10-bit and Intel QSV VP9 – and a job that needs HandBrake 1.12 waits for a worker that has it.
+- **New options in the job editor:** *Filters* offers BM3D denoise and Deband (also in *Edit selected* for many jobs), every converted audio track has its own filters such as loudness normalization, dialogue enhance and a compressor, and the mixdown menu lists only what the codec and the source track can really make.
+- **Blu-ray `.iso` images that nothing else opens:** some releases use a non-standard file system that neither HandBrake nor 7-Zip can read. HB Cluster reads their titles, languages and Dolby Vision on its own, and the worker unpacks the film before encoding. Use *Read again* on such a source you added earlier.
+- **Track flags from the source:** *hearing impaired* (SDH), *original language*, *commentary* and *audio description* flags of a source file are written into the result, so players choose the right track by themselves.
+- **Log history:** *Live logs* go back up to 30 days (now, 24 hours, 7 or 30 days), and the details of a job have its own *Job log* – everything the Manager and the worker wrote about that film, also after it is done.
+- **NAS warnings:** a bar tells you when the NAS disk stops answering and when the volume with Inputs or Outputs is almost full (Settings → Storage & Network).
+
+### Changed
+- **Simpler Settings:** every page shows the options most people need, and *Advanced options* under the menu shows the rest – a page says when a hidden option differs from the default. Explanations are behind the *?* next to an option, or all at once with *Detailed help*.
+- **HB Cluster presets for H.265 look the same as before:** the new x265 changed what *slow* and *slower* mean, so these presets now carry the original values, and prepared and waiting jobs that use them are updated too. Your own presets and jobs from the HandBrake GUI are left as they are and follow the new x265: at the same RF expect a slightly different size and picture.
+- **Windows worker window:** *Folders from the Manager* fills in the folders set in the Manager again, and *Find* searches every network of the computer, so a VPN no longer hides the Manager.
+
+### Fixed
+- **Frames lost when the graphics card decodes the source:** with some sources (seen with 4K H.265 and Intel Quick Sync) the card skipped a large part of the frames while HandBrake reported success, and the film stuttered. The worker now checks every encode, encodes such a film again with decoding on the processor and remembers it for that format. Films encoded this way with an older version are worth checking.
+- **Manager on a slow or almost full NAS:** the web interface keeps answering and workers no longer lose the Manager when the disk cannot keep up, and the backup before an update runs in the background with progress.
+- **Hundreds of jobs in Prepare:** changing the preset, RF or track rules of a whole series and sending it to the queue takes seconds instead of minutes and shows its progress; before, it could end with *The action failed* although it was done.
+- **DTS-HD MA that starts later in the film:** the worker took such a track for plain DTS, so after Pre-Mux it could be missing and the film was encoded a second time directly from the disc, or a good film was marked *Differs from the plan*.
+- **Wrong subtitles or audio after Pre-Mux:** some discs carry hidden tracks that the playlist does not list. With them the worker could take a track of another language – Arabic subtitles instead of the second Czech ones – and the check after the encode did not notice. Tracks are now matched by their number on the disc, and the check knows all common languages.
+- **Filters from exported queues:** deinterlace, denoise, sharpen and other filters are no longer lost in queues from HandBrake 1.12 on Windows, from the Linux GUI and in queues exported for the CLI.
+- ***Completed* with a thousand jobs** and Prepare after a Manager restart open right away.
+- **Smaller fixes:** the completion time in *Completed* is in your time zone (it was shown in UTC), a space typed in the output name of the job editor no longer disappears, waiting Blu-ray jobs show the right source size and bitrate, the bin in *Prepare* also removes single selected jobs of a film, a clean address bar, moving the 100 % preview in the job editor with the mouse, and a bottom bar on phones that no longer jumps in Chrome.
+
 ## [2.16.0] - 2026-12-21
 ### Added
 - **Prepare tab (beta):** pick films, folders and Blu-ray or DVD discs (folders or ISO) in Inputs, and the Manager shows what they contain – titles, audio and subtitle tracks, HDR and Dolby Vision, bitrate – from the same HandBrake scan as the HandBrake GUI. Every film gets its job right away (preset, track rules, output name) with a state that says what to do next – *Check*, *Ready*, *In queue*, *Converting*, *Converted* – and you can search, filter, sort, change many jobs at once and send them to the queue without exporting anything from HandBrake.

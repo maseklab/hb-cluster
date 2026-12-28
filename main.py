@@ -43,12 +43,22 @@ import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastav
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 
+mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
+
 VERSION = getattr(mc, "APP_VERSION", mc.FALLBACK_VERSION)
 _enable_docs = str(os.getenv("HB_ENABLE_DOCS", "")).strip().lower() in ("1", "true", "yes")
 
 
+WEB_THREADS = 64                     # vlákna pro požadavky (výchozí anyio 40) – workery jich smějí mít nejvýš WORKER_INFLIGHT_MAX
+
+
 @asynccontextmanager
 async def _app_lifespan(app: FastAPI):
+    try:
+        anyio.to_thread.current_default_thread_limiter().total_tokens = WEB_THREADS
+    except Exception:
+        pass
+    mc.async_console_logging()          # výpis do logu kontejneru přes frontu (2.17.0-dev.3)
     await anyio.to_thread.run_sync(startup_event)
     try:
         yield
@@ -161,7 +171,7 @@ def db_scope(commit: bool = False, immediate: Optional[bool] = None):
                         db.rollback()
                     except Exception:
                         pass
-                    mc.logger.warning(f"DB commit failed (database is locked): {oe}")
+                    _note_db_busy()
                     raise HTTPException(status_code=503, detail="database_busy")
                 raise
     except HTTPException:
@@ -175,11 +185,30 @@ def db_scope(commit: bool = False, immediate: Optional[bool] = None):
             db.rollback()
         except Exception:
             pass
+        if isinstance(e, OperationalError) and _is_sqlite_lock_error(e):
+            # zámek databáze ani po 30 s (zápis visí – disk nestíhá): čisté 503, worker i web to zkusí znovu; do logu
+            # jeden krátký řádek za minutu (dřív víceřádkový výpis SQLAlchemy u každého požadavku, bod 8.56)
+            _note_db_busy()
+            raise HTTPException(status_code=503, detail="database_busy")
         mc.logger.error(f"DB scope error: {e}")
         raise
     finally:
         db.close()
         set_tx_immediate(prev_imm)
+
+
+_db_busy = {"n": 0, "logged": 0.0}
+_db_busy_lock = threading.Lock()
+
+
+def _note_db_busy():
+    now = time.time()
+    with _db_busy_lock:
+        _db_busy["n"] += 1
+        if now - _db_busy["logged"] < 60:
+            return
+        n, _db_busy["n"], _db_busy["logged"] = _db_busy["n"], 0, now
+    mc.append_manager_log(mc.T("api_db_busy", n))
 
 
 # ==============================================================================
@@ -192,6 +221,18 @@ SEC = sec.SecurityStore(
     log=lambda m: mc.append_manager_log(m),
 )
 _sec_reset_checked_at = [0.0]
+
+
+def _sec_reset_watch_loop():
+    """Soubor /data/reset_admin_password (zapomenuté heslo) – kontrola jednou za 10 s ve vlastním vlákně (2.17.0-dev.3)."""
+    while not _shutdown_done.is_set():
+        try:
+            _sec_reset_checked_at[0] = time.time()
+            if SEC.check_reset_flag():
+                sync_worker_approval_with_signin("reset_admin_password")
+        except Exception:
+            pass
+        _shutdown_done.wait(10)
 WREG = sec.WorkerRegistry(os.path.join(DATA_DIR, "worker_keys.json"), log=lambda m: mc.append_manager_log(m))
 # ID tohoto Manageru (posílá se v každé odpovědi; workery se na něj navážou – viz worker_core.check_manager_identity)
 # Při --selftest nic nezapisujeme na disk; reálné ID se načte / vytvoří v startup_event().
@@ -325,11 +366,8 @@ def _log_cross_site_refusal(why: str, method: str, path: str, ip: str) -> None:
 
 @fastapi_app.middleware("http")
 async def web_login_middleware(request: Request, call_next):
-    now = time.time()
-    if now - _sec_reset_checked_at[0] > 10:          # soubor pro obnovu hesla stačí hlídat jednou za 10 s
-        _sec_reset_checked_at[0] = now
-        if SEC.check_reset_flag():
-            sync_worker_approval_with_signin("reset_admin_password")
+    # Soubor pro obnovu hesla hlídá vlákno _sec_reset_watch_loop (2.17.0-dev.3) – middleware běží ve smyčce serveru
+    # a nesmí sahat na disk: zaseklý disk by zastavil celý web
     path = request.url.path or "/"
     xs_why = sec.cross_site_refusal(request.method, path, request.headers)
     if xs_why:
@@ -949,8 +987,17 @@ def startup_event():
     for target_fn in (mc.poll_directory, mc.ffprobe_worker_loop, mc.background_watcher_loop, mc.udp_discovery_responder_loop):
         threading.Thread(target=target_fn, daemon=True).start()
     threading.Thread(target=maintenance_loop, name="hb-maintenance", daemon=True).start()
+    threading.Thread(target=_sec_reset_watch_loop, name="hb-sec-reset", daemon=True).start()
+    try:
+        mc.STORAGE.start()                        # Inputs a Outputs: místo a jestli disk odpovídá – na pozadí (2.17.0-dev.3)
+    except Exception as e:
+        mc.logger.warning(f"storage probe start failed: {e}")
     try:
         prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
+        # 2.17.0-dev.4: nástroje Manageru (první spuštění na NASu trvá sekundy) se vyzkouší hned po startu na pozadí, potom vestavěné
+        # presety HandBrake; dřív to čekalo na první otevření webu (stav, Příprava i presety stály)
+        mc.warm_manager_tools(after=lambda: je.BUILTINS.ensure())
+        prep.warm_up()                            # verze HandBrakeCLI a přehled úloh na pozadí
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
     try:
@@ -965,6 +1012,10 @@ def startup_event():
         prep.repair_source_links()                # odeslané úlohy u zdroje s cizím číslem (odebraný zdroj, 2.16.0-dev.17)
     except Exception as e:
         mc.logger.warning(f"prep source links repair failed: {e}")
+    try:
+        je.refresh_hbc_presets()                  # úlohy z presetů HB Clusteru starší generace (2.17.0-dev.9)
+    except Exception as e:
+        mc.logger.warning(f"HB Cluster presets refresh failed: {e}")
     try:
         je.start_autofill()                       # předvyplnění úloh u načtených zdrojů (dávka, 2.16.0-dev.4)
     except Exception as e:
@@ -1018,7 +1069,8 @@ def shutdown_event():
         return
     _shutdown_done.set()
     try:
-        WREG.flush()
+        WREG.flush(3.0)                           # zápis na pozadí: počkat nejvýš 3 s (zaseklý disk vypnutí nezdrží)
+        SEC.wait_saved(2.0)
     except Exception:
         pass
     try:
@@ -1033,6 +1085,7 @@ def shutdown_event():
     except Exception:
         pass
     mc.shutdown_database_cleanly()
+    mc.LOG_WRITER.wait(0, 3.0)                    # poslední řádky logu na disk (nejvýš 3 s)
 
 
 # ==============================================================================
@@ -1515,6 +1568,8 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             if getattr(j, "is_paused", False) or j.id in ed_locked:
                 continue
             if no_dv and mc.job_wants_dv(j):
+                continue
+            if not mc.worker_hb_ok_for(worker_name, j):          # HandBrake 1.12 (2.17.0-dev.1)
                 continue
             if not can_premux and mc.job_needs_premux_worker(j):
                 continue
@@ -2130,6 +2185,7 @@ def api_v2_prep_add(data: PrepAddData):
 def api_v2_prep_sources(since: int = 0):
     svc.note_web()                               # otevřená Příprava: workery se ptají na skeny častěji (2.16.0-dev.19)
     res = prep.list_sources(since)
+    res["task"] = je.task_view()                 # hromadná akce na pozadí – i pro jiný prohlížeč a obnovenou stránku
     try:
         res["drafts"] = je.drafts_by_source()
     except Exception:
@@ -2496,6 +2552,13 @@ def api_v2_prep_draft_delete(did: int):
     return res if res.get("ok") else JSONResponse(res, status_code=409 if res.get("error") == "confirm" else 400)
 
 
+@fastapi_app.post("/api/v2/prep/drafts/remove")
+def api_v2_prep_drafts_remove(data: PrepIdsData):
+    """Koš v liště výběru: jen vybrané úlohy (2.17.0-dev.13); celé zdroje odebírá /api/v2/prep/remove."""
+    res = je.drafts_remove((data.ids or [])[:PREP_MAX_IDS])
+    return res if res.get("ok") else JSONResponse(res, status_code=404)
+
+
 @fastapi_app.post("/api/v2/prep/draft/{did}/reset")
 def api_v2_prep_draft_reset(did: int):
     """Vrátit výchozí (2.16.0-dev.15, R7): úloha znovu z výchozího presetu a pravidel stop, titul zůstane zaškrtnutý."""
@@ -2525,6 +2588,7 @@ class PrepMultiApplyData(BaseModel):
     draft_ids: List[int] = []
     set: Dict = {}
     remember: Optional[Dict] = None
+    background: bool = False       # 2.17.0-dev.4
 
 
 @fastapi_app.post("/api/v2/prep/multi/apply")
@@ -2536,7 +2600,11 @@ def api_v2_prep_multi_apply(data: PrepMultiApplyData):
         se = rem.get("season")
         rem = {"show": str(rem.get("show") or "")[:300],
                "season": int(se) if str(se if se is not None else "").isdigit() else None}
-    res = je.multi_apply((data.draft_ids or [])[:PREP_MAX_IDS], data.set or {}, rem)
+    dids, opts = (data.draft_ids or [])[:PREP_MAX_IDS], data.set or {}
+    if data.background:
+        res = je.task_start("multi", "multi", None, lambda: je.multi_apply(dids, opts, rem), n=len(dids))
+        return res if res.get("ok") else JSONResponse(res, status_code=409)
+    res = je.multi_apply(dids, opts, rem)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
@@ -2581,14 +2649,29 @@ class PrepBulkData(BaseModel):
     ids: List[int] = []
     draft_ids: List[int] = []
     value: Optional[Union[str, float, int]] = None
+    background: bool = False       # 2.17.0-dev.4: na pozadí s průběhem (web od dev.4), bez něj jako dřív
 
 
 @fastapi_app.post("/api/v2/prep/bulk")
 def api_v2_prep_bulk(data: PrepBulkData):
     """Hromadné úpravy vybraných zdrojů (Nové úlohy, 2.16.0-dev.4): preset, RF, pravidla stop znovu, verze 1080p,
     název podle šablony, Do fronty (jen Připraveno, v pořadí tabulky)."""
-    res = je.bulk(str(data.action or ""), (data.ids or [])[:PREP_MAX_IDS], data.value, (data.draft_ids or [])[:PREP_MAX_IDS])
+    action, ids, dids = str(data.action or ""), (data.ids or [])[:PREP_MAX_IDS], (data.draft_ids or [])[:PREP_MAX_IDS]
+    if data.background:
+        # 2.17.0-dev.4: stovky úloh trvají minuty – web dostane odpověď hned a průběh si čte z /api/v2/prep/task
+        if action not in je.BULK_ACTIONS:
+            return JSONResponse({"ok": False, "error": "bad_action"}, status_code=400)
+        res = je.task_start("bulk", action, data.value, lambda: je.bulk(action, ids, data.value, dids),
+                            n=len(dids) or len(ids))
+        return res if res.get("ok") else JSONResponse(res, status_code=409)
+    res = je.bulk(action, ids, data.value, dids)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
+
+
+@fastapi_app.get("/api/v2/prep/task")
+def api_v2_prep_task():
+    """Hromadná akce Přípravy na pozadí (2.17.0-dev.4): probíhá (kolik z kolika), nebo výsledek té poslední."""
+    return {"ok": True, "task": je.task_view()}
 
 
 class PrepNamingData(BaseModel):
@@ -2610,12 +2693,17 @@ class PrepSeriesPresetData(BaseModel):
     show: str
     season: Optional[int] = None
     preset_key: str = ""
+    background: bool = False       # 2.17.0-dev.4
 
 
 @fastapi_app.post("/api/v2/prep/series")
 def api_v2_prep_series(data: PrepSeriesPresetData):
     """Preset pro celý seriál nebo jednu sérii (zapamatuje se pro další díly, 2.16.0-dev.4)."""
-    res = je.set_series_preset(str(data.show or "")[:300], data.season, str(data.preset_key or "")[:200])
+    show, pk = str(data.show or "")[:300], str(data.preset_key or "")[:200]
+    if data.background:
+        res = je.task_start("series", "series", pk, lambda: je.set_series_preset(show, data.season, pk))
+        return res if res.get("ok") else JSONResponse(res, status_code=409)
+    res = je.set_series_preset(show, data.season, pk)
     return res if res.get("ok") else JSONResponse(res, status_code=400)
 
 
@@ -3240,11 +3328,27 @@ def get_next_job(
     storage_ok: Optional[str] = None
 ):
     _guard_worker_name(request, worker_name)
-    with job_assignment_lock:
-        return _get_next_job_locked(
+    # 2.17.0-dev.3: na zámek přidělování nejvýš 20 s – když visí disk, nečekají dotazy workerů donekonečna (každý drží vlákno)
+    if not job_assignment_lock.acquire(timeout=JOBS_NEXT_LOCK_WAIT_S):
+        raise HTTPException(status_code=503, detail="manager_busy")
+    try:
+        resp = _get_next_job_locked(
             worker_name, version, running, telemetry,
             power_mode_override, custom_cores_override, ui_lang_override, is_enabled_override, bool(update_blocked), held, storage_ok
         )
+    finally:
+        job_assignment_lock.release()
+    if isinstance(resp, dict) and "_src_orig" in resp:
+        # cesta zdroje v Inputs se dohledá až po uvolnění zámku (čte NAS – nesmí brzdit přidělování ostatním workerům)
+        orig_s = resp.pop("_src_orig")
+        try:
+            _, resp["verified_rel_source"], _ = mc.resolve_input_path_smart(orig_s, mc.get_manager_inputs_dir())
+        except Exception:
+            resp["verified_rel_source"] = ""
+    return resp
+
+
+JOBS_NEXT_LOCK_WAIT_S = 20.0
 
 
 def _poll_needs_write(worker_name: str, running, held, overrides) -> bool:
@@ -3510,11 +3614,14 @@ def _get_next_job_locked(
             # zápisové transakce pod zámkem přidělování
             old_out = not je.worker_supports_out_dir(version)
             old_pcm = not ad.worker_version_ok(version)
-            if (old_out or old_pcm) and wait_list:
+            old_iso = not je.worker_supports_iso_own(version)     # ISO, které HandBrake neotevře (2.17.0-dev.8)
+            if (old_out or old_pcm or old_iso) and wait_list:
                 pl_map = dict(db.query(models.Job.id, models.Job.hb_json_payload)
                               .filter(models.Job.id.in_([j.id for j in wait_list])).all())
                 if old_out:
                     wait_list = [j for j in wait_list if not je.job_has_out_dir(pl_map.get(j.id))]
+                if old_iso:
+                    wait_list = [j for j in wait_list if not je.job_has_iso_own(pl_map.get(j.id))]
                 if old_pcm:
                     wait_list = [j for j in wait_list
                                  if ad.worker_ok_for(pl_map.get(j.id), version, bool(getattr(j, "no_premux", False)))]
@@ -3532,6 +3639,8 @@ def _get_next_job_locked(
             wait_list = [j for j in wait_list if not _skip_failed_here(j)]
             if mc.worker_no_dv(worker_name):               # 2.16.0-dev.28: bez Dolby Vision film nepřevádět
                 wait_list = [j for j in wait_list if not mc.job_wants_dv(j)]
+            # 2.17.0-dev.1: úloha s filtrem nebo mixdownem z HandBrake 1.12 jen workeru, jehož HandBrake ho umí
+            wait_list = [j for j in wait_list if mc.worker_hb_ok_for(worker_name, j)]
 
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
@@ -3598,7 +3707,6 @@ def _get_next_job_locked(
                                                   "full_sec": round(float(chosen.video_duration_sec or 0), 1),
                                                   "exact": mc.job_range_is_exact(j_pl)}
                 orig_s = chosen.source_path or mc.extract_orig_source_from_payload(j_pl)
-                _, ver_rel_s, _ = mc.resolve_input_path_smart(orig_s, mc.get_manager_inputs_dir())
 
                 mc.job_heartbeats[jid] = now_t
                 mc.job_assigned_time[jid] = now_t
@@ -3616,7 +3724,8 @@ def _get_next_job_locked(
                 return {
                     "job_id": jid,
                     "payload": j_pl,
-                    "verified_rel_source": ver_rel_s,
+                    "verified_rel_source": "",
+                    "_src_orig": orig_s,        # get_next_job dohledá cestu v Inputs až mimo zámek (2.17.0-dev.3)
                     "use_local_temp": use_loc,
                     "staging_mode": stg_m,
                     "convert_ass_to_srt": mc.AppState.convert_ass_to_srt,
@@ -3757,7 +3866,9 @@ async def api_svc_result(tid: int, request: Request):
     if not w:
         raise HTTPException(status_code=400, detail="worker_name")
     data = body.get("data") if isinstance(body.get("data"), dict) else None
-    return svc.result(w, tid, bool(body.get("ok")), data, str(body.get("error") or "")[:300], bool(body.get("returned")))
+    # výsledek ukládá Příprava (mezipaměť, databáze) – ve vlákně, ne ve smyčce serveru (2.17.0-dev.3)
+    return await anyio.to_thread.run_sync(lambda: svc.result(w, tid, bool(body.get("ok")), data, str(body.get("error") or "")[:300],
+                                                             bool(body.get("returned"))))
 
 
 # ------------------------------------------------------------------------------
@@ -4321,6 +4432,21 @@ def worker_cancel_job(job_id: int, request: Request, data: JobCancelRequest = No
 def worker_reported_error(request: Request, job_id: int, data: ErrorData = None):
     _guard_worker_name(request, getattr(data, "worker_name", ""))
     caller_w = _hdr_worker_name(request) or str(getattr(data, "worker_name", "") or "").strip()
+    # 2.17.0-dev.3: je zdroj na Manageru? – zjistit PŘED zápisovou transakcí. Čte NAS; dřív se četl s drženým zámkem
+    # zápisu do databáze, takže pomalý NAS zdržel všechny ostatní zápisy (průběh úloh, web, Příprava).
+    nas_pre = None
+    if data and data.error_type in ("FILE", "NETWORK"):
+        try:
+            with db_scope() as db0:
+                j0 = db0.query(models.Job.source_path, models.Job.hb_json_payload, models.Job.worker_name).filter(
+                    models.Job.id == job_id).first()
+            if j0:
+                _, _, f0 = mc.resolve_input_path_smart(j0[0] or mc.extract_orig_source_from_payload(j0[1]), mc.get_manager_inputs_dir())
+                nas_pre = {"found": bool(f0), "gone": (not f0) and mc.sources_gone(j0[2] or caller_w)}
+        except HTTPException:
+            raise
+        except Exception:
+            nas_pre = None
     try:
         with db_scope(commit=True, immediate=True) as db:
             job = db.query(models.Job).filter(models.Job.id == job_id).first()
@@ -4353,15 +4479,18 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
             w_name = job.worker_name or caller_w
 
             if e_type in ("FILE", "NETWORK"):          # NETWORK dnes žádný worker neposílá – stejné chování jako FILE
-                orig_s = job.source_path or mc.extract_orig_source_from_payload(job.hb_json_payload)
-                _, _, found_mgr = mc.resolve_input_path_smart(orig_s, mc.get_manager_inputs_dir())
+                if nas_pre is None:
+                    orig_s = job.source_path or mc.extract_orig_source_from_payload(job.hb_json_payload)
+                    _, _, found_mgr = mc.resolve_input_path_smart(orig_s, mc.get_manager_inputs_dir())
+                    nas_pre = {"found": bool(found_mgr), "gone": None}
+                found_mgr = nas_pre["found"]
                 if found_mgr:
                     # zdroj na Manageru je → chyba je na straně workeru: úloha zpět, worker pauza / po 3× vypnout příjem
                     mc.note_worker_file_error(db, w_name)
                     mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
                     job.error_code = "ERR_NAS_UNREACHABLE"
                     job.error_detail = w_name or ""
-                elif mc.sources_gone(w_name):
+                elif (nas_pre["gone"] if nas_pre["gone"] is not None else mc.sources_gone(w_name)):
                     # vypadl NAS i pro Manager: úloha, kterou si worker vzal těsně předtím, počká ve frontě jako ostatní
                     # (hold_jobs_without_inputs) a pokus se nepočítá; do 2.16.0-dev.23 skončila chybou „zdroj nenalezen“
                     mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
@@ -4388,6 +4517,17 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 job.error_code = mc.ERR_NO_DV
                 job.error_detail = f"{prof}|{why}|{w_name or ''}"
                 mc.append_manager_log(mc.T("api_job_no_dv_enc" if why == "enc" else "api_job_no_dv", job_id, job.original_filename, w_name or "?", prof))
+                return {"success": True}
+            elif data and data.error_code == mc.ERR_HB_OLD:
+                # Úloha potřebuje HandBrake 1.12 a worker má starší (2.17.0-dev.1): zpět do fronty bez započteného pokusu,
+                # dostane ji jen worker s HandBrake 1.12 (worker_hb_ok_for)
+                need = str(data.error_detail or "")
+                job.hb_min = job.hb_min or "1.12"
+                mc.reset_job_for_requeue(job, priority=mc.next_top_priority(db), clear_errors=False)
+                job.error_code = mc.ERR_HB_OLD
+                job.error_detail = f"{need}|{mc.worker_hb_version(w_name or '')}|{w_name or ''}"
+                mc.append_manager_log(mc.T("api_job_hb_old", job_id, job.original_filename, w_name or "?",
+                                           mc.worker_hb_version(w_name or "") or "?"))
                 return {"success": True}
             elif data and data.error_code == "ERR_HELD_OUTPUT_LOST":
                 mc.mark_held_disk_job_lost(db, job, w_name or "")
@@ -4701,6 +4841,7 @@ def api_v2_get_state(request: Request):
                 "capability": cap_v,
                 "allow_4k": a4k_v,
                 "no_dv": mc.worker_no_dv(w_name),
+                "hb12": mc.hbx.ver_at_least(mc.worker_hb_version(w_name), "1.12"),   # HandBrake 1.12 (2.17.0-dev.1)
                 "staging_mode": (getattr(pol, "staging_mode", mc.AppState.default_staging_mode) if pol else mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
                 "power_mode": (getattr(pol, "power_mode", mc.AppState.default_power_mode) if pol else mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
                 "custom_cores": mc.parse_custom_cores_list(getattr(pol, "custom_cores", "")) if pol else [],
@@ -4752,11 +4893,14 @@ def api_v2_get_state(request: Request):
             "storage_mounts": {
                 "inputs_dir": mc.get_manager_inputs_dir(),
                 "outputs_dir": mc.get_manager_outputs_dir(),
-                "inputs_ok": os.path.exists(mc.get_manager_inputs_dir()),
-                "outputs_ok": os.path.exists(mc.get_manager_outputs_dir()) and os.access(mc.get_manager_outputs_dir(), os.W_OK),
+                # z hlídání na pozadí (2.17.0-dev.3) – stav na disk NASu nesahá
+                "inputs_ok": bool(mc.STORAGE.get("inputs").get("exists")),
+                "outputs_ok": bool(mc.STORAGE.get("outputs").get("exists")) and bool(mc.STORAGE.get("outputs").get("writable")),
                 "manager_engine": mgr_eng,
                 "output_storage": out_telem,
             },
+            "nas_volumes": mc.nas_volumes_view(),        # svazky s Inputs a Outputs: místo, téměř plný (2.17.0-dev.3)
+            "nas_stall": mc.nas_stall_view(),            # disk nestíhá (od kdy, kde)
             "settings": {
                 "ui_lang": mc.AppState.ui_lang,
                 "onboarding_done": bool(getattr(mc.AppState, "onboarding_done", False)),
@@ -4785,6 +4929,7 @@ def api_v2_get_state(request: Request):
                 "default_use_local_temp": mc.AppState.default_use_local_temp,
                 "default_prioritize_4k": mc.AppState.default_prioritize_4k,
                 "min_free_output_gb": mc.AppState.min_free_output_gb,
+                "nas_low_pct": mc.AppState.nas_low_pct,
                 "continue_encoding_on_disk_full": mc.AppState.continue_encoding_on_disk_full,
                 "telemetry_source": mc.AppState.telemetry_source,
                 "worker_cpu_source": mc.AppState.worker_cpu_source,
@@ -4825,6 +4970,13 @@ def api_v2_get_logs(worker_name: str = "ALL"):
     return mc.get_worker_logs_snapshot(worker_name)
 
 
+@fastapi_app.get("/api/v2/logs/history")
+def api_v2_logs_history(hours: float = 24.0, job_id: int = 0):
+    """Starší řádky logů ze souborů (2.17.0-dev.14): Živé logy → Období (hours), detail úlohy → Log úlohy (job_id)."""
+    d = mc.read_log_history(min(max(hours, 1.0), mc.LOG_KEEP_DAYS * 24.0), max(0, job_id))
+    return d if "error" not in d else JSONResponse(d, status_code=503)
+
+
 @fastapi_app.post("/api/v2/logs/clear")
 def api_v2_clear_logs(req: V2ClearLogsRequest):
     mc.clear_logs_buffer(req.target)
@@ -4859,7 +5011,11 @@ def api_v2_get_history(
     preset: str = "",
     sort: str = "completed_at",
     dir: str = "desc",
+    with_ids: int = 0,
 ):
+    """Dokončené úlohy. Web je bere po částech (limit, offset – 2.17.0-dev.7): první stránka je hned, zbytek na pozadí;
+    with_ids=1 přidá čísla všech úloh v pořadí, podle kterých web pozná, co už má a co mezitím zmizelo. Čísla a počet jdou
+    jen z indexu, celé řádky (za velkým zadáním úlohy) se čtou jen pro vrácenou část. limit=0 = všechno najednou."""
     with db_scope() as db:
         q_base = (
             db.query(models.Job)
@@ -4909,7 +5065,11 @@ def api_v2_get_history(
             q_ordered = q_ordered.limit(eff_limit)
 
         rows = [mc.serialize_job(j) for j in q_ordered.all()]
-        return {"history": rows, "total": total, "limit": eff_limit, "offset": eff_offset}
+        out = {"history": rows, "total": total, "limit": eff_limit, "offset": eff_offset}
+        if with_ids:
+            out["ids"] = [x[0] for x in q_base.with_entities(models.Job.id).order_by(
+                models.Job.completed_at.desc(), models.Job.id.desc()).all()]
+        return out
 
 
 @fastapi_app.get("/api/v2/jobs/{job_id}/inspect")
@@ -5767,6 +5927,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     mc.AppState.dts_hd_mode = str(req.settings["dts_hd_mode"])
                 if "min_free_output_gb" in req.settings and req.settings["min_free_output_gb"] is not None:
                     mc.AppState.min_free_output_gb = mc.clamp_num(req.settings["min_free_output_gb"], 1.0, 100000.0, mc.AppState.min_free_output_gb)
+                if "nas_low_pct" in req.settings and req.settings["nas_low_pct"] is not None:
+                    mc.AppState.nas_low_pct = mc.clamp_num(req.settings["nas_low_pct"], 0.0, 50.0, mc.AppState.nas_low_pct)
                 if "worker_cpu_source" in req.settings or "worker_ram_source" in req.settings:
                     if str(req.settings.get("worker_cpu_source")) in mc.VALID_TELEMETRY_SOURCES:
                         mc.AppState.worker_cpu_source = str(req.settings["worker_cpu_source"])
@@ -6005,6 +6167,59 @@ def api_v2_worker_gpu_retest(worker_name: str):
 
 # Komprese (D1) jako poslední = nejvnější middleware: komprimuje už hotové odpovědi.
 fastapi_app.add_middleware(SelectiveGZipMiddleware)
+
+
+# ------------------------------------------------------------------------------
+# 2.17.0-dev.3: workery nesmějí obsadit všechna vlákna. Když disk NASu nestíhá (22. 12. 2026), dotazy workerů visí na
+# zápisu do databáze nebo na zámku přidělování; workery po vypršení posílají další a vlákna pro požadavky (i pro web)
+# došla – web přestal odpovídat. Krátkých dotazů workerů smí běžet najednou nejvýš WORKER_INFLIGHT_MAX, další dostanou
+# hned 503 „Manager nestíhá“ a worker to zkusí znovu (jako u výpadku). Přenosy filmů (relay) a odhlášení se nepočítají.
+# ------------------------------------------------------------------------------
+WORKER_INFLIGHT_MAX = 16
+_WORKER_LIMIT_SKIP = ("/relay_download", "/relay_upload", "/relay_source_info")
+
+
+def worker_request_limited(path: str, headers) -> bool:
+    """Krátký dotaz workeru, který se počítá do limitu? (headers = seznam dvojic bajtů z ASGI)"""
+    if not path.startswith(("/api/workers/", "/api/jobs/")) or path.endswith(_WORKER_LIMIT_SKIP) or path == "/api/workers/leaving":
+        return False
+    for k, v in headers or ():
+        if k == b"user-agent":
+            return b"HB-Cluster-Worker/" in v
+    return False
+
+
+class WorkerTrafficLimiter:
+    def __init__(self, app):
+        self.app = app
+        self.inflight = 0
+        self.refused = 0
+        self.refused_logged_at = 0.0
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or not worker_request_limited(scope.get("path") or "", scope.get("headers")):
+            await self.app(scope, receive, send)
+            return
+        if self.inflight >= WORKER_INFLIGHT_MAX:
+            self.refused += 1
+            now = time.time()
+            if now - self.refused_logged_at > 60:
+                self.refused_logged_at = now
+                mc.append_manager_log(mc.T("api_worker_requests_refused", self.inflight, self.refused))
+                self.refused = 0
+            await send({"type": "http.response.start", "status": 503, "headers": [
+                (b"content-type", b"application/json"), (b"retry-after", b"5"), (b"connection", b"close"),
+                (b"x-hb-manager-id", str(MANAGER_ID or "").encode()), (b"x-hb-manager-version", mc.MANAGER_VERSION.encode())]})
+            await send({"type": "http.response.body", "body": b'{"detail":"manager_busy"}'})
+            return
+        self.inflight += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.inflight -= 1
+
+
+fastapi_app.add_middleware(WorkerTrafficLimiter)
 
 
 def run_selftest() -> int:

@@ -243,7 +243,7 @@ def order_audio_by_quality(tracks: list, langs: list) -> list:
 
 
 _MIX_CH = {"mono": 1, "left_only": 1, "right_only": 1, "stereo": 2, "dpl1": 2, "dpl2": 2, "5point1": 6, "6point1": 7,
-           "7point1": 8, "5_2_lfe": 8}
+           "7point1": 8, "5_2_lfe": 8, "3point0": 3, "4point0": 4, "quad": 4, "7point1_sdds": 8}   # + HandBrake 1.12
 _ENC_FAMILY = {"flac16": "flac", "flac24": "flac", "alac16": "alac", "alac24": "alac", "truehd": "truehd",
                "pcm16": "pcm", "pcm24": "pcm", "copy:dts": "dts"}
 
@@ -1052,7 +1052,8 @@ JOB_OPT_ADDONS = ("lpcm", "dts", "forced", "clean")
 _OPT_RES = {
     "enc_preset": re.compile(r"^[A-Za-z0-9_.-]{1,24}$"),
     "deint": re.compile(r"^(off|(bwdif|yadif|decomb):[a-z0-9_]{1,24})$"),
-    "denoise": re.compile(r"^(off|nlmeans:[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?|hqdn3d:[a-z0-9_]{1,24})$"),
+    "denoise": re.compile(r"^(off|nlmeans:[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?|(hqdn3d|bm3d):[a-z0-9_]{1,24})$"),   # bm3d 2.17.0-dev.2
+    "deband": re.compile(r"^(off|default|custom)$"),                          # Deband (HandBrake 1.12, 2.17.0-dev.2)
     "sharpen": re.compile(r"^(off|(unsharp|lapsharp):[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?)$"),
 }
 PRESET_KEY_RE = re.compile(r"^(hbc|hb|user):.{1,190}$")

@@ -5032,6 +5032,9 @@ class WorkerWindow:
         self._field(b, "name", wc.T("wnd_f_name"), a.name_var)
         self._field(b, "in", wc.T("wnd_f_in"), a.in_var, (wc.T("wnd_pick"), "folder", a.browse_in))
         self._field(b, "out", wc.T("wnd_f_out"), a.out_var, (wc.T("wnd_pick"), "folder", a.browse_out))
+        # 2.17.0-dev.7: smazané nebo přepsané složky vrátit na ty z Nastavení Manageru
+        UiButton(b, self.ui, wc.T("wnd_mgr_folders"), icon="refresh", size="s", command=a.folders_from_manager_clicked,
+                 tip=wc.T("wnd_mgr_folders_tip")).pack(anchor="w", pady=(self.ui.px(12), 0))
 
     def _refresh_unsaved(self):
         """Lišta „Neuložené změny“ u Připojení."""
@@ -6085,7 +6088,8 @@ class HandBrakeWorkerApp:
         self.log(wc.T('w_searching_hb_cluster_manager'))
 
         def _run_disc():
-            disc_url, resp = wc.discover_manager_udp()
+            cur = wc.sanitize_manager_url(self.config.get("server_url") or "")
+            disc_url, resp = wc.discover_manager_udp(known=[cur, *(self.config.get("known_manager_urls") or [])])
             if disc_url:
                 def _apply():
                     self.url_var.set(disc_url)
@@ -6097,7 +6101,17 @@ class HandBrakeWorkerApp:
                 self.run_in_main_thread(_apply)
             else:
                 self.log(wc.T('w_no_manager_responded_udp'))
-                self.run_in_main_thread(lambda: self.win.dialog(wc.T("wnd_nofind_t"), wc.T("wnd_nofind_d"), [(wc.T("wnd_understood"), "check", "pri", None)], icon="search"))
+                # 2.17.0-dev.7: hledání v síti nic nenašlo, ale worker svůj Manager na dosavadní adrese má → říct to
+                real = wc.probe_manager_url(cur) if cur else ""
+                other = ((resp or {}).get("_foreign_managers") or [""])[0]
+                if real:
+                    self.log(wc.T('w_find_have_mgr', real))
+                    args = (wc.T("wnd_find_have_t"), wc.T("wnd_find_have_d", real)), dict(icon="check", tone="info")
+                elif other:
+                    args = (wc.T("wnd_nofind_t"), wc.T("wnd_nofind_other", other)), dict(icon="search")
+                else:
+                    args = (wc.T("wnd_nofind_t"), wc.T("wnd_nofind_d")), dict(icon="search")
+                self.run_in_main_thread(lambda: self.win.dialog(*args[0], [(wc.T("wnd_understood"), "check", "pri", None)], **args[1]))
 
         threading.Thread(target=_run_disc, daemon=True).start()
 
@@ -7571,7 +7585,7 @@ class HandBrakeWorkerApp:
         self._last_udp_discovery_ts = time.time()
         try:
             cur = str(self.config.get("server_url") or "").rstrip("/")
-            disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True)
+            disc_url, disc_resp = wc.discover_manager_udp(port=UDP_DISCOVERY_PORT, timeout=2.5, prefer_bound=True, known=[cur])
             bound_id = wc.bound_manager_id()
             resp_mid = str((disc_resp or {}).get("manager_id") or "").strip()
             new = wc.probe_manager_url(disc_url) if disc_url and (not bound_id or not resp_mid or resp_mid == bound_id) else ""
@@ -7783,6 +7797,36 @@ class HandBrakeWorkerApp:
         for var, k in ((self.in_var, "inputs_dir"), (self.out_var, "outputs_dir")):
             if not str(var.get() or "").strip():
                 var.set(self.get_cfg_share_dir(k))
+
+    def folders_from_manager_clicked(self):
+        """Do polí Připojení doplní složky nastavené v Manageru (i ty, které uživatel dřív smazal) – uloží je až Uložit a ověřit.
+        Přihlášení k NASu si worker z Manageru bere průběžně sám."""
+        url = wc.sanitize_manager_url(self.config.get("server_url") or "")
+
+        def _run():
+            d = None
+            try:
+                r = api_request("GET", f"{url}/api/workers/{self.config.get('worker_name') or socket.gethostname()}/config", timeout=6)
+                d = r.json() if r.status_code == 200 else None
+            except Exception:
+                d = None
+            self.run_in_main_thread(lambda: _apply(d))
+
+        def _apply(d):
+            got = [(var, wc.sanitize_path((d or {}).get(k))) for var, k in ((self.in_var, "win_default_inputs_dir"), (self.out_var, "win_default_outputs_dir"))]
+            ok = [(wc.T("wnd_understood"), "check", "pri", None)]
+            if not isinstance(d, dict):
+                self.win.dialog(wc.T("wnd_mgr_folders"), wc.T("wnd_mgr_folders_err", url or "?"), ok)
+            elif not any(v for _var, v in got):
+                self.win.dialog(wc.T("wnd_mgr_folders"), wc.T("wnd_mgr_folders_none"), ok, icon="folder", tone="info")
+            elif all(str(var.get() or "").strip() == v for var, v in got if v):
+                self.win.dialog(wc.T("wnd_mgr_folders"), wc.T("wnd_mgr_folders_same"), ok, icon="check", tone="info")
+            else:
+                for var, v in got:
+                    if v:
+                        var.set(v)
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _adopt_manager_folders(self, d: dict) -> bool:
         """Nezadané složky doplní výchozími z Manageru – kromě těch, které uživatel schválně smazal. True = změna."""
@@ -9665,6 +9709,7 @@ class HandBrakeWorkerApp:
         keep_temp_for_disk_hold = False
         use_relay_mode = False           # výsledek odejde přes Manager
         src_relay = False                # zdroj přišel přes Manager (leží v Temp, nikam dál se nekopíruje)
+        iso_own = ""                     # ISO, které HandBrake neotevře – titul se z něj vybalí do Temp (2.17.0-dev.8)
         shared_src_e = None          # sdílená kopie zdroje (2.15, D-1) – na konci úlohy se pustí
         encode_completed_ok = False
         saved_meta_obj = None
@@ -9781,6 +9826,56 @@ class HandBrakeWorkerApp:
                         pass
                     return
 
+            iso_src_d = os.path.join(j_tmp, "ISO_SRC")
+            last_iso = [0.0, -1, 0.0]
+
+            def _on_iso_prog(prog, spd, copied_b, elap_s, now_t):
+                tot_b = int(copied_b * 100.0 / prog) if prog > 0 else 0
+                with self.jobs_lock:
+                    if job_id in self.active_jobs:
+                        self.active_jobs[job_id].update(progress=prog, fps_current=0.0, fps_avg=0.0, speed_mbps=round(spd, 2), transferred_bytes=copied_b,
+                                                        src_size_bytes=tot_b, elapsed_sec=elap_s, step_message=wc.T('w_iso_own_step'))
+                if now_t - last_iso[0] > 0.6:
+                    self.update_job_ui(job_id, "copy", prog, speed=spd, done_b=copied_b, total_b=tot_b, elapsed=elap_s, note=wc.T('w_iso_own_step'))
+                    last_iso[0] = now_t
+                if int(prog) >= last_iso[1] + 10 and now_t - last_iso[2] > 8.0:
+                    self.log(wc.T('w_id_iso_own_prog', job_id, f'{prog:.0f}', f'{spd:.0f}'))
+                    last_iso[1], last_iso[2] = int(prog), now_t
+
+            def _unpack_iso() -> str:
+                """Titul úlohy z ISO, které HandBrake ani 7-Zip neotevřou, do Temp – dál se převádí jako Blu-ray ve složce."""
+                self.update_job_ui(job_id, "copy", note=wc.T('w_iso_own_step'))
+                try:
+                    api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/staging", timeout=5)
+                except Exception:
+                    pass
+                last_iso[0], last_iso[1], last_iso[2] = 0.0, -1, 0.0
+                self.log(wc.T('w_id_iso_own', job_id, os.path.basename(iso_own), wc.expected_bd_playlist(job_node, it)))
+                out_d = wc.iso_unpack_for_job(iso_own, iso_src_d, job_id, wc.expected_bd_playlist(job_node, it), _check_cancel, _on_iso_prog)
+                with self.jobs_lock:
+                    if job_id in self.active_jobs:
+                        self.active_jobs[job_id].update(progress=0.0, speed_mbps=0.0, transferred_bytes=0, step_message="")
+                return out_d
+
+            if wc.expected_bd_playlist(job_node, it) and wc.iso_needs_own_reader(orig_s):
+                iso_own = orig_s
+                try:
+                    orig_s = _unpack_iso()
+                except OSError as iso_err:
+                    if getattr(iso_err, "errno", 0) != errno.ENOSPC and getattr(iso_err, "winerror", 0) != 112:
+                        raise
+                    self.log(wc.T('w_id_iso_own_no_space', job_id, iso_err))
+                    try:
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": "ERR_WORKER_DISK_FULL", "error_detail": str(iso_err)[-250:], "version": CURRENT_VERSION}, timeout=5)
+                    except Exception:
+                        pass
+                    return
+                if src_relay:                         # stažený obraz už není potřeba, vybalený titul zůstane do konce převodu
+                    try:
+                        os.remove(iso_own)
+                    except OSError:
+                        pass
+
             self.update_job_ui(job_id, "probe")
             hb_bin = jt.get("hbcli")
             src_sz, v_in, a_in, mpls_n = wc.probe_source_size_and_bitrates(
@@ -9814,7 +9909,7 @@ class HandBrakeWorkerApp:
             orig_d = os.path.normpath(os.path.join(st_p, *out_parts, d_base))
             tmp_orig_d = orig_d + ".tmp"
             if not use_relay_mode:
-                o_refuse = wc.output_target_refusal(orig_d, orig_s, self.get_inputs_dir())
+                o_refuse = wc.output_target_refusal(orig_d, iso_own or orig_s, self.get_inputs_dir())
                 if o_refuse:
                     tmp_orig_d = ""                       # nic v cílové složce nemazat ani nevytvářet
                     raise RuntimeError(o_refuse)
@@ -9825,7 +9920,7 @@ class HandBrakeWorkerApp:
 
             base_orig_s = orig_s
             # Titulky ze souboru přidané v editoru Manageru: cesta na tomto workeru podle složky zdroje (2.16.0-dev.3)
-            srt_missing = wc.remap_external_subtitles(job_node, base_orig_s)
+            srt_missing = wc.remap_external_subtitles(job_node, iso_own or base_orig_s)
             if srt_missing:
                 self.log(wc.T('w_id_srt_missing', job_id, ', '.join(srt_missing)))
             base_src_sz = src_sz
@@ -9871,6 +9966,8 @@ class HandBrakeWorkerApp:
                 if _pm_try == 1:
                     _cleanup_premux_retry_artifacts()
                     orig_s = base_orig_s
+                    if iso_own and not os.path.isdir(orig_s):
+                        orig_s = base_orig_s = _unpack_iso()  # po Pre-Muxu se smazal, ať v Temp nezabírá místo dvakrát
                     src_sz = base_src_sz
                     phys_sz = base_phys_sz
                     v_in = base_v_in
@@ -9887,7 +9984,7 @@ class HandBrakeWorkerApp:
 
                 do_stg = False
                 s_low = orig_s.lower()
-                if not src_relay:
+                if not src_relay and not iso_own:
                     if staging_mode == "Všechny formáty":
                         do_stg = True
                     elif staging_mode == "Jen ISO" and s_low.endswith(".iso"):
@@ -9965,6 +10062,8 @@ class HandBrakeWorkerApp:
                                 pm_stat = "OK"
                                 if pm_p.startswith(j_tmp):
                                     do_stg = False
+                                if iso_own and not src_relay:
+                                    shutil.rmtree(iso_src_d, ignore_errors=True)
                                 job_node["Title"] = 1
                                 if isinstance(job_node.get("Source"), dict):
                                     job_node["Source"]["Title"] = 1
@@ -10151,9 +10250,8 @@ class HandBrakeWorkerApp:
                     eco_mode=(eff_pm in ("ECO", "HYBRID_ECO", "CUSTOM")), eco_threads=eco_t_cmd,
                     burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
                 )
-                # Dekódování na grafice (2.15.0-dev.13): dřív na tomto počítači selhalo (C) → dekóduje procesor, kodér
-                # grafiky zůstává. Chyba HandBrake 1.11 s číslem grafiky (A) se týká jen Linuxu – na Windows je číslo správně.
-                cmd, hwd = wc.plan_hw_decode(cmd, "", self.gpu_probe)
+                # Dekódování na grafice (2.15.0-dev.13): když na tomto počítači dřív selhalo, dekóduje procesor, kodér grafiky zůstává
+                cmd, hwd = wc.plan_hw_decode(cmd, self.gpu_probe)
                 if hwd["skipped"]:
                     self.log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
                 self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
@@ -10181,7 +10279,7 @@ class HandBrakeWorkerApp:
                     l_pct = -1
                     hbo = wc.HbOutput()      # posledních 15 řádků, chybové řádky z celého běhu (2.15.0-dev.13)
                     hbt = wc.HbTasks()       # který krok HandBrake běží – hledání titulků, dva průchody (2.15.0-dev.17)
-                    dv_err = None
+                    dv_err, hd_known = None, False
                     with self.jobs_lock:
                         if job_id in self.active_jobs:
                             self.active_jobs[job_id]["hb_task"] = {}
@@ -10210,6 +10308,10 @@ class HandBrakeWorkerApp:
                         dv_err = hbo.dv_lost(cmd)
                         if dv_err:
                             wc.kill_process_tree(hb_p, wait_s=2.0)          # bez Dolby Vision nepřevádět (2.16.0-dev.28)
+                            break
+                        if _hd_try == 0 and wc.hw_decode_known_lossy(hwd, hbo, self.gpu_probe):
+                            hd_known = True                     # tenhle formát grafika čte špatně (2.17.0-dev.9) → rovnou procesorem
+                            wc.kill_process_tree(hb_p, wait_s=2.0)
                             break
                         if hbt.feed(ln):
                             # jiný krok HandBrake (2.15.0-dev.17): Manager a okno ukážou který, do logu jeden řádek
@@ -10298,16 +10400,27 @@ class HandBrakeWorkerApp:
                     if dv_err:
                         raise dv_err
 
-                    # C (2.15.0-dev.13): dekódování na grafice selhalo hned na začátku (žádný snímek) → stejný převod hned
-                    # znovu s dekódováním na procesoru; počítač si to pamatuje (do nového testu grafiky), kodér se neblokuje
-                    if (_hd_try == 0 and hb_p.returncode != 0 and self.is_running and hwd["used"]
-                            and hbo.hw_decode_start_failure()):
-                        self.log(wc.T('w_id_hwdec_retry_cpu', job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
-                        if hbo.errors:
-                            self.log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
-                        self.gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                    # Zopakovat s dekódováním na procesoru (kodér grafiky zůstává): dekódování se nerozběhlo – počítač si to pamatuje
+                    # do nového testu grafiky (C, 2.15.0-dev.13), grafika vynechala snímky, nebo je to o tomto formátu už známo (2.17.0-dev.9)
+                    hd_why = wc.hw_decode_retry_reason(hwd, hbo, hb_p.returncode, hd_known) if (_hd_try == 0 and self.is_running) else ""
+                    if hd_why:
+                        hd_ven = wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])
+                        hd_lost = None
+                        if hd_why == "start":
+                            self.log(wc.T('w_id_hwdec_retry_cpu', job_id, hd_ven))
+                            if hbo.errors:
+                                self.log(f"ID {job_id}: HandBrake: {' | '.join(hbo.errors)}")
+                            self.gpu_probe.note_hwdec_failure(hwd["vendor"], hbo.errors[0] if hbo.errors else "")
+                        elif hd_why == "known":
+                            self.log(wc.T('w_id_hwdec_known_lossy', job_id, hd_ven, wc.video_format_label(hbo.dec_fmt)))
+                        else:
+                            hd_lost = hbo.frames_lost()
+                            hd_n, hd_m = wc.hw_decode_lost_estimate(hd_lost)
+                            self.log(wc.T('w_id_hwdec_lost', job_id, hd_ven, hd_n, hd_m, hd_lost["errors"]))
+                            job_devs.append({"k": "hwdec_retry", "info": True, "p": {"n": hd_n, "m": hd_m}})
+                            _set_devs()
                         cmd = wc.hb_cmd_without_hw_decode(cmd)
-                        hwd = dict(hwd, used=False, retried=True)
+                        hwd = dict(hwd, used=False, retried=hd_why, lost=hd_lost)
                         try:
                             if os.path.isfile(w_dest):
                                 os.remove(w_dest)
@@ -10318,7 +10431,24 @@ class HandBrakeWorkerApp:
                                 self.active_jobs[job_id]["progress"] = 0.0
                         self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
                         continue
-                    if _hd_try == 1 and hb_p.returncode != 0 and self.is_running and hbo.max_pct <= 0.0:
+                    if hwd.get("lost") and hb_p.returncode == 0 and self.is_running:
+                        # s procesorem je hotovo: vynechala snímky grafika, nebo je poškozený zdroj?
+                        hd_ven = wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])
+                        hd_res = wc.hw_decode_lost_result(hwd["lost"], hbo)
+                        job_devs[:] = [d for d in job_devs if d.get("k") != "hwdec_retry"]
+                        if hd_res["who"] == "gpu":
+                            self.log(wc.T('w_id_hwdec_lost_gpu', job_id, hd_ven, hd_res["n"], hd_res["m"]))
+                            job_devs.append({"k": "hwdec_lost", "info": True, "p": {"n": hd_res["n"], "m": hd_res["m"]}})
+                        elif hd_res["who"] == "source":
+                            self.log(wc.T('w_id_hwdec_lost_source', job_id, hd_res["n"]))
+                            job_devs.append({"k": "src_errors", "p": {"n": hd_res["n"]}})
+                        else:
+                            self.log(wc.T('w_id_hwdec_lost_same', job_id))
+                        if hd_res["remember"]:
+                            self.gpu_probe.note_hwdec_lossy(hwd["vendor"], hwd["lost"]["fmt"], hd_res["n"], hd_res["m"])
+                            self.log(wc.T('w_id_hwdec_lost_remember', job_id, wc.video_format_label(hwd["lost"]["fmt"])))
+                        _set_devs()
+                    if hwd.get("retried") == "start" and hb_p.returncode != 0 and self.is_running and hbo.max_pct <= 0.0:
                         # ani s procesorem se převod nerozběhl → příčina není v dekódování, paměť zrušit
                         self.gpu_probe.clear_hwdec_failure(hwd["vendor"])
                         self.log(wc.T('w_id_hwdec_retry_failed', job_id))
@@ -10345,6 +10475,8 @@ class HandBrakeWorkerApp:
                 if not lpcm_tr:
                     if not src_relay:
                         shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
+                    if iso_own and (_pm_try == 1 or not pm_done):
+                        shutil.rmtree(iso_src_d, ignore_errors=True)
                     wc.SHARED_SOURCES.release(shared_src_e, job_id)      # zdroj už není potřeba (D-1)
                     shared_src_e = None
                     pm_tmp_f = os.path.join(j_tmp, "premux_source.mkv")

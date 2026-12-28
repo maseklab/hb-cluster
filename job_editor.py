@@ -28,6 +28,8 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 
+from sqlalchemy import String, cast
+
 import models
 import manager_core as mc
 import addons as ad
@@ -35,6 +37,7 @@ import prep
 import presets as ps
 import job_builder as jb
 import hb_catalog as hc
+import hb_compat as hbx      # úlohy z HandBrake 1.12 (2.17.0-dev.1)
 import prep_rules as pr
 import media_names as mn
 import disc_titles as dt
@@ -60,7 +63,8 @@ EDITABLE_TASK_KEYS = (
     "CustomDeinterlaceSettings", "CombDetect", "CustomCombDetect", "Detelecine", "CustomDetelecine", "Denoise",
     "DenoisePreset", "DenoiseTune", "CustomDenoise", "Grayscale", "Rotation", "FlipVideo", "Sharpen", "SharpenPreset",
     "SharpenTune", "SharpenCustom", "DeblockPreset", "DeblockTune", "CustomDeblock", "Padding", "Colourspace",
-    "CustomColourspace", "ChromaSmooth", "ChromaSmoothTune", "CustomChromaSmooth", "VideoEncodeRateType",
+    "CustomColourspace", "ChromaSmooth", "ChromaSmoothTune", "CustomChromaSmooth", "DebandPreset", "CustomDeband",
+    "VideoEncodeRateType",
     "VideoEncoder", "VideoColourRange", "VideoProfile", "VideoLevel", "VideoPreset", "VideoTunes",
     "ExtraAdvancedArguments", "FramerateMode", "Framerate", "Quality", "VideoBitrate", "MultiPass", "TurboAnalysisPass",
     "PasshtruHDRDynamicMetadata", "AudioTracks", "AudioPassthruOptions", "AudioFallbackEncoder", "SubtitleTracks",
@@ -239,7 +243,8 @@ def list_presets() -> dict:
         it["hbc_set"] = it["key"] in popts
         it["own_langs"] = it["key"] in own      # jiné jazyky nebo pořadí zvuku než Nastavení (2.16.0-dev.24)
     return {"items": items, "builtin": BUILTINS.status(), "default": getattr(mc.AppState, "prep_default_preset", "auto"),
-            "interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", False)), "hb_version": prep.hb_version()}
+            "interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", False)),
+            "hb_version": prep.hb_version_nowait()}      # bez čekání na HandBrakeCLI (2.17.0-dev.4; web ji z presetů nepoužívá)
 
 
 def get_preset(key: str):
@@ -383,14 +388,14 @@ def rules_for(preset_key: str, preset: dict, job_mode: str = "") -> tuple:
 def _get_preset_raw(key: str):
     k = str(key or "")
     if k.startswith("hbc:"):
-        for x in ps.hbc_presets():
-            if x["key"] == k:
-                d = copy.deepcopy(x["data"])
-                ps.set_languages(d, _rules_now())          # jazyky jen na jednom místě (Nastavení → Příprava, 2.16.0-dev.24)
-                d["PresetDescription"] = ps.hbc_description(x["desc_key"], _lang())
-                return d, _meta(x["key"], x["name"], x["folder"], "hbc", d, d["PresetDescription"], x["desc_key"],
-                                ver=x["gen"])
-        return None, None
+        x = ps.hbc_preset_entry(k)                         # vlastní kopie, bez sestavování všech (2.17.0-dev.4)
+        if x is None:
+            return None, None
+        d = x["data"]
+        ps.set_languages(d, _rules_now())                  # jazyky jen na jednom místě (Nastavení → Příprava, 2.16.0-dev.24)
+        d["PresetDescription"] = ps.hbc_description(x["desc_key"], _lang())
+        return d, _meta(x["key"], x["name"], x["folder"], "hbc", d, d["PresetDescription"], x["desc_key"],
+                        ver=x["gen"])
     if k.startswith("user:"):
         try:
             pid = int(k.split(":", 1)[1])
@@ -494,7 +499,8 @@ def import_presets(raw: bytes, replace: bool = False) -> dict:
         ver, items = ps.parse_import(raw)
     except ps.ImportError_ as e:
         return {"ok": False, "error": e.code}
-    if int(ver.get("VersionMajor") or 0) > ps.PRESET_VERSION["VersionMajor"] + 5:
+    known = max(ps.PRESET_VERSION_KNOWN, int((BUILTINS.version or {}).get("VersionMajor") or 0))
+    if int(ver.get("VersionMajor") or 0) > known + 5:   # 2.17.0-dev.1: presety HandBrake 1.12 (78) dřív „příliš nové“
         return {"ok": False, "error": "too_new", "detail": str(ver.get("VersionMajor"))}
     hb = prep.hb_binary()
     if not hb:
@@ -728,12 +734,13 @@ def delete_preset(key: str) -> dict:
                 ser.pop("preset", None)
                 src.titles_sel = json.dumps(sel, ensure_ascii=False)
                 n_refs += 1
-    for did in redo:                         # až po úklidu presetu série a dílů – nový preset podle Nastavení a tabulky
-        r = draft_rebuild(did, preset_key="")
-        if not r.get("ok", True) and r.get("error"):
-            with _tx() as db:                # úlohu nejde sestavit (zdroj zmizel…) – aspoň bez odkazu na smazaný preset
-                db.query(models.PrepItem).filter(models.PrepItem.id == did, models.PrepItem.status == "draft").update(
-                    {models.PrepItem.preset_key: ""}, synchronize_session=False)
+    with batch():                            # bez náhledu pro editor, seznam se obnoví jednou (2.17.0-dev.4)
+        for did in redo:                     # až po úklidu presetu série a dílů – nový preset podle Nastavení a tabulky
+            r = draft_rebuild(did, preset_key="")
+            if not r.get("ok", True) and r.get("error"):
+                with _tx() as db:            # úlohu nejde sestavit (zdroj zmizel…) – aspoň bez odkazu na smazaný preset
+                    db.query(models.PrepItem).filter(models.PrepItem.id == did, models.PrepItem.status == "draft").update(
+                        {models.PrepItem.preset_key: ""}, synchronize_session=False)
     if n_refs:
         prep.ENGINE.bump()
     return {"ok": True}
@@ -767,11 +774,29 @@ def options() -> dict:
     audio = [hc.audio_encoder(s) for s in (lst.get("audio_encoders") or []) if hc.audio_encoder(s)]
     flt = {}
     for kind, names in hc.FILTER_NAMES.items():
-        allowed = set((lst.get("filters") or {}).get(kind) or []) | {"off", "custom", "default", "none"}
+        have = set((lst.get("filters") or {}).get(kind) or [])
+        if kind in hc.FILTERS_HB112 and kind not in (lst.get("filter_opts") or []):
+            flt[kind] = []                               # BM3D / Deband: HandBrakeCLI Manageru je nezná (starší než 1.12)
+            continue
+        allowed = have | {"off", "custom", "default", "none"}
         flt[kind] = [{"key": s, "name": d} for d, s in names if s in allowed]
-    return {"video": video, "audio": audio, "mixdowns": [{"key": s, "name": d} for d, s in hc.MIXDOWNS],
+    hbv = prep.hb_version()
+    # 2.17.0-dev.2: mixdowny podle kodéru (jako HandBrake GUI) a zvukové filtry HandBrake 1.12 (HandBrakeCLI Manageru)
+    mix_enc = {a["ShortName"]: hbx.encoder_mixdowns(a["ShortName"], hbv) for a in audio if not a.get("IsPassthru")}
+    return {"video": video, "audio": audio, "mixdowns": [{"key": s, "name": d} for d, s in hc.mixdowns_for(lst.get("mixdowns"))],
             "samplerates": [{"key": n, "rate": r} for n, r in hc.SAMPLERATES], "filters": flt,
-            "containers": hc.CONTAINERS, "bitrates": hc.AUDIO_BITRATES, "hb_version": prep.hb_version()}
+            "containers": hc.CONTAINERS, "bitrates": hc.AUDIO_BITRATES, "hb_version": hbv, "mix_enc": mix_enc,
+            "afilters": list(lst.get("afilters") or [])}
+
+
+WORKER_ONLINE_S = 45                                     # jako „online“ ve stavu workerů (main.py)
+
+
+def workers_with_hb(need: str = "1.12") -> list:
+    """Workery online s HandBrake aspoň need (2.17.0-dev.2: kdo převede úlohu s BM3D, Debandem, zvukovými filtry…)."""
+    now = time.time()
+    return sorted(w for w in list(mc.active_workers.keys())
+                  if now - mc.worker_seen_ts(w) <= WORKER_ONLINE_S and hbx.ver_at_least(mc.worker_hb_version(w), need))
 
 
 def encoder_options(short: str) -> dict:
@@ -912,7 +937,7 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
     else:
         t["Framerate"] = _num(t["Framerate"], None)
     for k in ("ExtraAdvancedArguments", "CustomDeinterlaceSettings", "CustomCombDetect", "CustomDetelecine",
-              "CustomDenoise", "SharpenCustom", "CustomDeblock", "CustomColourspace", "CustomChromaSmooth"):
+              "CustomDenoise", "SharpenCustom", "CustomDeblock", "CustomColourspace", "CustomChromaSmooth", "CustomDeband"):
         if k in t:
             t[k] = _safe_text(t[k], 2000)
     c = t.get("Cropping") or {}
@@ -1015,8 +1040,11 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
         fb = _short(t.get("AudioFallbackEncoder")) or "ac3"
         copy_mask = [_short(x) for x in (t.get("AudioPassthruOptions") or [])]
         tr = jb.make_audio_track(src, tmpl, copy_mask, fb, mux, False)
-        if a.get("MixDown") and not tr["Encoder"]["IsPassthru"] and any(a["MixDown"] == s for _, s in hc.MIXDOWNS):
+        if a.get("MixDown") and not tr["Encoder"]["IsPassthru"] and any(a["MixDown"] == s for _, s in hc.MIXDOWNS_ALL):
             tr["MixDown"] = a["MixDown"]
+        afl = hbx.compact_audio_filters(a.get("AudioFilters"))
+        if afl and not tr["Encoder"]["IsPassthru"]:
+            tr["AudioFilters"] = afl                # zvukové filtry HandBrake 1.12 (2.17.0-dev.1) – editor je zatím jen nese
         if not tr["Encoder"]["IsPassthru"] and enc["ShortName"] == "ac3" and _int(a.get("Bitrate"), 0) <= 0:
             tr["Bitrate"] = br_in                   # make_audio_track sníží AC3 u stereo zdroje na 224
         if hb_in.get("role") == "ac3" and not tr["Encoder"]["IsPassthru"]:   # záložní AC3 z pravidel stop (2.16.0-dev.14)
@@ -1167,7 +1195,8 @@ def preview(item: dict, dts_hd_mode: str = "") -> dict:
     """{"cli": [...], "dts_drop": [indexy zvukových stop, které by sloučení vynechalo], "error"}."""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli_preview.py")
     req = {"item": item, "dts_hd_mode": dts_hd_mode or mc.AppState.dts_hd_mode,
-           "burn_in_mode": mc.AppState.burn_in_subs, "auto_extract_forced": bool(mc.AppState.auto_extract_forced_subs)}
+           "burn_in_mode": mc.AppState.burn_in_subs, "auto_extract_forced": bool(mc.AppState.auto_extract_forced_subs),
+           "hb_version": prep.hb_version_nowait()}         # příkaz pro HandBrake Manageru (2.17.0-dev.1)
     try:
         r = subprocess.run([sys.executable, "-I", script], input=json.dumps(req).encode("utf-8"), capture_output=True,
                            timeout=PREVIEW_TIMEOUT_S)
@@ -1282,6 +1311,10 @@ def checks(item: dict, preset_key: str, exclude_job_id=None, source_abs: str = "
         out.append({"code": "anamorphic_downscale", "level": "warn"})
     if (sti.get("HBC") or {}).get("InterlaceDetected") and not t.get("DeinterlaceFilter"):
         out.append({"code": "interlaced", "level": "info"})
+    # 2.17.0-dev.2: co umí jen HandBrake 1.12 – úlohu převede jen worker s ním (jinak ve frontě počká), jen upozornění
+    need = hbx.job_needs_hb112(t)
+    if need:
+        out.append({"code": "hb112", "level": "info", "need": need, "workers": workers_with_hb("1.12")})
     return out
 
 
@@ -1742,7 +1775,7 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
         ac3_n = pr.apply_track_rules(task, sti, preset, rules, r_orig).get("ac3_added", 0)
     if gopts:
         chg, _skip = _opts_task(task, gopts)
-        if chg or any(k in gopts for k in ("quality", "enc_preset", "deint", "denoise", "sharpen")):
+        if chg or any(k in gopts for k in ("quality", "enc_preset", "deint", "denoise", "deband", "sharpen")):
             task = normalize_task(task, task, sti, chg, "")
     if base_task is not None:                 # verze 1080p: stejné stopy jako hlavní úloha
         task["AudioTracks"] = copy.deepcopy(base_task.get("AudioTracks") or [])
@@ -1772,6 +1805,8 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     hdr_mark(hbc, task, None, True)
     if _title_disc_dv(data, title):
         hbc["disc_dv"] = 7                      # worker: Dolby Vision zůstane jen s Pre-Muxem (kontrola obrazu)
+    if data.get("iso_own"):
+        hbc["iso_own"] = 1                      # ISO, které HandBrake neotevře – jen worker, který ho umí vybalit (2.17.0-dev.8)
     item = jb.build_item(sti, task, name, abs_src, hbc)
     if preset_key:
         _set_preset_ref(item, preset_key, meta)
@@ -1864,13 +1899,20 @@ def _opts_task(t: dict, o: dict) -> tuple:
         else:
             parts = o["denoise"].split(":")
             nl = parts[0] == "nlmeans"
-            t["Denoise"] = jb.DN_NLMEANS if nl else jb.DN_HQDN3D
-            t["DenoisePreset"] = hc.filter_obj(parts[0], parts[1], "medium", "ShortName")
+            t["Denoise"] = {"nlmeans": jb.DN_NLMEANS, "bm3d": jb.DN_BM3D}.get(parts[0], jb.DN_HQDN3D)
+            t["DenoisePreset"] = hc.filter_obj(parts[0], parts[1], "default" if parts[0] == "bm3d" else "medium", "ShortName")
             if nl:
                 t["DenoiseTune"] = hc.filter_obj("nlmeans_tune", parts[2] if len(parts) > 2 else "none", "none", "ShortName")
             else:
                 t.pop("DenoiseTune", None)
             t["CustomDenoise"] = ""
+    if "deband" in o:                                  # Deband (HandBrake 1.12, 2.17.0-dev.2); vlastní nastavení zůstane
+        v = o["deband"]
+        if v == "custom" and not str(t.get("CustomDeband") or "").strip():
+            v = "default"
+        t["DebandPreset"] = hc.filter_obj("deband", v, "default")
+        if v != "custom":
+            t["CustomDeband"] = ""
     if "sharpen" in o:
         if o["sharpen"] == "off":
             t["Sharpen"] = jb.SH_OFF
@@ -1937,6 +1979,13 @@ def _insert_draft(db, row, title, preset_key, item, notes) -> models.PrepItem:
     d2.title, d2.preset_key, d2.payload = int(title), preset_key, json.dumps(item, ensure_ascii=False)
     d2.out_name, d2.status, d2.updated_at = _out_name_of(item)[0], "draft", _now()
     d2.notes = json.dumps(notes, ensure_ascii=False)
+    if (notes.get("variant") or "main") == "main" and '"main_gone"' in (row.titles_sel or ""):
+        # odebraná hlavní úloha (drafts_remove) je zpátky – zdroj se zase chová jako dřív
+        r = db.query(models.PrepSource).filter(models.PrepSource.id == row.id).first()
+        if r is not None:
+            sel = sel_of(r)
+            sel.pop("main_gone", None)
+            r.titles_sel = json.dumps(sel, ensure_ascii=False)
     db.flush()
     return d2
 
@@ -2087,10 +2136,12 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
             why = {"key": pk2, "reason": "chosen", "verify": False}      # preset vybraný v editoru
         d2.notes = json.dumps(draft_notes(item, pk2, meta, why, rules_on, variant, prev, manual=False, reviewed=reviewed,
                                           tinfo=_tinfo_keep(tinfo)), ensure_ascii=False)
-        extra = _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2)
     if title is not None and prev.get("key") and tinfo.get("key") and tinfo["key"] != prev.get("key"):
         _sel_move(row.id, prev["key"], tinfo["key"])
     prep.ENGINE.bump()
+    if in_batch():
+        return {"ok": True, "id": d.id}
     return model(item, pk2, "draft", d.id, extra=extra)
 
 
@@ -2243,8 +2294,10 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
         d2.preset_key = pk
         d2.notes = json.dumps(draft_notes(item, pk, meta2, None, bool(prev.get("rules_on")), prev.get("variant") or "main",
                                           prev, manual=True if (manual and edited) else None), ensure_ascii=False)
-        extra = _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2)
     prep.ENGINE.bump()
+    if in_batch():
+        return {"ok": True, "id": d.id}
     return model(item, pk, "draft", d.id, extra=extra)
 
 
@@ -2279,6 +2332,9 @@ def draft_queue(draft_id: int, force: bool = False, log: bool = True) -> dict:
         vk = _source_vkbps(row)
         if vk:                               # P14: datový tok obrazu ze zdroje → Fronta ho ukáže hned (ne „Neměřeno“)
             item.setdefault("HBCluster", {})["src_vkbps"] = vk
+        sz = int((_struct_title(_data, int(d.title or 1)) or {}).get("size") or 0)
+        if sz > 0:                           # 2.17.0-dev.16: velikost titulu disku → velikost a datový tok ve Frontě hned
+            item.setdefault("HBCluster", {})["src_title"] = {"num": int(d.title or 1), "bytes": sz}
         h = hashlib.md5(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
         added, _skipped = mc.import_queue_payloads_to_db([item], log=False)
         with _tx() as db:
@@ -2346,6 +2402,61 @@ def draft_delete(draft_id: int) -> dict:
     return {"ok": True, "removed": "title" if variant in ("cut", "extra", "episode") and key else "draft"}
 
 
+def drafts_remove(draft_ids) -> dict:
+    """Koš v liště výběru nad jednotlivými úlohami (2.17.0-dev.13): odeberou se jen vybrané rozpracované úlohy, ostatní
+    úlohy zdroje (i ve frontě a převedené) zůstanou. Odebraná se nesmí sama založit znovu:
+    - titul disku (verze filmu, bonus, díl) → draft_delete (titul se odškrtne, když nemá jinou úlohu);
+    - hlavní úloha, když má zdroj ještě jinou (další varianta, ve frontě, převedená) → zmizí, předvyplnění ji nezakládá;
+    - hlavní úloha filmu, ze kterého zůstává jen verze 1080p → zmizí a zdroj si to pamatuje (titles_sel main_gone);
+    - hlavní úloha disku bez další úlohy → titul se odškrtne v seznamu titulů;
+    - soubor, kterému nezůstane žádná úloha → odebere se ze seznamu celý (jako Odebrat ze seznamu)."""
+    ids = {int(i) for i in draft_ids or []}
+    db = SessionLocal()
+    try:
+        by_src = {}
+        for did, sid in db.query(models.PrepItem.id, models.PrepItem.source_id).filter(
+                models.PrepItem.id.in_(list(ids)), models.PrepItem.status == "draft").order_by(models.PrepItem.id).all():
+            by_src.setdefault(int(sid), []).append(int(did))
+    finally:
+        db.close()
+    if not by_src:
+        return {"ok": False, "error": "not_found"}
+    idx = prep.job_source_index(force=True)
+    n, gone, wake = 0, [], False
+    for sid, dids in by_src.items():
+        row = _row_by_id(sid)
+        items = _source_items(sid)[0]
+        mk = prep.job_marks_for(row.rel_path, idx) if row is not None else {}
+        sent = bool(mk.get("queued") or mk.get("done"))     # stejná podmínka jako autofill_pass (chybná úloha se nepočítá)
+        rest = [d for d in items if d.status == "draft" and d.id not in ids]
+        if row is None or (row.kind == "file" and not rest and not sent):
+            gone.append(sid)                      # souboru nezbyla žádná úloha (nebo zdroj už v seznamu není)
+            n += len(dids)
+            continue
+        for d in [x for x in items if x.id in dids]:
+            nt = _notes(d)
+            variant, key = nt.get("variant") or "main", str(nt.get("key") or "")
+            if variant in ("cut", "extra", "episode"):
+                n += 1 if draft_delete(d.id).get("ok") else 0
+                continue
+            only1080 = variant == "main" and not sent and rest and not any((_notes(x).get("variant") or "main") == "main" for x in rest)
+            keep1080 = only1080 and any(_notes(x).get("variant") == "1080p" and str(_notes(x).get("key") or "") == key for x in rest)
+            if _drop_drafts([d], True):
+                continue
+            n += 1
+            if keep1080:
+                _sel_write(sid, lambda s: s.update({"main_gone": True}))
+            elif variant == "main" and not sent and (only1080 or not rest) and key:
+                r = titles_set(sid, key, on=False, confirm=True)
+                wake = wake or not r.get("ok")
+    if gone:
+        prep.remove(gone)
+    prep.ENGINE.bump()
+    if wake:
+        trigger_autofill()
+    return {"ok": True, "count": n, "sources": len(gone)}
+
+
 def draft_reset(draft_id: int) -> dict:
     """Vrátit výchozí (2.16.0-dev.15, R7): rozpracovaná úloha se zahodí a hned vznikne znovu z výchozího presetu
     a pravidel stop (titul disku zůstane zaškrtnutý)."""
@@ -2380,6 +2491,86 @@ def drafts_by_source() -> dict:
         if q or ds_:
             out[int(sid)] = {"draft": ds_[0]["id"] if ds_ else None, "queued": q, "drafts": [x["id"] for x in ds_]}
     return out
+
+
+# ------------------------------------------------------------------------------ hromadné akce na pozadí (2.17.0-dev.4)
+# Hromadná akce nad stovkami úloh (preset pro celý seriál) trvala minuty: web po 30 s vzdal a ukázal chybu, i když
+# Manager práci dokončil. Teď běží ve vlákně „prep-task“ s průběhem (task_view – web se ptá každou sekundu, stav je
+# i v seznamu Přípravy, takže ho uvidí i jiný prohlížeč a obnovená stránka). Jen jedna najednou.
+_BATCH = threading.local()
+_task = {"id": 0, "kind": "", "action": "", "value": None, "n": 0, "total": 0, "done": 0, "running": False,
+         "started": 0.0, "ended": 0.0, "result": None}
+_task_lock = threading.Lock()
+_task_ident = [0]
+TASK_KINDS = ("bulk", "multi", "series")
+
+
+def in_batch() -> bool:
+    """Probíhá hromadná akce v tomto vlákně: úpravy úloh nevracejí náhled pro editor (příkaz HandBrakeCLI v samostatném
+    procesu – u stovek úloh většina času) a seznam Přípravy se obnoví jednou na konci."""
+    return bool(getattr(_BATCH, "on", 0))
+
+
+@contextmanager
+def batch():
+    _BATCH.on = getattr(_BATCH, "on", 0) + 1
+    try:
+        with prep.hold_bumps():
+            yield
+    finally:
+        _BATCH.on -= 1
+
+
+def _task_total(n: int):
+    if threading.get_ident() == _task_ident[0]:
+        with _task_lock:
+            _task["total"] = max(0, int(n))
+
+
+def _tick(n: int = 1):
+    if threading.get_ident() == _task_ident[0]:
+        with _task_lock:
+            _task["done"] += n
+
+
+def task_view() -> dict:
+    """Stav poslední hromadné akce: probíhá (kolik z kolika), nebo výsledek té poslední."""
+    with _task_lock:
+        v = {k: _task[k] for k in ("id", "kind", "action", "value", "n", "total", "done", "running", "started", "ended")}
+        v["done"] = min(v["done"], v["total"]) if v["total"] else v["done"]
+        if not _task["running"]:
+            v["result"] = _task["result"]
+        return v
+
+
+def task_start(kind: str, action: str, value, fn, n: int = 0) -> dict:
+    """Spustí hromadnou akci na pozadí. fn() vrací výsledek jako synchronní volání (done, skipped…). n = kolik úloh
+    uživatel vybral (než Manager spočítá přesný počet). Běží-li jiná, {"ok": False, "error": "busy", "task": …}."""
+    with _task_lock:
+        if _task["running"]:
+            busy = True
+        else:
+            busy = False
+            _task.update(id=_task["id"] + 1, kind=str(kind), action=str(action or ""), value=value, n=int(n or 0),
+                         total=int(n or 0), done=0, running=True, started=time.time(), ended=0.0, result=None)
+    if busy:
+        return {"ok": False, "error": "busy", "task": task_view()}
+
+    def run():
+        _task_ident[0] = threading.get_ident()
+        res = None
+        try:
+            with batch():
+                res = fn()
+        except Exception as e:                       # noqa: BLE001 – výsledek musí dostat i web
+            mc.logger.warning(f"prep task {kind}/{action}: {e}")
+            res = {"ok": False, "error": "failed"}
+        finally:
+            _task_ident[0] = 0
+            with _task_lock:
+                _task.update(running=False, ended=time.time(), result=res)
+    threading.Thread(target=run, name="prep-task", daemon=True).start()
+    return {"ok": True, "task": task_view()}
 
 
 # ------------------------------------------------------------------------------ předvyplnění (B1)
@@ -2818,8 +3009,8 @@ def film_row_of(row):
 def _main_off(sel: dict) -> bool:
     """Hlavní film se nezakládá: bonusový disk, seriál na disku (2.16.0-dev.11), nebo hlavní film odškrtnutý v seznamu
     titulů (bez čtení mezipaměti)."""
-    if sel.get("bonus_of") or (sel.get("series") or {}).get("on"):
-        return True
+    if sel.get("bonus_of") or (sel.get("series") or {}).get("on") or sel.get("main_gone"):
+        return True                                # main_gone: z filmu zůstala jen verze 1080p (drafts_remove, 2.17.0-dev.13)
     mk = ((sel.get("sum") or {}).get("main")) or ""
     return bool(mk) and ((sel.get("t") or {}).get(mk) or {}).get("on") is False
 
@@ -3446,6 +3637,8 @@ def titles_set(sid: int, key: str, on=None, kind=None, name=None, edition=None, 
             t.setdefault(k, {})["on"] = False
         for k in turn_on:
             t.setdefault(k, {})["on"] = True
+        if cls.get("main") in turn_on:
+            s2.pop("main_gone", None)
         ent = t.setdefault(key, {})
         if pa in ("whole", "scenes"):
             ent["pa"] = pa
@@ -3498,6 +3691,7 @@ def titles_versions(sid: int, keys, confirm: bool = False) -> dict:
         for k in vers:
             t.setdefault(k, {})["on"] = k in want
         s2["cuts_ok"] = True
+        s2.pop("main_gone", None)
     sel = _sel_write(row.id, fn)
     # edice: při víc verzích dostanou další verze návrh (Theatrical / Extended Cut …), hlavní film žádnou
     rn = []
@@ -3935,7 +4129,13 @@ def _series_resync(row) -> int:
     return n
 
 
-def series_set(sid: int, on=None, show=None, year=None, season=None, first=None, ep_key=None, ep_no=None, preset=None,
+def series_set(*args, **kw) -> dict:
+    """Viz _series_set_impl; přestavba dílů bez náhledu pro editor a s jedním obnovením seznamu (2.17.0-dev.4)."""
+    with batch():
+        return _series_set_impl(*args, **kw)
+
+
+def _series_set_impl(sid: int, on=None, show=None, year=None, season=None, first=None, ep_key=None, ep_no=None, preset=None,
                confirm: bool = False) -> dict:
     """Seriál na disku (detail zdroje): přepnout Film / Seriál, název seriálu, rok, série, první díl, číslo dílu
     a Preset dílů. Přepnutí zahodí rozpracované úlohy zdroje (ručně upravené jen s potvrzením – confirm)."""
@@ -4050,9 +4250,9 @@ def _drafts_by_ids(ids) -> list:
 # jako „různé – beze změny“; uloží se jen pole, na která uživatel sáhl
 # ==============================================================================
 MULTI_MAX = 500
-MULTI_FIELDS = ("preset", "quality", "enc_preset", "deint", "denoise", "sharpen", "crop", "maxres")
+MULTI_FIELDS = ("preset", "quality", "enc_preset", "deint", "denoise", "deband", "sharpen", "crop", "maxres")
 _DEINT_NAME = {jb.DEINT_YADIF: "yadif", jb.DEINT_DECOMB: "decomb", jb.DEINT_BWDIF: "bwdif"}
-_DN_NAME = {jb.DN_NLMEANS: "nlmeans", jb.DN_HQDN3D: "hqdn3d"}
+_DN_NAME = {jb.DN_NLMEANS: "nlmeans", jb.DN_HQDN3D: "hqdn3d", jb.DN_BM3D: "bm3d"}
 _SH_NAME = {jb.SH_UNSHARP: "unsharp", jb.SH_LAPSHARP: "lapsharp"}
 _CROP_NAME = {jb.CROP_AUTO: "auto", jb.CROP_LOOSE: "loose", jb.CROP_NONE: "none", jb.CROP_CUSTOM: "custom"}
 
@@ -4083,9 +4283,10 @@ def multi_values(task: dict, preset_key: str = "") -> dict:
         "enc_preset": _mshort(t.get("VideoPreset"), "ShortName"),
         "deint": (_DEINT_NAME[di] + ":" + (_mshort(t.get("DeinterlacePreset"), "ShortName", "Key") or "default"))
         if di in _DEINT_NAME else "off",
-        "denoise": (_DN_NAME[dn] + ":" + (_mshort(t.get("DenoisePreset"), "ShortName", "Key") or "medium")
+        "denoise": (_DN_NAME[dn] + ":" + (_mshort(t.get("DenoisePreset"), "ShortName", "Key") or ("default" if dn == jb.DN_BM3D else "medium"))
                     + (":" + (_mshort(t.get("DenoiseTune"), "ShortName", "Key") or "none") if dn == jb.DN_NLMEANS else ""))
         if dn in _DN_NAME else "off",
+        "deband": (_mshort(t.get("DebandPreset"), "Key", "ShortName") or "off").lower(),
         "sharpen": (_SH_NAME[sh] + ":" + (_mshort(t.get("SharpenPreset"), "Key", "ShortName") or "medium")) if sh in _SH_NAME else "off",
         "crop": _CROP_NAME.get(int(crop) if crop is not None else jb.CROP_AUTO, "auto"),
         "maxres": str(mh) if mh > 0 else "",
@@ -4242,14 +4443,17 @@ def multi_apply(draft_ids, opts: dict, remember: dict = None) -> dict:
     if o.get("preset") and get_preset(o["preset"])[0] is None:
         return {"ok": False, "error": "preset_not_found"}
     res = {"ok": True, "done": 0, "skipped": []}
-    for did in ids:
-        ch, sk, err = _multi_one(did, o)
-        if err:
-            res["skipped"].append({"draft": did, "why": err})
-        elif sk:
-            res["skipped"].extend({"draft": did, "why": w} for w in sk)
-        if ch:
-            res["done"] += 1
+    _task_total(len(ids))
+    with batch():
+        for did in ids:
+            _tick()
+            ch, sk, err = _multi_one(did, o)
+            if err:
+                res["skipped"].append({"draft": did, "why": err})
+            elif sk:
+                res["skipped"].extend({"draft": did, "why": w} for w in sk)
+            if ch:
+                res["done"] += 1
     if isinstance(remember, dict) and str(remember.get("show") or "").strip():
         res["remembered"] = group_remember(remember.get("show"), remember.get("season"), o).get("ok", False)
     prep.ENGINE.bump()
@@ -4260,7 +4464,7 @@ def multi_apply(draft_ids, opts: dict, remember: dict = None) -> dict:
 
 
 _ME_LABELS = {"preset": "me_f_preset", "quality": "me_f_quality", "enc_preset": "me_f_enc_preset", "deint": "me_f_deint",
-              "denoise": "me_f_denoise", "sharpen": "me_f_sharpen", "crop": "me_f_crop", "maxres": "me_f_maxres",
+              "denoise": "me_f_denoise", "deband": "me_f_deband", "sharpen": "me_f_sharpen", "crop": "me_f_crop", "maxres": "me_f_maxres",
               "rules": "me_f_rules", "ad_lpcm": "ed_addon_lpcm", "ad_dts": "ed_addon_dts", "ad_forced": "ed_addon_forced",
               "ad_clean": "ed_addon_clean", "reviewed": "me_f_reviewed"}
 
@@ -4323,6 +4527,7 @@ def draft_fork(draft_id: int) -> dict:
     item = json.loads(d.payload or "{}")
     hbo = item.get("HBCluster") or {}
     hbo.pop("src_vkbps", None)
+    hbo.pop("src_title", None)
     notes = dict(_notes(d))
     notes["fork_of"] = int(d.id)
     notes["reviewed"] = True                 # uživatel úlohu prošel v editoru
@@ -4367,7 +4572,14 @@ def _source_drafts(source_ids) -> dict:
 
 
 def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict = None) -> dict:
-    """Hromadná úprava vybraných zdrojů (lišta výběru v Nových úlohách). → {"ok", "done", "skipped": [...], ...}"""
+    """Hromadná úprava vybraných zdrojů (lišta výběru v Nových úlohách). → {"ok", "done", "skipped": [...], ...}
+    Od 2.17.0-dev.4 bez náhledu pro editor u každé úlohy a s jedním obnovením seznamu na konci (batch); na pozadí
+    s průběhem ji spouští task_start."""
+    with batch():
+        return _bulk_impl(action, source_ids, value, draft_ids, value_why)
+
+
+def _bulk_impl(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict = None) -> dict:
     if action not in BULK_ACTIONS:
         return {"ok": False, "error": "bad_action"}
     sids = [int(i) for i in (source_ids or []) if str(i).isdigit()][:2000]
@@ -4378,7 +4590,9 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         return _bulk_queue([int(i) for i in (draft_ids or []) if str(i).isdigit()][:2000], res,
                            force_review=str(value or "") in ("force", "warn"), force_warn=str(value or "") == "warn")
     if action == "add1080":
+        _task_total(len(sids))
         for sid in sids:
+            _tick()
             r = add_1080p_version(sid)
             if r.get("ok"):
                 res["done"] += 1
@@ -4400,6 +4614,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
                 lst.append(d)
             if int(d.source_id) not in sids:
                 sids.append(int(d.source_id))
+    _task_total(sum(len(by_src.get(sid) or []) for sid in sids))
     if action == "preset":
         pk = str(value or "")
         if pk and get_preset(pk)[0] is None:
@@ -4407,6 +4622,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         why = value_why if isinstance(value_why, dict) else {"key": pk, "reason": "chosen", "verify": False}
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 r = draft_rebuild(d.id, preset_key=pk, reviewed=True if pk else None, why=why if pk else None)
                 if r.get("ok"):
                     res["done"] += 1
@@ -4422,6 +4638,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
             return {"ok": False, "error": "bad_value"}
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 t = (json.loads(d.payload or "{}").get("Task")) or {}
                 if int(t.get("VideoEncodeRateType") or 2) != jb.RATE_CQ:
                     res["skipped"].append({"draft": d.id, "why": "bitrate"})
@@ -4434,6 +4651,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         for sid in sids:
             ds_ = sorted(by_src.get(sid) or [], key=lambda x: 0 if (_notes(x).get("variant") or "main") == "main" else 1)
             for d in ds_:
+                _tick()
                 r = _rules_again(d)
                 if r:
                     res["done"] += 1
@@ -4444,6 +4662,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
         films = set()
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 if _rename_by_template(d):
                     res["done"] += 1
             r0 = _row_by_id(sid)
@@ -4455,6 +4674,7 @@ def bulk(action: str, source_ids=(), value=None, draft_ids=(), value_why: dict =
     if action == "reviewed":
         for sid in sids:
             for d in by_src.get(sid) or []:
+                _tick()
                 draft_reviewed(d.id)
                 res["done"] += 1
         return res
@@ -4544,7 +4764,9 @@ def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = F
     order = sorted(draft_ids, key=lambda i: 1 if items.get(i) is not None and _notes(items[i]).get("variant") == "extra" else 0)
     t_reasons = {}
     logged = []
+    _task_total(len(order))
     for did in order:
+        _tick()
         d = items.get(did)
         if d is None or d.status != "draft":
             res["skipped"].append({"draft": did, "why": "not_found"})
@@ -4618,7 +4840,13 @@ def _series_sids(k: str, sk: str) -> list:
     return sids
 
 
-def set_series_preset(show: str, season, preset_key: str, apply: bool = True) -> dict:
+def set_series_preset(*args, **kw) -> dict:
+    """Viz _set_series_preset_impl; přestavba dílů bez náhledu pro editor a s jedním obnovením seznamu (2.17.0-dev.4)."""
+    with batch():
+        return _set_series_preset_impl(*args, **kw)
+
+
+def _set_series_preset_impl(show: str, season, preset_key: str, apply: bool = True) -> dict:
     """Preset pro celý seriál (season None) nebo jednu sérii; zapamatuje se pro další díly a použije se na rozpracované
     úlohy dílů v seznamu. 2.16.0-dev.15 (P7): zvolený preset = série zkontrolovaná – díly načtené později jsou rovnou
     Připraveno (kromě dílu, kterému chybí jazyk, který ostatní díly mají – R4). Zrušený preset (R11) se zapomene
@@ -4895,6 +5123,7 @@ def job_copy_open(job_id: int) -> dict:
     item = copy.deepcopy(j.hb_json_payload or {})
     if not isinstance(item.get("Task"), dict) or not isinstance(item.get("SourceTitleInfo"), dict):
         return {"ok": False, "error": "unsupported_format"}
+    ps.refresh_task(item)                         # preset HB Clusteru starší generace → dnešní volby kodéru (2.17.0-dev.9)
     token = uuid.uuid4().hex
     with _lock:
         now = time.time()
@@ -4931,8 +5160,9 @@ def job_copy_queue(job_id: int, token: str, task: dict, out_name=None, dts_mode:
         if j.status not in COPY_JOB_STATUSES:
             return {"ok": False, "error": "not_finished", "status": j.status}
         rebuilt = _is_rebuilt(rebuilt_item)
-        item = _apply_edits(_job_base_item(j, rebuilt, preset_key, out_name), task, out_name,
-                            dts_mode, "", preset_key, addons)
+        base_item = _job_base_item(j, rebuilt, preset_key, out_name)
+        ps.refresh_task(base_item)                # jako při otevření – ať k volbám z editoru sedí i generace presetu
+        item = _apply_edits(base_item, task, out_name, dts_mode, "", preset_key, addons)
         old_pk = _job_preset_key(copy.deepcopy(j.hb_json_payload or {}))
         if preset_key and (rebuilt or preset_key != old_pk):
             _set_preset_ref(item, preset_key, get_preset(preset_key)[1])
@@ -5071,6 +5301,7 @@ def job_dts_mode(payload) -> str:
 
 
 OUT_DIR_MIN_WORKER = "2.16.0-dev.5"
+ISO_OWN_MIN_WORKER = "2.17.0-dev.8"
 
 
 def job_out_dir(payload) -> str:
@@ -5091,12 +5322,54 @@ def job_has_out_dir(payload) -> bool:
     return bool(job_out_dir(payload))
 
 
-def worker_supports_out_dir(version: str) -> bool:
-    """Worker umí složku výstupu (2.16.0-dev.5 a novější)."""
+def job_has_iso_own(payload) -> bool:
+    """Zdroj je ISO, které HandBrake ani 7-Zip neotevřou a worker ho musí vybalit (2.17.0-dev.8)."""
+    it = payload[0] if isinstance(payload, list) and payload and isinstance(payload[0], dict) else payload
+    hbc = it.get("HBCluster") if isinstance(it, dict) else None
+    return bool(isinstance(hbc, dict) and hbc.get("iso_own"))
+
+
+def _worker_at_least(version: str, need: str) -> bool:
     try:
-        return mc._version_tuple(str(version or "")) >= mc._version_tuple(OUT_DIR_MIN_WORKER)
+        return mc._version_tuple(str(version or "")) >= mc._version_tuple(need)
     except Exception:
         return False
+
+
+def worker_supports_out_dir(version: str) -> bool:
+    """Worker umí složku výstupu (2.16.0-dev.5 a novější)."""
+    return _worker_at_least(version, OUT_DIR_MIN_WORKER)
+
+
+def worker_supports_iso_own(version: str) -> bool:
+    """Worker umí vybalit ISO, které HandBrake neotevře (2.17.0-dev.8 a novější)."""
+    return _worker_at_least(version, ISO_OWN_MIN_WORKER)
+
+
+def refresh_hbc_presets() -> int:
+    """Při startu (2.17.0-dev.9): rozpracované úlohy a úlohy, které ve Frontě čekají nebo stojí, vytvořené presetem HB
+    Clusteru starší generace dostanou jeho dnešní volby kodéru – jinak by se dál převáděly po staru a v editoru by se
+    ukazovaly jako „(Modified)“. Volby, které si uživatel změnil, zůstanou. Vrátí počet upravených úloh."""
+    n = 0
+    with _tx() as db:
+        for r in db.query(models.PrepItem).filter(models.PrepItem.status == "draft", models.PrepItem.preset_key.like("hbc:%")).all():
+            try:
+                item = json.loads(r.payload or "{}")
+            except ValueError:
+                continue
+            if ps.refresh_task(item, r.preset_key):
+                r.payload = json.dumps(item, ensure_ascii=False)
+                n += 1
+        for j in db.query(models.Job).filter(models.Job.status.in_(EDITABLE_JOB_STATUSES),
+                                             cast(models.Job.hb_json_payload, String).like('%"preset_key": "hbc:%')).all():
+            if ps.refresh_task(j.hb_json_payload, test=True):
+                pl = copy.deepcopy(dict(j.hb_json_payload))
+                ps.refresh_task(pl)
+                j.hb_json_payload = pl
+                n += 1
+    if n:
+        mc.append_manager_log(mc.T("prep_log_presets_refreshed", n))
+    return n
 
 
 ENC_TAG_PRESET_MAX = 200
@@ -5206,3 +5479,26 @@ def naming_preview(naming: dict, folder_tpl: str = None) -> list:
 
 # sken zaškrtnutého titulu doběhl → výběr titulů zdroje znovu (úloha z naskenovaného titulu), 2.16.0-dev.5
 prep.ON_TITLES_SCANNED = _on_titles_scanned
+
+
+def _on_disc_opened(sid: int):
+    """ISO, které HandBrake neotevře, se čte jako disk (2.17.0-dev.8). Rozpracované úlohy z dřívějšího čtení (jeden soubor
+    bez playlistu, jazyků a kapitol) k němu nepatří – jiná čísla a pořadí stop. Zahodí se, předvyplnění hned založí nové."""
+    n = 0
+    with _draft_lock, _tx() as db:
+        for d in db.query(models.PrepItem).filter(models.PrepItem.source_id == int(sid), models.PrepItem.status == "draft").all():
+            try:
+                sti = json.loads(d.payload or "{}").get("SourceTitleInfo") or {}
+            except (ValueError, AttributeError):
+                sti = {}
+            if not sti.get("Playlist"):
+                db.delete(d)
+                n += 1
+        row = _source_row(db, sid)
+        name = (row.name or row.rel_path or "?") if row is not None else "?"
+    if n:
+        mc.append_manager_log(mc.T("prep_log_disc_reread", name, n))
+        mark_dirty([sid])
+
+
+prep.ON_DISC_OPENED = _on_disc_opened

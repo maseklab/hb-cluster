@@ -263,11 +263,13 @@ def _run_end_locked(name, t, now, k, est) -> float:
 
 def _fits(name: str, info: dict, t: dict) -> bool:
     """Smí tenhle worker tuhle úlohu (vyloučený, verze HandBrake u skenu, druh úlohy)?"""
-    return name not in t["excluded"] and (not t["hb"] or info.get("hb") == t["hb"]) and kind_ok(t["kind"], info)
+    return not t.get("only") and name not in t["excluded"] and (not t["hb"] or info.get("hb") == t["hb"]) and kind_ok(t["kind"], info)
 
 
 def _local_fits_locked(t: dict, now: float, mode: str) -> bool:
     """Smí sken udělat Manager? (náhledy se sem neplánují – Manager je převezme po 10 s, viz run)"""
+    if t.get("only"):
+        return True
     if t["kind"] not in HB_KINDS or mode == "workers":
         return False
     if mode in ("manager", "auto"):
@@ -397,11 +399,12 @@ def status() -> dict:
 
 # ------------------------------------------------------------------------------ strana Manageru (prep.py)
 def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_stop=None, on_status=None,
-        on_frac=None, local_fn=None, cls: str = ""):
+        on_frac=None, local_fn=None, cls: str = "", only_local: bool = False):
     """Udělá servisní úlohu na workeru, nebo zavolá local_fn() (Manager). Blokuje, dokud není výsledek.
     Vrací výsledek workeru (dict, klíč "by" = jméno workeru) nebo výsledek local_fn(); při zastavení {"cancelled": True}.
     on_status(stav, worker) – "queue" (čeká na volné místo), "wait" (žádný vhodný worker tu není, čeká se na něj),
-    "worker" (dělá worker), "local" (dělá Manager). cls = druh zdroje pro odhad času (BASE_S)."""
+    "worker" (dělá worker), "local" (dělá Manager). cls = druh zdroje pro odhad času (BASE_S).
+    only_local = sken, který umí jen Manager (ISO z vlastní čtečky, 2.17.0-dev.8)."""
     def _status(st, w=None):
         if on_status:
             try:
@@ -444,7 +447,7 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
         t = {"id": tid, "kind": kind, "cls": str(cls or ("frames" if not scan else "")), "sid": int(sid), "rel": str(rel or ""),
              "args": dict(args or {}), "prio": int(prio), "hb": hb, "state": "wait", "worker": None, "since": now,
              "seen": now, "run_since": now, "busy": False, "k": 1, "excluded": set(), "result": None, "frac": 0.0,
-             "tries": 0, "created": now}
+             "tries": 0, "created": now, "only": bool(only_local)}
         _tasks[tid] = t
         _changed_locked()
     first = True

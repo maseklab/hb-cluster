@@ -2,7 +2,7 @@
 """Regenerates the images used in README.md / README.cs.md (docs/screenshots).
 
     python scripts/readme_images.py diagram      # how-it-works.png + how-it-works.cs.png
-    python scripts/readme_images.py screens      # queue / workers / monitoring / mobile .png + demo.gif
+    python scripts/readme_images.py screens      # prepare / queue / workers / monitoring / mobile .png + demo.gif
 
 ``screens`` starts a demo Manager (a copy of this folder in a temp folder, its own data, no network) with four
 simulated workers (CPU and graphics cards, the tool set from toolset.json), waits 5 minutes so the CPU / RAM / GPU
@@ -199,9 +199,9 @@ RELAY_WORKERS = {"Office-Laptop"}
 
 # file, source WxH, output WxH, length s, preset, RF
 MOVIES = {
-    "sintel": ("Sintel (2010) [4K].mkv", (4096, 1744), (3840, 1636), 888, "4K Film – Grain", 19),
-    "tos": ("Tears of Steel (2012) [4K].mkv", (3840, 1714), (3840, 1714), 734, "4K Digital Sharp", 20),
-    "cosmos": ("Cosmos Laundromat (2015) [2K].mkv", (2048, 858), (1920, 804), 730, "1080p Film", 19),
+    "sintel": ("Sintel (2010) [4K].mkv", (4096, 1744), (3840, 1636), 888, "4K Analog", 19),
+    "tos": ("Tears of Steel (2012) [4K].mkv", (3840, 1714), (3840, 1714), 734, "4K Digital", 20),
+    "cosmos": ("Cosmos Laundromat (2015) [2K].mkv", (2048, 858), (1920, 804), 730, "1080p Analog", 19),
     "ed": ("Elephants Dream (2006) [1080p].mkv", (1920, 1080), (1920, 1080), 654, "1080p Animation", 18),
     "spring": ("Spring (2019) [4K].mkv", (3840, 1608), (3840, 1608), 464, "4K NVENC 10-bit", 26),
     "sprite": ("Sprite Fright (2021) [4K].mkv", (3840, 1608), (3840, 1608), 629, "4K Animation", 18),
@@ -212,7 +212,7 @@ MOVIES = {
     "glass": ("Glass Half (2015) [1080p].mkv", (1920, 1080), (1920, 1080), 193, "1080p Animation", 18),
     "llamigos": ("Caminandes - Llamigos (2016) [1080p].mkv", (1920, 1080), (1920, 1080), 150, "1080p Animation", 18),
     "agent": ("Agent 327 - Operation Barbershop (2017) [4K].mkv", (3840, 1608), (3840, 1608), 231, "4K Animation", 18),
-    "hero": ("Hero (2018) [4K].mkv", (3840, 1608), (3840, 1608), 237, "4K Digital Sharp", 20),
+    "hero": ("Hero (2018) [4K].mkv", (3840, 1608), (3840, 1608), 237, "4K Digital", 20),
     "coffee": ("Coffee Run (2020) [4K].mkv", (3840, 1608), (3840, 1608), 184, "4K Animation", 18),
     "dweebs": ("The Daily Dweebs (2017) [1080p].mkv", (1920, 1080), (1920, 1080), 60, "1080p Animation", 18),
     "dillama": ("Caminandes - Gran Dillama (2013) [1080p].mkv", (1920, 1080), (1920, 1080), 146, "1080p Animation", 18),
@@ -245,6 +245,85 @@ COMPLETED = [
     ("coffee", "Gaming-PC", 3.6, 0.95, 760, 153000, 40000, 120),
     ("dweebs", "Mini-Server", 0.4, 0.11, 140, 51000, 14000, 45),
 ]
+
+
+# Prepare tab: sources in Inputs (file, source WxH, black bars top + bottom, length s, GB, HDR, audio, subtitles). The first
+# ones are also in the queue or finished, so the list shows every state; the rest is new. Audio: language, codec, channels.
+PREP_SOURCES = [
+    ("Sintel (2010) [4K].mkv", (4096, 1744), 0, 888, 21.4, False, (("eng", "truehd", 8), ("eng", "ac3", 6)), ("eng", "ger", "spa")),
+    ("Sprite Fright (2021) [4K].mkv", (3840, 2160), 276, 629, 16.5, True, (("eng", "truehd", 8), ("eng", "ac3", 6)), ("eng", "fre")),
+    ("Big Buck Bunny (2008) [4K].mkv", (3840, 2160), 0, 596, 9.8, False, (("eng", "ac3", 6),), ()),
+    ("Spring (2019) [1080p].mkv", (1920, 1080), 138, 464, 3.9, False, (("eng", "dts", 6), ("eng", "ac3", 2)), ("eng",)),
+    ("Tears of Steel (2012) [1080p].mkv", (1920, 1080), 111, 734, 5.2, False, (("eng", "dts", 6), ("ger", "ac3", 6)), ("eng", "ger", "fre")),
+    ("Elephants Dream (2006) [720p].mkv", (1280, 720), 0, 654, 1.4, False, (("eng", "ac3", 6),), ("eng", "spa")),
+    ("Charge (2022) [4K HDR].mkv", (3840, 2160), 276, 230, 7.3, True, (("eng", "truehd", 8), ("eng", "ac3", 6)), ("eng",)),
+    ("Coffee Run (2020) [1080p].mkv", (1920, 1080), 138, 184, 1.7, False, (("eng", "flac", 2),), ("eng",)),
+]
+# codec → HandBrake codec number, name in the track description, profile in ffprobe, kb/s
+PREP_CODECS = {"ac3": (0x800, "AC3", "", 448), "dts": (0x2000, "DTS", "DTS", 1509), "truehd": (0x2000000, "TrueHD", "", 3200),
+               "flac": (0x100000, "FLAC", "", 900)}
+PREP_LANGS = {"eng": "English", "ger": "Deutsch", "fre": "Français", "spa": "Español"}
+
+
+def _prep_scan(src) -> dict:
+    """What HandBrakeCLI --scan --json and ffprobe would say about a demo source (the fields the Manager reads)."""
+    fname, (w, h), bars, length, gb, hdr, audio, subs = src
+    dur = {"Hours": length // 3600, "Minutes": length % 3600 // 60, "Seconds": length % 60, "Ticks": length * 90000}
+    crop = [bars, bars, 0, 0]
+    lay = {8: "7.1", 6: "5.1(side)", 2: "stereo"}
+    al, sl, streams = [], [], []
+    streams.append({"index": 0, "codec_type": "video", "codec_name": "hevc" if hdr else "h264", "width": w, "height": h,
+                    "pix_fmt": "yuv420p10le" if hdr else "yuv420p", "avg_frame_rate": "24/1", "field_order": "progressive",
+                    "color_transfer": "smpte2084" if hdr else "bt709", "disposition": {"default": 1}, "tags": {}})
+    for i, (lang, codec, ch) in enumerate(audio, 1):
+        num, label, prof, kbps = PREP_CODECS[codec]
+        chs = {8: "7.1", 6: "5.1", 2: "2.0"}[ch]
+        al.append({"Attributes": {k: k == "Default" and i == 1 for k in ("AltCommentary", "Commentary", "Default", "Normal", "Secondary", "VisuallyImpaired")},
+                   "BitRate": kbps * 1000, "ChannelCount": ch, "ChannelLayout": lay[ch], "Codec": num, "CodecName": codec,
+                   "CodecParam": 0, "Description": f"{PREP_LANGS[lang]} ({label}, {chs} ch, {kbps} kbps)", "LFECount": int(ch > 2),
+                   "Language": PREP_LANGS[lang], "LanguageCode": lang, "SampleRate": 48000, "TrackNumber": i})
+        streams.append({"index": i, "codec_type": "audio", "codec_name": codec, "profile": prof, "channels": ch, "channel_layout": lay[ch],
+                        "disposition": {"default": int(i == 1)}, "tags": {"language": lang}})
+    for i, lang in enumerate(subs, 1):
+        sl.append({"Attributes": {k: False for k in ("4By3", "Children", "ClosedCaption", "Commentary", "Default", "Forced", "Large",
+                                                     "Letterbox", "Normal", "PanScan", "Wide")},
+                   "Format": "text", "Language": f"{PREP_LANGS[lang]} (UTF-8)", "LanguageCode": lang, "Source": 3, "SourceName": "UTF-8",
+                   "TrackNumber": i})
+        streams.append({"index": len(audio) + i, "codec_type": "subtitle", "codec_name": "subrip", "disposition": {}, "tags": {"language": lang}})
+    prim, trc, mat = (9, 16, 9) if hdr else (1, 1, 1)
+    title = {"AngleCount": 1, "AudioList": al, "ChapterList": [{"Duration": dur, "Name": ""}],
+             "Color": {"BitDepth": 10 if hdr else 8, "ChromaLocation": 1, "ChromaSubsampling": "4:2:0", "Format": 0, "Matrix": mat,
+                       "Primary": prim, "Range": 1, "Transfer": trc},
+             "Container": "matroska,webm", "Crop": crop, "LooseCrop": crop, "Duration": dur,
+             "FrameRate": {"Den": 1125000, "Num": 27000000}, "Geometry": {"Width": w, "Height": h, "PAR": {"Num": 1, "Den": 1}},
+             "Index": 1, "InterlaceDetected": False, "KeepDuplicateTitles": False, "Metadata": {}, "Multiview": 0,
+             "Name": fname[:-4], "Path": fname, "Playlist": -1, "SubtitleList": sl, "Type": 3, "VideoCodec": "hevc" if hdr else "h264"}
+    if hdr:
+        title["MasteringDisplayColorVolume"] = {"HasPrimaries": True, "HasLuminance": True}
+    probe = {"streams": streams, "chapters": [], "format": {"format_name": "matroska,webm", "duration": f"{length}.000000",
+                                                             "bit_rate": str(int(gb * GB * 8 / length))}}
+    return {"scan": {"MainFeature": 0, "TitleList": [title]}, "probe": probe}
+
+
+# Placeholder of HandBrakeCLI / ffprobe on the demo Manager: prints its version, or the prepared answer for a demo source
+_DEMO_TOOL = '''#!{python}
+# HB Cluster README demo: placeholder, prints prepared answers (nothing is scanned or encoded)
+import json, os, sys
+a = sys.argv[1:]
+if a and a[0] in ("--version", "-version"):
+    print({ver!r}); sys.exit(0)
+src = a[a.index("-i") + 1] if "-i" in a else ""
+rec = json.load(open({data!r}, encoding="utf-8")).get(os.path.basename(src))
+if not rec:
+    sys.exit(1)
+if "--scan" in a:
+    print("JSON Title Set: " + json.dumps(rec["scan"], indent=1))
+elif "-show_streams" in a:
+    print(json.dumps(rec["probe"]))
+else:
+    print("{{}}")
+sys.exit(0)
+'''
 
 
 def _encoder(key: str) -> str:
@@ -377,6 +456,8 @@ class DemoCluster:
                             f"case \"$1\" in --version|-version|i) echo \"{ver_line[tool]}\"; exit 0 ;; esac\nexit 1\n")
                 else:
                     head = f"HB Cluster README demo: placeholder of {os_t}/{fn}\n"
+                if os_t == "linux" and tool in ("hbcli", "ffprobe"):
+                    head = _DEMO_TOOL.format(python=self.python, ver=ver_line[tool], data=str(self.base / "sources.json"))
                 size = int((sizes.get(tool) or {}).get("size") or 0)
                 blob = head.encode().ljust(max(size, 20000), b"\n")
                 path = data / "binaries" / os_t / fn
@@ -395,6 +476,11 @@ class DemoCluster:
             state = {"version": 1, "active": ts, "source": "image", "pinned": False, "platforms": platforms,
                      "github": {"checked_at": 0, "newest": "", "newest_meta": None, "error": "", "attempt_at": 0}}
             (data / "binaries" / "toolset_state.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
+        # sources for the Prepare tab: empty files of the right size (sparse, they take no space)
+        (self.base / "sources.json").write_text(json.dumps({x[0]: _prep_scan(x) for x in PREP_SOURCES}), encoding="utf-8")
+        for x in PREP_SOURCES:
+            with open(inputs / x[0], "wb") as f:
+                f.truncate(int(x[4] * GB))
         # Settings live in the data folder (2.15); tips and "what's new" already seen, no automatic updates
         cfg = {
             "ui_lang": "en", "onboarding_done": True, "auto_update_binaries": False, "auto_update_cluster": False,
@@ -492,7 +578,7 @@ class DemoCluster:
             "net": {"route_ip": w["ip"], "ips": [w["ip"]]},
             "cpu_model": w["cpu"], "is_hybrid_cpu": False, "e_core_count": 0, "cpu_topology": {}, "custom_cores": [],
             "hb_version": TOOL_VERSIONS["hbcli"], "hb_source": "manager", "hb_md5": self.md5[(os_t, "hbcli")],
-            "x265_version": "4.1",
+            "x265_version": "4.4",
             "ffmpeg_ok": True, "ffmpeg_version": TOOL_VERSIONS["ffmpeg"], "ffmpeg_source": "manager",
             "ffmpeg_md5": self.md5[(os_t, "ffmpeg")],
             "ffprobe_ok": True, "ffprobe_md5": self.md5[(os_t, "ffprobe")],
@@ -580,6 +666,18 @@ class DemoCluster:
         self.waiting = list(WAITING)
         for r in self.running:
             self.send_progress(r)
+
+    def seed_prepare(self):
+        """Prepare tab: add the sources and wait until every one of them has its job."""
+        import time
+        self.api("POST", "/api/v2/prep/add", {"paths": [x[0] for x in PREP_SOURCES], "recursive": False})
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            st = [x.get("status") for x in self.api("GET", "/api/v2/prep/sources").get("items") or []]
+            if len(st) == len(PREP_SOURCES) and not [x for x in st if x not in ("ready", "error")]:
+                return
+            time.sleep(1)
+        print("  Prepare: sources not ready:", st)
 
     def finish(self, r: dict):
         """Encode done: report it like a worker does and let the worker take the next job it can do."""
@@ -694,6 +792,7 @@ def cmd_screens(args) -> int:
         print("starting demo Manager in", demo.base)
         demo.start()
         demo.seed(args.warmup)
+        demo.seed_prepare()
         demo.run_background()
         if args.warmup:
             print(f"warming up {args.warmup} s (fills the 5-minute CPU / RAM history)")
@@ -703,6 +802,8 @@ def cmd_screens(args) -> int:
             only = set(args.only or [])
             if not only or "desktop" in only:
                 pg = browser.new_page(viewport={"width": 1440, "height": 900}, device_scale_factor=2)
+                pg.add_init_script("localStorage.setItem('hb_prep_intro_ok', '1')")
+                _shoot(pg, demo.url + "/#prep", out / "prepare.png", wait_ms=4000)
                 _shoot(pg, demo.url + "/#queue", out / "queue.png")
                 pg.set_viewport_size({"width": 1680, "height": 1050})
                 _shoot(pg, demo.url + "/#workers", out / "workers.png")
