@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
-## [2.17.0] - Unreleased
+## [2.17.0] - 2026-12-28
 ### Added
 - **HandBrake 1.12:** the tool set moves to HandBrake 1.12.0 (x265 4.4, SVT-AV1 4.3.1). Queues and presets from HandBrake 1.12 keep all their new options – BM3D and Deband filters, audio filters per track, 3.0, 4.0 and quad mixdowns, NVENC H.264 10-bit and Intel QSV VP9 – and a job that needs HandBrake 1.12 waits for a worker that has it.
 - **New options in the job editor:** *Filters* offers BM3D denoise and Deband (also in *Edit selected* for many jobs), every converted audio track has its own filters such as loudness normalization, dialogue enhance and a compressor, and the mixdown menu lists only what the codec and the source track can really make.
