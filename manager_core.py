@@ -42,6 +42,7 @@ def is_safe_version_string(val) -> bool:
 
 import models
 import toolsets  # sady nástrojů z GitHubu (2.15)
+import database as dbm
 from database import engine, SessionLocal, DATA_DIR, set_tx_immediate, run_sqlite_pragma
 
 _WORKERS_DIR_FOR_IMPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers")
@@ -52,7 +53,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.18.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -2063,6 +2064,163 @@ class StorageProbe:
 STORAGE = StorageProbe()
 
 
+class DbWatch:
+    """Proč se čeká na databázi (2.18.0-dev.1): nestíhá disk s daty Manageru, nebo databázi drží něco v Manageru?
+    1) Zkouška disku: malý soubor v /data přepsat a nechat potvrdit (fsync) – totéž, na co čeká databáze. Vlastní vlákno, takže
+       zaseklý disk nic dalšího nezdrží; dokud zkouška visí, další nezačne. Běží jen, když se do databáze zapisuje (ať se
+       disky nečinného NASu mohou uspat).
+    2) Hlídání transakcí (database.TxRecord): dlouhé držení zámku = jeden řádek do logu s tím, kdo a čím ho držel; když
+       drží dál, i místo v kódu, kde vlákno právě stojí."""
+    TICK_S = 1.0
+    PROBE_EVERY_S = 10.0
+    PROBE_IDLE_S = 60.0          # tak dlouho po posledním zápisu do databáze se disk ještě zkouší
+    SLOW_S = 5.0                 # od kdy je zápis pomalý nebo držení zámku dlouhé
+    STUCK_S = 20.0               # od kdy se vypíše místo v kódu (dřív než ostatním po 30 s vyprší čekání)
+    LOG_EVERY_S = 60.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.path = os.path.join(DATA_DIR, ".hb_disk_probe")
+        self.probe_since = 0.0           # od kdy běží zkouška (monotonic, 0 = neběží)
+        self.probe_s = 0.0               # jak dlouho trvala poslední
+        self.probe_end = 0.0
+        self.last_write = 0.0
+        self._logged = {}                # druh řádku → (čas posledního, kolik jich mezitím bylo vynecháno)
+        self._stuck_told = None
+        self._th = None
+
+    # ---- zkouška disku
+    def _probe(self):
+        t0 = self.probe_since
+        ok = False
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.pwrite(fd, os.urandom(512), 0) if hasattr(os, "pwrite") else os.write(fd, os.urandom(512))
+                os.fsync(fd)
+                ok = True
+            finally:
+                os.close(fd)
+        except OSError:
+            pass                         # plný nebo odpojený svazek hlásí jiná místa; tady jde jen o rychlost
+        now = time.monotonic()
+        with self.lock:
+            self.probe_s, self.probe_end, self.probe_since = (now - t0 if ok else 0.0), now, 0.0
+        if ok and now - t0 >= self.SLOW_S:
+            self._log("disk", T("mgr_disk_was_slow", self._sec(now - t0)))
+
+    def disk_wait(self) -> float:
+        """Kolik sekund trvá právě běžící zkušební zápis, nebo trval ten poslední (ne starší než 30 s)."""
+        now = time.monotonic()
+        with self.lock:
+            run = now - self.probe_since if self.probe_since else 0.0
+            return max(run, self.probe_s if now - self.probe_end < 30 else 0.0)
+
+    def disk_known(self) -> bool:
+        with self.lock:
+            return bool(self.probe_since) or (bool(self.probe_end) and time.monotonic() - self.probe_end < 30)
+
+    def stalled_since(self) -> int:
+        with self.lock:
+            run = time.monotonic() - self.probe_since if self.probe_since else 0.0
+        return int(time.time() - run) if run > StorageProbe.SLOW_S else 0
+
+    # ---- transakce
+    @staticmethod
+    def _sec(v: float) -> str:
+        return f"{v:.0f}" if v >= 1 else "<1"
+
+    @staticmethod
+    def who_text(name: str) -> str:
+        return T("db_who_" + str(name).lstrip("_"), default=str(name))
+
+    def _log(self, kind: str, msg: str):
+        """Jeden řádek svého druhu za minutu; kolik jich bylo vynecháno, řekne další."""
+        now = time.monotonic()
+        with self.lock:
+            last, skipped = self._logged.get(kind, (None, 0))
+            if last is not None and now - last < self.LOG_EVERY_S:
+                self._logged[kind] = (last, skipped + 1)
+                return
+            self._logged[kind] = (now, 0)
+        append_manager_log(msg + (" " + T("mgr_db_more", skipped) if skipped else ""))
+
+    def tx_done(self, r):
+        if r.changed:
+            self.last_write = time.monotonic()
+        held = r.work_s + r.commit_s
+        if held < self.SLOW_S:
+            return
+        disk = self.disk_wait()
+        self._log("held", T("mgr_db_held", self._sec(held), self.who_text(r.who), self._sec(r.work_s), self._sec(r.commit_s),
+                            self._disk_text(disk)))
+
+    def _disk_text(self, disk: float) -> str:
+        if disk >= self.SLOW_S:
+            return T("mgr_db_disk_slow", self._sec(disk))
+        return T("mgr_db_disk_ok") if self.disk_known() else T("mgr_db_disk_unknown")
+
+    def cause(self) -> str:
+        """Věta do logu: na co databáze právě čeká."""
+        disk = self.disk_wait()
+        if disk >= self.SLOW_S:
+            return T("mgr_db_cause_disk", self._sec(disk))
+        now = time.monotonic()
+        for r in dbm.active_transactions()[:1]:
+            commit_since = r.commit_since
+            if commit_since and now - commit_since >= self.SLOW_S:
+                return T("mgr_db_cause_commit", self._sec(now - commit_since), self.who_text(r.who))
+            if now - r.since >= self.SLOW_S:
+                return T("mgr_db_cause_holder", self._sec(now - r.since), self.who_text(r.who), self._disk_text(disk))
+        return T("mgr_db_cause_unknown")
+
+    @staticmethod
+    def where(thread_id: int, depth: int = 5) -> str:
+        """Kde vlákno právě stojí: poslední volání v Manageru (soubor:řádek funkce), nejvnitřnější první."""
+        f = sys._current_frames().get(thread_id)
+        out = []
+        while f is not None and len(out) < depth:
+            fn = os.path.abspath(f.f_code.co_filename)
+            if os.path.dirname(fn) == APP_BASE_DIR or not out:
+                out.append(f"{os.path.basename(fn)}:{f.f_lineno} {f.f_code.co_name}")
+            f = f.f_back
+        return " < ".join(out) or "?"
+
+    def tick(self):
+        now = time.monotonic()
+        txs = dbm.active_transactions()
+        r = txs[0] if txs else None
+        busy = r is not None and now - r.since > 3
+        with self.lock:
+            due = not self.probe_since and now - self.probe_end >= (self.TICK_S if busy else self.PROBE_EVERY_S)
+            if due and (busy or (self.last_write and now - self.last_write < self.PROBE_IDLE_S)):
+                self.probe_since = now
+            else:
+                due = False
+        if due:
+            threading.Thread(target=self._probe, name="hb-disk-probe", daemon=True).start()
+        if r is not None and now - r.since >= self.STUCK_S and self._stuck_told is not r:
+            self._stuck_told = r
+            self._log("stuck", self.cause() + " " + T("mgr_db_where", self.where(r.thread_id)))
+
+    def _loop(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as e:
+                logger.debug(f"db watch: {e}")
+            time.sleep(self.TICK_S)
+
+    def start(self):
+        dbm._tx_done_cb[0] = self.tx_done
+        if self._th is None or not self._th.is_alive():
+            self._th = threading.Thread(target=self._loop, name="hb-db-watch", daemon=True)
+            self._th.start()
+
+
+DB_WATCH = DbWatch()
+
+
 def nas_volumes_view() -> list:
     """Svazky s Inputs a Outputs pro web: místo a jestli odpovídají. Leží-li obě složky na tomtéž svazku, je jeden řádek.
     low = zbývá méně než Nastavení nas_low_pct (0 = nehlídat)."""
@@ -2087,13 +2245,16 @@ def nas_volumes_view() -> list:
 
 
 def nas_stall_view() -> dict:
-    """Nestíhá disk? Nejstarší z: čtení Inputs / Outputs, zápis logu do /data, uložení klíčů workerů a přihlášení.
+    """Nestíhá disk? Nejstarší z: čtení Inputs / Outputs, zkušební zápis a zápis logu do /data, uložení klíčů workerů a přihlášení.
     {"since": čas, "where": inputs | outputs | data} nebo {}."""
     cands = []
     for key in ("inputs", "outputs"):
         st_ = STORAGE.get(key).get("stalled_since")
         if st_:
             cands.append((st_, key))
+    pr = DB_WATCH.stalled_since()          # 2.18.0-dev.1: zápis potvrzený diskem, na který čeká i databáze
+    if pr:
+        cands.append((pr, "data"))
     lw = LOG_WRITER.stall()
     if lw:
         cands.append((lw["since"], "data"))

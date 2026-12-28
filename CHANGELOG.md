@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.18.0] - Unreleased
+### Changed
+- **Clear reason when the database is busy:** when the Manager cannot save to its database for a while, the log now says why – the disk with the Manager data cannot keep up (with a measured write time), or which action holds the database and where in the program it waits. A disk that is slow only for writes now also shows the *NAS not responding* bar.
+
 ## [2.17.0] - 2026-12-28
 ### Added
 - **HandBrake 1.12:** the tool set moves to HandBrake 1.12.0 (x265 4.4, SVT-AV1 4.3.1). Queues and presets from HandBrake 1.12 keep all their new options – BM3D and Deband filters, audio filters per track, 3.0, 4.0 and quad mixdowns, NVENC H.264 10-bit and Intel QSV VP9 – and a job that needs HandBrake 1.12 waits for a worker that has it.

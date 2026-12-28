@@ -208,7 +208,7 @@ def _note_db_busy():
         if now - _db_busy["logged"] < 60:
             return
         n, _db_busy["n"], _db_busy["logged"] = _db_busy["n"], 0, now
-    mc.append_manager_log(mc.T("api_db_busy", n))
+    mc.append_manager_log(mc.T("api_db_busy", n) + " " + mc.DB_WATCH.cause())
 
 
 # ==============================================================================
@@ -992,6 +992,10 @@ def startup_event():
         mc.STORAGE.start()                        # Inputs a Outputs: místo a jestli disk odpovídá – na pozadí (2.17.0-dev.3)
     except Exception as e:
         mc.logger.warning(f"storage probe start failed: {e}")
+    try:
+        mc.DB_WATCH.start()                       # kdo drží databázi a jestli stíhá disk s /data (2.18.0-dev.1)
+    except Exception as e:
+        mc.logger.warning(f"database watch start failed: {e}")
     try:
         prep.ENGINE.start()                       # Nové úlohy: rozpracované načítání po restartu pokračuje
         # 2.17.0-dev.4: nástroje Manageru (první spuštění na NASu trvá sekundy) se vyzkouší hned po startu na pozadí, potom vestavěné
@@ -3472,7 +3476,10 @@ def _get_next_job_locked(
                     db.commit()
                 except Exception as e:
                     db.rollback()
-                    mc.logger.error(f"Error syncing running jobs: {e}")
+                    if isinstance(e, OperationalError) and _is_sqlite_lock_error(e):
+                        _note_db_busy()                    # srozumitelný řádek místo výpisu SQLAlchemy (2.18.0-dev.1)
+                    else:
+                        mc.logger.error(f"Error syncing running jobs: {e}")
 
             pol = mc.get_or_create_worker_policy(db, worker_name)
             pol_dirty = False
@@ -6205,7 +6212,7 @@ class WorkerTrafficLimiter:
             now = time.time()
             if now - self.refused_logged_at > 60:
                 self.refused_logged_at = now
-                mc.append_manager_log(mc.T("api_worker_requests_refused", self.inflight, self.refused))
+                mc.append_manager_log(mc.T("api_worker_requests_refused", self.inflight, self.refused) + " " + mc.DB_WATCH.cause())
                 self.refused = 0
             await send({"type": "http.response.start", "status": 503, "headers": [
                 (b"content-type", b"application/json"), (b"retry-after", b"5"), (b"connection", b"close"),
