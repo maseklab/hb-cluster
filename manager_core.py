@@ -53,7 +53,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.18.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.18.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1560,6 +1560,10 @@ def save_manager_config(db_session=None):
             AppState.worker_policies_backup = wp_snap
         except Exception:
             pass
+    dbm.after_tx(_write_manager_config)        # soubor až po uvolnění databáze (2.18.0-dev.2)
+
+
+def _write_manager_config():
     # Atomický zápis (tmp + fsync + os.replace) pod zámkem s právy 0600: payload se sestavuje
     # AŽ uvnitř config_file_lock, takže pomalejší vlákno nikdy nepřepíše novější nastavení.
     with config_file_lock:
@@ -2088,6 +2092,38 @@ class DbWatch:
         self._logged = {}                # druh řádku → (čas posledního, kolik jich mezitím bylo vynecháno)
         self._stuck_told = None
         self._th = None
+        self.swap_mb = 0.0               # kolik paměti Manageru NAS odložil do swapu
+        self._faults = deque(maxlen=16)  # (čas, počet čtení paměti z disku od startu) za posledních ~15 s
+
+    # ---- swap (2.18.0-dev.2): NAS odložil paměť Manageru na disk. Každý krok pak čeká, než se kousek paměti načte zpátky –
+    # i ten, který zrovna drží databázi; samotný disk s daty přitom může být v pořádku (záseky 27.–29. 12. 2026).
+    SWAP_MIN_MB = 20.0
+    SWAP_FAULTS_S = 2.0
+
+    @staticmethod
+    def _read_swap() -> tuple:
+        """(MB ve swapu, počet stránek paměti načtených z disku od startu); mimo Linux (0, 0)."""
+        try:
+            with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+                kb = next((int(x.split()[1]) for x in f if x.startswith("VmSwap:")), 0)
+            with open("/proc/self/stat", encoding="ascii", errors="replace") as f:
+                return kb / 1024.0, int(f.read().rsplit(")", 1)[1].split()[9])
+        except (OSError, ValueError, IndexError):
+            return 0.0, 0
+
+    def note_swap(self):
+        mb, faults = self._read_swap()
+        with self.lock:
+            self.swap_mb = mb
+            self._faults.append((time.monotonic(), faults))
+
+    def swapping(self) -> float:
+        """Kolik MB je odložených, když se z nich právě čte; jinak 0."""
+        with self.lock:
+            if self.swap_mb < self.SWAP_MIN_MB or len(self._faults) < 2:
+                return 0.0
+            (t0, f0), (t1, f1) = self._faults[0], self._faults[-1]
+            return self.swap_mb if t1 > t0 and (f1 - f0) / (t1 - t0) >= self.SWAP_FAULTS_S else 0.0
 
     # ---- zkouška disku
     def _probe(self):
@@ -2156,13 +2192,18 @@ class DbWatch:
                             self._disk_text(disk)))
 
     def _disk_text(self, disk: float) -> str:
+        sw = self.swapping()
+        if sw:
+            return T("mgr_db_swap", self._sec(sw))
         if disk >= self.SLOW_S:
             return T("mgr_db_disk_slow", self._sec(disk))
         return T("mgr_db_disk_ok") if self.disk_known() else T("mgr_db_disk_unknown")
 
     def cause(self) -> str:
         """Věta do logu: na co databáze právě čeká."""
-        disk = self.disk_wait()
+        disk, sw = self.disk_wait(), self.swapping()
+        if sw:
+            return T("mgr_db_cause_swap", self._sec(sw))
         if disk >= self.SLOW_S:
             return T("mgr_db_cause_disk", self._sec(disk))
         now = time.monotonic()
@@ -2187,6 +2228,7 @@ class DbWatch:
         return " < ".join(out) or "?"
 
     def tick(self):
+        self.note_swap()
         now = time.monotonic()
         txs = dbm.active_transactions()
         r = txs[0] if txs else None
@@ -2295,11 +2337,19 @@ def get_output_storage_telemetry() -> dict:
     }
 
 
-def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: int, force_override: bool = False) -> dict:
-    out_dir = get_manager_outputs_dir()
+def outputs_free_bytes():
+    """Volné místo v Outputs; None = nejde zjistit. Čte NAS – volat mimo zápisovou transakci."""
     try:
-        _, _, free_b = shutil.disk_usage(out_dir)
+        return shutil.disk_usage(get_manager_outputs_dir())[2]
     except Exception:
+        return None
+
+
+def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: int, force_override: bool = False, free_b=-1) -> dict:
+    """free_b = volné místo zjištěné předem (outputs_free_bytes); -1 = zjistit tady."""
+    if free_b == -1:
+        free_b = outputs_free_bytes()
+    if free_b is None:
         return {"allowed": True, "free_gb": 999.0, "reason": ""}
 
     now_t = time.time()

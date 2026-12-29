@@ -3,7 +3,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.18.0] - Unreleased
 ### Changed
-- **Clear reason when the database is busy:** when the Manager cannot save to its database for a while, the log now says why – the disk with the Manager data cannot keep up (with a measured write time), or which action holds the database and where in the program it waits. A disk that is slow only for writes now also shows the *NAS not responding* bar.
+- **Clear reason when the database is busy:** when the Manager cannot save to its database for a while, the log now says why – the disk with the Manager data cannot keep up (with a measured write time), or which action holds the database and where in the program it waits. A disk that is slow only for writes now also shows the *NAS not responding* bar. It also recognizes when the NAS moved the memory of the Manager to swap.
+- **Workers wait less for a slow NAS:** asking for a job and regular worker reports no longer block the database when nothing changes, and files are read and saved outside of it.
 
 ## [2.17.0] - 2026-12-28
 ### Added

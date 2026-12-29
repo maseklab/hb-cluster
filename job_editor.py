@@ -2037,6 +2037,7 @@ def draft_open(source_id: int, title=None, preset_key: str = "", new: bool = Fal
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     meta = get_preset(pk)[1] if pk else None
+    srt = _srt_files(row)
     with _draft_lock, _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first() if d is not None else None
         prev = _notes(d2) if d2 is not None else {}
@@ -2048,7 +2049,7 @@ def draft_open(source_id: int, title=None, preset_key: str = "", new: bool = Fal
             d2.out_name, d2.status, d2.updated_at = _out_name_of(item)[0], "draft", _now()
             d2.notes = json.dumps(notes, ensure_ascii=False)
             db.flush()
-        extra = _draft_extra(row, data, d2)
+        extra = _draft_extra(row, data, d2, srt)
         did = d2.id
     new_key = tinfo.get("key") or ""
     if d is not None and prev0.get("key") and new_key and new_key != prev0.get("key"):
@@ -2068,12 +2069,17 @@ def _notes(d) -> dict:
         return {}
 
 
-def _draft_extra(row, data, d) -> dict:
+def _srt_files(row) -> list:
+    """Titulky vedle zdroje pro _draft_extra. Čte Inputs (NAS) – před zápisovou transakcí, ne v ní (2.18.0-dev.2)."""
+    return subtitle_files(prep.resolve_rel(row.rel_path))
+
+
+def _draft_extra(row, data, d, srt=None) -> dict:
     notes = _notes(d)
     return {"source": {"id": row.id, "name": row.name, "rel": row.rel_path, "kind": row.kind,
                        "film": prep.film_of(row.rel_path, row.name, row.kind)},
             "titles": _titles_of(data), "title": d.title, "default": notes.get("default"),
-            "srt_files": [{k: v for k, v in f.items()} for f in subtitle_files(prep.resolve_rel(row.rel_path))],
+            "srt_files": [dict(f) for f in (_srt_files(row) if srt is None else srt)],
             "status": d.status, "job_id": d.job_id, "variant": notes.get("variant") or "main",
             "review": notes.get("review") or [], "manual": bool(notes.get("manual")), "reviewed": bool(notes.get("reviewed"))}
 
@@ -2124,6 +2130,7 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
     if hbo.get("dts_hd_mode"):
         item["HBCluster"]["dts_hd_mode"] = hbo["dts_hd_mode"]
     meta = get_preset(pk2)[1] if pk2 else None
+    srt = None if in_batch() else _srt_files(row)
     with _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
         if d2 is None or d2.status != "draft":
@@ -2136,7 +2143,7 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
             why = {"key": pk2, "reason": "chosen", "verify": False}      # preset vybraný v editoru
         d2.notes = json.dumps(draft_notes(item, pk2, meta, why, rules_on, variant, prev, manual=False, reviewed=reviewed,
                                           tinfo=_tinfo_keep(tinfo)), ensure_ascii=False)
-        extra = None if in_batch() else _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2, srt)
     if title is not None and prev.get("key") and tinfo.get("key") and tinfo["key"] != prev.get("key"):
         _sel_move(row.id, prev["key"], tinfo["key"])
     prep.ENGINE.bump()
@@ -2286,6 +2293,7 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
     meta2 = meta or (get_preset(pk)[1] if pk else None)
     if out_name is not None and safe_out_name(out_name) != _out_name_of(old_item)[0]:
         prev = dict(prev, name_manual=True)
+    srt = None if in_batch() else _srt_files(row)
     with _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
         if d2 is None or d2.status != "draft":
@@ -2294,7 +2302,7 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
         d2.preset_key = pk
         d2.notes = json.dumps(draft_notes(item, pk, meta2, None, bool(prev.get("rules_on")), prev.get("variant") or "main",
                                           prev, manual=True if (manual and edited) else None), ensure_ascii=False)
-        extra = None if in_batch() else _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2, srt)
     prep.ENGINE.bump()
     if in_batch():
         return {"ok": True, "id": d.id}
@@ -4532,9 +4540,10 @@ def draft_fork(draft_id: int) -> dict:
     notes["fork_of"] = int(d.id)
     notes["reviewed"] = True                 # uživatel úlohu prošel v editoru
     notes.pop("manual", None)
+    srt = _srt_files(row)
     with _draft_lock, _tx() as db:
         d2 = _insert_draft(db, row, int(d.title or 1), d.preset_key or "", item, notes)
-        extra = _draft_extra(row, data, d2)
+        extra = _draft_extra(row, data, d2, srt)
         did = d2.id
     prep.ENGINE.bump()
     return model(item, d.preset_key or "", "draft", did, extra=extra)

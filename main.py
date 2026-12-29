@@ -31,7 +31,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import defer
 
 import models
-from database import SessionLocal, DATA_DIR, DATA_DIR_PERSISTENT, set_tx_immediate, SELFTEST
+from database import SessionLocal, DATA_DIR, DATA_DIR_PERSISTENT, set_tx_immediate, after_tx, SELFTEST
 import manager_core as mc
 import package_layout as pkg  # jediný seznam souborů Windows balíčku (workers/package_layout.py)
 import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_encoders.py, 2.14)
@@ -1591,6 +1591,21 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
         return 0
 
 
+def _ping_needs_write(worker_name: str, held) -> bool:
+    """2.18.0-dev.2: Linux worker hlásí držené úlohy v každém pingu (většinou prázdný seznam) a ping si kvůli tomu pokaždé bral
+    zámek zápisu. Zapisuje se, jen když worker něco drží, úloha na něm čeká na místo, nebo ho Manager ještě nezná."""
+    if held is None:
+        return False
+    if held:
+        return True
+    try:
+        with db_scope() as db:
+            return (db.query(models.Job.id).filter(models.Job.worker_name == worker_name, models.Job.status == "WAITING_DISK").first() is not None
+                    or db.query(models.WorkerPolicy.worker_name).filter(models.WorkerPolicy.worker_name == worker_name).first() is None)
+    except Exception:
+        return True
+
+
 @fastapi_app.post("/api/workers/ping")
 def worker_ping(data: PingData, request: Request):
     _guard_worker_name(request, data.worker_name)
@@ -1619,7 +1634,7 @@ def worker_ping(data: PingData, request: Request):
         data.power_mode_override
         or data.custom_cores_override is not None
         or data.is_enabled_override is not None
-        or data.held_job_ids is not None
+        or _ping_needs_write(data.worker_name, data.held_job_ids)
     )
     try:
         with db_scope(immediate=will_write) as db:
@@ -3028,13 +3043,18 @@ def _relay_parts_update(add: dict = None, drop=()) -> dict:
             except Exception:
                 pass
         new = {k: v for k, v in {**_relay_parts, **(add or {})}.items() if k not in drop}
-        if new != _relay_parts:
-            _relay_parts = new
-            try:
-                mc.atomic_write_json(_RELAY_PARTS_FILE, new)
-            except Exception as e:
-                mc.logger.warning(f"relay_uploads.json: {e}")
-        return dict(new)
+        changed, _relay_parts = new != _relay_parts, new
+    if changed:
+        after_tx(_relay_parts_save)              # v zápisové transakci až po uvolnění databáze (2.18.0-dev.2)
+    return dict(new)
+
+
+def _relay_parts_save():
+    with _relay_parts_lock:
+        try:
+            mc.atomic_write_json(_RELAY_PARTS_FILE, dict(_relay_parts or {}))
+        except Exception as e:
+            mc.logger.warning(f"relay_uploads.json: {e}")
 
 
 def _relay_drop_parts(paths) -> bool:
@@ -3336,10 +3356,15 @@ def get_next_job(
     if not job_assignment_lock.acquire(timeout=JOBS_NEXT_LOCK_WAIT_S):
         raise HTTPException(status_code=503, detail="manager_busy")
     try:
-        resp = _get_next_job_locked(
-            worker_name, version, running, telemetry,
-            power_mode_override, custom_cores_override, ui_lang_override, is_enabled_override, bool(update_blocked), held, storage_ok
-        )
+        taken = {}
+        for force_write in (False, True):
+            resp = _get_next_job_locked(
+                worker_name, version, running, None if force_write else telemetry,
+                power_mode_override, custom_cores_override, ui_lang_override, is_enabled_override, bool(update_blocked), held, storage_ok,
+                force_write, taken
+            )
+            if resp is not _ASSIGN_NEEDS_WRITE:
+                break
     finally:
         job_assignment_lock.release()
     if isinstance(resp, dict) and "_src_orig" in resp:
@@ -3353,12 +3378,15 @@ def get_next_job(
 
 
 JOBS_NEXT_LOCK_WAIT_S = 20.0
+_ASSIGN_NEEDS_WRITE = object()      # čtecí průchod našel úlohu k přidělení → zopakovat v zápisové transakci
 
 
 def _poll_needs_write(worker_name: str, running, held, overrides) -> bool:
     """S8 (2.16.0-dev.16, AUD-1.9b): bude dotaz workeru na úlohu něco zapisovat? Zápisová transakce (BEGIN IMMEDIATE)
     drží zámek databáze, na který čekají ostatní zápisy (web, Příprava, hlášení průběhu). Běžný dotaz nečinného workeru
-    při prázdné frontě nic nezapisuje – pak stačí čtení. V pochybnostech zápisová transakce jako dřív."""
+    nic nezapisuje – pak stačí čtení. V pochybnostech zápisová transakce jako dřív.
+    2.18.0-dev.2: čekající úloha sama zápis neznamená (worker s plnými sloty se ptá každých pár sekund) – vybere se ve čtení
+    a teprve když je co přidělit, výběr se zopakuje v zápisové transakci (_ASSIGN_NEEDS_WRITE)."""
     if any(o is not None and o != "" for o in overrides):
         return True
     try:
@@ -3370,8 +3398,6 @@ def _poll_needs_write(worker_name: str, running, held, overrides) -> bool:
         return True
     try:
         with db_scope() as db:
-            if db.query(models.Job.id).filter(models.Job.status == "WAITING").first() is not None:
-                return True                                # úlohu možná přidělí
             if db.query(models.WorkerPolicy.worker_name).filter(models.WorkerPolicy.worker_name == worker_name).first() is None:
                 return True                                # nový worker – založí se mu politika
             mine = db.query(models.Job.id, models.Job.status).filter(
@@ -3397,9 +3423,12 @@ def _get_next_job_locked(
     is_enabled_override: Optional[bool],
     update_blocked: bool,
     held: Optional[str] = None,
-    storage_ok: Optional[str] = None
+    storage_ok: Optional[str] = None,
+    force_write: bool = False,
+    taken: Optional[dict] = None
 ):
     now_t = time.time()
+    taken = {} if taken is None else taken       # jednorázové pokyny vyzvednuté v prvním průchodu
     mc.active_workers[worker_name] = now_t
     mc.worker_versions[worker_name] = version
     if telemetry:
@@ -3414,8 +3443,8 @@ def _get_next_job_locked(
         # dotaz odeslaný těsně před odhlášením workeru (2.16.0-dev.19): nic nepřidělit ani nepřevzít
         return {"job_id": None, "ui_lang": mc.AppState.ui_lang}
 
-    need_write = _poll_needs_write(worker_name, running, held,
-                                   (power_mode_override, custom_cores_override, is_enabled_override))
+    need_write = force_write or _poll_needs_write(worker_name, running, held,
+                                                  (power_mode_override, custom_cores_override, is_enabled_override))
     try:
         with db_scope(immediate=need_write) as db:
             rep_run = []
@@ -3477,7 +3506,9 @@ def _get_next_job_locked(
                 except Exception as e:
                     db.rollback()
                     if isinstance(e, OperationalError) and _is_sqlite_lock_error(e):
-                        _note_db_busy()                    # srozumitelný řádek místo výpisu SQLAlchemy (2.18.0-dev.1)
+                        # dřív se šlo dál a čekalo dalších 30 s se zámkem přidělování; worker to zkusí znovu (2.18.0-dev.2)
+                        _note_db_busy()
+                        raise HTTPException(status_code=503, detail="database_busy")
                     else:
                         mc.logger.error(f"Error syncing running jobs: {e}")
 
@@ -3511,8 +3542,9 @@ def _get_next_job_locked(
             p_mode = getattr(pol, 'power_mode', 'AUTO') or "AUTO"
             c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', ''))
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode)
-            upd_now = mc.take_worker_update_now(worker_name, version)
-            gpu_rt = mc.take_worker_gpu_retest(worker_name)
+            if not taken:
+                taken.update(upd=mc.take_worker_update_now(worker_name, version), gpu=mc.take_worker_gpu_retest(worker_name))
+            upd_now, gpu_rt = taken["upd"], taken["gpu"]
             if upd_now:
                 update_blocked = False        # O4: „Aktualizovat teď“ – čekání po neúspěchu neplatí
             upd_req = bool(version and version != mc.WORKER_VERSION and not update_blocked)
@@ -3680,9 +3712,7 @@ def _get_next_job_locked(
                         break
 
             if chosen and not need_write:
-                # S8 (2.16.0-dev.16): čtecí dotaz (při kontrole byla fronta prázdná) úlohu nepřiděluje – úloha přibyla
-                # mezitím; worker ji dostane příštím dotazem (za pár sekund) v zápisové transakci
-                return idle_resp
+                return _ASSIGN_NEEDS_WRITE               # 2.18.0-dev.2: výběr zopakovat v zápisové transakci
             if chosen:
                 if not _claim_waiting_job(db, chosen.id):
                     db.rollback()
@@ -4125,7 +4155,20 @@ def job_request_upload_slot(job_id: int, req: UploadSlotRequest, request: Reques
         # worker mezitím končí (2.16.0-dev.19): hotový film si nechá a nahraje ho, až se vrátí
         return {"allowed": False, "reason": mc.T("api_worker_left_held_reason", req.worker_name)}
     mc.active_workers[req.worker_name] = time.time()
+    # 2.18.0-dev.2: volné místo se zjišťuje a vlastní rozdělané nahrávání maže mimo zápisovou transakci (čte a píše NAS)
+    res = _upload_slot_try(job_id, req, last=False)
+    if res is None:
+        # místo zabírá vlastní rozdělané nahrávání téhle úlohy → smazat ho a zeptat se znovu
+        _relay_drop_parts([p for p, j in _relay_parts_update().items() if j == job_id])
+        res = _upload_slot_try(job_id, req, last=True)
+    return res
+
+
+def _upload_slot_try(job_id: int, req, last: bool):
+    """Jeden pokus o přidělení místa. None = málo místa, ale úloha tu má vlastní rozdělané nahrávání (jen když last=False)."""
     slot_reserved = False
+    free_b = mc.outputs_free_bytes()
+    own_parts = False if last else any(j == job_id and p not in _relay_busy for p, j in _relay_parts_update().items())
     try:
         with db_scope(commit=True, immediate=True) as db:
             job = (
@@ -4144,10 +4187,9 @@ def job_request_upload_slot(job_id: int, req: UploadSlotRequest, request: Reques
                 _pop_revoke_note(job_id, req.worker_name)
 
             mc.job_heartbeats[job_id] = time.time()
-            res = mc.request_output_upload_slot(job_id, req.worker_name, req.out_size_bytes, force_override=req.force)
-            if not res.get("allowed") and _relay_drop_parts([p for p, j in _relay_parts_update().items() if j == job_id]):
-                # místo zabírá vlastní rozdělané nahrávání téhle úlohy → smazat ho a zeptat se znovu
-                res = mc.request_output_upload_slot(job_id, req.worker_name, req.out_size_bytes, force_override=req.force)
+            res = mc.request_output_upload_slot(job_id, req.worker_name, req.out_size_bytes, force_override=req.force, free_b=free_b)
+            if not res.get("allowed") and own_parts:
+                return None
             slot_reserved = bool(res.get("allowed"))
 
             # i úloha ve stavu ERROR / WAITING (worker po výpadku vypadl z fronty) se hotovým převodem „oživí“

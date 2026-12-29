@@ -88,13 +88,14 @@ _tx_done_cb = [None]                  # manager_core: funkce(záznam) po skonče
 
 
 class TxRecord:
-    __slots__ = ("who", "thread_id", "wait_s", "since", "commit_since", "work_s", "commit_s", "changed")
+    __slots__ = ("who", "thread_id", "wait_s", "since", "commit_since", "work_s", "commit_s", "changed", "after")
 
     def __init__(self, who: str, wait_s: float):
         self.who, self.wait_s, self.thread_id = who, wait_s, threading.get_ident()
         self.since, self.commit_since = time.monotonic(), 0.0       # commit_since: od kdy běží zápis na disk (0 = ještě ne)
         self.work_s = self.commit_s = 0.0
         self.changed = False                                        # opravdu něco zapsala
+        self.after = []                                             # práce odložená na chvíli po uvolnění zámku (after_tx)
 
 
 def _caller_name() -> str:
@@ -114,6 +115,20 @@ def active_transactions() -> list:
         return sorted(_active_tx.values(), key=lambda r: -r.since)
 
 
+def after_tx(fn):
+    """Zápis souboru s potvrzením disku (nastavení, seznam nahrávání) z místa, které zrovna drží zápisovou transakci: provede se
+    hned po uvolnění zámku ve stejném vlákně, takže na disk nečeká celý Manager (2.18.0-dev.2). Stejná funkce jen jednou.
+    Mimo transakci se provede hned."""
+    me = threading.get_ident()
+    with _active_tx_lock:
+        rec = next((r for r in _active_tx.values() if r.thread_id == me), None)
+        if rec is not None:
+            if fn not in rec.after:
+                rec.after.append(fn)
+            return
+    fn()
+
+
 class WatchedConnection(sqlite3.Connection):
     """Spojení k SQLite, které ví, kdy transakce zapisuje na disk a kdy skončila."""
     _hb_changes = 0
@@ -128,15 +143,16 @@ class WatchedConnection(sqlite3.Connection):
         with _active_tx_lock:
             rec = _active_tx.pop(id(self), None)
         cb = _tx_done_cb[0]
-        if rec is None or cb is None:
+        if rec is None:
             return
         now = time.monotonic()
         rec.work_s = (rec.commit_since or now) - rec.since
         rec.commit_s = now - rec.commit_since if rec.commit_since else 0.0
-        try:
-            cb(rec)
-        except Exception:
-            pass
+        for fn in ([lambda: cb(rec)] if cb is not None else []) + rec.after:
+            try:
+                fn()
+            except Exception:
+                pass
 
     def commit(self):
         rec = _active_tx.get(id(self))
