@@ -2,7 +2,11 @@
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
 ## [2.18.0] - Unreleased
+### Added
+- **Warning about uneven automatic crop:** when HandBrake crops much more at the top than at the bottom (or left and right), *Prepare* marks the film *Check* and the job editor explains it – burned-in subtitles or a logo in the black bar can confuse the detection.
+
 ### Changed
+- **Convert again leaves nothing behind:** closing the job editor without a change no longer leaves a new job in *Prepare*, and after a change it asks whether to keep or discard it.
 - **Clear reason when the database is busy:** when the Manager cannot save to its database for a while, the log now says why – the disk with the Manager data cannot keep up (with a measured write time), or which action holds the database and where in the program it waits. A disk that is slow only for writes now also shows the *NAS not responding* bar. It also recognizes when the NAS moved the memory of the Manager to swap.
 - **Workers wait less for a slow NAS:** asking for a job and regular worker reports no longer block the database when nothing changes, and files are read and saved outside of it.
 
