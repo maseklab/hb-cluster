@@ -276,7 +276,7 @@ def hbc_description(desc_key: str, lang: str = "cs") -> str:
 def _run_cli(cmd, timeout=CLI_TIMEOUT_S, nice=False) -> tuple:
     pre = ["nice", "-n", "10"] if (nice and os.name != "nt" and os.path.exists("/usr/bin/nice")) else []
     try:
-        r = subprocess.run(pre + cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        r = hc.tool_procs.run(pre + cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return r.returncode, (r.stdout or b"").decode("utf-8", "replace"), (r.stderr or b"").decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError) as e:
         return -1, "", str(e)

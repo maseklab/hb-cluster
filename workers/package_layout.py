@@ -45,6 +45,8 @@ WINDOWS_PACKAGE = [
     {"path": "Uninstall_Worker.bat", "src": "workers/Uninstall_Worker.bat", "ota": "file", "crlf": True},
     {"path": "app/Uninstall_Worker.bat", "src": "workers/Uninstall_Worker.bat", "ota": "file", "crlf": True},
     {"path": "app/Start_Worker.bat", "src": "workers/Start_Worker.bat", "ota": "file", "crlf": True},
+    # pevná kopie jádra TrackForge (scripts/update_trackforge_core.py); worker načte jen soubor s otiskem TF_CORE_SHA256
+    {"path": "app/trackforge_core.zip", "src": "workers/trackforge_core.zip", "ota": "file"},
     {"path": "app/hbw.ico", "src": "static/hbw.ico", "ota": "file"},
     {"path": "app/hbw-gradient.svg", "src": "static/hbw-gradient.svg", "ota": "file"},
     {"path": "app/maseklab_codesign.cer", "src": "@codesign", "ota": "file", "optional": True},
@@ -68,6 +70,7 @@ NOT_PACKAGED = {
     "workers/hb_encoders.py": "katalog kodérů – potřebuje ho jen Manager (test grafiky ve workerech se bez něj obejde)",
     "workers/gpu_names.json": "názvy grafik pro Linux worker (na Windows je dodá ovladač) – součást Docker obrazu",
     "workers/bd_names.py": "Blu-ray s názvy souborů velkými písmeny pro HandBrake na Linuxu (Manager a Linux worker) – na Windows netřeba",
+    "workers/tool_procs.py": "ukončování nástrojů zabalených přes staticx (Manager a Linux worker) – na Windows zabalené nejsou",
 }
 
 _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cache", "ota_stage"}
@@ -109,6 +112,16 @@ def check_repo(repo_root: str) -> list:
         rel = f"workers/{fn}"
         if rel not in packaged_src and rel not in NOT_PACKAGED:
             problems.append(f"{rel} není ve WINDOWS_PACKAGE ani v NOT_PACKAGED (workers/package_layout.py)")
+    try:
+        import hashlib
+        import re
+        with open(os.path.join(wdir, "worker_core.py"), encoding="utf-8") as f:
+            want = re.search(r'^TF_CORE_SHA256 = "([0-9a-f]*)"', f.read(), re.M)
+        with open(os.path.join(wdir, "trackforge_core.zip"), "rb") as f:
+            if not want or hashlib.sha256(f.read()).hexdigest() != want.group(1):
+                problems.append("workers/trackforge_core.zip neodpovídá TF_CORE_SHA256 (scripts/update_trackforge_core.py)")
+    except OSError as e:
+        problems.append(f"jádro TrackForge: {e}")
     return problems
 
 

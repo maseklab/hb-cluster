@@ -9628,7 +9628,7 @@ class HandBrakeWorkerApp:
                                 str(d.get("burn_in_mode") or "separate"),
                                 str(d.get("dts_hd_mode") or "keep_both"),
                                 d.get("encoding_tags") if isinstance(d.get("encoding_tags"), dict) else None,
-                                wc.job_out_dir(d, d["payload"])
+                                wc.job_out_dir(d, d["payload"]), bool(d.get("audio_gap_fill"))
                             ),
                             daemon=True
                         )
@@ -9696,7 +9696,7 @@ class HandBrakeWorkerApp:
         auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
         lpcm_passthru, smart_premux, ineffective_action="both",
         ineffective_prefix="[HIGHER_BITRATE]_", ineffective_subfolder="_HIGHER_BITRATE_THAN_SOURCE",
-        burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None, out_parts=None
+        burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None, out_parts=None, payload_gap_fill=False
     ):
         out_parts = [x for x in (out_parts or []) if x]   # složka výstupu z Nových úloh (2.16.0-dev.5): film s bonusy
         jt = TOOLS.job_paths(job_id, _tool_globals)   # nástroje, se kterými převod začal (všechny kroky z jedné sady)
@@ -10545,6 +10545,7 @@ class HandBrakeWorkerApp:
 
                 if is_mkv_output:
                     wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
+                    wc.check_mkv_edits(w_dest)
                 # Kontrola výstupních stop před nahráním na cílové úložiště
                 audit_ok, audit_detail = wc.verify_output_stream_contract(
                     w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
@@ -10583,6 +10584,20 @@ class HandBrakeWorkerApp:
                 wc.SHARED_SOURCES.release(shared_src_e, job_id)
                 shared_src_e = None
 
+                def _gap_step(txt):
+                    with self.jobs_lock:
+                        if job_id in self.active_jobs:
+                            self.active_jobs[job_id]["step_message"] = txt
+
+                # zvuk, který začíná pozdě: doplnit ticho (2.18.0-dev.5) – před statistikami, ať odpovídají výslednému souboru
+                gap_added = []
+                if payload_gap_fill:
+                    gp = wc.fill_audio_gap(w_dest, jt, j_tmp, cancel_fn=lambda: _check_cancel(False), step_fn=_gap_step,
+                                           log_fn=lambda m: self.log(f"ID {job_id}: {m}"),
+                                           fetch_fn=lambda: wc.sync_windows_package_files(self.config["server_url"], os.path.dirname(os.path.abspath(__file__)), api_request, log_fn=self.log))
+                    job_devs.extend(gp["devs"])
+                    gap_added = gp["added"]
+
                 # Zápis MKV statistik a měření výsledného bitratu (pouze pro .mkv)
                 m_stats_ok = False
                 if write_mkv_stats and wc.output_is_mkv(w_dest):
@@ -10596,6 +10611,7 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_encoding_tags' if et_ok else 'w_id_encoding_tags_failed', job_id, et_msg))
 
                 v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
+                wc.check_mkv_edits(w_dest)           # rozepsaný film neuložit (2.18.0-dev.4)
                 o_sz = wc.get_file_size(w_dest)
                 dur = time.time() - t0
 
@@ -10637,7 +10653,7 @@ class HandBrakeWorkerApp:
                     "premux_status": pm_stat,
                     "final_dest_path": f_dest_rep,
                     "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
-                    "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
+                    "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe"), gap_added=gap_added), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
                 }
 
                 # Koordinace volného místa na výstupu (Storage Guard) a přesun do Outputs

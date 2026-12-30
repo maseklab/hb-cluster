@@ -290,7 +290,9 @@ if [ "${#DYN_BINS[@]}" -gt 0 ]; then
   run_logged staticx-install "$WORK/sx/bin/pip" install --disable-pip-version-check "$DL/$SX_TAR"
   for p in "${DYN_BINS[@]}"; do
     t="$(basename "$p")"
-    run_logged "staticx-$t" "$WORK/sx/bin/staticx" "$p" "$BIN/$t"
+    # --no-compress: komprimovaný program se rozbaluje při každém spuštění (HandBrakeCLI 1,6 s místo 0,14 s, na NASu víc).
+    # Archiv sady je v xz, takže stahování se skoro nezvětší; na disku zabere sada víc.
+    run_logged "staticx-$t" "$WORK/sx/bin/staticx" --no-compress "$p" "$BIN/$t"
     chmod 755 "$BIN/$t"
   done
   # Zabalené binárky musí jít spustit a hlásit správnou verzi

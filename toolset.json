@@ -1,13 +1,13 @@
 {
-  "commit": "8d544bf622b6f553c5dae0161a43d406da043641",
-  "created": "2026-12-21T14:07:37Z",
+  "commit": "9e66d567bf9d4c747a4ac7cfbc477a98f0ba0e39",
+  "created": "2026-12-30T06:37:54Z",
   "debian": "bookworm",
   "platforms": {
     "linux": {
       "archive": {
-        "name": "hb-tools-2026.12.21-linux-amd64.tar.xz",
-        "sha256": "4ffb03a9a2b0b475fb479f70d3f93b869d1f7fd607ca9157924a04f894950ad9",
-        "size": 71003424
+        "name": "hb-tools-2026.12.30-linux-amd64.tar.xz",
+        "sha256": "2793fb84cafd557f1eac169dba28284aa2308f51de92190d22de6600f3232a41",
+        "size": 71563904
       },
       "build": {
         "arch": "amd64",
@@ -72,29 +72,29 @@
         },
         "hbcli": {
           "name": "HandBrakeCLI",
-          "sha256": "002b9287ed970df093739b4e11f9850f74fed4be79c62a7208c27e408d043049",
-          "size": 21222048,
+          "sha256": "2e37da7ba9933d1b3208bb3aee21c9988a6bb01f95185b2a43ef0314502003e2",
+          "size": 79291696,
           "version": "1.12.0"
         },
         "mkvmerge": {
           "name": "mkvmerge",
-          "sha256": "559ce12919636876e934f7d6ed635caff9aef1c77bf238e29ca8c3a38ce28521",
-          "size": 16777024,
+          "sha256": "b6392f8b7c3859cc384bc72ff83d39453f06209f37dedcde4188304ccb20273e",
+          "size": 61463856,
           "version": "104.0"
         },
         "mkvpropedit": {
           "name": "mkvpropedit",
-          "sha256": "52f83537b8b80dd6d5c7d98f7f016adcb9bae244c9339dec06cb258a30b57841",
-          "size": 15570824,
+          "sha256": "eceaa3cfd66b3537b94f67bedb1b1e875675848fa3d2a6e2f6ecd4388342e4ef",
+          "size": 57265456,
           "version": "104.0"
         }
       }
     },
     "linux_arm64": {
       "archive": {
-        "name": "hb-tools-2026.12.21-linux-arm64.tar.xz",
-        "sha256": "89f96de339be9c9432f06d4f7f495a6a656c9ee50c9e444af7994231e15eb9d2",
-        "size": 64185572
+        "name": "hb-tools-2026.12.30-linux-arm64.tar.xz",
+        "sha256": "37c11404bc1941ba73487f86a449483aefcfb5963640d01f8e6658ceb50cea60",
+        "size": 63788072
       },
       "build": {
         "arch": "arm64",
@@ -159,29 +159,29 @@
         },
         "hbcli": {
           "name": "HandBrakeCLI",
-          "sha256": "6e60b48204493cc65caeb7bf982cb124dd9982a99b332ecf4c9f9833bbb8f698",
-          "size": 18090584,
+          "sha256": "9651673fadfe81ad7d26ae25bc6bd5281efbff9b205f41aedffe4a9849c82406",
+          "size": 55884832,
           "version": "1.12.0"
         },
         "mkvmerge": {
           "name": "mkvmerge",
-          "sha256": "706e403e24bb203e21c73ae19c96d231524b2b2fa3a3ed9364ada587ab068faf",
-          "size": 16065976,
+          "sha256": "c2c8e357b6791b775f3b85d456b1fc011b0d534533b9ec139853fc7497894ff5",
+          "size": 60380192,
           "version": "104.0"
         },
         "mkvpropedit": {
           "name": "mkvpropedit",
-          "sha256": "76d7c7be2e157c06ec8054f772043005f0cf33bc08c6763365cae242f8da1bc1",
-          "size": 14901200,
+          "sha256": "face2c18826a8f83ba6e1ca3288b11df710104e58d3db42a80fc5cec12a766df",
+          "size": 56601632,
           "version": "104.0"
         }
       }
     },
     "windows": {
       "archive": {
-        "name": "hb-tools-2026.12.21-windows-x64.zip",
-        "sha256": "d03838965f3a8bdfe8a189d7abc240d0d7cab8cc36e118a2e926259b1b5e6f85",
-        "size": 71205745
+        "name": "hb-tools-2026.12.30-windows-x64.zip",
+        "sha256": "d7bdca41b62aba78f7d1745863eb11206a0f392183847a6f801b4354e9dde3b8",
+        "size": 71205744
       },
       "build": {
         "arch": "x64",
@@ -239,13 +239,13 @@
         },
         "ffmpeg": {
           "name": "ffmpeg.exe",
-          "sha256": "51abbf67c745451a0315487e09598c7f2b3ce1756c4ac00bc036b88e8a99d74a",
+          "sha256": "70f7e1a76802db7f77149ea3fee04f52bae3958e98a672cf5c66a0214d7a0b68",
           "size": 26840064,
           "version": "9.1"
         },
         "ffprobe": {
           "name": "ffprobe.exe",
-          "sha256": "986493c179a60e1544fbda96106d40d8d2ffb5b65e0528745920abdadab3f8bc",
+          "sha256": "251d25433eb768a2e5dd04b3e56649fab0bf2a1b3847b95972702ee193a50815",
           "size": 26629120,
           "version": "9.1"
         },
@@ -270,12 +270,12 @@
       }
     }
   },
-  "recipe": "45bc85a4587c2d11",
+  "recipe": "6d3124a2f0259807",
   "schema": 1,
-  "set": "tools-2026.12.21",
+  "set": "tools-2026.12.30",
   "sources": {
-    "name": "hb-tools-2026.12.21-sources.tar",
-    "sha256": "96e244fbaee9e8e488486336bcfa0304d959f0115cfb20a371426295be4c2668",
+    "name": "hb-tools-2026.12.30-sources.tar",
+    "sha256": "b58058e61a0595301beb658830eb5f5326742dfa2ea661ce7d7d2a4329c6c111",
     "size": 557465600
   },
   "versions": {

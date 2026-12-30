@@ -23,6 +23,7 @@ from ctypes import wintypes
 import functools
 import glob
 import hashlib
+import importlib
 import ipaddress
 import threading
 import subprocess
@@ -34,6 +35,13 @@ try:
 except Exception:
     requests = None
 from collections import deque
+
+tool_procs = None
+if os.name != "nt":
+    try:
+        import tool_procs            # ukončování nástrojů zabalených přes staticx (2.18.0-dev.4) – jen Linux
+    except ImportError:
+        tool_procs = None
 
 def _load_app_version(fallback: str = "0.0.0") -> str:
     """Verze se čte jen ze souboru VERSION (Windows app/VERSION, Linux obraz). Bez něj 0.0.0 – Manager pak
@@ -238,6 +246,7 @@ def clear_pending_audio_titles(working_dest: str):
         _pending_audio_titles.pop(os.path.abspath(working_dest), None)
         _pending_sub_forced.pop(os.path.abspath(working_dest), None)
         _pending_audio_flags.pop(os.path.abspath(working_dest), None)
+    _mkv_edit_stuck.discard(os.path.abspath(working_dest))
 
 
 def rekey_pending_audio_titles(old_dest: str, new_dest: str):
@@ -3418,8 +3427,7 @@ def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bi
         for f in (["flag-forced"] if i in todo else []) + [TRACK_FLAGS[f] for f in more.get(i, ())]:
             cmd += ["--set", f + "=1"]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
-                             creationflags=SubprocFlags())
+        res = run_mkvpropedit(cmd, mkv_path)
         return kinds, set(todo) if res.returncode in (0, 1) else set()      # 1 = jen varování mkvpropedit
     except Exception:
         return kinds, set()
@@ -3448,7 +3456,7 @@ def mark_audio_flags(mkv_path: str, mkvpropedit_bin: str):
             cmd += ["--edit", f"track:a{i}"] + [y for f in add for y in ("--set", f + "=1")]
     if len(cmd) > 2:
         try:
-            subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=SubprocFlags())
+            run_mkvpropedit(cmd, mkv_path)
         except Exception:
             pass
 
@@ -3474,7 +3482,7 @@ def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
             else:
                 # stopa bez názvu: prvek Name smazat – „--set name=“ by zapsal prázdný název (2.15.0-dev.20)
                 cmd.extend(["--edit", f"track:a{idx}", "--delete", "name"])
-        subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=SubprocFlags())
+        run_mkvpropedit(cmd, mkv_path)
         with _pending_audio_titles_lock:
             _pending_audio_titles.pop(abs_p, None)
     except Exception:
@@ -3638,8 +3646,8 @@ def _mkvmerge_tracks(mm_bin: str, path: str) -> dict:
     """Stopy klipu podle mkvmerge -J: {(PID, pořadí v PID): {"id", "type", "codec", "ch", "rate", "dim"}} – TrueHD a jeho
     jádro AC-3 mají stejný PID; {} = nejde přečíst."""
     try:
-        r = subprocess.run([mm_bin, "-J", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
-                           creationflags=SubprocFlags())
+        r = run_tool([mm_bin, "-J", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                     creationflags=SubprocFlags())
         out = {}
         for t in (json.loads(r.stdout or "{}")).get("tracks") or []:
             q = t.get("properties") or {}
@@ -5311,9 +5319,16 @@ def kill_process_tree(proc, wait_s: float = 5.0):
     """
     Ukončí celý strom procesů (HandBrakeCLI, ffmpeg, mkvmerge, 7zz vč. staticx potomků)
     a proces sklidí (wait), takže nevzniknou zombie procesy držící soubory v /temp.
+    Na Linuxu smí spouštěč staticx nejdřív smazat rozbalenou složku v /tmp (tool_procs, 2.18.0-dev.4).
     """
     if not proc:
         return
+    if tool_procs is not None:
+        try:
+            tool_procs.kill_tree(proc, wait_s)
+            return
+        except Exception:
+            pass
     try:
         pid = proc.pid
         if pid:
@@ -5348,6 +5363,191 @@ def kill_process_tree(proc, wait_s: float = 5.0):
             pass
     except Exception:
         pass
+
+
+def kill_process_trees(procs, wait_s: float = 5.0):
+    """Víc stromů najednou se společným limitem (vypnutí workeru – docker stop čeká jen 10 s)."""
+    procs = [p for p in procs if p]
+    if tool_procs is not None:
+        try:
+            tool_procs.kill_trees(procs, wait_s)
+            return
+        except Exception:
+            pass
+    for p in procs:
+        kill_process_tree(p, wait_s=min(2.0, wait_s))
+
+
+def run_tool(cmd: list, **kw):
+    """subprocess.run pro nástroje ze sady: po vypršení času na Linuxu skončí i program pod spouštěčem staticx (dřív běžel
+    dál na pozadí a jeho složka zůstala v /tmp). Na Windows zabalené nejsou, tam stačí subprocess.run."""
+    return (tool_procs.run if tool_procs is not None else subprocess.run)(cmd, **kw)
+
+
+# mkvpropedit zapisuje přímo do hotového filmu. Vypršený limit proto znamená, že soubor může být rozepsaný: takový film se
+# nesmí uložit jako hotový (2.18.0-dev.4; dřív limit 60–120 s, po něm na Linuxu zapisoval dál, zatímco se film už kopíroval).
+MKV_EDIT_TIMEOUT_S = 600
+_mkv_edit_stuck = set()
+
+
+def run_mkvpropedit(cmd: list, mkv_path: str):
+    abs_p = os.path.abspath(mkv_path)
+    if abs_p in _mkv_edit_stuck:
+        raise RuntimeError("mkvpropedit timed out earlier")
+    try:
+        res = run_tool(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=MKV_EDIT_TIMEOUT_S,
+                       creationflags=SubprocFlags(), **({"writes": True} if tool_procs is not None else {}))
+    except subprocess.TimeoutExpired:
+        _mkv_edit_stuck.add(abs_p)
+        raise
+    if os.name != "nt" and res.returncode < 0:           # ukončený zvenku (nedostatek paměti, ruční kill) – soubor může být rozepsaný
+        _mkv_edit_stuck.add(abs_p)
+    return res
+
+
+def check_mkv_edits(mkv_path: str):
+    """Skončil některý zápis do filmu vypršením času → OutputCheckFailure (úloha se převede znovu)."""
+    if mkv_path and os.path.abspath(mkv_path) in _mkv_edit_stuck:
+        raise OutputCheckFailure(T('w_mkv_edit_stuck', int(MKV_EDIT_TIMEOUT_S // 60)))
+
+
+# ------------------------------------------------------------------------------
+# ZAČÁTEK ZVUKU BEZ DÍRY – jádro TrackForge (2.18.0-dev.5, bod 8.65)
+# ------------------------------------------------------------------------------
+# Zvuk, který ve zdroji začíná až po několika sekundách, začíná stejně pozdě i v hotovém filmu (HandBrake ticho nedoplní ani
+# při převodu). Přímé přehrávání to nevadí, Plex takový film ale nepřekóduje. Opravu dělá pevná kopie jádra TrackForge v jednom
+# souboru (Python ho načte přímo ze zipu). Upravuje se jen v TrackForge – novou verzi převezme scripts/update_trackforge_core.py.
+TF_CORE_FILE = "trackforge_core.zip"
+TF_CORE_VERSION = "0.35.0-dev.15"
+TF_CORE_SHA256 = "454750b269238e908610bdeac0cb68f533557f886a9559b168f42fec2f1aaf67"
+GAP_TRACK_NAME = "Compatibility Track"          # = prep_rules.AC3_TRACK_NAME (záložní AC3)
+_tf_core = None
+_tf_core_lock = threading.Lock()
+
+
+def tf_core_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), TF_CORE_FILE)
+
+
+def tf_core(fetch_fn=None):
+    """Modul gap z jádra TrackForge, nebo None. Načte se jen soubor s přesně tím otiskem, se kterým je tahle verze zkoušená;
+    fetch_fn ho na Windows dotáhne z Manageru (po aktualizaci programu dorazí ostatní soubory balíčku až o chvíli později)."""
+    global _tf_core
+    with _tf_core_lock:
+        if _tf_core is not None:
+            return _tf_core
+        p = tf_core_path()
+        if file_sha256(p) != TF_CORE_SHA256 and fetch_fn:
+            try:
+                fetch_fn()
+            except Exception:
+                pass
+        if file_sha256(p) != TF_CORE_SHA256:
+            return None
+        sys.path.insert(0, p)
+        try:
+            # všechno hned: soubor se může při aktualizaci vyměnit a pozdější čtení ze zipu by už nesedělo
+            for m in ("dts.merge", "dts.proof", "gap"):
+                _tf_core = importlib.import_module("trackforge_core." + m)
+        except Exception:
+            _tf_core = None
+        finally:
+            try:
+                sys.path.remove(p)
+            except ValueError:
+                pass
+        return _tf_core
+
+
+def _gap_codec(s) -> str:
+    c, p = str(s.codec or "").lower(), str(s.profile or "").upper()
+    if c == "dts":
+        return "DTS-HD MA" if "HD MA" in p else ("DTS-HD" if "HD" in p else "DTS")
+    lab = "PCM" if c.startswith("pcm_") else {"ac3": "AC3", "eac3": "E-AC3", "truehd": "TrueHD"}.get(c, c.upper())
+    return lab + (" Atmos" if "ATMOS" in p else "")
+
+
+# jádro vrací u některých jazyků starší kód (cze), Manager a web pracují s novým (ces)
+_LANG_B_TO_T = {"alb": "sqi", "arm": "hye", "baq": "eus", "bur": "mya", "chi": "zho", "cze": "ces", "dut": "nld", "fre": "fra", "geo": "kat",
+                "ger": "deu", "gre": "ell", "ice": "isl", "mac": "mkd", "mao": "mri", "may": "msa", "per": "fas", "rum": "ron", "slo": "slk",
+                "tib": "bod", "wel": "cym"}
+
+
+def _gap_list(tracks) -> str:
+    """„eng:AC3,ces:DTS“ pro štítek a detail úlohy (Manager přijme nejvýš 60 znaků)."""
+    out = ""
+    for x in dict.fromkeys(f"{_LANG_B_TO_T.get(s.lang, s.lang)}:{_gap_codec(s)}" for s in tracks):
+        if len(out) + len(x) + 1 > 60:
+            break
+        out += ("," if out else "") + x
+    return out
+
+
+def fill_audio_gap(mkv_path: str, tools: dict, tmp_dir: str, cancel_fn=None, step_fn=None, log_fn=None, fetch_fn=None) -> dict:
+    """Doplní ticho na začátek zvuku, který v hotovém MKV začíná pozdě. Vrací {"devs": [...], "added": [pořadí přidaných
+    zvukových stop]}. Film bez díry se jen přečte (začátek každé stopy). Chyba převod nikdy nezastaví: film zůstane, jak byl."""
+    res = {"devs": [], "added": []}
+    if not output_is_mkv(mkv_path) or not os.path.isfile(mkv_path):
+        return res
+    say = log_fn or (lambda _m: None)
+    g = tf_core(fetch_fn)
+    if g is None:
+        say(T('w_gap_no_core', TF_CORE_VERSION))
+        return res
+    try:
+        from trackforge_core.context import Cancelled, Ctx, Tools
+        pct = [-1]
+
+        def _progress(f):
+            n = int(max(0.0, min(1.0, float(f or 0))) * 100)
+            if step_fn and n != pct[0]:
+                pct[0] = n
+                step_fn(T('w_gap_step', n))
+        ctx = Ctx(Tools(ffmpeg=tools.get("ffmpeg") or "ffmpeg", ffprobe=tools.get("ffprobe") or "ffprobe", mkvmerge=tools.get("mkvmerge") or "mkvmerge"),
+                  cancel=cancel_fn, progress=_progress, temp_dir=tmp_dir)
+        before = g.starts(ctx, mkv_path)
+        late = [s for s in before if g.needs(s, 0)]
+        if not late:
+            return res
+        t = int(max(s.first_ms for s in late) / 1000)
+        at = f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60}:{t % 60:02d}"
+        say(T('w_gap_found', at, _gap_list(late)))
+        try:
+            r = g.fix_file(ctx, mkv_path, in_place=True, check_lost=False, extra_name=GAP_TRACK_NAME)
+            status, why, detail = r.status, r.reason, r.detail
+        except Cancelled:
+            r, status, why, detail = None, "cancelled", "cancelled", ""
+        if status == "nothing":                       # zůstala jen stopa, která se nemění, a jazyk už AC3 od začátku má
+            say(T('w_gap_nothing'))
+            return res
+        if status != "fixed":
+            say(T('w_gap_failed', why, str(detail or "")[-200:]))
+            res["devs"].append({"k": "gap", "p": {"why": "fail", "t": at, "c": why if why in ("no_space", "cancelled") else "check", "k": _gap_list(late)}})
+            return res
+        by = {s.idx: s for s in before}
+        p = {"why": "fill", "t": at}
+        for key, lst in (("f", [by[x["idx"]] for x in r.fixed if x["method"] == "join" or by[x["idx"]].codec == "flac" or by[x["idx"]].codec.startswith("pcm_")]),
+                         ("e", [by[x["idx"]] for x in r.fixed if x["method"] == "encode" and by[x["idx"]].codec != "flac" and not by[x["idx"]].codec.startswith("pcm_")]),
+                         ("a", [by[x["idx"]] for x in r.kept if x["ac3_added"]]),
+                         ("k", [by[x["idx"]] for x in r.kept if not x["ac3_added"]])):
+            if lst:
+                p[key] = _gap_list(lst)
+        res["devs"].append({"k": "gap", "info": True, "p": p})
+        say(T('w_gap_done', at, len(r.fixed), r.added))
+        if r.added:                                    # přidané AC3 jsou hned za svou stopou
+            n = 0
+            kept = {x["idx"] for x in r.kept if x["ac3_added"]}
+            for s in before:
+                n += 1
+                if s.idx in kept:
+                    res["added"].append(n)             # pořadí v souboru od nuly: n stop už je před ní
+                    n += 1
+    except Exception as e:
+        say(T('w_gap_failed', type(e).__name__, str(e)[-200:]))
+    finally:
+        if step_fn:
+            step_fn("")
+    return res
 
 
 # ------------------------------------------------------------------------------
@@ -7781,10 +7981,11 @@ _OUT_AUDIO_LABEL = {"truehd": "TrueHD", "eac3": "E-AC3", "ac3": "AC3", "aac": "A
                     "mp2": "MP2", "vorbis": "Vorbis", "alac": "ALAC", "mlp": "MLP"}
 
 
-def output_tracks(file_path: str, ffprobe_bin: str = None):
+def output_tracks(file_path: str, ffprobe_bin: str = None, gap_added=()):
     """Skutečné stopy hotového souboru (2.16.0-dev.18) – pošlou se Manageru s dokončením úlohy, aby detail úlohy
     a Dokončené ukázaly, co v souboru opravdu je, vedle toho, co se plánovalo. Chyba ani chybějící ffprobe převod
-    neovlivní (None = Manager ukáže jen plán)."""
+    neovlivní (None = Manager ukáže jen plán). gap_added = pořadí AC3 přidaných kvůli začátku zvuku (fill_audio_gap) – do
+    porovnání s plánem nepatří."""
     fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
     if not fp_b or not file_path or not os.path.isfile(file_path):
         return None
@@ -7813,6 +8014,8 @@ def output_tracks(file_path: str, ffprobe_bin: str = None):
                     br = int(float(st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng") or 0) / 1000)
                 except (TypeError, ValueError):
                     br = 0
+                if len(out["audio"]) in gap_added:
+                    row["gap"] = 1
                 out["audio"].append(dict(row, codec=lab, ch=int(st.get("channels") or 0), br=br))
             elif st.get("codec_type") == "subtitle":
                 out["subs"].append(dict(row, codec=_OUT_SUB_LABEL.get(cn, cn.upper()), forced=bool(dsp.get("forced"))))
@@ -7958,9 +8161,9 @@ def scan_titles_info(hb_bin: str, source: str, title: int = 0, timeout: int = 30
     """{číslo titulu: {"playlist": „00800“, "duration": s, "chapters": [s, …], "audio": [jazyk, …], "subs": počet}}
     ze skenu HandBrakeCLI (title 0 = všechny tituly). Krátké tituly se nevynechají."""
     try:
-        res = subprocess.run([hb_bin, "-i", source, "-t", str(int(title)), "--previews", "2:0", "--min-duration", "0", "--scan"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                             creationflags=SubprocFlags(), env=hb_subprocess_env())
+        res = run_tool([hb_bin, "-i", source, "-t", str(int(title)), "--previews", "2:0", "--min-duration", "0", "--scan"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                       creationflags=SubprocFlags(), env=hb_subprocess_env())
     except Exception:
         return {}
     out = (res.stdout or "") + "\n" + (res.stderr or "")
@@ -8140,7 +8343,7 @@ def probe_source_size_and_bitrates(orig_source: str, job_node: dict, hb_bin: str
     if hb_bin and is_disc:
         try:
             if dur_s <= 0 or not mpls_n:
-                s_res = subprocess.run(
+                s_res = run_tool(
                     [hb_bin, "-i", orig_source, "-t", str(t_num), "--previews", "2:0", "--scan"],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=SubprocFlags(),
                     env=hb_subprocess_env()
@@ -8255,7 +8458,7 @@ def write_mkv_statistics_tags(mkv_path: str, mkvpropedit_bin: str = None) -> boo
     if not mp_b or not os.path.isfile(mkv_path) or not output_is_mkv(mkv_path):
         return False
     try:
-        res = subprocess.run([mp_b, mkv_path, "--add-track-statistics-tags"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=SubprocFlags())
+        res = run_mkvpropedit([mp_b, mkv_path, "--add-track-statistics-tags"], mkv_path)
         return res.returncode == 0
     except Exception:
         return False
@@ -8309,8 +8512,8 @@ def hb_cli_version(hb_bin: str) -> str:
         return _hb_cli_ver_cache[ck]
     ver = ""
     try:
-        res = subprocess.run([hb_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=30, creationflags=SubprocFlags())
+        res = run_tool([hb_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=30, creationflags=SubprocFlags())
         m = re.search(r"HandBrake\s+(\d+\.[\d.]+)", (res.stdout or "") + "\n" + (res.stderr or ""))
         ver = m.group(1).rstrip(".") if m else ""
     except Exception:
@@ -8484,8 +8687,7 @@ def write_encoding_tags(mkv_path: str, info: dict, hb_cmd, hb_version: str = "",
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(xml))
-        res = subprocess.run([mp_b, mkv_path, "--tags", "global:" + xml_p], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=120, creationflags=SubprocFlags())
+        res = run_mkvpropedit([mp_b, mkv_path, "--tags", "global:" + xml_p], mkv_path)
         if res.returncode not in (0, 1):                 # 1 = jen varování mkvpropedit
             return False, ((res.stdout or "") + (res.stderr or "")).strip()[-300:] or f"rc={res.returncode}"
     except Exception as e:
@@ -11654,8 +11856,8 @@ def hb_list_video_encoders(hb_bin: str, timeout: float = 45.0):
     if not hb_bin:
         return None
     try:
-        p = subprocess.run([hb_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
-                           creationflags=SubprocFlags(True), env=hb_subprocess_env())
+        p = run_tool([hb_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                     creationflags=SubprocFlags(True), env=hb_subprocess_env())
     except Exception:
         return None
     _HB_LIST_HINT[str(hb_bin)] = hb_gpu_unavailable_hint(decode_console_output(p.stderr or b"") + "\n"

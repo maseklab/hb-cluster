@@ -42,17 +42,19 @@ def is_safe_version_string(val) -> bool:
 
 import models
 import toolsets  # sady nástrojů z GitHubu (2.15)
+import database as dbm
 from database import engine, SessionLocal, DATA_DIR, set_tx_immediate, run_sqlite_pragma
 
 _WORKERS_DIR_FOR_IMPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers")
 if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
+import tool_procs  # noqa: E402  (ukončování nástrojů zabalených přes staticx – workers/tool_procs.py, 2.18)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.17.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.18.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -424,6 +426,7 @@ class AppState:
     auto_clean_empty_subs = True
     auto_extract_forced_subs = True
     write_mkv_stats = True
+    audio_gap_fill = True        # zvuk, který ve zdroji začíná pozdě: doplnit ticho (Plex takový film jinak nepřekóduje, 2.18.0-dev.5)
     # Technické údaje o převodu v globálních tagech výsledného MKV (2.16.0-dev.3): preset, generace presetu, parametry
     # převodu, verze HandBrake a datum – nikdy jméno, počítač, worker ani název HB Clusteru (zapisuje worker)
     write_encoding_tags = True
@@ -1340,7 +1343,7 @@ def get_effective_ui_prefs() -> dict:
 
 CONFIG_KEYS = (
     "ui_lang", "onboarding_done", "maintenance_mode", "auto_clean_history", "convert_ass_to_srt", "ass_srt_mode", "burn_in_subs", "dts_hd_mode", "auto_clean_empty_subs",
-    "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
+    "auto_extract_forced_subs", "write_mkv_stats", "audio_gap_fill", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
     "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
@@ -1559,6 +1562,10 @@ def save_manager_config(db_session=None):
             AppState.worker_policies_backup = wp_snap
         except Exception:
             pass
+    dbm.after_tx(_write_manager_config)        # soubor až po uvolnění databáze (2.18.0-dev.2)
+
+
+def _write_manager_config():
     # Atomický zápis (tmp + fsync + os.replace) pod zámkem s právy 0600: payload se sestavuje
     # AŽ uvnitř config_file_lock, takže pomalejší vlákno nikdy nepřepíše novější nastavení.
     with config_file_lock:
@@ -2063,6 +2070,201 @@ class StorageProbe:
 STORAGE = StorageProbe()
 
 
+class DbWatch:
+    """Proč se čeká na databázi (2.18.0-dev.1): nestíhá disk s daty Manageru, nebo databázi drží něco v Manageru?
+    1) Zkouška disku: malý soubor v /data přepsat a nechat potvrdit (fsync) – totéž, na co čeká databáze. Vlastní vlákno, takže
+       zaseklý disk nic dalšího nezdrží; dokud zkouška visí, další nezačne. Běží jen, když se do databáze zapisuje (ať se
+       disky nečinného NASu mohou uspat).
+    2) Hlídání transakcí (database.TxRecord): dlouhé držení zámku = jeden řádek do logu s tím, kdo a čím ho držel; když
+       drží dál, i místo v kódu, kde vlákno právě stojí."""
+    TICK_S = 1.0
+    PROBE_EVERY_S = 10.0
+    PROBE_IDLE_S = 60.0          # tak dlouho po posledním zápisu do databáze se disk ještě zkouší
+    SLOW_S = 5.0                 # od kdy je zápis pomalý nebo držení zámku dlouhé
+    STUCK_S = 20.0               # od kdy se vypíše místo v kódu (dřív než ostatním po 30 s vyprší čekání)
+    LOG_EVERY_S = 60.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.path = os.path.join(DATA_DIR, ".hb_disk_probe")
+        self.probe_since = 0.0           # od kdy běží zkouška (monotonic, 0 = neběží)
+        self.probe_s = 0.0               # jak dlouho trvala poslední
+        self.probe_end = 0.0
+        self.last_write = 0.0
+        self._logged = {}                # druh řádku → (čas posledního, kolik jich mezitím bylo vynecháno)
+        self._stuck_told = None
+        self._th = None
+        self.swap_mb = 0.0               # kolik paměti Manageru NAS odložil do swapu
+        self._faults = deque(maxlen=16)  # (čas, počet čtení paměti z disku od startu) za posledních ~15 s
+
+    # ---- swap (2.18.0-dev.2): NAS odložil paměť Manageru na disk. Každý krok pak čeká, než se kousek paměti načte zpátky –
+    # i ten, který zrovna drží databázi; samotný disk s daty přitom může být v pořádku (záseky 27.–29. 12. 2026).
+    SWAP_MIN_MB = 20.0
+    SWAP_FAULTS_S = 2.0
+
+    @staticmethod
+    def _read_swap() -> tuple:
+        """(MB ve swapu, počet stránek paměti načtených z disku od startu); mimo Linux (0, 0)."""
+        try:
+            with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+                kb = next((int(x.split()[1]) for x in f if x.startswith("VmSwap:")), 0)
+            with open("/proc/self/stat", encoding="ascii", errors="replace") as f:
+                return kb / 1024.0, int(f.read().rsplit(")", 1)[1].split()[9])
+        except (OSError, ValueError, IndexError):
+            return 0.0, 0
+
+    def note_swap(self):
+        mb, faults = self._read_swap()
+        with self.lock:
+            self.swap_mb = mb
+            self._faults.append((time.monotonic(), faults))
+
+    def swapping(self) -> float:
+        """Kolik MB je odložených, když se z nich právě čte; jinak 0."""
+        with self.lock:
+            if self.swap_mb < self.SWAP_MIN_MB or len(self._faults) < 2:
+                return 0.0
+            (t0, f0), (t1, f1) = self._faults[0], self._faults[-1]
+            return self.swap_mb if t1 > t0 and (f1 - f0) / (t1 - t0) >= self.SWAP_FAULTS_S else 0.0
+
+    # ---- zkouška disku
+    def _probe(self):
+        t0 = self.probe_since
+        ok = False
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.pwrite(fd, os.urandom(512), 0) if hasattr(os, "pwrite") else os.write(fd, os.urandom(512))
+                os.fsync(fd)
+                ok = True
+            finally:
+                os.close(fd)
+        except OSError:
+            pass                         # plný nebo odpojený svazek hlásí jiná místa; tady jde jen o rychlost
+        now = time.monotonic()
+        with self.lock:
+            self.probe_s, self.probe_end, self.probe_since = (now - t0 if ok else 0.0), now, 0.0
+        if ok and now - t0 >= self.SLOW_S:
+            self._log("disk", T("mgr_disk_was_slow", self._sec(now - t0)))
+
+    def disk_wait(self) -> float:
+        """Kolik sekund trvá právě běžící zkušební zápis, nebo trval ten poslední (ne starší než 30 s)."""
+        now = time.monotonic()
+        with self.lock:
+            run = now - self.probe_since if self.probe_since else 0.0
+            return max(run, self.probe_s if now - self.probe_end < 30 else 0.0)
+
+    def disk_known(self) -> bool:
+        with self.lock:
+            return bool(self.probe_since) or (bool(self.probe_end) and time.monotonic() - self.probe_end < 30)
+
+    def stalled_since(self) -> int:
+        with self.lock:
+            run = time.monotonic() - self.probe_since if self.probe_since else 0.0
+        return int(time.time() - run) if run > StorageProbe.SLOW_S else 0
+
+    # ---- transakce
+    @staticmethod
+    def _sec(v: float) -> str:
+        return f"{v:.0f}" if v >= 1 else "<1"
+
+    @staticmethod
+    def who_text(name: str) -> str:
+        return T("db_who_" + str(name).lstrip("_"), default=str(name))
+
+    def _log(self, kind: str, msg: str):
+        """Jeden řádek svého druhu za minutu; kolik jich bylo vynecháno, řekne další."""
+        now = time.monotonic()
+        with self.lock:
+            last, skipped = self._logged.get(kind, (None, 0))
+            if last is not None and now - last < self.LOG_EVERY_S:
+                self._logged[kind] = (last, skipped + 1)
+                return
+            self._logged[kind] = (now, 0)
+        append_manager_log(msg + (" " + T("mgr_db_more", skipped) if skipped else ""))
+
+    def tx_done(self, r):
+        if r.changed:
+            self.last_write = time.monotonic()
+        held = r.work_s + r.commit_s
+        if held < self.SLOW_S:
+            return
+        disk = self.disk_wait()
+        self._log("held", T("mgr_db_held", self._sec(held), self.who_text(r.who), self._sec(r.work_s), self._sec(r.commit_s),
+                            self._disk_text(disk)))
+
+    def _disk_text(self, disk: float) -> str:
+        sw = self.swapping()
+        if sw:
+            return T("mgr_db_swap", self._sec(sw))
+        if disk >= self.SLOW_S:
+            return T("mgr_db_disk_slow", self._sec(disk))
+        return T("mgr_db_disk_ok") if self.disk_known() else T("mgr_db_disk_unknown")
+
+    def cause(self) -> str:
+        """Věta do logu: na co databáze právě čeká."""
+        disk, sw = self.disk_wait(), self.swapping()
+        if sw:
+            return T("mgr_db_cause_swap", self._sec(sw))
+        if disk >= self.SLOW_S:
+            return T("mgr_db_cause_disk", self._sec(disk))
+        now = time.monotonic()
+        for r in dbm.active_transactions()[:1]:
+            commit_since = r.commit_since
+            if commit_since and now - commit_since >= self.SLOW_S:
+                return T("mgr_db_cause_commit", self._sec(now - commit_since), self.who_text(r.who))
+            if now - r.since >= self.SLOW_S:
+                return T("mgr_db_cause_holder", self._sec(now - r.since), self.who_text(r.who), self._disk_text(disk))
+        return T("mgr_db_cause_unknown")
+
+    @staticmethod
+    def where(thread_id: int, depth: int = 5) -> str:
+        """Kde vlákno právě stojí: poslední volání v Manageru (soubor:řádek funkce), nejvnitřnější první."""
+        f = sys._current_frames().get(thread_id)
+        out = []
+        while f is not None and len(out) < depth:
+            fn = os.path.abspath(f.f_code.co_filename)
+            if os.path.dirname(fn) == APP_BASE_DIR or not out:
+                out.append(f"{os.path.basename(fn)}:{f.f_lineno} {f.f_code.co_name}")
+            f = f.f_back
+        return " < ".join(out) or "?"
+
+    def tick(self):
+        self.note_swap()
+        now = time.monotonic()
+        txs = dbm.active_transactions()
+        r = txs[0] if txs else None
+        busy = r is not None and now - r.since > 3
+        with self.lock:
+            due = not self.probe_since and now - self.probe_end >= (self.TICK_S if busy else self.PROBE_EVERY_S)
+            if due and (busy or (self.last_write and now - self.last_write < self.PROBE_IDLE_S)):
+                self.probe_since = now
+            else:
+                due = False
+        if due:
+            threading.Thread(target=self._probe, name="hb-disk-probe", daemon=True).start()
+        if r is not None and now - r.since >= self.STUCK_S and self._stuck_told is not r:
+            self._stuck_told = r
+            self._log("stuck", self.cause() + " " + T("mgr_db_where", self.where(r.thread_id)))
+
+    def _loop(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as e:
+                logger.debug(f"db watch: {e}")
+            time.sleep(self.TICK_S)
+
+    def start(self):
+        dbm._tx_done_cb[0] = self.tx_done
+        if self._th is None or not self._th.is_alive():
+            self._th = threading.Thread(target=self._loop, name="hb-db-watch", daemon=True)
+            self._th.start()
+
+
+DB_WATCH = DbWatch()
+
+
 def nas_volumes_view() -> list:
     """Svazky s Inputs a Outputs pro web: místo a jestli odpovídají. Leží-li obě složky na tomtéž svazku, je jeden řádek.
     low = zbývá méně než Nastavení nas_low_pct (0 = nehlídat)."""
@@ -2087,13 +2289,16 @@ def nas_volumes_view() -> list:
 
 
 def nas_stall_view() -> dict:
-    """Nestíhá disk? Nejstarší z: čtení Inputs / Outputs, zápis logu do /data, uložení klíčů workerů a přihlášení.
+    """Nestíhá disk? Nejstarší z: čtení Inputs / Outputs, zkušební zápis a zápis logu do /data, uložení klíčů workerů a přihlášení.
     {"since": čas, "where": inputs | outputs | data} nebo {}."""
     cands = []
     for key in ("inputs", "outputs"):
         st_ = STORAGE.get(key).get("stalled_since")
         if st_:
             cands.append((st_, key))
+    pr = DB_WATCH.stalled_since()          # 2.18.0-dev.1: zápis potvrzený diskem, na který čeká i databáze
+    if pr:
+        cands.append((pr, "data"))
     lw = LOG_WRITER.stall()
     if lw:
         cands.append((lw["since"], "data"))
@@ -2134,11 +2339,19 @@ def get_output_storage_telemetry() -> dict:
     }
 
 
-def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: int, force_override: bool = False) -> dict:
-    out_dir = get_manager_outputs_dir()
+def outputs_free_bytes():
+    """Volné místo v Outputs; None = nejde zjistit. Čte NAS – volat mimo zápisovou transakci."""
     try:
-        _, _, free_b = shutil.disk_usage(out_dir)
+        return shutil.disk_usage(get_manager_outputs_dir())[2]
     except Exception:
+        return None
+
+
+def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: int, force_override: bool = False, free_b=-1) -> dict:
+    """free_b = volné místo zjištěné předem (outputs_free_bytes); -1 = zjistit tady."""
+    if free_b == -1:
+        free_b = outputs_free_bytes()
+    if free_b is None:
         return {"allowed": True, "free_gb": 999.0, "reason": ""}
 
     now_t = time.time()
@@ -2887,7 +3100,7 @@ def resolve_manager_own_tool(tool: str):
         args = {"hbcli": ["--version"], "ffprobe": ["-version"], "ffmpeg": ["-version"], "7z": ["i"],
                 "mkvmerge": ["--version"], "mkvpropedit": ["--version"]}.get(tool, ["--version"])
         try:
-            res = subprocess.run([p] + args, capture_output=True, text=True, errors="replace", timeout=15)
+            res = tool_procs.run([p] + args, capture_output=True, text=True, errors="replace", timeout=15)
             ok = tool_version_output_ok(tool, res.returncode, (res.stdout or "") + (res.stderr or ""))
         except Exception:
             ok = False
@@ -4867,7 +5080,7 @@ def ffprobe_worker_loop():
                         try:
                             # Blu-ray s názvy playlistů velkými písmeny: HandBrake čte zrcadlo disku (workers/bd_names.py)
                             hb_in = bd_names.hb_view(trans_p, os.path.join(DATA_DIR, "prep", "mirror"))
-                            s_res = subprocess.run([hb_bin, "-i", hb_in, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
+                            s_res = tool_procs.run([hb_bin, "-i", hb_in, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
                             s_out = (s_res.stdout or "") + "\n" + (s_res.stderr or "")
                             m_sz = re.search(r"\+\s*size:\s*(\d+)x(\d+)", s_out)
                             if m_sz:

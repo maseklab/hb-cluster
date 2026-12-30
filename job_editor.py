@@ -1311,6 +1311,9 @@ def checks(item: dict, preset_key: str, exclude_job_id=None, source_abs: str = "
         out.append({"code": "anamorphic_downscale", "level": "warn"})
     if (sti.get("HBC") or {}).get("InterlaceDetected") and not t.get("DeinterlaceFilter"):
         out.append({"code": "interlaced", "level": "info"})
+    cd = crop_diff(item)
+    if cd:
+        out.append(dict(cd, code="crop_diff", level="info"))
     # 2.17.0-dev.2: co umí jen HandBrake 1.12 – úlohu převede jen worker s ním (jinak ve frontě počká), jen upozornění
     need = hbx.job_needs_hb112(t)
     if need:
@@ -1528,7 +1531,7 @@ def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant
 # 3 = 2.16.0-dev.17: jádra DTS, která sloučení vynechá (sloupec Zvuk ve výsledku) – přepočítá i stopy odeslaných úloh
 # 4 = 2.16.0-dev.18: Dolby Atmos a DTS:X v názvu stopy (TrueHD Atmos)
 # 5 = 2.16.0-dev.27: u každé kopírované DTS-HD MA je vidět, že má jádro uvnitř
-DRAFT_SUM_FORMAT = 5
+DRAFT_SUM_FORMAT = 6
 
 
 def _tracks_sum(item: dict) -> dict:
@@ -1542,6 +1545,25 @@ def _lang_present(task: dict, lang: str) -> tuple:
     s = any(pr.lang_key((t.get("SourceTrack") or {}).get("LanguageCode") or t.get("SrtLangCode")) == lang
             for t in task.get("SubtitleTracks") or [])
     return a, s
+
+
+CROP_DIFF_PCT = 2.5         # rozdíl protilehlých ořezů v % rozměru zdroje, od kterého stojí za kontrolu
+
+
+def crop_diff(item: dict):
+    """2.18.0-dev.3: automatický ořez, který je nahoře a dole (nebo vlevo a vpravo) hodně různý. HandBrake bere střední
+    hodnotu z ukázkových snímků – vypálené titulky nebo logo v černém pruhu ho zmatou a pruh z části zůstane (film Run 2020:
+    nahoře 276, dole 74). → {"side": "tb" / "lr", "a", "b"} nebo None. Ruční ořez se nehlídá."""
+    t = item.get("Task") or {}
+    c = t.get("Cropping") or {}
+    if _int(c.get("CropMode")) not in (jb.CROP_AUTO, jb.CROP_LOOSE):
+        return None
+    res = (item.get("SourceTitleInfo") or {}).get("Resolution") or {}
+    for side, a, b, size in (("tb", "Top", "Bottom", "Height"), ("lr", "Left", "Right", "Width")):
+        full = _int(res.get(size))
+        if full > 0 and abs(_int(c.get(a)) - _int(c.get(b))) * 100.0 / full >= CROP_DIFF_PCT:
+            return {"side": side, "a": _int(c.get(a)), "b": _int(c.get(b))}
+    return None
 
 
 def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: bool, variant: str = "main",
@@ -1569,6 +1591,9 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
         review.append({"code": "no_lang", "lang": first})
     if (sti.get("HBC") or {}).get("InterlaceDetected") and not t.get("DeinterlaceFilter"):
         review.append({"code": "interlaced"})
+    cd = crop_diff(item)
+    if cd:
+        review.append(dict(cd, code="crop_diff"))
     stem, ext = _out_name_of(item)
     res = sti.get("Resolution") or {}
     ow, oh = int(t.get("Width") or 0), int(t.get("Height") or 0)
@@ -1598,6 +1623,8 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
         out["name_manual"] = True                # výstup přejmenovaný ručně (šablona dílu ho nepřepíše, R6)
     if prev.get("fork_of"):
         out["fork_of"] = int(prev["fork_of"])    # další varianta z editoru po Do fronty (2.16.0-dev.17, N2)
+    if prev.get("again"):
+        out["again"] = True                      # nová úloha z Převést znovu (2.18.0-dev.3) – při zavření editoru jde zahodit
     out["sf"] = DRAFT_SUM_FORMAT
     od = str((item.get("HBCluster") or {}).get("out_dir") or "")
     if od:
@@ -2037,18 +2064,21 @@ def draft_open(source_id: int, title=None, preset_key: str = "", new: bool = Fal
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     meta = get_preset(pk)[1] if pk else None
+    srt = _srt_files(row)
     with _draft_lock, _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first() if d is not None else None
         prev = _notes(d2) if d2 is not None else {}
         notes = draft_notes(item, pk, meta, dflt, rules_on, variant, prev, manual=False, tinfo=_tinfo_keep(tinfo))
         if d2 is None or d2.status != "draft":
+            if new:
+                notes["again"] = True
             d2 = _insert_draft(db, row, t_no, pk, item, notes)
         else:
             d2.title, d2.preset_key, d2.payload = t_no, pk, json.dumps(item, ensure_ascii=False)
             d2.out_name, d2.status, d2.updated_at = _out_name_of(item)[0], "draft", _now()
             d2.notes = json.dumps(notes, ensure_ascii=False)
             db.flush()
-        extra = _draft_extra(row, data, d2)
+        extra = _draft_extra(row, data, d2, srt)
         did = d2.id
     new_key = tinfo.get("key") or ""
     if d is not None and prev0.get("key") and new_key and new_key != prev0.get("key"):
@@ -2068,12 +2098,17 @@ def _notes(d) -> dict:
         return {}
 
 
-def _draft_extra(row, data, d) -> dict:
+def _srt_files(row) -> list:
+    """Titulky vedle zdroje pro _draft_extra. Čte Inputs (NAS) – před zápisovou transakcí, ne v ní (2.18.0-dev.2)."""
+    return subtitle_files(prep.resolve_rel(row.rel_path))
+
+
+def _draft_extra(row, data, d, srt=None) -> dict:
     notes = _notes(d)
     return {"source": {"id": row.id, "name": row.name, "rel": row.rel_path, "kind": row.kind,
                        "film": prep.film_of(row.rel_path, row.name, row.kind)},
             "titles": _titles_of(data), "title": d.title, "default": notes.get("default"),
-            "srt_files": [{k: v for k, v in f.items()} for f in subtitle_files(prep.resolve_rel(row.rel_path))],
+            "srt_files": [dict(f) for f in (_srt_files(row) if srt is None else srt)],
             "status": d.status, "job_id": d.job_id, "variant": notes.get("variant") or "main",
             "review": notes.get("review") or [], "manual": bool(notes.get("manual")), "reviewed": bool(notes.get("reviewed"))}
 
@@ -2124,6 +2159,7 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
     if hbo.get("dts_hd_mode"):
         item["HBCluster"]["dts_hd_mode"] = hbo["dts_hd_mode"]
     meta = get_preset(pk2)[1] if pk2 else None
+    srt = None if in_batch() else _srt_files(row)
     with _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
         if d2 is None or d2.status != "draft":
@@ -2136,7 +2172,7 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
             why = {"key": pk2, "reason": "chosen", "verify": False}      # preset vybraný v editoru
         d2.notes = json.dumps(draft_notes(item, pk2, meta, why, rules_on, variant, prev, manual=False, reviewed=reviewed,
                                           tinfo=_tinfo_keep(tinfo)), ensure_ascii=False)
-        extra = None if in_batch() else _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2, srt)
     if title is not None and prev.get("key") and tinfo.get("key") and tinfo["key"] != prev.get("key"):
         _sel_move(row.id, prev["key"], tinfo["key"])
     prep.ENGINE.bump()
@@ -2286,6 +2322,7 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
     meta2 = meta or (get_preset(pk)[1] if pk else None)
     if out_name is not None and safe_out_name(out_name) != _out_name_of(old_item)[0]:
         prev = dict(prev, name_manual=True)
+    srt = None if in_batch() else _srt_files(row)
     with _tx() as db:
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
         if d2 is None or d2.status != "draft":
@@ -2294,7 +2331,7 @@ def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str 
         d2.preset_key = pk
         d2.notes = json.dumps(draft_notes(item, pk, meta2, None, bool(prev.get("rules_on")), prev.get("variant") or "main",
                                           prev, manual=True if (manual and edited) else None), ensure_ascii=False)
-        extra = None if in_batch() else _draft_extra(row, data, d2)
+        extra = None if in_batch() else _draft_extra(row, data, d2, srt)
     prep.ENGINE.bump()
     if in_batch():
         return {"ok": True, "id": d.id}
@@ -4532,9 +4569,10 @@ def draft_fork(draft_id: int) -> dict:
     notes["fork_of"] = int(d.id)
     notes["reviewed"] = True                 # uživatel úlohu prošel v editoru
     notes.pop("manual", None)
+    srt = _srt_files(row)
     with _draft_lock, _tx() as db:
         d2 = _insert_draft(db, row, int(d.title or 1), d.preset_key or "", item, notes)
-        extra = _draft_extra(row, data, d2)
+        extra = _draft_extra(row, data, d2, srt)
         did = d2.id
     prep.ENGINE.bump()
     return model(item, d.preset_key or "", "draft", did, extra=extra)
@@ -4542,12 +4580,12 @@ def draft_fork(draft_id: int) -> dict:
 
 def draft_discard(draft_id: int) -> dict:
     """Zahodit změněnou variantu, která se do fronty neposlala (zavření editoru – N2). Jen varianta vzniklá
-    v editoru po Do fronty (fork_of); titul disku zůstane zaškrtnutý a odeslaná úloha beze změny."""
+    v editoru po Do fronty (fork_of) nebo nová úloha z Převést znovu (again, 2.18.0-dev.3); titul disku zůstane zaškrtnutý a odeslaná úloha beze změny."""
     with _tx() as db:
         d = db.query(models.PrepItem).filter(models.PrepItem.id == int(draft_id)).first()
         if d is None or d.status != "draft":
             return {"ok": False, "error": "not_found"}
-        if not _notes(d).get("fork_of"):
+        if not (_notes(d).get("fork_of") or _notes(d).get("again")):
             return {"ok": False, "error": "not_fork"}
         db.delete(d)
     prep.ENGINE.bump()

@@ -16,7 +16,13 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
+
+_WORKERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers")
+if _WORKERS_DIR not in sys.path:
+    sys.path.insert(0, _WORKERS_DIR)
+import tool_procs  # noqa: E402  (po vypršení času ukončí i program pod spouštěčem staticx, 2.18)
 
 # --- kontejnery (libhb HB_MUX_*) ---
 MUX_MP4 = 0x030000
@@ -368,7 +374,7 @@ _lists_cache = {}
 
 def _run(cmd, timeout=60) -> str:
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        r = tool_procs.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return (r.stdout or b"").decode("utf-8", "replace") + "\n" + (r.stderr or b"").decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return ""

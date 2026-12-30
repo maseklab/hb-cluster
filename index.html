@@ -3675,6 +3675,20 @@ Core UI Architecture:
                   </div>
                 </div>
               </div>
+              <div v-if="setAdv" class="hb-adv" data-adv="gapfill">
+                <div class="hb-set">
+                  <div class="hb-swrow">
+                    <button type="button" role="switch" :aria-checked="state.settings.audio_gap_fill !== false" @click="state.settings.audio_gap_fill = (state.settings.audio_gap_fill === false); saveGlobalSettings()" class="text-left flex items-start gap-3 cursor-pointer" data-set-gapfill>
+                      <div :class="state.settings.audio_gap_fill !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="state.settings.audio_gap_fill !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                      <div>
+                        <div class="text-sm font-bold text-slate-100">{{ t('set_gap_title') }}</div>
+                      </div>
+                    </button>
+                    <hb-q k="set_gap_desc"></hb-q>
+                  </div>
+                  <hb-help k="set_gap_desc" class="text-xs hb-help-sw"></hb-help>
+                </div>
+              </div>
               <div v-if="setAdv" class="hb-adv" data-adv="mkvstats">
                 <div class="hb-set">
                   <div class="hb-swrow">
@@ -6646,10 +6660,10 @@ Core UI Architecture:
     <div class="hb-card hb-ed w-full max-w-6xl xl:max-w-[92vw] 2xl:max-w-[min(94vw,2000px)] max-h-[96vh] lg:h-[93vh] flex flex-col text-xs relative" data-ed-card>
       <!-- 2.16.0-dev.17 (N2): zavření s variantou, která se po Do fronty změnila a neodeslala -->
       <div v-if="ed.closeAsk" class="absolute inset-0 z-30 bg-slate-950/80 backdrop-blur-[2px] flex items-center justify-center p-4 rounded-xl" @click.self="edCloseAnswer('back')" data-ed-close-ask>
-        <div class="hb-card max-w-lg w-full p-4 space-y-3 border-amber-600/70 shadow-2xl" role="alertdialog" aria-modal="true" :aria-label="t('ed_close_ask_title')">
-          <div class="flex items-center gap-2 text-base font-bold text-amber-200"><span class="ico-box" v-html="ico('alert', 'w-5 h-5')"></span>{{ t('ed_close_ask_title') }}</div>
-          <div class="text-slate-300 leading-snug">{{ t('ed_close_ask_text', ed.outName + ((ed.m && ed.m.out_ext) || '')) }}</div>
-          <div class="text-[11px] text-slate-500">{{ t('ed_close_keep_tip') }}</div>
+        <div class="hb-card max-w-lg w-full p-4 space-y-3 border-amber-600/70 shadow-2xl" role="alertdialog" aria-modal="true" :aria-label="t(edIsAgain ? 'ed_close_again_title' : 'ed_close_ask_title')">
+          <div class="flex items-center gap-2 text-base font-bold text-amber-200"><span class="ico-box" v-html="ico('alert', 'w-5 h-5')"></span>{{ t(edIsAgain ? 'ed_close_again_title' : 'ed_close_ask_title') }}</div>
+          <div class="text-slate-300 leading-snug">{{ t(edIsAgain ? 'ed_close_again_text' : 'ed_close_ask_text', ed.outName + ((ed.m && ed.m.out_ext) || '')) }}</div>
+          <div class="text-[11px] text-slate-500">{{ t(edIsAgain ? 'ed_close_again_tip' : 'ed_close_keep_tip') }}</div>
           <label class="flex items-center gap-2 cursor-pointer text-slate-300"><input type="checkbox" v-model="ed.closeNoAsk" class="accent-sky-500" data-ed-close-noask> {{ t('ed_close_noask') }}</label>
           <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
             <button type="button" @click="edCloseAnswer('back')" class="hb-btn hb-btn-sec mr-auto" data-ed-close-back>{{ t('ed_close_back') }}</button>

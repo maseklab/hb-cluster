@@ -19,6 +19,7 @@ const SET_ADV = {
     ['forced', 'set_forced_title', v => Boolean(v.setS.auto_extract_forced_subs) !== v.setProfile.auto_extract_forced_subs],
     ['burn', 'set_burn_title', v => (v.setS.burn_in_subs || 'respect') !== 'respect'],
     ['ineff_names', 'set_ineff_names', v => (v.setS.ineffective_action || 'none') !== 'none' && (v.setS.ineffective_prefix !== '[HIGHER_BITRATE]_' || v.setS.ineffective_subfolder !== '_HIGHER_BITRATE_THAN_SOURCE')],
+    ['gapfill', 'set_gap_title', v => (v.setS.audio_gap_fill !== false) !== v.setProfile.audio_gap_fill],
     ['mkvstats', 'set_mkv_stats_title', v => Boolean(v.setS.write_mkv_stats) !== v.setProfile.write_mkv_stats],
     ['enctags', 'set_enctags_title', v => v.setS.write_encoding_tags === false],
     ['gpuhw', 'set_gpu_hwdec_title', v => v.setS.gpu_hw_decode === false],
@@ -579,7 +580,7 @@ const HB_APP = createApp({
           ui_lang: 'en',
           onboarding_done: false,
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
-          auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, write_encoding_tags: true, prep_interlace_auto: true, lpcm_passthru: true,
+          auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, audio_gap_fill: true, write_encoding_tags: true, prep_interlace_auto: true, lpcm_passthru: true,
           prep_scan_parallel: 2, prep_scan_where: 'auto', prep_frames_cache_mb: 500, prep_film_folder: 'bonus', prep_folder_tpl: '{title} ({year})', prep_default_preset: 'auto', prep_add_1080p: 'never', prep_auto_clean: true, prep_auto_clean_days: 7,
           prep_track_rules: { scope: 'hbc_user', langs: [], others: 'drop', commentary: 'keep', ac3: '448', sub_order: true },
           prep_naming: { profile: 'off', template: '{title} ({year})< - {edition}>' },
@@ -1465,6 +1466,8 @@ const HB_APP = createApp({
     edIsVariant() { return Boolean(this.ed.m && this.ed.m.variant && this.ed.m.variant !== 'main'); },
     // titul disku (další verze filmu, bonus, díl) – Odebrat ho odškrtne trvale, Vrátit výchozí je zvlášť (R7)
     edIsTitleVariant() { return Boolean(this.ed.m && ['cut', 'extra', 'episode'].includes(this.ed.m.variant)); },
+    // otevřená je nová úloha z Převést znovu, která ještě nebyla ve frontě (2.18.0-dev.3)
+    edIsAgain() { return Boolean(this.ed.mode === 'draft' && this.ed.id && this.ed.id === this.ed.againId); },
     // hlavní úloha filmu, který má ještě jinou (další varianta, ve frontě, převedená): Odebrat ji opravdu odebere, znovu
     // se nezaloží – tlačítko se proto nejmenuje Vrátit výchozí (2.17.0-dev.13)
     edIsSpare() {
@@ -4482,8 +4485,8 @@ const HB_APP = createApp({
       // odstranění prokládání u Nových úloh (prep_interlace_auto) je součástí profilu (2.16.0-dev.4)
       // Sloučení DTS-HD MA (BETA) „Doporučeno“ nemění (jako Smart Pre-Mux), „Přesně jako HandBrake“ ho vypne (2.16.0-dev.5)
       const base = { burn_in_subs: 'respect', convert_ass_to_srt: false };
-      if (kind === 'handbrake') return { ...base, dts_hd_mode: 'keep_both', auto_clean_empty_subs: false, auto_extract_forced_subs: false, lpcm_passthru: false, write_mkv_stats: false, prep_interlace_auto: false, ineffective_action: 'none' };
-      return { ...base, auto_clean_empty_subs: true, auto_extract_forced_subs: true, lpcm_passthru: true, write_mkv_stats: true, prep_interlace_auto: true, ineffective_action: 'both' };
+      if (kind === 'handbrake') return { ...base, dts_hd_mode: 'keep_both', auto_clean_empty_subs: false, auto_extract_forced_subs: false, lpcm_passthru: false, write_mkv_stats: false, audio_gap_fill: false, prep_interlace_auto: false, ineffective_action: 'none' };
+      return { ...base, auto_clean_empty_subs: true, auto_extract_forced_subs: true, lpcm_passthru: true, write_mkv_stats: true, audio_gap_fill: true, prep_interlace_auto: true, ineffective_action: 'both' };
     },
     applyVideoProfile(kind, toastIt = false) {
       const s = this.state.settings;
@@ -4848,7 +4851,8 @@ const HB_APP = createApp({
     },
     planChecked(j) {
       const rows = this.planRows(j);
-      const real = Array.isArray(((j || {}).out || {}).audio) ? j.out.audio : null;
+      const all = Array.isArray(((j || {}).out || {}).audio) ? j.out.audio : null;
+      const real = all && all.filter(t => !t.gap);          // AC3 přidané kvůli začátku zvuku nejsou odchylka od plánu
       if (!real) return rows.map(r => ({ ...r, real: '', ok: null }));
       const fam = (s) => { const n = String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); return ['truehd', 'dtshd', 'dts', 'eac3', 'ac3', 'aac', 'flac', 'opus', 'mp3', 'mp2', 'vorbis', 'pcm'].find(f => n.includes(f)) || n; };
       const chn = { '1.0': 1, '2.0': 2, '5.1': 6, '6.1': 7, '7.1': 8 };
@@ -4861,6 +4865,7 @@ const HB_APP = createApp({
         return { ...r, real: (okL ? '' : t.lang + ' ') + this.outTrackLabel(t), ok: okC && okCh && okL };
       });
       real.slice(rows.length).forEach((t, k) => out.push({ i: 'x' + k, lang: t.lang, src: '–', out: '–', how: this.t('plan_real_extra'), kind: 'extra', real: this.outTrackLabel(t), ok: false }));
+      all.filter(t => t.gap).forEach((t, k) => out.push({ i: 'g' + k, lang: t.lang, src: '–', out: '–', how: this.t('plan_how_gap'), kind: 'gap', real: this.outTrackLabel(t), ok: true }));
       return out;
     },
     planDiffers(j) { return this.planHas(j) && this.planChecked(j).some(r => r.ok === false); },
@@ -6055,6 +6060,7 @@ const HB_APP = createApp({
       if (c === 'failed') return this.t('prep_why_failed', r.job || '?');
       if (c === 'prefill_failed') return this.t('prep_why_prefill_failed');
       if (c === 'cuts') return this.t('prep_why_cuts', r.n || 2);
+      if (c === 'crop_diff') return this.t('prep_why_crop_' + (r.side || 'tb'), r.a || 0, r.b || 0);
       if (c === 'bonus_disc') return this.t('prep_why_bonus_disc', this.prepFilmNameById(r.film));
       return this.t('prep_why_' + c);
     },
@@ -7347,7 +7353,7 @@ const HB_APP = createApp({
         checks: [], lockLost: false, saving: false, cliCopied: false, srtSel: '', inflight: false, pending: false, queued: [], af: -1,
         // 2.16.0-dev.17 (N2): další varianta po Do fronty – needFork = první změna založí novou rozpracovanou úlohu,
         // forkOf = id varianty, která ještě není ve frontě; název podle rozdílu proti první odeslané úloze (qTask)
-        needFork: false, forkOf: 0, qTask: null, qBase: '', nameManual: false, closeAsk: false, closeNoAsk: false,
+        needFork: false, forkOf: 0, againId: 0, touched: false, qTask: null, qBase: '', nameManual: false, closeAsk: false, closeNoAsk: false,
         save: { open: false, name: '', desc: '', replace: false, busy: false },
         // 2.16.0-dev.17 (N4): náhled výchozí Po převodu, kliknutí nebo podržení = Původní
         fr: { state: '', key: '', frames: [], i: 0, svc: null, err: '', mode: 'result', zoom: 'fit', big: null, alt: null, bigBusy: false, hold: false, drag: false } });
@@ -7358,6 +7364,7 @@ const HB_APP = createApp({
     async edOpenDraft(row, opts = {}) {
       if (!row || row.status !== 'ready') return;
       this.edReset('draft', 0);
+      const sess = this.ed.sess;
       this.pushModalHistory();
       const pre = Promise.all([this.edLoadOpts(), this.presets.loaded ? null : this.presetsLoad()]);
       const body = { source_id: row.id };
@@ -7366,10 +7373,15 @@ const HB_APP = createApp({
       if (opts.draft) body.draft_id = Number(opts.draft);          // konkrétní úloha zdroje (např. verze 1080p)
       const res = await this.edPost('/api/v2/prep/draft', body, 180000);
       await pre;
-      if (!this.ed.open) return;
+      if (!this.ed.open || this.ed.sess !== sess) {
+        // zavřeno ještě během načítání: nová úloha z Převést znovu by zůstala v Přípravě (2.18.0-dev.3)
+        if (opts.isNew && res.ok) { await this.edPost(`/api/v2/prep/draft/${res.d.id}/discard`, {}, 30000); this.prepFetch(true); }
+        return;
+      }
       this.ed.loading = false;
       if (!res.ok) { this.ed.error = this.edErrText(res.d.error || res.d.detail); return; }
       this.ed.id = res.d.id;
+      if (opts.isNew) this.ed.againId = res.d.id;      // Převést znovu: beze změny se při zavření zahodí (2.18.0-dev.3)
       this.edApply(res.d);
       this.edFetchChecks();
       this.prepFetch(true);
@@ -7413,6 +7425,7 @@ const HB_APP = createApp({
     edChanged(kind = '') {
       // změna v editoru: po krátké pauze se úloha pošle Manageru (přepočet rozměrů, stop a příkazu)
       if (!this.ed.task) return;
+      this.ed.touched = true;
       if (kind === 'name') this.ed.nameManual = true;
       else if (this.ed.mode === 'draft' && (this.ed.queued || []).length && !this.ed.nameManual) {
         // 2.16.0-dev.17 (N2): další varianta dostane název podle toho, čím se liší od odeslané úlohy (autor 15. 12.)
@@ -7513,6 +7526,7 @@ const HB_APP = createApp({
       if (!ed.open) return;
       if (!res.ok) { this.toast(this.edErrText(res.d.error || res.d.detail), 'error'); return; }
       ed.seq += 1;
+      ed.touched = true;
       this._edSentSeq = ed.seq;
       this.edApply(res.d);
       this.edFetchChecks();
@@ -7613,6 +7627,7 @@ const HB_APP = createApp({
           if (!ed.qTask) { ed.qTask = JSON.parse(JSON.stringify(ed.task || {})); ed.qBase = ed.outName; }
           ed.needFork = true;
           ed.forkOf = 0;
+          ed.againId = 0;
           ed.nameManual = false;
           ed.confirm = '';
           this.prepFetch(true);
@@ -7727,7 +7742,11 @@ const HB_APP = createApp({
       const ed = this.ed;
       // 2.16.0-dev.17 (N2): změněná varianta po Do fronty, která se neodeslala – ponechat v Přípravě, nebo zahodit
       // (Nastavení → Příprava: zeptat se / ponechat / zahodit)
-      if (!done && !how && ed.mode === 'draft' && ed.open && ed.forkOf && ed.id === ed.forkOf) {
+      // 2.18.0-dev.3: totéž pro novou úlohu z Převést znovu; beze změny se zahodí bez ptaní
+      const loose = ed.mode === 'draft' && ed.id && (ed.id === ed.forkOf || ed.id === ed.againId);
+      const again = loose && ed.id === ed.againId;
+      if (!done && again && !ed.touched) how = 'discard';
+      if (!done && !how && ed.open && loose) {
         const pref = (this.state.settings && this.state.settings.prep_ed_close) || 'ask';
         if (pref === 'ask') {
           ed.closeAsk = true;
@@ -7738,20 +7757,20 @@ const HB_APP = createApp({
         how = pref;
       }
       ed.closeAsk = false;
-      if (how === 'discard' && ed.mode === 'draft' && ed.forkOf && ed.id === ed.forkOf) {
+      if (how === 'discard' && loose) {
         clearTimeout(ed.timer);
-        const did = ed.id, sess = ed.sess;
+        const did = ed.id, sess = ed.sess, quiet = again && !ed.touched;
         const wait = ed.inflight ? ed._sendP : null;
         (async () => {
           if (wait) await wait.catch(() => null);
           const r = await this.edPost(`/api/v2/prep/draft/${did}/discard`, {}, 30000);
-          if (r.ok) this.toast(this.t('toast_ed_variant_discarded'), 'success');
+          if (r.ok) { if (!quiet) this.toast(this.t(again ? 'toast_ed_again_discarded' : 'toast_ed_variant_discarded'), 'success'); }
           else if (sess) this.toast(this.edErrText(r.d.error || r.d.detail), 'error');
           this.prepFetch(true);
         })();
         done = true;
-      } else if (how === 'keep' && ed.mode === 'draft' && ed.forkOf && ed.id === ed.forkOf) {
-        this.toast(this.t('toast_ed_variant_kept', ed.outName + ((ed.m && ed.m.out_ext) || '')), 'success');
+      } else if (how === 'keep' && loose) {
+        this.toast(this.t(again ? 'toast_ed_again_kept' : 'toast_ed_variant_kept', ed.outName + ((ed.m && ed.m.out_ext) || '')), 'success');
       }
       clearTimeout(ed.timer);
       clearInterval(this._edKeepTimer);
@@ -8177,6 +8196,7 @@ const HB_APP = createApp({
         const w = c.workers || [];
         return w.length ? this.t('ed_chk_hb112', this.hbNeedText(c.need), w.join(', ')) : this.t('ed_chk_hb112_none', this.hbNeedText(c.need));
       }
+      if (c.code === 'crop_diff') return this.t('ed_chk_crop_' + (c.side || 'tb'), c.a || 0, c.b || 0);
       const k = 'ed_chk_' + c.code;
       const s = this.t(k);
       return s === k ? c.code : s;
@@ -8506,10 +8526,16 @@ const HB_APP = createApp({
         const p = d.p || {};
         const key = 'dev_' + d.k + (p.why ? '_' + p.why : '');
         const short = this.t(key + '_s', p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
-        const long = this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
+        const long = d.k === 'gap' ? this.jobGapText(p) : this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
         const ob = d.o ? this.origBadge(d.o) : null;
         return { k: 'd' + n + d.k, short, tip: long + (ob ? '\n' + ob.tip : ''), ob, info: Boolean(d.info), pm: d.k === 'premux_skip' };
       });
+    },
+    // Zvuk, který ve zdroji začíná pozdě (2.18.0-dev.5): co worker udělal se kterou stopou („eng:AC3,cze:DTS“)
+    jobGapText(p) {
+      const list = (s) => String(s || '').split(',').filter(Boolean).map(x => { const [l, ...c] = x.split(':'); return this.prepLangFull(l) + ' ' + c.join(':'); }).join(', ');
+      if (p.why === 'fail') return this.t('dev_gap_fail', p.t, list(p.k), this.t('gap_err_' + (p.c || 'check')));
+      return [this.t('dev_gap_fill', p.t), ...['f', 'e', 'a', 'k'].filter(k => p[k]).map(k => this.t('gap_did_' + k, list(p[k])).replace(/^./, x => x.toUpperCase()))].join(' ');
     },
     // Čekající úloha z disku se zapnutým Smart Pre-Muxem: dostane ji jen worker s Lokálním diskem – když teď žádný online
     // není, karta řekne proč čeká a nabídne „Převést bez Pre-Muxu“ (2.16.0-dev.14, R5 A)

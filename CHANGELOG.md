@@ -1,6 +1,20 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.18.0] - 2026-12-30
+### Added
+- **Audio that begins late plays in Plex too:** in some films the audio starts only after several seconds, and Plex cannot transcode such a file. After the conversion the worker fills the start with silence – AC3, E-AC3, FLAC and PCM without loss; DTS, TrueHD and Atmos stay untouched and get an AC3 track from the start next to them. Other films are not changed (Settings → Video processing, *Advanced options*).
+- **Warning about uneven automatic crop:** when HandBrake crops much more on one side than on the opposite one, *Prepare* marks the film *Check*. Burned-in subtitles or a logo in the black bar can confuse the detection.
+
+### Changed
+- **Faster start of tools on Linux:** HandBrakeCLI and MKVToolNix in the new tool set start in a fraction of a second instead of one to two, so scans and short steps finish sooner.
+- **Convert again leaves nothing behind:** closing the job editor without a change no longer leaves a new job in *Prepare*; after a change it asks whether to keep it.
+- **Slow NAS:** workers block the Manager database less, and when it has to wait, the log says why – a slow disk, memory moved to swap, or the action that holds the database.
+
+### Fixed
+- **Leftovers of stopped conversions on Linux:** a stopped conversion, scan or container could leave about 75 MB in `/tmp`, and a scan over its time limit kept running. Tools now end completely and older leftovers are removed.
+- **Finished film on a stuck disk:** when writing track details into the finished MKV does not complete, the film is converted again instead of being saved damaged.
+
 ## [2.17.0] - 2026-12-28
 ### Added
 - **HandBrake 1.12:** the tool set moves to HandBrake 1.12.0 (x265 4.4, SVT-AV1 4.3.1). Queues and presets from HandBrake 1.12 keep all their new options – BM3D and Deband filters, audio filters per track, 3.0, 4.0 and quad mixdowns, NVENC H.264 10-bit and Intel QSV VP9 – and a job that needs HandBrake 1.12 waits for a worker that has it.

@@ -793,16 +793,20 @@ def _graceful_shutdown():
         snap = list(active_jobs.values())
     for jd in snap:
         jd["cancelled"] = True
-        if jd.get("process"):
-            wc.kill_process_tree(jd["process"], wait_s=2.0)
+    # všechny najednou se společným limitem – dřív po jedné, každá až 2 s (2.18.0-dev.4)
+    wc.kill_process_trees([jd.get("process") for jd in snap], wait_s=2.5)
+    if wc.tool_procs is not None:
+        wc.tool_procs.shut_down(1.0)
     # Krátce vyčkat (max 5 s), aby vlákna úloh a uploadu doběhla do finally: a smazala částečné .tmp soubory
     t_wait = min(time.time() + 5.0, max(time.time() + 1.0, t_dead))
+    t_svc = time.time() + 1.5                # sken HandBrake se ukončí do půl vteřiny a stihne po sobě smazat složku v /tmp
     while time.time() < t_wait:
         with jobs_lock:
             has_act = len(active_jobs) > 0
         with held_lock:
             has_up = uploading_held_job_id is not None
-        if not has_act and not has_up:
+        has_svc = svc_runner is not None and svc_runner.current is not None and time.time() < t_svc
+        if not has_act and not has_up and not has_svc:
             break
         time.sleep(0.2)
     try:
@@ -937,7 +941,7 @@ def test_hb_binary(bin_path):
     if ck and ck in _bin_probe_cache:
         return _bin_probe_cache[ck]
     try:
-        res = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=15)
+        res = wc.run_tool([bin_path, "--version"], capture_output=True, text=True, timeout=15)
         out = (res.stdout or "") + "\n" + (res.stderr or "")
         m = re.search(r"HandBrake\s+(\d+\.[\d\.]+)", out)
         # Samotné slovo „HandBrake“ nestačí – je i v cestě souboru, kterou vypíše chyba zavaděče knihoven (review 2.13.0)
@@ -973,7 +977,7 @@ def test_ff_binary(bin_path):
         return _bin_probe_cache[ck]
     for flg in ("-version", "--version", "i"):
         try:
-            res = subprocess.run([bin_path, flg], capture_output=True, text=True, timeout=12)
+            res = wc.run_tool([bin_path, flg], capture_output=True, text=True, timeout=12)
             out = (res.stdout or "") + "\n" + (res.stderr or "")
             low = out.lower()
             if res.returncode == 0 and any(k in low for k in ("version", "mkvpropedit", "mkvmerge", "7-zip")):
@@ -1005,11 +1009,19 @@ def test_ff_binary(bin_path):
 
 def _download_tool(tool_key: str, dst: str):
     """Jeden nástroj sady od Manageru (pro TOOLS.sync)."""
-    r = api_request("GET", f"{MANAGER_URL}/api/update/binaries/{WORKER_LINUX_SET}/{tool_key}", timeout=120)
-    if r.status_code != 200 or len(r.content) <= 10000:
-        raise RuntimeError(f"HTTP {r.status_code}, {len(r.content)} B")
-    with open(dst, "wb") as f:
-        f.write(r.content)
+    r = api_request("GET", f"{MANAGER_URL}/api/update/binaries/{WORKER_LINUX_SET}/{tool_key}", timeout=120, stream=True)
+    # po kouscích rovnou na disk: HandBrakeCLI bez komprese má kolem 80 MB a celý by ležel v paměti (2.18.0-dev.4)
+    n = 0
+    try:
+        if r.status_code == 200:
+            with open(dst, "wb") as f:
+                for part in r.iter_content(1024 * 1024):
+                    f.write(part)
+                    n += len(part)
+    finally:
+        r.close()
+    if r.status_code != 200 or n <= 10000:
+        raise RuntimeError(f"HTTP {r.status_code}, {n} B")
 
 
 def sync_and_resolve_hb_binary():
@@ -1958,6 +1970,15 @@ def heartbeat_loop():
                     log_buffer.requeue(new_logs)
 
 
+def cleanup_tool_leftovers():
+    """Složky /tmp/staticx-* po násilném konci nástroje (výpadek proudu, starší verze workeru) – 2.18.0-dev.4."""
+    if wc.tool_procs is None:
+        return
+    n, size = wc.tool_procs.cleanup_bundles()
+    if n:
+        log(wc.T('w_staticx_cleaned', n, int(size // (1024 * 1024))))
+
+
 def cleanup_temp_dir(on_startup: bool = False):
     with jobs_lock:
         act_ids = set(active_jobs.keys())
@@ -2215,7 +2236,7 @@ def process_job_thread(
     auto_clean_empty_subs, auto_extract_forced_subs, write_mkv_stats,
     lpcm_passthru, smart_premux, ineffective_action="both",
     ineffective_prefix="[HIGHER_BITRATE]_", ineffective_subfolder="_HIGHER_BITRATE_THAN_SOURCE",
-    burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None, out_parts=None
+    burn_in_mode="separate", dts_hd_mode="keep_both", encoding_tags=None, out_parts=None, payload_gap_fill=False
 ):
     global is_running, force_update_check
     out_parts = [x for x in (out_parts or []) if x]   # složka výstupu z Nových úloh (2.16.0-dev.5): film s bonusy
@@ -3000,6 +3021,7 @@ def process_job_thread(
                     pass
 
             wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
+            wc.check_mkv_edits(w_dest)
 
             audit_ok, audit_detail = wc.verify_output_stream_contract(
                 w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
@@ -3038,6 +3060,19 @@ def process_job_thread(
             wc.SHARED_SOURCES.release(shared_src_e, job_id)
             shared_src_e = None
 
+            def _gap_step(txt):
+                with jobs_lock:
+                    if job_id in active_jobs:
+                        active_jobs[job_id]["step_message"] = txt
+
+            # zvuk, který začíná pozdě: doplnit ticho (2.18.0-dev.5) – před statistikami, ať odpovídají výslednému souboru
+            gap_added = []
+            if payload_gap_fill:
+                gp = wc.fill_audio_gap(w_dest, jt, j_tmp, cancel_fn=lambda: _check_cancel(False), step_fn=_gap_step,
+                                       log_fn=lambda m: log(f"ID {job_id}: {m}"))
+                job_devs.extend(gp["devs"])
+                gap_added = gp["added"]
+
             m_stats_ok = False
             if write_mkv_stats:
                 m_stats_ok = wc.write_mkv_statistics_tags(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
@@ -3050,6 +3085,7 @@ def process_job_thread(
                 log(wc.T('w_id_encoding_tags' if et_ok else 'w_id_encoding_tags_failed', job_id, et_msg))
 
             v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
+            wc.check_mkv_edits(w_dest)               # rozepsaný film neuložit (2.18.0-dev.4)
             o_sz = wc.get_file_size(w_dest)
             dur = time.time() - t0
 
@@ -3090,7 +3126,7 @@ def process_job_thread(
                 "premux_status": pm_stat,
                 "final_dest_path": f_dest_rep,
                 "devs": list(job_devs),               # odchylky od Nastavení (2.16.0-dev.14, R5)
-                "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe")), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
+                "out_tracks": wc.with_picture(wc.output_tracks(w_dest, ffprobe_bin=jt.get("ffprobe"), gap_added=gap_added), pic),   # skutečné stopy (2.16.0-dev.18, N9) a obraz (dev.29)
             }
 
             if use_local_write:
@@ -3545,6 +3581,7 @@ def worker_loop():
         if ct - l_clean > 300:
             if act_c == 0 and uploading_held_job_id is None:
                 cleanup_temp_dir()
+            cleanup_tool_leftovers()                 # i za převodu – používané složky pozná (vytížený worker by neuklízel nikdy)
             perform_storage_handshake(force_log=False)
             l_clean = ct
 
@@ -3728,7 +3765,7 @@ def worker_loop():
                             str(d.get("burn_in_mode") or "separate"),
                             str(d.get("dts_hd_mode") or "keep_both"),
                             d.get("encoding_tags") if isinstance(d.get("encoding_tags"), dict) else None,
-                            wc.job_out_dir(d, j_pl)
+                            wc.job_out_dir(d, j_pl), bool(d.get("audio_gap_fill"))
                         ),
                         daemon=True
                     )
@@ -3788,6 +3825,7 @@ if __name__ == "__main__":
     if SELFTEST:
         os._exit(run_selftest())
     restore_held_jobs_on_startup()
+    cleanup_tool_leftovers()
     try:
         gpu_probe = wc.GpuProbe(WORKER_DATA_DIR, lambda: (HANDBRAKE_CLI, FFMPEG_CLI, FFPROBE_CLI),
                                 busy_fn=_gpu_job_running, log_fn=log)
