@@ -48,12 +48,13 @@ from database import engine, SessionLocal, DATA_DIR, set_tx_immediate, run_sqlit
 _WORKERS_DIR_FOR_IMPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers")
 if _WORKERS_DIR_FOR_IMPORT not in sys.path:
     sys.path.insert(0, _WORKERS_DIR_FOR_IMPORT)
+import tool_procs  # noqa: E402  (ukončování nástrojů zabalených přes staticx – workers/tool_procs.py, 2.18)
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.18.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.18.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -3098,7 +3099,7 @@ def resolve_manager_own_tool(tool: str):
         args = {"hbcli": ["--version"], "ffprobe": ["-version"], "ffmpeg": ["-version"], "7z": ["i"],
                 "mkvmerge": ["--version"], "mkvpropedit": ["--version"]}.get(tool, ["--version"])
         try:
-            res = subprocess.run([p] + args, capture_output=True, text=True, errors="replace", timeout=15)
+            res = tool_procs.run([p] + args, capture_output=True, text=True, errors="replace", timeout=15)
             ok = tool_version_output_ok(tool, res.returncode, (res.stdout or "") + (res.stderr or ""))
         except Exception:
             ok = False
@@ -5078,7 +5079,7 @@ def ffprobe_worker_loop():
                         try:
                             # Blu-ray s názvy playlistů velkými písmeny: HandBrake čte zrcadlo disku (workers/bd_names.py)
                             hb_in = bd_names.hb_view(trans_p, os.path.join(DATA_DIR, "prep", "mirror"))
-                            s_res = subprocess.run([hb_bin, "-i", hb_in, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
+                            s_res = tool_procs.run([hb_bin, "-i", hb_in, "-t", str(t_num or 1), "--previews", "2:0", "--scan"], capture_output=True, text=True, errors="ignore", timeout=60)
                             s_out = (s_res.stdout or "") + "\n" + (s_res.stderr or "")
                             m_sz = re.search(r"\+\s*size:\s*(\d+)x(\d+)", s_out)
                             if m_sz:

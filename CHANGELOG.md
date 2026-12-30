@@ -10,6 +10,10 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Clear reason when the database is busy:** when the Manager cannot save to its database for a while, the log now says why – the disk with the Manager data cannot keep up (with a measured write time), or which action holds the database and where in the program it waits. A disk that is slow only for writes now also shows the *NAS not responding* bar. It also recognizes when the NAS moved the memory of the Manager to swap.
 - **Workers wait less for a slow NAS:** asking for a job and regular worker reports no longer block the database when nothing changes, and files are read and saved outside of it.
 
+### Fixed
+- **Leftovers of stopped conversions on Linux:** every stopped conversion, scan or container restart could leave an unpacked copy of the tool (about 75 MB) in `/tmp`, and a scan that ran into its time limit kept running in the background. Tools now end completely and clean up after themselves, and older leftovers are removed when the worker or the Manager starts.
+- **Finished film while the disk is stuck:** writing track details into the finished MKV could be cut off by a time limit, on Linux even while the film was already being copied. The worker now waits up to 10 minutes, and if the writing still did not finish, the film is converted again instead of being saved damaged.
+
 ## [2.17.0] - 2026-12-28
 ### Added
 - **HandBrake 1.12:** the tool set moves to HandBrake 1.12.0 (x265 4.4, SVT-AV1 4.3.1). Queues and presets from HandBrake 1.12 keep all their new options – BM3D and Deband filters, audio filters per track, 3.0, 4.0 and quad mixdowns, NVENC H.264 10-bit and Intel QSV VP9 – and a job that needs HandBrake 1.12 waits for a worker that has it.

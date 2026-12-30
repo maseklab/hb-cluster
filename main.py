@@ -1061,6 +1061,12 @@ def maintenance_loop():
         except Exception as e:
             mc.logger.warning(f"daily backup: {e}")
         try:
+            n_sx, b_sx = mc.tool_procs.cleanup_bundles()     # složky /tmp/staticx-* po násilném konci nástroje (2.18.0-dev.4)
+            if n_sx:
+                mc.append_manager_log(mc.T("w_staticx_cleaned", n_sx, int(b_sx // (1024 * 1024))))
+        except Exception as e:
+            mc.logger.warning(f"staticx cleanup: {e}")
+        try:
             mc.maintain_manager_update_attempt()     # O1: úklid záznamu o aktualizaci
         except Exception as e:
             mc.logger.warning(f"update attempt maintenance: {e}")
@@ -1082,6 +1088,7 @@ def shutdown_event():
     except Exception:
         pass
     try:
+        mc.tool_procs.shut_down(2.0)              # verze a presety HandBrake zjišťované na pozadí (2.18.0-dev.4)
         prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
         prep_frames.stop()                        # připravované náhledy (servisní úlohy, Manager) se ukončí
         prep.FOLDERS.stop()                       # uložit spočítané velikosti složek (výběr zdrojů)

@@ -694,8 +694,8 @@ def hb_version(hb: str = "") -> str:
         return _hb_version_cache[key]
     ver = ""
     try:
-        r = subprocess.run([hb, "--version"], capture_output=True, text=True, errors="replace", timeout=30,
-                           stdin=subprocess.DEVNULL)
+        r = mc.tool_procs.run([hb, "--version"], capture_output=True, text=True, errors="replace", timeout=30,
+                              stdin=subprocess.DEVNULL)
         m = re.search(r"HandBrake\s+(\d+\.\d+(?:\.\d+)?)", (r.stdout or "") + (r.stderr or ""))
         ver = m.group(1) if m else ""
     except Exception:

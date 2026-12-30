@@ -10545,6 +10545,7 @@ class HandBrakeWorkerApp:
 
                 if is_mkv_output:
                     wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
+                    wc.check_mkv_edits(w_dest)
                 # Kontrola výstupních stop před nahráním na cílové úložiště
                 audit_ok, audit_detail = wc.verify_output_stream_contract(
                     w_dest, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), auto_clean_empty_subs=auto_clean_empty_subs,
@@ -10596,6 +10597,7 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_encoding_tags' if et_ok else 'w_id_encoding_tags_failed', job_id, et_msg))
 
                 v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
+                wc.check_mkv_edits(w_dest)           # rozepsaný film neuložit (2.18.0-dev.4)
                 o_sz = wc.get_file_size(w_dest)
                 dur = time.time() - t0
 

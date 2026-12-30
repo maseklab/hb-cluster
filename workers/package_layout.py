@@ -68,6 +68,7 @@ NOT_PACKAGED = {
     "workers/hb_encoders.py": "katalog kodérů – potřebuje ho jen Manager (test grafiky ve workerech se bez něj obejde)",
     "workers/gpu_names.json": "názvy grafik pro Linux worker (na Windows je dodá ovladač) – součást Docker obrazu",
     "workers/bd_names.py": "Blu-ray s názvy souborů velkými písmeny pro HandBrake na Linuxu (Manager a Linux worker) – na Windows netřeba",
+    "workers/tool_procs.py": "ukončování nástrojů zabalených přes staticx (Manager a Linux worker) – na Windows zabalené nejsou",
 }
 
 _IGNORED_DIRS = {"__pycache__", "bin", "HB_Temp", "temp", "local_hold", "ota_cache", "ota_stage"}

@@ -35,6 +35,13 @@ except Exception:
     requests = None
 from collections import deque
 
+tool_procs = None
+if os.name != "nt":
+    try:
+        import tool_procs            # ukončování nástrojů zabalených přes staticx (2.18.0-dev.4) – jen Linux
+    except ImportError:
+        tool_procs = None
+
 def _load_app_version(fallback: str = "0.0.0") -> str:
     """Verze se čte jen ze souboru VERSION (Windows app/VERSION, Linux obraz). Bez něj 0.0.0 – Manager pak
     nabídne aktualizaci, která VERSION obnoví."""
@@ -238,6 +245,7 @@ def clear_pending_audio_titles(working_dest: str):
         _pending_audio_titles.pop(os.path.abspath(working_dest), None)
         _pending_sub_forced.pop(os.path.abspath(working_dest), None)
         _pending_audio_flags.pop(os.path.abspath(working_dest), None)
+    _mkv_edit_stuck.discard(os.path.abspath(working_dest))
 
 
 def rekey_pending_audio_titles(old_dest: str, new_dest: str):
@@ -3418,8 +3426,7 @@ def mark_forced_subtitles(mkv_path: str, ffprobe_bin: str = None, mkvpropedit_bi
         for f in (["flag-forced"] if i in todo else []) + [TRACK_FLAGS[f] for f in more.get(i, ())]:
             cmd += ["--set", f + "=1"]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
-                             creationflags=SubprocFlags())
+        res = run_mkvpropedit(cmd, mkv_path)
         return kinds, set(todo) if res.returncode in (0, 1) else set()      # 1 = jen varování mkvpropedit
     except Exception:
         return kinds, set()
@@ -3448,7 +3455,7 @@ def mark_audio_flags(mkv_path: str, mkvpropedit_bin: str):
             cmd += ["--edit", f"track:a{i}"] + [y for f in add for y in ("--set", f + "=1")]
     if len(cmd) > 2:
         try:
-            subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=SubprocFlags())
+            run_mkvpropedit(cmd, mkv_path)
         except Exception:
             pass
 
@@ -3474,7 +3481,7 @@ def sync_mkv_audio_titles(mkv_path: str, mkvpropedit_bin: str = None):
             else:
                 # stopa bez názvu: prvek Name smazat – „--set name=“ by zapsal prázdný název (2.15.0-dev.20)
                 cmd.extend(["--edit", f"track:a{idx}", "--delete", "name"])
-        subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=SubprocFlags())
+        run_mkvpropedit(cmd, mkv_path)
         with _pending_audio_titles_lock:
             _pending_audio_titles.pop(abs_p, None)
     except Exception:
@@ -3638,8 +3645,8 @@ def _mkvmerge_tracks(mm_bin: str, path: str) -> dict:
     """Stopy klipu podle mkvmerge -J: {(PID, pořadí v PID): {"id", "type", "codec", "ch", "rate", "dim"}} – TrueHD a jeho
     jádro AC-3 mají stejný PID; {} = nejde přečíst."""
     try:
-        r = subprocess.run([mm_bin, "-J", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
-                           creationflags=SubprocFlags())
+        r = run_tool([mm_bin, "-J", path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                     creationflags=SubprocFlags())
         out = {}
         for t in (json.loads(r.stdout or "{}")).get("tracks") or []:
             q = t.get("properties") or {}
@@ -5311,9 +5318,16 @@ def kill_process_tree(proc, wait_s: float = 5.0):
     """
     Ukončí celý strom procesů (HandBrakeCLI, ffmpeg, mkvmerge, 7zz vč. staticx potomků)
     a proces sklidí (wait), takže nevzniknou zombie procesy držící soubory v /temp.
+    Na Linuxu smí spouštěč staticx nejdřív smazat rozbalenou složku v /tmp (tool_procs, 2.18.0-dev.4).
     """
     if not proc:
         return
+    if tool_procs is not None:
+        try:
+            tool_procs.kill_tree(proc, wait_s)
+            return
+        except Exception:
+            pass
     try:
         pid = proc.pid
         if pid:
@@ -5348,6 +5362,52 @@ def kill_process_tree(proc, wait_s: float = 5.0):
             pass
     except Exception:
         pass
+
+
+def kill_process_trees(procs, wait_s: float = 5.0):
+    """Víc stromů najednou se společným limitem (vypnutí workeru – docker stop čeká jen 10 s)."""
+    procs = [p for p in procs if p]
+    if tool_procs is not None:
+        try:
+            tool_procs.kill_trees(procs, wait_s)
+            return
+        except Exception:
+            pass
+    for p in procs:
+        kill_process_tree(p, wait_s=min(2.0, wait_s))
+
+
+def run_tool(cmd: list, **kw):
+    """subprocess.run pro nástroje ze sady: po vypršení času na Linuxu skončí i program pod spouštěčem staticx (dřív běžel
+    dál na pozadí a jeho složka zůstala v /tmp). Na Windows zabalené nejsou, tam stačí subprocess.run."""
+    return (tool_procs.run if tool_procs is not None else subprocess.run)(cmd, **kw)
+
+
+# mkvpropedit zapisuje přímo do hotového filmu. Vypršený limit proto znamená, že soubor může být rozepsaný: takový film se
+# nesmí uložit jako hotový (2.18.0-dev.4; dřív limit 60–120 s, po něm na Linuxu zapisoval dál, zatímco se film už kopíroval).
+MKV_EDIT_TIMEOUT_S = 600
+_mkv_edit_stuck = set()
+
+
+def run_mkvpropedit(cmd: list, mkv_path: str):
+    abs_p = os.path.abspath(mkv_path)
+    if abs_p in _mkv_edit_stuck:
+        raise RuntimeError("mkvpropedit timed out earlier")
+    try:
+        res = run_tool(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=MKV_EDIT_TIMEOUT_S,
+                       creationflags=SubprocFlags(), **({"writes": True} if tool_procs is not None else {}))
+    except subprocess.TimeoutExpired:
+        _mkv_edit_stuck.add(abs_p)
+        raise
+    if os.name != "nt" and res.returncode < 0:           # ukončený zvenku (nedostatek paměti, ruční kill) – soubor může být rozepsaný
+        _mkv_edit_stuck.add(abs_p)
+    return res
+
+
+def check_mkv_edits(mkv_path: str):
+    """Skončil některý zápis do filmu vypršením času → OutputCheckFailure (úloha se převede znovu)."""
+    if mkv_path and os.path.abspath(mkv_path) in _mkv_edit_stuck:
+        raise OutputCheckFailure(T('w_mkv_edit_stuck', int(MKV_EDIT_TIMEOUT_S // 60)))
 
 
 # ------------------------------------------------------------------------------
@@ -7958,9 +8018,9 @@ def scan_titles_info(hb_bin: str, source: str, title: int = 0, timeout: int = 30
     """{číslo titulu: {"playlist": „00800“, "duration": s, "chapters": [s, …], "audio": [jazyk, …], "subs": počet}}
     ze skenu HandBrakeCLI (title 0 = všechny tituly). Krátké tituly se nevynechají."""
     try:
-        res = subprocess.run([hb_bin, "-i", source, "-t", str(int(title)), "--previews", "2:0", "--min-duration", "0", "--scan"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                             creationflags=SubprocFlags(), env=hb_subprocess_env())
+        res = run_tool([hb_bin, "-i", source, "-t", str(int(title)), "--previews", "2:0", "--min-duration", "0", "--scan"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                       creationflags=SubprocFlags(), env=hb_subprocess_env())
     except Exception:
         return {}
     out = (res.stdout or "") + "\n" + (res.stderr or "")
@@ -8140,7 +8200,7 @@ def probe_source_size_and_bitrates(orig_source: str, job_node: dict, hb_bin: str
     if hb_bin and is_disc:
         try:
             if dur_s <= 0 or not mpls_n:
-                s_res = subprocess.run(
+                s_res = run_tool(
                     [hb_bin, "-i", orig_source, "-t", str(t_num), "--previews", "2:0", "--scan"],
                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=SubprocFlags(),
                     env=hb_subprocess_env()
@@ -8255,7 +8315,7 @@ def write_mkv_statistics_tags(mkv_path: str, mkvpropedit_bin: str = None) -> boo
     if not mp_b or not os.path.isfile(mkv_path) or not output_is_mkv(mkv_path):
         return False
     try:
-        res = subprocess.run([mp_b, mkv_path, "--add-track-statistics-tags"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=SubprocFlags())
+        res = run_mkvpropedit([mp_b, mkv_path, "--add-track-statistics-tags"], mkv_path)
         return res.returncode == 0
     except Exception:
         return False
@@ -8309,8 +8369,8 @@ def hb_cli_version(hb_bin: str) -> str:
         return _hb_cli_ver_cache[ck]
     ver = ""
     try:
-        res = subprocess.run([hb_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=30, creationflags=SubprocFlags())
+        res = run_tool([hb_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=30, creationflags=SubprocFlags())
         m = re.search(r"HandBrake\s+(\d+\.[\d.]+)", (res.stdout or "") + "\n" + (res.stderr or ""))
         ver = m.group(1).rstrip(".") if m else ""
     except Exception:
@@ -8484,8 +8544,7 @@ def write_encoding_tags(mkv_path: str, info: dict, hb_cmd, hb_version: str = "",
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(xml))
-        res = subprocess.run([mp_b, mkv_path, "--tags", "global:" + xml_p], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=120, creationflags=SubprocFlags())
+        res = run_mkvpropedit([mp_b, mkv_path, "--tags", "global:" + xml_p], mkv_path)
         if res.returncode not in (0, 1):                 # 1 = jen varování mkvpropedit
             return False, ((res.stdout or "") + (res.stderr or "")).strip()[-300:] or f"rc={res.returncode}"
     except Exception as e:
@@ -11654,8 +11713,8 @@ def hb_list_video_encoders(hb_bin: str, timeout: float = 45.0):
     if not hb_bin:
         return None
     try:
-        p = subprocess.run([hb_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
-                           creationflags=SubprocFlags(True), env=hb_subprocess_env())
+        p = run_tool([hb_bin, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                     creationflags=SubprocFlags(True), env=hb_subprocess_env())
     except Exception:
         return None
     _HB_LIST_HINT[str(hb_bin)] = hb_gpu_unavailable_hint(decode_console_output(p.stderr or b"") + "\n"
