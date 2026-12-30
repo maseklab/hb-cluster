@@ -5417,8 +5417,8 @@ def check_mkv_edits(mkv_path: str):
 # při převodu). Přímé přehrávání to nevadí, Plex takový film ale nepřekóduje. Opravu dělá pevná kopie jádra TrackForge v jednom
 # souboru (Python ho načte přímo ze zipu). Upravuje se jen v TrackForge – novou verzi převezme scripts/update_trackforge_core.py.
 TF_CORE_FILE = "trackforge_core.zip"
-TF_CORE_VERSION = "0.35.0-dev.13"
-TF_CORE_SHA256 = "3340013ea6cc2c199750f7ecb31eab0b6e6ef83d8918272a795d1d9c203d7f80"
+TF_CORE_VERSION = "0.35.0-dev.15"
+TF_CORE_SHA256 = "454750b269238e908610bdeac0cb68f533557f886a9559b168f42fec2f1aaf67"
 GAP_TRACK_NAME = "Compatibility Track"          # = prep_rules.AC3_TRACK_NAME (záložní AC3)
 _tf_core = None
 _tf_core_lock = threading.Lock()
@@ -5447,15 +5447,8 @@ def tf_core(fetch_fn=None):
         try:
             # všechno hned: soubor se může při aktualizaci vyměnit a pozdější čtení ze zipu by už nesedělo
             import trackforge_core.dts.merge
-            import trackforge_core.dts.model
             import trackforge_core.dts.proof  # noqa: F401
             import trackforge_core.gap as g
-            # HB-007 – DOČASNÉ, odstranit s jádrem, které to vyřeší samo: HandBrake ukládá nastavení x265 (SEI, druh 39) jen do
-            # hlavičky stopy a mkvmerge ho při přeskládání zkopíruje i do prvního snímku. Jádro by každý takový film odmítlo
-            # („frame 0 differs“). Obrazová data každého snímku se porovnávají dál.
-            vn = trackforge_core.dts.model.VIDEO_NORMALIZE
-            if "|39" not in vn.get("hevc", "|39"):
-                vn["hevc"] += "|39"
             _tf_core = g
         except Exception:
             _tf_core = None
@@ -5521,7 +5514,7 @@ def fill_audio_gap(mkv_path: str, tools: dict, tmp_dir: str, cancel_fn=None, ste
         at = f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60}:{t % 60:02d}"
         say(T('w_gap_found', at, _gap_list(late)))
         try:
-            r = g.fix_file(ctx, mkv_path, in_place=True, check_lost=False)
+            r = g.fix_file(ctx, mkv_path, in_place=True, check_lost=False, extra_name=GAP_TRACK_NAME)
             status, why, detail = r.status, r.reason, r.detail
         except Cancelled:
             r, status, why, detail = None, "cancelled", "cancelled", ""
@@ -5542,8 +5535,7 @@ def fill_audio_gap(mkv_path: str, tools: dict, tmp_dir: str, cancel_fn=None, ste
                 p[key] = _gap_list(lst)
         res["devs"].append({"k": "gap", "info": True, "p": p})
         say(T('w_gap_done', at, len(r.fixed), r.added))
-        # přidané AC3 jsou hned za svou stopou; jádro je pojmenuje po svém, v HB Clusteru se záložní AC3 jmenuje jednotně
-        if r.added:
+        if r.added:                                    # přidané AC3 jsou hned za svou stopou
             n = 0
             kept = {x["idx"] for x in r.kept if x["ac3_added"]}
             for s in before:
@@ -5551,11 +5543,6 @@ def fill_audio_gap(mkv_path: str, tools: dict, tmp_dir: str, cancel_fn=None, ste
                 if s.idx in kept:
                     res["added"].append(n)             # pořadí v souboru od nuly: n stop už je před ní
                     n += 1
-            if tools.get("mkvpropedit"):
-                cmd = [tools["mkvpropedit"], mkv_path]
-                for i in res["added"]:
-                    cmd += ["--edit", f"track:a{i + 1}", "--set", f"name={GAP_TRACK_NAME}"]
-                run_mkvpropedit(cmd, mkv_path)
     except Exception as e:
         say(T('w_gap_failed', type(e).__name__, str(e)[-200:]))
     finally:

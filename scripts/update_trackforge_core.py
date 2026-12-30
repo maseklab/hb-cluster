@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ZIP = ROOT / "workers" / "trackforge_core.zip"
 CORE = ROOT / "workers" / "worker_core.py"
 MODULES = ("__init__.py", "context.py", "probe.py", "mux.py", "gap.py", "dts/__init__.py", "dts/model.py", "dts/scan.py", "dts/proof.py",
-           "dts/control.py", "dts/merge.py", "dts/report.py")
+           "dts/control.py", "dts/first_frame.py", "dts/merge.py", "dts/report.py")
 
 
 def git(repo, *args) -> bytes:
