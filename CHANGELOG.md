@@ -3,17 +3,17 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.18.0] - Unreleased
 ### Added
-- **Audio that begins late plays in Plex too:** some films have audio that starts only after several seconds, and Plex cannot transcode such a file. The worker now fills the start with silence after the conversion – AC3, E-AC3, FLAC and PCM without loss; DTS, TrueHD and Atmos stay untouched and get an AC3 track from the start. Other films are not changed; the switch is in Settings → Video processing.
-- **Warning about uneven automatic crop:** when HandBrake crops much more at the top than at the bottom (or left and right), *Prepare* marks the film *Check* and the job editor explains it – burned-in subtitles or a logo in the black bar can confuse the detection.
+- **Audio that begins late plays in Plex too:** in some films the audio starts only after several seconds, and Plex cannot transcode such a file. After the conversion the worker fills the start with silence – AC3, E-AC3, FLAC and PCM without loss; DTS, TrueHD and Atmos stay untouched and get an AC3 track from the start next to them. Other films are not changed (Settings → Video processing, *Advanced options*).
+- **Warning about uneven automatic crop:** when HandBrake crops much more on one side than on the opposite one, *Prepare* marks the film *Check*. Burned-in subtitles or a logo in the black bar can confuse the detection.
 
 ### Changed
-- **Convert again leaves nothing behind:** closing the job editor without a change no longer leaves a new job in *Prepare*, and after a change it asks whether to keep or discard it.
-- **Clear reason when the database is busy:** when the Manager cannot save to its database for a while, the log now says why – the disk with the Manager data cannot keep up (with a measured write time), or which action holds the database and where in the program it waits. A disk that is slow only for writes now also shows the *NAS not responding* bar. It also recognizes when the NAS moved the memory of the Manager to swap.
-- **Workers wait less for a slow NAS:** asking for a job and regular worker reports no longer block the database when nothing changes, and files are read and saved outside of it.
+- **Faster start of tools on Linux:** HandBrakeCLI and MKVToolNix in the new tool set start in a fraction of a second instead of one to two, so scans and short steps finish sooner.
+- **Convert again leaves nothing behind:** closing the job editor without a change no longer leaves a new job in *Prepare*; after a change it asks whether to keep it.
+- **Slow NAS:** workers block the Manager database less, and when it has to wait, the log says why – a slow disk, memory moved to swap, or the action that holds the database.
 
 ### Fixed
-- **Leftovers of stopped conversions on Linux:** every stopped conversion, scan or container restart could leave an unpacked copy of the tool (about 75 MB) in `/tmp`, and a scan that ran into its time limit kept running in the background. Tools now end completely and clean up after themselves, and older leftovers are removed when the worker or the Manager starts.
-- **Finished film while the disk is stuck:** writing track details into the finished MKV could be cut off by a time limit, on Linux even while the film was already being copied. The worker now waits up to 10 minutes, and if the writing still did not finish, the film is converted again instead of being saved damaged.
+- **Leftovers of stopped conversions on Linux:** a stopped conversion, scan or container could leave about 75 MB in `/tmp`, and a scan over its time limit kept running. Tools now end completely and older leftovers are removed.
+- **Finished film on a stuck disk:** when writing track details into the finished MKV does not complete, the film is converted again instead of being saved damaged.
 
 ## [2.17.0] - 2026-12-28
 ### Added

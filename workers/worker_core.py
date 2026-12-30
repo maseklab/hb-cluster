@@ -23,6 +23,7 @@ from ctypes import wintypes
 import functools
 import glob
 import hashlib
+import importlib
 import ipaddress
 import threading
 import subprocess
@@ -5446,10 +5447,8 @@ def tf_core(fetch_fn=None):
         sys.path.insert(0, p)
         try:
             # všechno hned: soubor se může při aktualizaci vyměnit a pozdější čtení ze zipu by už nesedělo
-            import trackforge_core.dts.merge
-            import trackforge_core.dts.proof  # noqa: F401
-            import trackforge_core.gap as g
-            _tf_core = g
+            for m in ("dts.merge", "dts.proof", "gap"):
+                _tf_core = importlib.import_module("trackforge_core." + m)
         except Exception:
             _tf_core = None
         finally:
