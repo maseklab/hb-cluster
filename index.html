@@ -3675,6 +3675,20 @@ Core UI Architecture:
                   </div>
                 </div>
               </div>
+              <div v-if="setAdv" class="hb-adv" data-adv="gapfill">
+                <div class="hb-set">
+                  <div class="hb-swrow">
+                    <button type="button" role="switch" :aria-checked="state.settings.audio_gap_fill !== false" @click="state.settings.audio_gap_fill = (state.settings.audio_gap_fill === false); saveGlobalSettings()" class="text-left flex items-start gap-3 cursor-pointer" data-set-gapfill>
+                      <div :class="state.settings.audio_gap_fill !== false ? 'bg-emerald-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="state.settings.audio_gap_fill !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                      <div>
+                        <div class="text-sm font-bold text-slate-100">{{ t('set_gap_title') }}</div>
+                      </div>
+                    </button>
+                    <hb-q k="set_gap_desc"></hb-q>
+                  </div>
+                  <hb-help k="set_gap_desc" class="text-xs hb-help-sw"></hb-help>
+                </div>
+              </div>
               <div v-if="setAdv" class="hb-adv" data-adv="mkvstats">
                 <div class="hb-set">
                   <div class="hb-swrow">

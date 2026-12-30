@@ -380,7 +380,7 @@ def out_tracks(d) -> str:
         return {"fl": lst} if lst else {}
     from disc_structure import _LANG_B_TO_T as ds_lang
     a = [{"lang": _lg(x.get("lang")), "codec": _s(x.get("codec"), 24), "ch": _i(x.get("ch")), "br": _i(x.get("br")),
-          "title": _s(x.get("title"), 80), "def": bool(x.get("def")), **_fl(x)}
+          "title": _s(x.get("title"), 80), "def": bool(x.get("def")), **_fl(x), **({"gap": 1} if x.get("gap") else {})}
          for x in (d.get("audio") or [])[:40] if isinstance(x, dict)]
     b = [{"lang": _lg(x.get("lang")), "codec": _s(x.get("codec"), 24), "title": _s(x.get("title"), 80),
           "forced": bool(x.get("forced")), "def": bool(x.get("def")), **_fl(x)}

@@ -5411,6 +5411,160 @@ def check_mkv_edits(mkv_path: str):
 
 
 # ------------------------------------------------------------------------------
+# ZAČÁTEK ZVUKU BEZ DÍRY – jádro TrackForge (2.18.0-dev.5, bod 8.65)
+# ------------------------------------------------------------------------------
+# Zvuk, který ve zdroji začíná až po několika sekundách, začíná stejně pozdě i v hotovém filmu (HandBrake ticho nedoplní ani
+# při převodu). Přímé přehrávání to nevadí, Plex takový film ale nepřekóduje. Opravu dělá pevná kopie jádra TrackForge v jednom
+# souboru (Python ho načte přímo ze zipu). Upravuje se jen v TrackForge – novou verzi převezme scripts/update_trackforge_core.py.
+TF_CORE_FILE = "trackforge_core.zip"
+TF_CORE_VERSION = "0.35.0-dev.13"
+TF_CORE_SHA256 = "3340013ea6cc2c199750f7ecb31eab0b6e6ef83d8918272a795d1d9c203d7f80"
+GAP_TRACK_NAME = "Compatibility Track"          # = prep_rules.AC3_TRACK_NAME (záložní AC3)
+_tf_core = None
+_tf_core_lock = threading.Lock()
+
+
+def tf_core_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), TF_CORE_FILE)
+
+
+def tf_core(fetch_fn=None):
+    """Modul gap z jádra TrackForge, nebo None. Načte se jen soubor s přesně tím otiskem, se kterým je tahle verze zkoušená;
+    fetch_fn ho na Windows dotáhne z Manageru (po aktualizaci programu dorazí ostatní soubory balíčku až o chvíli později)."""
+    global _tf_core
+    with _tf_core_lock:
+        if _tf_core is not None:
+            return _tf_core
+        p = tf_core_path()
+        if file_sha256(p) != TF_CORE_SHA256 and fetch_fn:
+            try:
+                fetch_fn()
+            except Exception:
+                pass
+        if file_sha256(p) != TF_CORE_SHA256:
+            return None
+        sys.path.insert(0, p)
+        try:
+            # všechno hned: soubor se může při aktualizaci vyměnit a pozdější čtení ze zipu by už nesedělo
+            import trackforge_core.dts.merge
+            import trackforge_core.dts.model
+            import trackforge_core.dts.proof  # noqa: F401
+            import trackforge_core.gap as g
+            # HB-007 – DOČASNÉ, odstranit s jádrem, které to vyřeší samo: HandBrake ukládá nastavení x265 (SEI, druh 39) jen do
+            # hlavičky stopy a mkvmerge ho při přeskládání zkopíruje i do prvního snímku. Jádro by každý takový film odmítlo
+            # („frame 0 differs“). Obrazová data každého snímku se porovnávají dál.
+            vn = trackforge_core.dts.model.VIDEO_NORMALIZE
+            if "|39" not in vn.get("hevc", "|39"):
+                vn["hevc"] += "|39"
+            _tf_core = g
+        except Exception:
+            _tf_core = None
+        finally:
+            try:
+                sys.path.remove(p)
+            except ValueError:
+                pass
+        return _tf_core
+
+
+def _gap_codec(s) -> str:
+    c, p = str(s.codec or "").lower(), str(s.profile or "").upper()
+    if c == "dts":
+        return "DTS-HD MA" if "HD MA" in p else ("DTS-HD" if "HD" in p else "DTS")
+    lab = "PCM" if c.startswith("pcm_") else {"ac3": "AC3", "eac3": "E-AC3", "truehd": "TrueHD"}.get(c, c.upper())
+    return lab + (" Atmos" if "ATMOS" in p else "")
+
+
+# jádro vrací u některých jazyků starší kód (cze), Manager a web pracují s novým (ces)
+_LANG_B_TO_T = {"alb": "sqi", "arm": "hye", "baq": "eus", "bur": "mya", "chi": "zho", "cze": "ces", "dut": "nld", "fre": "fra", "geo": "kat",
+                "ger": "deu", "gre": "ell", "ice": "isl", "mac": "mkd", "mao": "mri", "may": "msa", "per": "fas", "rum": "ron", "slo": "slk",
+                "tib": "bod", "wel": "cym"}
+
+
+def _gap_list(tracks) -> str:
+    """„eng:AC3,ces:DTS“ pro štítek a detail úlohy (Manager přijme nejvýš 60 znaků)."""
+    out = ""
+    for x in dict.fromkeys(f"{_LANG_B_TO_T.get(s.lang, s.lang)}:{_gap_codec(s)}" for s in tracks):
+        if len(out) + len(x) + 1 > 60:
+            break
+        out += ("," if out else "") + x
+    return out
+
+
+def fill_audio_gap(mkv_path: str, tools: dict, tmp_dir: str, cancel_fn=None, step_fn=None, log_fn=None, fetch_fn=None) -> dict:
+    """Doplní ticho na začátek zvuku, který v hotovém MKV začíná pozdě. Vrací {"devs": [...], "added": [pořadí přidaných
+    zvukových stop]}. Film bez díry se jen přečte (začátek každé stopy). Chyba převod nikdy nezastaví: film zůstane, jak byl."""
+    res = {"devs": [], "added": []}
+    if not output_is_mkv(mkv_path) or not os.path.isfile(mkv_path):
+        return res
+    say = log_fn or (lambda _m: None)
+    g = tf_core(fetch_fn)
+    if g is None:
+        say(T('w_gap_no_core', TF_CORE_VERSION))
+        return res
+    try:
+        from trackforge_core.context import Cancelled, Ctx, Tools
+        pct = [-1]
+
+        def _progress(f):
+            n = int(max(0.0, min(1.0, float(f or 0))) * 100)
+            if step_fn and n != pct[0]:
+                pct[0] = n
+                step_fn(T('w_gap_step', n))
+        ctx = Ctx(Tools(ffmpeg=tools.get("ffmpeg") or "ffmpeg", ffprobe=tools.get("ffprobe") or "ffprobe", mkvmerge=tools.get("mkvmerge") or "mkvmerge"),
+                  cancel=cancel_fn, progress=_progress, temp_dir=tmp_dir)
+        before = g.starts(ctx, mkv_path)
+        late = [s for s in before if g.needs(s, 0)]
+        if not late:
+            return res
+        t = int(max(s.first_ms for s in late) / 1000)
+        at = f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60}:{t % 60:02d}"
+        say(T('w_gap_found', at, _gap_list(late)))
+        try:
+            r = g.fix_file(ctx, mkv_path, in_place=True, check_lost=False)
+            status, why, detail = r.status, r.reason, r.detail
+        except Cancelled:
+            r, status, why, detail = None, "cancelled", "cancelled", ""
+        if status == "nothing":                       # zůstala jen stopa, která se nemění, a jazyk už AC3 od začátku má
+            say(T('w_gap_nothing'))
+            return res
+        if status != "fixed":
+            say(T('w_gap_failed', why, str(detail or "")[-200:]))
+            res["devs"].append({"k": "gap", "p": {"why": "fail", "t": at, "c": why if why in ("no_space", "cancelled") else "check", "k": _gap_list(late)}})
+            return res
+        by = {s.idx: s for s in before}
+        p = {"why": "fill", "t": at}
+        for key, lst in (("f", [by[x["idx"]] for x in r.fixed if x["method"] == "join" or by[x["idx"]].codec == "flac" or by[x["idx"]].codec.startswith("pcm_")]),
+                         ("e", [by[x["idx"]] for x in r.fixed if x["method"] == "encode" and by[x["idx"]].codec != "flac" and not by[x["idx"]].codec.startswith("pcm_")]),
+                         ("a", [by[x["idx"]] for x in r.kept if x["ac3_added"]]),
+                         ("k", [by[x["idx"]] for x in r.kept if not x["ac3_added"]])):
+            if lst:
+                p[key] = _gap_list(lst)
+        res["devs"].append({"k": "gap", "info": True, "p": p})
+        say(T('w_gap_done', at, len(r.fixed), r.added))
+        # přidané AC3 jsou hned za svou stopou; jádro je pojmenuje po svém, v HB Clusteru se záložní AC3 jmenuje jednotně
+        if r.added:
+            n = 0
+            kept = {x["idx"] for x in r.kept if x["ac3_added"]}
+            for s in before:
+                n += 1
+                if s.idx in kept:
+                    res["added"].append(n)             # pořadí v souboru od nuly: n stop už je před ní
+                    n += 1
+            if tools.get("mkvpropedit"):
+                cmd = [tools["mkvpropedit"], mkv_path]
+                for i in res["added"]:
+                    cmd += ["--edit", f"track:a{i + 1}", "--set", f"name={GAP_TRACK_NAME}"]
+                run_mkvpropedit(cmd, mkv_path)
+    except Exception as e:
+        say(T('w_gap_failed', type(e).__name__, str(e)[-200:]))
+    finally:
+        if step_fn:
+            step_fn("")
+    return res
+
+
+# ------------------------------------------------------------------------------
 # WINDOWS JOB OBJECT (KILL_ON_JOB_CLOSE)
 # ------------------------------------------------------------------------------
 # Všechny dceřiné procesy Windows Workeru (HandBrakeCLI.exe, ffmpeg.exe, mkvmerge.exe,
@@ -7841,10 +7995,11 @@ _OUT_AUDIO_LABEL = {"truehd": "TrueHD", "eac3": "E-AC3", "ac3": "AC3", "aac": "A
                     "mp2": "MP2", "vorbis": "Vorbis", "alac": "ALAC", "mlp": "MLP"}
 
 
-def output_tracks(file_path: str, ffprobe_bin: str = None):
+def output_tracks(file_path: str, ffprobe_bin: str = None, gap_added=()):
     """Skutečné stopy hotového souboru (2.16.0-dev.18) – pošlou se Manageru s dokončením úlohy, aby detail úlohy
     a Dokončené ukázaly, co v souboru opravdu je, vedle toho, co se plánovalo. Chyba ani chybějící ffprobe převod
-    neovlivní (None = Manager ukáže jen plán)."""
+    neovlivní (None = Manager ukáže jen plán). gap_added = pořadí AC3 přidaných kvůli začátku zvuku (fill_audio_gap) – do
+    porovnání s plánem nepatří."""
     fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
     if not fp_b or not file_path or not os.path.isfile(file_path):
         return None
@@ -7873,6 +8028,8 @@ def output_tracks(file_path: str, ffprobe_bin: str = None):
                     br = int(float(st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng") or 0) / 1000)
                 except (TypeError, ValueError):
                     br = 0
+                if len(out["audio"]) in gap_added:
+                    row["gap"] = 1
                 out["audio"].append(dict(row, codec=lab, ch=int(st.get("channels") or 0), br=br))
             elif st.get("codec_type") == "subtitle":
                 out["subs"].append(dict(row, codec=_OUT_SUB_LABEL.get(cn, cn.upper()), forced=bool(dsp.get("forced"))))

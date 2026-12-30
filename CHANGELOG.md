@@ -3,6 +3,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.18.0] - Unreleased
 ### Added
+- **Audio that begins late plays in Plex too:** some films have audio that starts only after several seconds, and Plex cannot transcode such a file. The worker now fills the start with silence after the conversion – AC3, E-AC3, FLAC and PCM without loss; DTS, TrueHD and Atmos stay untouched and get an AC3 track from the start. Other films are not changed; the switch is in Settings → Video processing.
 - **Warning about uneven automatic crop:** when HandBrake crops much more at the top than at the bottom (or left and right), *Prepare* marks the film *Check* and the job editor explains it – burned-in subtitles or a logo in the black bar can confuse the detection.
 
 ### Changed

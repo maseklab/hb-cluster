@@ -54,7 +54,7 @@ import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – w
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.18.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.18.0-dev.5"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -426,6 +426,7 @@ class AppState:
     auto_clean_empty_subs = True
     auto_extract_forced_subs = True
     write_mkv_stats = True
+    audio_gap_fill = True        # zvuk, který ve zdroji začíná pozdě: doplnit ticho (Plex takový film jinak nepřekóduje, 2.18.0-dev.5)
     # Technické údaje o převodu v globálních tagech výsledného MKV (2.16.0-dev.3): preset, generace presetu, parametry
     # převodu, verze HandBrake a datum – nikdy jméno, počítač, worker ani název HB Clusteru (zapisuje worker)
     write_encoding_tags = True
@@ -1342,7 +1343,7 @@ def get_effective_ui_prefs() -> dict:
 
 CONFIG_KEYS = (
     "ui_lang", "onboarding_done", "maintenance_mode", "auto_clean_history", "convert_ass_to_srt", "ass_srt_mode", "burn_in_subs", "dts_hd_mode", "auto_clean_empty_subs",
-    "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
+    "auto_extract_forced_subs", "write_mkv_stats", "audio_gap_fill", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode", "qsv_low_power",
     "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",

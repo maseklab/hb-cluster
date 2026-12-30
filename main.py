@@ -3781,6 +3781,7 @@ def _get_next_job_locked(
                     "auto_clean_empty_subs": _addons["clean"],
                     "auto_extract_forced_subs": _addons["forced"],
                     "write_mkv_stats": mc.AppState.write_mkv_stats,
+                    "audio_gap_fill": mc.AppState.audio_gap_fill,     # starší worker klíč ignoruje (2.18.0-dev.5)
                     # technické údaje o převodu do výsledného MKV (2.16.0-dev.3); starší worker klíč ignoruje
                     "encoding_tags": je.encoding_tags_info(j_pl) if getattr(mc.AppState, "write_encoding_tags", True) else None,
                     "lpcm_passthru": _addons["lpcm"],
@@ -4968,6 +4969,7 @@ def api_v2_get_state(request: Request):
                 "auto_clean_empty_subs": mc.AppState.auto_clean_empty_subs,
                 "auto_extract_forced_subs": mc.AppState.auto_extract_forced_subs,
                 "write_mkv_stats": mc.AppState.write_mkv_stats,
+                "audio_gap_fill": mc.AppState.audio_gap_fill,
                 "write_encoding_tags": bool(getattr(mc.AppState, "write_encoding_tags", True)),
                 "prep_interlace_auto": bool(getattr(mc.AppState, "prep_interlace_auto", True)),
                 **_prep_settings_view(),
@@ -5968,7 +5970,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 for bk in (
                     "onboarding_done",
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
-                    "auto_extract_forced_subs", "write_mkv_stats", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
+                    "auto_extract_forced_subs", "write_mkv_stats", "audio_gap_fill", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
                     "qsv_low_power", "smart_premux", "auto_update_binaries", "auto_update_cluster",
                     "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full",
                     "prep_interlace_auto"

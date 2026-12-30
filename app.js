@@ -19,6 +19,7 @@ const SET_ADV = {
     ['forced', 'set_forced_title', v => Boolean(v.setS.auto_extract_forced_subs) !== v.setProfile.auto_extract_forced_subs],
     ['burn', 'set_burn_title', v => (v.setS.burn_in_subs || 'respect') !== 'respect'],
     ['ineff_names', 'set_ineff_names', v => (v.setS.ineffective_action || 'none') !== 'none' && (v.setS.ineffective_prefix !== '[HIGHER_BITRATE]_' || v.setS.ineffective_subfolder !== '_HIGHER_BITRATE_THAN_SOURCE')],
+    ['gapfill', 'set_gap_title', v => (v.setS.audio_gap_fill !== false) !== v.setProfile.audio_gap_fill],
     ['mkvstats', 'set_mkv_stats_title', v => Boolean(v.setS.write_mkv_stats) !== v.setProfile.write_mkv_stats],
     ['enctags', 'set_enctags_title', v => v.setS.write_encoding_tags === false],
     ['gpuhw', 'set_gpu_hwdec_title', v => v.setS.gpu_hw_decode === false],
@@ -579,7 +580,7 @@ const HB_APP = createApp({
           ui_lang: 'en',
           onboarding_done: false,
           auto_clean_history: false, convert_ass_to_srt: false, ass_srt_mode: 'keep_both', auto_clean_empty_subs: true,
-          auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, write_encoding_tags: true, prep_interlace_auto: true, lpcm_passthru: true,
+          auto_extract_forced_subs: true, burn_in_subs: 'respect', dts_hd_mode: 'keep_both', write_mkv_stats: true, audio_gap_fill: true, write_encoding_tags: true, prep_interlace_auto: true, lpcm_passthru: true,
           prep_scan_parallel: 2, prep_scan_where: 'auto', prep_frames_cache_mb: 500, prep_film_folder: 'bonus', prep_folder_tpl: '{title} ({year})', prep_default_preset: 'auto', prep_add_1080p: 'never', prep_auto_clean: true, prep_auto_clean_days: 7,
           prep_track_rules: { scope: 'hbc_user', langs: [], others: 'drop', commentary: 'keep', ac3: '448', sub_order: true },
           prep_naming: { profile: 'off', template: '{title} ({year})< - {edition}>' },
@@ -4484,8 +4485,8 @@ const HB_APP = createApp({
       // odstranění prokládání u Nových úloh (prep_interlace_auto) je součástí profilu (2.16.0-dev.4)
       // Sloučení DTS-HD MA (BETA) „Doporučeno“ nemění (jako Smart Pre-Mux), „Přesně jako HandBrake“ ho vypne (2.16.0-dev.5)
       const base = { burn_in_subs: 'respect', convert_ass_to_srt: false };
-      if (kind === 'handbrake') return { ...base, dts_hd_mode: 'keep_both', auto_clean_empty_subs: false, auto_extract_forced_subs: false, lpcm_passthru: false, write_mkv_stats: false, prep_interlace_auto: false, ineffective_action: 'none' };
-      return { ...base, auto_clean_empty_subs: true, auto_extract_forced_subs: true, lpcm_passthru: true, write_mkv_stats: true, prep_interlace_auto: true, ineffective_action: 'both' };
+      if (kind === 'handbrake') return { ...base, dts_hd_mode: 'keep_both', auto_clean_empty_subs: false, auto_extract_forced_subs: false, lpcm_passthru: false, write_mkv_stats: false, audio_gap_fill: false, prep_interlace_auto: false, ineffective_action: 'none' };
+      return { ...base, auto_clean_empty_subs: true, auto_extract_forced_subs: true, lpcm_passthru: true, write_mkv_stats: true, audio_gap_fill: true, prep_interlace_auto: true, ineffective_action: 'both' };
     },
     applyVideoProfile(kind, toastIt = false) {
       const s = this.state.settings;
@@ -4850,7 +4851,8 @@ const HB_APP = createApp({
     },
     planChecked(j) {
       const rows = this.planRows(j);
-      const real = Array.isArray(((j || {}).out || {}).audio) ? j.out.audio : null;
+      const all = Array.isArray(((j || {}).out || {}).audio) ? j.out.audio : null;
+      const real = all && all.filter(t => !t.gap);          // AC3 přidané kvůli začátku zvuku nejsou odchylka od plánu
       if (!real) return rows.map(r => ({ ...r, real: '', ok: null }));
       const fam = (s) => { const n = String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); return ['truehd', 'dtshd', 'dts', 'eac3', 'ac3', 'aac', 'flac', 'opus', 'mp3', 'mp2', 'vorbis', 'pcm'].find(f => n.includes(f)) || n; };
       const chn = { '1.0': 1, '2.0': 2, '5.1': 6, '6.1': 7, '7.1': 8 };
@@ -4863,6 +4865,7 @@ const HB_APP = createApp({
         return { ...r, real: (okL ? '' : t.lang + ' ') + this.outTrackLabel(t), ok: okC && okCh && okL };
       });
       real.slice(rows.length).forEach((t, k) => out.push({ i: 'x' + k, lang: t.lang, src: '–', out: '–', how: this.t('plan_real_extra'), kind: 'extra', real: this.outTrackLabel(t), ok: false }));
+      all.filter(t => t.gap).forEach((t, k) => out.push({ i: 'g' + k, lang: t.lang, src: '–', out: '–', how: this.t('plan_how_gap'), kind: 'gap', real: this.outTrackLabel(t), ok: true }));
       return out;
     },
     planDiffers(j) { return this.planHas(j) && this.planChecked(j).some(r => r.ok === false); },
@@ -8523,10 +8526,16 @@ const HB_APP = createApp({
         const p = d.p || {};
         const key = 'dev_' + d.k + (p.why ? '_' + p.why : '');
         const short = this.t(key + '_s', p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
-        const long = this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
+        const long = d.k === 'gap' ? this.jobGapText(p) : this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
         const ob = d.o ? this.origBadge(d.o) : null;
         return { k: 'd' + n + d.k, short, tip: long + (ob ? '\n' + ob.tip : ''), ob, info: Boolean(d.info), pm: d.k === 'premux_skip' };
       });
+    },
+    // Zvuk, který ve zdroji začíná pozdě (2.18.0-dev.5): co worker udělal se kterou stopou („eng:AC3,cze:DTS“)
+    jobGapText(p) {
+      const list = (s) => String(s || '').split(',').filter(Boolean).map(x => { const [l, ...c] = x.split(':'); return this.prepLangFull(l) + ' ' + c.join(':'); }).join(', ');
+      if (p.why === 'fail') return this.t('dev_gap_fail', p.t, list(p.k), this.t('gap_err_' + (p.c || 'check')));
+      return [this.t('dev_gap_fill', p.t), ...['f', 'e', 'a', 'k'].filter(k => p[k]).map(k => this.t('gap_did_' + k, list(p[k])).replace(/^./, x => x.toUpperCase()))].join(' ');
     },
     // Čekající úloha z disku se zapnutým Smart Pre-Muxem: dostane ji jen worker s Lokálním diskem – když teď žádný online
     // není, karta řekne proč čeká a nabídne „Převést bez Pre-Muxu“ (2.16.0-dev.14, R5 A)
