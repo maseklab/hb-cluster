@@ -101,6 +101,11 @@ class Job(Base):
     hbc_plan = Column(String, nullable=True)
     hbc_out = Column(String, nullable=True)
     hb_min = Column(String, nullable=True)        # 2.17.0-dev.1: úloha potřebuje HandBrake aspoň této verze („1.12“)
+    # 2.19.0-dev.3: Zařazení ve frontě (chytrá fronta, smart_queue.py)
+    run_when = Column(Integer, default=0)         # 0 podle plánu, 1 jako další, 2 hned teď, -1 až nakonec
+    pin_mode = Column(String, default="")         # "only" = jen na workerech v pin_workers, "not" = kromě nich, "" = kdekoli
+    pin_workers = Column(String, default="")      # JSON – jména workerů
+    frozen_for = Column(Integer, default=0)       # převod pozastavený kvůli „Hned teď“ úlohy N; -N = uživatel ho mezitím pustil dál
 
 
 # Alias pro sjednocený přístup k LPCM atributu

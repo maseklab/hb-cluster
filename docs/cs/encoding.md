@@ -12,7 +12,33 @@ Frontu importujete přetažením souboru `.json` kamkoli na stránku Manageru, t
 
 ## Vážené sloty
 
-Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozlišení – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K (4 sloty) tak naráz převádí 1× 4K, 2× 1080p, 1× 1080p + 2× SD nebo 4× SD. Manager rozděluje úlohy podle pořadí ve frontě, volných slotů a volby *Upřednostnit 4K*, takže silné stroje dostanou náročné tituly. Úlohy pro kodér grafiky tyto sloty nezabírají – viz [Převod na grafické kartě](#převod-na-grafické-kartě-beta).
+Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozlišení – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K (4 sloty) tak naráz převádí 1× 4K, 2× 1080p, 1× 1080p + 2× SD nebo 4× SD. Manager rozděluje úlohy podle pořadí ve frontě, volných slotů a volby *Upřednostnit 4K*, takže silné stroje dostanou náročné tituly, nebo podle plánu [chytré fronty](#chytrá-fronta). Úlohy pro kodér grafiky tyto sloty nezabírají – viz [Převod na grafické kartě](#převod-na-grafické-kartě-beta).
+
+## Chytrá fronta
+
+Bez ní si volný worker vezme první úlohu ve frontě, kterou smí převést. Dlouhý film pak snadno skončí na nejpomalejším stroji a krátké filmy čekají za ním. **Chytrá fronta** se z dokončených úloh učí, jak rychlý který worker opravdu je, a naplánuje, který film poběží kde a kdy, aby byly filmy hotové co nejdřív.
+
+Vyberete v **Nastavení → Obecné**:
+
+- **Vypnuto** – úlohy se rozdělují podle pořadí ve frontě jako dosud.
+- **Jen plán** (výchozí) – úlohy se dál rozdělují popořadě, záložka *Fronta* k tomu ale ukáže, jak by je rozdělil plán.
+- **Zapnuto** – workery dostávají úlohy podle plánu. Když se plán nepodaří spočítat, platí do té doby pořadí ve frontě.
+
+Jakmile se za posledních 7 dní dokončí aspoň 5 filmů, porovná stejná stránka oba způsoby na vašich filmech: za jak dlouho od přidání byl průměrný film hotový a za jak dlouho by byl druhým způsobem.
+
+Když je zapnutá:
+
+- **U každé čekající úlohy je napsané,** kdy začne, na kterém workeru, kdy bude hotová a proč. U úloh, které začnou za víc než 3 hodiny, je jen přibližný čas, protože plán se ještě může změnit. Pohled *Plán* ukazuje totéž jako časovou osu po strojích.
+- **Kratší filmy jdou před delšími**, podobně dlouhé si nechají pořadí ve frontě. Čím déle film čeká, tím větší má váhu, takže žádný nečeká donekonečna.
+- **Worker může stát záměrně,** i když něco čeká: čekající filmy budou na jiných strojích hotové dřív. Počítač s Windows pak může usnout.
+- *Sloty*, *Rozlišení*, příjem úloh a sloty grafiky platí dál jako pevná pravidla; *Upřednostnit 4K* se nepoužívá. Film ve 4K může dostat i worker s méně než 4 sloty, když má *Rozlišení: Všechna* – běží tam sám, a jen když se to vyplatí.
+
+**Zařazení ve frontě** – ikona u čekající úlohy, i pro víc vybraných úloh najednou – nahrazuje šipky. Nabídka u každé volby ukáže, kdy by byl film hotový:
+
+- **Hned teď** – úloha se spustí na stroji, kde bude hotová nejdřív. Ostatní převody tam se pozastaví a potom pokračují.
+- **Jako další** – první volné místo na stroji, kde bude hotová nejdřív.
+- **Až nakonec** – po všech ostatních.
+- **Jen na… / Kromě…** – vybrané workery. Platí to, i když chytrou frontu později vypnete.
 
 ## Kódování na procesoru do `.mkv`
 
@@ -114,7 +140,7 @@ Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a
 
 ## Fronta, monitoring a statistiky
 
-- Řazení přetažením, posun na začátek / konec, odložení, vrácení do fronty, zrušení – u nevratných akcí s potvrzením dvojím klepnutím.
+- Řazení přetažením, posun na začátek / konec (se zapnutou [chytrou frontou](#chytrá-fronta) místo nich *Zařazení ve frontě*), odložení, vrácení do fronty, zrušení – u nevratných akcí s potvrzením dvojím klepnutím.
 - **Odhad času** u každé čekající úlohy i pro celou frontu. Učí se z dokončených úloh: jak rychle který worker skutečně převáděl úlohy se stejným kodérem, předvolbou kodéru, filtry, rozlišením a RF (kopírování a pauzy se nepočítají; úlohy brzděné sítí mají malou váhu). Po najetí na štítek ≈ uvidíte workera a z kolika podobných úloh odhad vychází. Monitoring ukazuje, jak přesné odhady byly.
 - Živé FPS a průběh, **živé logy** Manageru i každého workeru v jedné časové ose (v čase vašeho prohlížeče, zachované i po restartu Manageru).
 - **Statistiky**, které přežijí i promazání historie: celková úspora místa a rychlostní profily každého workeru podle rozlišení, kodéru, presetu, RF a datového toku.

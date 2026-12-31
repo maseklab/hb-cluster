@@ -8,6 +8,9 @@ Zkontrolujte, že worker dosáhne na adresu Manageru (`MANAGER_URL` u Linuxu, ad
 **Nový worker nedostává žádné úlohy.**
 Pokud je zapnuté přihlášení (a s ním schvalování workerů), čeká na vás – viz oranžový štítek v hlavičce nebo horní část záložky **Workery**. Zkontrolujte také, že má zapnutý **příjem úloh** a volné sloty. *Nevidí složky* na jeho kartě znamená, že se worker nedostane do složek Inputs a Outputs – viz další otázka.
 
+**Worker stojí, i když ve frontě něco čeká.**
+Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) to může být záměr – na kartě workeru je *Stojí záměrně* a čekající filmy budou na jiných strojích hotové dřív. Jinak zkontrolujte na jeho kartě *Rozlišení* a sloty a jestli úlohy nemají nastavené *Jen na…* jiný worker.
+
 **Windows worker nemá přístup ke složkám na NASu.**
 Zadejte SMB účet v **Nastavení → Úložiště a síť** (*Nastavit / Změnit SMB účet → Uložit a otestovat*, případně *Otestovat SMB & Uložit cesty*). Složky se zadávají jako UNC cesty, např. `\\nas\video\inputs` (chybějící `\\` na začátku se doplní samo). Worker, který své složky minutu nevidí, zatím pracuje přes Manager, jen pomaleji – na kartě je pak oranžově *Přes Manager*. Když počítač k NASu přístup vůbec nemá, smažte v okně workeru obě složky (**Nastavení → Připojení**, *Uložit a ověřit*) a worker je přestane hledat.
 

@@ -56,7 +56,7 @@ import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.19.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.19.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -93,6 +93,7 @@ MANAGER_ID = ""   # ID tohoto Manageru pro odpověď UDP discovery – nastavuje
 VALID_POWER_MODES = ("AUTO", "FULL", "ECO", "NIGHT", "HYBRID_ECO", "CUSTOM")
 VALID_TELEMETRY_SOURCES = ("system", "hb", "both")
 VALID_RAM_FORMATS = ("gb_ratio", "gb_pct", "pct_gb", "pct_only")
+SMART_QUEUE_MODES = ("off", "plan", "on")
 
 
 def parse_custom_cores_list(val) -> list:
@@ -447,6 +448,10 @@ class AppState:
     default_power_mode = "AUTO"
     default_use_local_temp = True
     default_prioritize_4k = False
+    # Chytrá fronta (2.19.0-dev.3, smart_queue.py): off = po staru, plan = jen ukazovat plán, on = rozdělovat podle plánu
+    smart_queue = "plan"
+    smart_queue_since = 0.0              # od kdy se rozděluje podle plánu / po staru (porovnání v Nastavení)
+    smart_queue_cmp = {}                 # poslední porovnání: za jak dlouho byl průměrný film hotový a jak by to bylo opačně
     min_free_output_gb = 10.0
     nas_low_pct = 2.0                    # upozornit, když na svazku s Inputs / Outputs zbývá méně % (0 = nehlídat), 2.17.0-dev.3
     continue_encoding_on_disk_full = True
@@ -1120,6 +1125,10 @@ DB_MIGRATION_COLS = [
     ("encode_samples", "premux_sec", "FLOAT"),
     ("encode_samples", "save_sec", "FLOAT"),
     ("encode_samples", "out_bytes", "BIGINT DEFAULT 0"),
+    ("jobs", "run_when", "INTEGER DEFAULT 0"),                   # 2.19.0-dev.3 – Zařazení ve frontě (chytrá fronta)
+    ("jobs", "pin_mode", "VARCHAR DEFAULT ''"),
+    ("jobs", "pin_workers", "VARCHAR DEFAULT ''"),
+    ("jobs", "frozen_for", "INTEGER DEFAULT 0"),
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -1374,7 +1383,7 @@ CONFIG_KEYS = (
     "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
-    "default_prioritize_4k", "min_free_output_gb", "nas_low_pct", "continue_encoding_on_disk_full",
+    "default_prioritize_4k", "smart_queue", "min_free_output_gb", "nas_low_pct", "continue_encoding_on_disk_full",
     "telemetry_source", "worker_cpu_source", "worker_ram_source", "ram_format",
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
@@ -1386,7 +1395,7 @@ CONFIG_KEYS = (
 )
 # Slovníková nastavení (2.16.0-dev.4) – mimo CONFIG_KEYS (ty umí jen čísla, texty a ano/ne)
 CONFIG_DICT_KEYS = ("prep_track_rules", "prep_naming", "prep_series_presets", "prep_preset_table", "prep_year_rules",
-                    "prep_preset_favs", "prep_series_ok", "prep_group_opts", "prep_preset_opts")
+                    "prep_preset_favs", "prep_series_ok", "prep_group_opts", "prep_preset_opts", "smart_queue_cmp")
 
 
 def sanitize_series_ok(d) -> dict:
@@ -1548,6 +1557,9 @@ def load_manager_config():
             AppState.ram_format = "gb_ratio"
         if AppState.default_power_mode not in VALID_POWER_MODES:
             AppState.default_power_mode = "AUTO"
+        if AppState.smart_queue not in SMART_QUEUE_MODES:
+            AppState.smart_queue = "plan"
+        AppState.smart_queue_since = _eta_num(cfg.get("smart_queue_since"))
         if not isinstance(AppState.prep_default_preset, str) or len(AppState.prep_default_preset) > 200 or \
                 not re.match(r"^(auto|manual|(hbc|hb|user):.+)$", AppState.prep_default_preset or ""):
             AppState.prep_default_preset = "auto"
@@ -1601,6 +1613,7 @@ def _write_manager_config():
             for k in CONFIG_DICT_KEYS:
                 payload[k] = copy.deepcopy(getattr(AppState, k, {}) or {})
             payload["analytics_seeded"] = bool(getattr(AppState, "analytics_seeded", False))
+            payload["smart_queue_since"] = AppState.smart_queue_since      # čas v s se do CONFIG_KEYS nevejde (hodnoty do 1e9)
             payload["worker_policies"] = dict(getattr(AppState, "worker_policies_backup", {}) or {})
             payload["ui_prefs"] = sanitize_ui_prefs(getattr(AppState, "ui_prefs", {}) or {})
             payload["worker_windows_settings"] = dict(getattr(AppState, "worker_windows_settings", {}) or {})
@@ -3859,14 +3872,18 @@ def clear_job_failure_record(job_id):
     job_gpu_fail_workers.pop(job_id, None)
 
 
-def worker_takes_job_resolution(pol, job) -> bool:
+def worker_takes_job_resolution(pol, job, smart: bool = None) -> bool:
     """Nastavení „Rozlišení“ workeru (Všechna / Max 1080p / Jen SD / 720p / Jen 4K) a 4K pravidlo.
     Platí jen pro převod na procesoru (2.14): úloha pro grafiku v jakémkoli rozlišení zabere jeden slot grafiky
-    a 4K zvládne každá grafika, kterou HandBrake podporuje – úlohy pro grafiku řídí sloty grafiky a test kodérů."""
+    a 4K zvládne každá grafika, kterou HandBrake podporuje – úlohy pro grafiku řídí sloty grafiky a test kodérů.
+    Stroj s méně než 4 sloty smí 4K jen se zapnutou chytrou frontou (2.19.0-dev.3): běží tam samo a plán pozná, kdy se to vyplatí."""
     if job_gpu_device(job):
         return True
     jw = get_job_weight(job)
     is_4k = jw >= 4
+    smart = AppState.smart_queue == "on" if smart is None else smart
+    if is_4k and not smart and pol is not None and 0 < int(getattr(pol, "max_slots", 0) or 0) < 4:
+        return False
     cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower() if pol is not None else "all"
     if (not worker_allows_4k(pol) or cap_low in ("1080p", "sd", "720p")) and is_4k:
         return False
@@ -3987,20 +4004,35 @@ def sources_gone(w_name: str) -> bool:
     return not manager_inputs_ready()
 
 
-def worker_job_rule(w_name: str, pol, now: float = None):
+@lru_cache(maxsize=1000)
+def _pins_of(raw: str) -> frozenset:
+    v = safe_json_loads(raw, default=None)
+    return frozenset(str(x) for x in v) if isinstance(v, list) else frozenset()
+
+
+def job_pins(job) -> frozenset:
+    """Workery z „Jen na…“ / „Kromě…“ (Job.pin_workers, 2.19.0-dev.3)."""
+    return _pins_of(getattr(job, "pin_workers", None) or "")
+
+
+def worker_job_rule(w_name: str, pol, now: float = None, smart: bool = None):
     """Kdo smí co (2.19.0-dev.1) – jedno pravidlo pro přidělování, počet úloh, které worker může dostat, opakování po chybě
-    i odhady. Vrátí funkci úloha → "" (smí), nebo proč ne: encoder (kodér grafiky), resolution (Rozlišení a 4K), premux (disk
-    se Smart Pre-Muxem), hb (HandBrake 1.12), dv (Dolby Vision), failed (neprošla tu kontrola výstupu). Jen to, co platí trvale –
-    volné sloty, pauza workeru, úložiště nebo úloha otevřená v editoru sem nepatří."""
+    i odhady. Vrátí funkci úloha → "" (smí), nebo proč ne: pin (Zařazení ve frontě – jen na / kromě), encoder (kodér grafiky),
+    resolution (Rozlišení a 4K), premux (disk se Smart Pre-Muxem), hb (HandBrake 1.12), dv (Dolby Vision), failed (neprošla tu
+    kontrola výstupu). Jen to, co platí trvale –
+    volné sloty, pauza workeru, úložiště nebo úloha otevřená v editoru sem nepatří. smart = pravidla zapnuté chytré fronty (None =
+    podle nastavení); náhled plánu je potřebuje, i když se ještě rozděluje po staru."""
     now = time.time() if now is None else now
     gpu = worker_gpu_slots_map(pol) if pol is not None else None
     can_premux = is_worker_premux_capable(w_name, bool(pol.use_local_temp) if pol is not None else bool(AppState.default_use_local_temp))
     no_dv = worker_no_dv(w_name)
 
     def why(job) -> str:
+        if getattr(job, "pin_mode", None) and (w_name in job_pins(job)) != (job.pin_mode == "only"):
+            return "pin"
         if not worker_can_encode_job(w_name, job, gpu):
             return "encoder"
-        if not worker_takes_job_resolution(pol, job):
+        if not worker_takes_job_resolution(pol, job, smart):
             return "resolution"
         if not can_premux and job_needs_premux_worker(job):
             return "premux"
@@ -5052,18 +5084,38 @@ def classify_pixels(width, height):
     return "576p" if h >= 520 else "480p"
 
 
-def file_vkbps_cached(src: str) -> int:
-    """Datový tok obrazu souboru (kb/s) z mezipaměti; když ještě není změřený, zařadí měření na pozadí (P14) → 0."""
-    ck = f"{src}::VBR"
+def _measured_later(src: str, tag: str, kind: str, field: str) -> int:
+    """Údaj o zdroji z mezipaměti; když ještě není změřený, zařadí měření na pozadí → 0."""
+    ck = f"{src}::{tag}"
     with media_cache_lock:
         c = media_cache.get(ck)
         if isinstance(c, dict):
-            return int(c.get("vkbps") or 0)
+            return int(c.get(field) or 0)
         if ck in ffprobe_queued_paths:
             return 0
         _lru_set(ffprobe_queued_paths, ck, True, 5000)
-    ffprobe_queue.put((ck, src, 0, "", "vbr"))
+    ffprobe_queue.put((ck, src, 0, "", kind))
     return 0
+
+
+def file_vkbps_cached(src: str) -> int:
+    """Datový tok obrazu souboru (kb/s), P14."""
+    return _measured_later(src, "VBR", "vbr", "vkbps")
+
+
+def disc_bytes_cached(src: str) -> int:
+    """Velikost celého disku (složka nebo ISO): tolik worker kopíruje, když titul neskládá Pre-Muxem (odhad času, 2.19.0-dev.3)."""
+    return _measured_later(src, "DISC", "disc", "bytes")
+
+
+def _probe_disc_bytes(raw_p: str) -> int:
+    p = translate_path_for_manager(raw_p)
+    try:
+        if p and os.path.isfile(p):
+            return os.path.getsize(p)
+        return sum(os.path.getsize(os.path.join(d, f)) for d, _, ff in os.walk(p) for f in ff) if p else 0
+    except OSError:
+        return 0
 
 
 def _probe_file_vkbps(raw_p: str) -> int:
@@ -5105,6 +5157,12 @@ def ffprobe_worker_loop():
                 vk = _probe_file_vkbps(raw_p)
                 with media_cache_lock:
                     _lru_set(media_cache, ck, {"vkbps": vk if 50 <= vk <= 1000000 else 0}, MEDIA_CACHE_MAX)
+                    media_cache_version += 1
+                continue
+            if len(item) > 4 and item[4] == "disc":
+                n_b = _probe_disc_bytes(raw_p)
+                with media_cache_lock:
+                    _lru_set(media_cache, ck, {"bytes": n_b}, MEDIA_CACHE_MAX)
                     media_cache_version += 1
                 continue
             mpls_hint = item[3] if len(item) > 3 else ""
@@ -6335,26 +6393,42 @@ def eta_job_prediction(job, w_name: str, pol, facts: dict = None) -> tuple:
     return res
 
 
-def annotate_queue_eta(sorted_q, q_ser, pol_map: dict, online: set):
-    """Ke každé čekající (a kopírující / Pre-Mux) úloze přidá odhad pro každého online workera, který ji smí převést."""
-    rule = {w: worker_job_rule(w, pol_map.get(w)) for w in online}
-    for j, d in zip(sorted_q, q_ser):
-        if d.get("is_system_job") or j.status not in ("WAITING", "STAGING", "PREMUX"):
-            continue
-        names = [j.worker_name] if (j.status != "WAITING" and j.worker_name) else sorted(online)
-        out, facts = {}, eta_job_facts(j)
-        for w in names:
-            pol = pol_map.get(w)
-            if j.status == "WAITING" and rule[w](j):
-                continue
-            try:
-                p = eta_job_prediction(j, w, pol, facts)
-            except Exception:
-                p = None
-            if p:
-                out[w] = list(p)
-        if out:
-            d["eta_w"] = out
+def eta_guess_duration(job) -> float:
+    """Délka filmu, když ji fronta nezná: podle velikosti zdroje. Bez ní by úloha neměla odhad a plán by ji nikam nezařadil."""
+    gb = float(getattr(job, "src_size_bytes", 0) or 0) / 1024 ** 3
+    return 7200.0 if gb > 25 or gb <= 0.1 else (5400.0 if gb > 4 else 3600.0)
+
+
+def eta_job_parts(job, w_name: str, pol, facts: dict = None, src_bytes: int = 0) -> tuple:
+    """Pro plánovač (smart_queue.py): (příprava zdroje, převod, kdyby úloha na workeru běžela sama, dokončení – v s, kolik podobných
+    úloh, základ odhadu). src_bytes = kolik se opravdu kopíruje (u disku bez Pre-Muxu celý disk), 0 = velikost zdroje úlohy."""
+    dur = job_effective_duration_sec(job) or eta_guess_duration(job)
+    stage, premux = job_source_phases(job, pol)
+    src_b, copy_b = int(job.src_size_bytes or 0), int((src_bytes if stage else 0) or job.src_size_bytes or 0)
+    enc, more = job_video_encoder_id(job), facts or eta_job_facts(job)
+    eta_model_now()
+    key = ("parts", job.id, w_name, _eta_fit[0][0], enc, job.video_preset, job.video_rf, getattr(job, "eta_feat", None), dur,
+           copy_b, stage, premux, more["vk"], more["kind"], _eta_threads_share(w_name), bool(pol is None or pol.use_local_temp))
+    hit = _eta_pred_cache.get(key)
+    if hit is not None:
+        return hit
+    sec, n_sim, basis = eta_predict_encode(w_name, enc, job.video_preset, job.video_rf, job_eta_features(job), dur, 1.0, **more)
+    ph, gb = _eta_worker_phases(w_name), copy_b / (1024 ** 3)
+    if float(getattr(job, "range_duration_sec", 0) or 0) > 0:
+        before, after = 0.0, ph["part"]
+    else:
+        before = min(6 * 3600.0, (ph["stage"] * gb if stage else 0.0) + (ph["premux"] * gb if premux else 0.0))
+        after = ph["rest"] + (ph["save"] * eta_out_bytes(job, src_b) / (1024 ** 3) if (pol is None or pol.use_local_temp) else 0.0)
+    res = (before, sec, after, n_sim, basis)
+    _lru_set(_eta_pred_cache, key, res, ETA_PRED_CACHE_MAX)
+    return res
+
+
+def eta_overlap(w_name: str, lane: str) -> float:
+    """Jak se na workeru zpomalí převody, které běží naráz: n převodů jede každý rychlostí n^-hodnota (0 = nezpomalí se)."""
+    m = eta_model_now()
+    v = m.b.get(("conc", w_name, lane))
+    return max(0.0, min(1.0, v if v is not None else etm._prior(("conc", w_name, lane), m.threads)[0]))
 
 
 def _eta_lane_util(w_name: str, lane: str):
@@ -7221,6 +7295,9 @@ def cleanup_deleted_worker_state(w_name: str):
 
 def reset_job_for_requeue(job, priority=None, reset_attempts: bool = False, clear_errors: bool = True):
     """Jednotný reset všech běhových polí úlohy při vrácení zpět do fronty (WAITING)."""
+    if job.status == "COMPLETED":                  # dokončená úloha znovu = nová úloha, přednost ani připnutí si nenese
+        job.run_when, job.pin_mode, job.pin_workers = 0, "", ""
+    job.frozen_for = 0
     job.status = "WAITING"
     setattr(job, "is_paused", False)
     if priority is not None:
@@ -7735,6 +7812,9 @@ def serialize_job(j: models.Job) -> dict:
         # 2.16.0-dev.14 (R5): odchylky od Nastavení s důvodem (statické z dat úlohy + za běhu od workeru)
         "devs": _job_devs_safe(j),
         "no_premux": bool(getattr(j, "no_premux", False)),
+        "run_when": int(getattr(j, "run_when", 0) or 0),           # Zařazení ve frontě (2.19.0-dev.3)
+        "pin": [j.pin_mode, sorted(job_pins(j))] if getattr(j, "pin_mode", None) else None,
+        "frozen_for": max(0, int(getattr(j, "frozen_for", 0) or 0)),
         "hb_min": str(getattr(j, "hb_min", None) or ""),            # potřebuje HandBrake 1.12 (2.17.0-dev.1)
         # 2.16.0-dev.18 (N9): stopy výsledku (stejně jako v Přípravě) a skutečné stopy hotového souboru
         "plan": _job_json_safe("plan_view", getattr(j, "hbc_plan", None)),

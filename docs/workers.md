@@ -122,7 +122,7 @@ Expect much lower speed than a desktop PC: x265 on a Raspberry Pi 5 encodes 1080
 
 The worker card has two parts: **CPU** (CPU and memory load, slots, *Resolution*, power mode, *Prefer 4K*) and **Graphics** (every graphics card with its load, its video memory if it has its own, its slots and the encoders it tested). In the load bars grey is the whole computer or card and blue the HB Cluster jobs.
 
-- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting sets which jobs the worker takes for CPU encoding; graphics card jobs follow the slots of each graphics card below.
+- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting sets which jobs the worker takes for CPU encoding; graphics card jobs follow the slots of each graphics card below. With the smart queue on, a worker with fewer than 4 slots can take 4K too; it then runs alone.
 - **Power mode** (worker card in the Manager or the worker window):
   - **AUTO** – on Windows ECO while you use the computer and FULL after 3 minutes of inactivity; FULL on Linux.
   - **FULL** – all threads, below-normal priority.
@@ -131,7 +131,7 @@ The worker card has two parts: **CPU** (CPU and memory load, slots, *Resolution*
   - **HYBRID ECO** – only efficiency cores on CPUs with P- and E-cores.
   - **CUSTOM** – choose exact cores (P-cores / E-cores / SMT); the core selection appears on the worker card when you choose CUSTOM.
 - **Graphics card slots** – how many jobs run at once on a graphics card, set separately for each card (default 1, 0 = that card takes no jobs). They are separate from the CPU slots above – see [Graphics card encoding](encoding.md#graphics-card-encoding-beta).
-- **Prefer 4K** – the worker takes 4K jobs first.
+- **Prefer 4K** – the worker takes 4K jobs first. Not used while the [smart queue](encoding.md#smart-queue) is on.
 - **Job intake** – a worker with intake off finishes its running jobs and takes no new ones. **Stop** cancels its running jobs immediately and turns intake off.
 
 ## Updates

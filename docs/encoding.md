@@ -12,7 +12,33 @@ Import the queue by dropping the `.json` file anywhere on the Manager page, with
 
 ## Weighted slots
 
-Each worker has a number of **slots**; a job takes slots by its target resolution – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker (4 slots) can therefore run 1× 4K, 2× 1080p, 1× 1080p + 2× SD or 4× SD at once. The Manager hands out jobs by queue order, free slots and the *Prefer 4K* setting, so strong machines get the heavy titles. Jobs for a graphics card encoder do not use these slots – see [Graphics card encoding](#graphics-card-encoding-beta).
+Each worker has a number of **slots**; a job takes slots by its target resolution – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker (4 slots) can therefore run 1× 4K, 2× 1080p, 1× 1080p + 2× SD or 4× SD at once. The Manager hands out jobs by queue order, free slots and the *Prefer 4K* setting, so strong machines get the heavy titles, or by the plan of the [smart queue](#smart-queue). Jobs for a graphics card encoder do not use these slots – see [Graphics card encoding](#graphics-card-encoding-beta).
+
+## Smart queue
+
+Without it, a free worker takes the first job in the queue that it can. A long film then easily ends up on the slowest machine and short films wait behind it. The **smart queue** learns from your finished jobs how fast each worker really is and plans which film goes where and when, so that films are done as soon as possible.
+
+Choose in **Settings → General**:
+
+- **Off** – jobs go out in queue order, as before.
+- **Plan only** (default) – jobs still go out in queue order, but the *Queue* tab also shows how the plan would hand them out.
+- **On** – workers get jobs by the plan. If the plan cannot be calculated, queue order applies until it can.
+
+Once at least 5 films were finished in the last 7 days, the same page compares both ways on your own films: how long the average film took from adding to done, and how long it would have taken the other way.
+
+When it is on:
+
+- **Every waiting job says** when it starts, on which worker, when it will be done and why. Jobs that start in more than 3 hours show only an approximate time, because the plan can still change. The *Plan* view shows the same as a timeline for each machine.
+- **Shorter films go before longer ones**, similar ones keep the queue order. The longer a film waits, the more it counts, so no film waits forever.
+- **A worker may stand idle on purpose** although something is waiting: the waiting films will be done sooner on other machines. A Windows computer can then go to sleep.
+- *Slots*, *Resolution*, job intake and graphics card slots stay fixed rules; *Prefer 4K* is not used. A worker with fewer than 4 slots and *Resolution: All* may get a 4K film too – it runs alone there, and only when that pays off.
+
+**Place in the queue** – the icon on a waiting job, also for several selected jobs – replaces the arrows. The menu shows for every choice when the film would be done:
+
+- **Right now** – the job starts on the machine where it will be done first. Other encodes there are paused and continue afterwards.
+- **Next** – the first free place on the machine where it will be done first.
+- **Last** – after all others.
+- **Only on… / Not on…** – chosen workers. This applies even when the smart queue is turned off later.
 
 ## CPU encoding into `.mkv`
 
@@ -114,7 +140,7 @@ The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip**
 
 ## Queue, monitoring and statistics
 
-- Drag & drop ordering, move to top / bottom, postpone, requeue, cancel – with two-click confirmation for destructive actions.
+- Drag & drop ordering, move to top / bottom (with the [smart queue](#smart-queue) on, *Place in the queue* instead), postpone, requeue, cancel – with two-click confirmation for destructive actions.
 - **Time estimates** for every waiting job and for the whole queue. They learn from finished jobs: how fast each worker really encoded jobs with the same encoder, encoder preset, filters, resolution and RF (copying and pauses are not counted; jobs slowed down by the network count very little). Hover the ≈ badge to see the worker and how many similar jobs the estimate is based on. Monitoring shows how accurate the estimates have been.
 - Live FPS and progress, **live logs** of the Manager and every worker in one timeline (shown in your browser's time zone, kept after a Manager restart).
 - **Statistics** that survive clearing the history: total space saved and speed profiles of every worker by resolution, encoder, preset, RF and bitrate.

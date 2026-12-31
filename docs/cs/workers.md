@@ -122,7 +122,7 @@ Počítejte s mnohem nižší rychlostí než u stolního PC: x265 na Raspberry 
 
 Karta workeru má dvě části: **Procesor** (vytížení procesoru a paměti, sloty, *Rozlišení*, režim výkonu, *Upřednostnit 4K*) a **Grafika** (každá grafická karta s vytížením, s pamětí grafiky, pokud má vlastní, se sloty a s kodéry, které si vyzkoušela). V pruzích vytížení je šedě celý počítač nebo karta a modře převody HB Clusteru.
 
-- **Sloty** – úloha zabere sloty podle cílového rozlišení: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K má ve výchozím stavu 4 sloty (1× 4K, 2× 1080p, 4× SD…), worker pro 1080p 2, worker jen pro SD 1. Změníte to na kartě workeru. Nastavení *Rozlišení* určuje, jaké úlohy worker bere pro převod na procesoru; úlohy pro grafiku řídí sloty jednotlivých grafických karet níže.
+- **Sloty** – úloha zabere sloty podle cílového rozlišení: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K má ve výchozím stavu 4 sloty (1× 4K, 2× 1080p, 4× SD…), worker pro 1080p 2, worker jen pro SD 1. Změníte to na kartě workeru. Nastavení *Rozlišení* určuje, jaké úlohy worker bere pro převod na procesoru; úlohy pro grafiku řídí sloty jednotlivých grafických karet níže. Se zapnutou chytrou frontou může 4K dostat i worker s méně než 4 sloty; běží tam pak samo.
 - **Režim výkonu** (karta workeru v Manageru nebo okno workeru):
   - **AUTO** – na Windows ECO, když s počítačem pracujete, a FULL po 3 minutách nečinnosti; na Linuxu FULL.
   - **FULL** – všechna vlákna, snížená priorita.
@@ -131,7 +131,7 @@ Karta workeru má dvě části: **Procesor** (vytížení procesoru a paměti, s
   - **HYBRID ECO** – jen úsporná jádra u procesorů s P- a E-jádry.
   - **CUSTOM** – výběr konkrétních jader (P-jádra / E-jádra / SMT); výběr jader se na kartě workeru ukáže, když CUSTOM zvolíte.
 - **Sloty grafiky** – kolik úloh běží najednou na grafické kartě, pro každou kartu zvlášť (výchozí 1, 0 = karta úlohy nebere). Jsou oddělené od slotů procesoru výše – viz [Převod na grafické kartě](encoding.md#převod-na-grafické-kartě-beta).
-- **Upřednostnit 4K** – worker bere nejdřív úlohy ve 4K.
+- **Upřednostnit 4K** – worker bere nejdřív úlohy ve 4K. Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) se nepoužívá.
 - **Příjem úloh** – worker s vypnutým příjmem dokončí rozpracované úlohy a nové už nebere. **Zastavit** jeho rozpracované úlohy hned zruší a příjem vypne.
 
 ## Aktualizace

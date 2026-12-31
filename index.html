@@ -149,6 +149,67 @@ Core UI Architecture:
     .hb-gr-sys { fill: none; stroke: rgb(var(--t-slate-300)); } .hb-gr-sys-a { fill: rgb(var(--t-slate-300) / 0.18); }
     .hb-gr-hb { fill: none; stroke: rgb(var(--l-sky-400)); } .hb-gr-hb-a { fill: rgb(var(--b-sky-500) / 0.25); }
     .hb-row-btn { width: 100%; text-align: left; cursor: pointer; transition: background-color 0.15s; }
+    /* Chytrá fronta (2.19.0-dev.3): řádek pod horní lištou, plán na kartě úlohy, nabídka Zařazení ve frontě a časová osa */
+    .hb-sqbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid rgb(var(--l-slate-800)); }
+    .hb-sqbar .hb-seg > button { height: 2rem; padding: 0 0.75rem; font-size: 0.8125rem; }
+    .hb-pline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.15rem 0.45rem; padding-top: 0.1rem; font-size: 0.8125rem; color: rgb(var(--t-slate-200)); }
+    .hb-pline .ico-box { align-self: center; }
+    .hb-pline b { font-weight: 700; color: rgb(var(--t-white)); }
+    .hb-pline-w { font-size: 0.75rem; color: rgb(var(--t-slate-400)); }
+    .hb-place { position: absolute; right: 0; top: calc(100% + 6px); z-index: 40; width: 23.5rem; max-width: calc(100vw - 2rem); padding: 0.6rem; border: 1px solid rgb(var(--l-slate-700)); border-radius: 0.75rem; background: rgb(var(--b-slate-900)); box-shadow: 0 18px 40px rgb(0 0 0 / calc(0.45 * var(--shadow, 1))); }
+    .hb-place.is-up { top: auto; bottom: calc(100% + 6px); }
+    .hb-place-h { padding: 0.15rem 0.4rem 0.35rem; font-size: 0.75rem; font-weight: 700; color: rgb(var(--t-slate-400)); }
+    .hb-place-h2 { margin-top: 0.5rem; padding-top: 0.6rem; border-top: 1px solid rgb(var(--l-slate-800)); }
+    .hb-place-o { display: grid; grid-template-columns: 1.25rem 1fr auto; align-items: center; gap: 0.6rem; width: 100%; padding: 0.5rem 0.55rem; border: 1px solid transparent; border-radius: 0.5rem; text-align: left; color: rgb(var(--t-slate-200)); cursor: pointer; transition: background-color .15s; }
+    .hb-place-o:hover:not(:disabled):not(.is-on) { background: rgb(var(--b-slate-800)); }
+    .hb-place-o:disabled { opacity: 0.55; cursor: not-allowed; }
+    .hb-place-o.is-on { background: rgb(var(--b-sky-950) / 0.55); border-color: rgb(var(--l-sky-700)); }
+    .hb-place-o:focus-visible { outline: 2px solid rgb(var(--l-sky-400)); outline-offset: 1px; }
+    .hb-place-o b { display: block; font-size: 0.875rem; color: rgb(var(--t-slate-100)); }
+    .hb-place-o small { display: block; font-size: 0.75rem; line-height: 1.35; color: rgb(var(--t-slate-400)); }
+    .hb-place-e { font-family: 'JetBrains Mono', monospace; font-size: 0.8125rem; font-weight: 700; white-space: nowrap; color: rgb(var(--t-white)); }
+    .hb-place-w { display: flex; flex-wrap: wrap; gap: 0.4rem; padding: 0 0.35rem 0.2rem; }
+    .hb-place-l { display: flex; flex-direction: column; gap: 0.1rem; padding: 0.45rem 0.4rem 0.1rem; max-height: 14rem; overflow-y: auto; }
+    .hb-place-l label { display: flex; align-items: flex-start; gap: 0.55rem; padding: 0.3rem 0.15rem; font-size: 0.8125rem; line-height: 1.25rem; }
+    .hb-place-l input { flex-shrink: 0; margin-top: 0.12rem; }
+    .hb-place-l small { font-size: 0.75rem; color: rgb(var(--t-slate-400)); }
+    .hb-tl-wrap { overflow-x: auto; }
+    .hb-tl { min-width: calc(var(--tl-w) + 9.5rem); }
+    .hb-tl-x { position: relative; height: 1.4rem; margin-left: 9.5rem; font-family: 'JetBrains Mono', monospace; font-size: 0.75rem; color: rgb(var(--t-slate-400)); }
+    .hb-tl-x span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+    .hb-tl-x .is-first { transform: none; margin-left: -0.35rem; }
+    .hb-tl-x .is-day { font-weight: 700; color: rgb(var(--t-slate-200)); }
+    .hb-tl-row { display: grid; grid-template-columns: 9.5rem 1fr; align-items: center; border-top: 1px solid rgb(var(--l-slate-800)); }
+    .hb-tl-n { position: sticky; left: 0; z-index: 2; display: flex; align-items: center; gap: 0.4rem; height: 100%; padding-right: 0.5rem; background: rgb(var(--b-slate-900)); font-size: 0.8125rem; font-weight: 700; color: rgb(var(--t-slate-100)); }
+    .hb-tl-b { position: relative; }
+    .hb-tl-g { position: absolute; top: 0; bottom: 0; width: 1px; background: rgb(var(--l-slate-800)); }
+    .hb-tl-g.is-day { background: rgb(var(--l-slate-600)); }
+    .hb-tl-j { position: absolute; height: 42px; padding: 0.2rem 0.45rem; overflow: hidden; text-align: left; white-space: nowrap; border: 1px solid rgb(var(--l-sky-700)); border-radius: 0.4rem; background: rgb(var(--b-sky-950) / 0.75); cursor: pointer; }
+    .hb-tl-j:hover, .hb-tl-j:focus-visible { filter: brightness(1.25); }
+    .hb-tl-j b { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 0.75rem; line-height: 1.15rem; color: rgb(var(--t-slate-100)); }
+    .hb-tl-j small { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 0.6875rem; line-height: 1rem; color: rgb(var(--t-slate-300)); }
+    .hb-tl-j.is-far { border-style: dashed; background: rgb(var(--b-sky-950) / 0.4); }
+    .hb-tl-j.is-run { border-color: rgb(var(--l-emerald-700)); background: rgb(var(--b-emerald-950) / 0.85); }
+    .hb-tl-j.is-move { border-color: rgb(var(--l-cyan-700)); background: rgb(var(--b-cyan-950) / 0.85); }
+    .hb-tl-j.is-hold { border-color: rgb(var(--l-amber-700)); background: rgb(var(--b-amber-950) / 0.85); }
+    .hb-tl-k { display: inline-block; width: 0.8rem; height: 0.8rem; margin-right: 0.35rem; vertical-align: -1px; border: 1px solid rgb(var(--l-sky-700)); border-radius: 0.2rem; background: rgb(var(--b-sky-950)); }
+    .hb-tl-k.is-run { border-color: rgb(var(--l-emerald-700)); background: rgb(var(--b-emerald-950)); }
+    .hb-cmp { display: grid; grid-template-columns: 10.5rem 1fr 3.6rem; align-items: center; gap: 0.6rem; padding: 0.15rem 0; font-size: 0.8125rem; color: rgb(var(--t-slate-200)); }
+    .hb-cmp i { display: block; height: 0.7rem; border-radius: 0.2rem; background: rgb(var(--b-slate-600)); }
+    .hb-cmp.is-smart i { background: rgb(var(--b-sky-500)); }
+    .hb-cmp b { text-align: right; font-family: 'JetBrains Mono', monospace; color: rgb(var(--t-white)); }
+    @media (max-width: 639px) {
+      .hb-place { position: fixed; left: 0; right: 0; bottom: 0; top: auto; z-index: 80; width: auto; max-width: none; max-height: 88vh; overflow-y: auto; padding: 1rem 0.8rem calc(1.4rem + env(safe-area-inset-bottom, 0px)); border-radius: 1rem 1rem 0 0; }
+      .hb-place.is-up { bottom: 0; }
+      .hb-place-o { padding: 0.7rem 0.6rem; }
+      .hb-place-w .hb-pill { height: 2.25rem; padding: 0 0.8rem; }
+      .hb-place-l label { padding: 0.5rem 0.15rem; }
+      .hb-tl { min-width: var(--tl-w); }
+      .hb-tl-x { margin-left: 0; }
+      .hb-tl-row { grid-template-columns: 1fr; padding-top: 0.5rem; }
+      .hb-tl-n { width: max-content; max-width: 80vw; height: auto; }
+      .hb-cmp { grid-template-columns: 8.5rem 1fr 3.2rem; }
+    }
     .hb-row-btn:hover, .hb-row-btn:focus-visible { background-color: rgb(var(--b-slate-800) / 0.4); }
     .hb-menu-item { display: flex; align-items: center; gap: 0.5rem; width: 100%; padding: 0.5rem 0.75rem; border-radius: 0.5rem; text-align: left; font-size: 0.75rem; font-weight: 600; color: rgb(var(--t-slate-200)); cursor: pointer; transition: background-color .15s, color .15s; }
     .hb-menu-item:hover:not(.is-armed):not(.is-armed-warn) { background: rgb(var(--b-slate-800)); }
@@ -869,8 +930,8 @@ Core UI Architecture:
             </div>
 
             <!-- 3. SLOT POD HB MANAGEREM: OSTATNÍ PROVOZNÍ NOTIFIKACE -->
-            <div v-if="headerOperationalNotices.length > 0" class="absolute bottom-[1px] left-0 z-10 hidden md:flex flex-col gap-0.5 whitespace-nowrap">
-              <button v-for="notif in headerOperationalNotices"
+            <div v-if="headerNotice" class="absolute bottom-[1px] left-0 z-10 hidden md:flex items-center gap-1 whitespace-nowrap" data-hdr-notices>
+              <button v-for="notif in [headerNotice]"
                       :key="notif.id"
                       type="button"
                       @click="handleHeaderNotificationClick(notif)"
@@ -881,6 +942,7 @@ Core UI Architecture:
                 <span v-if="notif.icon" class="ico-box shrink-0" v-html="ico(notif.icon, 'w-3 h-3')"></span>
                 <span class="truncate leading-[1.4]">{{ notif.text }}</span>
               </button>
+              <button v-if="headerOperationalNotices.length > 1" type="button" @click="hdrNotice++" :title="t('hdr_more_notices', headerOperationalNotices.filter(n => n !== headerNotice).map(n => n.text).join(' · '))" :aria-label="t('hdr_more_notices', headerOperationalNotices.filter(n => n !== headerNotice).map(n => n.text).join(' · '))" class="hb-chip hb-chip-strong cursor-pointer !h-[18px] !px-2" data-hdr-more>+{{ headerOperationalNotices.length - 1 }}</button>
             </div>
           </div>
         </div>
@@ -1126,7 +1188,7 @@ Core UI Architecture:
               </div>
             </div>
             <div data-hb-pop="end" class="flex items-center gap-2 flex-wrap ml-auto">
-              <div v-if="showQueueEta && totalQueueEtaSec > 0" class="text-xs font-mono text-slate-400 flex items-center gap-1.5 mr-1 w-full sm:w-auto justify-end">
+              <div v-if="showQueueEta && totalQueueEtaSec > 0 && !sqBar" class="text-xs font-mono text-slate-400 flex items-center gap-1.5 mr-1 w-full sm:w-auto justify-end">
                 <span class="ico-box text-slate-400" v-html="ico('clock', 'w-4 h-4')"></span><span>{{ t('queue_eta_lbl') }} <strong class="text-slate-100">{{ formatSecondsHM(totalQueueEtaSec) }}</strong></span>
               </div>
               <button type="button" @click="toggleQueueFilters()" :aria-label="t('filter_queue_tip')" :aria-expanded="queueFiltersExpanded ? 'true' : 'false'"
@@ -1217,6 +1279,17 @@ Core UI Architecture:
                 <span class="ico-box" v-html="ico('dups')"></span><span class="hb-btn-expand">{{ t('find_dups') }}</span>
               </button>
             </div>
+          </div>
+
+          <!-- Chytrá fronta (2.19.0-dev.3): kdy bude všechno hotové, jak by to bylo opačně, a přepínač Seznam | Plán -->
+          <div v-if="activeTab === 'queue' && sqBar" class="hb-sqbar" data-sq-bar>
+            <div class="flex items-center gap-2.5 min-w-0 flex-1 basis-64">
+              <span class="ico-box shrink-0" :class="sqBar.err ? 'text-amber-400' : 'text-sky-400'" v-html="ico(sqBar.err ? 'alert' : 'bolt', 'w-5 h-5')"></span>
+              <div class="min-w-0"><div v-if="sqBar.main" class="text-sm font-bold text-slate-100" data-sq-end>{{ sqBar.main }}</div>
+                <div class="text-xs text-slate-400"><span data-sq-other>{{ sqBar.sub }}</span><button v-if="sqMode === 'plan' && !sqBar.err" type="button" @click="sqOpenSettings()" class="hb-link ml-1.5" data-sq-turn-on>{{ t('sq_bar_set') }}</button></div></div>
+            </div>
+            <div class="hb-seg shrink-0" role="tablist"><button type="button" role="tab" :aria-selected="queueViewNow === 'list'" @click="setQueueView('list')" :class="queueViewNow === 'list' ? 'is-on' : ''" data-queue-view="list"><span class="ico-box" v-html="ico('list', 'w-4 h-4')"></span>{{ t('sq_view_list') }}</button>
+              <button type="button" role="tab" :aria-selected="queueViewNow === 'plan'" @click="setQueueView('plan')" :class="queueViewNow === 'plan' ? 'is-on' : ''" data-queue-view="plan"><span class="ico-box" v-html="ico('chart', 'w-4 h-4')"></span>{{ t('sq_view_plan') }}</button></div>
           </div>
 
           <!-- SJEDNOCENÝ 2ŘÁDKOVÝ PANEL VYHLEDÁVÁNÍ A FILTRŮ -->
@@ -1348,7 +1421,8 @@ Core UI Architecture:
               {{ t('search_open_queue_tab') }} →
             </button>
           </div>
-          <div v-if="activeJobs.length > 0" class="space-y-3 w-full">
+          <hb-queue-plan v-if="planShown"></hb-queue-plan>
+          <div v-if="activeJobs.length > 0 && !planShown" class="space-y-3 w-full">
           <div v-for="job in activeJobs" :key="'act-' + job.id" :data-act-job="job.id"
                :class="[jobHeldWarn(job) ? 'border-l-amber-400 border-amber-500/90 to-amber-950/50 ring-1 ring-amber-500/40' : (job.held_for_worker ? 'border-l-indigo-400 border-slate-700 to-indigo-950/50' : (jobMoving(job) ? 'border-l-cyan-500 border-slate-700 to-slate-900' : 'border-l-emerald-500 border-slate-700 to-slate-900')), flashJob === job.id ? 'hb-flash' : '']"
                class="w-full p-3.5 bg-gradient-to-r from-slate-900 via-slate-900 border-l-4 border rounded-xl flex flex-col gap-3 shadow-md transition-all">
@@ -1466,22 +1540,22 @@ Core UI Architecture:
           </div>
         </div>
 
-        <div v-if="activeJobs.length > 0 && otherJobs.length > 0" class="flex items-center justify-center my-4 gap-4">
+        <div v-if="activeJobs.length > 0 && otherJobs.length > 0 && !planShown" class="flex items-center justify-center my-4 gap-4">
           <div class="flex-1 h-px bg-slate-800"></div>
           <span class="text-slate-400 font-bold tracking-widest text-xs uppercase">{{ t('waiting_queue_sep') }} ({{ otherJobs.length }})</span>
           <div class="flex-1 h-px bg-slate-800"></div>
         </div>
 
         <!-- 2.16.0-dev.15 (P2): proč teď nejde přetahovat (dřív jen zašedlý úchyt s bublinou) -->
-        <div v-if="activeTab === 'queue' && otherJobs.length > 1 && ['status', 'gaps'].includes(dragBlockReason)" class="text-[11px] text-slate-400 flex items-center gap-1.5 -mt-1 mb-1.5" data-dnd-why>
+        <div v-if="activeTab === 'queue' && !planShown && otherJobs.length > 1 && ['status', 'gaps'].includes(dragBlockReason)" class="text-[11px] text-slate-400 flex items-center gap-1.5 -mt-1 mb-1.5" data-dnd-why>
           <span class="ico-box" v-html="ico('info', 'w-3.5 h-3.5')"></span><span>{{ t('dnd_why_' + dragBlockReason) }}</span>
         </div>
-        <div ref="sortableContainer" class="space-y-2.5 w-full">
+        <div ref="sortableContainer" v-show="!planShown" class="space-y-2.5 w-full">
           <div v-for="(job, idx) in (activeTab === 'queue' ? paginatedOtherJobs : otherJobs)" :key="job.id" :data-id="job.id" :class="[selectedIds.includes(job.id) ? 'border-sky-500 bg-slate-900' : (job.status === 'ERROR' ? 'border-rose-600/80 bg-slate-900/95' : 'border-slate-800 bg-slate-900/90 hover:border-slate-700'), flashJob === job.id ? 'hb-flash' : '']" class="w-full p-3 border rounded-xl flex flex-col gap-2.5 transition shadow">
             <div class="flex flex-col xl:flex-row xl:items-center gap-3 w-full">
               <div class="flex items-start sm:items-center gap-3 flex-1 min-w-0">
                 <div class="flex items-center gap-2 shrink-0 pt-1 sm:pt-0">
-                  <span :class="canDragReorder ? 'drag-handle cursor-grab active:cursor-grabbing text-slate-500 hover:text-slate-200' : 'text-slate-700 opacity-40 cursor-not-allowed'" :title="canDragReorder ? t('dnd_handle_tip') : t('dnd_why_' + (dragBlockReason || 'status'))" class="p-1 select-none"><span class="ico-box" v-html="ico('grip', 'w-5 h-5')"></span></span>
+                  <span v-if="!sqOn" :class="canDragReorder ? 'drag-handle cursor-grab active:cursor-grabbing text-slate-500 hover:text-slate-200' : 'text-slate-700 opacity-40 cursor-not-allowed'" :title="canDragReorder ? t('dnd_handle_tip') : t('dnd_why_' + (dragBlockReason || 'status'))" class="p-1 select-none"><span class="ico-box" v-html="ico('grip', 'w-5 h-5')"></span></span>
                   <input type="checkbox" :name="'sel_job_' + job.id" :aria-label="t('aria_select_job', job.id)" :checked="selectedIds.includes(job.id)" @click="toggleSelectJob(job.id, idx, $event)" class="w-4 h-4 rounded bg-slate-950 border-slate-600 text-sky-500 cursor-pointer">
                 </div>
 
@@ -1490,7 +1564,7 @@ Core UI Architecture:
                     <div class="flex items-center gap-1.5">
                       <span class="bg-slate-800 text-slate-300 text-xs font-mono font-bold px-2 py-0.5 rounded">ID:{{ job.id }}</span>
                       <span v-if="searchQuery.trim()" class="hb-chip hb-chip-sky font-mono">{{ t('search_badge_queue') }}</span>
-                      <span v-if="job.status === 'WAITING' || job.status === 'PAUSED'" class="hb-chip hb-chip-sky font-mono">#{{ job.priority }}</span>
+                      <span v-if="!sqOn && (job.status === 'WAITING' || job.status === 'PAUSED')" class="hb-chip hb-chip-sky font-mono">#{{ job.priority }}</span>
                       <span v-if="job.attempt_count > 0" :title="retryTooltip(job)" class="hb-chip hb-chip-rose cursor-help">{{ job.attempt_count }}/3</span>
                     </div>
                     <div :class="statusBadgeClass(job.status, job)" class="text-xs text-center py-0.5 px-2 rounded tracking-wide">{{ statusLabel(job.status, job) }}</div>
@@ -1500,6 +1574,7 @@ Core UI Architecture:
                   <div class="flex-1 min-w-0 space-y-1">
                     <div @click="copyPath(job.dest_path, t('copy_lbl_dest'))" :title="job.dest_path" class="text-sm sm:text-base font-bold text-slate-100 hover:text-sky-400 cursor-pointer truncate" data-job-title>{{ jobTitle(job) }}</div>
                     <div v-if="cardShowDestPath" @click="copyPath(job.source_path, t('copy_lbl_source'))" :title="job.source_path" class="hb-job-src" data-job-src><span class="ico-box" v-html="ico(job.is_disc_source ? 'disc' : 'film', 'w-3.5 h-3.5')"></span><span class="truncate">{{ job.original_filename }}</span><span v-if="jobTitleNo(job)" class="shrink-0 text-slate-500">· {{ jobTitleNo(job) }}</span></div>
+                    <template v-for="pl in [jobPlanLine(job)]" :key="'pl'"><div v-if="pl" class="hb-pline" :title="jobEtaTip(job)" data-job-plan><span class="ico-box" :class="pl.off ? 'text-amber-400' : 'text-sky-400'" v-html="ico(pl.off ? 'alert' : 'clock', 'w-4 h-4')"></span><span v-html="pl.html"></span><span v-if="pl.why" class="hb-pline-w" data-job-why>{{ pl.why }}</span></div></template>
                     <!-- 2.16.0-dev.14 (R5 A): disk se Smart Pre-Muxem čeká na worker s Lokálním diskem – proč a „Převést bez Pre-Muxu“ -->
                     <div v-if="jobPremuxWait(job)" class="flex items-center gap-2 flex-wrap pt-0.5" data-premux-wait>
                       <hb-note :n="{ t: t('q_premux_wait'), ico: 'disk-hold', tone: 'amber', tip: t('q_premux_wait_tip') }"></hb-note>
@@ -1511,8 +1586,9 @@ Core UI Architecture:
                       <span v-if="job.src_size_bytes > 0" class="hb-chip hb-chip-slate font-mono">{{ formatBytes(job.src_size_bytes) }}</span>
                       <span v-if="hasValidInputBitrate(job)" @mouseenter="showMetricPopover($event, job, 'video')" @mouseleave="hideMetricPopover()" class="hb-chip hb-chip-slate font-mono inline-flex items-center gap-1 cursor-help transition"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>In: {{ formatBitrate(job.v_bitrate_in_kbps) }}</span></span>
                       <span v-else class="hb-chip hb-chip-slate font-mono inline-flex items-center gap-1" :title="t('in_unknown_tip')"><span class="ico-box" v-html="ico('film', 'w-3.5 h-3.5')"></span><span>{{ t('in_unknown') }}</span></span>
-                      <span v-if="jobEtaInfo(job)" :title="jobEtaTip(job)" :class="jobEtaCls(job)" class="hb-chip hb-chip-slate font-mono cursor-help" data-job-eta><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>≈ {{ formatSecondsHM(jobEtaInfo(job).sec) }}</span>
+                      <span v-if="!sqOn && jobEtaInfo(job)" :title="jobEtaTip(job)" :class="jobEtaCls(job)" class="hb-chip hb-chip-slate font-mono cursor-help" data-job-eta><span class="ico-box" v-html="ico('clock', 'w-3.5 h-3.5')"></span>≈ {{ formatSecondsHM(jobEtaInfo(job).sec) }}</span>
                       <template v-for="ew in [jobEncWait(job)]" :key="'ew'"><button v-if="ew" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: ew.text, rows: [], note: ew.tip })" :aria-label="ew.text + ': ' + ew.tip" @click.stop :class="ew.cls" class="border text-xs font-bold px-2 py-0.5 rounded cursor-help" data-job-encwait>{{ ew.text }}</button></template>
+                      <span v-if="job.pin" class="hb-chip hb-chip-strong" data-job-pin><span class="ico-box" v-html="ico('desktop', 'w-3.5 h-3.5')"></span>{{ placePinText(job.pin) }}</span>
                       <hb-note v-if="job.status === 'WAITING' && (job.check_failed_on || []).length" :n="{ t: t('q_check_failed_on'), ico: 'alert', tone: 'amber', tip: t('q_check_failed_on_tip', job.check_failed_on.join(', ')) }" data-job-checkfail></hb-note>
                       <button v-if="job4kNobody(job)" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: t('q_4k_nobody'), rows: [], note: t('q_4k_nobody_tip') })" :aria-label="t('q_4k_nobody') + ': ' + t('q_4k_nobody_tip')" @click.stop class="hb-chip hb-chip-rose cursor-help">{{ t('q_4k_nobody') }}</button>
                       <button v-if="job.dup_done || (job.dup_queue && job.dup_queue.length)" type="button" data-hb-tip-rich :hbTip.prop="() => ({ head: t('dup_badge'), rows: [], note: dupTip(job) })" :aria-label="t('dup_badge') + ': ' + dupTip(job)" @click.stop class="hb-chip hb-chip-amber cursor-help inline-flex items-center gap-1 whitespace-nowrap shrink-0" data-job-dup><span class="ico-box" v-html="ico('alert', 'w-3.5 h-3.5')"></span><span>{{ t('dup_badge') }}</span></button>
@@ -1525,7 +1601,8 @@ Core UI Architecture:
 
               <div data-hb-pop="end" class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 xl:ml-auto pt-2 xl:pt-0 border-t border-slate-800/60 xl:border-t-0">
                 <button @click="inspectJob(job.id)" class="group hb-btn-sq text-sky-400 hover:text-sky-300" :aria-label="t('act_detail')"><span class="ico-box" v-html="ico('info', 'w-5 h-5')"></span><span class="hb-btn-expand">{{ t('act_detail') }}</span></button>
-                <button v-for="mv in cardMoveButtons" :key="mv.act" type="button" @click="jobAction(job.id, mv.act)" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-slate-200 hover:text-white" :aria-label="t(mv.tipKey)"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t(mv.tipKey) }}</span></button>
+                <hb-place v-if="job.status === 'WAITING' && (sqOn || job.pin)" :job="job"></hb-place>
+                <button v-for="mv in (sqOn ? [] : cardMoveButtons)" :key="mv.act" type="button" @click="jobAction(job.id, mv.act)" :disabled="busyJobs[job.id]" class="group hb-btn-sq text-slate-200 hover:text-white" :aria-label="t(mv.tipKey)"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span class="hb-btn-expand">{{ t(mv.tipKey) }}</span></button>
                 <button v-if="['WAITING', 'PAUSED', 'CANCELLED', 'ERROR'].includes(job.status)" type="button" @click="edOpenJob(job)" :disabled="busyJobs[job.id]"
                         :class="edJobForce === job.id ? 'hb-btn-armed is-warn hb-sync-pulse' : 'hb-btn-sq text-sky-300 hover:text-sky-200'" class="group" :aria-label="t('act_edit')" data-job-edit>
                   <span v-if="edJobForce === job.id">{{ t('act_edit_force') }}</span><span v-else class="ico-box" v-html="ico('pencil', 'w-4 h-4')"></span>
@@ -1544,7 +1621,7 @@ Core UI Architecture:
                   </button>
                   <div v-if="jobMenu === job.id" class="fixed inset-0 z-30" @click="jobMenu = 0"></div>
                   <div v-if="jobMenu === job.id" class="absolute right-0 bottom-full mb-1.5 z-40 min-w-[230px] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-1.5 flex flex-col gap-0.5" data-job-menu>
-                    <button v-for="mv in moveButtons.filter(m => m.act.startsWith('to_'))" :key="'jm' + mv.act" type="button" @click="jobMenu = 0; jobAction(job.id, mv.act)" class="hb-menu-item"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span>{{ t(mv.tipKey) }}</span></button>
+                    <button v-for="mv in (sqOn ? [] : moveButtons.filter(m => m.act.startsWith('to_')))" :key="'jm' + mv.act" type="button" @click="jobMenu = 0; jobAction(job.id, mv.act)" class="hb-menu-item"><span class="ico-box" v-html="ico(mv.ico, 'w-4 h-4')"></span><span>{{ t(mv.tipKey) }}</span></button>
                     <button v-if="job.status === 'WAITING'" type="button" @click="jobMenu = 0; jobAction(job.id, 'pause')" class="hb-menu-item"><span class="ico-box" v-html="ico('pause', 'w-4 h-4')"></span><span>{{ t('act_postpone') }}</span></button>
                   </div>
                 </div>
@@ -2642,7 +2719,7 @@ Core UI Architecture:
                   <div :class="allWorkersLocalTemp ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw"><div :class="allWorkersLocalTemp ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
                   <span class="font-semibold text-slate-200">{{ t('wrk_local_temp_lbl') }} ({{ localTempWorkersCount }}/{{ state.workers.length }})</span>
                 </button>
-                <button type="button" role="switch" :aria-checked="Boolean(allWorkersPrio4k)" @click="bulkUpdateWorkers({ prioritize_4k: !allWorkersPrio4k }, 'OK')" class="flex items-center gap-2.5 cursor-pointer">
+                <button type="button" role="switch" :aria-checked="Boolean(allWorkersPrio4k)" @click="bulkUpdateWorkers({ prioritize_4k: !allWorkersPrio4k }, 'OK')" :disabled="sqOn" :title="sqOn ? t('sq_prio4k_off') : null" class="disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2.5 cursor-pointer">
                   <div :class="allWorkersPrio4k ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw"><div :class="allWorkersPrio4k ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
                   <span class="font-semibold text-slate-200">{{ t('wrk_prio_4k_lbl') }} ({{ prio4kWorkersCount }}/{{ state.workers.length }})</span>
                 </button>
@@ -2712,6 +2789,7 @@ Core UI Architecture:
               <span :title="t('wrk_cpu_slots_badge_tip', w.used_slots ?? 0, w.max_slots)" :class="(w.used_slots ?? 0) > 0 ? 'hb-chip-emerald' : 'hb-chip-slate'" class="hb-chip font-mono cursor-help"><span class="ico-box" v-html="ico('cpu', 'w-4 h-4')"></span>{{ w.used_slots ?? 0 }}/{{ w.max_slots }}</span>
               <span v-if="workerHasGpu(w)" :title="gpuUsedTip(w)" :class="gpuUsedTotal(w) > 0 ? 'hb-chip-emerald' : 'hb-chip-slate'" class="hb-chip font-mono cursor-help"><span class="ico-box" v-html="ico('gpu', 'w-4 h-4')"></span>{{ gpuUsedTotal(w) }}/{{ gpuCapTotal(w) }}</span>
               <span v-if="w.held_disk_jobs_count > 0" :title="workerLeft(w) ? t('st_reason_held_left', w.held_disk_jobs_count) : null" :class="workerLeft(w) ? 'hb-chip-indigo cursor-help' : 'hb-chip-amber hb-sync-pulse'" class="hb-chip font-mono">{{ workerLeft(w) ? t('wrk_held_left_badge') : t('wrk_held_disk_badge') }}: {{ w.held_disk_jobs_count }}×</span>
+              <hb-note v-if="sqIdle(w)" :n="{ t: t('sq_wk_idle'), ico: 'clock', tone: 'slate', tip: t('sq_wk_idle_tip') }" data-wrk-sq-idle></hb-note>
               <span v-if="workerPendingBinaries(w).length > 0" class="hb-chip hb-chip-sky font-mono hb-sync-pulse flex items-center gap-1"><span class="ico-box" v-html="ico('download', 'w-3.5 h-3.5')"></span>{{ w.active_jobs_count > 0 ? t('wrk_pending_sync_badge') : 'Sync' }}: {{ workerPendingBinaries(w).join(', ') }}</span>
 
             </div>
@@ -2806,7 +2884,7 @@ Core UI Architecture:
                     <option value="CUSTOM">CUSTOM ({{ workerCpuKnown(w) ? getWorkerCustomCoresList(w).length + '/' + getWorkerCpuTopology(w).total_threads + 't' : '?' }})</option>
                   </select>
                 </div>
-                <button type="button" role="switch" :aria-checked="Boolean(w.prioritize_4k)" @click="w.prioritize_4k = !w.prioritize_4k; saveWorkerPolicy(w)" :title="t('wrk_prio_4k_tip')" class="flex items-center gap-2 cursor-pointer h-[34px]">
+                <button type="button" role="switch" :aria-checked="Boolean(w.prioritize_4k)" @click="w.prioritize_4k = !w.prioritize_4k; saveWorkerPolicy(w)" :disabled="sqOn" :title="t(sqOn ? 'sq_prio4k_off' : 'wrk_prio_4k_tip')" class="flex items-center gap-2 cursor-pointer h-[34px] disabled:opacity-40 disabled:cursor-not-allowed" data-wrk-prio4k>
                   <div :class="w.prioritize_4k ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw-sm"><div :class="w.prioritize_4k ? 'translate-x-4' : 'translate-x-0'" class="hb-sw-sm-knob"></div></div>
                   <span class="font-semibold text-slate-200">{{ t('wrk_prio_4k_chk') }}</span>
                 </button>
@@ -3362,6 +3440,21 @@ Core UI Architecture:
                 <select name="cluster_ui_lang" :aria-label="t('aria_ui_lang')" v-model="uiLang" @change="saveLanguagePref" class="hb-field-lg font-bold shrink-0">
                   <option v-for="lg in availableLangs" :key="lg.code" :value="lg.code">{{ lg.label }}</option>
                 </select>
+              </div>
+            </div>
+
+            <!-- CHYTRÁ FRONTA (2.19.0-dev.3): vypnuto / jen plán / zapnuto a porovnání na vlastních filmech -->
+            <div class="pt-4 border-t border-slate-800/80 space-y-3" data-sq-set>
+              <div class="hb-eyebrow">{{ t('set_sq_title') }}</div>
+              <div class="hb-row">
+                <div class="min-w-0"><div class="text-sm font-bold text-slate-100">{{ t('set_sq_lbl') }}<hb-q k="set_sq_desc"></hb-q></div><hb-help k="set_sq_desc" class="text-xs mt-0.5"></hb-help>
+                  <div class="text-xs text-slate-300 mt-1" data-sq-mode-d>{{ t('set_sq_' + sqMode + '_d') }}</div></div>
+                <div class="hb-seg hb-seg-l" role="radiogroup" :aria-label="t('set_sq_title')"><button v-for="x in ['off', 'plan', 'on']" :key="x" type="button" role="radio" :aria-checked="sqMode === x" @click="setSmartQueue(x)" :class="sqMode === x ? 'is-on' : ''" :data-sq-mode="x">{{ t('sq_mode_' + x) }}</button></div>
+              </div>
+              <div v-if="sqMode !== 'off'" class="hb-well p-3.5" data-sq-cmp>
+                <template v-if="sqCmp"><div class="text-xs text-slate-400 mb-1.5">{{ sqCmp.head }}</div>
+                  <div v-for="b in sqCmp.bars" :key="b.k" class="hb-cmp" :class="b.smart ? 'is-smart' : ''"><span>{{ b.t }}</span><i :style="{ width: b.pct + '%' }"></i><b>{{ b.v }}</b></div></template>
+                <div v-else class="text-xs text-slate-400">{{ t('set_sq_cmp_none') }}</div>
               </div>
             </div>
 
@@ -5133,7 +5226,8 @@ Core UI Architecture:
     <div v-if="selDockTab !== 'prep' || prepSelAny" data-hb-pop="end" class="flex items-center gap-2 flex-wrap">
       <!-- Fronta a Hledání -->
       <template v-if="selDockTab === 'queue'">
-        <button v-for="bb in bulkBarBtns" :key="bb.act" type="button" @click="triggerBulkAction(bb.act)" :aria-label="t(bb.labelKey)" :data-bulk-act="bb.act"
+        <hb-place v-if="sqOn"></hb-place>
+        <button v-for="bb in bulkBtns" :key="bb.act" type="button" @click="triggerBulkAction(bb.act)" :aria-label="t(bb.labelKey)" :data-bulk-act="bb.act"
                 :class="confirmingBulkAction === bb.act ? 'is-armed hb-sync-pulse' : (bb.act === 'cancel' ? 'hb-sq-warn' : (bb.act === 'delete' ? 'hb-sq-danger' : ''))" class="group hb-btn-sq">
           <span class="ico-box" v-html="ico(bb.ico)"></span>
           <span :class="confirmingBulkAction === bb.act ? 'is-active' : ''" class="hb-btn-expand">{{ (confirmingBulkAction === bb.act && bb.confirmKey) ? t(bb.confirmKey) : t(bb.labelKey) }}</span>

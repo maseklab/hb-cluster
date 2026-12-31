@@ -44,6 +44,7 @@ import prep_rules           # Nové úlohy: pravidla stop a šablony názvů vý
 import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastavení) a odchylky od Nastavení (2.16.0-dev.14)
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
+import smart_queue as sq     # chytrá fronta: plán, rozdělování podle plánu, Zařazení ve frontě (2.19.0-dev.3)
 
 mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
 
@@ -917,6 +918,13 @@ class V2ReorderRequest(BaseModel):
     ordered_ids: List[int]
 
 
+class V2PlaceRequest(BaseModel):
+    job_ids: List[int]
+    when: Optional[int] = None
+    pin_mode: Optional[str] = None
+    pin_workers: Optional[List[str]] = None
+
+
 class V2WorkerPolicyRequest(BaseModel):
     max_slots: Optional[int] = None
     capability: Optional[str] = None
@@ -1012,6 +1020,7 @@ def startup_event():
         prep.warm_up()                            # verze HandBrakeCLI a přehled úloh na pozadí
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
+    sq.start()                                    # chytrá fronta: plán a předpověď fronty na pozadí (2.19.0-dev.3)
     try:
         prep_frames.start()                       # náhledy: složka mezipaměti, úklid nad limitem (2.16.0-dev.7)
     except Exception as e:
@@ -1568,12 +1577,16 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
     """Počet čekajících úloh, které by si worker mohl vzít (stejná pravidla jako /api/jobs/next, bez ohledu na volné sloty):
     rozlišení / 4K podle nastavení workeru, Pre-Mux disků jen u schopného workeru, bez systémových sestavení a pozastavených.
     2.16.0-dev.30: ani úlohy, které worker teď stejně nedostane (úložiště nevidí, zdroje nevidí ani Manager, úloha je
-    otevřená v editoru, film s Dolby Vision u workeru, který ji neumí) – jinak by Windows worker nenechal počítač usnout."""
+    otevřená v editoru, film s Dolby Vision u workeru, který ji neumí) – jinak by Windows worker nenechal počítač usnout.
+    Se zapnutou chytrou frontou jen ty, které pro něj má plán (2.19.0-dev.3)."""
     try:
         if not pol.is_enabled or mc.AppState.maintenance_mode:
             return 0
         if mc.worker_storage_unavailable(worker_name):
             return 0
+        planned = sq.waiting_for(worker_name)
+        if planned is not None:
+            return planned
         ed_locked = je.locked_ids()
         rule = mc.worker_job_rule(worker_name, pol)
         n = 0
@@ -3436,6 +3449,7 @@ def _get_next_job_locked(
     taken = {} if taken is None else taken       # jednorázové pokyny vyzvednuté v prvním průchodu
     mc.active_workers[worker_name] = now_t
     mc.worker_versions[worker_name] = version
+    sq.note_ask(worker_name)
     if telemetry:
         t_obj = mc.safe_json_loads(telemetry, default=None)
         if isinstance(t_obj, dict):
@@ -3645,7 +3659,7 @@ def _get_next_job_locked(
             cpu_free = used_slots < max_slots
             gpu_free_devs = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(worker_name)}
             gpu_free_devs = {d for d in gpu_free_devs if d in hbe.GPU_DEVICES and gpu_used.get(d, 0) < gpu_slots.get(d, 0)}
-            if not cpu_free and not gpu_free_devs:
+            if not cpu_free and not gpu_free_devs and not sq.has_now(worker_name):      # Hned teď se pustí i vedle plných slotů
                 return idle_resp
 
             # Úlohy, které tenhle worker smí dostat (mc.worker_job_rule: kodér grafiky, Rozlišení, Pre-Mux, HandBrake 1.12, Dolby
@@ -3680,12 +3694,17 @@ def _get_next_job_locked(
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
 
+            # Chytrá fronta (2.19.0-dev.3): úloha, kterou má pro tenhle worker na řadě plán. Bez platného plánu po staru (níže).
+            by_plan = sq.pick(worker_name, {j.id for j in wait_all}, {j.id: j for j in wait_list}, compute_jobs, used_slots, max_slots, gpu_free_devs, now_t)
+            if by_plan is not sq.OLD:
+                chosen = by_plan
+
             # 1) Volné místo na grafice si vezme první úlohu pro tu grafiku kdekoli ve frontě (i pod úlohami pro CPU).
-            if gpu_free_devs:
+            elif gpu_free_devs:
                 chosen = next((j for j in wait_list if mc.job_gpu_device(j) in gpu_free_devs), None)
 
             # 2) Volný slot procesoru: první úloha pro procesor (úlohy pro grafiku se tu přeskakují)
-            if not chosen and cpu_free:
+            if by_plan is sq.OLD and not chosen and cpu_free:
                 cpu_list = [j for j in wait_list if not mc.job_gpu_device(j)]
                 # Upřednostnit 4K jen u workeru se 4+ sloty – jinak by 4K nikdy nevzal a čekal by donekonečna bez práce (P2)
                 if pol.prioritize_4k and can_4k and max_slots >= 4 and cap_low not in ("1080p", "sd", "720p") and cpu_list:
@@ -3736,9 +3755,10 @@ def _get_next_job_locked(
                 mc.job_heartbeats[jid] = now_t
                 mc.job_assigned_time[jid] = now_t
                 mc.eta_note_assigned(chosen, worker_name, pol)
-                mc.append_manager_log(
-                    mc.T("api_job_assigned_worker", jid, chosen.original_filename, worker_name)
-                )
+                if by_plan is sq.OLD:
+                    mc.append_manager_log(mc.T("api_job_assigned_worker", jid, chosen.original_filename, worker_name))
+                else:
+                    sq.note_assigned(chosen, worker_name)
 
                 stg_m = getattr(pol, 'staging_mode', mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode
                 use_loc = bool(pol.use_local_temp)
@@ -4858,13 +4878,7 @@ def api_v2_get_state(request: Request):
 
         pol_map = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}
         all_names = sorted(set(list(pol_map.keys()) + list(mc.active_workers.keys())))
-        # Odhad času převodu pro každou čekající úlohu a každý online worker, který ji smí převést (2.14)
-        eta_online = {n for n in all_names
-                      if (now_t - mc.worker_seen_ts(n)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
-        try:
-            mc.annotate_queue_eta(sorted_q, q_ser, pol_map, eta_online)
-        except Exception as e:
-            mc.logger.error(f"Error estimating queue times: {e}")
+        smart = sq.view(sorted_q, q_ser)               # kdy a kde která úloha začne a kdy bude hotová (2.19.0-dev.3)
 
         w_list = []
         svc_hb = prep.hb_version_nowait()
@@ -4950,6 +4964,7 @@ def api_v2_get_state(request: Request):
             "workers_connect_grace_s": mc.WORKERS_CONNECT_GRACE_S,
             "tz_offset_min": mc.utc_offset_minutes(),
             "eta_accuracy": mc.eta_accuracy_summary(),
+            "smart": smart,
             "worker_target_version": mc.WORKER_VERSION,
             "maintenance_mode": mc.AppState.maintenance_mode,
             "output_storage": out_telem,
@@ -4995,6 +5010,7 @@ def api_v2_get_state(request: Request):
                 "default_power_mode": mc.AppState.default_power_mode,
                 "default_use_local_temp": mc.AppState.default_use_local_temp,
                 "default_prioritize_4k": mc.AppState.default_prioritize_4k,
+                "smart_queue": mc.AppState.smart_queue,
                 "min_free_output_gb": mc.AppState.min_free_output_gb,
                 "nas_low_pct": mc.AppState.nas_low_pct,
                 "continue_encoding_on_disk_full": mc.AppState.continue_encoding_on_disk_full,
@@ -5024,7 +5040,7 @@ def api_v2_get_state(request: Request):
                 {w["worker_name"]: w.get("gpu_slots_dev") or {} for w in w_list
                  if w.get("is_online") and w.get("is_enabled") and not mc.worker_waits_for_update(w)}),
             "queue_4k_unservable": bool(w_list) and not any(
-                bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
+                bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and (int(w.get("max_slots") or 0) >= 4 or sq.mode() == "on") for w in w_list),
             "workers": w_list,
             "system_tasks": mc.system_tasks_snapshot(w_list),       # 2.16.0-dev.18: aktualizace workerů ve Frontě
             "queue": q_ser,
@@ -5435,6 +5451,28 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
     return {"ok": True, "affected": aff}
 
 
+@fastapi_app.post("/api/v2/jobs/place")
+def api_v2_place_jobs(req: V2PlaceRequest):
+    """Zařazení ve frontě (2.19.0-dev.3): kdy (hned teď, jako další, až nakonec, podle plánu) a kde (jen na, kromě, kdekoli)."""
+    try:
+        n = sq.place(req.job_ids[:5000], req.when, None if req.pin_mode is None else (req.pin_mode, list(req.pin_workers or [])[:200]))
+    except sq.PlaceError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        mc.logger.error(f"Error in api_v2_place_jobs: {e}")
+        raise HTTPException(status_code=503, detail="database_busy")
+    return {"ok": True, "affected": n}
+
+
+@fastapi_app.get("/api/v2/jobs/{job_id}/place")
+def api_v2_place_options(job_id: int):
+    """Nabídka Zařazení ve frontě: kdy by byla úloha hotová při každé volbě a které workery ji smějí převést."""
+    try:
+        return sq.options(job_id)
+    except sq.PlaceError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
 @fastapi_app.post("/api/v2/jobs/reorder")
 def api_v2_reorder_jobs(req: V2ReorderRequest):
     if not req.ordered_ids:
@@ -5587,10 +5625,12 @@ def api_v2_import_queue(file: UploadFile = File(...)):
     return {"ok": True, "added": added, "skipped": skipped}
 
 
-def _reconcile_4k_slots(pol, old_state) -> str:
+def _reconcile_4k_slots(pol, old_state, slots_asked: bool = False) -> str:
     """4K převod zabere 4 sloty → nastavení nesmí být v rozporu (P2). old_state = (sloty, 4K, Upřednostnit 4K) před změnou.
     Zapnutí 4K / Upřednostnit 4K zvedne sloty na 4; snížení slotů pod 4 vypne 4K i Upřednostnit 4K; vypnutí 4K vypne
-    i Upřednostnit 4K. Vrací "slots_up_4" / "slots_4k_off" / "" (pro text v rozhraní)."""
+    i Upřednostnit 4K. Vrací "slots_up_4" / "slots_4k_off" / "" (pro text v rozhraní). Se zapnutou chytrou frontou smí 4K
+    i stroj s méně sloty (běží tam samo, 2.19.0-dev.3) → sloty zůstanou, jak byly, a rozhraní to řekne ("4k_alone").
+    slots_asked = sloty zadal uživatel ve stejném požadavku."""
     o_slots, o_4k, o_prio = old_state
     n_4k = mc.worker_allows_4k(pol)
     if o_4k and not n_4k:                                   # uživatel vypnul 4K
@@ -5603,6 +5643,10 @@ def _reconcile_4k_slots(pol, old_state) -> str:
         n_4k = True
     turned_on = (n_4k and not o_4k) or (bool(pol.prioritize_4k) and not o_prio)
     slots = int(pol.max_slots or 0)
+    if sq.mode() == "on":
+        if turned_on and not slots_asked and 0 < int(o_slots or 0) < 4:
+            pol.max_slots = int(o_slots)
+        return "4k_alone" if n_4k and int(pol.max_slots or 0) < 4 and (turned_on or slots < int(o_slots or 0)) else ""
     if turned_on and slots < 4:
         pol.max_slots = 4
         return "slots_up_4"
@@ -5675,7 +5719,7 @@ def api_v2_bulk_update_worker_policy(req: V2WorkerPolicyRequest):
                     pol.svc_help = mc.sanitize_svc_help(req.svc_help)
                 if req.svc_paused is not None:
                     pol.svc_paused = bool(req.svc_paused)
-                if _reconcile_4k_slots(pol, old_state):
+                if _reconcile_4k_slots(pol, old_state, req.max_slots is not None) in ("slots_up_4", "slots_4k_off"):
                     n_fixed += 1
                 aff += 1
             db.flush()
@@ -5743,7 +5787,7 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
                 pol.svc_help = mc.sanitize_svc_help(req.svc_help)
             if req.svc_paused is not None:
                 pol.svc_paused = bool(req.svc_paused)
-            note = _reconcile_4k_slots(pol, old_state)
+            note = _reconcile_4k_slots(pol, old_state, req.max_slots is not None)
             db.flush()
             pm_ok = mc.enforce_premux_local_disk_guard(db)
             mc.save_manager_config(db)
@@ -5861,7 +5905,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
         if not allowed_lang_only:
             mc.append_manager_log(mc.T("sec_log_wk_cluster_act", w_bound, act))
             raise HTTPException(status_code=403, detail="worker_action_not_allowed")
-    action_extra = {}
+    action_extra, smart_mode = {}, ""
     try:
         with db_scope(commit=True, immediate=True) as db:
             if act in ("toggle_maintenance", "toggle_all_workers_intake"):
@@ -5987,6 +6031,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     mc.AppState.burn_in_subs = str(req.settings["burn_in_subs"])
                 if str(req.settings.get("dts_hd_mode") or "") in mc.VALID_DTS_HD_MODES:
                     mc.AppState.dts_hd_mode = str(req.settings["dts_hd_mode"])
+                if "smart_queue" in req.settings:
+                    smart_mode = str(req.settings["smart_queue"])      # přepne se až po uvolnění databáze
                 if "min_free_output_gb" in req.settings and req.settings["min_free_output_gb"] is not None:
                     mc.AppState.min_free_output_gb = mc.clamp_num(req.settings["min_free_output_gb"], 1.0, 100000.0, mc.AppState.min_free_output_gb)
                 if "nas_low_pct" in req.settings and req.settings["nas_low_pct"] is not None:
@@ -6039,6 +6085,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     prep.ENGINE.bump()
                 if "auto_update_binaries" in req.settings:
                     mc.toolsets.tick(force=True)   # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
+        if smart_mode and sq.set_mode(smart_mode):
+            mc.save_manager_config()
     except HTTPException:
         raise
     except Exception as e:
