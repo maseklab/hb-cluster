@@ -15,14 +15,14 @@ COPY workers/launcher_builder.py /build/workers/
 COPY static/hbw.ico /build/static/hbw.ico
 RUN python3 /build/workers/launcher_builder.py /tmp/HBWorker_unsigned.exe /build/static/hbw.ico
 
-# Knihovny webového rozhraní: Vue + SortableJS z npm a Tailwind CSS sestavený z index.html / app.js.
+# Knihovny webového rozhraní: Vue + SortableJS z npm, Tailwind CSS sestavený z index.html / app.js a barevná témata (web/themes.js).
 # Verze jsou v package.json (+ package-lock.json) a hlídá je Dependabot.
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web-builder
 WORKDIR /web
 COPY package.json package-lock.json tailwind.config.js ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./web/
-COPY index.html app.js ./
+COPY index.html app.js login.html ./
 RUN node web/build-vendor.js
 
 FROM python:3.11-slim-bookworm
@@ -30,7 +30,7 @@ FROM python:3.11-slim-bookworm
 LABEL org.opencontainers.image.title="HB Cluster Manager"
 LABEL org.opencontainers.image.description="HB Cluster Web UI, Database & Central Binary Coordinator"
 LABEL org.opencontainers.image.source="https://github.com/maseklab/hb-cluster"
-LABEL org.opencontainers.image.version="2.19.0-dev.1"
+LABEL org.opencontainers.image.version="2.19.0-dev.2"
 LABEL com.centurylinklabs.watchtower.enable="false"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

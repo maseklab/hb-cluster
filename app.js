@@ -5,6 +5,9 @@
 const { createApp } = Vue;
 // Sekce Nastavení – JEDINÝ seznam (používá setSettingsSection i obnova sekce po načtení stavu v fetchState)
 const SETTINGS_SECTIONS = ['general', 'appearance', 'video', 'prep', 'smb', 'binaries', 'security', 'about'];
+// Barevná témata (2.19.0-dev.2): stejné názvy jako UI_THEMES v Manageru, barvy jsou ve web/themes.js
+const UI_THEMES = ['dark', 'light', 'oled', 'graphite', 'contrast'];
+
 // Rozšířené možnosti v Nastavení (2.17.0-dev.11, bod 8.48): stránka → [klíč = data-adv v index.html, název volby, liší se od
 // výchozí?]. Bez zapnutých rozšířených možností stránka řekne, kolik jich je a které jsou změněné.
 const SET_ADV = {
@@ -462,6 +465,10 @@ const HB_APP = createApp({
       historyPage: 1,
       historyPerPage: 50,
       workersPlacementMode: localStorage.getItem('hb_workers_placement') || 'auto',
+      // Barevné téma: uiTheme platí všude (web ve všech prohlížečích, okno Windows workeru), themeOwn jen v tomto prohlížeči
+      // ('' = podle Manageru). Stránka ho má v <html data-theme> už od začátku – vloží ho Manager, vlastní volbu skript v hlavičce.
+      uiTheme: (() => { let v = ''; try { v = JSON.parse(localStorage.getItem('hb_pref_theme') || '""'); } catch (e) {} const d = document.documentElement.getAttribute('data-theme'); return UI_THEMES.includes(v) ? v : (UI_THEMES.includes(d) ? d : 'dark'); })(),
+      themeOwn: (() => { try { const v = localStorage.getItem('hb_theme'); return UI_THEMES.includes(v) ? v : ''; } catch (e) { return ''; } })(),
       // Pohyb loga v hlavičce: on = dýchání při převodu + krátké animace při událostech, events = jen události, off = bez pohybu
       logoMotion: (() => { try { const v = JSON.parse(localStorage.getItem('hb_pref_logo_motion') || '"on"'); return ['on', 'events', 'off'].includes(v) ? v : 'on'; } catch (e) { return 'on'; } })(),
       logoFx: '',
@@ -1015,7 +1022,7 @@ const HB_APP = createApp({
         { k: 'review', label: this.t('prep_f_review'), cls: 'amber' },
         { k: 'ready', label: this.t('prep_f_ready'), cls: 'slate' },
         { k: 'queued', label: this.t('prep_f_queued'), cls: 'sky' },
-        { k: 'running', label: this.t('prep_f_running'), cls: 'sky' },
+        { k: 'running', label: this.t('prep_f_running'), cls: 'emerald' },
         { k: 'done', label: this.t('prep_f_done'), cls: 'emerald' },
         { k: 'missing', label: this.t('prep_f_missing'), cls: 'slate' },
         { k: 'loading', label: this.t('prep_f_loading'), cls: 'sky' },
@@ -1257,7 +1264,7 @@ const HB_APP = createApp({
     },
     // dvojice s barvou (i po sloučení – stejná barva před i po); dráhy závorek jen když nejsou sloučené
     edDtsPairsAll() {
-      const PAL = ['#a78bfa', '#38bdf8', '#f472b6', '#2dd4bf', '#facc15', '#fb923c'];
+      const PAL = this.themeNow === 'light' ? ['#6d28d9', '#0369a1', '#be185d', '#0f766e', '#a16207', '#c2410c'] : ['#a78bfa', '#38bdf8', '#f472b6', '#2dd4bf', '#facc15', '#fb923c'];
       return ((this.ed.m?.dts?.pairs) || []).filter(p => p.full != null)
         .map(p => ({ a: Math.min(p.index, p.full), b: Math.max(p.index, p.full), core: p.index, full: p.full }))
         .sort((x, y) => (x.a - y.a) || (y.b - x.b))
@@ -1796,35 +1803,35 @@ const HB_APP = createApp({
       const an = this.state.analytics || {};
       return [
         {
-          k: 'eta', title: this.t('mon_queue_title'), color: 'text-amber-300',
+          k: 'eta', title: this.t('mon_queue_title'), color: 'text-slate-100',
           main: this.queueFinish.main, sub: this.queueFinish.sub
         },
         {
-          k: 'fps', title: this.t('mon_speed_title'), color: 'text-emerald-400',
+          k: 'fps', title: this.t('mon_speed_title'), color: 'text-slate-100',
           main: this.clusterSpeed.fps.toFixed(1) + ' fps', sub: this.t('mon_speed_sub', this.clusterSpeed.n, this.clusterSpeed.workers)
         },
         {
           k: 'cpu', title: this.t('mon_cpu_title'),
-          color: 'text-sky-400',
+          color: 'text-slate-100',
           main: cs.weightedCpu.toFixed(1) + '\u00a0%',
           sub: `HandBrake:\u00a0<strong class="text-slate-200">${cs.weightedHbCpu.toFixed(1)}\u00a0%</strong> <span class="whitespace-nowrap">(${cs.totalCores} ${this.t('mon_threads_lbl')})</span>`
             + this.clusterGpus.map(g => `<br>${g.label}: <strong class="text-slate-200">${g.val}</strong>`).join('')
         },
         {
           k: 'ram', title: this.t('mon_ram_title'),
-          color: 'text-purple-400',
+          color: 'text-slate-100',
           main: `${cs.ramUsed.toFixed(1)} / ${cs.ramTotal.toFixed(1)} GB`,
           sub: `HandBrake RAM: <strong class="text-slate-200">${cs.ramHb.toFixed(2)} GB</strong>`
         },
         {
           k: 'saved', title: this.t('mon_saved_title'),
-          color: 'text-emerald-400',
+          color: 'text-slate-100',
           main: this.formatBytes(an.total_saved_bytes || 0),
           sub: `${this.formatBytes(an.total_src_bytes || 0)} → ${this.formatBytes(an.total_out_bytes || 0)} (<strong class="text-emerald-300">-${this.totalSavedPct}%</strong>)`
         },
         {
           k: 'done', title: this.t('mon_count_title'),
-          color: 'text-amber-400',
+          color: 'text-slate-100',
           main: String(an.completed_count || 0),
           sub: `${this.t('mon_encoding_time')} <strong class="text-slate-200">${this.formatSecondsHM(an.total_encoding_sec || 0)}</strong>`
             + ((this.state.eta_accuracy?.n >= 3 && this.state.eta_accuracy?.median_err_pct != null)
@@ -1832,6 +1839,7 @@ const HB_APP = createApp({
         }
       ];
     },
+    themeNow() { return this.themeOwn || this.uiTheme; },
     onlineWorkers() { return (this.state.workers || []).filter(w => w.is_online); },
     linuxWorkersList() { return (this.state.workers || []).filter(w => String(w?.telemetry?.diag?.os || '').toLowerCase().includes('linux')); },
     // Sada nástrojů (2.15): Manager stahuje / ověřuje / instaluje archiv platformy (kontrola GitHubu se nepočítá)
@@ -1889,7 +1897,7 @@ const HB_APP = createApp({
         this.t('mon_engine_tip_7z', me.sevenzip_version || '?')
       ].join('\n');
       if (me.all_ok && allCentral) return { cls: 'bg-emerald-950 border-emerald-700 text-emerald-300', text: this.t('mon_engine_ok'), tooltip: tip };
-      if (me.all_ok) return { cls: 'bg-teal-950 border-teal-700 text-teal-200', text: this.t('mon_engine_fallback'), tooltip: tip };
+      if (me.all_ok) return { cls: 'bg-slate-800 border-slate-600 text-slate-200', text: this.t('mon_engine_fallback'), tooltip: tip };
       return { cls: 'bg-rose-950 border-rose-600 text-rose-200 hb-sync-pulse', text: this.t('mon_engine_missing'), tooltip: tip };
     },
     headerBubbleUniformWidthPx() {
@@ -2761,6 +2769,7 @@ const HB_APP = createApp({
     }
   },
   watch: {
+    themeNow() { this.applyTheme(); },
     // 2.16.0-dev.18 (N11): po změně zdrojů, hledání a filtrů se počítadlo nových řádků počítá znovu
     logsFilterSig() { this.logsNewCount = 0; this.logsShown = LOGS_PAGE; this.confirmingClearLogs = false; if (this.logsAutoScroll && !this.logsUserScrolled) this.scrollLogsToBottom(); },
     // mobil: lišta výběru se u nového výběru ukáže zase sbalená (2.16.0-dev.18, N10)
@@ -3824,7 +3833,7 @@ const HB_APP = createApp({
     },
     jobEtaCls(job) {
       const r = this.jobEtaInfo(job);
-      return (r && r.eta && Number(r.eta[3]) >= 2) ? 'border-amber-700 text-amber-200' : 'border-dashed border-slate-600 text-slate-400';
+      return (r && r.eta && Number(r.eta[3]) >= 2) ? 'border-slate-400 text-slate-100' : 'border-dashed border-slate-600 text-slate-400';
     },
     jobEtaTip(job) {
       const r = this.jobEtaInfo(job);
@@ -4440,6 +4449,7 @@ const HB_APP = createApp({
         this.$nextTick(() => this.checkHeaderWorkersOverflow());
       }
       if (take('sidebar_side')) this.sidebarSide = p.sidebar_side === 'left' ? 'left' : 'right';
+      if (take('theme')) this.uiTheme = UI_THEMES.includes(p.theme) ? p.theme : 'dark';
       if (take('logo_motion')) this.logoMotion = ['on', 'events', 'off'].includes(p.logo_motion) ? p.logo_motion : 'on';
       if (take('help_detailed')) this.helpDetailed = Boolean(p.help_detailed);
       if (take('set_advanced')) this.setAdvPref = Boolean(p.set_advanced);
@@ -4464,6 +4474,21 @@ const HB_APP = createApp({
       if (take('changelog_seen')) this.changelogSeenVersion = String(p.changelog_seen || '');
       if (take('log_sources') && Array.isArray(p.log_sources)) this.logSources = p.log_sources.slice();
       if (take('tips_seen') && Array.isArray(p.tips_seen)) this.tipsSeen = p.tips_seen.slice();
+    },
+    // Barevné téma (2.19.0-dev.2): dlaždice v Nastavení → Vzhled a v průvodci (hb-theme-pick)
+    setTheme(id) {
+      if (!UI_THEMES.includes(id)) return;
+      if (this.themeOwn) { this.themeOwn = id; this.saveThemeOwn(); return; }
+      this.uiTheme = id;
+      this.saveUiPref('theme', id);
+    },
+    toggleThemeOwn() { this.themeOwn = this.themeOwn ? '' : this.uiTheme; this.saveThemeOwn(); },
+    saveThemeOwn() { try { if (this.themeOwn) localStorage.setItem('hb_theme', this.themeOwn); else localStorage.removeItem('hb_theme'); } catch (e) { /* bez úložiště platí do zavření stránky */ } },
+    applyTheme() {
+      const el = document.documentElement, m = document.querySelector('meta[name="theme-color"]');
+      el.setAttribute('data-theme', this.themeNow);
+      const bar = getComputedStyle(el).getPropertyValue('--b-slate-950').trim();      // lišta prohlížeče v telefonu = horní pruh stránky
+      if (m && bar) m.content = `rgb(${bar.split(' ').join(', ')})`;
     },
     saveWorkersPlacementMode() { this.saveUiPref('workers_placement', this.workersPlacementMode); this.$nextTick(() => this.checkHeaderWorkersOverflow()); },
     setSidebarSide(s) { this.sidebarSide = s; this.saveUiPref('sidebar_side', s); },
@@ -5304,19 +5329,19 @@ const HB_APP = createApp({
       const out = [];
       if (!d || d.sample) return out;
       const i = d.info || {};
-      const violet = 'bg-violet-950/70 border-violet-600/70 text-violet-200';
+      const neutral = 'bg-slate-800 border-slate-500 text-slate-100';
       const discName = k => (k === 'dvd' ? 'DVD' : 'Blu-ray');
       if (d.kind) {
-        out.push({ k: 'disc', text: discName(d.kind), cls: violet, tip: this.t('prep_picker_disc_tip') });
+        out.push({ k: 'disc', text: discName(d.kind), cls: neutral, tip: this.t('prep_picker_disc_tip') });
       } else if (Number(i.n_discs) === 1 && !i.videos && !i.isos) {
         const dd = (i.discs || [])[0] || {};
-        out.push({ k: 'disc', text: discName(dd.kind) + ' · ' + this.t('prep_tag_inside'), cls: violet, tip: this.t('prep_tag_inside_tip', dd.rel || '') });
+        out.push({ k: 'disc', text: discName(dd.kind) + ' · ' + this.t('prep_tag_inside'), cls: neutral, tip: this.t('prep_tag_inside_tip', dd.rel || '') });
       } else if (Number(i.n_discs) > 1) {
         const kinds = new Set((i.discs || []).map(x => x.kind));
         const label = kinds.size === 1 ? discName([...kinds][0]) : this.t('prep_tag_discs');
-        out.push({ k: 'disc', text: `${label} ×${i.n_discs}`, cls: violet, tip: (i.discs || []).map(x => x.rel).slice(0, 12).join('\n') });
+        out.push({ k: 'disc', text: `${label} ×${i.n_discs}`, cls: neutral, tip: (i.discs || []).map(x => x.rel).slice(0, 12).join('\n') });
       }
-      if (Number(i.isos) > 0) out.push({ k: 'iso', text: Number(i.isos) > 1 ? `ISO ×${i.isos}` : 'ISO', cls: violet, tip: i.iso_name || '' });
+      if (Number(i.isos) > 0) out.push({ k: 'iso', text: Number(i.isos) > 1 ? `ISO ×${i.isos}` : 'ISO', cls: neutral, tip: i.iso_name || '' });
       if (Number(i.videos) > 0 && (!i.series || this.prepDirSingle(d))) {
         // 2.16.0-dev.31: počet u přípony jen jejích souborů (dřív všech videí – „MKV ×9“ u 8 MKV a 1 M2TS); druhá přípona
         // vedle, všechny v popisku. Starší záznam bez ext_n (do přepočtu) = dřívější tvar
@@ -5335,7 +5360,7 @@ const HB_APP = createApp({
       if (ser) {
         const st = this.prepSeasonsText(ser.seasons);
         const eps = Number(ser.episodes || 0);
-        out.push({ k: 'series', text: this.t('prep_tag_series') + (st ? ' · ' + st : ''), cls: 'bg-teal-950/60 border-teal-600/70 text-teal-200',
+        out.push({ k: 'series', text: this.t('prep_tag_series') + (st ? ' · ' + st : ''), cls: 'bg-slate-800 border-slate-500 text-slate-100',
                    tip: eps ? this.t('prep_tag_series_tip', eps) : this.t('prep_tag_series') });
       }
       return out;
@@ -5655,9 +5680,8 @@ const HB_APP = createApp({
     },
     prepKindCls(row) {
       const disc = row?.info?.disc || '';
-      if (disc === 'uhd') return 'bg-violet-950/70 border-violet-500/70 text-violet-200';
-      if (disc === 'bd') return 'bg-sky-950/70 border-sky-600/70 text-sky-200';
-      if (disc === 'dvd') return 'bg-amber-950/60 border-amber-600/70 text-amber-200';
+      if (disc === 'uhd') return 'bg-slate-800 border-slate-400 text-slate-100';
+      if (disc) return 'bg-slate-900 border-slate-500 text-slate-200';
       return 'bg-slate-900 border-slate-700 text-slate-300';
     },
     prepStatusLabel(row) {
@@ -5867,7 +5891,7 @@ const HB_APP = createApp({
     // u DV bez základu HDR10 (profil 5 – časté u WEB-DL) upozornění; souhrn z dřívějška bez nových údajů = jen štítek hdr
     prepHdrChips(m) {
       if (!m) return [];
-      const out = (m.hdr_label || m.hdr) ? [{ k: 'hdr', label: m.hdr_label || m.hdr, cls: 'hb-chip-violet', tip: this.prepHdrTip(m) }] : [];
+      const out = (m.hdr_label || m.hdr) ? [{ k: 'hdr', label: m.hdr_label || m.hdr, cls: 'hb-chip-strong', tip: this.prepHdrTip(m) }] : [];
       if (m.hdr_warn === 'dv_no_base') out.push({ k: 'warn', label: this.t('prep_hdr_nobase'), cls: 'hb-chip-amber', tip: this.t('prep_hdr_nobase_tip') });
       if (this.prepDvPremuxOff(m)) out.push({ k: 'warn', label: this.t('prep_hdr_premux'), cls: 'hb-chip-amber', tip: this.t('prep_hdr_premux_tip') });
       // klipy titulu spojit nejdou (2.19.0-dev.1): říct už tady, že film půjde rovnou z disku
@@ -5947,11 +5971,11 @@ const HB_APP = createApp({
       if (r.isDir) {
         for (const g of this.prepDirTags(d)) tags.push(g);
       } else if (d.kind === 'iso') {
-        tags.push({ k: 'iso', text: 'ISO', cls: 'bg-violet-950/70 border-violet-600/70 text-violet-200', tip: '' });
+        tags.push({ k: 'iso', text: 'ISO', cls: 'bg-slate-800 border-slate-500 text-slate-100', tip: '' });
       } else if (!d.sample) {
         const ext = d.name.includes('.') ? d.name.split('.').pop().toUpperCase() : '';
         if (ext) tags.push({ k: 'ext', text: ext, cls: 'bg-sky-950/60 border-sky-700/70 text-sky-200', tip: '' });
-        if (d.ep) tags.push({ k: 'ep', text: d.ep, cls: 'bg-teal-950/60 border-teal-600/70 text-teal-200', tip: '' });
+        if (d.ep) tags.push({ k: 'ep', text: d.ep, cls: 'bg-slate-800 border-slate-500 text-slate-100', tip: '' });
         if (d.remux) tags.push({ k: 'remux', text: 'REMUX', cls: 'bg-amber-950/60 border-amber-600/70 text-amber-200', tip: this.t('prep_tag_remux_tip') });
       }
       let lead = '';
@@ -6092,8 +6116,8 @@ const HB_APP = createApp({
       if (st.titles) out.push({ k: 'tl', text: this.t('prep_state_titles'), cls: 'text-slate-400' });
       if (st.k === 'queued' && st.drafts_left && !multi) out.push({ k: 'dl', text: this.t('prep_state_drafts_left', st.drafts_left), cls: 'text-amber-300/90' });
       const ts = row.tsum || {};
-      if (ts.bonus_of) out.push({ k: 'bo', text: this.t('prep_state_bonus_of', this.prepFilmNameById(ts.bonus_of)), cls: 'text-violet-300' });
-      else if (ts.extras_on) out.push({ k: 'bx', text: this.t('prep_state_extras', ts.extras_on), cls: 'text-violet-300' });
+      if (ts.bonus_of) out.push({ k: 'bo', text: this.t('prep_state_bonus_of', this.prepFilmNameById(ts.bonus_of)), cls: 'text-slate-300' });
+      else if (ts.extras_on) out.push({ k: 'bx', text: this.t('prep_state_extras', ts.extras_on), cls: 'text-slate-300' });
       return out;
     },
     prepFilmNameById(id) {
@@ -7176,10 +7200,10 @@ const HB_APP = createApp({
     },
     prepTlLabelCls(tt) {
       const ser = this.prepTlist && this.prepTlist.series;
-      if (ser && ser.on && tt && tt.role === 'episode') return 'border-teal-500/70 text-teal-200 bg-teal-950/40';
+      if (ser && ser.on && tt && tt.role === 'episode') return 'border-slate-500 text-slate-100 bg-slate-800';
       if (ser && ser.on && tt && tt.is_pa) return 'border-sky-600/70 text-sky-200 bg-sky-950/40';
-      const m = { main: 'border-amber-500/70 text-amber-200 bg-amber-950/40', cut: 'border-violet-500/70 text-violet-200 bg-violet-950/40',
-        lang: 'border-violet-500/70 text-violet-200 bg-violet-950/40', playall: 'border-sky-600/70 text-sky-200 bg-sky-950/40',
+      const m = { main: 'border-amber-500/70 text-amber-200 bg-amber-950/40', cut: 'border-slate-500 text-slate-200 bg-slate-800',
+        lang: 'border-slate-500 text-slate-200 bg-slate-800', playall: 'border-sky-600/70 text-sky-200 bg-sky-950/40',
         trailer: 'border-slate-600 text-slate-300 bg-slate-900', extra: 'border-emerald-600/70 text-emerald-200 bg-emerald-950/30' };
       return m[tt && tt.label] || 'border-slate-700 text-slate-400 bg-slate-900';
     },
@@ -11471,14 +11495,16 @@ const HB_APP = createApp({
       if (st === 'COMPLETED') return this.t('completed_lbl');
       return st;
     },
+    // Přenos souborů (kopie zdroje, Pre-Mux, ukládání) – jedna tyrkysová pro štítek, okraj karty, procenta i pruh (2.19.0-dev.2)
+    jobMoving(job) { return ['COPYING', 'STAGING', 'PREMUX'].includes(job && job.status); },
     statusBadgeClass(st, j = null) {
       // hotový film čeká na odhlášený worker: nic se neděje, není to poplach (2.16.0-dev.31)
       if (st === 'WAITING_DISK' && j && j.held_for_worker) return 'bg-transparent text-indigo-200 font-bold border border-indigo-500';
       const m = {
         WAITING: 'bg-transparent text-sky-300 font-bold border border-sky-500',
-        WAITING_DISK: 'bg-amber-700 text-amber-100 font-black border border-amber-500 hb-sync-pulse',
-        STAGING: 'bg-purple-700 text-white font-bold',
-        PREMUX: 'bg-teal-700 text-white font-bold',
+        WAITING_DISK: 'bg-amber-700 text-white font-black border border-amber-500 hb-sync-pulse',
+        STAGING: 'bg-cyan-700 text-white font-bold',
+        PREMUX: 'bg-cyan-700 text-white font-bold',
         IN_PROGRESS: 'bg-emerald-700 text-white font-bold',
         COPYING: 'bg-cyan-700 text-white font-bold',
         PAUSED: 'bg-amber-900/80 text-amber-100 font-bold border border-amber-500',
@@ -11540,6 +11566,7 @@ const HB_APP = createApp({
     },
   },
   mounted() {
+    this.applyTheme();
     // Zavření nebo obnovení stránky s neuloženými změnami Nastavení → dotaz prohlížeče (2.16.0-dev.15, P27)
     this._onBeforeUnload = (ev) => {
       if (this.settingsDirty || this.secNetDirty || this.edDirtyUnsent()) {
@@ -11646,6 +11673,19 @@ HB_APP.component('hb-help', {
   template: `<div v-if="show" class="hb-help" :class="all ? '' : 'hb-help-more'" :data-help="k">{{ R.t(k, ...a) }}</div>`
 });
 
+// Výběr barevného tématu (2.19.0-dev.2). Ukázka si barvy bere z tématu samotného (data-theme na kousku stránky), nemůže se rozejít.
+HB_APP.component('hb-theme-pick', {
+  computed: { R() { return this.$root; }, list() { return UI_THEMES; } },
+  template: `<div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5" role="radiogroup" :aria-label="R.t('set_theme')" data-theme-pick>
+    <button v-for="x in list" :key="x" type="button" role="radio" :aria-checked="R.themeNow === x" @click="R.setTheme(x)" :class="R.themeNow === x ? 'is-on' : ''" class="hb-choice hb-thp" :data-theme-tile="x">
+      <span :data-theme="x" class="block"><svg viewBox="0 0 120 68" class="block w-full rounded-md" aria-hidden="true"><rect width="120" height="68" class="p"/><rect x="6" y="6" width="46" height="5" rx="2.5" class="t"/><rect x="92" y="5" width="22" height="7" rx="2" class="a"/>
+        <rect x="6.5" y="17.5" width="107" height="20" rx="3" class="c"/><rect x="11" y="22" width="16" height="4.5" rx="1.5" class="g"/><rect x="31" y="22" width="38" height="4" rx="2" class="t"/><rect x="31" y="30" width="60" height="3" rx="1.5" class="g"/>
+        <rect x="6.5" y="42.5" width="107" height="20" rx="3" class="c"/><rect x="11" y="47" width="16" height="4.5" rx="1.5" class="w"/><rect x="31" y="47" width="30" height="4" rx="2" class="t"/><rect x="31" y="55" width="34" height="3" rx="1.5" class="w"/></svg></span>
+      <span class="block mt-1.5 text-xs font-bold">{{ R.t('theme_' + x) }}</span><span class="block text-[11px] text-slate-400 leading-snug">{{ R.t('theme_' + x + '_d') }}</span>
+    </button>
+  </div>`
+});
+
 // Štítek stavu v Přípravě (2.16.0-dev.28): má-li úlohu (st.job), vede kliknutím na ni do Fronty nebo do Dokončených
 HB_APP.component('hb-go-chip', {
   props: { st: { type: Object, required: true } },
@@ -11669,14 +11709,14 @@ HB_APP.component('hb-job-tech', {
     dev() { return this.R.jobEncDevice(this.job); }
   },
   template: `<div class="hb-job-tech" :class="hist ? '!contents' : ''" data-job-tech>
-    <span v-if="R.cardShowPreset && job.preset_name && !hist" :title="R.presetChipTip(job)" :class="(job.preset_mod || []).length ? 'cursor-help' : ''" class="hb-chip hb-chip-violet truncate" data-job-preset>{{ job.preset_name }}</span>
+    <span v-if="R.cardShowPreset && job.preset_name && !hist" :title="R.presetChipTip(job)" :class="(job.preset_mod || []).length ? 'cursor-help' : ''" class="hb-chip hb-chip-strong truncate" data-job-preset>{{ job.preset_name }}</span>
     <button v-if="dev && !hist" type="button" @click="R.toggleEncFilter(dev)" :title="R.jobEncTip(job)" :class="dev === 'cpu' ? '' : '!text-slate-100 !border-slate-400'" class="hb-chip hb-chip-slate cursor-pointer hover:brightness-125"><span class="ico-box" v-html="R.ico(dev === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ R.encDevLabel(dev) }}</span></button>
     <template v-if="R.cardShowTechBadges && !hist"><span v-for="(b, i) in R.getTechBadges(job)" :key="'b' + i" class="hb-tag font-mono">{{ b }}</span></template>
     <button v-if="au" type="button" class="hb-plan" :class="au.n ? '' : 'is-none'" data-hb-tip-rich :hbTip.prop="() => R.planTip(job, 'a')" :aria-label="R.t('plan_tip_audio', au.n) + (au.best ? ', ' + au.best : '')" @click.stop data-plan-audio><span class="ico-box" v-html="R.ico('audio', 'w-3.5 h-3.5')"></span><b>{{ au.n }}</b><span v-if="au.best" class="hb-plan-x">{{ au.best }}</span></button>
     <button v-if="su" type="button" class="hb-plan hb-plan-s" :class="su.n ? '' : 'is-none'" data-hb-tip-rich :hbTip.prop="() => R.planTip(job, 's')" :aria-label="R.t('plan_tip_subs', su.n)" @click.stop data-plan-subs><span class="ico-box" v-html="R.ico('subs', 'w-3.5 h-3.5')"></span><b>{{ su.n }}</b></button>
-    <span v-if="job.burned_subs > 0" :title="R.t(R.state.settings?.burn_in_subs === 'separate' ? 'q_burn_tip_separate' : 'q_burn_tip_respect')" :class="R.state.settings?.burn_in_subs === 'separate' ? 'bg-slate-800 border-slate-600 text-slate-300 line-through' : 'bg-fuchsia-950 border-fuchsia-700 text-fuchsia-200'" class="hb-chip cursor-help">Burn-in</span>
+    <span v-if="job.burned_subs > 0" :title="R.t(R.state.settings?.burn_in_subs === 'separate' ? 'q_burn_tip_separate' : 'q_burn_tip_respect')" :class="R.state.settings?.burn_in_subs === 'separate' ? 'bg-slate-800 border-slate-600 text-slate-300 line-through' : 'bg-slate-800 border-slate-400 text-white'" class="hb-chip cursor-help">Burn-in</span>
     <template v-if="!hist">
-      <span v-if="job.premux_applied || job.premux_status === 'OK'" class="hb-chip hb-chip-teal">{{ R.t('premux_ok') }}</span>
+      <span v-if="job.premux_applied || job.premux_status === 'OK'" class="hb-chip hb-chip-slate">{{ R.t('premux_ok') }}</span>
       <span v-else-if="job.premux_status === 'FALLBACK' && !R.jobDevs(job).some(d => d.pm)" class="hb-chip hb-chip-amber">{{ R.t('premux_fallback') }}</span>
       <span v-else-if="job.premux_status === 'OFF' && job.is_disc_source && job.status !== 'WAITING' && !R.jobDevs(job).some(d => d.pm)" class="hb-tag font-mono">{{ R.t('premux_off') }}</span>
       <span v-if="job.is_net_fallback" @mouseenter="R.showNetFallbackTip($event, job)" @mouseleave="R.hideNetFallbackTip()" class="hb-chip hb-chip-sky font-mono cursor-help transition">{{ R.t('direct_net_io_badge') }}</span>

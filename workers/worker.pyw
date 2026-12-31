@@ -765,42 +765,6 @@ def _launch_install(root: str) -> bool:
     return False
 
 
-def _ask_existing_install(other_root: str, t_fn) -> str:
-    """First start of a second copy: 'open' (existing one) | 'here' (install here anyway) | 'cancel'."""
-    res = ["cancel"]
-    try:
-        dlg = tk.Tk()
-        dlg.title(t_fn("w_dup_install_title"))
-        dlg.configure(bg="#0f172a")
-        dlg.resizable(False, False)
-        dlg.attributes("-topmost", True)
-        tk.Label(dlg, text=t_fn("w_dup_install_msg", other_root), bg="#0f172a", fg="#f1f5f9", font=("Segoe UI", 10),
-                 justify=tk.LEFT, wraplength=520).pack(padx=20, pady=(18, 14), anchor=tk.W)
-        row = tk.Frame(dlg, bg="#0f172a")
-        row.pack(fill=tk.X, padx=20, pady=(0, 18))
-
-        def _pick(v):
-            res[0] = v
-            dlg.destroy()
-
-        def _btn(txt, v, bg, fg="#ffffff"):
-            return tk.Button(row, text=txt, command=lambda: _pick(v), bg=bg, fg=fg, activebackground=bg,
-                             activeforeground=fg, relief=tk.FLAT, font=("Segoe UI", 10, "bold"), padx=14, pady=6,
-                             cursor="hand2")
-
-        _btn(t_fn("w_dup_install_open"), "open", "#0284c7").pack(side=tk.LEFT)
-        _btn(t_fn("w_dup_install_cancel"), "cancel", "#334155").pack(side=tk.RIGHT)
-        _btn(t_fn("w_dup_install_here"), "here", "#1e293b", "#cbd5e1").pack(side=tk.RIGHT, padx=(0, 8))
-        dlg.protocol("WM_DELETE_WINDOW", lambda: _pick("cancel"))
-        dlg.update_idletasks()
-        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
-        dlg.geometry(f"+{max(0, (dlg.winfo_screenwidth() - w) // 2)}+{max(0, (dlg.winfo_screenheight() - h) // 3)}")
-        dlg.mainloop()
-    except Exception:
-        return "here"     # no dialog possible → behave as before (install here)
-    return res[0]
-
-
 class _NETRESOURCEW(ctypes.Structure):
     _fields_ = [
         ("dwScope", wintypes.DWORD),
@@ -1040,823 +1004,1773 @@ def _probe_manager_url_stdlib(raw_url: str, timeout: float = 2.0) -> tuple:
     return False, ""
 
 
+# Pillow kreslí zaoblené tvary a ikony okna. Na novém počítači ho nainstaluje až první spuštění, proto se načítá zvlášť.
+Image = ImageDraw = ImageTk = None
+_HAS_PIL_TK = False
+
+
+def _load_pillow() -> bool:
+    global Image, ImageDraw, ImageTk, _HAS_PIL_TK
+    try:
+        from PIL import Image as _im, ImageDraw as _dr, ImageTk as _tk
+        Image, ImageDraw, ImageTk, _HAS_PIL_TK = _im, _dr, _tk, True
+    except Exception:
+        pass
+    return _HAS_PIL_TK
+
+
+# ==============================================================================
+# OKNO WORKERU (2.16.0-dev.19): barvy, ikony a stavební prvky ve stylu webu (tady nahoře, používá je i první spuštění)
+# ==============================================================================
+# Všechny barvy okna jsou JEN tady (WIN_THEMES), v kódu okna se žádná nepíše (hlídá test t59). Témata mají stejné názvy a barvy jako
+# web (web/themes.js, 2.19.0-dev.2); vybírá se v Manageru (Nastavení → Vzhled), worker ho dostane v každé odpovědi (ui_theme) a okno se
+# překreslí přes App.use_theme. Poloprůhledné barvy webu jsou tu složené na pozadí karty, Tk průhlednost neumí.
+# Jeden význam = jedna barva: zelená běží, tyrkysová přenos a Pre-Mux, oranžová pauza a pozor, červená chyba, modrá výběr a akce,
+# fialová jen aktualizace. on_fill = písmo na plné výplni (accent_fill, core_on …).
+WIN_THEMES = {
+    "dark": {
+        "head": "#040814", "head_line": "#141d2e",                                   # hlavička a patička okna
+        "bg": "#090d16", "card": "#0f172a", "line": "#1e293b", "row_line": "#172033",
+        "field": "#1e293b", "field_line": "#475569",
+        "strong": "#ffffff", "text": "#f1f5f9", "label": "#e2e8f0", "text2": "#cbd5e1", "muted": "#94a3b8", "dim": "#77879d",
+        "accent": "#38bdf8", "accent_t": "#7dd3fc", "accent_fill": "#0284c7", "on_fill": "#ffffff", "select": "#0369a1",
+        "ok": "#34d399", "ok_t": "#6ee7b7", "warn": "#fbbf24", "warn_t": "#fcd34d", "err": "#fb7185", "err_t": "#fda4af",
+        "tab_off": "#a3b1c6", "tab_on": "#06283f", "tab_on_line": "#0369a1",
+        "side_on": "#0b2a40", "side_on_line": "#0369a1", "side_on_t": "#e0f2fe",
+        "seg_line": "#334155", "seg_hot": "#1e293b", "seg_off": "#94a3b8",
+        "sw_off": "#334155", "sw_on": "#0284c7", "sw_intake": "#059669", "knob": "#ffffff",
+        "core_on": "#0369a1", "core_on_line": "#38bdf8", "ecore_on": "#047857", "ecore_on_line": "#34d399",
+        "core_off": "#0b1220", "core_off_line": "#334155",
+        "log_bg": "#05080f", "log_info": "#7dd3fc",
+        "track": "#1e293b", "load_track": "#1b2537", "load_hb": "#0ea5e9", "load_sys": "#a3afc2",
+        "shade": "#05080f", "dialog_line": "#334155", "tip_bg": "#0b1220", "tip_line": "#334155", "thumb": "#334155",
+        "menu_bg": "#1e293b", "menu_t": "#f8fafc", "menu_on": "#0284c7", "menu_on_t": "#ffffff",
+        "kofi": "#94a3b8", "kofi_hot": "#fbbf24",
+        # tlačítko: (výplň, okraj, písmo, výplň pod myší, okraj pod myší, písmo pod myší)
+        "btn": {
+            "pri": ("#0284c7", "#0ea5e9", "#ffffff", "#0ea5e9", "#38bdf8", "#ffffff"),
+            "sec": ("#1e293b", "#475569", "#e2e8f0", "#334155", "#64748b", "#ffffff"),
+            "warn": ("#b45309", "#f59e0b", "#ffffff", "#d97706", "#fbbf24", "#ffffff"),
+            "danger": ("#31162a", "#9f1239", "#fda4af", "#be123c", "#f43f5e", "#ffffff"),
+            "mute": (None, None, "#94a3b8", "#1e293b", "#1e293b", "#f1f5f9"),
+            "armed": ("#e11d48", "#fb7185", "#ffffff", "#f43f5e", "#fda4af", "#ffffff"),
+            "amber": ("#3e271d", "#b45309", "#fcd34d", "#5a3413", "#f59e0b", "#fde68a"),      # Pokračovat v převodech
+        },
+        # štítek: (výplň, okraj, písmo)
+        "chip": {
+            "sky": ("#0b2237", "#0369a1", "#7dd3fc"), "emerald": ("#0b3031", "#047857", "#6ee7b7"),
+            "amber": ("#3e271d", "#b45309", "#fcd34d"), "rose": ("#3a152f", "#be123c", "#fda4af"),
+            "slate": ("#0f172a", "#475569", "#cbd5e1"), "violet": ("#2a1c5a", "#7c3aed", "#ddd6fe"),
+            "tag": ("#0b1220", "#334155", "#cbd5e1"), "hw": ("#0f172a", "#94a3b8", "#f1f5f9"),
+            "run": ("#047857", "#047857", "#ffffff"), "stop": ("#b45309", "#b45309", "#ffffff"),
+            "copy": ("#0e7490", "#0e7490", "#ffffff"), "prep": ("#334155", "#334155", "#ffffff"),
+        },
+        # karta převodu podle stavu: (levý okraj, pruh, procenta)
+        "job": {
+            "run": ("#10b981", "#10b981", "#34d399"), "step": ("#10b981", "#0ea5e9", "#7dd3fc"),
+            "stop": ("#f59e0b", "#d97706", "#fbbf24"), "copy": ("#06b6d4", "#06b6d4", "#67e8f9"),
+            "prep": ("#64748b", "#64748b", "#cbd5e1"),
+        },
+        # pruh se stavem: (výplň, okraj, čára vlevo a ikona, písmo, výplň postupu, dráha postupu)
+        "banner": {
+            "violet": ("#1f1b44", "#4c1d95", "#8b5cf6", "#ddd6fe", "#8b5cf6", "#1e1b3a"),
+            "sky": ("#0c2438", "#075985", "#0ea5e9", "#bae6fd", "#0ea5e9", "#10304a"),
+            "amber": ("#2c2018", "#92400e", "#f59e0b", "#fde68a", "#f59e0b", "#3b2a1a"),
+            "rose": ("#2c1526", "#9f1239", "#f43f5e", "#fecdd3", "#f43f5e", "#3b1c2f"),
+        },
+    },
+    "light": {
+        "head": "#f3f6fa", "head_line": "#d5dde8",
+        "bg": "#e9eef4", "card": "#ffffff", "line": "#d5dde8", "row_line": "#e2e7ef",
+        "field": "#f3f6fa", "field_line": "#a3b0c2",
+        "strong": "#0b1324", "text": "#0f172a", "label": "#1e293b", "text2": "#334155", "muted": "#4b596f", "dim": "#5c6b82",
+        "accent": "#0369a1", "accent_t": "#0369a1", "accent_fill": "#0284c7", "on_fill": "#ffffff", "select": "#0284c7",
+        "ok": "#047857", "ok_t": "#047857", "warn": "#aa4d0a", "warn_t": "#aa4d0a", "err": "#e11d48", "err_t": "#be123c",
+        "tab_off": "#4b596f", "tab_on": "#e3f3fe", "tab_on_line": "#0ea5e9",
+        "side_on": "#e6f5fe", "side_on_line": "#0ea5e9", "side_on_t": "#0c4a6e",
+        "seg_line": "#c0cbd9", "seg_hot": "#e6ecf3", "seg_off": "#4b596f",
+        "sw_off": "#cbd5e1", "sw_on": "#0284c7", "sw_intake": "#059669", "knob": "#ffffff",
+        "core_on": "#0369a1", "core_on_line": "#0ea5e9", "ecore_on": "#047857", "ecore_on_line": "#10b981",
+        "core_off": "#f3f6fa", "core_off_line": "#c0cbd9",
+        "log_bg": "#f3f6fa", "log_info": "#0369a1",
+        "track": "#e6ecf3", "load_track": "#e6ecf3", "load_hb": "#0ea5e9", "load_sys": "#a9b5c5",
+        "shade": "#74777a", "dialog_line": "#c0cbd9", "tip_bg": "#f3f6fa", "tip_line": "#c0cbd9", "thumb": "#c0cbd9",
+        "menu_bg": "#e6ecf3", "menu_t": "#0f172a", "menu_on": "#0284c7", "menu_on_t": "#ffffff",
+        "kofi": "#4b596f", "kofi_hot": "#aa4d0a",
+        "btn": {
+            "pri": ("#0284c7", "#0284c7", "#ffffff", "#0ea5e9", "#0ea5e9", "#ffffff"),
+            "sec": ("#e6ecf3", "#a3b0c2", "#1e293b", "#cbd5e1", "#8a97aa", "#0b1324"),
+            "warn": ("#b45309", "#d97706", "#ffffff", "#d97706", "#f59e0b", "#ffffff"),
+            "danger": ("#ffe9eb", "#f43f5e", "#be123c", "#be123c", "#f43f5e", "#ffffff"),
+            "mute": (None, None, "#4b596f", "#e6ecf3", "#e6ecf3", "#0f172a"),
+            "armed": ("#e11d48", "#f43f5e", "#ffffff", "#f43f5e", "#fb7185", "#ffffff"),
+            "amber": ("#fef4cd", "#f59e0b", "#b45309", "#fdeba1", "#d97706", "#92400e"),
+        },
+        "chip": {
+            "sky": ("#e8f5fe", "#38bdf8", "#0369a1"), "emerald": ("#dcfbec", "#34d399", "#047857"), "amber": ("#fef6d5", "#f59e0b", "#b45309"),
+            "rose": ("#ffebec", "#fb7185", "#be123c"), "violet": ("#f2eefe", "#a78bfa", "#6d28d9"), "slate": ("#ffffff", "#a3b0c2", "#334155"),
+            "tag": ("#f3f6fa", "#c0cbd9", "#334155"), "hw": ("#ffffff", "#64748b", "#0f172a"), "run": ("#047857", "#047857", "#ffffff"),
+            "stop": ("#b45309", "#b45309", "#ffffff"), "copy": ("#0e7490", "#0e7490", "#ffffff"), "prep": ("#cbd5e1", "#cbd5e1", "#0f172a"),
+        },
+        "job": {
+            "run": ("#10b981", "#10b981", "#047857"), "step": ("#10b981", "#0ea5e9", "#0369a1"),
+            "stop": ("#d97706", "#d97706", "#aa4d0a"), "copy": ("#06b6d4", "#06b6d4", "#0e7490"),
+            "prep": ("#8a97aa", "#8a97aa", "#334155"),
+        },
+        "banner": {
+            "violet": ("#f1edfe", "#c4b5fd", "#8b5cf6", "#5b21b6", "#8b5cf6", "#cbd5e1"),
+            "sky": ("#e6f5fe", "#7dd3fc", "#0ea5e9", "#075985", "#0ea5e9", "#cbd5e1"),
+            "amber": ("#fef5d2", "#fcd34d", "#d97706", "#92400e", "#f59e0b", "#cbd5e1"),
+            "rose": ("#ffe9eb", "#fda4af", "#f43f5e", "#9f1239", "#f43f5e", "#cbd5e1"),
+        },
+    },
+    "oled": {
+        "head": "#000000", "head_line": "#2a2f37",
+        "bg": "#000000", "card": "#000000", "line": "#2a2f37", "row_line": "#1d2126",
+        "field": "#1a1d22", "field_line": "#565d69",
+        "strong": "#ffffff", "text": "#f3f4f6", "label": "#e5e7eb", "text2": "#d1d5db", "muted": "#a3a8b1", "dim": "#7b818c",
+        "accent": "#38bdf8", "accent_t": "#7dd3fc", "accent_fill": "#0284c7", "on_fill": "#ffffff", "select": "#0284c7",
+        "ok": "#34d399", "ok_t": "#6ee7b7", "warn": "#fbbf24", "warn_t": "#fcd34d", "err": "#fb7185", "err_t": "#fda4af",
+        "tab_off": "#a3a8b1", "tab_on": "#021923", "tab_on_line": "#0ea5e9",
+        "side_on": "#021a25", "side_on_line": "#0284c7", "side_on_t": "#e0f2fe",
+        "seg_line": "#3c424c", "seg_hot": "#1a1d22", "seg_off": "#a3a8b1",
+        "sw_off": "#2b3038", "sw_on": "#0284c7", "sw_intake": "#059669", "knob": "#ffffff",
+        "core_on": "#0369a1", "core_on_line": "#38bdf8", "ecore_on": "#047857", "ecore_on_line": "#34d399",
+        "core_off": "#08090b", "core_off_line": "#3c424c",
+        "log_bg": "#000000", "log_info": "#7dd3fc",
+        "track": "#1a1d22", "load_track": "#1a1d22", "load_hb": "#0ea5e9", "load_sys": "#a3a8b1",
+        "shade": "#000000", "dialog_line": "#3c424c", "tip_bg": "#08090b", "tip_line": "#3c424c", "thumb": "#3c424c",
+        "menu_bg": "#1a1d22", "menu_t": "#f3f4f6", "menu_on": "#0284c7", "menu_on_t": "#ffffff",
+        "kofi": "#a3a8b1", "kofi_hot": "#fbbf24",
+        "btn": {
+            "pri": ("#0284c7", "#0ea5e9", "#ffffff", "#0ea5e9", "#38bdf8", "#ffffff"),
+            "sec": ("#1a1d22", "#565d69", "#e5e7eb", "#2b3038", "#7b818c", "#ffffff"),
+            "warn": ("#b45309", "#f59e0b", "#ffffff", "#d97706", "#fbbf24", "#ffffff"),
+            "danger": ("#26050f", "#9f1239", "#fda4af", "#be123c", "#f43f5e", "#ffffff"),
+            "mute": (None, None, "#a3a8b1", "#1a1d22", "#1a1d22", "#f3f4f6"),
+            "armed": ("#e11d48", "#fb7185", "#ffffff", "#f43f5e", "#fda4af", "#ffffff"),
+            "amber": ("#361807", "#b45309", "#fcd34d", "#602a0c", "#f59e0b", "#fde68a"),
+        },
+        "chip": {
+            "sky": ("#062537", "#0369a1", "#7dd3fc"), "emerald": ("#03271e", "#047857", "#6ee7b7"), "amber": ("#361807", "#b45309", "#fcd34d"),
+            "rose": ("#300713", "#be123c", "#fda4af"), "violet": ("#220d43", "#6d28d9", "#c4b5fd"), "slate": ("#000000", "#565d69", "#d1d5db"),
+            "tag": ("#08090b", "#3c424c", "#d1d5db"), "hw": ("#000000", "#a3a8b1", "#f3f4f6"), "run": ("#047857", "#047857", "#ffffff"),
+            "stop": ("#b45309", "#b45309", "#ffffff"), "copy": ("#0e7490", "#0e7490", "#ffffff"), "prep": ("#2b3038", "#2b3038", "#f3f4f6"),
+        },
+        "job": {
+            "run": ("#10b981", "#10b981", "#34d399"), "step": ("#10b981", "#0ea5e9", "#7dd3fc"),
+            "stop": ("#f59e0b", "#d97706", "#fbbf24"), "copy": ("#06b6d4", "#06b6d4", "#67e8f9"),
+            "prep": ("#7b818c", "#7b818c", "#d1d5db"),
+        },
+        "banner": {
+            "violet": ("#1d0b39", "#5b21b6", "#8b5cf6", "#ddd6fe", "#8b5cf6", "#2e1159"),
+            "sky": ("#051c2a", "#075985", "#0ea5e9", "#bae6fd", "#0ea5e9", "#072c42"),
+            "amber": ("#2e1406", "#92400e", "#f59e0b", "#fde68a", "#f59e0b", "#482009"),
+            "rose": ("#340715", "#9f1239", "#f43f5e", "#fecdd3", "#f43f5e", "#520b21"),
+        },
+    },
+    "graphite": {
+        "head": "#0a0a0a", "head_line": "#363634",
+        "bg": "#131312", "card": "#262625", "line": "#363634", "row_line": "#313130",
+        "field": "#363634", "field_line": "#62625f",
+        "strong": "#ffffff", "text": "#f2f2f1", "label": "#e4e4e2", "text2": "#cdcdca", "muted": "#a8a8a5", "dim": "#929290",
+        "accent": "#38bdf8", "accent_t": "#7dd3fc", "accent_fill": "#0284c7", "on_fill": "#ffffff", "select": "#0284c7",
+        "ok": "#34d399", "ok_t": "#6ee7b7", "warn": "#fbbf24", "warn_t": "#fcd34d", "err": "#fb7185", "err_t": "#fda4af",
+        "tab_off": "#a8a8a5", "tab_on": "#122932", "tab_on_line": "#0ea5e9",
+        "side_on": "#223a44", "side_on_line": "#0284c7", "side_on_t": "#e0f2fe",
+        "seg_line": "#474745", "seg_hot": "#363634", "seg_off": "#a8a8a5",
+        "sw_off": "#474745", "sw_on": "#0284c7", "sw_intake": "#059669", "knob": "#ffffff",
+        "core_on": "#0369a1", "core_on_line": "#38bdf8", "ecore_on": "#047857", "ecore_on_line": "#34d399",
+        "core_off": "#1f1f1e", "core_off_line": "#474745",
+        "log_bg": "#0a0a09", "log_info": "#7dd3fc",
+        "track": "#363634", "load_track": "#363634", "load_hb": "#0ea5e9", "load_sys": "#a8a8a5",
+        "shade": "#0a0a09", "dialog_line": "#474745", "tip_bg": "#1f1f1e", "tip_line": "#474745", "thumb": "#474745",
+        "menu_bg": "#363634", "menu_t": "#f2f2f1", "menu_on": "#0284c7", "menu_on_t": "#ffffff",
+        "kofi": "#a8a8a5", "kofi_hot": "#fbbf24",
+        "btn": {
+            "pri": ("#0284c7", "#0ea5e9", "#ffffff", "#0ea5e9", "#38bdf8", "#ffffff"),
+            "sec": ("#363634", "#62625f", "#e4e4e2", "#474745", "#929290", "#ffffff"),
+            "warn": ("#b45309", "#f59e0b", "#ffffff", "#d97706", "#fbbf24", "#ffffff"),
+            "danger": ("#41212a", "#9f1239", "#fda4af", "#be123c", "#f43f5e", "#ffffff"),
+            "mute": (None, None, "#a8a8a5", "#363634", "#363634", "#f2f2f1"),
+            "armed": ("#e11d48", "#fb7185", "#ffffff", "#f43f5e", "#fda4af", "#ffffff"),
+            "amber": ("#4b2d1b", "#b45309", "#fcd34d", "#683213", "#f59e0b", "#fde68a"),
+        },
+        "chip": {
+            "sky": ("#19384a", "#0369a1", "#7dd3fc"), "emerald": ("#163a30", "#047857", "#6ee7b7"), "amber": ("#4b2d1b", "#b45309", "#fcd34d"),
+            "rose": ("#481f2b", "#be123c", "#fda4af"), "violet": ("#372257", "#6d28d9", "#c4b5fd"), "slate": ("#262625", "#62625f", "#cdcdca"),
+            "tag": ("#1f1f1e", "#474745", "#cdcdca"), "hw": ("#262625", "#a8a8a5", "#f2f2f1"), "run": ("#047857", "#047857", "#ffffff"),
+            "stop": ("#b45309", "#b45309", "#ffffff"), "copy": ("#0e7490", "#0e7490", "#ffffff"), "prep": ("#474745", "#474745", "#f2f2f1"),
+        },
+        "job": {
+            "run": ("#10b981", "#10b981", "#34d399"), "step": ("#10b981", "#0ea5e9", "#7dd3fc"),
+            "stop": ("#f59e0b", "#d97706", "#fbbf24"), "copy": ("#06b6d4", "#06b6d4", "#67e8f9"),
+            "prep": ("#929290", "#929290", "#cdcdca"),
+        },
+        "banner": {
+            "violet": ("#342350", "#5b21b6", "#8b5cf6", "#ddd6fe", "#8b5cf6", "#3d2168"),
+            "sky": ("#1c3441", "#075985", "#0ea5e9", "#bae6fd", "#0ea5e9", "#163c51"),
+            "amber": ("#452c1d", "#92400e", "#f59e0b", "#fde68a", "#f59e0b", "#572f18"),
+            "rose": ("#4b1f2c", "#9f1239", "#f43f5e", "#fecdd3", "#f43f5e", "#611b30"),
+        },
+    },
+    "contrast": {
+        "head": "#000000", "head_line": "#767676",
+        "bg": "#000000", "card": "#000000", "line": "#767676", "row_line": "#535353",
+        "field": "#000000", "field_line": "#d0d0d0",
+        "strong": "#ffffff", "text": "#ffffff", "label": "#ffffff", "text2": "#f0f0f0", "muted": "#d6d6d6", "dim": "#bdbdbd",
+        "accent": "#ffffff", "accent_t": "#ffffff", "accent_fill": "#ffffff", "on_fill": "#000000", "select": "#ffffff",
+        "ok": "#6ee7b7", "ok_t": "#6ee7b7", "warn": "#fcd34d", "warn_t": "#fcd34d", "err": "#fda4af", "err_t": "#fda4af",
+        "tab_off": "#d6d6d6", "tab_on": "#2e2e2e", "tab_on_line": "#ffffff",
+        "side_on": "#2e2e2e", "side_on_line": "#ffffff", "side_on_t": "#ffffff",
+        "seg_line": "#9a9a9a", "seg_hot": "#1f1f1f", "seg_off": "#d6d6d6",
+        "sw_off": "#3a3a3a", "sw_on": "#ffffff", "sw_intake": "#34d399", "knob": "#000000",
+        "core_on": "#e0e0e0", "core_on_line": "#ffffff", "ecore_on": "#34d399", "ecore_on_line": "#34d399",
+        "core_off": "#000000", "core_off_line": "#9a9a9a",
+        "log_bg": "#000000", "log_info": "#ffffff",
+        "track": "#1f1f1f", "load_track": "#1f1f1f", "load_hb": "#ffffff", "load_sys": "#d6d6d6",
+        "shade": "#000000", "dialog_line": "#9a9a9a", "tip_bg": "#000000", "tip_line": "#9a9a9a", "thumb": "#9a9a9a",
+        "menu_bg": "#1f1f1f", "menu_t": "#ffffff", "menu_on": "#ffffff", "menu_on_t": "#000000",
+        "kofi": "#d6d6d6", "kofi_hot": "#fcd34d",
+        "btn": {
+            "pri": ("#ffffff", "#ffffff", "#000000", "#e1e1e1", "#ffffff", "#000000"),
+            "sec": ("#1f1f1f", "#d0d0d0", "#ffffff", "#3a3a3a", "#ffffff", "#ffffff"),
+            "warn": ("#fbbf24", "#fbbf24", "#000000", "#fbbf24", "#fbbf24", "#000000"),
+            "danger": ("#0e0105", "#f43f5e", "#fda4af", "#fb7185", "#fb7185", "#000000"),
+            "mute": (None, None, "#d6d6d6", "#1f1f1f", "#1f1f1f", "#ffffff"),
+            "armed": ("#fb7185", "#fb7185", "#000000", "#fb7185", "#fda4af", "#000000"),
+            "amber": ("#140801", "#fbbf24", "#fcd34d", "#240e02", "#fbbf24", "#fde68a"),
+        },
+        "chip": {
+            "sky": ("#171717", "#ffffff", "#ffffff"), "emerald": ("#010e0b", "#34d399", "#6ee7b7"), "amber": ("#140801", "#fbbf24", "#fcd34d"),
+            "rose": ("#110106", "#fb7185", "#fda4af"), "violet": ("#0d051e", "#a78bfa", "#c4b5fd"), "slate": ("#000000", "#d0d0d0", "#f0f0f0"),
+            "tag": ("#000000", "#9a9a9a", "#f0f0f0"), "hw": ("#000000", "#d6d6d6", "#ffffff"), "run": ("#34d399", "#34d399", "#000000"),
+            "stop": ("#fbbf24", "#fbbf24", "#000000"), "copy": ("#22d3ee", "#22d3ee", "#000000"), "prep": ("#3a3a3a", "#3a3a3a", "#ffffff"),
+        },
+        "job": {
+            "run": ("#34d399", "#34d399", "#6ee7b7"), "step": ("#34d399", "#ffffff", "#ffffff"),
+            "stop": ("#fbbf24", "#fbbf24", "#fcd34d"), "copy": ("#22d3ee", "#22d3ee", "#67e8f9"),
+            "prep": ("#ffffff", "#ffffff", "#f0f0f0"),
+        },
+        "banner": {
+            "violet": ("#0b0419", "#8b5cf6", "#a78bfa", "#ddd6fe", "#a78bfa", "#120627"),
+            "sky": ("#111111", "#ffffff", "#ffffff", "#ffffff", "#ffffff", "#1c1c1c"),
+            "amber": ("#110601", "#f59e0b", "#fbbf24", "#fde68a", "#fbbf24", "#1b0a01"),
+            "rose": ("#130106", "#f43f5e", "#fb7185", "#fecdd3", "#fb7185", "#1e020a"),
+        },
+    },
+}
+
+
+class _WinTheme:
+    """Barvy právě použitého tématu jako vlastnosti (TH.card, TH.btn["pri"] …)."""
+
+    def __init__(self):
+        self.name = ""
+        self.use("dark")
+
+    def use(self, name: str) -> bool:
+        """Přepne téma; True = je jiné než dosud (okno je potřeba překreslit)."""
+        name = name if isinstance(name, str) and name in WIN_THEMES else "dark"
+        changed = name != self.name
+        self.name = name
+        self.__dict__.update(WIN_THEMES[name])
+        return changed
+
+
+TH = _WinTheme()
+
+# Ikony = SVG_ICONS z app.js (Heroicons a Tabler Icons, MIT), jen ty, které okno používá
+WIN_ICONS = {
+    'pause': ("M6 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12", "M14 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12",),
+    'play': ("M7 4v16l13 -8l-13 -8",),
+    'intake-on': ("M11.5 12h3", "M3 21h18", "M5 21v-16a2 2 0 0 1 2 -2h6m4 10.5v7.5", "M21 7h-7m3 -3l-3 3l3 3",),
+    'intake-off': ("M12.5 12h3", "M3 21h18", "M6 21v-16a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v16",),
+    'bolt': ("M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z",),
+    'cog': ("M10.343 3.94c.09-.542.56-.94 1.11-.94h1.093c.55 0 1.02.398 1.11.94l.149.894c.07.424.384.764.78.93.398.164.855.142 1.205-.108l.737-.527a1.125 1.125 0 011.45.12l.773.774c.39.389.44 1.002.12 1.45l-.527.737c-.25.35-.272.806-.107 1.204.165.397.505.71.93.78l.893.15c.543.09.94.56.94 1.109v1.094c0 .55-.397 1.02-.94 1.11l-.893.149c-.425.07-.765.383-.93.78-.165.398-.143.854.107 1.204l.527.738c.32.447.269 1.06-.12 1.45l-.774.773a1.125 1.125 0 01-1.449.12l-.738-.527c-.35-.25-.806-.272-1.203-.107-.397.165-.71.505-.781.929l-.149.894c-.09.542-.56.94-1.11.94h-1.094c-.55 0-1.019-.398-1.11-.94l-.148-.894c-.071-.424-.384-.764-.781-.93-.398-.164-.854-.142-1.204.108l-.738.527c-.447.32-1.06.269-1.45-.12l-.773-.774a1.125 1.125 0 01-.12-1.45l.527-.737c.25-.35.273-.806.108-1.204-.165-.397-.505-.71-.93-.78l-.894-.15c-.542-.09-.94-.56-.94-1.109v-1.094c0 .55.398-1.02.94-1.11l.894-.149c.424-.07.765-.383.93-.78.165-.398.143-.854-.107-1.204l-.527-.738a1.125 1.125 0 01.12-1.45l.773-.773a1.125 1.125 0 011.45-.12l.737.527c.35.25.807.272 1.204.107.397-.165.71-.505.78-.929l.15-.894z", "M15 12a3 3 0 11-6 0 3 3 0 016 0z",),
+    'stop-sign': ("M7.86 2.0L16.14 2.0L22.0 7.86L22.0 16.14L16.14 22.0L7.86 22.0L2.0 16.14L2.0 7.86L7.86 2.0Z", "M9.5 9.5l5 5m0-5l-5 5",),
+    'search': ("M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z",),
+    'save': ("M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0111.186 0z",),
+    'x': ("M6 18L18 6M6 6l12 12",),
+    'check': ("M4.5 12.75l6 6 9-13.5",),
+    'alert': ("M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z",),
+    'info': ("M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z",),
+    'clock': ("M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z",),
+    'folder': ("M2.25 12.75V12A2.25 2.25 0 014.5 9.75h15A2.25 2.25 0 0121.75 12v.75m-8.69-6.44l-2.12-2.12a1.5 1.5 0 00-1.061-.44H4.5A2.25 2.25 0 002.25 6v12a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9a2.25 2.25 0 00-2.25-2.25h-5.379a1.5 1.5 0 01-1.06-.44z",),
+    'server': ("M4.0 3.0h16.0a2.0 2.0 0 0 1 2.0 2.0v4.0a2.0 2.0 0 0 1 -2.0 2.0h-16.0a2.0 2.0 0 0 1 -2.0 -2.0v-4.0a2.0 2.0 0 0 1 2.0 -2.0z", "M4.0 13.0h16.0a2.0 2.0 0 0 1 2.0 2.0v4.0a2.0 2.0 0 0 1 -2.0 2.0h-16.0a2.0 2.0 0 0 1 -2.0 -2.0v-4.0a2.0 2.0 0 0 1 2.0 -2.0z", "M6 7L6.01 7", "M6 17L6.01 17",),
+    'terminal': ("M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0021 18V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v12a2.25 2.25 0 002.25 2.25z",),
+    'film': ("M3.375 19.5h17.25m-17.25 0a1.125 1.125 0 01-1.125-1.125M3.375 19.5h1.5C5.496 19.5 6 18.996 6 18.375m-3.75 0V5.625m0 12.75v-1.5c0-.621.504-1.125 1.125-1.125m18.375 2.625V5.625m0 12.75c0 .621-.504 1.125-1.125 1.125m1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125m0 3.75h-1.5A1.125 1.125 0 0118 18.375M20.625 4.5H3.375m17.25 0c.621 0 1.125.504 1.125 1.125M20.625 4.5h-1.5C18.504 4.5 18 5.004 18 5.625m3.75 0v1.5c0 .621-.504 1.125-1.125 1.125M3.375 4.5c-.621 0-1.125.504-1.125 1.125M3.375 4.5h1.5C5.496 4.5 6 5.004 6 5.625m-3.75 0v1.5c0 .621.504 1.125 1.125 1.125m0 0h1.5m-1.5 0c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125m1.5-3.75C5.496 8.25 6 7.746 6 7.125v-1.5M4.875 8.25C5.496 8.25 6 8.754 6 9.375v1.5m0-5.25v5.25m0-5.25C6 5.004 6.504 4.5 7.125 4.5h9.75c.621 0 1.125.504 1.125 1.125m1.125 2.625h1.5m-1.5 0A1.125 1.125 0 0118 7.125v-1.5m1.125 2.625c-.621 0-1.125.504-1.125 1.125v1.5m2.625-2.625c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125M18 5.625v5.25M7.125 12h9.75m-9.75 0A1.125 1.125 0 016 10.875M7.125 12C6.504 12 6 12.504 6 13.125m0-2.25C6 11.496 5.496 12 4.875 12M18 10.875c0 .621-.504 1.125-1.125 1.125M18 10.875c0 .621.504 1.125 1.125 1.125m-2.25 0c.621 0 1.125.504 1.125 1.125m-12 5.25v-5.25m0 5.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125m-12 0v-1.5c0-.621-.504-1.125-1.125-1.125M18 18.375v-5.25m0 5.25v-1.5c0-.621.504-1.125 1.125-1.125M18 13.125v1.5c0 .621.504 1.125 1.125 1.125M18 13.125c0-.621.504-1.125 1.125-1.125M6 13.125v1.5c0 .621-.504 1.125-1.125 1.125M6 13.125C6 12.504 5.496 12 4.875 12m-1.5 0h1.5m-1.5 0c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125M19.125 12h1.5m0 0c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125m-17.25 0h1.5m14.25 0h1.5",),
+    'refresh': ("M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99",),
+    'arrow-up-circle': ("M15 11.25l-3-3m0 0l-3 3m3-3v7.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z",),
+    'copy': ("M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75",),
+    'trash': ("M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0",),
+    'moon': ("M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z",),
+    'desktop': ("M9 17.25v1.007a3 3 0 01-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0115 18.257V17.25m6-12V15a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 15V5.25m18 0A2.25 2.25 0 0018.75 3H5.25A2.25 2.25 0 003 5.25m18 0V12a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 12V5.25",),
+    'chevron-down': ("M19.5 8.25l-7.5 7.5-7.5-7.5",),
+    'cpu': ("M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25zm.75-12h9v9h-9v-9z",),
+    'gpu': ("M3 5.25v14.25M3 7.5h16.5a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H3m4.5 0v2.25h9V16.5m-6-2.25a2.25 2.25 0 100-4.5 2.25 2.25 0 000 4.5zm5.25-3.75v3m2.25-3v3",),
+    'disk-hold': ("M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0", "M4 6v6a8 3 0 0 0 16 0v-6", "M4 12v6a8 3 0 0 0 16 0v-6",),
+    'relay': ("M21 17l-18 0", "M6 10l-3 -3l3 -3", "M3 7l18 0", "M18 20l3 -3l-3 -3",),
+    'shield': ("M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z",),
+    'download': ("M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3",),
+    'wrench': ("M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z",),
+}
+
+
+_SVG_NUM = re.compile(r"[+-]?(?:\d+\.\d+|\d+\.|\.\d+|\d+)(?:[eE][+-]?\d+)?")
+
+
+def _svg_arc(x1, y1, rx, ry, phi, large, sweep, x2, y2, n=18):
+    """Oblouk SVG (koncové body) → body lomené čáry."""
+    if rx == 0 or ry == 0 or (x1 == x2 and y1 == y2):
+        return [(x2, y2)]
+    ph = math.radians(phi)
+    c, s = math.cos(ph), math.sin(ph)
+    dx, dy = (x1 - x2) / 2.0, (y1 - y2) / 2.0
+    xp, yp = c * dx + s * dy, -s * dx + c * dy
+    rx, ry = abs(rx), abs(ry)
+    lam = xp * xp / (rx * rx) + yp * yp / (ry * ry)
+    if lam > 1:
+        rx, ry = rx * math.sqrt(lam), ry * math.sqrt(lam)
+    num = rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp
+    den = rx * rx * yp * yp + ry * ry * xp * xp
+    k = math.sqrt(max(0.0, num / den)) if den else 0.0
+    if bool(large) == bool(sweep):
+        k = -k
+    cxp, cyp = k * rx * yp / ry, -k * ry * xp / rx
+    cx, cy = c * cxp - s * cyp + (x1 + x2) / 2.0, s * cxp + c * cyp + (y1 + y2) / 2.0
+    a1 = math.atan2((yp - cyp) / ry, (xp - cxp) / rx)
+    d = math.atan2((-yp - cyp) / ry, (-xp - cxp) / rx) - a1
+    if sweep and d < 0:
+        d += 2 * math.pi
+    elif not sweep and d > 0:
+        d -= 2 * math.pi
+    out = []
+    for i in range(1, n + 1):
+        a = a1 + d * i / n
+        ex, ey = rx * math.cos(a), ry * math.sin(a)
+        out.append((c * ex - s * ey + cx, s * ex + c * ey + cy))
+    return out
+
+
+def _svg_split_arc_flags(d: str) -> str:
+    """Příznaky oblouku bývají bez mezer („0 011.5 0“) – oddělit je, ať se dají číst jako čísla."""
+    res, pos = [], 0
+    for m in re.finditer(r"[Aa]([^A-Za-z]*)", d):
+        res.append(d[pos:m.start()])
+        body, vals, j = m.group(1), [], 0
+        while j < len(body):
+            if body[j] in " ,\t\n":
+                j += 1
+                continue
+            if len(vals) % 7 in (3, 4):
+                vals.append(body[j])
+                j += 1
+                continue
+            k = _SVG_NUM.match(body, j)
+            if not k:
+                break
+            vals.append(k.group(0))
+            j = k.end()
+        res.append(m.group(0)[0] + " ".join(vals) + " ")
+        pos = m.end()
+    res.append(d[pos:])
+    return "".join(res)
+
+
+def _svg_path_lines(d: str):
+    """Cesta SVG → seznam (body, uzavřená). Stačí příkazy, které mají ikony webu."""
+    toks = re.findall(r"[MmLlHhVvCcSsAaZz]|" + _SVG_NUM.pattern, _svg_split_arc_flags(d))
+    i, cmd, x, y, sx, sy, px, py = 0, "", 0.0, 0.0, 0.0, 0.0, None, None
+    out, cur = [], []
+
+    def num():
+        nonlocal i
+        v = float(toks[i])
+        i += 1
+        return v
+
+    def pt(rel):
+        a, b = num(), num()
+        return (x + a, y + b) if rel else (a, b)
+    while i < len(toks):
+        if toks[i].isalpha():
+            cmd = toks[i]
+            i += 1
+            if cmd in "Zz":
+                if cur:
+                    out.append((cur, True))
+                x, y, cur, px, py = sx, sy, [], None, None
+                continue
+        rel, c = cmd.islower(), cmd.upper()
+        if c == "M":
+            x, y = pt(rel)
+            if cur:
+                out.append((cur, False))
+            cur, sx, sy, px, py = [(x, y)], x, y, None, None
+            cmd = "l" if rel else "L"
+            continue
+        if not cur:
+            cur = [(x, y)]
+        if c == "L":
+            x, y = pt(rel)
+            cur.append((x, y))
+        elif c == "H":
+            x = num() + (x if rel else 0.0)
+            cur.append((x, y))
+        elif c == "V":
+            y = num() + (y if rel else 0.0)
+            cur.append((x, y))
+        elif c in "CS":
+            if c == "C":
+                x1, y1 = pt(rel)
+            else:
+                x1, y1 = (2 * x - px, 2 * y - py) if px is not None else (x, y)
+            x2, y2 = pt(rel)
+            ex, ey = pt(rel)
+            for k in range(1, 13):
+                t = k / 12.0
+                u = 1 - t
+                cur.append((u ** 3 * x + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t ** 3 * ex,
+                            u ** 3 * y + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t ** 3 * ey))
+            x, y, px, py = ex, ey, x2, y2
+            continue
+        elif c == "A":
+            rx, ry, rot, la, sw = num(), num(), num(), num(), num()
+            ex, ey = pt(rel)
+            cur.extend(_svg_arc(x, y, rx, ry, rot, la, sw, ex, ey))
+            x, y = ex, ey
+        else:
+            break
+        px = py = None
+    if cur:
+        out.append((cur, False))
+    return out
+
+
+def ui_mix(a: str, b: str, k: float) -> str:
+    """Barva a smíchaná s b (k = podíl a)."""
+    pa, pb = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(round(x * k + y * (1 - k))) for x, y in zip(pa, pb))
+
+
+class UiKit:
+    """Zvětšení, písma a obrázky jednoho okna. Velikosti se zadávají v bodech při 100 % a násobí se zvětšením Windows,
+    i písmo – při 125–200 % se proto nic neořízne. Zaoblené a vyhlazené tvary Tk neumí, kreslí je Pillow (worker si ho
+    instaluje sám); bez něj zůstanou tvary hranaté a ikony prázdné, ovládání funguje stejně."""
+
+    def __init__(self, root, scale: float = 0.0, family: str = "Segoe UI", mono: str = "Consolas"):
+        self.root = root
+        if not scale:
+            try:
+                scale = float(root.winfo_fpixels("1i")) / 96.0
+            except Exception:
+                scale = 1.0
+        self.s = max(1.0, min(4.0, scale))
+        self.family, self.mono_f = family, mono
+        self._fonts, self._img = {}, {}
+        self._tip, self._tip_job, self._tip_w = None, None, None
+
+    def px(self, n) -> int:
+        return int(round(n * self.s))
+
+    def font(self, size: float = 12, weight: str = "normal", mono: bool = False):
+        key = (size, weight, mono)
+        f = self._fonts.get(key)
+        if f is None:
+            # záporná velikost = výška v bodech obrazovky, ne typografické body (zvětšení už je započítané)
+            f = self._fonts[key] = tkfont.Font(root=self.root, family=self.mono_f if mono else self.family,
+                                               size=-max(8, int(round(size * self.s))), weight=weight)
+        return f
+
+    @staticmethod
+    def fit(text: str, font, width: int) -> str:
+        """Zkrátí text, aby se vešel do šířky (s „…“)."""
+        text = str(text or "")
+        if width <= 0:
+            return ""
+        if font.measure(text) <= width:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(text[:mid].rstrip() + "…") <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo].rstrip() + "…"
+
+    # ---- obrázky (Tk obrázek zmizí, když na něj nikdo neodkazuje; mezipaměť žije s oknem, různých tvarů jsou stovky)
+    def _keep(self, key, make):
+        im = self._img.get(key)
+        if im is None:
+            im = self._img[key] = make()
+        return im
+
+    def icon(self, name: str, color: str, size: int = 16, stroke: float = 2.0):
+        """Ikona z WIN_ICONS v barvě color; bez Pillow None."""
+        paths = WIN_ICONS.get(name)
+        if not _HAS_PIL_TK or not paths:
+            return None
+        px = self.px(size)
+
+        def make():
+            q = 6
+            n = px * q
+            im = Image.new("L", (n, n), 0)
+            dr = ImageDraw.Draw(im)
+            k = n / 24.0
+            w = max(1.0, stroke * k)
+            r = w / 2.0
+            for d in paths:
+                for pts, closed in _svg_path_lines(d):
+                    pp = [(a * k, b * k) for a, b in pts]
+                    if closed:
+                        pp.append(pp[0])
+                    if len(pp) > 1:
+                        dr.line(pp, fill=255, width=int(round(w)), joint="curve")
+                    for a, b in pp:                       # zaoblené konce a spoje
+                        dr.ellipse((a - r, b - r, a + r, b + r), fill=255)
+            out = Image.new("RGBA", (px, px), color)
+            out.putalpha(im.resize((px, px), Image.LANCZOS))
+            return ImageTk.PhotoImage(out, master=self.root)
+        return self._keep(("i", name, color, px, stroke), make)
+
+    def box(self, w: int, h: int, r: int, fill, line=None, bg=None):
+        """Zaoblený obdélník w × h (skutečné body) na barvě bg. fill None = jen rámeček. Bez Pillow None."""
+        bg = bg or TH.bg
+        if not _HAS_PIL_TK or w <= 0 or h <= 0:
+            return None
+
+        def make():
+            q = 4
+            im = Image.new("RGB", (w * q, h * q), bg)
+            ImageDraw.Draw(im).rounded_rectangle((0, 0, w * q - 1, h * q - 1), radius=min(r * q, h * q // 2, w * q // 2),
+                                                 fill=fill or bg, outline=line, width=q if line else 0)
+            return ImageTk.PhotoImage(im.resize((w, h), Image.LANCZOS), master=self.root)
+        return self._keep(("b", w, h, r, fill, line, bg), make)
+
+    def corners(self, r: int, fill, line, bg):
+        """Čtyři rohy r × r (levý horní, pravý horní, pravý dolní, levý dolní) pro velké plochy."""
+        if not _HAS_PIL_TK:
+            return None
+
+        def make():
+            q, n = 4, 2 * r + 2
+            im = Image.new("RGB", (n * q, n * q), bg)
+            ImageDraw.Draw(im).rounded_rectangle((0, 0, n * q - 1, n * q - 1), radius=r * q, fill=fill, outline=line,
+                                                 width=q if line else 0)
+            im = im.resize((n, n), Image.LANCZOS)
+            return [ImageTk.PhotoImage(im.crop(b), master=self.root) for b in
+                    ((0, 0, r, r), (n - r, 0, n, r), (n - r, n - r, n, n), (0, n - r, r, n))]
+        return self._keep(("c", r, fill, line, bg), make)
+
+    def draw_box(self, cv, x0, y0, x1, y1, r, fill, line=None, bg=None, tags=(), bg_r=None):
+        """Zaoblená plocha na plátně z obdélníků a čtyř rohů – libovolná velikost bez velkých obrázků. bg_r = co je za
+        pravými rohy, když je to jiná barva než vlevo (pruh postupu přes delší pruh)."""
+        bg = bg or TH.bg
+        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        r = max(0, min(int(r), (x1 - x0) // 2, (y1 - y0) // 2))
+        ln = line or fill
+        c = self.corners(r, fill, line, bg) if r > 1 else None
+        if not c:
+            cv.create_rectangle(x0, y0, x1 - 1, y1 - 1, fill=fill, outline=ln, tags=tags)
+            return
+        if bg_r and bg_r != bg:
+            cr = self.corners(r, fill, line, bg_r)
+            c = [c[0], cr[1], cr[2], c[3]]
+        cv.create_rectangle(x0, y0 + r, x1 - 1, y1 - 1 - r, fill=fill, outline=ln, tags=tags)
+        cv.create_rectangle(x0 + r, y0, x1 - 1 - r, y1 - 1, fill=fill, outline=ln, tags=tags)
+        cv.create_rectangle(x0 + 1, y0 + r, x1 - 2, y1 - 1 - r, fill=fill, outline=fill, tags=tags)
+        cv.create_rectangle(x0 + r, y0 + 1, x1 - 1 - r, y1 - 2, fill=fill, outline=fill, tags=tags)
+        for im, x, y, an in zip(c, (x0, x1, x1, x0), (y0, y0, y1, y1), ("nw", "ne", "se", "sw")):
+            cv.create_image(x, y, image=im, anchor=an, tags=tags)
+
+    def accent_box(self, cv, x0, y0, x1, y1, r, fill, line, edge, bg=None, tags=()):
+        """Karta s barevným levým okrajem (stav převodu, pruh se stavem) – jako border-left ve webu."""
+        bg = bg or TH.bg
+        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+        self.draw_box(cv, x0, y0, x1, y1, r, fill, line, bg, tags)
+        h, e = y1 - y0, self.px(4)
+        w = int(r) + e + 2
+        if not _HAS_PIL_TK:
+            cv.create_rectangle(x0, y0, x0 + e, y1 - 1, fill=edge, outline=edge, tags=tags)
+            return
+
+        def make():
+            q = 4
+            im = Image.new("RGB", (w * 3 * q, h * q), bg)
+            dr = ImageDraw.Draw(im)
+            dr.rounded_rectangle((0, 0, w * 3 * q - 1, h * q - 1), radius=r * q, fill=edge)
+            dr.rounded_rectangle((e * q, 0, w * 3 * q - 1, h * q - 1), radius=max(1, r - e // 2) * q, fill=line or fill)
+            dr.rounded_rectangle((e * q, q, w * 3 * q - 1, h * q - 1 - q), radius=max(1, r - e // 2 - 1) * q, fill=fill)
+            return ImageTk.PhotoImage(im.resize((w * 3, h), Image.LANCZOS).crop((0, 0, w, h)), master=self.root)
+        cv.create_image(x0, y0, image=self._keep(("a", w, h, r, fill, line, edge, bg), make), anchor="nw", tags=tags)
+
+    def chip(self, cv, x, y, text, kind="slate", icon=None, h=20, mono=False, bg=None, tags=()):
+        """Štítek na plátně; y = střed. Vrátí jeho pravý okraj."""
+        bg = bg or TH.card
+        fill, line, fg = TH.chip[kind]
+        tag = kind == "tag"
+        f = self.font(10 if tag else 11, "normal" if tag else "bold", mono or tag)
+        pad, gap, hh = self.px(6 if tag else 7), self.px(4), self.px(h)
+        ic = self.icon(icon, fg, 12) if icon else None
+        iw = (self.px(12) + gap) if ic else 0
+        w = pad * 2 + iw + f.measure(text)
+        y0 = int(y - hh / 2)
+        im = self.box(w, hh, self.px(4 if tag else 6), fill, line, bg)
+        if im:
+            cv.create_image(x, y0, image=im, anchor="nw", tags=tags)
+        else:
+            cv.create_rectangle(x, y0, x + w - 1, y0 + hh - 1, fill=fill, outline=line, tags=tags)
+        if ic:
+            cv.create_image(x + pad, y, image=ic, anchor="w", tags=tags)
+        cv.create_text(x + pad + iw, y, text=text, fill=fg, font=f, anchor="w", tags=tags)
+        return x + w
+
+    def pill(self, cv, x, y, text, kind, bg=None, tags=()):
+        """Stav spojení v hlavičce: oválný štítek s tečkou. Vrátí pravý okraj."""
+        bg = bg or TH.head
+        fill, line, fg = TH.chip[kind]
+        f, hh, d = self.font(12, "bold"), self.px(26), self.px(8)
+        w = self.px(12) * 2 + self.px(15) + f.measure(text)
+        im = self.box(w, hh, hh, fill, line, bg)
+        if im:
+            cv.create_image(x, y - hh // 2, image=im, anchor="nw", tags=tags)
+        else:
+            cv.create_rectangle(x, y - hh // 2, x + w - 1, y - hh // 2 + hh - 1, fill=fill, outline=line, tags=tags)
+        di = self.box(d, d, d, fg, None, fill)
+        if di:
+            cv.create_image(x + self.px(12), y, image=di, anchor="w", tags=tags)
+        else:
+            cv.create_rectangle(x + self.px(12), y - d // 2, x + self.px(12) + d, y + d // 2, fill=fg, outline=fg, tags=tags)
+        cv.create_text(x + self.px(27), y, text=text, fill=fg, font=f, anchor="w", tags=tags)
+        return x + w
+
+    def bar(self, cv, x0, y0, x1, h, frac, color, track, bg=None, tags=(), frac2=None, color2=None):
+        """Pruh postupu se zaoblenými konci; frac2 = delší pruh pod ním (celý počítač u vytížení)."""
+        bg = bg or TH.card
+        self.draw_box(cv, x0, y0, x1, y0 + h, h // 2, track, None, bg, tags)
+        full, under, end = x1 - x0, track, 0
+        for fr, col in ((frac2, color2), (frac, color)):
+            if not fr or fr <= 0:
+                continue
+            w = min(full, max(h, int(full * min(1.0, fr))))
+            self.draw_box(cv, x0, y0, x0 + w, y0 + h, h // 2, col, None, bg, tags,
+                          bg_r=bg if w >= full else (under if w < end else track))
+            under, end = col, w
+
+    # ---- bublina s nápovědou
+    def tip_show(self, w, text: str, delay: int = 450):
+        self.tip_hide()
+        if not text:
+            return
+
+        def _open():
+            self._tip_job = None
+            try:
+                if not w.winfo_exists():
+                    return
+                t = tk.Toplevel(w)
+                t.overrideredirect(True)
+                t.attributes("-topmost", True)
+                fr = tk.Frame(t, bg=TH.tip_bg, highlightbackground=TH.tip_line, highlightthickness=1)
+                fr.pack()
+                tk.Label(fr, text=text, bg=TH.tip_bg, fg=TH.text2, font=self.font(11), justify="left",
+                         wraplength=self.px(340)).pack(padx=self.px(10), pady=self.px(6))
+                t.update_idletasks()
+                x = w.winfo_rootx() + w.winfo_width() // 2 - t.winfo_reqwidth() // 2
+                y = w.winfo_rooty() + w.winfo_height() + self.px(6)
+                if y + t.winfo_reqheight() > w.winfo_screenheight() - 4 and w.winfo_rooty() > t.winfo_reqheight():
+                    y = w.winfo_rooty() - t.winfo_reqheight() - self.px(6)
+                t.geometry(f"+{x}+{y}")
+                self._tip = t
+            except tk.TclError:
+                pass
+        self._tip_w = w
+        self._tip_job = w.after(delay, _open)
+
+    def tip_hide(self):
+        j, self._tip_job = self._tip_job, None
+        t, self._tip = self._tip, None
+        try:
+            if j:
+                self._tip_w.after_cancel(j)
+            if t is not None:
+                t.destroy()
+        except tk.TclError:
+            pass
+
+
+class _UiBase(tk.Canvas):
+    """Ovládací prvek kreslený na plátně: klepnutí, mezerník a Enter, rámeček při přechodu klávesou Tab, bublina."""
+
+    def __init__(self, parent, ui, bg=None, tip=""):
+        self.ui, self.bgc, self.tip = ui, bg or str(parent.cget("bg")), tip
+        self.enabled, self.hover, self.focus_on = True, False, False
+        super().__init__(parent, width=1, height=1, bg=self.bgc, bd=0, highlightthickness=0, takefocus=1)
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self.bind("<FocusIn>", lambda e: self._focus(True))
+        self.bind("<FocusOut>", lambda e: self._focus(False))
+        self.bind("<Destroy>", lambda e: self._gone())
+
+    def _hover(self, v):
+        self.hover = v
+        self.draw()
+        if self.tip and v:
+            self.ui.tip_show(self, self.tip)
+        elif not v:
+            self.ui.tip_hide()
+
+    def _focus(self, v):
+        self.focus_on = v
+        self.draw()
+
+    def _gone(self):
+        if self.ui._tip_w is self:
+            self.ui.tip_hide()
+
+    def draw(self):
+        raise NotImplementedError
+
+
+class _VarBound:
+    """Prvek navázaný na proměnnou Tk: změna odjinud (Manager, jiná část okna) ho překreslí."""
+
+    def _bind_var(self, var):
+        self.var = var
+        self._tr = var.trace_add("write", lambda *a: self.draw()) if var is not None else None
+
+    def _unbind_var(self):
+        if self.var is not None and self._tr:
+            try:
+                self.var.trace_remove("write", self._tr)
+            except tk.TclError:
+                pass
+            self._tr = None
+
+
+class UiButton(_UiBase):
+    """Tlačítko webu (.hb-btn). set(text=, icon=, kind=, enabled=, tip=) překreslí. size: m 32 / s 26 bodů."""
+
+    def __init__(self, parent, ui, text="", icon=None, kind="sec", size="m", command=None, tip="", enabled=True, caret=False, bg=None):
+        super().__init__(parent, ui, bg, tip)
+        self.text, self.icon, self.kind, self.size, self.command = text, icon, kind, size, command
+        self.enabled, self.caret = enabled, caret
+        self.bind("<ButtonRelease-1>", self._click)
+        self.bind("<space>", self._key)
+        self.bind("<Return>", self._key)
+        self.draw()
+
+    def _click(self, e):
+        if self.enabled and self.command and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
+            self.ui.tip_hide()
+            self.command()
+
+    def _key(self, _e):
+        if self.enabled and self.command:
+            self.command()
+        return "break"
+
+    def set(self, **kw):
+        ch = False
+        for k, v in kw.items():
+            if getattr(self, k) != v:
+                setattr(self, k, v)
+                ch = ch or k not in ("command", "tip")
+        if ch:
+            self.draw()
+
+    def draw(self):
+        ui, small = self.ui, self.size == "s"
+        fill, line, fg, hfill, hline, hfg = TH.btn[self.kind]
+        if self.hover and self.enabled:
+            fill, line, fg = hfill, hline, hfg
+        if not self.enabled:
+            fill = ui_mix(fill, self.bgc, 0.45) if fill else None
+            line = ui_mix(line, self.bgc, 0.45) if line else None
+            fg = ui_mix(fg, self.bgc, 0.45)
+        if self.focus_on and self.enabled:
+            line = TH.accent
+        h, f, isz, gap = ui.px(26 if small else 32), ui.font(11 if small else 12, "bold"), ui.px(14 if small else 16), ui.px(6)
+        ic = ui.icon(self.icon, fg, 14 if small else 16) if self.icon else None
+        only = bool(self.icon) and not self.text
+        pad = ui.px(9 if small else 12)
+        tw, cw = f.measure(self.text) if self.text else 0, ui.px(12) if self.caret else 0
+        w = h if only else pad * 2 + tw + ((isz + gap) if self.icon else 0) + ((cw + gap) if cw else 0)
+        self.config(width=w, height=h, cursor="hand2" if self.enabled else "arrow")
+        self.delete("all")
+        im = ui.box(w, h, ui.px(6 if small else 8), fill, line, self.bgc)
+        if im:
+            self.create_image(0, 0, image=im, anchor="nw")
+        elif fill or line:
+            self.create_rectangle(0, 0, w - 1, h - 1, fill=fill or self.bgc, outline=line or fill)
+        x = (w - isz) // 2 if only else pad
+        if self.icon:
+            self.create_image(x, h // 2, image=ic, anchor="w")
+            x += isz + gap
+        if self.text:
+            self.create_text(x, h // 2, text=self.text, fill=fg, font=f, anchor="w")
+            x += tw + gap
+        if cw:
+            self.create_image(x, h // 2, image=ui.icon("chevron-down", fg, 12, 2.5), anchor="w")
+
+
+class UiSwitch(_UiBase, _VarBound):
+    """Přepínač webu (.hb-sw) navázaný na proměnnou (BooleanVar); command(hodnota) po přepnutí uživatelem."""
+
+    def __init__(self, parent, ui, var, command=None, intake=False, size=1.0, bg=None, tip="", enabled=True):
+        super().__init__(parent, ui, bg, tip)
+        self.command, self.intake, self.k, self.enabled = command, intake, size, enabled
+        self._bind_var(var)
+        self.bind("<ButtonRelease-1>", self._toggle)
+        self.bind("<space>", self._toggle)
+        self.bind("<Return>", self._toggle)
+        self.draw()
+
+    def _gone(self):
+        self._unbind_var()
+        super()._gone()
+
+    def _toggle(self, _e=None):
+        if self.enabled:
+            v = not bool(self.var.get())
+            self.var.set(v)
+            if self.command:
+                self.command(v)
+        return "break"
+
+    def draw(self):
+        ui, on = self.ui, bool(self.var.get())
+        w, h = ui.px(36 * self.k), ui.px(20 * self.k)
+        tr, kn = (TH.sw_intake if self.intake else TH.sw_on) if on else TH.sw_off, TH.knob
+        if not self.enabled:
+            tr, kn = ui_mix(tr, self.bgc, 0.45), ui_mix(kn, self.bgc, 0.45)
+        m = ui.px(3 * self.k)
+        d = h - 2 * m
+        x = w - m - d if on else m
+        self.config(width=w, height=h, cursor="hand2" if self.enabled else "arrow")
+        self.delete("all")
+        im, kb = ui.box(w, h, h, tr, TH.accent if self.focus_on else None, self.bgc), ui.box(d, d, d, kn, None, tr)
+        if im and kb:
+            self.create_image(0, 0, image=im, anchor="nw")
+            self.create_image(x, m, image=kb, anchor="nw")
+        else:
+            self.create_rectangle(0, 0, w - 1, h - 1, fill=tr, outline=tr)
+            self.create_rectangle(x, m, x + d, m + d, fill=kn, outline=kn)
+
+
+class UiSegment(_UiBase, _VarBound):
+    """Přepínač z několika možností (.hb-seg) navázaný na proměnnou. options = [(hodnota, text)]."""
+
+    def __init__(self, parent, ui, options, var, command=None, bg=None):
+        super().__init__(parent, ui, bg)
+        self.options, self.command, self.hot, self._x = [tuple(o) for o in options], command, None, []
+        self._bind_var(var)
+        self.bind("<Motion>", lambda e: self._set_hot(self._at(e.x) if self.enabled else None))
+        self.bind("<ButtonRelease-1>", self._click)
+        self.bind("<Left>", lambda e: self._step(-1))
+        self.bind("<Right>", lambda e: self._step(1))
+        self.draw()
+
+    def _gone(self):
+        self._unbind_var()
+        super()._gone()
+
+    def _hover(self, v):
+        if not v:
+            self.hot = None
+        super()._hover(v)
+
+    def _at(self, x):
+        return next((i for i, (a, b) in enumerate(self._x) if a <= x < b), None)
+
+    def _set_hot(self, i):
+        if i != self.hot:
+            self.hot = i
+            self.draw()
+
+    def _pick(self, i):
+        v = self.options[i][0]
+        if v != self.var.get():
+            self.var.set(v)
+            if self.command:
+                self.command(v)
+
+    def _click(self, e):
+        i = self._at(e.x)
+        if self.enabled and i is not None:
+            self._pick(i)
+
+    def _step(self, d):
+        vals = [o[0] for o in self.options]
+        i = vals.index(self.var.get()) if self.var.get() in vals else 0
+        if self.enabled:
+            self._pick(max(0, min(len(vals) - 1, i + d)))
+        return "break"
+
+    def draw(self):
+        ui, cur = self.ui, self.var.get()
+        h, m, pad, f = ui.px(32), ui.px(3), ui.px(12), ui.font(12, "bold")
+        xs, x = [], m
+        for o in self.options:
+            w = pad * 2 + f.measure(o[1])
+            xs.append((x, x + w))
+            x += w + ui.px(2)
+        full = x - ui.px(2) + m
+        self._x = xs
+        self.config(width=full, height=h, cursor="hand2" if self.enabled else "arrow")
+        self.delete("all")
+        ui.draw_box(self, 0, 0, full, h, ui.px(8), TH.bg, TH.accent if self.focus_on else TH.seg_line, self.bgc)
+        for i, (o, (a, b)) in enumerate(zip(self.options, xs)):
+            on = o[0] == cur
+            fill = TH.accent_fill if on else (TH.seg_hot if i == self.hot else None)
+            fg = TH.on_fill if on else (TH.text if i == self.hot else TH.seg_off)
+            if fill:
+                ui.draw_box(self, a, m, b, h - m, ui.px(6), fill, None, TH.bg)
+            self.create_text(a + pad, h // 2, text=o[1], fill=fg, font=f, anchor="w")
+
+
+class UiEntry(tk.Canvas):
+    """Textové pole se zaobleným rámečkem (.hb-field)."""
+
+    def __init__(self, parent, ui, var, bg=None, on_return=None):
+        self.ui, self.bgc, self.h, self.var = ui, bg or str(parent.cget("bg")), ui.px(32), var
+        super().__init__(parent, height=self.h, width=ui.px(120), bg=self.bgc, bd=0, highlightthickness=0)
+        self.ent = tk.Entry(self, textvariable=var, bd=0, relief="flat", highlightthickness=0, bg=TH.field, fg=TH.strong,
+                            insertbackground=TH.strong, selectbackground=TH.select, selectforeground=TH.on_fill, font=ui.font(12))
+        self.win = self.create_window(ui.px(10), self.h // 2, window=self.ent, anchor="w")
+        self.line = TH.field_line
+        self.bind("<Configure>", self._draw)
+        self.bind("<Button-1>", lambda e: self.ent.focus_set())
+        self.ent.bind("<FocusIn>", lambda e: self._frame(TH.accent))
+        self.ent.bind("<FocusOut>", lambda e: self._frame(TH.field_line))
+        if on_return:
+            self.ent.bind("<Return>", lambda e: on_return())
+
+    def _frame(self, c):
+        self.line = c
+        self._draw()
+
+    def _draw(self, _e=None):
+        w = max(1, self.winfo_width())
+        self.delete("bx")
+        self.ui.draw_box(self, 0, 0, w, self.h, self.ui.px(8), TH.field, self.line, self.bgc, tags=("bx",))
+        self.tag_lower("bx")
+        self.itemconfig(self.win, width=max(1, w - 2 * self.ui.px(10)))
+
+
+class UiCard(tk.Canvas):
+    """Karta webu (.hb-card): rámeček se zaoblenými rohy a vnitřní rám body."""
+
+    def __init__(self, parent, ui, pad=16, fill=None, line=None, expand=False):
+        self.ui, self.fill, self.line, self.expand = ui, fill or TH.card, line or TH.line, expand
+        self.bgc, self.pad = str(parent.cget("bg")), ui.px(pad)
+        super().__init__(parent, bg=self.bgc, bd=0, highlightthickness=0, height=ui.px(40), width=ui.px(100))
+        self.body = tk.Frame(self, bg=self.fill)
+        self.win = self.create_window(self.pad, self.pad, window=self.body, anchor="nw")
+        self.bind("<Configure>", self._draw)
+        self.body.bind("<Configure>", self._fit)
+
+    def _fit(self, _e=None):
+        h = self.body.winfo_reqheight() + 2 * self.pad
+        if not self.expand and int(float(self.cget("height"))) != h:
+            self.config(height=h)
+
+    def _draw(self, _e=None):
+        w, h = self.winfo_width(), self.winfo_height()
+        self.delete("bx")
+        self.ui.draw_box(self, 0, 0, w, h, self.ui.px(12), self.fill, self.line, self.bgc, tags=("bx",))
+        self.tag_lower("bx")
+        kw = {"width": max(1, w - 2 * self.pad)}
+        if self.expand:
+            kw["height"] = max(1, h - 2 * self.pad)
+        self.itemconfig(self.win, **kw)
+
+
+class UiScroll(tk.Frame):
+    """Posuvná oblast s tenkým posuvníkem jako na webu. Obsah patří do self.body (rám), nebo se kreslí na self.cv.
+    Kolečko myši obsluhuje okno (WorkerWindow._wheel) podle toho, nad čím je ukazatel."""
+
+    def __init__(self, parent, ui, canvas_only=False):
+        bg = str(parent.cget("bg"))
+        super().__init__(parent, bg=bg)
+        self.ui = ui
+        self.cv = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0, yscrollincrement=1)
+        self.cv.pack(side="left", fill="both", expand=True)
+        self.th = tk.Canvas(self, width=ui.px(8), bg=bg, bd=0, highlightthickness=0)
+        self._shown, self._f, self._drag, self.body = False, (0.0, 1.0), None, None
+        self.cv.configure(yscrollcommand=self._set)
+        self.th.bind("<Configure>", lambda e: self._thumb())
+        self.th.bind("<Button-1>", self._down)
+        self.th.bind("<B1-Motion>", self._move)
+        if not canvas_only:
+            self.body = tk.Frame(self.cv, bg=bg)
+            win = self.cv.create_window(0, 0, window=self.body, anchor="nw")
+            self.body.bind("<Configure>", lambda e: self.cv.configure(scrollregion=(0, 0, 1, self.body.winfo_reqheight())))
+            self.cv.bind("<Configure>", lambda e: self.cv.itemconfig(win, width=e.width))
+
+    def by(self, d):
+        if self._shown:
+            self.cv.yview_scroll(int(d * self.ui.s), "units")
+
+    def _set(self, a, b):
+        a, b = float(a), float(b)
+        self._f = (a, b)
+        need = b - a < 0.999
+        if need != self._shown:
+            self._shown = need
+            if need:
+                self.th.pack(side="right", fill="y", padx=(self.ui.px(4), 0))
+            else:
+                self.th.pack_forget()
+        self._thumb()
+
+    def _thumb(self):
+        if not self._shown:
+            return
+        self.th.delete("all")
+        h, w = self.th.winfo_height(), self.ui.px(6)
+        a, b = self._f
+        y0, y1 = int(a * h), max(int(b * h), int(a * h) + self.ui.px(24))
+        self.ui.draw_box(self.th, 1, y0, 1 + w, min(h, y1), w // 2, TH.thumb, None, str(self.th.cget("bg")))
+
+    def _down(self, e):
+        a, b = self._f
+        h = max(1, self.th.winfo_height())
+        if not a * h <= e.y <= b * h:
+            self.cv.yview_moveto(max(0.0, e.y / h - (b - a) / 2))
+        self._drag = (e.y, self._f[0])
+
+    def _move(self, e):
+        if self._drag:
+            self.cv.yview_moveto(max(0.0, self._drag[1] + (e.y - self._drag[0]) / max(1, self.th.winfo_height())))
+
+
+class UiWindow:
+    """Společné pro okno workeru (WorkerWindow) a okno prvního spuštění (FirstRunWindow): popisky, řádky nastavení, nabídky,
+    dotazy a kolečko myši. Potomek nastaví root (okno), ui (UiKit), _flash (místa pro „Uloženo“) a _dlg (otevřený dotaz)."""
+
+    def visible(self) -> bool:
+        try:
+            return bool(self.root.winfo_viewable())
+        except tk.TclError:
+            return False
+
+    def _label(self, parent, text="", size=12, weight="normal", fg=None, **kw):
+        return tk.Label(parent, text=text, bd=0, padx=0, pady=0, highlightthickness=0, bg=str(parent.cget("bg")),
+                        fg=fg or TH.text, font=self.ui.font(size, weight), **kw)
+
+    def _cv(self, parent, w, h, **kw):
+        return tk.Canvas(parent, width=self.ui.px(w), height=self.ui.px(h), bg=str(parent.cget("bg")), bd=0, highlightthickness=0, **kw)
+
+    def _menu(self, btn, items, current, pick):
+        """Rozbalovací nabídka pod tlačítkem: items = [(hodnota, text)]."""
+        m = tk.Menu(self.root, tearoff=0, bg=TH.menu_bg, fg=TH.menu_t, activebackground=TH.menu_on, activeforeground=TH.menu_on_t,
+                    font=self.ui.font(12), bd=0, relief="flat")
+        for v, t in items:
+            m.add_command(label=("✓  " if v == current else "     ") + t, command=lambda v=v: pick(v))
+        try:
+            m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height() + self.ui.px(2))
+        finally:
+            m.grab_release()
+
+    def _wheel(self, e):
+        d = {4: -60.0, 5: 60.0}.get(getattr(e, "num", 0), -getattr(e, "delta", 0) / 2.0)
+        try:
+            w = self.root.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):
+            return
+        while w is not None and not isinstance(w, UiScroll):
+            w = getattr(w, "master", None)
+        if w is not None and self._dlg is None:
+            w.by(d)
+
+    def _wrap(self, lbl, parent, take=0):
+        """Text se zalamuje podle šířky rámu parent (take = kolik bodů z ní zabírá něco jiného)."""
+        def _fit(_e=None):
+            try:
+                lbl.config(wraplength=max(self.ui.px(120), parent.winfo_width() - (take() if callable(take) else take)))
+            except tk.TclError:
+                pass
+        parent.bind("<Configure>", _fit, add="+")
+        return lbl
+
+    def _row(self, b, title, sub, make, first=False, key=""):
+        """Řádek nastavení: vlevo název a vysvětlení, vpravo prvek (make(rám) → prvek); key = kde se ukáže „Uloženo“."""
+        px = self.ui.px
+        if not first:
+            tk.Frame(b, bg=TH.row_line, height=1).pack(fill="x", pady=(px(10), 0))
+        r = tk.Frame(b, bg=TH.card)
+        r.pack(fill="x", pady=(px(10), 0))
+        w = make(r)
+        w.pack(side="right", anchor="center")
+        sv = tk.Canvas(r, width=1, height=px(20), bg=TH.card, bd=0, highlightthickness=0)
+        sv.pack(side="right", padx=px(8))
+        if key:
+            self._flash[key] = sv
+        l = tk.Frame(r, bg=TH.card)
+        l.pack(side="left", fill="x", expand=True, padx=(0, px(6)))
+        self._label(l, title, 12, "bold", TH.label).pack(anchor="w")
+        s = self._wrap(self._label(l, sub, 11, fg=TH.muted, justify="left"), l)
+        if sub:
+            s.pack(anchor="w")
+        return w, s
+
+    def dialog(self, title, text, buttons, icon="alert", tone="warn", check=None, focus=-1):
+        """Dotaz uprostřed ztmaveného okna. buttons = [(text, ikona, druh, funkce nebo None)] zprava; focus = které se
+        stiskne klávesou Enter (výchozí poslední = bezpečná volba), Esc a křížek dotaz jen zavřou. check = (text, proměnná)
+        je přepínač pod textem."""
+        ui, px = self.ui, self.ui.px
+        self.close_dialog()
+        back = self._grab()
+        ov = self._dlg = tk.Canvas(self.root, bg=TH.shade, bd=0, highlightthickness=0)
+        ov.place(relx=0, rely=0, relwidth=1, relheight=1)
+        ov.bind("<Button-1>", lambda e: "break")
+        if back is not None:
+            self._dlg_img = back
+            ov.create_image(0, 0, image=back, anchor="nw")
+        width = min(px(470), max(px(300), self.root.winfo_width() - px(40)))
+        k = UiCard(ov, ui, pad=20, line=TH.dialog_line)
+        k.place(relx=.5, rely=.5, anchor="center", width=width)
+        b = k.body
+        h = tk.Frame(b, bg=TH.card)
+        h.pack(fill="x")
+        UiButton(h, ui, icon="x", kind="mute", size="s", command=self.close_dialog).pack(side="right")
+        c = self._cv(h, 26, 24)
+        c.pack(side="left")
+        c.create_image(0, px(12), image=ui.icon(icon, {"warn": TH.warn, "err": TH.err}.get(tone, TH.accent), 20), anchor="w")
+        self._label(h, title, 15, "bold", wraplength=width - px(120), justify="left").pack(side="left", padx=(px(4), 0))
+        self._label(b, text, 12, fg=TH.text2, justify="left", wraplength=width - px(42)).pack(anchor="w", pady=(px(10), 0))
+        if check:
+            r = tk.Frame(b, bg=TH.card)
+            r.pack(anchor="w", pady=(px(12), 0))
+            UiSwitch(r, ui, check[1], size=.9).pack(side="left")
+            self._label(r, check[0], 12, fg=TH.text2).pack(side="left", padx=px(8))
+        r = tk.Frame(b, bg=TH.card)
+        r.pack(fill="x", pady=(px(16), 0))
+        made = []
+        for t, ic, kind, fn in buttons:
+            def _go(fn=fn):
+                self.close_dialog()
+                if fn:
+                    fn()
+            made.append(UiButton(r, ui, t, icon=ic, kind=kind, command=_go))
+            made[-1].pack(side="right", padx=(px(8), 0))
+        self.root.bind("<Escape>", lambda e: self.close_dialog())
+        made[focus].focus_set()
+        return ov
+
+    def close_dialog(self):
+        d, self._dlg = self._dlg, None
+        self._dlg_img = None
+        if d is not None:
+            self.root.unbind("<Escape>")
+            try:
+                d.destroy()
+            except tk.TclError:
+                pass
+
+    def _grab(self):
+        """Ztmavený obraz okna pod dotaz. Když ho nejde získat, nebo okno něco překrývá (rohy nemají barvu hlavičky),
+        zůstane jednobarevné tmavé pozadí."""
+        if not _HAS_PIL_TK or not self.visible():
+            return None
+        try:
+            from PIL import ImageGrab
+            self.ui.tip_hide()
+            self.root.update_idletasks()
+            x, y, w, h = self.root.winfo_rootx(), self.root.winfo_rooty(), self.root.winfo_width(), self.root.winfo_height()
+            im = ImageGrab.grab((x, y, x + w, y + h), **({"all_screens": True} if os.name == "nt" else {})).convert("RGB")
+            want = tuple(int(TH.head[i:i + 2], 16) for i in (1, 3, 5))
+            for p in ((2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)):
+                if im.size != (w, h) or max(abs(a - b) for a, b in zip(im.getpixel(p), want)) > 12:
+                    return None
+            dim = .5 if TH.name == "light" else .34
+            return ImageTk.PhotoImage(im.point(lambda v: int(v * dim)), master=self.root)
+        except Exception:
+            return None
+
+
+def apply_windows_titlebar(tk_win):
+    """Titulkový pruh Windows v barvě hlavičky okna (bere ji z palety okna): tmavý, ve světlém tématu světlý."""
+    def _bgr(c):
+        return int(c[5:7] + c[3:5] + c[1:3], 16)
+    try:
+        tk_win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(tk_win.winfo_id()) or tk_win.winfo_id()
+        dark_v = ctypes.c_int(0 if TH.name == "light" else 1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_v), ctypes.sizeof(dark_v))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark_v), ctypes.sizeof(dark_v))
+        cap_col = ctypes.c_int(_bgr(TH.head))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap_col), ctypes.sizeof(cap_col))
+        txt_col = ctypes.c_int(_bgr(TH.text))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(txt_col), ctypes.sizeof(txt_col))
+    except Exception:
+        pass
+
+
+def _top_hwnd(tk_win):
+    return ctypes.windll.user32.GetParent(tk_win.winfo_id()) or tk_win.winfo_id()
+
+
+# ==============================================================================
+# PRVNÍ SPUŠTĚNÍ (2.19.0-dev.2: ve stylu okna workeru)
+# ==============================================================================
+PY_PACKAGES = (("requests", "requests"), ("psutil", "psutil"), ("PIL", "pillow"))      # modul, název pro pip
+
+
+def _missing_py_packages() -> list:
+    return [pkg for mod, pkg in PY_PACKAGES if importlib.util.find_spec(mod) is None]
+
+
+def _install_py_packages(py_exe: str, step=lambda frac, line: None) -> bool:
+    """Doinstaluje součásti Pythonu (pip). step(podíl 0–1, řádek výpisu) = průběh. True = worker může běžet (bez psutil nebo
+    Pillow jen něco neukáže, bez requests ne)."""
+    flags = 0x08000000 if os.name == "nt" else 0
+    pkgs = [pkg for _, pkg in PY_PACKAGES]
+    step(.08, "")
+    try:
+        subprocess.run([py_exe, "-m", "ensurepip", "--upgrade"], creationflags=flags, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=180)
+    except Exception:
+        pass
+    for extra in ([], ["--user"]):                       # Python pro všechny uživatele nemusí jít měnit → jen pro tohoto
+        frac = .25
+        try:
+            proc = subprocess.Popen([py_exe, "-m", "pip", "install", *extra, "--disable-pip-version-check", *pkgs],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                    errors="replace", creationflags=flags)
+            for raw in proc.stdout:
+                line = raw.strip()
+                if line:
+                    frac = .92 if line.startswith("Installing") else min(.88, frac + (.1 if "Collecting" in line else .04 if "Downloading" in line else 0))
+                    step(frac, line)
+            if proc.wait(timeout=300) == 0:
+                break
+        except Exception as ex:
+            step(frac, str(ex))
+    importlib.invalidate_caches()
+    try:                                                 # složka balíčků uživatele nemusela při startu existovat
+        import site
+        user_dir = site.getusersitepackages()
+        if os.path.isdir(user_dir) and user_dir not in sys.path:
+            site.addsitedir(user_dir)
+    except Exception:
+        pass
+    return "requests" not in _missing_py_packages()
+
+
+class FirstRunWindow(UiWindow):
+    """Jedno okno, ve kterém se podle potřeby vystřídají stránky: dotaz na druhou instalaci (ask_existing), doinstalování součástí
+    Pythonu (install) a nastavení (setup). Každá funkce počká, až se uživatel rozhodne. Běží dřív než zbytek programu, bez Pillow
+    má hranaté tvary; jakmile je Pillow nainstalovaný, další stránka už je celá ve stylu okna."""
+
+    WIDTH = 760
+
+    def __init__(self, base_dir: str, cfg_path: str, cfg: dict, py_exe: str):
+        self.base_dir, self.cfg_path, self.cfg, self.py_exe = base_dir, cfg_path, cfg, py_exe
+        self.packaged = os.path.basename(base_dir).lower() == "app"       # spuštěno z balíčku; přímo z repozitáře se nikam nekopíruje
+        self.package_root = os.path.dirname(base_dir) if self.packaged else base_dir
+        self.other_root = ""
+        self._dlg = self._dlg_img = self._page = None
+        self._placing = False
+        self._flash, self.v, self.result, self._url_note, self._probe_n, self._probe_job = {}, {}, "", ("", ""), 0, None
+        TH.use(cfg.get("ui_theme"))                       # balíček z Manageru má jeho barevné téma
+        _load_pillow()
+        r = self.root = tk.Tk()
+        r.withdraw()
+        r.configure(bg=TH.bg)
+        r.resizable(False, False)
+        for d in (base_dir, self.package_root, os.path.join(self.package_root, "app"), os.path.join(os.path.dirname(base_dir), "static")):
+            try:
+                if os.path.isfile(os.path.join(d, "hbw.ico")):
+                    r.iconbitmap(os.path.join(d, "hbw.ico"))
+                    break
+            except tk.TclError:
+                break
+        r.protocol("WM_DELETE_WINDOW", self._on_close)
+        r.bind_all("<MouseWheel>", self._wheel, add="+")
+        self.ui = UiKit(r)
+
+    # ------------------------------------------------------------------ okno a střídání stránek
+    def _run(self, page) -> str:
+        """Ukáže stránku a počká na výsledek; „exit“ = uživatel okno zavřel."""
+        self._page, self.result = page, ""
+        self.build()
+        if not self.result:                               # na pomalém počítači se může rozhodnout už během stavby okna
+            self.root.mainloop()
+        return self.result or "exit"
+
+    def _done(self, result: str):
+        self.result = result
+        self.root.quit()
+
+    def destroy(self):
+        self._probe_n += 1                                # odpovědi, které teprve přijdou, už nikoho nezajímají
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def build(self):
+        """Postaví stránku znovu (začátek, změna jazyka). Vyplněné hodnoty zůstanou, drží je proměnné self.v."""
+        self._dlg = None
+        for c in self.root.winfo_children():
+            c.destroy()
+        ui = self.ui = UiKit(self.root)
+        px = ui.px
+        self.root.title(wc.T("wiz_title"))
+        head = self._head = tk.Frame(self.root, bg=TH.head)
+        head.pack(fill="x")
+        hi = tk.Frame(head, bg=TH.head)
+        hi.pack(fill="x", padx=px(18), pady=px(11))
+        try:
+            self._logo = tk.PhotoImage(data=wc.render_e1_logo_png_b64("W", px(40)), master=self.root)
+            tk.Label(hi, bg=TH.head, bd=0, image=self._logo).pack(side="left", padx=(0, px(11)))
+        except Exception:
+            pass
+        lang = (wc.get_worker_lang() or "en").lower()
+        self.lang_btn = UiButton(hi, ui, {"cs": "CZ"}.get(lang, lang.upper()), kind="mute", size="s", caret=True, command=self._lang_menu)
+        self.lang_btn.pack(side="right")
+        q = tk.Frame(hi, bg=TH.head)
+        q.pack(side="left")
+        self._label(q, "HB Worker", 17, "bold", TH.strong).pack(anchor="w")
+        if not self.cfg.get("first_run_completed"):
+            self._label(q, wc.T("wiz_sub"), 11, fg=TH.muted).pack(anchor="w")
+        tk.Frame(head, bg=TH.line, height=1).pack(fill="x")
+        foot = self._foot = tk.Frame(self.root, bg=TH.head)
+        foot.pack(side="bottom", fill="x")
+        tk.Frame(foot, bg=TH.line, height=1).pack(fill="x")
+        self.foot = tk.Frame(foot, bg=TH.head)
+        self.foot.pack(fill="x", padx=px(18), pady=px(11))
+        mid = tk.Frame(self.root, bg=TH.bg)
+        mid.pack(fill="both", expand=True, padx=px(16), pady=px(12))
+        self._sc = UiScroll(mid, ui)
+        self._sc.pack(fill="both", expand=True)
+        self._page(self._sc.body)
+        self._place()
+
+    def _place(self):
+        """Výška podle obsahu, nejvýš podle obrazovky (pak se obsah posouvá). Napoprvé doprostřed obrazovky."""
+        r, px = self.root, self.ui.px
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        w, first = min(px(self.WIDTH), sw - 20), str(r.state()) == "withdrawn"
+        self._placing = True
+        try:
+            if first:
+                r.attributes("-alpha", 0.0)               # změřit jde až zobrazené okno; ukáže se hotové
+                r.geometry(f"{w}x{px(560)}")
+                r.deiconify()
+            for _ in range(3):
+                r.update()
+            h = min(self._head.winfo_reqheight() + self._foot.winfo_reqheight() + self._sc.body.winfo_reqheight() + 2 * px(12), sh - px(70))
+            x, y = ((sw - w) // 2, (sh - h) // 3) if first else (r.winfo_x(), min(r.winfo_y(), max(0, sh - h - px(60))))
+            r.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+            apply_windows_titlebar(r)
+            r.update()
+        finally:
+            self._placing = False
+            r.attributes("-alpha", 1.0)
+        if first:
+            r.attributes("-topmost", True)                # průvodce spuštěný z Průzkumníka se jinak otevře za ním
+            r.after(150, lambda: r.attributes("-topmost", False))
+            r.focus_force()
+
+    def _on_close(self):
+        if self._page != self._page_setup:
+            self._done("exit")
+            return
+        self.dialog(wc.T("wiz_close_t"), wc.T("wiz_close_d"),
+                    [(wc.T("wiz_close_back"), "check", "sec", None), (wc.T("wiz_close_yes"), "x", "danger", lambda: self._done("exit"))], focus=0)
+
+    def _lang_menu(self):
+        self._menu(self.lang_btn, [(str(x.get("code")), str(x.get("label"))) for x in wc.get_available_langs()], (wc.get_worker_lang() or "en").lower(), self._set_lang)
+
+    def _set_lang(self, code: str):
+        wc.set_worker_lang(code)
+        self.cfg["ui_lang"] = self.cfg["lang"] = code
+        self._write_cfg(self.cfg_path)
+        self.build()
+
+    def _write_cfg(self, path: str):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f, indent=4, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _card(self, parent, last=False):
+        c = UiCard(parent, self.ui)
+        c.pack(fill="x", pady=(0, 0 if last else self.ui.px(10)))
+        return c.body
+
+    def _message(self, parent, icon, title, text, color=None):
+        """Karta s ikonou, nadpisem a textem (dotaz, stažení součástí)."""
+        ui, px = self.ui, self.ui.px
+        b = self._card(parent, last=True)
+        h = tk.Frame(b, bg=TH.card)
+        h.pack(fill="x")
+        c = self._cv(h, 28, 24)
+        c.pack(side="left")
+        c.create_image(0, px(12), image=ui.icon(icon, color or TH.accent, 20), anchor="w")
+        self._label(h, title, 15, "bold").pack(side="left")
+        self._wrap(self._label(b, text, 12, fg=TH.text2, justify="left"), b).pack(anchor="w", pady=(px(8), 0))
+        return b
+
+    def _button(self, text, icon, kind, command, side="right", **kw):
+        bt = UiButton(self.foot, self.ui, text, icon=icon, kind=kind, command=command, **kw)
+        bt.pack(side=side, padx=(self.ui.px(8), 0) if side == "right" else 0)
+        return bt
+
+    # ------------------------------------------------------------------ druhá instalace na tomto počítači
+    def ask_existing(self, other_root: str) -> str:
+        """„open“ (otevřít stávající) | „here“ (přesto instalovat sem) | „exit“."""
+        self.other_root = other_root
+        return self._run(self._page_existing)
+
+    def _page_existing(self, p):
+        self._message(p, "info", wc.T("w_dup_install_title"), wc.T("w_dup_install_msg", self.other_root))
+        self._button(wc.T("w_dup_install_open"), "desktop", "pri", self._open_existing).focus_set()
+        self._button(wc.T("w_dup_install_here"), None, "sec", lambda: self._done("here"))
+        self._button(wc.T("w_dup_install_cancel"), None, "mute", lambda: self._done("exit"), side="left")
+
+    def _open_existing(self):
+        if _launch_install(self.other_root):
+            self._done("open")
+        else:
+            self.dialog(wc.T("w_dup_install_title"), wc.T("w_dup_open_failed", self.other_root),
+                        [(wc.T("wnd_understood"), "check", "pri", lambda: self._done("exit"))], tone="err")
+
+    # ------------------------------------------------------------------ součásti Pythonu
+    def install(self) -> bool:
+        """Doinstaluje chybějící součásti. False = nepovedlo se a uživatel okno zavřel."""
+        self._start_install()
+        return self._run(self._page_install) == "ok"
+
+    def _start_install(self):
+        st = self._inst = {"frac": .02, "shown": .02, "line": "", "state": "run"}
+
+        def _work():
+            ok = _install_py_packages(self.py_exe, lambda frac, line: st.update(frac=frac, line=line or st["line"]))
+            st["state"] = "ok" if ok else "fail"
+        threading.Thread(target=_work, daemon=True).start()
+        self.root.after(60, self._tick_install)
+
+    def _page_install(self, p):
+        fail = self._inst["state"] == "fail"
+        b = self._message(p, "alert" if fail else "download", wc.T("wiz_pkg_fail_t" if fail else "wiz_pkg_t"),
+                          wc.T("wiz_pkg_fail_d" if fail else "wiz_pkg_d"), TH.warn if fail else None)
+        self._bar = tk.Canvas(b, height=self.ui.px(38), width=10, bg=TH.card, bd=0, highlightthickness=0)
+        self._bar.pack(fill="x", pady=(self.ui.px(14), 0))
+        self._bar.bind("<Configure>", lambda e: self._draw_install())
+        if fail:
+            self._button(wc.T("wiz_retry"), "refresh", "pri", self._retry_install).focus_set()
+        self._button(wc.T("wiz_close_yes"), "x", "sec" if fail else "mute", lambda: self._done("exit"))
+
+    def _retry_install(self):
+        self._start_install()
+        self.build()
+
+    def _draw_install(self):
+        c, ui, st, w = self._bar, self.ui, self._inst, self._bar.winfo_width()
+        c.delete("all")
+        ui.bar(c, 0, 0, w, ui.px(8), st["shown"], TH.warn if st["state"] == "fail" else TH.accent_fill, TH.track)
+        f = ui.font(11, "normal", True)
+        c.create_text(0, ui.px(27), text=ui.fit(st["line"], f, w), fill=TH.muted, font=f, anchor="w")
+
+    def _tick_install(self):
+        st = self._inst
+        if self._placing:                                 # stránka se právě staví
+            self.root.after(60, self._tick_install)
+            return
+        if st["state"] == "run":
+            st["shown"] = max(st["shown"], min(st["frac"], st["shown"] + .02)) if st["shown"] < st["frac"] else min(.94, st["shown"] + .0015)
+        elif st["state"] == "ok":
+            st["shown"] = 1.0
+        try:
+            self._draw_install()
+            if st["state"] == "run":
+                self.root.after(60, self._tick_install)
+            elif st["state"] == "ok":
+                _load_pillow()
+                self.root.after(250, lambda: self._done("ok"))
+            else:
+                self.build()                              # co se nepovedlo a Zkusit znovu
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ nastavení
+    def setup(self, other_root: str = "") -> str:
+        """Nastavení prvního spuštění: „ok“ = worker poběží odsud, „moved“ = nainstaloval se jinam a už se spustil, „exit“."""
+        c, var = self.cfg, lambda v: (tk.BooleanVar if isinstance(v, bool) else tk.StringVar)(master=self.root, value=v)
+        self.other_root = other_root
+        drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\")
+        self.default_dir = drive + "\\HBWorker\\"
+        inst = (str(c.get("install_dir") or "").strip() or self.default_dir) if self.packaged else self.package_root
+        if other_root and (wc.win_same_dir(inst, other_root) or wc.win_path_inside(inst, other_root)):
+            # „Přesto instalovat sem“: ne do stávající instalace, ale do složky tohoto balíčku
+            inst = self.package_root if not wc.win_path_inside(self.package_root, other_root) else ""
+        url = str(c.get("server_url") or c.get("manager_url") or "").strip().rstrip("/")
+        if url.lower() in ("auto", "http://auto", "https://auto", "none", "null"):
+            url = ""
+        sleep = str(c.get("sleep_prevention_mode") or "encoding")
+        try:
+            self.wake_ok = read_wake_timers_setting() not in ("disabled", "important_only")
+        except Exception:
+            self.wake_ok = True
+        self.v = {"dir": var(inst), "url": var(url), "auto": var(_safe_autostart_mode(c.get("autostart_mode") or "after_login")),
+                  "sleep": var(sleep if sleep in ("encoding", "always", "off") else "encoding"), "wake": var(bool(c.get("wake_check", True)) and self.wake_ok),
+                  "tray": var(bool(c.get("tray_minimize", c.get("start_in_tray", True)))),
+                  "desk": var(bool(c.get("desktop_shortcut", True))), "menu": var(bool(c.get("start_menu_shortcut", True)))}
+        self.v["url"].trace_add("write", lambda *a: self._url_typed())
+        self.root.after(50, self._probe)                  # hned na začátku ověřit adresu z balíčku, bez ní hledat v síti
+        return self._run(self._page_setup)
+
+    def _page_setup(self, p):
+        ui, px, T, v = self.ui, self.ui.px, wc.T, self.v
+        b = self._card(p)
+        h = tk.Frame(b, bg=TH.card)
+        h.pack(fill="x", pady=(0, px(5)))
+        self._label(h, T("wiz_url"), 12, "bold", TH.label).pack(side="left")
+        self._note_cv = tk.Canvas(h, height=px(18), width=10, bg=TH.card, bd=0, highlightthickness=0)
+        self._note_cv.pack(side="left", fill="x", expand=True, padx=(px(12), 0))
+        self._note_cv.bind("<Configure>", lambda e: self._draw_note())
+        self._field(b, v["url"], T("wnd_find"), "search", lambda: self._probe(search=True), self._probe)
+        if self.packaged:
+            self._label(b, T("wiz_inst"), 12, "bold", TH.label).pack(anchor="w", pady=(px(12), px(5)))
+            self._field(b, v["dir"], T("wiz_browse"), "folder", self._browse)
+        b = self._card(p)
+        self._first_row(b, T("wnd_auto"), T("wnd_auto_d"), lambda r: UiSegment(r, ui, [("off", T("wnd_auto_off")), ("after_login", T("wnd_auto_on"))], v["auto"]))
+        self._row(b, T("wnd_sleep"), T("wnd_sleep_d"), lambda r: UiSegment(r, ui, [("encoding", T("wnd_sleep_enc")), ("always", T("wnd_sleep_always")), ("off", T("wnd_sleep_off"))], v["sleep"]))
+        self._row(b, T("wnd_wake"), T("wnd_wake_d" if self.wake_ok else "wnd_wake_blocked"), lambda r: UiSwitch(r, ui, v["wake"], enabled=self.wake_ok))
+        b = self._card(p, last=True)
+        self._first_row(b, T("wnd_tray"), T("wnd_tray_d"), lambda r: UiSwitch(r, ui, v["tray"]))
+        self._row(b, T("wiz_desk"), "", lambda r: UiSwitch(r, ui, v["desk"]))
+        self._row(b, T("wiz_menu"), "", lambda r: UiSwitch(r, ui, v["menu"]))
+        self._button(T("wiz_start"), "check", "pri", self._save).focus_set()
+        s = tk.Canvas(self.foot, height=px(20), width=px(360), bg=TH.head, bd=0, highlightthickness=0)
+        s.pack(side="left")
+        s.create_image(0, px(10), image=ui.icon("check", TH.ok, 14), anchor="w")
+        s.create_text(px(20), px(10), text=T("wiz_ready"), fill=TH.text2, font=ui.font(11), anchor="w")
+
+    def _first_row(self, b, title, sub, make):
+        """První řádek karty bez nadpisu – bez mezery nad ním."""
+        self._row(b, title, sub, make, first=True)[0].master.pack_configure(pady=0)
+
+    def _field(self, b, var, text, icon, command, on_return=None):
+        r = tk.Frame(b, bg=TH.card)
+        r.pack(fill="x")
+        UiButton(r, self.ui, text, icon=icon, command=command).pack(side="right", padx=(self.ui.px(8), 0))
+        UiEntry(r, self.ui, var, on_return=on_return).pack(side="left", fill="x", expand=True)
+
+    def _browse(self):
+        cur = self.v["dir"].get().strip() or self.default_dir
+        sel = filedialog.askdirectory(initialdir=cur if os.path.isdir(cur) else (os.path.dirname(cur.rstrip("\\/")) or "C:\\"), parent=self.root)
+        if sel:
+            self.v["dir"].set(os.path.abspath(sel).rstrip("\\") + "\\")
+
+    # ---- adresa Manageru: ověřuje se sama, Najít ji hledá v síti
+    def _draw_note(self):
+        kind, key, *args = self._url_note
+        c, ui, px = self._note_cv, self.ui, self.ui.px
+        c.delete("all")
+        if not key:
+            return
+        icon, ic, col = {"ok": ("check", TH.ok, TH.ok_t), "warn": ("alert", TH.warn, TH.warn_t)}.get(kind, ("refresh", TH.muted, TH.muted))
+        c.create_image(0, px(9), image=ui.icon(icon, ic, 13), anchor="w")
+        f = ui.font(11)
+        c.create_text(px(18), px(9), text=ui.fit(wc.T(key, *args), f, c.winfo_width() - px(20)), fill=col, font=f, anchor="w")
+
+    def _set_note(self, *note):
+        self._url_note = note
+        try:
+            self._draw_note()
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _url_typed(self):
+        """Při psaní počká na chvíli klidu a adresu ověří."""
+        if self._probe_job:
+            self.root.after_cancel(self._probe_job)
+        self._probe_job = self.root.after(700, self._probe)
+
+    def _probe(self, search: bool = False):
+        if self._probe_job:
+            self.root.after_cancel(self._probe_job)
+            self._probe_job = None
+        self._probe_n += 1
+        n, typed, box = self._probe_n, self.v["url"].get().strip(), []
+        search = search or not typed
+        self._set_note("busy", "wiz_probe_search" if search else "wiz_probe_checking")
+
+        def _work():
+            url = typed
+            if search:
+                try:
+                    url = str(wc.discover_manager_udp(timeout=2.5, prefer_bound=False)[0] or "").rstrip("/")
+                except Exception:
+                    url = ""
+            box.append((url, *(_probe_manager_url_stdlib(url, timeout=2.5) if url else (False, ""))))
+
+        def _wait():                                      # výsledek si vybírá okno samo – dokud se staví, vlákno by ho předat nemohlo
+            if n != self._probe_n:
+                return                                    # mezitím se hledá něco jiného
+            if not box:
+                self.root.after(60, _wait)
+                return
+            url, ok, ver = box[0]
+            if ok:
+                if url != typed:
+                    self.v["url"].set(url)
+                    self.root.after_cancel(self._probe_job)      # nalezená adresa je právě ověřená
+                    self._probe_job = None
+                self._set_note("ok", "wiz_probe_ok", ver)
+            else:
+                self._set_note("warn", "wiz_probe_none" if search else "wiz_probe_fail")
+        threading.Thread(target=_work, daemon=True).start()
+        self.root.after(60, _wait)
+
+    # ---- uložení
+    def _save(self):
+        title, text = self._store()
+        if title:
+            self.dialog(title, text, [(wc.T("wnd_understood"), "check", "pri", None)], tone="err")
+
+    def _copy_package(self, target: str) -> str:
+        """Zkopíruje balíček do zvolené složky; vrátí její app\\."""
+        app = os.path.join(target, "app")
+        os.makedirs(app, exist_ok=True)
+        for src_dir, dst_dir in ((self.package_root, target), (self.base_dir, app)):
+            for item in os.listdir(src_dir):
+                if src_dir == self.package_root and item.lower() == "app":
+                    continue
+                s, d = os.path.join(src_dir, item), os.path.join(dst_dir, item)
+                if os.path.isdir(s):
+                    shutil.copytree(s, d, dirs_exist_ok=True)
+                elif os.path.isfile(s):
+                    shutil.copy2(s, d)
+        for s in (os.path.join(self.package_root, "Uninstall_Worker.bat"), os.path.join(self.base_dir, "Uninstall_Worker.bat")):
+            if os.path.isfile(s):                         # odinstalace i přímo v kořeni instalace
+                for d in (target, app):
+                    try:
+                        shutil.copy2(s, os.path.join(d, "Uninstall_Worker.bat"))
+                    except Exception:
+                        pass
+                break
+        return app
+
+    def _store(self) -> tuple:
+        """Uloží nastavení a případně worker nainstaluje do zvolené složky. Vrátí (nadpis, text) chyby, nebo ("", "")."""
+        c, v = self.cfg, self.v
+        target = os.path.abspath(v["dir"].get().strip() or self.default_dir) if self.packaged else self.package_root
+        if self.other_root and (wc.win_same_dir(target, self.other_root) or wc.win_path_inside(target, self.other_root)):
+            # stávající instalace: přes ni instalovat nejde (dvě kopie dohromady, nebo zamčený program)
+            return wc.T("wiz_inst_err_t"), wc.T("w_dup_same_folder", self.other_root)
+        base, moved = self.base_dir, False
+        if os.path.normcase(target) != os.path.normcase(self.package_root):
+            try:
+                base, moved = self._copy_package(target), True
+            except Exception as err:
+                return wc.T("wiz_inst_err_t"), wc.T("wiz_inst_err", target, err)
+        url = v["url"].get().strip().rstrip("/")
+        if url:
+            url = url if re.match(r"^https?://", url, re.IGNORECASE) else "http://" + url.lstrip("/")
+            c["server_url"] = c["manager_url"] = url
+        auto = _safe_autostart_mode(v["auto"].get() or "after_login")
+        smb_user = str(c.get("smb_user") or c.get("smb_username") or "").strip()
+        smb_pass = str(c.get("smb_pass") or c.get("smb_password") or "")
+        c.update({"install_dir": target, "autostart_mode": auto, "run_on_startup": auto == "after_login", "run_before_login": auto == "before_login",
+                  "smb_server": str(c.get("smb_server") or _extract_unc_host_from_paths(c.get("inputs_dir"), c.get("outputs_dir")) or "").strip(),
+                  "smb_user": smb_user, "smb_username": smb_user, "smb_pass": smb_pass, "smb_password": smb_pass,
+                  "desktop_shortcut": bool(v["desk"].get()), "start_menu_shortcut": bool(v["menu"].get()), "desktop_shortcut_created": True,
+                  "tray_minimize": bool(v["tray"].get()), "start_in_tray": bool(v["tray"].get()),
+                  "sleep_prevention_mode": v["sleep"].get(), "wake_check": bool(v["wake"].get()),
+                  "first_run_completed": True, "first_run_just_completed": True})
+        c["lang"] = c["ui_lang"] = wc.get_worker_lang()
+        self._write_cfg(os.path.join(base, "config.json"))
+        _create_or_remove_windows_shortcuts(base, c["desktop_shortcut"], c["start_menu_shortcut"])
+        _apply_autostart_in_windows_early(base, self.py_exe, dict(c))
+        if moved:
+            try:
+                exe, work_dir = _resolve_launcher_target_and_workdir(base)
+                flags = 0x08000000 if os.name == "nt" else 0
+                if os.path.isfile(exe) and exe.lower().endswith(".exe"):
+                    subprocess.Popen([exe], cwd=work_dir, creationflags=flags)
+                else:
+                    pyw = os.path.join(os.path.dirname(self.py_exe), "pythonw.exe")
+                    subprocess.Popen([pyw if os.path.isfile(pyw) else self.py_exe, os.path.join(base, "worker.pyw")], cwd=base, creationflags=flags)
+            except Exception:
+                moved = False                             # spustit se nepovedlo: worker poběží odsud
+        self._done("moved" if moved else "ok")
+        return "", ""
+
+
 def _ensure_first_run_python_and_packages():
+    """Před zbytkem programu: součásti Pythonu (requests, psutil, Pillow) a při prvním spuštění dotaz na druhou instalaci a průvodce."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    py_exe, cfg_path, cfg_data = _resolve_and_persist_python_exe()
-    missing = [
-        mod for mod in ("requests", "psutil", "PIL")
-        if importlib.util.find_spec(mod) is None
-    ]
-    is_silent_boot = _get_windows_session_id() == 0 or any(
+    py_exe, cfg_path, cfg = _resolve_and_persist_python_exe()
+    missing = _missing_py_packages()
+    silent = _get_windows_session_id() == 0 or any(
         str(a).strip().startswith(("--bg-boot", "--autostart-login", "--desktop-takeover", "--restore-state="))
         for a in sys.argv[1:]
     )
-    first_run_done = bool(cfg_data.get("first_run_completed"))
-
+    first_run_done = bool(cfg.get("first_run_completed"))
     if first_run_done and not missing:
-        if not cfg_data.get("desktop_shortcut_created"):
+        if not cfg.get("desktop_shortcut_created"):
             threading.Thread(
                 target=_create_or_remove_windows_shortcuts,
-                args=(base_dir, bool(cfg_data.get("desktop_shortcut", True)), bool(cfg_data.get("start_menu_shortcut", True))),
+                args=(base_dir, bool(cfg.get("desktop_shortcut", True)), bool(cfg.get("start_menu_shortcut", True))),
                 daemon=True
             ).start()
-            cfg_data["desktop_shortcut_created"] = True
+            cfg["desktop_shortcut_created"] = True
             try:
                 with open(cfg_path, "w", encoding="utf-8") as f:
-                    json.dump(cfg_data, f, indent=4, ensure_ascii=False)
+                    json.dump(cfg, f, indent=4, ensure_ascii=False)
             except Exception:
                 pass
         return
-
-    cflags = 0x08000000 if os.name == "nt" else 0
-    if is_silent_boot and missing:
-        try:
-            subprocess.run([py_exe, "-m", "ensurepip", "--upgrade"], creationflags=cflags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
-            subprocess.run([py_exe, "-m", "pip", "install", "--disable-pip-version-check", "requests", "psutil", "pillow"], creationflags=cflags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-        except Exception:
-            pass
-        importlib.invalidate_caches()
+    if silent and missing:
+        _install_py_packages(py_exe)                      # start s Windows nebo po aktualizaci: bez okna
         return
-
-    _lang_default = wc.default_ui_lang() if wc else "en"     # no language in config.json yet → language of Windows
-    cur_lang = [str(cfg_data.get("lang") or cfg_data.get("ui_lang") or _lang_default).strip().lower()]
-    if cur_lang[0] not in ("cs", "en"):
-        cur_lang[0] = _lang_default
-    if wc:
-        wc.set_worker_lang(cur_lang[0])
-
-    # Install elsewhere only works for the package (worker.pyw in app\). Running straight from the repository
-    # (workers\worker.pyw) stays where it is – the repository is never copied anywhere.
-    is_app_subfolder = os.path.basename(base_dir).lower() == "app"
-    current_package_root = os.path.dirname(base_dir) if is_app_subfolder else base_dir
-
-    def _t(k: str, *args, **kwargs) -> str:
-        if wc:
-            return wc.T(k, *args, **kwargs)
-        return k
-
+    if wc is None:                                        # poškozený balíček: worker_core.py teprve stáhne ensure_worker_core_module
+        if missing:
+            _install_py_packages(py_exe)
+        return
+    lang = str(cfg.get("lang") or cfg.get("ui_lang") or "").strip().lower()
+    wc.set_worker_lang(lang if lang in ("cs", "en") else wc.default_ui_lang())     # bez volby jazyk Windows
     other_root = ""
-    if not first_run_done and not is_silent_boot:
-        # Second copy on this PC? Offer the existing installation instead of a duplicate (one per PC is enough).
+    if not first_run_done and not silent:
         try:
-            other_root = _find_other_install_root(base_dir)
+            other_root = _find_other_install_root(base_dir)      # na jednom počítači stačí jedna instalace
         except Exception:
             other_root = ""
-        if other_root:
-            choice = _ask_existing_install(other_root, _t)
-            if choice == "open":
-                if not _launch_install(other_root):
-                    try:
-                        _r = tk.Tk()
-                        _r.withdraw()
-                        messagebox.showerror(_t("w_dup_install_title"), _t("w_dup_open_failed", other_root), parent=_r)
-                        _r.destroy()
-                    except Exception:
-                        pass
-                sys.exit(0)
-            if choice == "cancel":
-                sys.exit(0)
-
-    wiz = None
+    win, leave = None, False
     try:
-        wiz = tk.Tk()
-        wiz.title(_t("wiz_title"))
-        wiz.configure(bg="#0b0f19")
-        ww, wh = 640, 640
-        wiz.geometry(f"{ww}x{wh}")
-        wiz.resizable(False, False)
-        wiz.attributes("-topmost", True)
-        wiz.after(150, lambda: (wiz.attributes("-topmost", False) if wiz and wiz.winfo_exists() else None))
-
-        wizard_completed = [False]
-
-        def _on_window_close():
-            if not wizard_completed[0]:
-                if messagebox.askyesno(_t("wiz_close_title"), _t("wiz_close_msg"), parent=wiz):
-                    try:
-                        wiz.destroy()
-                    except Exception:
-                        pass
-                    sys.exit(0)
-            else:
-                try:
-                    wiz.destroy()
-                except Exception:
-                    pass
-
-        wiz.protocol("WM_DELETE_WINDOW", _on_window_close)
-
-        try:
-            ico_cands = [
-                os.path.join(base_dir, "hbw.ico"),
-                os.path.join(base_dir, "app", "hbw.ico"),
-                os.path.join(current_package_root, "hbw.ico"),
-                os.path.join(current_package_root, "app", "hbw.ico"),
-                os.path.join(os.path.dirname(base_dir), "static", "hbw.ico"),
-                os.path.join(current_package_root, "static", "hbw.ico"),
-            ]
-            for ic in ico_cands:
-                if os.path.isfile(ic):
-                    wiz.iconbitmap(ic)
-                    break
-        except Exception:
-            pass
-        try:
-            sw = wiz.winfo_screenwidth()
-            sh = wiz.winfo_screenheight()
-            wiz.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2)}")
-        except Exception:
-            pass
-        try:
-            wiz.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(wiz.winfo_id()) or wiz.winfo_id()
-            v = ctypes.c_int(1)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(v), ctypes.sizeof(v))
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(v), ctypes.sizeof(v))
-        except Exception:
-            pass
-
-        pkgs_ready = [not bool(missing)]
-        outer = tk.Frame(wiz, bg="#1e293b", padx=1, pady=1)
-        outer.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
-        card = tk.Frame(outer, bg="#111827", padx=16, pady=12)
-        card.pack(fill=tk.BOTH, expand=True)
-
-        # Header row with title and language toggle dropdown
-        hdr_frame = tk.Frame(card, bg="#111827")
-        hdr_frame.pack(fill=tk.X, pady=(0, 6))
-
-        # Kompaktní rozbalovací roletka jazyka napojená na locales.js
-        lang_mbtn = tk.Menubutton(
-            hdr_frame,
-            text=f"{cur_lang[0].upper()} ▾",
-            bg="#1e293b",
-            fg="#f8fafc",
-            activebackground="#334155",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"),
-            relief="flat",
-            padx=8,
-            pady=2,
-            cursor="hand2"
-        )
-        lang_menu = tk.Menu(
-            lang_mbtn,
-            tearoff=0,
-            bg="#1e293b",
-            fg="#f8fafc",
-            activebackground="#0284c7",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 9)
-        )
-        lang_mbtn["menu"] = lang_menu
-
-        def _populate_wiz_lang_menu():
-            lang_menu.delete(0, tk.END)
-            available = wc.get_available_langs() if hasattr(wc, "get_available_langs") else [
-                {"code": "cs", "label": "Čeština (CZ)"},
-                {"code": "en", "label": "English (EN)"}
-            ]
-            curr = cur_lang[0].lower()
-            for l_ent in available:
-                c_code = str(l_ent.get("code") or "").lower()
-                c_label = str(l_ent.get("label") or c_code.upper())
-                prefix = "✓  " if c_code == curr else "    "
-                lang_menu.add_command(
-                    label=f"{prefix}{c_label}",
-                    command=lambda c=c_code: _set_language(c)
-                )
-
-        # 1. Zabalit roletku jako první prvek s pack(side="right", padx=(10, 0))
-        lang_mbtn.pack(side=tk.RIGHT, padx=(10, 0))
-
-        # 2. Teprve poté zabalit nadpis s pack(side="left", fill="x", expand=True)
-        lbl_hdr_title = tk.Label(
-            hdr_frame,
-            text=_t("wiz_hdr_title"),
-            bg="#111827", fg="#38bdf8", font=("Segoe UI", 11, "bold"), anchor="w"
-        )
-        lbl_hdr_title.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        _populate_wiz_lang_menu()
-
-        # 1. Target installation folder
-        inst_box = tk.Frame(card, bg="#0b0f19", highlightbackground="#1e293b", highlightthickness=1, padx=10, pady=6)
-        inst_box.pack(fill=tk.X, pady=(0, 8))
-        lbl_inst = tk.Label(
-            inst_box, text=_t("wiz_inst_hdr"), bg="#0b0f19", fg="#38bdf8", font=("Segoe UI", 8, "bold"), anchor="w"
-        )
-        lbl_inst.pack(fill=tk.X, pady=(0, 3))
-
-        inst_row = tk.Frame(inst_box, bg="#0b0f19")
-        inst_row.pack(fill=tk.X)
-
-        sys_drive = os.environ.get("SystemDrive") or "C:"
-        if not sys_drive.endswith("\\"):
-            sys_root = f"{sys_drive}\\"
-        else:
-            sys_root = sys_drive
-        default_inst_path = os.path.join(sys_root, "HBWorker") + "\\"
-
-        init_inst_dir = str(cfg_data.get("install_dir") or "").strip() if is_app_subfolder else current_package_root
-        if not init_inst_dir:
-            init_inst_dir = default_inst_path
-        if other_root and wc and (wc.win_same_dir(init_inst_dir, other_root) or wc.win_path_inside(init_inst_dir, other_root)):
-            # "Install here anyway": not into the existing installation – into the folder of this package
-            init_inst_dir = current_package_root if not wc.win_path_inside(current_package_root, other_root) else ""
-
-        inst_dir_var = tk.StringVar(value=init_inst_dir)
-        ent_inst = tk.Entry(
-            inst_row, textvariable=inst_dir_var, bg="#090d16", fg="#f8fafc",
-            insertbackground="#38bdf8", font=("Consolas", 9), relief="flat",
-            highlightthickness=1, highlightbackground="#334155"
-        )
-        ent_inst.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3, padx=(0, 8))
-
-        def _on_browse_inst():
-            cur_p = inst_dir_var.get().strip() or default_inst_path
-            browse_dir = cur_p if os.path.isdir(cur_p) else (os.path.dirname(cur_p.rstrip("\\/")) or sys_root)
-            sel = filedialog.askdirectory(initialdir=browse_dir, parent=wiz)
-            if sel:
-                sel_p = os.path.abspath(sel)
-                if not sel_p.endswith("\\"):
-                    sel_p += "\\"
-                inst_dir_var.set(sel_p)
-
-        btn_browse = tk.Button(
-            inst_row, text=_t("wiz_browse"), command=_on_browse_inst,
-            bg="#1e293b", fg="#e2e8f0", activebackground="#334155", activeforeground="#ffffff",
-            font=("Segoe UI", 8), relief="flat", padx=8, pady=2, cursor="hand2"
-        )
-        btn_browse.pack(side=tk.RIGHT)
-
-        # 2. Python packages status & progress bar
-        pkg_box = tk.Frame(card, bg="#0b0f19", highlightbackground="#1e293b", highlightthickness=1, padx=10, pady=6)
-        pkg_box.pack(fill=tk.X, pady=(0, 8))
-        lbl_pkg = tk.Label(
-            pkg_box,
-            text=(_t("wiz_pkg_installing") if missing else _t("wiz_pkg_ready")),
-            bg="#0b0f19", fg=("#f8fafc" if missing else "#34d399"), font=("Segoe UI", 8, "bold"), anchor="w"
-        )
-        lbl_pkg.pack(fill=tk.X, pady=(0, 4))
-        prog_canvas = tk.Canvas(pkg_box, width=560, height=8, bg="#090d16", highlightthickness=1, highlightbackground="#334155")
-        prog_canvas.pack(fill=tk.X)
-        prog_rect = prog_canvas.create_rectangle(0, 0, 30 if missing else 640, 8, fill="#0ea5e9" if missing else "#10b981", outline="")
-        prog_canvas.bind("<Configure>", lambda e: prog_canvas.coords(prog_rect, 0, 0, e.width, 8) if not missing or pkgs_ready[0] else None)
-        lbl_pkg_detail = tk.Label(
-            pkg_box,
-            text="",
-            bg="#0b0f19", fg="#94a3b8", font=("Consolas", 8), anchor="w"
-        )
-        if missing:
-            lbl_pkg_detail.pack(fill=tk.X, pady=(3, 0))
-
-        # 3. Autostart radio buttons + pre-filled SMB credentials
-        auto_box = tk.Frame(card, bg="#0b0f19", highlightbackground="#1e293b", highlightthickness=1, padx=10, pady=6)
-        auto_box.pack(fill=tk.X, pady=(0, 8))
-        lbl_auto = tk.Label(
-            auto_box, text=_t("wiz_auto_hdr"), bg="#0b0f19", fg="#38bdf8", font=("Segoe UI", 8, "bold"), anchor="w"
-        )
-        lbl_auto.pack(fill=tk.X, pady=(0, 2))
-
-        init_auto = _safe_autostart_mode(cfg_data.get("autostart_mode") or "after_login")
-        auto_var = tk.StringVar(value=init_auto)
-
-        smb_frame = tk.Frame(auto_box, bg="#111827", padx=8, pady=4)
-        init_smb_srv = str(cfg_data.get("smb_server") or _extract_unc_host_from_paths(cfg_data.get("inputs_dir"), cfg_data.get("outputs_dir")) or "").strip()
-        init_smb_usr = str(cfg_data.get("smb_user") or cfg_data.get("smb_username") or "").strip()
-        init_smb_pwd = str(cfg_data.get("smb_pass") or cfg_data.get("smb_password") or "")
-        smb_srv_var = tk.StringVar(value=init_smb_srv)
-        smb_usr_var = tk.StringVar(value=init_smb_usr)
-        smb_pwd_var = tk.StringVar(value=init_smb_pwd)
-
-        def _adjust_wiz_geometry():
-            try:
-                if not wiz or not wiz.winfo_exists():
-                    return
-                wiz.update_idletasks()
-                req_w = max(650, wiz.winfo_reqwidth() + 8)
-                req_h = max(580, wiz.winfo_reqheight() + 8)
-                cur_geom = wiz.geometry()
-                if "+" in cur_geom:
-                    pos_part = "+" + cur_geom.split("+", 1)[1]
-                    wiz.geometry(f"{req_w}x{req_h}{pos_part}")
-                else:
-                    sw = wiz.winfo_screenwidth()
-                    sh = wiz.winfo_screenheight()
-                    wiz.geometry(f"{req_w}x{req_h}+{max(0, (sw - req_w) // 2)}+{max(0, (sh - req_h) // 2)}")
-            except Exception:
-                pass
-
-        def _toggle_smb_visibility():
-            if auto_var.get() == "before_login":
-                smb_frame.pack(fill=tk.X, pady=(4, 2))
-            else:
-                smb_frame.pack_forget()
-            _adjust_wiz_geometry()
-
-        rb_off = tk.Radiobutton(
-            auto_box, text=_t("wiz_auto_off"), value="off", variable=auto_var, command=_toggle_smb_visibility,
-            bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-            activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-        )
-        rb_off.pack(fill=tk.X, pady=1)
-
-        rb_after = tk.Radiobutton(
-            auto_box, text=_t("wiz_auto_after"), value="after_login", variable=auto_var, command=_toggle_smb_visibility,
-            bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-            activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-        )
-        rb_after.pack(fill=tk.X, pady=1)
-
-        rb_before = tk.Radiobutton(
-            auto_box, text=_t("wiz_auto_before"), value="before_login", variable=auto_var, command=_toggle_smb_visibility,
-            bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-            activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-        )
-        # DOČASNĚ VYPNUTO (2.12.3): volba „před přihlášením“ se nezobrazuje – úloha S4U kvůli chybě Windows maže
-        # uživateli uložená hesla (důvod podrobně u _safe_autostart_mode, CHANGELOG 2.12.3).
-
-        lbl_smb_srv = tk.Label(smb_frame, text=_t("wiz_smb_srv"), bg="#111827", fg="#94a3b8", font=("Segoe UI", 8))
-        lbl_smb_srv.grid(row=0, column=0, sticky="w")
-        tk.Entry(smb_frame, textvariable=smb_srv_var, width=15, bg="#090d16", fg="#f8fafc", insertbackground="#38bdf8", relief="flat", highlightthickness=1, highlightbackground="#334155").grid(row=0, column=1, padx=(4, 8))
-        lbl_smb_usr = tk.Label(smb_frame, text=_t("wiz_smb_usr"), bg="#111827", fg="#94a3b8", font=("Segoe UI", 8))
-        lbl_smb_usr.grid(row=0, column=2, sticky="w")
-        tk.Entry(smb_frame, textvariable=smb_usr_var, width=14, bg="#090d16", fg="#f8fafc", insertbackground="#38bdf8", relief="flat", highlightthickness=1, highlightbackground="#334155").grid(row=0, column=3, padx=(4, 8))
-        lbl_smb_pwd = tk.Label(smb_frame, text=_t("wiz_smb_pwd"), bg="#111827", fg="#94a3b8", font=("Segoe UI", 8))
-        lbl_smb_pwd.grid(row=0, column=4, sticky="w")
-        tk.Entry(smb_frame, textvariable=smb_pwd_var, show="•", width=13, bg="#090d16", fg="#f8fafc", insertbackground="#38bdf8", relief="flat", highlightthickness=1, highlightbackground="#334155").grid(row=0, column=5, padx=(4, 0))
-        _toggle_smb_visibility()
-
-        # 4. Windows Integration Checkboxes (default enabled)
-        int_box = tk.Frame(card, bg="#0b0f19", highlightbackground="#1e293b", highlightthickness=1, padx=10, pady=6)
-        int_box.pack(fill=tk.X, pady=(0, 8))
-        lbl_int = tk.Label(
-            int_box, text=_t("wiz_int_hdr"), bg="#0b0f19", fg="#38bdf8", font=("Segoe UI", 8, "bold"), anchor="w"
-        )
-        lbl_int.pack(fill=tk.X, pady=(0, 2))
-
-        desk_var = tk.BooleanVar(value=bool(cfg_data.get("desktop_shortcut", True)))
-        smenu_var = tk.BooleanVar(value=bool(cfg_data.get("start_menu_shortcut", True)))
-        tray_var = tk.BooleanVar(value=bool(cfg_data.get("tray_minimize", cfg_data.get("start_in_tray", True))))
-
-        cb_desk = tk.Checkbutton(
-            int_box, text=_t("wiz_desk_sc"), variable=desk_var,
-            bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-            activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-        )
-        cb_desk.pack(fill=tk.X, pady=1)
-
-        cb_smenu = tk.Checkbutton(
-            int_box, text=_t("wiz_smenu_sc"), variable=smenu_var,
-            bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-            activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-        )
-        cb_smenu.pack(fill=tk.X, pady=1)
-
-        cb_tray = tk.Checkbutton(
-            int_box, text=_t("wiz_tray_sc"), variable=tray_var,
-            bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-            activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-        )
-        cb_tray.pack(fill=tk.X, pady=1)
-
-        sleep_var = tk.StringVar(value=str(cfg_data.get("sleep_prevention_mode") or "encoding") if str(cfg_data.get("sleep_prevention_mode") or "encoding") in ("encoding", "always", "off") else "encoding")
-        lbl_sleep = tk.Label(int_box, text=_t("w_sleep_mode_lbl"), bg="#0b0f19", fg="#94a3b8", font=("Segoe UI", 8), anchor="w")
-        lbl_sleep.pack(fill=tk.X, pady=(4, 0))
-        sleep_row = tk.Frame(int_box, bg="#0b0f19")
-        sleep_row.pack(fill=tk.X)
-        rb_sleep = []
-        for _val, _key in (("encoding", "w_sleep_encoding"), ("always", "w_sleep_always"), ("off", "w_sleep_off")):
-            _rb = tk.Radiobutton(
-                sleep_row, text=_t(_key), value=_val, variable=sleep_var,
-                bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-                activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-            )
-            _rb.pack(side=tk.LEFT, padx=(0, 10))
-            rb_sleep.append((_rb, _key))
-        wake_var = tk.BooleanVar(value=bool(cfg_data.get("wake_check", True)))
-        cb_wake = tk.Checkbutton(
-            int_box, text=_t("w_wake_check"), variable=wake_var,
-            bg="#0b0f19", fg="#e2e8f0", selectcolor="#0f172a", activebackground="#0b0f19",
-            activeforeground="#38bdf8", font=("Segoe UI", 8), anchor="w", highlightthickness=0, bd=0
-        )
-        cb_wake.pack(fill=tk.X, pady=1)
-        lbl_wake_block = None
-        try:
-            if read_wake_timers_setting() in ("disabled", "important_only"):
-                # Windows nepovoluje časovače probuzení -> volba by nefungovala; vysvětlit, kde se zapíná
-                wake_var.set(False)
-                cb_wake.config(state="disabled")
-                lbl_wake_block = tk.Label(int_box, text=_t("wrk_cap_wake_disabled"), bg="#0b0f19", fg="#fbbf24",
-                                          font=("Segoe UI", 7), anchor="w", justify=tk.LEFT, wraplength=560)
-                lbl_wake_block.pack(fill=tk.X, pady=(0, 2))
-        except Exception:
-            pass
-
-        # 5. Manager URL with live probe indicator
-        url_box = tk.Frame(card, bg="#0b0f19", highlightbackground="#1e293b", highlightthickness=1, padx=10, pady=6)
-        url_box.pack(fill=tk.X, pady=(0, 10))
-        url_hdr = tk.Frame(url_box, bg="#0b0f19")
-        url_hdr.pack(fill=tk.X, pady=(0, 3))
-        lbl_url = tk.Label(
-            url_hdr, text=_t("wiz_url_hdr"), bg="#0b0f19", fg="#38bdf8", font=("Segoe UI", 8, "bold"), anchor="w"
-        )
-        lbl_url.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        init_url = str(cfg_data.get("server_url") or cfg_data.get("manager_url") or "").strip().rstrip("/")
-        if init_url.lower() in ("auto", "http://auto", "https://auto", "none", "null"):
-            init_url = ""
-        url_var = tk.StringVar(value=init_url)
-
-        url_row = tk.Frame(url_box, bg="#0b0f19")
-        url_row.pack(fill=tk.X)
-        url_ent = tk.Entry(
-            url_row, textvariable=url_var, bg="#090d16", fg="#f8fafc",
-            insertbackground="#38bdf8", font=("Consolas", 9), relief="flat",
-            highlightthickness=1, highlightbackground="#334155"
-        )
-        url_ent.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3, padx=(0, 8))
-
-        probe_state = {"status": "checking", "ver": ""}
-        lbl_conn_badge = tk.Label(
-            url_box,
-            text=_t("wiz_probe_checking"),
-            bg="#0b0f19",
-            fg="#fbbf24",
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-            justify="left",
-            wraplength=540
-        )
-        lbl_conn_badge.pack(fill=tk.X, pady=(4, 0), anchor="w")
-
-        def _trigger_url_probe(*_args):
-            u_cand = url_var.get().strip()
-            probe_state["status"] = "checking"
-            lbl_conn_badge.config(text=_t("wiz_probe_checking"), fg="#fbbf24")
-
-            def _bg_probe():
-                target_u = u_cand
-                if not target_u:
-                    try:
-                        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                        s.settimeout(2.0)
-                        s.sendto(b"HB_DISCOVER_MANAGER_V1", ("255.255.255.255", 8383))
-                        data, addr = s.recvfrom(1024)
-                        s.close()
-                        resp = json.loads(data.decode("utf-8", errors="ignore") or "{}")
-                        if resp.get("magic") == "HB_MANAGER_HERE":
-                            target_u = f"http://{addr[0]}:{int(resp.get('port') or 8383)}"
-                    except Exception:
-                        pass
-                ok, ver_s = _probe_manager_url_stdlib(target_u, timeout=2.0)
-
-                def _apply_probe(_ok=ok, _ver=ver_s, _tu=target_u):
-                    try:
-                        if wiz and wiz.winfo_exists():
-                            if _ok:
-                                if not url_var.get().strip() and _tu:
-                                    url_var.set(_tu)
-                                probe_state["status"] = "ok"
-                                probe_state["ver"] = _ver
-                                lbl_conn_badge.config(text=_t("wiz_probe_ok", _ver), fg="#10b981")
-                            else:
-                                probe_state["status"] = "fail"
-                                lbl_conn_badge.config(text=_t("wiz_probe_fail"), fg="#f59e0b")
-                    except Exception:
-                        pass
-
-                try:
-                    if wiz:
-                        wiz.after(0, _apply_probe)
-                except Exception:
-                    pass
-
-            threading.Thread(target=_bg_probe, daemon=True).start()
-
-        btn_verify = tk.Button(
-            url_row, text=_t("wiz_verify_btn"), command=_trigger_url_probe,
-            bg="#1e293b", fg="#38bdf8", activebackground="#334155", activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
-        )
-        btn_verify.pack(side=tk.RIGHT)
-
-        def _refresh_i18n():
-            wiz.title(_t("wiz_title"))
-            lbl_hdr_title.config(text=_t("wiz_hdr_title"))
-            lbl_inst.config(text=_t("wiz_inst_hdr"))
-            btn_browse.config(text=_t("wiz_browse"))
-            if missing and not pkgs_ready[0]:
-                lbl_pkg.config(text=_t("wiz_pkg_installing"))
-            else:
-                lbl_pkg.config(text=_t("wiz_pkg_ready"))
-            lbl_auto.config(text=_t("wiz_auto_hdr"))
-            rb_off.config(text=_t("wiz_auto_off"))
-            rb_after.config(text=_t("wiz_auto_after"))
-            rb_before.config(text=_t("wiz_auto_before"))
-            lbl_smb_srv.config(text=_t("wiz_smb_srv"))
-            lbl_smb_usr.config(text=_t("wiz_smb_usr"))
-            lbl_smb_pwd.config(text=_t("wiz_smb_pwd"))
-            lbl_int.config(text=_t("wiz_int_hdr"))
-            cb_desk.config(text=_t("wiz_desk_sc"))
-            cb_smenu.config(text=_t("wiz_smenu_sc"))
-            cb_tray.config(text=_t("wiz_tray_sc"))
-            lbl_sleep.config(text=_t("w_sleep_mode_lbl"))
-            for _rb, _key in rb_sleep:
-                _rb.config(text=_t(_key))
-            cb_wake.config(text=_t("w_wake_check"))
-            if lbl_wake_block is not None:
-                lbl_wake_block.config(text=_t("wrk_cap_wake_disabled"))
-            lbl_url.config(text=_t("wiz_url_hdr"))
-            btn_verify.config(text=_t("wiz_verify_btn"))
-            if pkgs_ready[0]:
-                btn_start.config(text=_t("wiz_btn_ready"))
-            else:
-                btn_start.config(text=_t("wiz_btn_waiting"))
-            st = probe_state.get("status")
-            if st == "ok":
-                lbl_conn_badge.config(text=_t("wiz_probe_ok", probe_state.get("ver", "")))
-            elif st == "fail":
-                lbl_conn_badge.config(text=_t("wiz_probe_fail"))
-            elif st == "checking":
-                lbl_conn_badge.config(text=_t("wiz_probe_checking"))
-            _adjust_wiz_geometry()
-
-        def _set_language(lang_code: str):
-            cur_lang[0] = lang_code
-            if wc:
-                wc.set_worker_lang(lang_code)
-            cfg_data["ui_lang"] = lang_code
-            cfg_data["lang"] = lang_code
-            try:
-                with open(cfg_path, "w", encoding="utf-8") as f:
-                    json.dump(cfg_data, f, indent=4, ensure_ascii=False)
-            except Exception:
-                pass
-            lang_mbtn.config(text=f"{lang_code.upper()} ▾")
-            _populate_wiz_lang_menu()
-            _refresh_i18n()
-
-        # 6. Save & Launch button
-
-        def _on_save_and_start():
-            if not pkgs_ready[0]:
-                return
-            raw_inst = inst_dir_var.get().strip() or default_inst_path
-            chosen_dir = os.path.abspath(raw_inst) if is_app_subfolder else current_package_root
-            if other_root and wc and (wc.win_same_dir(chosen_dir, other_root) or wc.win_path_inside(chosen_dir, other_root)):
-                # the existing installation lives there: installing over it would mix two copies (or fail on a locked exe)
-                try:
-                    messagebox.showerror(_t("wiz_title"), _t("w_dup_same_folder", other_root), parent=wiz)
-                except Exception:
-                    pass
-                return
-            moved_folder = False
-            active_base_dir = base_dir
-            active_cfg_path = cfg_path
-
-            if os.path.normcase(chosen_dir) != os.path.normcase(current_package_root):
-                try:
-                    os.makedirs(chosen_dir, exist_ok=True)
-                    target_app = os.path.join(chosen_dir, "app")
-                    os.makedirs(target_app, exist_ok=True)
-                    for item in os.listdir(current_package_root):
-                        if item.lower() == "app":
-                            continue
-                        s = os.path.join(current_package_root, item)
-                        d = os.path.join(chosen_dir, item)
-                        if os.path.isfile(s):
-                            shutil.copy2(s, d)
-                        elif os.path.isdir(s):
-                            shutil.copytree(s, d, dirs_exist_ok=True)
-                    for item in os.listdir(base_dir):
-                        s = os.path.join(base_dir, item)
-                        d = os.path.join(target_app, item)
-                        if os.path.isdir(s):
-                            shutil.copytree(s, d, dirs_exist_ok=True)
-                        else:
-                            shutil.copy2(s, d)
-                    # Zkopírovat Uninstall_Worker.bat i přímo do kořene instalace (pro snadnou odinstalaci)
-                    for uninst_src in (os.path.join(current_package_root, "Uninstall_Worker.bat"), os.path.join(base_dir, "Uninstall_Worker.bat")):
-                        if os.path.isfile(uninst_src):
-                            try:
-                                shutil.copy2(uninst_src, os.path.join(chosen_dir, "Uninstall_Worker.bat"))
-                                shutil.copy2(uninst_src, os.path.join(target_app, "Uninstall_Worker.bat"))
-                            except Exception:
-                                pass
-                            break
-                    active_base_dir = target_app
-                    active_cfg_path = os.path.join(active_base_dir, "config.json")
-                    moved_folder = True
-                except Exception as err:
-                    err_msg = _t("wiz_inst_err", chosen_dir, err)
-                    try:
-                        messagebox.showerror(_t("wiz_title"), err_msg, parent=wiz)
-                    except Exception:
-                        pass
-                    return
-
-            sel_auto = _safe_autostart_mode(auto_var.get() or "after_login")
-            raw_u = url_var.get().strip().rstrip("/")
-            if raw_u and not re.match(r"^https?://", raw_u, re.IGNORECASE):
-                raw_u = "http://" + raw_u.lstrip("/")
-            if raw_u:
-                cfg_data["server_url"] = raw_u
-                cfg_data["manager_url"] = raw_u
-            cfg_data["install_dir"] = chosen_dir
-            cfg_data["autostart_mode"] = sel_auto
-            cfg_data["run_on_startup"] = (sel_auto == "after_login")
-            cfg_data["run_before_login"] = (sel_auto == "before_login")
-            cfg_data["smb_server"] = smb_srv_var.get().strip()
-            cfg_data["smb_user"] = smb_usr_var.get().strip()
-            cfg_data["smb_pass"] = smb_pwd_var.get()
-            cfg_data["smb_username"] = cfg_data["smb_user"]
-            cfg_data["smb_password"] = cfg_data["smb_pass"]
-            cfg_data["desktop_shortcut"] = bool(desk_var.get())
-            cfg_data["start_menu_shortcut"] = bool(smenu_var.get())
-            cfg_data["tray_minimize"] = bool(tray_var.get())
-            cfg_data["start_in_tray"] = bool(tray_var.get())      # do 2.16.0-dev.18 se volba z průvodce ztratila
-            cfg_data["sleep_prevention_mode"] = sleep_var.get() if sleep_var.get() in ("encoding", "always", "off") else "encoding"
-            cfg_data["wake_check"] = bool(wake_var.get())
-            cfg_data["desktop_shortcut_created"] = True
-            cfg_data["first_run_completed"] = True
-            cfg_data["first_run_just_completed"] = True
-            cfg_data["lang"] = cur_lang[0]
-            cfg_data["ui_lang"] = cur_lang[0]
-
-            try:
-                with open(active_cfg_path, "w", encoding="utf-8") as wf:
-                    json.dump(cfg_data, wf, indent=4, ensure_ascii=False)
-            except Exception:
-                pass
-
-            _create_or_remove_windows_shortcuts(active_base_dir, cfg_data["desktop_shortcut"], cfg_data["start_menu_shortcut"])
-            _apply_autostart_in_windows_early(active_base_dir, py_exe, dict(cfg_data))
-
-            wizard_completed[0] = True
-
-            if moved_folder:
-                try:
-                    target_exe, target_workdir = _resolve_launcher_target_and_workdir(active_base_dir)
-                    cflags = 0x08000000 if os.name == "nt" else 0
-                    if os.path.isfile(target_exe) and target_exe.lower().endswith(".exe"):
-                        subprocess.Popen([target_exe], cwd=target_workdir, creationflags=cflags)
-                    else:
-                        target_worker_script = os.path.join(active_base_dir, "worker.pyw")
-                        pyw_cand = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-                        spawn_exe = pyw_cand if os.path.isfile(pyw_cand) else py_exe
-                        subprocess.Popen([spawn_exe, target_worker_script], cwd=active_base_dir, creationflags=cflags)
-                    try:
-                        wiz.destroy()
-                    except Exception:
-                        pass
-                    sys.exit(0)
-                except Exception:
-                    pass
-
-            try:
-                wiz.destroy()
-            except Exception:
-                pass
-
-        btn_start = tk.Button(
-            card,
-            text=(_t("wiz_btn_waiting") if missing else _t("wiz_btn_ready")),
-            command=_on_save_and_start,
-            state=(tk.DISABLED if missing else tk.NORMAL),
-            bg=("#334155" if missing else "#10b981"),
-            fg="#ffffff",
-            activebackground="#059669",
-            activeforeground="#ffffff",
-            disabledforeground="#94a3b8",
-            font=("Segoe UI", 10, "bold"),
-            relief="flat",
-            pady=8,
-            cursor="hand2"
-        )
-        btn_start.pack(fill=tk.X, side=tk.BOTTOM)
-
-        _set_language(cur_lang[0])
-        _trigger_url_probe()
-
-        if missing:
-            done_evt = threading.Event()
-            step_state = {"pct": 12, "msg": ""}
-
-            def _install_worker():
-                try:
-                    step_state["pct"] = 20
-                    step_state["msg"] = "ensurepip --upgrade..."
-                    subprocess.run(
-                        [py_exe, "-m", "ensurepip", "--upgrade"],
-                        creationflags=cflags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180
-                    )
-                except Exception:
-                    pass
-                try:
-                    step_state["pct"] = 35
-                    step_state["msg"] = "pip install requests psutil pillow..."
-                    pip_cmd = [py_exe, "-m", "pip", "install", "--disable-pip-version-check", "requests", "psutil", "pillow"]
-                    proc = subprocess.Popen(
-                        pip_cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True, encoding="utf-8",
-                        errors="replace",
-                        creationflags=cflags
-                    )
-                    for raw_line in proc.stdout:
-                        line = raw_line.strip()
-                        if line:
-                            if len(line) > 75:
-                                line = line[:72] + "..."
-                            step_state["msg"] = line
-                            if "Collecting" in line:
-                                step_state["pct"] = min(80, step_state.get("pct", 35) + 10)
-                            elif "Downloading" in line:
-                                step_state["pct"] = min(85, step_state.get("pct", 35) + 5)
-                            elif "Installing" in line:
-                                step_state["pct"] = 90
-                    proc.wait(timeout=300)
-                    if proc.returncode != 0:
-                        proc2 = subprocess.Popen(
-                            [py_exe, "-m", "pip", "install", "--user", "--disable-pip-version-check", "requests", "psutil", "pillow"],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT,
-                            text=True, encoding="utf-8",
-                            errors="replace",
-                            creationflags=cflags
-                        )
-                        for raw_line in proc2.stdout:
-                            line = raw_line.strip()
-                            if line:
-                                if len(line) > 75:
-                                    line = line[:72] + "..."
-                                step_state["msg"] = line
-                        proc2.wait(timeout=300)
-                except Exception as ex:
-                    step_state["msg"] = str(ex)
-                step_state["pct"] = 100
-                done_evt.set()
-
-            threading.Thread(target=_install_worker, daemon=True).start()
-            anim_pct = 10.0
-
-            def _tick_pkg_install():
-                nonlocal anim_pct
-                if not wiz or not wiz.winfo_exists():
-                    return
-                if not done_evt.is_set():
-                    target_p = float(step_state.get("pct", 12))
-                    if anim_pct < target_p:
-                        anim_pct = min(target_p, anim_pct + 2.0)
-                    elif anim_pct < 92.0:
-                        anim_pct += 0.35
-                    full_w = max(510.0, float(prog_canvas.winfo_width() or 560.0))
-                    w_px = int(max(20.0, min(full_w, (anim_pct / 100.0) * full_w)))
-                    prog_canvas.coords(prog_rect, 0, 0, w_px, 8)
-                    cur_msg = step_state.get("msg", "")
-                    if cur_msg:
-                        try:
-                            lbl_pkg_detail.config(text=cur_msg)
-                        except Exception:
-                            pass
-                    wiz.after(50, _tick_pkg_install)
-                else:
-                    importlib.invalidate_caches()
-                    pkgs_ready[0] = True
-                    full_w = max(510, int(prog_canvas.winfo_width() or 560))
-                    prog_canvas.coords(prog_rect, 0, 0, full_w, 8)
-                    prog_canvas.itemconfig(prog_rect, fill="#10b981")
-                    lbl_pkg.config(
-                        text=_t("wiz_pkg_ready"),
-                        fg="#34d399"
-                    )
-                    try:
-                        lbl_pkg_detail.pack_forget()
-                    except Exception:
-                        pass
-                    btn_start.config(
-                        text=_t("wiz_btn_ready"),
-                        state=tk.NORMAL,
-                        bg="#10b981"
-                    )
-                    _adjust_wiz_geometry()
-                    if first_run_done:
-                        wizard_completed[0] = True
-                        wiz.after(300, wiz.destroy)
-
-            wiz.after(50, _tick_pkg_install)
-
-        wiz.mainloop()
+        win = FirstRunWindow(base_dir, cfg_path, cfg, py_exe)
+        leave = bool(other_root) and win.ask_existing(other_root) != "here"
+        leave = leave or (bool(missing) and not win.install())
+        leave = leave or (not first_run_done and win.setup(other_root) != "ok")
     except Exception:
-        if wiz is not None:
-            try:
-                wiz.destroy()
-            except Exception:
-                pass
+        _log_first_run_error(base_dir)                   # okno nejde ukázat: worker se spustí s výchozím nastavením
+    finally:
+        if win is not None:
+            win.destroy()
+    if leave:
+        sys.exit(0)
     importlib.invalidate_caches()
+
+
+def _log_first_run_error(base_dir: str):
+    """Chyba okna prvního spuštění do cluster_debug.log (log programu ještě neběží)."""
+    try:
+        with open(os.path.join(base_dir, "cluster_debug.log"), "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] First run window failed:\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
 
 
 def _selftest_ensure_packages():
@@ -1885,12 +2799,7 @@ try:
 except Exception:
     psutil = None
 
-try:
-    from PIL import Image, ImageDraw, ImageTk
-    _HAS_PIL_TK = True
-except Exception:
-    Image = ImageDraw = ImageTk = None
-    _HAS_PIL_TK = False
+_load_pillow()
 
 UDP_DISCOVERY_PORT = 8383
 KOFI_URL = "https://ko-fi.com/maseklab"
@@ -2420,28 +3329,6 @@ try:
             LOCAL_TEMP_DIR = _tmp_ready
 except Exception:
     pass
-
-
-def apply_windows_dark_titlebar(tk_win):
-    """Tmavý titulkový pruh Windows 11 v barvě hlavičky okna (bere ji z palety okna)."""
-    def _bgr(c):
-        return int(c[5:7] + c[3:5] + c[1:3], 16)
-    try:
-        tk_win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(tk_win.winfo_id()) or tk_win.winfo_id()
-        dark_v = ctypes.c_int(1)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_v), ctypes.sizeof(dark_v))
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark_v), ctypes.sizeof(dark_v))
-        cap_col = ctypes.c_int(_bgr(TH.head))
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap_col), ctypes.sizeof(cap_col))
-        txt_col = ctypes.c_int(_bgr(TH.text))
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(txt_col), ctypes.sizeof(txt_col))
-    except Exception:
-        pass
-
-
-def _top_hwnd(tk_win):
-    return ctypes.windll.user32.GetParent(tk_win.winfo_id()) or tk_win.winfo_id()
 
 
 def window_cloak(tk_win, on: bool) -> bool:
@@ -3422,857 +4309,6 @@ def _render_kofi_photo_fallback(is_evening: bool, color_hex: str, size: int = 24
     return tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
 
 
-# ==============================================================================
-# OKNO WORKERU (2.16.0-dev.19): barvy, ikony a stavební prvky ve stylu webu
-# ==============================================================================
-# Všechny barvy okna jsou JEN tady (WIN_THEMES). Až půjde v Manageru vybrat barevné téma, přibude tu jeho sloupec a okno se
-# překreslí přes TH.use(název) + WorkerWindow.rebuild() – v kódu okna se žádná barva nepíše (hlídá test t59).
-# Hodnoty = styl webu (.hb-* v index.html); poloprůhledné barvy webu jsou tu složené na pozadí karty, Tk průhlednost neumí.
-WIN_THEMES = {
-    "dark": {
-        "head": "#040814", "head_line": "#141d2e",                                   # hlavička a patička okna
-        "bg": "#090d16", "card": "#0f172a", "line": "#1e293b", "row_line": "#172033",
-        "field": "#1e293b", "field_line": "#475569",
-        "strong": "#ffffff", "text": "#f1f5f9", "label": "#e2e8f0", "text2": "#cbd5e1", "muted": "#94a3b8", "dim": "#64748b",
-        "accent": "#38bdf8", "accent_t": "#7dd3fc", "accent_fill": "#0284c7", "select": "#0369a1",
-        "ok": "#34d399", "ok_t": "#6ee7b7", "warn": "#fbbf24", "warn_t": "#fcd34d", "err": "#fb7185", "err_t": "#fda4af",
-        "tab_off": "#a3b1c6", "tab_on": "#06283f", "tab_on_line": "#0369a1",
-        "side_on": "#0b2a40", "side_on_line": "#0369a1", "side_on_t": "#e0f2fe",
-        "seg_line": "#334155", "seg_hot": "#1e293b", "seg_off": "#94a3b8",
-        "sw_off": "#334155", "sw_on": "#0284c7", "sw_intake": "#059669", "knob": "#ffffff",
-        "core_on": "#0369a1", "core_on_line": "#38bdf8", "ecore_on": "#047857", "ecore_on_line": "#34d399",
-        "core_off": "#0b1220", "core_off_line": "#334155",
-        "log_bg": "#05080f", "log_info": "#7dd3fc",
-        "track": "#1e293b", "load_track": "#1b2537", "load_hb": "#0ea5e9", "load_sys": "#a3afc2",
-        "shade": "#05080f", "dialog_line": "#334155", "tip_bg": "#0b1220", "tip_line": "#334155", "thumb": "#334155",
-        "menu_bg": "#1e293b", "menu_t": "#f8fafc", "menu_on": "#0284c7", "menu_on_t": "#ffffff",
-        "kofi": "#94a3b8", "kofi_hot": "#fbbf24",
-        # tlačítko: (výplň, okraj, písmo, výplň pod myší, okraj pod myší, písmo pod myší)
-        "btn": {
-            "pri": ("#0284c7", "#0ea5e9", "#ffffff", "#0ea5e9", "#38bdf8", "#ffffff"),
-            "sec": ("#1e293b", "#475569", "#e2e8f0", "#334155", "#64748b", "#ffffff"),
-            "warn": ("#b45309", "#f59e0b", "#ffffff", "#d97706", "#fbbf24", "#ffffff"),
-            "danger": ("#31162a", "#9f1239", "#fda4af", "#be123c", "#f43f5e", "#ffffff"),
-            "mute": (None, None, "#94a3b8", "#1e293b", "#1e293b", "#f1f5f9"),
-            "armed": ("#e11d48", "#fb7185", "#ffffff", "#f43f5e", "#fda4af", "#ffffff"),
-            "violet": ("#1a1538", "#4c3a8f", "#ddd6fe", "#2b2160", "#7c3aed", "#ffffff"),     # Pozastavit převody
-            "amber": ("#3e271d", "#b45309", "#fcd34d", "#5a3413", "#f59e0b", "#fde68a"),      # Pokračovat v převodech
-        },
-        # štítek: (výplň, okraj, písmo)
-        "chip": {
-            "sky": ("#0b2237", "#0369a1", "#7dd3fc"), "emerald": ("#0b3031", "#047857", "#6ee7b7"),
-            "amber": ("#3e271d", "#b45309", "#fcd34d"), "rose": ("#3a152f", "#be123c", "#fda4af"),
-            "slate": ("#0f172a", "#475569", "#cbd5e1"), "indigo": ("#222158", "#4f46e5", "#c7d2fe"),
-            "tag": ("#0b1220", "#334155", "#cbd5e1"), "hw": ("#0f172a", "#94a3b8", "#f1f5f9"),
-            "run": ("#047857", "#047857", "#ffffff"), "stop": ("#b45309", "#b45309", "#ffffff"),
-            "copy": ("#0e7490", "#0e7490", "#ffffff"), "premux": ("#0f766e", "#0f766e", "#ffffff"),
-            "prep": ("#334155", "#334155", "#ffffff"),
-        },
-        # karta převodu podle stavu: (levý okraj, pruh, procenta)
-        "job": {
-            "run": ("#10b981", "#10b981", "#34d399"), "step": ("#10b981", "#0ea5e9", "#7dd3fc"),
-            "stop": ("#f59e0b", "#d97706", "#fbbf24"), "copy": ("#06b6d4", "#06b6d4", "#67e8f9"),
-            "premux": ("#14b8a6", "#14b8a6", "#5eead4"), "prep": ("#64748b", "#64748b", "#cbd5e1"),
-        },
-        # pruh se stavem: (výplň, okraj, čára vlevo a ikona, písmo, výplň postupu, dráha postupu)
-        "banner": {
-            "violet": ("#1f1b44", "#4c1d95", "#8b5cf6", "#ddd6fe", "#8b5cf6", "#1e1b3a"),
-            "sky": ("#0c2438", "#075985", "#0ea5e9", "#bae6fd", "#0ea5e9", "#10304a"),
-            "amber": ("#2c2018", "#92400e", "#f59e0b", "#fde68a", "#f59e0b", "#3b2a1a"),
-            "rose": ("#2c1526", "#9f1239", "#f43f5e", "#fecdd3", "#f43f5e", "#3b1c2f"),
-        },
-    },
-}
-
-
-class _WinTheme:
-    """Barvy právě použitého tématu jako vlastnosti (TH.card, TH.btn["pri"] …)."""
-
-    def __init__(self):
-        self.name = ""
-        self.use("dark")
-
-    def use(self, name: str) -> bool:
-        """Přepne téma; True = je jiné než dosud (okno je potřeba překreslit)."""
-        name = name if name in WIN_THEMES else "dark"
-        changed = name != self.name
-        self.name = name
-        self.__dict__.update(WIN_THEMES[name])
-        return changed
-
-
-TH = _WinTheme()
-
-# Ikony = SVG_ICONS z app.js (Heroicons a Tabler Icons, MIT), jen ty, které okno používá
-WIN_ICONS = {
-    'pause': ("M6 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12", "M14 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12",),
-    'play': ("M7 4v16l13 -8l-13 -8",),
-    'intake-on': ("M11.5 12h3", "M3 21h18", "M5 21v-16a2 2 0 0 1 2 -2h6m4 10.5v7.5", "M21 7h-7m3 -3l-3 3l3 3",),
-    'intake-off': ("M12.5 12h3", "M3 21h18", "M6 21v-16a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v16",),
-    'bolt': ("M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z",),
-    'cog': ("M10.343 3.94c.09-.542.56-.94 1.11-.94h1.093c.55 0 1.02.398 1.11.94l.149.894c.07.424.384.764.78.93.398.164.855.142 1.205-.108l.737-.527a1.125 1.125 0 011.45.12l.773.774c.39.389.44 1.002.12 1.45l-.527.737c-.25.35-.272.806-.107 1.204.165.397.505.71.93.78l.893.15c.543.09.94.56.94 1.109v1.094c0 .55-.397 1.02-.94 1.11l-.893.149c-.425.07-.765.383-.93.78-.165.398-.143.854.107 1.204l.527.738c.32.447.269 1.06-.12 1.45l-.774.773a1.125 1.125 0 01-1.449.12l-.738-.527c-.35-.25-.806-.272-1.203-.107-.397.165-.71.505-.781.929l-.149.894c-.09.542-.56.94-1.11.94h-1.094c-.55 0-1.019-.398-1.11-.94l-.148-.894c-.071-.424-.384-.764-.781-.93-.398-.164-.854-.142-1.204.108l-.738.527c-.447.32-1.06.269-1.45-.12l-.773-.774a1.125 1.125 0 01-.12-1.45l.527-.737c.25-.35.273-.806.108-1.204-.165-.397-.505-.71-.93-.78l-.894-.15c-.542-.09-.94-.56-.94-1.109v-1.094c0 .55.398-1.02.94-1.11l.894-.149c.424-.07.765-.383.93-.78.165-.398.143-.854-.107-1.204l-.527-.738a1.125 1.125 0 01.12-1.45l.773-.773a1.125 1.125 0 011.45-.12l.737.527c.35.25.807.272 1.204.107.397-.165.71-.505.78-.929l.15-.894z", "M15 12a3 3 0 11-6 0 3 3 0 016 0z",),
-    'stop-sign': ("M7.86 2.0L16.14 2.0L22.0 7.86L22.0 16.14L16.14 22.0L7.86 22.0L2.0 16.14L2.0 7.86L7.86 2.0Z", "M9.5 9.5l5 5m0-5l-5 5",),
-    'search': ("M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z",),
-    'save': ("M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0111.186 0z",),
-    'x': ("M6 18L18 6M6 6l12 12",),
-    'check': ("M4.5 12.75l6 6 9-13.5",),
-    'alert': ("M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z",),
-    'info': ("M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z",),
-    'clock': ("M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z",),
-    'folder': ("M2.25 12.75V12A2.25 2.25 0 014.5 9.75h15A2.25 2.25 0 0121.75 12v.75m-8.69-6.44l-2.12-2.12a1.5 1.5 0 00-1.061-.44H4.5A2.25 2.25 0 002.25 6v12a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9a2.25 2.25 0 00-2.25-2.25h-5.379a1.5 1.5 0 01-1.06-.44z",),
-    'server': ("M4.0 3.0h16.0a2.0 2.0 0 0 1 2.0 2.0v4.0a2.0 2.0 0 0 1 -2.0 2.0h-16.0a2.0 2.0 0 0 1 -2.0 -2.0v-4.0a2.0 2.0 0 0 1 2.0 -2.0z", "M4.0 13.0h16.0a2.0 2.0 0 0 1 2.0 2.0v4.0a2.0 2.0 0 0 1 -2.0 2.0h-16.0a2.0 2.0 0 0 1 -2.0 -2.0v-4.0a2.0 2.0 0 0 1 2.0 -2.0z", "M6 7L6.01 7", "M6 17L6.01 17",),
-    'terminal': ("M6.75 7.5l3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0021 18V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v12a2.25 2.25 0 002.25 2.25z",),
-    'film': ("M3.375 19.5h17.25m-17.25 0a1.125 1.125 0 01-1.125-1.125M3.375 19.5h1.5C5.496 19.5 6 18.996 6 18.375m-3.75 0V5.625m0 12.75v-1.5c0-.621.504-1.125 1.125-1.125m18.375 2.625V5.625m0 12.75c0 .621-.504 1.125-1.125 1.125m1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125m0 3.75h-1.5A1.125 1.125 0 0118 18.375M20.625 4.5H3.375m17.25 0c.621 0 1.125.504 1.125 1.125M20.625 4.5h-1.5C18.504 4.5 18 5.004 18 5.625m3.75 0v1.5c0 .621-.504 1.125-1.125 1.125M3.375 4.5c-.621 0-1.125.504-1.125 1.125M3.375 4.5h1.5C5.496 4.5 6 5.004 6 5.625m-3.75 0v1.5c0 .621.504 1.125 1.125 1.125m0 0h1.5m-1.5 0c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125m1.5-3.75C5.496 8.25 6 7.746 6 7.125v-1.5M4.875 8.25C5.496 8.25 6 8.754 6 9.375v1.5m0-5.25v5.25m0-5.25C6 5.004 6.504 4.5 7.125 4.5h9.75c.621 0 1.125.504 1.125 1.125m1.125 2.625h1.5m-1.5 0A1.125 1.125 0 0118 7.125v-1.5m1.125 2.625c-.621 0-1.125.504-1.125 1.125v1.5m2.625-2.625c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125M18 5.625v5.25M7.125 12h9.75m-9.75 0A1.125 1.125 0 016 10.875M7.125 12C6.504 12 6 12.504 6 13.125m0-2.25C6 11.496 5.496 12 4.875 12M18 10.875c0 .621-.504 1.125-1.125 1.125M18 10.875c0 .621.504 1.125 1.125 1.125m-2.25 0c.621 0 1.125.504 1.125 1.125m-12 5.25v-5.25m0 5.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125m-12 0v-1.5c0-.621-.504-1.125-1.125-1.125M18 18.375v-5.25m0 5.25v-1.5c0-.621.504-1.125 1.125-1.125M18 13.125v1.5c0 .621.504 1.125 1.125 1.125M18 13.125c0-.621.504-1.125 1.125-1.125M6 13.125v1.5c0 .621-.504 1.125-1.125 1.125M6 13.125C6 12.504 5.496 12 4.875 12m-1.5 0h1.5m-1.5 0c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125M19.125 12h1.5m0 0c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125m-17.25 0h1.5m14.25 0h1.5",),
-    'refresh': ("M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99",),
-    'arrow-up-circle': ("M15 11.25l-3-3m0 0l-3 3m3-3v7.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z",),
-    'copy': ("M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75a9.06 9.06 0 011.5.124m7.5 10.376h3.375c.621 0 1.125-.504 1.125-1.125V11.25c0-4.46-3.243-8.161-7.5-8.876a9.06 9.06 0 00-1.5-.124H9.375c-.621 0-1.125.504-1.125 1.125v3.5m7.5 10.375H9.375a1.125 1.125 0 01-1.125-1.125v-9.25m12 6.625v-1.875a3.375 3.375 0 00-3.375-3.375h-1.5a1.125 1.125 0 01-1.125-1.125v-1.5a3.375 3.375 0 00-3.375-3.375H9.75",),
-    'trash': ("M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0",),
-    'moon': ("M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z",),
-    'desktop': ("M9 17.25v1.007a3 3 0 01-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0115 18.257V17.25m6-12V15a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 15V5.25m18 0A2.25 2.25 0 0018.75 3H5.25A2.25 2.25 0 003 5.25m18 0V12a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 12V5.25",),
-    'chevron-down': ("M19.5 8.25l-7.5 7.5-7.5-7.5",),
-    'cpu': ("M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 002.25-2.25V6.75a2.25 2.25 0 00-2.25-2.25H6.75A2.25 2.25 0 004.5 6.75v10.5a2.25 2.25 0 002.25 2.25zm.75-12h9v9h-9v-9z",),
-    'gpu': ("M3 5.25v14.25M3 7.5h16.5a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H3m4.5 0v2.25h9V16.5m-6-2.25a2.25 2.25 0 100-4.5 2.25 2.25 0 000 4.5zm5.25-3.75v3m2.25-3v3",),
-    'disk-hold': ("M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0", "M4 6v6a8 3 0 0 0 16 0v-6", "M4 12v6a8 3 0 0 0 16 0v-6",),
-    'relay': ("M21 17l-18 0", "M6 10l-3 -3l3 -3", "M3 7l18 0", "M18 20l3 -3l-3 -3",),
-    'shield': ("M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z",),
-    'download': ("M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3",),
-    'wrench': ("M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z",),
-}
-
-
-_SVG_NUM = re.compile(r"[+-]?(?:\d+\.\d+|\d+\.|\.\d+|\d+)(?:[eE][+-]?\d+)?")
-
-
-def _svg_arc(x1, y1, rx, ry, phi, large, sweep, x2, y2, n=18):
-    """Oblouk SVG (koncové body) → body lomené čáry."""
-    if rx == 0 or ry == 0 or (x1 == x2 and y1 == y2):
-        return [(x2, y2)]
-    ph = math.radians(phi)
-    c, s = math.cos(ph), math.sin(ph)
-    dx, dy = (x1 - x2) / 2.0, (y1 - y2) / 2.0
-    xp, yp = c * dx + s * dy, -s * dx + c * dy
-    rx, ry = abs(rx), abs(ry)
-    lam = xp * xp / (rx * rx) + yp * yp / (ry * ry)
-    if lam > 1:
-        rx, ry = rx * math.sqrt(lam), ry * math.sqrt(lam)
-    num = rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp
-    den = rx * rx * yp * yp + ry * ry * xp * xp
-    k = math.sqrt(max(0.0, num / den)) if den else 0.0
-    if bool(large) == bool(sweep):
-        k = -k
-    cxp, cyp = k * rx * yp / ry, -k * ry * xp / rx
-    cx, cy = c * cxp - s * cyp + (x1 + x2) / 2.0, s * cxp + c * cyp + (y1 + y2) / 2.0
-    a1 = math.atan2((yp - cyp) / ry, (xp - cxp) / rx)
-    d = math.atan2((-yp - cyp) / ry, (-xp - cxp) / rx) - a1
-    if sweep and d < 0:
-        d += 2 * math.pi
-    elif not sweep and d > 0:
-        d -= 2 * math.pi
-    out = []
-    for i in range(1, n + 1):
-        a = a1 + d * i / n
-        ex, ey = rx * math.cos(a), ry * math.sin(a)
-        out.append((c * ex - s * ey + cx, s * ex + c * ey + cy))
-    return out
-
-
-def _svg_split_arc_flags(d: str) -> str:
-    """Příznaky oblouku bývají bez mezer („0 011.5 0“) – oddělit je, ať se dají číst jako čísla."""
-    res, pos = [], 0
-    for m in re.finditer(r"[Aa]([^A-Za-z]*)", d):
-        res.append(d[pos:m.start()])
-        body, vals, j = m.group(1), [], 0
-        while j < len(body):
-            if body[j] in " ,\t\n":
-                j += 1
-                continue
-            if len(vals) % 7 in (3, 4):
-                vals.append(body[j])
-                j += 1
-                continue
-            k = _SVG_NUM.match(body, j)
-            if not k:
-                break
-            vals.append(k.group(0))
-            j = k.end()
-        res.append(m.group(0)[0] + " ".join(vals) + " ")
-        pos = m.end()
-    res.append(d[pos:])
-    return "".join(res)
-
-
-def _svg_path_lines(d: str):
-    """Cesta SVG → seznam (body, uzavřená). Stačí příkazy, které mají ikony webu."""
-    toks = re.findall(r"[MmLlHhVvCcSsAaZz]|" + _SVG_NUM.pattern, _svg_split_arc_flags(d))
-    i, cmd, x, y, sx, sy, px, py = 0, "", 0.0, 0.0, 0.0, 0.0, None, None
-    out, cur = [], []
-
-    def num():
-        nonlocal i
-        v = float(toks[i])
-        i += 1
-        return v
-
-    def pt(rel):
-        a, b = num(), num()
-        return (x + a, y + b) if rel else (a, b)
-    while i < len(toks):
-        if toks[i].isalpha():
-            cmd = toks[i]
-            i += 1
-            if cmd in "Zz":
-                if cur:
-                    out.append((cur, True))
-                x, y, cur, px, py = sx, sy, [], None, None
-                continue
-        rel, c = cmd.islower(), cmd.upper()
-        if c == "M":
-            x, y = pt(rel)
-            if cur:
-                out.append((cur, False))
-            cur, sx, sy, px, py = [(x, y)], x, y, None, None
-            cmd = "l" if rel else "L"
-            continue
-        if not cur:
-            cur = [(x, y)]
-        if c == "L":
-            x, y = pt(rel)
-            cur.append((x, y))
-        elif c == "H":
-            x = num() + (x if rel else 0.0)
-            cur.append((x, y))
-        elif c == "V":
-            y = num() + (y if rel else 0.0)
-            cur.append((x, y))
-        elif c in "CS":
-            if c == "C":
-                x1, y1 = pt(rel)
-            else:
-                x1, y1 = (2 * x - px, 2 * y - py) if px is not None else (x, y)
-            x2, y2 = pt(rel)
-            ex, ey = pt(rel)
-            for k in range(1, 13):
-                t = k / 12.0
-                u = 1 - t
-                cur.append((u ** 3 * x + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t ** 3 * ex,
-                            u ** 3 * y + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t ** 3 * ey))
-            x, y, px, py = ex, ey, x2, y2
-            continue
-        elif c == "A":
-            rx, ry, rot, la, sw = num(), num(), num(), num(), num()
-            ex, ey = pt(rel)
-            cur.extend(_svg_arc(x, y, rx, ry, rot, la, sw, ex, ey))
-            x, y = ex, ey
-        else:
-            break
-        px = py = None
-    if cur:
-        out.append((cur, False))
-    return out
-
-
-def ui_mix(a: str, b: str, k: float) -> str:
-    """Barva a smíchaná s b (k = podíl a)."""
-    pa, pb = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#%02x%02x%02x" % tuple(int(round(x * k + y * (1 - k))) for x, y in zip(pa, pb))
-
-
-class UiKit:
-    """Zvětšení, písma a obrázky jednoho okna. Velikosti se zadávají v bodech při 100 % a násobí se zvětšením Windows,
-    i písmo – při 125–200 % se proto nic neořízne. Zaoblené a vyhlazené tvary Tk neumí, kreslí je Pillow (worker si ho
-    instaluje sám); bez něj zůstanou tvary hranaté a ikony prázdné, ovládání funguje stejně."""
-
-    def __init__(self, root, scale: float = 0.0, family: str = "Segoe UI", mono: str = "Consolas"):
-        self.root = root
-        if not scale:
-            try:
-                scale = float(root.winfo_fpixels("1i")) / 96.0
-            except Exception:
-                scale = 1.0
-        self.s = max(1.0, min(4.0, scale))
-        self.family, self.mono_f = family, mono
-        self._fonts, self._img = {}, {}
-        self._tip, self._tip_job, self._tip_w = None, None, None
-
-    def px(self, n) -> int:
-        return int(round(n * self.s))
-
-    def font(self, size: float = 12, weight: str = "normal", mono: bool = False):
-        key = (size, weight, mono)
-        f = self._fonts.get(key)
-        if f is None:
-            # záporná velikost = výška v bodech obrazovky, ne typografické body (zvětšení už je započítané)
-            f = self._fonts[key] = tkfont.Font(root=self.root, family=self.mono_f if mono else self.family,
-                                               size=-max(8, int(round(size * self.s))), weight=weight)
-        return f
-
-    @staticmethod
-    def fit(text: str, font, width: int) -> str:
-        """Zkrátí text, aby se vešel do šířky (s „…“)."""
-        text = str(text or "")
-        if width <= 0:
-            return ""
-        if font.measure(text) <= width:
-            return text
-        lo, hi = 0, len(text)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if font.measure(text[:mid].rstrip() + "…") <= width:
-                lo = mid
-            else:
-                hi = mid - 1
-        return text[:lo].rstrip() + "…"
-
-    # ---- obrázky (Tk obrázek zmizí, když na něj nikdo neodkazuje; mezipaměť žije s oknem, různých tvarů jsou stovky)
-    def _keep(self, key, make):
-        im = self._img.get(key)
-        if im is None:
-            im = self._img[key] = make()
-        return im
-
-    def icon(self, name: str, color: str, size: int = 16, stroke: float = 2.0):
-        """Ikona z WIN_ICONS v barvě color; bez Pillow None."""
-        paths = WIN_ICONS.get(name)
-        if not _HAS_PIL_TK or not paths:
-            return None
-        px = self.px(size)
-
-        def make():
-            q = 6
-            n = px * q
-            im = Image.new("L", (n, n), 0)
-            dr = ImageDraw.Draw(im)
-            k = n / 24.0
-            w = max(1.0, stroke * k)
-            r = w / 2.0
-            for d in paths:
-                for pts, closed in _svg_path_lines(d):
-                    pp = [(a * k, b * k) for a, b in pts]
-                    if closed:
-                        pp.append(pp[0])
-                    if len(pp) > 1:
-                        dr.line(pp, fill=255, width=int(round(w)), joint="curve")
-                    for a, b in pp:                       # zaoblené konce a spoje
-                        dr.ellipse((a - r, b - r, a + r, b + r), fill=255)
-            out = Image.new("RGBA", (px, px), color)
-            out.putalpha(im.resize((px, px), Image.LANCZOS))
-            return ImageTk.PhotoImage(out, master=self.root)
-        return self._keep(("i", name, color, px, stroke), make)
-
-    def box(self, w: int, h: int, r: int, fill, line=None, bg=None):
-        """Zaoblený obdélník w × h (skutečné body) na barvě bg. fill None = jen rámeček. Bez Pillow None."""
-        bg = bg or TH.bg
-        if not _HAS_PIL_TK or w <= 0 or h <= 0:
-            return None
-
-        def make():
-            q = 4
-            im = Image.new("RGB", (w * q, h * q), bg)
-            ImageDraw.Draw(im).rounded_rectangle((0, 0, w * q - 1, h * q - 1), radius=min(r * q, h * q // 2, w * q // 2),
-                                                 fill=fill or bg, outline=line, width=q if line else 0)
-            return ImageTk.PhotoImage(im.resize((w, h), Image.LANCZOS), master=self.root)
-        return self._keep(("b", w, h, r, fill, line, bg), make)
-
-    def corners(self, r: int, fill, line, bg):
-        """Čtyři rohy r × r (levý horní, pravý horní, pravý dolní, levý dolní) pro velké plochy."""
-        if not _HAS_PIL_TK:
-            return None
-
-        def make():
-            q, n = 4, 2 * r + 2
-            im = Image.new("RGB", (n * q, n * q), bg)
-            ImageDraw.Draw(im).rounded_rectangle((0, 0, n * q - 1, n * q - 1), radius=r * q, fill=fill, outline=line,
-                                                 width=q if line else 0)
-            im = im.resize((n, n), Image.LANCZOS)
-            return [ImageTk.PhotoImage(im.crop(b), master=self.root) for b in
-                    ((0, 0, r, r), (n - r, 0, n, r), (n - r, n - r, n, n), (0, n - r, r, n))]
-        return self._keep(("c", r, fill, line, bg), make)
-
-    def draw_box(self, cv, x0, y0, x1, y1, r, fill, line=None, bg=None, tags=(), bg_r=None):
-        """Zaoblená plocha na plátně z obdélníků a čtyř rohů – libovolná velikost bez velkých obrázků. bg_r = co je za
-        pravými rohy, když je to jiná barva než vlevo (pruh postupu přes delší pruh)."""
-        bg = bg or TH.bg
-        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
-        if x1 <= x0 or y1 <= y0:
-            return
-        r = max(0, min(int(r), (x1 - x0) // 2, (y1 - y0) // 2))
-        ln = line or fill
-        c = self.corners(r, fill, line, bg) if r > 1 else None
-        if not c:
-            cv.create_rectangle(x0, y0, x1 - 1, y1 - 1, fill=fill, outline=ln, tags=tags)
-            return
-        if bg_r and bg_r != bg:
-            cr = self.corners(r, fill, line, bg_r)
-            c = [c[0], cr[1], cr[2], c[3]]
-        cv.create_rectangle(x0, y0 + r, x1 - 1, y1 - 1 - r, fill=fill, outline=ln, tags=tags)
-        cv.create_rectangle(x0 + r, y0, x1 - 1 - r, y1 - 1, fill=fill, outline=ln, tags=tags)
-        cv.create_rectangle(x0 + 1, y0 + r, x1 - 2, y1 - 1 - r, fill=fill, outline=fill, tags=tags)
-        cv.create_rectangle(x0 + r, y0 + 1, x1 - 1 - r, y1 - 2, fill=fill, outline=fill, tags=tags)
-        for im, x, y, an in zip(c, (x0, x1, x1, x0), (y0, y0, y1, y1), ("nw", "ne", "se", "sw")):
-            cv.create_image(x, y, image=im, anchor=an, tags=tags)
-
-    def accent_box(self, cv, x0, y0, x1, y1, r, fill, line, edge, bg=None, tags=()):
-        """Karta s barevným levým okrajem (stav převodu, pruh se stavem) – jako border-left ve webu."""
-        bg = bg or TH.bg
-        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
-        self.draw_box(cv, x0, y0, x1, y1, r, fill, line, bg, tags)
-        h, e = y1 - y0, self.px(4)
-        w = int(r) + e + 2
-        if not _HAS_PIL_TK:
-            cv.create_rectangle(x0, y0, x0 + e, y1 - 1, fill=edge, outline=edge, tags=tags)
-            return
-
-        def make():
-            q = 4
-            im = Image.new("RGB", (w * 3 * q, h * q), bg)
-            dr = ImageDraw.Draw(im)
-            dr.rounded_rectangle((0, 0, w * 3 * q - 1, h * q - 1), radius=r * q, fill=edge)
-            dr.rounded_rectangle((e * q, 0, w * 3 * q - 1, h * q - 1), radius=max(1, r - e // 2) * q, fill=line or fill)
-            dr.rounded_rectangle((e * q, q, w * 3 * q - 1, h * q - 1 - q), radius=max(1, r - e // 2 - 1) * q, fill=fill)
-            return ImageTk.PhotoImage(im.resize((w * 3, h), Image.LANCZOS).crop((0, 0, w, h)), master=self.root)
-        cv.create_image(x0, y0, image=self._keep(("a", w, h, r, fill, line, edge, bg), make), anchor="nw", tags=tags)
-
-    def chip(self, cv, x, y, text, kind="slate", icon=None, h=20, mono=False, bg=None, tags=()):
-        """Štítek na plátně; y = střed. Vrátí jeho pravý okraj."""
-        bg = bg or TH.card
-        fill, line, fg = TH.chip[kind]
-        tag = kind == "tag"
-        f = self.font(10 if tag else 11, "normal" if tag else "bold", mono or tag)
-        pad, gap, hh = self.px(6 if tag else 7), self.px(4), self.px(h)
-        ic = self.icon(icon, fg, 12) if icon else None
-        iw = (self.px(12) + gap) if ic else 0
-        w = pad * 2 + iw + f.measure(text)
-        y0 = int(y - hh / 2)
-        im = self.box(w, hh, self.px(4 if tag else 6), fill, line, bg)
-        if im:
-            cv.create_image(x, y0, image=im, anchor="nw", tags=tags)
-        else:
-            cv.create_rectangle(x, y0, x + w - 1, y0 + hh - 1, fill=fill, outline=line, tags=tags)
-        if ic:
-            cv.create_image(x + pad, y, image=ic, anchor="w", tags=tags)
-        cv.create_text(x + pad + iw, y, text=text, fill=fg, font=f, anchor="w", tags=tags)
-        return x + w
-
-    def pill(self, cv, x, y, text, kind, bg=None, tags=()):
-        """Stav spojení v hlavičce: oválný štítek s tečkou. Vrátí pravý okraj."""
-        bg = bg or TH.head
-        fill, line, fg = TH.chip[kind]
-        f, hh, d = self.font(12, "bold"), self.px(26), self.px(8)
-        w = self.px(12) * 2 + self.px(15) + f.measure(text)
-        im = self.box(w, hh, hh, fill, line, bg)
-        if im:
-            cv.create_image(x, y - hh // 2, image=im, anchor="nw", tags=tags)
-        else:
-            cv.create_rectangle(x, y - hh // 2, x + w - 1, y - hh // 2 + hh - 1, fill=fill, outline=line, tags=tags)
-        di = self.box(d, d, d, fg, None, fill)
-        if di:
-            cv.create_image(x + self.px(12), y, image=di, anchor="w", tags=tags)
-        else:
-            cv.create_rectangle(x + self.px(12), y - d // 2, x + self.px(12) + d, y + d // 2, fill=fg, outline=fg, tags=tags)
-        cv.create_text(x + self.px(27), y, text=text, fill=fg, font=f, anchor="w", tags=tags)
-        return x + w
-
-    def bar(self, cv, x0, y0, x1, h, frac, color, track, bg=None, tags=(), frac2=None, color2=None):
-        """Pruh postupu se zaoblenými konci; frac2 = delší pruh pod ním (celý počítač u vytížení)."""
-        bg = bg or TH.card
-        self.draw_box(cv, x0, y0, x1, y0 + h, h // 2, track, None, bg, tags)
-        full, under, end = x1 - x0, track, 0
-        for fr, col in ((frac2, color2), (frac, color)):
-            if not fr or fr <= 0:
-                continue
-            w = min(full, max(h, int(full * min(1.0, fr))))
-            self.draw_box(cv, x0, y0, x0 + w, y0 + h, h // 2, col, None, bg, tags,
-                          bg_r=bg if w >= full else (under if w < end else track))
-            under, end = col, w
-
-    # ---- bublina s nápovědou
-    def tip_show(self, w, text: str, delay: int = 450):
-        self.tip_hide()
-        if not text:
-            return
-
-        def _open():
-            self._tip_job = None
-            try:
-                if not w.winfo_exists():
-                    return
-                t = tk.Toplevel(w)
-                t.overrideredirect(True)
-                t.attributes("-topmost", True)
-                fr = tk.Frame(t, bg=TH.tip_bg, highlightbackground=TH.tip_line, highlightthickness=1)
-                fr.pack()
-                tk.Label(fr, text=text, bg=TH.tip_bg, fg=TH.text2, font=self.font(11), justify="left",
-                         wraplength=self.px(340)).pack(padx=self.px(10), pady=self.px(6))
-                t.update_idletasks()
-                x = w.winfo_rootx() + w.winfo_width() // 2 - t.winfo_reqwidth() // 2
-                y = w.winfo_rooty() + w.winfo_height() + self.px(6)
-                if y + t.winfo_reqheight() > w.winfo_screenheight() - 4 and w.winfo_rooty() > t.winfo_reqheight():
-                    y = w.winfo_rooty() - t.winfo_reqheight() - self.px(6)
-                t.geometry(f"+{x}+{y}")
-                self._tip = t
-            except tk.TclError:
-                pass
-        self._tip_w = w
-        self._tip_job = w.after(delay, _open)
-
-    def tip_hide(self):
-        j, self._tip_job = self._tip_job, None
-        t, self._tip = self._tip, None
-        try:
-            if j:
-                self._tip_w.after_cancel(j)
-            if t is not None:
-                t.destroy()
-        except tk.TclError:
-            pass
-
-
-class _UiBase(tk.Canvas):
-    """Ovládací prvek kreslený na plátně: klepnutí, mezerník a Enter, rámeček při přechodu klávesou Tab, bublina."""
-
-    def __init__(self, parent, ui, bg=None, tip=""):
-        self.ui, self.bgc, self.tip = ui, bg or str(parent.cget("bg")), tip
-        self.enabled, self.hover, self.focus_on = True, False, False
-        super().__init__(parent, width=1, height=1, bg=self.bgc, bd=0, highlightthickness=0, takefocus=1)
-        self.bind("<Enter>", lambda e: self._hover(True))
-        self.bind("<Leave>", lambda e: self._hover(False))
-        self.bind("<FocusIn>", lambda e: self._focus(True))
-        self.bind("<FocusOut>", lambda e: self._focus(False))
-        self.bind("<Destroy>", lambda e: self._gone())
-
-    def _hover(self, v):
-        self.hover = v
-        self.draw()
-        if self.tip and v:
-            self.ui.tip_show(self, self.tip)
-        elif not v:
-            self.ui.tip_hide()
-
-    def _focus(self, v):
-        self.focus_on = v
-        self.draw()
-
-    def _gone(self):
-        if self.ui._tip_w is self:
-            self.ui.tip_hide()
-
-    def draw(self):
-        raise NotImplementedError
-
-
-class _VarBound:
-    """Prvek navázaný na proměnnou Tk: změna odjinud (Manager, jiná část okna) ho překreslí."""
-
-    def _bind_var(self, var):
-        self.var = var
-        self._tr = var.trace_add("write", lambda *a: self.draw()) if var is not None else None
-
-    def _unbind_var(self):
-        if self.var is not None and self._tr:
-            try:
-                self.var.trace_remove("write", self._tr)
-            except tk.TclError:
-                pass
-            self._tr = None
-
-
-class UiButton(_UiBase):
-    """Tlačítko webu (.hb-btn). set(text=, icon=, kind=, enabled=, tip=) překreslí. size: m 32 / s 26 bodů."""
-
-    def __init__(self, parent, ui, text="", icon=None, kind="sec", size="m", command=None, tip="", enabled=True, caret=False, bg=None):
-        super().__init__(parent, ui, bg, tip)
-        self.text, self.icon, self.kind, self.size, self.command = text, icon, kind, size, command
-        self.enabled, self.caret = enabled, caret
-        self.bind("<ButtonRelease-1>", self._click)
-        self.bind("<space>", self._key)
-        self.bind("<Return>", self._key)
-        self.draw()
-
-    def _click(self, e):
-        if self.enabled and self.command and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
-            self.ui.tip_hide()
-            self.command()
-
-    def _key(self, _e):
-        if self.enabled and self.command:
-            self.command()
-        return "break"
-
-    def set(self, **kw):
-        ch = False
-        for k, v in kw.items():
-            if getattr(self, k) != v:
-                setattr(self, k, v)
-                ch = ch or k not in ("command", "tip")
-        if ch:
-            self.draw()
-
-    def draw(self):
-        ui, small = self.ui, self.size == "s"
-        fill, line, fg, hfill, hline, hfg = TH.btn[self.kind]
-        if self.hover and self.enabled:
-            fill, line, fg = hfill, hline, hfg
-        if not self.enabled:
-            fill = ui_mix(fill, self.bgc, 0.45) if fill else None
-            line = ui_mix(line, self.bgc, 0.45) if line else None
-            fg = ui_mix(fg, self.bgc, 0.45)
-        if self.focus_on and self.enabled:
-            line = TH.accent
-        h, f, isz, gap = ui.px(26 if small else 32), ui.font(11 if small else 12, "bold"), ui.px(14 if small else 16), ui.px(6)
-        ic = ui.icon(self.icon, fg, 14 if small else 16) if self.icon else None
-        only = bool(self.icon) and not self.text
-        pad = ui.px(9 if small else 12)
-        tw, cw = f.measure(self.text) if self.text else 0, ui.px(12) if self.caret else 0
-        w = h if only else pad * 2 + tw + ((isz + gap) if self.icon else 0) + ((cw + gap) if cw else 0)
-        self.config(width=w, height=h, cursor="hand2" if self.enabled else "arrow")
-        self.delete("all")
-        im = ui.box(w, h, ui.px(6 if small else 8), fill, line, self.bgc)
-        if im:
-            self.create_image(0, 0, image=im, anchor="nw")
-        elif fill or line:
-            self.create_rectangle(0, 0, w - 1, h - 1, fill=fill or self.bgc, outline=line or fill)
-        x = (w - isz) // 2 if only else pad
-        if self.icon:
-            self.create_image(x, h // 2, image=ic, anchor="w")
-            x += isz + gap
-        if self.text:
-            self.create_text(x, h // 2, text=self.text, fill=fg, font=f, anchor="w")
-            x += tw + gap
-        if cw:
-            self.create_image(x, h // 2, image=ui.icon("chevron-down", fg, 12, 2.5), anchor="w")
-
-
-class UiSwitch(_UiBase, _VarBound):
-    """Přepínač webu (.hb-sw) navázaný na proměnnou (BooleanVar); command(hodnota) po přepnutí uživatelem."""
-
-    def __init__(self, parent, ui, var, command=None, intake=False, size=1.0, bg=None, tip="", enabled=True):
-        super().__init__(parent, ui, bg, tip)
-        self.command, self.intake, self.k, self.enabled = command, intake, size, enabled
-        self._bind_var(var)
-        self.bind("<ButtonRelease-1>", self._toggle)
-        self.bind("<space>", self._toggle)
-        self.bind("<Return>", self._toggle)
-        self.draw()
-
-    def _gone(self):
-        self._unbind_var()
-        super()._gone()
-
-    def _toggle(self, _e=None):
-        if self.enabled:
-            v = not bool(self.var.get())
-            self.var.set(v)
-            if self.command:
-                self.command(v)
-        return "break"
-
-    def draw(self):
-        ui, on = self.ui, bool(self.var.get())
-        w, h = ui.px(36 * self.k), ui.px(20 * self.k)
-        tr, kn = (TH.sw_intake if self.intake else TH.sw_on) if on else TH.sw_off, TH.knob
-        if not self.enabled:
-            tr, kn = ui_mix(tr, self.bgc, 0.45), ui_mix(kn, self.bgc, 0.45)
-        m = ui.px(3 * self.k)
-        d = h - 2 * m
-        x = w - m - d if on else m
-        self.config(width=w, height=h, cursor="hand2" if self.enabled else "arrow")
-        self.delete("all")
-        im, kb = ui.box(w, h, h, tr, TH.accent if self.focus_on else None, self.bgc), ui.box(d, d, d, kn, None, tr)
-        if im and kb:
-            self.create_image(0, 0, image=im, anchor="nw")
-            self.create_image(x, m, image=kb, anchor="nw")
-        else:
-            self.create_rectangle(0, 0, w - 1, h - 1, fill=tr, outline=tr)
-            self.create_rectangle(x, m, x + d, m + d, fill=kn, outline=kn)
-
-
-class UiSegment(_UiBase, _VarBound):
-    """Přepínač z několika možností (.hb-seg) navázaný na proměnnou. options = [(hodnota, text)]."""
-
-    def __init__(self, parent, ui, options, var, command=None, bg=None):
-        super().__init__(parent, ui, bg)
-        self.options, self.command, self.hot, self._x = [tuple(o) for o in options], command, None, []
-        self._bind_var(var)
-        self.bind("<Motion>", lambda e: self._set_hot(self._at(e.x) if self.enabled else None))
-        self.bind("<ButtonRelease-1>", self._click)
-        self.bind("<Left>", lambda e: self._step(-1))
-        self.bind("<Right>", lambda e: self._step(1))
-        self.draw()
-
-    def _gone(self):
-        self._unbind_var()
-        super()._gone()
-
-    def _hover(self, v):
-        if not v:
-            self.hot = None
-        super()._hover(v)
-
-    def _at(self, x):
-        return next((i for i, (a, b) in enumerate(self._x) if a <= x < b), None)
-
-    def _set_hot(self, i):
-        if i != self.hot:
-            self.hot = i
-            self.draw()
-
-    def _pick(self, i):
-        v = self.options[i][0]
-        if v != self.var.get():
-            self.var.set(v)
-            if self.command:
-                self.command(v)
-
-    def _click(self, e):
-        i = self._at(e.x)
-        if self.enabled and i is not None:
-            self._pick(i)
-
-    def _step(self, d):
-        vals = [o[0] for o in self.options]
-        i = vals.index(self.var.get()) if self.var.get() in vals else 0
-        if self.enabled:
-            self._pick(max(0, min(len(vals) - 1, i + d)))
-        return "break"
-
-    def draw(self):
-        ui, cur = self.ui, self.var.get()
-        h, m, pad, f = ui.px(32), ui.px(3), ui.px(12), ui.font(12, "bold")
-        xs, x = [], m
-        for o in self.options:
-            w = pad * 2 + f.measure(o[1])
-            xs.append((x, x + w))
-            x += w + ui.px(2)
-        full = x - ui.px(2) + m
-        self._x = xs
-        self.config(width=full, height=h, cursor="hand2" if self.enabled else "arrow")
-        self.delete("all")
-        ui.draw_box(self, 0, 0, full, h, ui.px(8), TH.bg, TH.accent if self.focus_on else TH.seg_line, self.bgc)
-        for i, (o, (a, b)) in enumerate(zip(self.options, xs)):
-            on = o[0] == cur
-            fill = TH.accent_fill if on else (TH.seg_hot if i == self.hot else None)
-            fg = TH.strong if on else (TH.text if i == self.hot else TH.seg_off)
-            if fill:
-                ui.draw_box(self, a, m, b, h - m, ui.px(6), fill, None, TH.bg)
-            self.create_text(a + pad, h // 2, text=o[1], fill=fg, font=f, anchor="w")
-
-
-class UiEntry(tk.Canvas):
-    """Textové pole se zaobleným rámečkem (.hb-field)."""
-
-    def __init__(self, parent, ui, var, bg=None, on_return=None):
-        self.ui, self.bgc, self.h, self.var = ui, bg or str(parent.cget("bg")), ui.px(32), var
-        super().__init__(parent, height=self.h, width=ui.px(120), bg=self.bgc, bd=0, highlightthickness=0)
-        self.ent = tk.Entry(self, textvariable=var, bd=0, relief="flat", highlightthickness=0, bg=TH.field, fg=TH.strong,
-                            insertbackground=TH.strong, selectbackground=TH.select, selectforeground=TH.strong, font=ui.font(12))
-        self.win = self.create_window(ui.px(10), self.h // 2, window=self.ent, anchor="w")
-        self.line = TH.field_line
-        self.bind("<Configure>", self._draw)
-        self.bind("<Button-1>", lambda e: self.ent.focus_set())
-        self.ent.bind("<FocusIn>", lambda e: self._frame(TH.accent))
-        self.ent.bind("<FocusOut>", lambda e: self._frame(TH.field_line))
-        if on_return:
-            self.ent.bind("<Return>", lambda e: on_return())
-
-    def _frame(self, c):
-        self.line = c
-        self._draw()
-
-    def _draw(self, _e=None):
-        w = max(1, self.winfo_width())
-        self.delete("bx")
-        self.ui.draw_box(self, 0, 0, w, self.h, self.ui.px(8), TH.field, self.line, self.bgc, tags=("bx",))
-        self.tag_lower("bx")
-        self.itemconfig(self.win, width=max(1, w - 2 * self.ui.px(10)))
-
-
-class UiCard(tk.Canvas):
-    """Karta webu (.hb-card): rámeček se zaoblenými rohy a vnitřní rám body."""
-
-    def __init__(self, parent, ui, pad=16, fill=None, line=None, expand=False):
-        self.ui, self.fill, self.line, self.expand = ui, fill or TH.card, line or TH.line, expand
-        self.bgc, self.pad = str(parent.cget("bg")), ui.px(pad)
-        super().__init__(parent, bg=self.bgc, bd=0, highlightthickness=0, height=ui.px(40), width=ui.px(100))
-        self.body = tk.Frame(self, bg=self.fill)
-        self.win = self.create_window(self.pad, self.pad, window=self.body, anchor="nw")
-        self.bind("<Configure>", self._draw)
-        self.body.bind("<Configure>", self._fit)
-
-    def _fit(self, _e=None):
-        h = self.body.winfo_reqheight() + 2 * self.pad
-        if not self.expand and int(float(self.cget("height"))) != h:
-            self.config(height=h)
-
-    def _draw(self, _e=None):
-        w, h = self.winfo_width(), self.winfo_height()
-        self.delete("bx")
-        self.ui.draw_box(self, 0, 0, w, h, self.ui.px(12), self.fill, self.line, self.bgc, tags=("bx",))
-        self.tag_lower("bx")
-        kw = {"width": max(1, w - 2 * self.pad)}
-        if self.expand:
-            kw["height"] = max(1, h - 2 * self.pad)
-        self.itemconfig(self.win, **kw)
-
-
-class UiScroll(tk.Frame):
-    """Posuvná oblast s tenkým posuvníkem jako na webu. Obsah patří do self.body (rám), nebo se kreslí na self.cv.
-    Kolečko myši obsluhuje okno (WorkerWindow._wheel) podle toho, nad čím je ukazatel."""
-
-    def __init__(self, parent, ui, canvas_only=False):
-        bg = str(parent.cget("bg"))
-        super().__init__(parent, bg=bg)
-        self.ui = ui
-        self.cv = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0, yscrollincrement=1)
-        self.cv.pack(side="left", fill="both", expand=True)
-        self.th = tk.Canvas(self, width=ui.px(8), bg=bg, bd=0, highlightthickness=0)
-        self._shown, self._f, self._drag, self.body = False, (0.0, 1.0), None, None
-        self.cv.configure(yscrollcommand=self._set)
-        self.th.bind("<Configure>", lambda e: self._thumb())
-        self.th.bind("<Button-1>", self._down)
-        self.th.bind("<B1-Motion>", self._move)
-        if not canvas_only:
-            self.body = tk.Frame(self.cv, bg=bg)
-            win = self.cv.create_window(0, 0, window=self.body, anchor="nw")
-            self.body.bind("<Configure>", lambda e: self.cv.configure(scrollregion=(0, 0, 1, self.body.winfo_reqheight())))
-            self.cv.bind("<Configure>", lambda e: self.cv.itemconfig(win, width=e.width))
-
-    def by(self, d):
-        if self._shown:
-            self.cv.yview_scroll(int(d * self.ui.s), "units")
-
-    def _set(self, a, b):
-        a, b = float(a), float(b)
-        self._f = (a, b)
-        need = b - a < 0.999
-        if need != self._shown:
-            self._shown = need
-            if need:
-                self.th.pack(side="right", fill="y", padx=(self.ui.px(4), 0))
-            else:
-                self.th.pack_forget()
-        self._thumb()
-
-    def _thumb(self):
-        if not self._shown:
-            return
-        self.th.delete("all")
-        h, w = self.th.winfo_height(), self.ui.px(6)
-        a, b = self._f
-        y0, y1 = int(a * h), max(int(b * h), int(a * h) + self.ui.px(24))
-        self.ui.draw_box(self.th, 1, y0, 1 + w, min(h, y1), w // 2, TH.thumb, None, str(self.th.cget("bg")))
-
-    def _down(self, e):
-        a, b = self._f
-        h = max(1, self.th.winfo_height())
-        if not a * h <= e.y <= b * h:
-            self.cv.yview_moveto(max(0.0, e.y / h - (b - a) / 2))
-        self._drag = (e.y, self._f[0])
-
-    def _move(self, e):
-        if self._drag:
-            self.cv.yview_moveto(max(0.0, self._drag[1] + (e.y - self._drag[0]) / max(1, self.th.winfo_height())))
-
-
 # ------------------------------------------------------------------------------ okno: texty a čísla
 def win_num(v, dec: int = 1) -> str:
     """Číslo s desetinnou čárkou (česky) nebo tečkou (anglicky)."""
@@ -4330,8 +4366,8 @@ def win_log_kind(msg: str) -> str:
 WIN_JOB_PHASES = {
     "load": ("wnd_j_prep", "prep", ""), "probe": ("wnd_j_prep", "prep", "wnd_s_probe"),
     "relay": ("wnd_j_copy", "copy", "wnd_s_relay"), "copy": ("wnd_j_copy", "copy", "wnd_s_copy"),
-    "shared": ("wnd_j_copy", "copy", ""), "premux1": ("wnd_j_premux", "premux", "wnd_s_premux1"),
-    "premux2": ("wnd_j_premux", "premux", "wnd_s_premux2"), "start": ("wnd_j_run", "run", "wnd_s_start"),
+    "shared": ("wnd_j_copy", "copy", ""), "premux1": ("wnd_j_premux", "copy", "wnd_s_premux1"),
+    "premux2": ("wnd_j_premux", "copy", "wnd_s_premux2"), "start": ("wnd_j_run", "run", "wnd_s_start"),
     "encode": ("wnd_j_run", "run", ""), "finish": ("wnd_j_finish", "run", "wnd_s_finish"),
     "save": ("wnd_j_save", "copy", "wnd_s_save"), "hold": ("wnd_j_hold", "stop", "wnd_s_hold"),
 }
@@ -4394,10 +4430,10 @@ def win_job_card(jid, row: dict, jd: dict, now: float) -> dict:
             "amount": amount, "left": left, "clock": clock}
 
 
-class WorkerWindow:
+class WorkerWindow(UiWindow):
     """Okno Windows workeru ve stylu webu (2.16.0-dev.19): hlavička se stavem spojení a ovládáním, záložky Převody,
     Nastavení a Log, dole vytížení počítače. Kreslí stav aplikace (HandBrakeWorkerApp) a volá její funkce, sám nic
-    nerozhoduje. Vše jen v hlavním vlákně; změna jazyka (a jednou tématu) okno celé postaví znovu (rebuild)."""
+    nerozhoduje. Vše jen v hlavním vlákně; změna jazyka nebo tématu okno celé postaví znovu (rebuild)."""
 
     TABS = (("jobs", "film", "wnd_tab_jobs"), ("set", "cog", "tab_settings"), ("log", "terminal", "wnd_tab_log"))
     SECTIONS = (("conn", "server", "wnd_set_conn"), ("start", "desktop", "wnd_set_start"), ("power", "bolt", "wnd_set_power"),
@@ -4453,13 +4489,6 @@ class WorkerWindow:
 
     rebuild = build
 
-    def _label(self, parent, text="", size=12, weight="normal", fg=None, **kw):
-        return tk.Label(parent, text=text, bd=0, padx=0, pady=0, highlightthickness=0, bg=str(parent.cget("bg")),
-                        fg=fg or TH.text, font=self.ui.font(size, weight), **kw)
-
-    def _cv(self, parent, w, h, **kw):
-        return tk.Canvas(parent, width=self.ui.px(w), height=self.ui.px(h), bg=str(parent.cget("bg")), bd=0, highlightthickness=0, **kw)
-
     def _build_head(self, top):
         ui, px, app = self.ui, self.ui.px, self.app
         hi = self._hi = tk.Frame(top, bg=TH.head)
@@ -4508,7 +4537,7 @@ class WorkerWindow:
         self.tabs_cv.bind("<FocusOut>", lambda e: self._draw_tabs())
         self._tab_geo = []
         UiButton(n, ui, wc.T("wnd_quit"), icon="stop-sign", kind="danger", command=app.request_stop).pack(side="right")
-        self.pause_btn = UiButton(n, ui, wc.T("wnd_pause"), icon="pause", kind="violet", command=app.toggle_pause_running_jobs)
+        self.pause_btn = UiButton(n, ui, wc.T("wnd_pause"), icon="pause", kind="sec", command=app.toggle_pause_running_jobs)
         self.pause_btn.pack(side="right", padx=px(8))
         self.mode_btn = UiButton(n, ui, "", icon="bolt", caret=True, command=self._mode_menu)
         self.mode_btn.pack(side="right")
@@ -4550,7 +4579,7 @@ class WorkerWindow:
         self._name_cut = shown != name
         c.delete("all")
         x = ui.chip(c, 0, px(12), ver, "sky", mono=True, bg=TH.head)
-        x = ui.chip(c, x + px(8), px(12), shown, "indigo", icon="desktop", bg=TH.head)
+        x = ui.chip(c, x + px(8), px(12), shown, "slate", icon="desktop", bg=TH.head)
         c.config(width=x + 1)
 
     def _draw_tabs(self):
@@ -4577,7 +4606,7 @@ class WorkerWindow:
             if n:
                 tx += f.measure(t) + px(8)
                 ui.draw_box(c, tx, h // 2 - px(9), tx + px(20), h // 2 + px(9), px(9), TH.accent_fill, None, TH.tab_on if on else TH.head)
-                c.create_text(tx + px(10), h // 2, text=n, fill=TH.strong, font=ui.font(11, "bold"))
+                c.create_text(tx + px(10), h // 2, text=n, fill=TH.on_fill, font=ui.font(11, "bold"))
 
     def _tab_click(self, x):
         for k, a, w in self._tab_geo:
@@ -4588,17 +4617,6 @@ class WorkerWindow:
         keys = [t[0] for t in self.TABS]
         self.show(keys[max(0, min(len(keys) - 1, keys.index(self.tab) + d))])
         return "break"
-
-    def _menu(self, btn, items, current, pick):
-        """Rozbalovací nabídka pod tlačítkem: items = [(hodnota, text)]."""
-        m = tk.Menu(self.root, tearoff=0, bg=TH.menu_bg, fg=TH.menu_t, activebackground=TH.menu_on, activeforeground=TH.menu_on_t,
-                    font=self.ui.font(12), bd=0, relief="flat")
-        for v, t in items:
-            m.add_command(label=("✓  " if v == current else "     ") + t, command=lambda v=v: pick(v))
-        try:
-            m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height() + self.ui.px(2))
-        finally:
-            m.grab_release()
 
     def _lang_menu(self):
         self._menu(self.lang_btn, [(str(x.get("code")), str(x.get("label"))) for x in wc.get_available_langs()],
@@ -4632,7 +4650,7 @@ class WorkerWindow:
         narrow = 1 < self._ctl.winfo_width() < self.ui.px(920)
         t = wc.T("wnd_resume" if paused else "wnd_pause")
         self.pause_btn.set(text="" if narrow else t, tip=t if narrow else "", icon="play" if paused else "pause",
-                           kind="amber" if paused else "violet", enabled=n > 0)
+                           kind="amber" if paused else "sec", enabled=n > 0)
         self.mode_btn.set(text=self.mode_text())
         self.intake_lbl.config(fg=TH.label if a.accept_jobs else TH.muted)
 
@@ -4703,17 +4721,6 @@ class WorkerWindow:
             self.page.pack(fill="both", expand=True)
             self._sig.pop("tabs", None)
             self.refresh()
-
-    def _wheel(self, e):
-        d = {4: -60.0, 5: 60.0}.get(getattr(e, "num", 0), -getattr(e, "delta", 0) / 2.0)
-        try:
-            w = self.root.winfo_containing(e.x_root, e.y_root)
-        except (KeyError, tk.TclError):
-            return
-        while w is not None and not isinstance(w, UiScroll):
-            w = getattr(w, "master", None)
-        if w is not None and self._dlg is None:
-            w.by(d)
 
     # ------------------------------------------------------------------ Převody
     def _page_jobs(self, p):
@@ -4805,7 +4812,7 @@ class WorkerWindow:
         ui.bar(c, l, y0 + px(54), r, px(8), j["pct"] / 100.0, bar, TH.track, TH.card)
         y, ft, fb = y0 + px(82), ui.font(12), ui.font(12, "bold")
         x2 = r
-        for t, col, fo in ((j["clock"] and " · " + j["clock"], TH.muted, ft), (j["left"], TH.muted if j["stopped"] else TH.warn_t, fb if not j["stopped"] else ft),
+        for t, col, fo in ((j["clock"] and " · " + j["clock"], TH.muted, ft), (j["left"], TH.muted if j["stopped"] else TH.strong, fb if not j["stopped"] else ft),
                            (j["amount"] and j["amount"] + "   ", TH.muted, ft)):
             if t:
                 c.create_text(x2, y, text=t, fill=col, font=fo, anchor="e")
@@ -4930,37 +4937,6 @@ class WorkerWindow:
         self._label(b, t, 14, "bold").pack(anchor="w")
         if sub:
             self._wrap(self._label(b, sub, 11, fg=TH.muted, justify="left"), b).pack(anchor="w", pady=(self.ui.px(1), 0))
-
-    def _wrap(self, lbl, parent, take=0):
-        """Text se zalamuje podle šířky rámu parent (take = kolik bodů z ní zabírá něco jiného)."""
-        def _fit(_e=None):
-            try:
-                lbl.config(wraplength=max(self.ui.px(120), parent.winfo_width() - (take() if callable(take) else take)))
-            except tk.TclError:
-                pass
-        parent.bind("<Configure>", _fit, add="+")
-        return lbl
-
-    def _row(self, b, title, sub, make, first=False, key=""):
-        """Řádek nastavení: vlevo název a vysvětlení, vpravo prvek (make(rám) → prvek); key = kde se ukáže „Uloženo“."""
-        px = self.ui.px
-        if not first:
-            tk.Frame(b, bg=TH.row_line, height=1).pack(fill="x", pady=(px(10), 0))
-        r = tk.Frame(b, bg=TH.card)
-        r.pack(fill="x", pady=(px(10), 0))
-        w = make(r)
-        w.pack(side="right", anchor="center")
-        sv = tk.Canvas(r, width=1, height=px(20), bg=TH.card, bd=0, highlightthickness=0)
-        sv.pack(side="right", padx=px(8))
-        if key:
-            self._flash[key] = sv
-        l = tk.Frame(r, bg=TH.card)
-        l.pack(side="left", fill="x", expand=True, padx=(0, px(6)))
-        self._label(l, title, 12, "bold", TH.label).pack(anchor="w")
-        s = self._wrap(self._label(l, sub, 11, fg=TH.muted, justify="left"), l)
-        if sub:
-            s.pack(anchor="w")
-        return w, s
 
     def saved(self, key):
         """„✓ Uloženo“ vedle volby, zmizí po třech sekundách."""
@@ -5155,7 +5131,7 @@ class WorkerWindow:
             x, y, on, eco = (i % cols) * px(34), (i // cols) * px(32), i in sel, i in e_set
             fill = (TH.ecore_on if eco else TH.core_on) if on else TH.core_off
             ui.draw_box(c, x, y, x + px(30), y + px(28), px(6), fill, (TH.ecore_on_line if eco else TH.core_on_line) if on else TH.core_off_line, TH.card)
-            c.create_text(x + px(15), y + px(14), text=str(i), fill=TH.strong if on else TH.dim, font=f)
+            c.create_text(x + px(15), y + px(14), text=str(i), fill=TH.on_fill if on else TH.dim, font=f)
 
     def _core_click(self, e):
         i = (e.y // self.ui.px(32)) * self._core_cols() + e.x // self.ui.px(34)
@@ -5201,7 +5177,7 @@ class WorkerWindow:
         k = UiCard(p, ui, pad=12, fill=TH.log_bg, expand=True)
         k.pack(fill="both", expand=True)
         tx = self._logw = tk.Text(k.body, bg=TH.log_bg, fg=TH.text2, bd=0, highlightthickness=0, font=ui.font(12, "normal", True), spacing1=px(2),
-                                  wrap="word", insertwidth=0, selectbackground=TH.select, selectforeground=TH.strong, cursor="arrow")
+                                  wrap="word", insertwidth=0, selectbackground=TH.select, selectforeground=TH.on_fill, cursor="arrow")
         tx.pack(fill="both", expand=True)
         for tag, col in (("t", TH.dim), ("ok", TH.ok_t), ("warn", TH.warn_t), ("err", TH.err_t)):
             tx.tag_configure(tag, foreground=col)
@@ -5252,80 +5228,6 @@ class WorkerWindow:
         self.root.after(2000, lambda b=self.copy_btn: b.winfo_exists() and b.set(text=wc.T("logs_copy_btn"), icon="copy"))
 
     # ------------------------------------------------------------------ dotaz přes okno
-    def dialog(self, title, text, buttons, icon="alert", tone="warn", check=None, focus=-1):
-        """Dotaz uprostřed ztmaveného okna. buttons = [(text, ikona, druh, funkce nebo None)] zprava; focus = které se
-        stiskne klávesou Enter (výchozí poslední = bezpečná volba), Esc a křížek dotaz jen zavřou. check = (text, proměnná)
-        je přepínač pod textem."""
-        ui, px = self.ui, self.ui.px
-        self.close_dialog()
-        back = self._grab()
-        ov = self._dlg = tk.Canvas(self.root, bg=TH.shade, bd=0, highlightthickness=0)
-        ov.place(relx=0, rely=0, relwidth=1, relheight=1)
-        ov.bind("<Button-1>", lambda e: "break")
-        if back is not None:
-            self._dlg_img = back
-            ov.create_image(0, 0, image=back, anchor="nw")
-        width = min(px(470), max(px(300), self.root.winfo_width() - px(40)))
-        k = UiCard(ov, ui, pad=20, line=TH.dialog_line)
-        k.place(relx=.5, rely=.5, anchor="center", width=width)
-        b = k.body
-        h = tk.Frame(b, bg=TH.card)
-        h.pack(fill="x")
-        UiButton(h, ui, icon="x", kind="mute", size="s", command=self.close_dialog).pack(side="right")
-        c = self._cv(h, 26, 24)
-        c.pack(side="left")
-        c.create_image(0, px(12), image=ui.icon(icon, {"warn": TH.warn, "err": TH.err}.get(tone, TH.accent), 20), anchor="w")
-        self._label(h, title, 15, "bold", wraplength=width - px(120), justify="left").pack(side="left", padx=(px(4), 0))
-        self._label(b, text, 12, fg=TH.text2, justify="left", wraplength=width - px(42)).pack(anchor="w", pady=(px(10), 0))
-        if check:
-            r = tk.Frame(b, bg=TH.card)
-            r.pack(anchor="w", pady=(px(12), 0))
-            UiSwitch(r, ui, check[1], size=.9).pack(side="left")
-            self._label(r, check[0], 12, fg=TH.text2).pack(side="left", padx=px(8))
-        r = tk.Frame(b, bg=TH.card)
-        r.pack(fill="x", pady=(px(16), 0))
-        made = []
-        for t, ic, kind, fn in buttons:
-            def _go(fn=fn):
-                self.close_dialog()
-                if fn:
-                    fn()
-            made.append(UiButton(r, ui, t, icon=ic, kind=kind, command=_go))
-            made[-1].pack(side="right", padx=(px(8), 0))
-        self.root.bind("<Escape>", lambda e: self.close_dialog())
-        made[focus].focus_set()
-        return ov
-
-    def close_dialog(self):
-        d, self._dlg = self._dlg, None
-        self._dlg_img = None
-        if d is not None:
-            self.root.unbind("<Escape>")
-            try:
-                d.destroy()
-            except tk.TclError:
-                pass
-
-    def _grab(self):
-        """Ztmavený obraz okna pod dotaz. Když ho nejde získat, nebo okno něco překrývá (rohy nemají barvu hlavičky),
-        zůstane jednobarevné tmavé pozadí."""
-        if not _HAS_PIL_TK or not self.visible():
-            return None
-        try:
-            from PIL import ImageGrab
-            self.ui.tip_hide()
-            self.root.update_idletasks()
-            x, y, w, h = self.root.winfo_rootx(), self.root.winfo_rooty(), self.root.winfo_width(), self.root.winfo_height()
-            im = ImageGrab.grab((x, y, x + w, y + h), **({"all_screens": True} if os.name == "nt" else {})).convert("RGB")
-            want = tuple(int(TH.head[i:i + 2], 16) for i in (1, 3, 5))
-            for p in ((2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)):
-                if im.size != (w, h) or max(abs(a - b) for a, b in zip(im.getpixel(p), want)) > 12:
-                    return None
-            return ImageTk.PhotoImage(im.point(lambda v: int(v * .34)), master=self.root)
-        except Exception:
-            return None
-
-
 class _UiBanner(tk.Canvas):
     """Pruh se stavem nad kartami: ikona, věta, vysvětlení, případně postup, tlačítko nebo pole pro adresu."""
 
@@ -5476,6 +5378,7 @@ class HandBrakeWorkerApp:
         self.config["ui_lang"] = cfg_lang
         wc.set_worker_lang(cfg_lang)
         self.pending_lang_override = cfg_lang
+        TH.use(self.config.get("ui_theme"))                      # barevné téma z minula; nové pošle Manager
         wc.sync_locales_from_manager(self.config.get("server_url"), self.log)
 
         is_first_run_boot = bool(self.config.pop("first_run_just_completed", False))
@@ -5793,7 +5696,7 @@ class HandBrakeWorkerApp:
             return ("amber", wc.T("wnd_st_pending")) if wc.approval_state == "worker_pending" else ("rose", wc.T("wnd_st_refused"))
         if not self.is_online_state:
             if wc.MGR_UPDATE.active():
-                return "indigo", wc.T("wnd_st_mgr_upd")          # výpadek, o kterém worker věděl předem (2.16.0-dev.26)
+                return "violet", wc.T("wnd_st_mgr_upd")          # výpadek, o kterém worker věděl předem (2.16.0-dev.26)
             return ("rose", wc.T("wnd_st_offline")) if self._initial_conn_checked else ("sky", wc.T("wnd_st_connecting"))
         return {"ok": ("emerald", wc.T("wnd_st_ok")), "relay": ("sky", wc.T("wnd_st_relay")),
                 "checking": ("sky", wc.T("wnd_st_checking"))}.get(self.storage_view()[0], ("amber", wc.T("wnd_st_storage")))
@@ -7359,6 +7262,8 @@ class HandBrakeWorkerApp:
         except Exception:
             pass
 
+    REBUILD_HIDDEN_S = 900                               # po čtvrthodině skryté okno se při otevření postaví znovu
+
     def _show_painted(self, show=None):
         """Ukáže okno, až když je celé vykreslené (2.16.0-dev.22). Windows otevřou okno hned, ale každý prvek se do něj kreslí
         zvlášť a naposledy – po otevření z lišty u hodin nebo z hlavního panelu tak 0,1–0,3 s svítila jen černá plocha.
@@ -7367,11 +7272,17 @@ class HandBrakeWorkerApp:
         c0, hid = own_process_counters(), time.monotonic() - self._hidden_at
         front = show is None and window_in_front(self.root)
         window_cloak(self.root, True)
-        t1 = t2 = t0
+        t1 = t2 = tb = t0
         try:
+            if hid >= self.REBUILD_HIDDEN_S and self.win._dlg is None:
+                # Po hodině v liště se staré prvky kreslily 1–3 s, a přitom procesor pracoval 0,1 s a paměť programu zůstala
+                # v RAM (měření 17.–28. 12. 2026) – čekalo se na obrázky prvků, které Windows mezitím odložily.
+                # Nové prvky jsou v paměti celé, okno se s nimi otevře jako po startu programu (2.19.0-dev.2, bod 8.47).
+                self.win.rebuild()
+                tb = t1 = t2 = time.perf_counter()
             if show is not None:
                 show()
-            apply_windows_dark_titlebar(self.root)
+            apply_windows_titlebar(self.root)
             t1 = time.perf_counter()
             self.win.refresh()
             self.win.draw_load()
@@ -7386,11 +7297,11 @@ class HandBrakeWorkerApp:
         ms = (end - t0) * 1000
         if ms > self._paint_ms or ms >= 1000:          # nejpomalejší otevření od startu a každé pomalé, ať se log neplní
             self._paint_ms = max(self._paint_ms, ms)
-            parts = [round(ms)] + [round(x * 1000) for x in (t1 - t0, t2 - t1, end - t2)]
+            parts = [round(ms)] + [round(x * 1000) for x in (t1 - tb, t2 - t1, end - t2)]
             c1 = own_process_counters()
             if c0 and c1:                                # skryté (min), výpadky stránek, paměť předtím (MB), procesor (ms)
                 write_file_log(wc.T("w_ui_painted_mem", *parts, max(0, round(hid / 60)), c1[0] - c0[0],
-                                    round(c0[1] / 1048576), round((c1[2] - c0[2]) * 1000)))
+                                    round(c0[1] / 1048576), round((c1[2] - c0[2]) * 1000), round((tb - t0) * 1000)))
             else:
                 write_file_log(wc.T("w_ui_painted", *parts))
 
@@ -8165,9 +8076,21 @@ class HandBrakeWorkerApp:
             self.refresh_tray_and_window_icon()
             return st_out
 
+    def use_theme(self, name: str):
+        """Přebarví okno (hlavní vlákno): postaví se znovu jako při změně jazyka, záložka i rozepsané změny zůstanou."""
+        if TH.use(name) and self.win is not None:
+            self.win.rebuild()
+            apply_windows_titlebar(self.root)
+
     def apply_telemetry_prefs_from_server(self, payload: dict):
+        """Zobrazení podle Nastavení → Vzhled v Manageru: zdroj a zápis telemetrie, barevné téma okna (2.19.0-dev.2)."""
         if not isinstance(payload, dict):
             return
+        theme = payload.get("ui_theme")
+        themed = isinstance(theme, str) and theme in WIN_THEMES and theme != self.config.get("ui_theme")
+        if themed:
+            self.config["ui_theme"] = theme               # uložené pro příští start, než se Manager ozve
+            self.run_in_main_thread(self.use_theme, theme)
         t_src = payload.get("telemetry_source")
         r_fmt = payload.get("ram_format")
         changed = False
@@ -8179,7 +8102,7 @@ class HandBrakeWorkerApp:
             self.ram_format = r_fmt
             self.config["ram_format"] = r_fmt
             changed = True
-        if changed:
+        if changed or themed:
             self.save_tray_prefs()
 
     def resolve_windows_power_mode(self, idle_s=None) -> str:

@@ -18,9 +18,9 @@
 
 `HBWorker.exe` podepisuje váš vlastní Manager (každý Manager si vytvoří vlastní podpisový klíč v `/data/certs/` – v tomto repozitáři žádný soukromý klíč není). Potřeba je **Python**: spouštěč najde už nainstalovaný, a jen když žádný nenajde, nainstaluje sám nejnovější Python (přes winget, jinak z python.org – spustí se jen instalátor s platným podpisem Python Software Foundation).
 
-**Z GitHub Releases** – stáhněte [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), rozbalte, spusťte `HBWorker.exe` a klepněte na **Najít** – worker najde Manager v síti (UDP 8383), nebo zadejte jeho adresu.
+**Z GitHub Releases** – stáhněte [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), rozbalte ho a spusťte `HBWorker.exe`. Okno prvního spuštění samo najde Manager v síti (UDP 8383) a jeho adresu ověří – **Najít** hledá znovu, nebo adresu zadejte ručně.
 
-**Okno workeru** vypadá jako Manager v prohlížeči a má tři záložky. Příjem úloh, režim výkonu, *Pozastavit převody* a *Ukončit* jsou vždy nahoře, vytížení počítače dole.
+**Okno workeru** vypadá jako Manager v prohlížeči, ve stejném barevném tématu, a má tři záložky. Příjem úloh, režim výkonu, *Pozastavit převody* a *Ukončit* jsou vždy nahoře, vytížení počítače dole.
 - **Převody** – každá úloha má kartu: film, zdroj, co worker právě dělá, rychlost a zbývající čas. Když je potřeba něco udělat (složky nejsou dostupné, worker čeká na schválení, odpovídá jiný Manager), pruh nahoře řekne co a má u sebe správné tlačítko.
 - **Nastavení** – *Připojení* (adresa Manageru, jméno workeru, složky Inputs a Outputs; *Složky z Manageru* doplní ty nastavené v Manageru; ukládá se tlačítkem *Uložit a ověřit*), *Spouštění a okno*, *Výkon a spánek* (režim výkonu i s vybranými jádry, bránění uspání, buzení), *Příprava* (pomoc se skeny a náhledy) a *Program* (test grafiky, složka workeru, odinstalace). Vše kromě připojení se uloží hned.
 - **Log** – stejný log jako *Živé logy* v Manageru, s filtrem na převody a chyby.

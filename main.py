@@ -480,6 +480,12 @@ def _set_session_cookie(resp, request: Request, token: str, remember: bool):
     )
 
 
+def _themed(html: str) -> str:
+    """Vloží do stránky barevné téma z Nastavení, ať se nezobrazí nejdřív v jiném (2.19.0-dev.2)."""
+    t = mc.ui_theme()
+    return html.replace("__THEME__", t, 1).replace("__THEME_BAR__", mc.UI_THEMES[t], 1)
+
+
 @fastapi_app.get("/login", response_class=HTMLResponse)
 def serve_login_page(request: Request):
     if not SEC.enabled or SEC.is_authorized(request):
@@ -491,7 +497,7 @@ def serve_login_page(request: Request):
     except Exception:
         html = "<html><body><h2>login.html not found</h2></body></html>"
     lang = "cs" if str(mc.AppState.ui_lang or "en").lower().startswith("cs") else "en"
-    return HTMLResponse(html.replace("__LANG__", lang), headers={"Cache-Control": "no-store"})
+    return HTMLResponse(_themed(html.replace("__LANG__", lang)), headers={"Cache-Control": "no-store"})
 
 
 class AuthLoginData(BaseModel):
@@ -1117,7 +1123,7 @@ def serve_spa_frontend():
             html,
         )
         return HTMLResponse(
-            content=html,
+            content=_themed(html),
             headers={
                 "Cache-Control": "no-cache, no-store, must-revalidate",
                 "Pragma": "no-cache",
@@ -1139,8 +1145,8 @@ def serve_pwa_manifest():
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
-        "background_color": "#020617",
-        "theme_color": "#020617",
+        "background_color": mc.UI_THEMES[mc.ui_theme()],
+        "theme_color": mc.UI_THEMES[mc.ui_theme()],
         "icons": [
             {"src": "/static/pwa-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
             {"src": "/static/pwa-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
@@ -1674,6 +1680,7 @@ def worker_ping(data: PingData, request: Request):
         "custom_cores": c_cores,
         "is_enabled": is_en,
         "ui_lang": mc.AppState.ui_lang,
+        "ui_theme": mc.ui_theme(),
         "telemetry_source": mc.AppState.telemetry_source,
         "ram_format": mc.AppState.ram_format,
         "binary_generation": mc.AppState.binary_generation,
@@ -1771,6 +1778,7 @@ def get_worker_config(worker_name: str, request: Request):
             "power_mode": getattr(pol, 'power_mode', mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
             "custom_cores": mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')),
             "ui_lang": mc.AppState.ui_lang,
+            "ui_theme": mc.ui_theme(),
             "telemetry_source": mc.AppState.telemetry_source,
             "ram_format": mc.AppState.ram_format,
             "win_default_inputs_dir": "" if is_lin_w else mc.AppState.win_default_inputs_dir,
@@ -1884,6 +1892,7 @@ def _build_windows_package_response(
         "first_run_completed": False,
         "lang": eff_lang,
         "ui_lang": eff_lang,
+        "ui_theme": mc.ui_theme(),
         "power_mode": mc.AppState.default_power_mode or "AUTO",
         "use_local_temp": bool(mc.AppState.default_use_local_temp),
         # předschválení (Zabezpečení): worker spuštěný do hodiny se schválí sám (jednorázově)
@@ -3550,6 +3559,7 @@ def _get_next_job_locked(
                 "custom_cores": c_cores,
                 "is_enabled": is_en,
                 "ui_lang": mc.AppState.ui_lang,
+                "ui_theme": mc.ui_theme(),
                 "telemetry_source": mc.AppState.telemetry_source,
                 "ram_format": mc.AppState.ram_format,
                 "binary_generation": mc.AppState.binary_generation,
@@ -3776,6 +3786,7 @@ def _get_next_job_locked(
                     "custom_cores": c_cores,
                     "is_enabled": is_en,
                     "ui_lang": mc.AppState.ui_lang,
+                    "ui_theme": mc.ui_theme(),
                     "telemetry_source": mc.AppState.telemetry_source,
                     "ram_format": mc.AppState.ram_format,
                     "binary_generation": mc.AppState.binary_generation,
@@ -4037,9 +4048,9 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 .first()
             )
             if not job:
-                return {"success": True, "status": "CANCELLED", "is_paused": False, "power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
+                return {"success": True, "status": "CANCELLED", "is_paused": False, "power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "ui_theme": mc.ui_theme(), "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
 
-            base_r = {"power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
+            base_r = {"power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "ui_theme": mc.ui_theme(), "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
             if job.status == "COMPLETED" and valid_w and job.worker_name and job.worker_name != data.worker_name:
                 # úlohu už dokončil jiný worker → tenhle ať zastaví (dřív dostal „COMPLETED“ a převáděl dál)
                 return _revoked_resp(job_id, data.worker_name, job.worker_name, **base_r)
@@ -4126,6 +4137,7 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 "custom_cores": c_cores,
                 "is_enabled": is_en,
                 "ui_lang": mc.AppState.ui_lang,
+                "ui_theme": mc.ui_theme(),
                 "telemetry_source": mc.AppState.telemetry_source,
                 "ram_format": mc.AppState.ram_format,
                 "force_upload": force_up,

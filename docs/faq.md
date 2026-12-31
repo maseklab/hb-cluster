@@ -26,6 +26,9 @@ The new Manager version is published but the worker image of the same version is
 **I forgot the web password.**
 Create an empty file `reset_admin_password` in the Manager's `/data` folder and wait 10 seconds – sign-in turns off.
 
+**What do the colors mean?**
+The same in the web interface and in the window of a Windows worker: **green** running, done or online · **cyan** files on the move (copying, Pre-Mux, saving) · **orange** paused or needs your attention · **red** error · **blue** waiting in the queue, selection and buttons · **indigo** a sleeping worker, or a finished film waiting for one that is switched off · **purple** updates · gray just information. The color themes in **Settings → Appearance** change the background, never the meaning.
+
 **Does it run on a Raspberry Pi?**
 Yes, in beta: the Manager and the Linux worker run on 64-bit ARM (Raspberry Pi 4 / 5 with a 64-bit system, ARM NAS). See [ARM (beta)](workers.md#arm-arm64--beta). When the first ARM worker joins, the Manager downloads the ARM tools (a minute or two); until then the worker shows *Waiting for tools*.
 

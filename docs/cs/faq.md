@@ -26,6 +26,9 @@ Nová verze Manageru je vydaná, ale obraz workeru stejné verze zatím ne. Mana
 **Zapomněl jsem heslo do webu.**
 Ve složce `/data` Manageru vytvořte prázdný soubor `reset_admin_password` a počkejte 10 sekund – přihlášení se vypne.
 
+**Co znamenají barvy?**
+Ve webu i v okně Windows workeru totéž: **zelená** běží, hotovo nebo online · **tyrkysová** přenos souborů (kopie, Pre-Mux, ukládání) · **oranžová** pozastaveno nebo je potřeba vaše pozornost · **červená** chyba · **modrá** čeká ve frontě, výběr a tlačítka · **indigová** worker spí, nebo hotový film čeká na vypnutý worker · **fialová** aktualizace · šedá jen údaj. Barevná témata v **Nastavení → Vzhled** mění pozadí, význam barev nikdy.
+
 **Běží to na Raspberry Pi?**
 Ano, v betě: Manager i Linux worker běží na 64bitovém ARM (Raspberry Pi 4 / 5 s 64bitovým systémem, ARM NAS). Viz [ARM (beta)](workers.md#arm-arm64--beta). Když se připojí první ARM worker, Manager stáhne nástroje pro ARM (minuta či dvě); do té doby worker ukazuje *Čeká na nástroje*.
 

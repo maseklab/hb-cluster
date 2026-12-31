@@ -56,7 +56,7 @@ import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.19.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.19.0-dev.2"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1298,9 +1298,21 @@ def get_local_lan_ip() -> str:
                 pass
 
 
+# Barevná témata (2.19.0-dev.2): název → barva horního pruhu stránky (lišta prohlížeče v telefonu, aplikace na ploše). Barvy
+# témat jsou ve web/themes.js, okno Windows workeru má stejné názvy ve WIN_THEMES (worker.pyw).
+UI_THEMES = {"dark": "#020617", "light": "#f3f6fa", "oled": "#000000", "graphite": "#181817", "contrast": "#000000"}
+
+
+def ui_theme() -> str:
+    """Barevné téma zvolené v Nastavení – pro web, přihlášení i okno Windows workeru."""
+    t = (getattr(AppState, "ui_prefs", {}) or {}).get("theme")
+    return t if t in UI_THEMES else "dark"
+
+
 # Nastavení webového rozhraní – ukládají se na Manager, aby byla stejná ve všech prohlížečích a na všech PC.
 # Hodnota zde = výchozí stav po první instalaci.
 UI_PREF_DEFAULTS = {
+    "theme": "dark",              # barevné téma (UI_THEMES); prohlížeč si může vybrat vlastní (localStorage hb_theme)
     "workers_placement": "auto",   # bubliny workerů: auto / header / sidebar / compact
     "sidebar_side": "right",
     "card_dest": True,             # karta úlohy: řádek s výstupním souborem
@@ -1330,7 +1342,10 @@ def sanitize_ui_prefs(raw) -> dict:
         if k not in raw:
             continue
         v = raw[k]
-        if isinstance(dv, bool):
+        if k == "theme":
+            if isinstance(v, str) and v in UI_THEMES:
+                out[k] = v
+        elif isinstance(dv, bool):
             out[k] = bool(v)
         elif isinstance(dv, int):
             try:

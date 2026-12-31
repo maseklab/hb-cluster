@@ -45,7 +45,7 @@
 - 🎮 **Graphics cards too (beta)** – NVIDIA NVENC and Intel Quick Sync on Windows and Linux workers, AMD on Windows. A job goes only to a worker that has tested exactly its encoder, and every card has its own slots – a worker can encode on its CPU and its graphics card at the same time. If a card skips frames while reading the source, the worker notices and encodes the film again with decoding on the processor.
 - 🧰 **The same tools on every worker** – HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip come as one tool set, built from the official sources and tested by GitHub Actions in this repository. The Manager verifies it and hands it out, so the whole cluster encodes with the same versions; new tool versions can come without waiting for the next HB Cluster version.
 - 💿 **Blu-ray folders and `.iso` (also images that HandBrake cannot open), HDR and Dolby Vision** – playlist (`.MPLS`) selection and optional Smart Pre-Mux (beta), lossless LPCM, DTS core, forced subtitles that players turn on by themselves, SDH and commentary flags kept, audio that begins late filled so that Plex can transcode the film; after every conversion the worker checks HDR10, HDR10+, Dolby Vision, colors and bit depth against the source.
-- 📱 **One place to control it** – queue with time estimates that learn from finished jobs, monitoring of CPU, RAM and graphics cards, live logs, statistics; works on a phone and installs as an app.
+- 📱 **One place to control it** – queue with time estimates that learn from finished jobs, monitoring of CPU, RAM and graphics cards, live logs, statistics; works on a phone and installs as an app. Five color themes: dark, light, OLED black, graphite and high contrast.
 - 🔄 **Updates itself** – Manager and workers update with one click (or automatically); workers finish their current job first.
 - 🔒 **Web sign-in & worker approval** – password, passkeys, approval of new workers. Recommended in the first-run wizard (can be turned off for a trusted home LAN), see [Security](docs/security.md).
 
@@ -142,7 +142,6 @@ HB Cluster has **no telemetry**. The Manager connects only to GitHub (update che
 - **Recommended worker settings** – CPU and graphics card slots suggested from the hardware and a short test; your own values stay.
 - **TrueNAS and Unraid** – tested installation and ready-made templates.
 - **Turbo mode** – split one long movie into segments, encode them on all workers at once and join them.
-- **Themes** – light, dark, OLED black and more.
 - **ARM** – leave beta after more testing on real devices (Raspberry Pi, ARM NAS).
 
 ## Support

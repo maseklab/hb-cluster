@@ -1,4 +1,4 @@
-// Připraví static/vendor/ pro Manager: Vue, SortableJS, sestavený Tailwind CSS a písmo webu (Inter, JetBrains Mono).
+// Připraví static/vendor/ pro Manager: Vue, SortableJS, sestavený Tailwind CSS, barevná témata a písmo webu (Inter, JetBrains Mono).
 // Spouští se při sestavení Docker obrazu (Dockerfile.manager, fáze web-builder) – lze i ručně: npm ci && npm run build
 const fs = require('fs');
 const path = require('path');
@@ -46,7 +46,17 @@ execFileSync(process.execPath, [
   '--minify'
 ], { stdio: 'inherit', cwd: root });
 
-for (const f of ['vue.global.prod.js', 'Sortable.min.js', 'hb-tailwind.css', 'hb-fonts.css',
+// Barevná témata (2.19.0-dev.2): proměnné všech témat, jen ty, které web používá (třídy Tailwindu i vlastní styly v HTML)
+const themes = require('./themes');
+const twCss = path.join(out, 'hb-tailwind.css');
+fs.writeFileSync(twCss, themes.markFills(fs.readFileSync(twCss, 'utf8')));
+const read = f => fs.readFileSync(path.join(root, f), 'utf8');
+const pages = ['index.html', 'app.js', 'login.html'].map(read);
+const extra = read('web/themes.css');
+fs.writeFileSync(path.join(out, 'hb-themes.css'), themes.css([fs.readFileSync(twCss, 'utf8'), extra, ...pages]) + extra);
+console.log('vendor: hb-themes.css');
+
+for (const f of ['vue.global.prod.js', 'Sortable.min.js', 'hb-tailwind.css', 'hb-themes.css', 'hb-fonts.css',
   'fonts/inter-latin-wght-normal.woff2', 'fonts/inter-latin-ext-wght-normal.woff2',
   'fonts/jetbrains-mono-latin-wght-normal.woff2', 'fonts/jetbrains-mono-latin-ext-wght-normal.woff2']) {
   const st = fs.statSync(path.join(out, f));

@@ -2,7 +2,12 @@
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
 ## [2.19.0] - Unreleased
+### Added
+- **Color themes:** dark, light, OLED black, graphite and high contrast (Settings → Appearance, also in the first-run wizard). The theme applies in every browser, on the sign-in page and in the window of Windows workers, and a single browser can have its own – for example OLED black only on the phone.
+
 ### Changed
+- **One color, one meaning:** green is running or done, cyan is copying, Pre-Mux and saving, orange is paused or needs attention, red is an error, blue is waiting in the queue, and purple is used only for updates. The weakest gray texts are easier to read.
+- **First start of a Windows worker:** it looks like the worker window and finds and checks the address of the Manager by itself. When the parts it needs cannot be downloaded, it says so and lets you try again.
 - **More accurate time estimates:** they learn from the whole cluster at once – resolution, preset, bitrate of the source, the speed of each worker and how much it slows down with more conversions at a time. A worker that converts rarely and further episodes of a series get a good estimate too, and copying the source, Pre-Mux and saving the result are counted by what the worker really does.
 - **A postponed job keeps its place:** *Back to queue* returns it where it was, not to the beginning of the queue. Only failed and stopped jobs go first.
 - **Long queues:** the web interface with hundreds of jobs gets its data about a third faster.
@@ -11,6 +16,7 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Blu-ray films with a silent logo before the film:** Pre-Mux could not join such a disc and the time spent on unpacking was lost. The worker now joins the picture of all clips and puts the audio and subtitles of the film in the right place.
 - **Discs that cannot be joined:** when the clips of a film have different picture or audio formats, *Prepare* says *without Pre-Mux* in advance and the worker converts straight from the disc without unpacking it. A Pre-Mux that failed is not tried again for the same title until you use *Read again* or the worker is updated.
 - **Paused conversion in Monitoring** says *Paused* and no longer shows the last speed.
+- **Worker window after hours near the clock** could take 2 to 4 seconds to open; it is now built again instead of waiting for the old one.
 
 ## [2.18.0] - 2026-12-30
 ### Added
