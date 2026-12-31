@@ -1004,7 +1004,66 @@ def ffprobe_file(path: str, on_proc=None) -> dict:
         d = {}
     if not d.get("streams"):
         raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"ffprobe rc={rc}")
+    aud = [s for s in d["streams"] if s.get("codec_type") == "audio"]
+    for i, st in enumerate(aud):
+        st["hole_ms"] = audio_missing_ms(st, lambda: _first_audio_times(fp, path, i, on_proc))
     return summarize_ffprobe(d, hdr10plus=_ffprobe_hdr10plus(fp, path, d, on_proc))
+
+
+# Mezera uprostřed zvuku podle údajů mkvmerge v MKV (2.19.0-dev.5, bod 8.69): kolik ve stopě chybí. Stejný výpočet jako
+# worker_core.audio_missing_ms (Manager modul workeru nenačítá), shodu hlídá test t101.
+HOLE_MIN_MS = 100
+AUDIO_BLOCK = {"ac3": (1536,), "eac3": (1536, 768, 512, 256), "dts": (512, 1024, 2048, 256), "truehd": (40,), "aac": (1024, 2048, 960, 1920),
+               "mp3": (1152, 576), "mp2": (1152,), "flac": (4096, 4608, 1152, 2304, 8192, 16384, 2048, 1024, 576), "opus": (960, 480, 1920, 2880, 240, 120),
+               "alac": (4096,)}
+
+
+def _mkv_tag(tags, name) -> str:
+    for k, v in (tags or {}).items():
+        u = str(k).upper()
+        if u == name or u.startswith(name + "-"):
+            return str(v)
+    return ""
+
+
+def audio_missing_ms(st: dict, first_pts=None):
+    tags = st.get("tags") or {}
+    sizes = AUDIO_BLOCK.get(str(st.get("codec_name") or "").lower())
+    n, sr = _int(_mkv_tag(tags, "NUMBER_OF_FRAMES")), _int(st.get("sample_rate"))
+    m = re.match(r"(\d+):(\d+):(\d+(?:\.\d+)?)", _mkv_tag(tags, "DURATION"))
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0
+    if not sizes or n < 2 or dur <= 0 or sr <= 0 or not re.match(r"(mkvmerge|mkvpropedit|makemkv)\b", _mkv_tag(tags, "_STATISTICS_WRITING_APP"), re.I):
+        return None
+    if st.get("codec_name") in ("truehd", "dts"):
+        sr = 48000 if sr % 48000 == 0 else (44100 if sr % 44100 == 0 else sr)
+    size = sizes[0]
+    if abs(dur - n * size / sr) * 1000 < HOLE_MIN_MS:
+        return 0
+    if len(sizes) > 1:
+        real = _audio_block_s(first_pts() if first_pts else [])
+        size = min(sizes, key=lambda x: abs(x / sr - real))
+        if abs(size / sr - real) > 0.03 * real:
+            return None
+    miss = int(round((dur - n * size / sr) * 1000))
+    return miss if miss >= HOLE_MIN_MS else 0
+
+
+def _audio_block_s(pts) -> float:
+    d = sorted(b - a for a, b in zip(pts, pts[1:]))
+    if len(d) < 8:
+        return 0.0
+    d = [x for x in d if x <= d[len(d) // 2] * 1.5]
+    return sum(d) / len(d)
+
+
+def _first_audio_times(fp: str, path: str, i: int, on_proc=None) -> list:
+    """Časy prvních bloků i-té zvukové stopy (jen při podezření na mezeru)."""
+    try:
+        _rc, out, _err = ds._run([fp, "-v", "error", "-select_streams", f"a:{i}", "-read_intervals", "%+#80", "-show_entries", "packet=pts_time",
+                                  "-of", "csv=p=0", "-i", path], 60, on_proc)
+        return [float(x.strip().strip(",")) for x in out.decode("ascii", "replace").splitlines() if x.strip().strip(",")]
+    except Exception:
+        return []
 
 
 HDR10PLUS_PROBE_TIMEOUT_S = 30
@@ -1063,7 +1122,8 @@ def summarize_ffprobe(d: dict, hdr10plus: bool = False) -> dict:
             title = str(tags.get("title") or "")[:120]
             audio.append({"lang": lang, "codec": codec, "ch": _channels_label(int(s.get("channels") or 0), str(s.get("channel_layout") or "")),
                           "name": title, "default": bool(disp.get("default")),
-                          "commentary": bool(disp.get("comment") or COMMENTARY_RE.search(title))})
+                          "commentary": bool(disp.get("comment") or COMMENTARY_RE.search(title)),
+                          **({"hole": int(s["hole_ms"])} if s.get("hole_ms") else {})})
         elif s.get("codec_type") == "subtitle":
             subs.append({"lang": lang, "codec": str(s.get("codec_name") or ""), "name": str(tags.get("title") or "")[:120],
                          "forced": bool(disp.get("forced")), "default": bool(disp.get("default"))})
@@ -2679,6 +2739,11 @@ def build_info(data: dict) -> dict:
         info["container"] = pr.get("container", "")
         info["titles"] = info["titles_long"] = 1
         info["main"] = _probe_main(pr) if pr else None
+        holes = [{"lang": ds._LANG_B_TO_T.get(a.get("lang"), a.get("lang") or "und"), "codec": a.get("codec") or "", "ms": a["hole"]}
+                 for a in pr.get("audio") or [] if a.get("hole")]
+        if holes:
+            info["holes"] = holes[:6]
+            info["warnings"].append("audio_hole")      # mezera uprostřed zvuku: worker ho přidá až po převodu (2.19.0-dev.5)
     elif st.get("disc") == "bd":
         info["disc"] = "uhd" if st.get("uhd") else "bd"
         info["disc_name"] = st.get("disc_name", "")

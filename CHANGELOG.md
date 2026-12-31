@@ -22,6 +22,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 - **Long queues:** the web interface with hundreds of jobs gets its data about a third faster.
 
 ### Fixed
+- **Films with a gap inside the audio stay complete:** when a part of a copied audio track is missing in the middle – a dub put together from pieces, or a disc whose clips have shorter audio than picture – HandBrake skipped a piece of the film of the same length, without any error. The worker now recognizes such a track, in most films before the conversion starts, and adds it from the source afterwards, so the picture and all tracks stay whole. *Prepare* shows the gap in advance.
+- **LPCM 1:1 and DTS core play smoothly:** in films with subtitles this audio could end up at the end of the file instead of next to its picture, so players stuttered or stayed silent, mostly over the network. It is now in its place. When the picture of a film starts later than its audio, these tracks were also late by the same time.
 - **Blu-ray films with a silent logo before the film:** Pre-Mux could not join such a disc and the time spent on unpacking was lost. The worker now joins the picture of all clips and puts the audio and subtitles of the film in the right place.
 - **Discs that cannot be joined:** when the clips of a film have different picture or audio formats, *Prepare* says *without Pre-Mux* in advance and the worker converts straight from the disc without unpacking it. A Pre-Mux that failed is not tried again for the same title until you use *Read again* or the worker is updated.
 - **Blu-ray `.iso` images made by some programs** could not be added (*Headers Error*) although they are fine.

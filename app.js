@@ -5859,6 +5859,12 @@ const HB_APP = createApp({
       if (w.includes('iso_own')) out.push({ k: 'io', label: this.t('prep_warn_iso_own'), tip: this.t('prep_warn_iso_own_tip'), info: true });
       if (w.includes('iso_raw')) out.push({ k: 'ir', label: this.t('prep_warn_iso_raw'), tip: this.t('prep_warn_iso_raw_tip') });
       if (w.includes('iso_7z')) out.push({ k: 'i7', label: this.t('prep_warn_iso_7z'), tip: this.t('prep_warn_iso_7z_tip') });
+      // Mezera uprostřed zvuku podle údajů v MKV (2.19.0-dev.5) – jen informace, převod si s ní poradí
+      if (w.includes('audio_hole')) {
+        const holes = row.info.holes || [];
+        const list = holes.map(h => this.t('prep_warn_hole_track', this.prepLangFull(h.lang) + ' ' + this.prepCodec(h.codec), this.secTxt(h.ms / 1000))).join(', ');
+        out.push({ k: 'ah', label: this.t('prep_warn_hole'), tip: this.t('prep_warn_hole_tip', list), info: true });
+      }
       return out;
     },
     prepErrorText(code) {
@@ -8681,14 +8687,26 @@ const HB_APP = createApp({
         const p = d.p || {};
         const key = 'dev_' + d.k + (p.why ? '_' + p.why : '');
         const short = this.t(key + '_s', p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
-        const long = d.k === 'gap' ? this.jobGapText(p) : this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
+        const long = d.k === 'gap' ? this.jobGapText(p) : d.k === 'hole' ? this.jobHoleText(p) : this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
         const ob = d.o ? this.origBadge(d.o) : null;
         return { k: 'd' + n + d.k, short, tip: long + (ob ? '\n' + ob.tip : ''), ob, info: Boolean(d.info), pm: d.k === 'premux_skip' };
       });
     },
-    // Zvuk, který ve zdroji začíná pozdě (2.18.0-dev.5): co worker udělal se kterou stopou („eng:AC3,cze:DTS“)
+    // „eng:AC3,cze:DTS“ od workeru → „angličtina AC3, čeština DTS“
+    devTracks(s) {
+      return String(s || '').split(',').filter(Boolean).map(x => { const [l, ...c] = x.split(':'); return this.prepLangFull(l) + ' ' + c.join(':'); }).join(', ');
+    },
+    secTxt(s) { return Number(s || 0).toLocaleString(this.uiLang === 'cs' ? 'cs-CZ' : 'en-US', { maximumFractionDigits: Number(s) < 10 ? 1 : 0 }); },
+    // Mezera uprostřed kopírovaného zvuku (2.19.0-dev.5): která stopa, kde a jak dlouhá
+    jobHoleText(p) {
+      if (p.why === 'lost') return this.t('hole_lost', p.n, p.t);
+      if (p.why === 'moved') return this.t('hole_moved', this.devTracks(p.k), p.s);
+      const key = p.n > 1 ? 'hole_src_more' : p.t ? 'hole_src_one' : p.s ? 'hole_src_len' : 'hole_src';
+      return [this.t(key, this.devTracks(p.k), this.secTxt(p.s), p.t, p.n), this.t('hole_fix'), p.r ? this.t('hole_again') : ''].filter(Boolean).join(' ');
+    },
+    // Zvuk, který ve zdroji začíná pozdě (2.18.0-dev.5): co worker udělal se kterou stopou
     jobGapText(p) {
-      const list = (s) => String(s || '').split(',').filter(Boolean).map(x => { const [l, ...c] = x.split(':'); return this.prepLangFull(l) + ' ' + c.join(':'); }).join(', ');
+      const list = (s) => this.devTracks(s);
       if (p.why === 'fail') return this.t('dev_gap_fail', p.t, list(p.k), this.t('gap_err_' + (p.c || 'check')));
       return [this.t('dev_gap_fill', p.t), ...['f', 'e', 'a', 'k'].filter(k => p[k]).map(k => this.t('gap_did_' + k, list(p[k])).replace(/^./, x => x.toUpperCase()))].join(' ');
     },
