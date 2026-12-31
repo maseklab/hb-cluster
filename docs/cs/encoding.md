@@ -4,7 +4,7 @@
 
 ## Odkud se berou úlohy
 
-**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
+**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Seriál jde do fronty celý nebo po sériích a každá série může mít svůj preset. U filmu, který už je převedený, třeba i z jiného souboru nebo jiného vydání, to Příprava napíše a počká na kontrolu, aby se omylem nepřeváděl podruhé. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
 
 **HandBrake** – HB Cluster si nevymýšlí vlastní nastavení kódování. Úlohy můžete připravit i v desktopovém **HandBrake** – film po filmu s vlastním presetem, RF, ořezem, filtry, zvukovými stopami a titulky, nebo celou složku s jedním presetem – a frontu vyexportujete jako `.json`. Každá úloha si nese přesně tohle nastavení.
 
@@ -16,7 +16,7 @@ Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozli
 
 ## Chytrá fronta
 
-Bez ní si volný worker vezme první úlohu ve frontě, kterou smí převést. Dlouhý film pak snadno skončí na nejpomalejším stroji a krátké filmy čekají za ním. **Chytrá fronta** se z dokončených úloh učí, jak rychlý který worker opravdu je, a naplánuje, který film poběží kde a kdy, aby byly filmy hotové co nejdřív.
+Bez ní si volný worker vezme první úlohu ve frontě, kterou smí převést. Dlouhý film pak snadno skončí na nejpomalejším stroji a krátké filmy čekají za ním. **Chytrá fronta** se z dokončených úloh učí, jak rychlý který worker opravdu je, a naplánuje, který film poběží kde a kdy, aby byly filmy hotové co nejdřív. Celá fronta podle plánu nikdy neskončí později, než by skončila bez něj.
 
 Vyberete v **Nastavení → Obecné**:
 
@@ -31,7 +31,9 @@ Když je zapnutá:
 - **U každé čekající úlohy je napsané,** kdy začne, na kterém workeru, kdy bude hotová a proč. U úloh, které začnou za víc než 3 hodiny, je jen přibližný čas, protože plán se ještě může změnit. Pohled *Plán* ukazuje totéž jako časovou osu po strojích.
 - **Kratší filmy jdou před delšími**, podobně dlouhé si nechají pořadí ve frontě. Čím déle film čeká, tím větší má váhu, takže žádný nečeká donekonečna.
 - **Worker může stát záměrně,** i když něco čeká: čekající filmy budou na jiných strojích hotové dřív. Počítač s Windows pak může usnout.
-- *Sloty*, *Rozlišení*, příjem úloh a sloty grafiky platí dál jako pevná pravidla; *Upřednostnit 4K* se nepoužívá. Film ve 4K může dostat i worker s méně než 4 sloty, když má *Rozlišení: Všechna* – běží tam sám, a jen když se to vyplatí.
+- **4K jde tam, kde se to vyplatí.** Rozhoduje o tom plán podle toho, jak je který worker rychlý, proto se *Rozlišení* a *Upřednostnit 4K* na kartě workeru nepoužijí. Na workeru s méně než 4 sloty běží film ve 4K sám. Počítač s méně než 12 GB paměti 4K nedostane a nový worker se řídí svým *Rozlišením*, dokud nedokončí první převod.
+- *Sloty*, příjem úloh a sloty grafiky platí dál jako pevná pravidla.
+- **Rada nad plánem** – když by hodně pomohl počítač, který spí, je vypnutý nebo má vypnutý příjem úloh, *Plán* napíše, o kolik dřív by bylo všechno hotové, a nabídne ho [probudit](workers.md#probuzení-počítače) nebo mu zapnout příjem.
 
 **Zařazení ve frontě** – ikona u čekající úlohy, i pro víc vybraných úloh najednou – nahrazuje šipky. Nabídka u každé volby ukáže, kdy by byl film hotový:
 

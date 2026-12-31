@@ -3,9 +3,15 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 
 ## [2.19.0] - Unreleased
 ### Added
-- **Smart queue:** the Manager learns from finished jobs how fast each worker is and plans which film goes where and when, so that films are done sooner. After the update it only shows the plan in the *Queue* tab and, after a few finished films, compares both ways on your own films. Turn it on in Settings → General; turned off, jobs go out as before. *Prefer 4K* is not used while it is on, and a worker with fewer than 4 slots can take a 4K film when that pays off.
-- **Start and end of every waiting job:** with the smart queue on, each one says when it starts, where, when it will be done and why. *Plan* shows the same as a timeline for each machine.
+- **Smart queue:** the Manager learns from finished jobs how fast each worker is and plans which film goes where and when, so that films are done sooner and the whole queue never ends later than without it. After the update it only shows the plan in the *Queue* tab and, after a few finished films, compares both ways on your own films. Turn it on in Settings → General; turned off, jobs go out as before. While it is on, it also decides where 4K goes, so *Resolution* and *Prefer 4K* of the workers are not used.
+- **Start and end of every waiting job:** with the smart queue on, each one says when it starts, where, when it will be done and why. *Plan* shows the same as a timeline for each computer, and says how much sooner everything would be done with one that sleeps, is switched off or has its job intake off.
 - **Place in the queue:** one icon on a waiting job, or for several selected ones, instead of the arrows – *Right now* (other encodes on that machine are paused and continue afterwards), *Next*, *Last*, and *Only on* or *Not on* chosen workers. The menu shows when the film would be done with each choice.
+- **Waking computers:** a computer that sleeps or is switched off can be woken up from the Manager over the network (Wake on LAN) – from the worker card, *Monitoring* or the plan.
+- **TV series in Prepare:** a whole show or one season goes to the queue at once, and each season can have its own preset.
+- **Films you already converted:** *Prepare* recognizes them also when they come from another file or another release, or when they are waiting in the queue, and marks them *Check*, so nothing is converted twice by accident.
+- **Choosing sources:** the window stays open after adding, marks what is already added, queued or converted and can show only the rest. Shift selects a range.
+- **Preview over the whole screen** in the job editor: the source and the result with arrows between the frames and a 100 % view, on phones too.
+- **Hours of the NIGHT power mode:** each worker can have its own.
 - **Color themes:** dark, light, OLED black, graphite and high contrast (Settings → Appearance, also in the first-run wizard). The theme applies in every browser, on the sign-in page and in the window of Windows workers, and a single browser can have its own – for example OLED black only on the phone.
 
 ### Changed
@@ -18,6 +24,8 @@ All notable changes to HB Cluster (HB Manager and HB Workers) are documented in 
 ### Fixed
 - **Blu-ray films with a silent logo before the film:** Pre-Mux could not join such a disc and the time spent on unpacking was lost. The worker now joins the picture of all clips and puts the audio and subtitles of the film in the right place.
 - **Discs that cannot be joined:** when the clips of a film have different picture or audio formats, *Prepare* says *without Pre-Mux* in advance and the worker converts straight from the disc without unpacking it. A Pre-Mux that failed is not tried again for the same title until you use *Read again* or the worker is updated.
+- **Blu-ray `.iso` images made by some programs** could not be added (*Headers Error*) although they are fine.
+- **Audio that begins late:** when an antivirus or another program held the finished film open for a moment, the repaired file could not replace it; the worker now waits and tries again. Atmos in E-AC3 that begins late is now recognized, so it stays untouched and gets an AC3 track next to it.
 - **Two notices at once in the header** no longer cover the name *HB Manager*; the more important one is shown and the others are behind *+1*.
 - **Paused conversion in Monitoring** says *Paused* and no longer shows the last speed.
 - **Worker window after hours near the clock** could take 2 to 4 seconds to open; it is now built again instead of waiting for the old one.

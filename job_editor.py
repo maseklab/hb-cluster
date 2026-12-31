@@ -2463,7 +2463,7 @@ def drafts_remove(draft_ids) -> dict:
     for sid, dids in by_src.items():
         row = _row_by_id(sid)
         items = _source_items(sid)[0]
-        mk = prep.job_marks_for(row.rel_path, idx) if row is not None else {}
+        mk = prep.job_marks_for(row.rel_path, idx, row.size_bytes) if row is not None else {}
         sent = bool(mk.get("queued") or mk.get("done"))     # stejná podmínka jako autofill_pass (chybná úloha se nepočítá)
         rest = [d for d in items if d.status == "draft" and d.id not in ids]
         if row is None or (row.kind == "file" and not rest and not sent):
@@ -2702,6 +2702,30 @@ def _autofill_loop():
         _autofill["event"].clear()
 
 
+def drop_drafts_of_done() -> int:
+    """Po startu (2.19.0-dev.4): zdroj, o kterém se teprve teď ví, že je převedený (starší úloha bez uložené cesty, stejný soubor
+    v jiné složce), má rozpracovanou úlohu založenou automaticky. Když na ni uživatel nesáhl, zmizí a zdroj je Převedeno."""
+    idx, n = prep.job_source_index(force=True), 0
+    with _draft_lock, _tx() as db:
+        by = {}
+        for d in db.query(models.PrepItem).filter(models.PrepItem.status == "draft").all():
+            by.setdefault(d.source_id, []).append(d)
+        have = {x for (x,) in db.query(models.PrepItem.source_id).filter(models.PrepItem.status == "queued")}
+        for r in db.query(models.PrepSource).filter(models.PrepSource.id.in_(list(by))).all():
+            mk = prep.job_marks_for(r.rel_path, idx, r.size_bytes)
+            if r.id in have or not mk.get("done") or mk.get("queued"):
+                continue
+            if any((_notes(d).get("variant") or "main") not in ("main", "1080p") or
+                   any(_notes(d).get(k) for k in ("manual", "reviewed", "again", "fork_of", "name_manual")) for d in by[r.id]):
+                continue
+            for d in by[r.id]:
+                db.delete(d)
+            n += 1
+    if n:
+        prep.ENGINE.bump()
+    return n
+
+
 def autofill_pass(limit: int = 40) -> int:
     """Načtené zdroje bez hlavní rozpracované úlohy, které nejsou ve frontě ani převedené → úloha z výchozího presetu
     a pravidel (Připraveno / Zkontrolovat). Při nastavení „vždy“ i verze 1080p u 4K. Vrátí počet nových úloh."""
@@ -2722,7 +2746,7 @@ def autofill_pass(limit: int = 40) -> int:
         if n >= limit or _autofill["stop"]:
             break
         ds_ = drafts.get(row.id) or []
-        mk = prep.job_marks_for(row.rel_path, idx)
+        mk = prep.job_marks_for(row.rel_path, idx, row.size_bytes)
         sel = sel_of(row)
         if row.id not in prep.PREFILL_ERRORS and not _main_off(sel) and not mk.get("queued") and not mk.get("done") \
                 and not any((x["notes"].get("variant") or "main") == "main" for x in ds_):
@@ -4800,7 +4824,7 @@ def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = F
     res["jobs"] = []
     # filmy (a jejich verze) před bonusy – v pořadí tabulky (2.16.0-dev.5)
     order = sorted(draft_ids, key=lambda i: 1 if items.get(i) is not None and _notes(items[i]).get("variant") == "extra" else 0)
-    t_reasons = {}
+    t_reasons, sent_films = {}, {}
     logged = []
     _task_total(len(order))
     for did in order:
@@ -4818,8 +4842,10 @@ def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = F
         if t_reasons[row.id]:
             res["skipped"].append({"draft": did, "why": "review", "reasons": t_reasons[row.id]})
             continue
-        dv = prep.draft_view({"id": d.id, "title": d.title, "preset_key": d.preset_key, "notes": _notes(d)},
-                             prep.job_marks_for(row.rel_path, idx), sctx.get(d.id, ""))
+        mk, film = prep.job_marks_for(row.rel_path, idx, row.size_bytes), prep.film_of(row.rel_path, row.name, row.kind)
+        key = prep.film_key(film) if (_notes(d).get("variant") or "main") == "main" else ()
+        els = {"code": "film_queued", "job": sent_films[key]} if key in sent_films else None if mk.get("queued") else prep.film_elsewhere(film, mk, idx)
+        dv = prep.draft_view({"id": d.id, "title": d.title, "preset_key": d.preset_key, "notes": _notes(d)}, mk, sctx.get(d.id, ""), els)
         if dv["k"] != "ready" and force_review and not any(r["code"] in prep.HARD_REVIEW for r in dv["reasons"]):
             draft_reviewed(did)
             dv["k"] = "ready"
@@ -4831,6 +4857,8 @@ def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = F
             res["done"] += 1
             res["jobs"].append(r["job_id"])
             logged.append((r["job_id"], r.get("name") or row.name))
+            if key:
+                sent_films[key] = r["job_id"]    # stejný film z jiného zdroje ve stejné dávce: podruhé už ne (2.19.0-dev.4)
         else:
             chs = [c for c in r.get("checks") or [] if c.get("level") in ("warn", "error")]
             res["skipped"].append({"draft": did, "why": r.get("error"), "checks": [c.get("code") for c in chs],

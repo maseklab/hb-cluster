@@ -233,8 +233,8 @@ _GENERIC_FILE_RE = re.compile(r"^(?:movie|film|title|main|feature|video|untitled
 def _clean_title(s: str) -> str:
     s = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", s)
     s = re.sub(r"[._]+", " ", s)
-    s = re.sub(r"\s+", " ", s).strip(" -([")
-    s = re.sub(r"\(\s*\)", "", s).strip(" -([")
+    s = re.sub(r"\s+", " ", s).strip(" -([{")
+    s = re.sub(r"\(\s*\)", "", s).strip(" -([{")
     if s and s == s.lower():
         s = re.sub(r"(?<![\w'])(\w)", lambda m: m.group(1).upper(), s)
     return s

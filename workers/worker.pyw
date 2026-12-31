@@ -3529,6 +3529,39 @@ def is_on_ac_power() -> bool:
     return True
 
 
+_wake_lan_cache = [0.0, ""]
+
+
+def read_wake_lan_setting() -> str:
+    """Smí síťová karta tento počítač probudit z uspání (tlačítko Probudit v Manageru, 2.19.0-dev.4)? "ok" / "off" / "" = neví se.
+    Windows to vedou u karty: Správce zařízení → síťová karta → Řízení spotřeby → Povolit tomuto zařízení probouzet počítač."""
+    if _wake_lan_cache[0] and time.time() - _wake_lan_cache[0] < 1800:
+        return _wake_lan_cache[1]
+    res = ""
+    try:
+        import winreg
+        nics = []
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}") as k:
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                sub = winreg.EnumKey(k, i)
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(k, sub) as s:
+                        if str(winreg.QueryValueEx(s, "ComponentId")[0]).lower().startswith(("pci\\", "usb\\")):      # jen skutečné karty
+                            nics.append(str(winreg.QueryValueEx(s, "DriverDesc")[0]).strip())
+                except OSError:
+                    continue
+        p = subprocess.run(["powercfg", "/devicequery", "wake_armed"], capture_output=True, timeout=10, creationflags=0x08000000)
+        if nics and p.returncode == 0:
+            armed = [x.strip() for x in p.stdout.decode("oem", errors="replace").splitlines() if x.strip()]
+            res = "ok" if any(a == n or a.startswith(n + " #") for a in armed for n in nics) else "off"
+    except Exception:
+        res = ""
+    _wake_lan_cache[:] = [time.time(), res]
+    return res
+
+
 def arm_wake_timer(minutes: int = WAKE_CHECK_MINUTES) -> bool:
     """Nastaví (posune) časovač, který uspané PC za `minutes` minut probudí. Dokud PC běží, posouvá se dál,
     takže probouzí jen skutečně uspaný počítač. Windows ho poslechne, jen když jsou v napájení povolené časovače probuzení."""
@@ -4657,7 +4690,7 @@ class WorkerWindow(UiWindow):
     def power_changed(self):
         """Režim výkonu se změnil (tady, u hodin nebo z Manageru) nebo Auto přešel mezi plným a úsporným."""
         self.refresh_controls()
-        if self.tab == "set" and self.section == "power" and self._shown_mode != self.app.power_mode:
+        if self.tab == "set" and self.section == "power" and self._shown_mode != (self.app.power_mode, wc.night_hours_text()):
             self.show("set")
 
     # ------------------------------------------------------------------ překreslování
@@ -5073,11 +5106,11 @@ class WorkerWindow(UiWindow):
 
     def _set_power(self, b):
         a, ui, px = self.app, self.ui, self.ui.px
-        self._shown_mode = a.power_mode
+        self._shown_mode = (a.power_mode, wc.night_hours_text())
         hyb = a.hybrid_cpu or {}
         tot = int(hyb.get("total_threads") or (os.cpu_count() or 1))
         self._title(b, wc.T("wnd_set_power"), wc.T("wnd_cpu", WINDOWS_CPU_NAME, int(hyb.get("physical_cores") or tot), tot))
-        self._row(b, wc.T("wnd_mode"), wc.T("wnd_mode_d_" + a.power_mode.lower()), lambda r: tk.Frame(r, bg=TH.card, width=1, height=1), first=True, key="mode")
+        self._row(b, wc.T("wnd_mode"), wc.T("wnd_mode_d_" + a.power_mode.lower(), *(wc.night_hours_text() if a.power_mode == "NIGHT" else ())), lambda r: tk.Frame(r, bg=TH.card, width=1, height=1), first=True, key="mode")
         g = tk.Frame(b, bg=TH.card)
         g.pack(fill="x", pady=(px(8), 0))
         UiSegment(g, ui, self.modes(), a.power_var, a.set_power_mode).pack(side="left")
@@ -5417,6 +5450,7 @@ class HandBrakeWorkerApp:
         self.force_update_check = True
         cfg_pm = str(self.config.get("power_mode") or "AUTO").strip().upper()
         self.power_mode = cfg_pm if cfg_pm in wc.VALID_POWER_MODES else "AUTO"
+        wc.set_night_hours(self.config.get("night_hours"))
         self.hybrid_cpu = wc.detect_cpu_topology()
         self.custom_cores = wc.normalize_custom_cores(self.config.get("custom_cores"), self.hybrid_cpu.get("total_threads"))
         self.telemetry_source = self.config.get("telemetry_source", "both") if self.config.get("telemetry_source") in ("system", "hb", "both") else "both"
@@ -7110,6 +7144,7 @@ class HandBrakeWorkerApp:
         else:
             caps = read_power_capabilities()
             caps["wake_timers"] = read_wake_timers_setting()
+            caps["wake_lan"] = read_wake_lan_setting()
             if getattr(self, "_can_elevate", None) is None:
                 self._can_elevate = windows_user_can_elevate()
             caps["can_elevate"] = bool(self._can_elevate)
@@ -8083,9 +8118,17 @@ class HandBrakeWorkerApp:
             apply_windows_titlebar(self.root)
 
     def apply_telemetry_prefs_from_server(self, payload: dict):
-        """Zobrazení podle Nastavení → Vzhled v Manageru: zdroj a zápis telemetrie, barevné téma okna (2.19.0-dev.2)."""
+        """Zobrazení podle Nastavení → Vzhled v Manageru: zdroj a zápis telemetrie, barevné téma okna (2.19.0-dev.2); hodiny
+        režimu Noční a prosba o magický paket pro jiný počítač (2.19.0-dev.4)."""
         if not isinstance(payload, dict):
             return
+        if payload.get("wake"):
+            wc.send_wake(payload["wake"])
+        if wc.set_night_hours(payload.get("night_hours")):
+            self.config["night_hours"] = payload["night_hours"]        # pro příští start, než se Manager ozve
+            self.save_tray_prefs()
+            if self.power_mode == "NIGHT":
+                self.apply_current_power_state_now()
         theme = payload.get("ui_theme")
         themed = isinstance(theme, str) and theme in WIN_THEMES and theme != self.config.get("ui_theme")
         if themed:
@@ -8115,8 +8158,7 @@ class HandBrakeWorkerApp:
         if self.power_mode == "CUSTOM":
             return "CUSTOM"
         if self.power_mode == "NIGHT":
-            hr_now = datetime.datetime.now().hour
-            if hr_now >= 22 or hr_now < 6:
+            if wc.is_night():
                 return "FULL"
             return "HYBRID_ECO" if hyb.get("is_hybrid") else "ECO"
         if self.power_mode == "HYBRID_ECO":

@@ -56,7 +56,7 @@ import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.19.0-dev.3"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.19.0-dev.4"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1129,6 +1129,7 @@ DB_MIGRATION_COLS = [
     ("jobs", "pin_mode", "VARCHAR DEFAULT ''"),
     ("jobs", "pin_workers", "VARCHAR DEFAULT ''"),
     ("jobs", "frozen_for", "INTEGER DEFAULT 0"),
+    ("worker_policies", "night_hours", "VARCHAR DEFAULT ''"),     # 2.19.0-dev.4 – vlastní hodiny režimu NIGHT
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -1597,6 +1598,7 @@ def save_manager_config(db_session=None):
                         "gpu_slots_dev": parse_gpu_slots_dev(getattr(p, "gpu_slots_dev", None)),
                         "svc_help": worker_svc_help(p),
                         "svc_paused": bool(getattr(p, "svc_paused", False)),
+                        "night_hours": parse_night_hours(getattr(p, "night_hours", "")),
                     }
             AppState.worker_policies_backup = wp_snap
         except Exception:
@@ -2461,6 +2463,7 @@ worker_left_lock = threading.Lock()
 
 worker_versions = {}
 worker_seen_ip = {}   # adresa, ze které worker naposledy přišel (jak ji vidí Manager); jen pro zobrazení
+worker_macs = {}      # adresy síťových karet pro tlačítko Probudit (wake.py, 2.19.0-dev.4); webu se neposílají
 worker_update_now = {}   # O4: „Aktualizovat teď“ – worker_name -> čas požadavku (doručí se 1× v ping / jobs/next)
 WORKER_UPDATE_NOW_TTL_S = 900
 
@@ -2572,6 +2575,8 @@ def _clean_caps(raw: dict) -> dict:
     wt = str(raw.get("wake_timers") or "").strip().lower()
     if wt in ("enabled", "disabled", "important_only", "unknown"):
         out["wake_timers"] = wt
+    if raw.get("wake_lan") in ("ok", "off"):                    # smí ho probudit síťová karta (2.19.0-dev.4)
+        out["wake_lan"] = raw["wake_lan"]
     err = str(raw.get("autostart_error") or "").strip()
     if err:
         out["autostart_error"] = err[:300]
@@ -3842,13 +3847,14 @@ def job_failure_record(job) -> dict:
     return {}
 
 
-def note_job_failure(job, w_name: str, audit: bool = False):
+def note_job_failure(job, w_name: str, audit: bool = False, encode: bool = False):
+    """encode = selhal samotný HandBrake (ne síť, zdroj nebo ukládání) – jen to říká, že worker na 4K nestačí (worker_smart_limit)."""
     jid = getattr(job, "id", None)
     if jid is None or not w_name:
         return
     rec = {k: dict(v) for k, v in job_failure_record(job).items()}
     prev = rec.get(w_name) or {}
-    rec[w_name] = {"ts": time.time(), "audit": bool(audit or prev.get("audit"))}
+    rec[w_name] = {"ts": time.time(), "audit": bool(audit or prev.get("audit")), "4k": bool(prev.get("4k") or (encode and get_job_weight(job) >= 4 and not job_gpu_device(job)))}
     _lru_set(job_failed_on, jid, rec, 5000)
 
 
@@ -3872,16 +3878,41 @@ def clear_job_failure_record(job_id):
     job_gpu_fail_workers.pop(job_id, None)
 
 
-def worker_takes_job_resolution(pol, job, smart: bool = None) -> bool:
+RAM_4K_GB = 11.0                 # převod 4K (x265, slow) zabere 6–7 GB, zbytek potřebuje systém → počítač s 8 GB 4K nedostane
+FAILS_4K, FAILS_4K_DAYS = 2, 14  # tolik různých 4K filmů na workeru selhalo a žádný tam nedoběhl → 4K už nedostane
+
+
+def worker_smart_limit(w_name: str) -> str:
+    """Chytrá fronta si o rozlišení rozhoduje sama podle toho, jak rychle worker převádí (2.19.0-dev.4, přání autora). Co ji omezí:
+    new = ještě nic nepřevedl, zatím platí jeho nastavení Rozlišení; memory = na 4K má málo paměti; fails = 4K na něm opakovaně
+    selhalo; "" = nic."""
+    if (w_name, "cpu") not in eta_model_now().recent:
+        return "new"
+    ram = _eta_num((worker_telemetry.get(w_name) or {}).get("ram_total_gb") or (worker_display_info(w_name)["telemetry"] or {}).get("ram_total_gb"))
+    if 0 < ram < RAM_4K_GB:
+        return "memory"
+    since = time.time() - FAILS_4K_DAYS * 86400
+    bad = sum(1 for rec in list(job_failed_on.values()) if (rec.get(w_name) or {}).get("4k") and rec[w_name]["ts"] > since)
+    with eta_lock:
+        good = bad >= FAILS_4K and any(x["w"] == w_name and x["px"] > 3.2e6 and not x["gpu"] for x in eta_samples)
+    return "fails" if bad >= FAILS_4K and not good else ""
+
+
+def worker_takes_job_resolution(pol, job, smart: bool = None, limit: str = None) -> bool:
     """Nastavení „Rozlišení“ workeru (Všechna / Max 1080p / Jen SD / 720p / Jen 4K) a 4K pravidlo.
     Platí jen pro převod na procesoru (2.14): úloha pro grafiku v jakémkoli rozlišení zabere jeden slot grafiky
     a 4K zvládne každá grafika, kterou HandBrake podporuje – úlohy pro grafiku řídí sloty grafiky a test kodérů.
-    Stroj s méně než 4 sloty smí 4K jen se zapnutou chytrou frontou (2.19.0-dev.3): běží tam samo a plán pozná, kdy se to vyplatí."""
+    Se zapnutou chytrou frontou se nastavení nepoužije (2.19.0-dev.4) – kam se co vyplatí, pozná plán; na stroji s méně než
+    4 sloty běží 4K samo. Omezuje jen worker_smart_limit (limit = už zjištěná hodnota)."""
     if job_gpu_device(job):
         return True
     jw = get_job_weight(job)
     is_4k = jw >= 4
     smart = AppState.smart_queue == "on" if smart is None else smart
+    if smart and pol is not None:
+        limit = worker_smart_limit(pol.worker_name) if limit is None else limit
+        if limit != "new":
+            return not is_4k or not limit
     if is_4k and not smart and pol is not None and 0 < int(getattr(pol, "max_slots", 0) or 0) < 4:
         return False
     cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower() if pol is not None else "all"
@@ -4018,7 +4049,7 @@ def job_pins(job) -> frozenset:
 def worker_job_rule(w_name: str, pol, now: float = None, smart: bool = None):
     """Kdo smí co (2.19.0-dev.1) – jedno pravidlo pro přidělování, počet úloh, které worker může dostat, opakování po chybě
     i odhady. Vrátí funkci úloha → "" (smí), nebo proč ne: pin (Zařazení ve frontě – jen na / kromě), encoder (kodér grafiky),
-    resolution (Rozlišení a 4K), premux (disk se Smart Pre-Muxem), hb (HandBrake 1.12), dv (Dolby Vision), failed (neprošla tu
+    resolution (Rozlišení a 4K; s chytrou frontou místo něj memory / fails – worker_smart_limit), premux (disk se Smart Pre-Muxem), hb (HandBrake 1.12), dv (Dolby Vision), failed (neprošla tu
     kontrola výstupu). Jen to, co platí trvale –
     volné sloty, pauza workeru, úložiště nebo úloha otevřená v editoru sem nepatří. smart = pravidla zapnuté chytré fronty (None =
     podle nastavení); náhled plánu je potřebuje, i když se ještě rozděluje po staru."""
@@ -4026,14 +4057,16 @@ def worker_job_rule(w_name: str, pol, now: float = None, smart: bool = None):
     gpu = worker_gpu_slots_map(pol) if pol is not None else None
     can_premux = is_worker_premux_capable(w_name, bool(pol.use_local_temp) if pol is not None else bool(AppState.default_use_local_temp))
     no_dv = worker_no_dv(w_name)
+    smart = AppState.smart_queue == "on" if smart is None else smart
+    limit = worker_smart_limit(w_name) if smart and pol is not None else None
 
     def why(job) -> str:
         if getattr(job, "pin_mode", None) and (w_name in job_pins(job)) != (job.pin_mode == "only"):
             return "pin"
         if not worker_can_encode_job(w_name, job, gpu):
             return "encoder"
-        if not worker_takes_job_resolution(pol, job, smart):
-            return "resolution"
+        if not worker_takes_job_resolution(pol, job, smart, limit):
+            return limit if limit in ("memory", "fails") else "resolution"
         if not can_premux and job_needs_premux_worker(job):
             return "premux"
         if not worker_hb_ok_for(w_name, job):                   # HandBrake 1.12 (2.17.0-dev.1)
@@ -4466,6 +4499,20 @@ WORKER_INFO_DIAG_KEYS = ("os", "host_os", "arch", "cpu_model", "cpu_topology", "
                          "e_core_count", "gpu")
 
 
+# Síťové karty Dockeru a virtuálních strojů – počítač se přes ně probudit nedá
+VIRTUAL_MACS = ("0242", "00155d", "005056", "000c29", "000569", "0a0027", "080027", "525400")
+
+
+def clean_macs(macs) -> list:
+    """Adresy skutečných síťových karet ve tvaru aa:bb:cc:dd:ee:ff, nejvýš 4 (2.19.0-dev.4)."""
+    out = []
+    for m in macs if isinstance(macs, (list, tuple)) else ():
+        h = re.sub(r"[^0-9a-f]", "", str(m).lower())
+        if len(h) == 12 and int(h, 16) and not int(h[1], 16) & 1 and not h.startswith(VIRTUAL_MACS):
+            out.append(":".join(h[i:i + 2] for i in range(0, 12, 2)))
+    return list(dict.fromkeys(out))[:4]
+
+
 def worker_info_snapshot(telem: dict, version: str = "") -> dict:
     """Neměnná část hlášení workeru pro uložení (bez vytížení, průběhu a podobných okamžitých hodnot)."""
     diag = telem.get("diag") if isinstance(telem, dict) and isinstance(telem.get("diag"), dict) else {}
@@ -4493,9 +4540,11 @@ def remember_worker_info(w_name: str, telem: dict):
     new = worker_info_snapshot(telem, worker_versions.get(w_name, ""))
     if not new["telemetry"]["diag"].get("os"):
         return                                                    # neúplné hlášení (bez systému) se neukládá
+    if worker_macs.get(w_name):
+        new["macs"] = list(worker_macs[w_name])
     with worker_last_info_lock:
         old = worker_last_info.get(w_name) or {}
-        if old.get("telemetry") == new["telemetry"] and old.get("version") == new["version"]:
+        if all(old.get(k) == new.get(k) for k in ("telemetry", "version", "macs")):
             return
         if w_name in _worker_info_saving:
             return                                                # zápis už běží; případnou další změnu vezme příští hlášení
@@ -4571,6 +4620,9 @@ def load_worker_last_info() -> int:
     with worker_last_info_lock:
         worker_last_info.clear()
         worker_last_info.update(loaded)
+    for w_name, v in loaded.items():
+        if clean_macs(v.get("macs")):
+            worker_macs.setdefault(w_name, clean_macs(v["macs"]))
     with worker_left_lock:
         for w_name, v in loaded.items():
             lf = v.get("left")
@@ -4699,6 +4751,11 @@ def record_telemetry_sample(w_name: str, telem: dict):
             diag["nas_dl_ok"] = bool(diag["inputs_ok"])
         if "nas_out_ok" not in diag and "outputs_ok" in diag:
             diag["nas_out_ok"] = bool(diag["outputs_ok"])
+        net = diag.get("net")
+        if isinstance(net, dict) and "macs" in net:              # adresy karet zůstanou v Manageru, do stavu pro web nejdou
+            macs = clean_macs(net.pop("macs"))
+            if macs:
+                worker_macs[w_name] = macs
 
     worker_telemetry[w_name] = telem
     remember_worker_info(w_name, telem)
@@ -6714,6 +6771,9 @@ def initialize_structured_metadata():
         all_jobs = db.query(models.Job).all()
         stats_existed = db.query(models.EncodingStats).count() > 0
         for j in all_jobs:
+            if not j.source_path:
+                # úlohy z prvních verzí mají cestu jen v zadání – Příprava pak nepoznala, že je film převedený (2.19.0-dev.4)
+                j.source_path = extract_orig_source_from_payload(j.hb_json_payload) or None
             if getattr(j, "range_duration_sec", None) is None or float(j.range_duration_sec) < 0:
                 # 2.14: délka části filmu (dřív se nepočítala) – u dokončených i oprava statistiky rychlosti
                 j.range_duration_sec = job_range_duration_sec(j.hb_json_payload, j.video_duration_sec or 0.0)
@@ -7121,6 +7181,7 @@ def restore_worker_policies_from_backup(db_session):
                 gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
                 svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
                 svc_paused=bool(b_cfg.get("svc_paused", False)),
+                night_hours=parse_night_hours(b_cfg.get("night_hours")),
             )
             db_session.add(pol)
         else:
@@ -7145,6 +7206,22 @@ def worker_svc_help(pol) -> str:
     return sanitize_svc_help(getattr(pol, "svc_help", None) if pol is not None else None)
 
 
+NIGHT_HOURS_DEFAULT = "22:00-06:00"
+
+
+def parse_night_hours(v) -> str:
+    """Od–do režimu NIGHT ve tvaru „22:00-06:00“ (2.19.0-dev.4); "" = nesmysl nebo nezadáno. Přes půlnoc i ve dne."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", str(v or ""))
+    if not m:
+        return ""
+    a, b, c, d = (int(x) for x in m.groups())
+    return f"{a:02d}:{b:02d}-{c:02d}:{d:02d}" if a < 24 and c < 24 and b < 60 and d < 60 and (a, b) != (c, d) else ""
+
+
+def worker_night_hours(pol) -> str:
+    return parse_night_hours(getattr(pol, "night_hours", "") if pol is not None else "") or NIGHT_HOURS_DEFAULT
+
+
 def get_or_create_worker_policy(db_session, w_name: str):
     pol = db_session.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == w_name).first()
     if not pol:
@@ -7167,6 +7244,7 @@ def get_or_create_worker_policy(db_session, w_name: str):
             gpu_slots_dev=json.dumps(parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")), sort_keys=True) if parse_gpu_slots_dev(b_cfg.get("gpu_slots_dev")) else None,
             svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
             svc_paused=bool(b_cfg.get("svc_paused", False)),
+            night_hours=parse_night_hours(b_cfg.get("night_hours")),
         )
         try:
             db_session.add(pol)
@@ -7266,7 +7344,7 @@ def cleanup_deleted_worker_state(w_name: str):
     if not w_name:
         return
     for d in (
-        active_workers, worker_versions, worker_seen_ip, worker_seen_ip_recent, worker_update_now,
+        active_workers, worker_versions, worker_seen_ip, worker_seen_ip_recent, worker_macs, worker_update_now,
         worker_gpu_retest, worker_gpu_seen, encoding_now,
         worker_telemetry, worker_telemetry_history,
         worker_file_errors, worker_cooldown, worker_intake_off_reason, worker_storage_state, worker_tools_wait_since,

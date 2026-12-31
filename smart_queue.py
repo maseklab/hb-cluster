@@ -12,6 +12,7 @@ Pojistky   plán chybí, spadl nebo je starší než MAX_AGE_S → rozděluje se
 Hned teď   úloha jde na worker, kde bude hotová nejdřív; jakmile tam začne převádět, ostatní převody se pozastaví (Job.frozen_for)
            a po ní pokračují (_apply_now)
 Porovnání  jednou denně přehraje posledních 7 dní po staru i podle plánu se skutečnými časy převodů (compare)
+Rada       kdyby pracoval i worker, který spí, je vypnutý nebo má vypnutý příjem, o kolik dřív by byla fronta hotová (_advise, 2.19.0-dev.4)
 
 Časy jsou v sekundách od epochy, plánovač dostává hodiny od _T0."""
 import datetime
@@ -42,6 +43,11 @@ ASK_S = 150.0                   # worker, který se tak dlouho nezeptal na úloh
 WATCHED_S = 90.0                # web se na stav neptal déle → bez zapnuté chytré fronty se nic nepočítá
 NOW_RAM_GB = {4: 8.0, 2: 4.0, 1: 2.0}      # volná paměť pro další převod vedle pozastavených (podle slotů úlohy)
 COMPARE_DAYS, COMPARE_EVERY_S, COMPARE_MIN = 7, 86400, 5
+ADVICE_EVERY_S = 120.0          # jak často přepočítat radu
+ADVICE_MIN_S, ADVICE_SHARE = 3600.0, 0.10      # radit, jen když to ušetří aspoň hodinu a desetinu zbývající doby
+ADVICE_JOBS, ADVICE_DAYS = 3, 45               # worker se počítá, když už něco převedl (jinak se neví, jak je rychlý) a nedávno
+START_LAG_S = 180.0             # než se počítač probudí a vezme první úlohu
+SELF_WAKE_S = 2400.0            # uspaný Windows worker se po 30 minutách sám probudí; když se neozval ani za 40, nebudí se
 _T0 = time.time()
 _H = 3600.0
 
@@ -53,6 +59,7 @@ _dirty = 0.0                    # od kdy čeká změna, kterou plán ještě nez
 _refused = {}                   # (úloha, worker) → do kdy ji plán tomu workeru nedá
 _asked = {}                     # worker → kdy se naposledy zeptal na úlohu
 _watched = 0.0                  # kdy se web naposledy ptal na stav
+_advice = {"ts": 0.0, "list": []}
 _now_busy = True                # běží úloha s „Hned teď“ nebo je kvůli ní něco pozastavené → hlídat každých TICK_S (a po startu se podívat)
 _print = None
 _errors = {}
@@ -158,6 +165,7 @@ def _loop():
             now, pr = time.time(), _workers_print()
             if pr != _print:
                 _print = pr
+                _advice["ts"] = min(_advice["ts"], now - ADVICE_EVERY_S + 10)      # rada se přepočítá hned po novém plánu
                 touch()
                 _wake.clear()
             watched = now - _watched < WATCHED_S or mode() == "on"
@@ -165,6 +173,8 @@ def _loop():
                 _refresh(now)
             if _now_busy or (_plan and _plan["now"]):
                 _apply_now()
+            if now - _watched < WATCHED_S and now - _advice["ts"] > ADVICE_EVERY_S and mode() != "off":
+                _advise(now)
             if mode() != "off":
                 _compare_when_due(now)
         except Exception as e:
@@ -234,8 +244,9 @@ def _disc_bytes(j, pol) -> int:
     return mc.disc_bytes_cached(j.source_path)
 
 
-def _inputs(db, now: float, forced: bool = False) -> dict:
-    """Pruhy a úlohy pro plánovač (scheduler.Planner.plan) i pro přehrání po staru."""
+def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
+    """Pruhy a úlohy pro plánovač (scheduler.Planner.plan) i pro přehrání po staru. extra = worker, který teď nepracuje, ale počítat,
+    jako by za START_LAG_S začal (rada v Plánu)."""
     q = db.query(models.Job).options(defer(models.Job.hb_json_payload))
     waiting = (q.filter(models.Job.status == "WAITING")
                .order_by(models.Job.priority.asc(), models.Job.created_at.asc(), models.Job.id.asc()).all())
@@ -251,18 +262,18 @@ def _inputs(db, now: float, forced: bool = False) -> dict:
     dev = {j.id: mc.job_gpu_device(j) or "cpu" for j in waiting}
     wt = {j.id: mc.get_job_weight(j) if dev[j.id] == "cpu" else 1 for j in waiting}
     facts = {j.id: mc.eta_job_facts(j) for j in waiting}
-    out = {"lanes": {}, "old": {}, "first4k": set(), "parts": {}, "run_end": 0.0, "second": {}, "blocked": set(), "alone": set(), "online": set(),
+    out = {"lanes": {}, "first4k": set(), "parts": {}, "run_end": 0.0, "second": {}, "blocked": set(), "alone": set(), "online": set(),
            "jobs": [{"id": j.id, "order": n, "arr": _h(_ts(j.created_at, now)), "wt": wt[j.id], "prio": int(j.run_when or 0),
                      "set": (lambda s: f"s:{s}" if s else None)(facts[j.id].get("series"))} for n, j in enumerate(waiting)]}
-    for w in sorted(set(mc.active_workers) | set(running)):
+    for w in sorted(set(mc.active_workers) | set(running) | ({extra} if extra else set())):
         pol, mine_w = pols.get(w), running.get(w, [])
         seen = mc.worker_seen_ts(w)
-        online = bool(seen) and now - seen <= 45
+        online = bool(seen) and now - seen <= 45 or w == extra
         slots = mc.clamp_num(getattr(pol, "max_slots", None), 1, 16, mc.default_slots_for_worker(pol), as_int=True)
         caps = {"cpu": slots}
         enc = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(w)}
         caps.update({d: n for d, n in mc.worker_gpu_slots_map(pol).items() if n > 0 and d in enc})
-        rule, lanes_w, ends = mc.worker_job_rule(w, pol, now, smart=True), {}, [now]
+        rule, plain, lanes_w, ends = mc.worker_job_rule(w, pol, now, smart=True), mc.worker_job_rule(w, pol, now, smart=False), {}, [now]
         for d in sorted(set(caps) | {mc.job_gpu_device(j) or "cpu" for j in mine_w}, key=lambda d: (d != "cpu", d)):
             cap, beta = caps.get(d, 1), mc.eta_overlap(w, d)
             mine = [j for j in mine_w if (mc.job_gpu_device(j) or "cpu") == d]
@@ -289,14 +300,14 @@ def _inputs(db, now: float, forced: bool = False) -> dict:
         out["run_end"] = max(out["run_end"], max(ends))
         if online:
             out["online"].add(w)
-        if not online or _out_of_play(w, pol, now, held.get(w, 0), forced):
+        if not online or w != extra and _out_of_play(w, pol, now, held.get(w, 0), forced):
             continue
-        wait_s = max(ends) - now + UPDATE_S if _waits_update(w) else float(mc.worker_cooldown_left(w))
+        wait_s = START_LAG_S if w == extra else max(ends) - now + UPDATE_S if _waits_update(w) else float(mc.worker_cooldown_left(w))
         for d, (lane, cap) in lanes_w.items():
             if wait_s > 0:                                     # do té doby nezačne nic nového
                 lane["run"].append((wait_s / _H, 0.0, 0.0, cap, -1))
                 out["blocked"].add((w, d))
-            fits = {}
+            fits, lane["old"] = {}, {j.id for j in waiting if dev[j.id] == d and not plain(j)}
             for j in waiting:
                 if dev[j.id] != d or (wt[j.id] > lane["cap"] and not (wt[j.id] > cap == lane["cap"])) or rule(j):
                     continue
@@ -316,8 +327,6 @@ def _inputs(db, now: float, forced: bool = False) -> dict:
         if not any(i in L["est"] for L in out["lanes"].values()):
             for l, est in v:
                 out["lanes"][l]["est"][i] = est
-    for l, L in out["lanes"].items():
-        out["old"][l] = dict(L, est={i: e for i, e in L["est"].items() if wt[i] <= L["cap"]}, run=[(*x[:4], None) for x in L["run"]])
     if not out["lanes"] and waiting and not forced:
         return _inputs(db, now, True)
     return out
@@ -345,8 +354,10 @@ def _ram_ok(w: str, wt: int, busy: bool) -> bool:
     return not busy or total <= 0 or total - used >= NOW_RAM_GB.get(wt, 4.0)
 
 
-def _solve(I: dict, planner, now: float) -> dict:
-    """Plán pro složené vstupy: {"seq", "place" {id: (worker, zařízení, začátek, konec)}, "now" {id: pruh}}. Vstupy zůstanou beze změny."""
+def _solve(I: dict, planner, now: float, old: dict) -> dict:
+    """Plán pro složené vstupy: {"seq", "place" {id: (worker, zařízení, začátek, konec)}, "now" {id: pruh}, "end_new" konec
+    všeho i s běžícími úlohami}. Vstupy zůstanou beze změny.
+    old = předpověď po staru (_old_way): později než podle ní celá fronta neskončí."""
     lanes = {l: dict(L, run=list(L["run"]), est=dict(L["est"])) for l, L in I["lanes"].items()}
     I2, first, place, jobs = dict(I, lanes=lanes, alone=set(I["alone"])), {}, {}, []
     for j in I["jobs"]:
@@ -363,11 +374,11 @@ def _solve(I: dict, planner, now: float) -> dict:
                     L["est"].pop(j["id"], None)
                 continue
         jobs.append(dict(j, prio=1 if j["prio"] > 0 else j["prio"]))
-    seq, begin, end = planner.plan(_h(now), lanes, jobs)
+    seq, begin, end = planner.plan(_h(now), lanes, jobs, old, follow=mode() == "on")
     for l, q in seq.items():
         for i in q:
             place[i] = (*l, _T0 + begin[i] * _H, _T0 + end[i] * _H)
-    return {"seq": {l: [i for i, x in first.items() if x == l] + list(seq.get(l, ())) for l in lanes}, "place": place, "now": first}
+    return {"seq": {l: [i for i, x in first.items() if x == l] + list(seq.get(l, ())) for l in lanes}, "place": place, "now": first, "end_new": _T0 + planner.last * _H}
 
 
 def _refresh(now: float):
@@ -393,14 +404,14 @@ def _compute(now: float) -> dict:
         _now_busy = bool(I["alone"]) or db.query(models.Job.id).filter(models.Job.frozen_for > 0).first() is not None
     for k in [k for k, v in _refused.items() if v < now]:
         _refused.pop(k, None)
-    plain = [dict(j, prio=0) for j in I["jobs"]]
-    old = {i: (*l, _T0 + a * _H, _T0 + b * _H) for i, (l, a, b) in sch.replay(_h(now), I["old"], [dict(j, arr=_h(now)) for j in plain], first4k=I["first4k"]).items()}
+    raw = _old_way(I, now)
+    old = _places(raw)
     P = {"ts": now, "err": False, "smart": mode() != "off", "old": old, "parts": I["parts"], "seq": {}, "place": {}, "now": {}, "why": {}, "idle": [], "gain": 0.0, "n": 0,
-         "end_old": max([I["run_end"]] + [x[3] for x in old.values()]), "end_new": 0.0, "online": I["online"], "jobs": len(I["jobs"])}
+         "end_old": max(I["run_end"], _T0 + raw.end * _H), "end_new": 0.0, "online": I["online"], "jobs": len(I["jobs"])}
     if not P["smart"]:
         return P
-    P.update(_solve(I, _planner, now))
-    P["end_new"] = max([I["run_end"]] + [x[3] for x in P["place"].values()])
+    P.update(_solve(I, _planner, now, raw))
+    P["end_new"] = max(I["run_end"], P["end_new"])
     both = [old[i][3] - x[3] for i, x in P["place"].items() if i in old]
     P["n"], P["gain"] = len(both), sum(both) / len(both) if both else 0.0
     for i, (why, l, t) in _planner.reasons().items():
@@ -408,6 +419,59 @@ def _compute(now: float) -> dict:
     P["why"].update({i: ("now", l[0], 0) for i, l in P["now"].items()})
     P["idle"] = sorted({l[0] for l, L in I["lanes"].items() if l[1] == "cpu" and not L["run"] and L["est"] and not P["seq"].get(l)})
     return P
+
+
+def _old_way(I: dict, now: float) -> dict:
+    """{úloha: (pruh, začátek, konec)} v hodinách plánovače, když se rozděluje po staru."""
+    return sch.old_way(_h(now), I["lanes"], I["jobs"], I["first4k"])
+
+
+def _places(raw: dict) -> dict:
+    """Totéž jako {úloha: (worker, zařízení, začátek, konec)} v sekundách od epochy."""
+    return {i: (*l, _T0 + a * _H, _T0 + b * _H) for i, (l, a, b) in raw.items()}
+
+
+# ------------------------------------------------------------------------------ rada v Plánu
+def _resting(w: str, pol, now: float) -> dict:
+    """Proč worker teď nepracuje, i když by mohl: {"why": sleep / shutdown / quit / logoff / stop / offline / intake, "self": sám se ozve}.
+    Prázdné = pracuje, nebo má vypnutý příjem a k tomu je pryč (to si uživatel vypnul schválně)."""
+    seen, left = mc.worker_seen_ts(w), mc.worker_left_info(w)
+    if seen and now - seen <= 45:
+        return {} if pol is None or pol.is_enabled else {"why": "intake", "self": False}
+    if pol is not None and not pol.is_enabled or left.get("reason") == "uninstall" or (seen and now - seen < 300):
+        return {}                                              # výpadek do 5 minut: restart nebo aktualizace, za chvíli je zpátky
+    ws = mc.get_worker_windows_settings_view(w) if left.get("reason") == "sleep" else {}
+    return {"why": left.get("reason") or "offline", "self": bool(ws.get("wake_check")) and ws.get("sleep_prevention_mode") == "encoding"
+            and ws["caps"].get("wake_timers") == "enabled" and now - left["ts"] < SELF_WAKE_S}
+
+
+def _advise(now: float):
+    """O kolik dřív by byla fronta hotová, kdyby pracoval i worker, který teď nepracuje (každý zvlášť, nejvýš tři nejlepší); more =
+    kolik filmů čeká jen na něj."""
+    out, smart = [], valid(now)
+
+    def run(db, extra=""):
+        I = _inputs(db, now, extra=extra)
+        old = _old_way(I, now)
+        R = _solve(I, _planner.copy(), now, old) if smart else {"place": old, "end_new": _T0 + old.end * _H}
+        return max(I["run_end"], R["end_new"]), len(R["place"])
+
+    if not mc.AppState.maintenance_mode and _plan and not _plan["err"] and _plan["jobs"]:
+        with _tx() as db:
+            J, S, base = models.Job, models.EncodeSample, None
+            pols = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}
+            since = datetime.datetime.utcfromtimestamp(now - ADVICE_DAYS * 86400)
+            for w in sorted(set(pols) | set(mc.active_workers)):
+                rest = _resting(w, pols.get(w), now)
+                if not rest or db.query(S.id).filter(S.worker_name == w).limit(ADVICE_JOBS).count() < ADVICE_JOBS \
+                        or not db.query(J.id).filter(J.worker_name == w, J.status == "COMPLETED", J.completed_at >= since).first():
+                    continue
+                base = base or run(db)
+                end, n = run(db, w)
+                gain, more = base[0] - end, n - base[1]
+                if more > 0 or gain >= max(ADVICE_MIN_S, ADVICE_SHARE * (base[0] - now)):
+                    out.append({"w": w, "gain": round(gain), "end": round(end), "more": max(0, more), **rest})
+    _advice.update(ts=now, list=sorted(out, key=lambda a: (-a["more"], -a["gain"]))[:3])
 
 
 # ------------------------------------------------------------------------------ přidělování
@@ -580,13 +644,13 @@ def options(job_id: int) -> dict:
         for w, p in _known_workers(db).items():
             seen = mc.worker_seen_ts(w)
             workers.append({"name": w, "online": bool(seen) and now - seen <= 45, "why": mc.worker_job_rule(w, p, now, smart=True)(free)})
-    out = {"workers": workers, "when": {}, "cur": int(j.run_when or 0), "pin": [j.pin_mode or "", sorted(mc.job_pins(j))]}
+    out, old = {"workers": workers, "when": {}, "cur": int(j.run_when or 0), "pin": [j.pin_mode or "", sorted(mc.job_pins(j))]}, _old_way(I, now)
     for key, v in (("plan", 0), ("now", 2), ("next", 1), ("last", -1)):
         jobs = [dict(x, prio=v) if x["id"] == job_id else x for x in I["jobs"]]
         if v == 2 and not _now_lane(I, job_id, next((x["wt"] for x in jobs if x["id"] == job_id), 2)):
             out["when"][key] = None
             continue
-        R = _solve(dict(I, jobs=jobs), _planner.copy(), now)
+        R = _solve(dict(I, jobs=jobs), _planner.copy(), now, old)
         x = R["place"].get(job_id)
         out["when"][key] = {"w": x[0], "s": round(x[2]), "e": round(x[3]),
                             "stops": sum(1 for r in I["lanes"][x[0], x[1]]["run"] if r[1] > 0) if v == 2 else 0} if x else None
@@ -658,7 +722,8 @@ def view(sorted_q, q_ser) -> dict:
             x = P["place"][j.id]
             d["sp"] = {"w": x[0], "d": x[1], "s": round(x[2]), "e": round(x[3])}
     out.update(ts=round(P["ts"]), end=round(P["end_new"] if on else P["end_old"]), end_old=round(P["end_old"]), end_new=round(P["end_new"]),
-               gain=round(P["gain"]), n=P["n"], idle=P["idle"] if on else [], left=max(0, P["jobs"] - len(real)))       # left = nemá je kdo převést
+               gain=round(P["gain"]), n=P["n"], idle=P["idle"] if on else [], left=max(0, P["jobs"] - len(real)),       # left = nemá je kdo převést
+               advice=_advice["list"] if m != "off" else [])
     return out
 
 
@@ -711,7 +776,7 @@ def compare(now: float, days: float = COMPARE_DAYS):
         for w in names:
             slots = mc.clamp_num(getattr(pols.get(w), "max_slots", None), 1, 16, mc.default_slots_for_worker(pols.get(w)), as_int=True)
             for d, cap in [("cpu", slots)] + [(d, n) for d, n in mc.worker_gpu_slots_map(pols.get(w)).items() if n > 0]:
-                lanes[w, d] = {"cap": cap, "beta": mc.eta_overlap(w, d), "run": [], "est": {}, "true": {}}
+                lanes[w, d] = {"cap": cap, "beta": mc.eta_overlap(w, d), "run": [], "est": {}, "true": {}, "old": set()}
         for j, s in rows:
             end, w, d = _ts(j.completed_at, now), j.worker_name, mc.job_gpu_device(j) or "cpu"
             begin, arr = end - s.wall_sec, _ts(j.created_at, now)
@@ -727,9 +792,10 @@ def compare(now: float, days: float = COMPARE_DAYS):
             alone = s.enc_sec * max(1.0, s.conc or 1.0) ** -mc.eta_overlap(w, d)       # jak dlouho by převod trval sám
             side = max(0.0, s.wall_sec - s.enc_sec)
             for (w2, d2), L in lanes.items():
-                rule = mc.worker_job_rule(w2, pols.get(w2), now, smart=True)
-                if d2 != d or (w2 != w and rule(j) not in ("", "failed")):
+                if d2 != d or (w2 != w and mc.worker_job_rule(w2, pols.get(w2), now, smart=True)(j) not in ("", "failed")):
                     continue
+                if w2 == w or mc.worker_job_rule(w2, pols.get(w2), now, smart=False)(j) in ("", "failed"):
+                    L["old"].add(j.id)
                 p = mc.eta_job_parts(j, w2, pols.get(w2), f, _disc_bytes(j, pols.get(w2)))
                 L["est"][j.id] = tuple(x / _H for x in p[:3])
                 k = alone / max(1.0, mine[1])
@@ -753,10 +819,9 @@ def compare(now: float, days: float = COMPARE_DAYS):
         seen = mc.worker_seen_ts(w)
         up[-1][1] += 1e5 if up[-1][1] == latest or (seen and now - seen <= 45) else 1.0      # kdo je zapnutý teď, byl i po svém posledním převodu
         L["on"] = [tuple(x) for x in up]
-    old_lanes = {l: dict(L, est={i: e for i, e in L["est"].items() if next(x["wt"] for x in jobs if x["id"] == i) <= L["cap"]}) for l, L in lanes.items()}
     P = sch.Planner()
     P.plan = _nap(P.plan)
-    a, b = sch.replay(t0, old_lanes, jobs), sch.replay(t0, lanes, jobs, P)
+    a, b = sch.replay(t0, sch.old_lanes(lanes, jobs), jobs), sch.replay(t0, lanes, jobs, P)
     ids = [x for x in jobs if x["id"] in a and x["id"] in b]
     if len(ids) < COMPARE_MIN:
         return None

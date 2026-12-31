@@ -25,7 +25,7 @@ Pravidla:
   nepřevádí, off = ne; přímý přístup ke zdrojům (ne přes HTTP relay); u skenu stejná verze HandBrake jako Manager (jiná
   verze může dát jiná čísla stop) – náhledy dělá FFmpeg, ty verzi HandBrake nehlídají. Worker ≤ 2.16.0-dev.18 dělá
   jednu servisní úlohu po druhé. Omezení rozlišení workeru se na ně nevztahuje.
-- Pozastavený worker (vypnutý příjem úloh, pozastavený cluster, režim NIGHT mimo 22–6) jen s volbou
+- Pozastavený worker (vypnutý příjem úloh, pozastavený cluster, režim NIGHT mimo svůj čas) jen s volbou
   „I při pozastavení“ (WorkerPolicy.svc_paused, výchozí vypnuto).
 - Pořadí: zdroj otevřený v detailu (posledních 20 s), pak zaškrtnuté tituly, pak zbytek dávky; jinak podle pořadí.
 - Worker hlásí průběh nejvýš po 5 s; po 20 s bez hlášení se úloha vrátí a ten worker ji už nedostane. Odhlášený worker

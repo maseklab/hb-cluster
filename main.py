@@ -45,6 +45,7 @@ import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastav
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 import smart_queue as sq     # chytrá fronta: plán, rozdělování podle plánu, Zařazení ve frontě (2.19.0-dev.3)
+import wake                  # tlačítko Probudit u workeru, Wake-on-LAN (2.19.0-dev.4)
 
 mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
 
@@ -939,6 +940,7 @@ class V2WorkerPolicyRequest(BaseModel):
     gpu_slots_dev: Optional[Dict[str, int]] = None   # 2.14: sloty po výrobcích grafiky {"nvidia": 1, "intel": 2}
     svc_help: Optional[str] = None                   # 2.16.0-dev.6: Pomáhat s přípravou úloh (busy / idle / off)
     svc_paused: Optional[bool] = None                # 2.16.0-dev.6: i při pozastavení
+    night_hours: Optional[str] = None                # 2.19.0-dev.4: od–do režimu NIGHT („22:00-06:00“)
 
 
 class V2WorkerWindowsSettingsRequest(BaseModel):
@@ -1027,6 +1029,7 @@ def startup_event():
         mc.logger.warning(f"prep frames start failed: {e}")
     try:
         prep.backfill_done()                      # převedené zdroje z dokončených úloh (stav „Převedeno“, 2.16.0-dev.4)
+        je.drop_drafts_of_done()                  # a zdroje, o kterých se to ví až teď (2.19.0-dev.4)
     except Exception as e:
         mc.logger.warning(f"prep done backfill failed: {e}")
     try:
@@ -1629,6 +1632,7 @@ def worker_ping(data: PingData, request: Request):
     _seen = client_ip_of(request)
     if not sec.is_masked_peer(_seen):            # brána Dockeru (Manager v bridge síti na NAS) není adresa workeru
         mc.record_worker_seen_ip(data.worker_name, _seen)
+        wake.note_ip(data.worker_name, _seen)
     mc.worker_versions[data.worker_name] = data.version or mc.WORKER_VERSION
     if data.telemetry:
         mc.record_telemetry_sample(data.worker_name, data.telemetry)
@@ -1642,7 +1646,7 @@ def worker_ping(data: PingData, request: Request):
     if data.ui_lang_override and data.ui_lang_override in ("en", "cs") and data.ui_lang_override != mc.AppState.ui_lang:
         mc.AppState.ui_lang = data.ui_lang_override
         mc.save_manager_config()
-    p_mode, is_en, c_cores = "AUTO", True, []
+    p_mode, is_en, c_cores, n_hours = "AUTO", True, [], mc.NIGHT_HOURS_DEFAULT
     q_wait = 0
     cleanup_held_ids = []
     will_write = bool(
@@ -1675,7 +1679,7 @@ def worker_ping(data: PingData, request: Request):
                     db.commit()
                 cleanup_held_ids = mc.compute_cleanup_held_job_ids(db, data.worker_name, data.held_job_ids)
             p_mode = getattr(pol, 'power_mode', 'AUTO') or "AUTO"
-            c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', ''))
+            c_cores, n_hours = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')), mc.worker_night_hours(pol)
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode)
             if is_en:
                 # chytrý režim spánku Windows workeru: dokud ve frontě čeká úloha, kterou TENTO worker může vzít, PC neusne
@@ -1690,6 +1694,8 @@ def worker_ping(data: PingData, request: Request):
         "ok": True,
         "queue_waiting": int(q_wait),
         "power_mode": p_mode,
+        "night_hours": n_hours,
+        "wake": wake.relay(data.worker_name),
         "custom_cores": c_cores,
         "is_enabled": is_en,
         "ui_lang": mc.AppState.ui_lang,
@@ -1789,6 +1795,7 @@ def get_worker_config(worker_name: str, request: Request):
             "is_enabled": bool(pol.is_enabled and not mc.AppState.maintenance_mode),
             "staging_mode": getattr(pol, 'staging_mode', mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
             "power_mode": getattr(pol, 'power_mode', mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
+            "night_hours": mc.worker_night_hours(pol),
             "custom_cores": mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')),
             "ui_lang": mc.AppState.ui_lang,
             "ui_theme": mc.ui_theme(),
@@ -3559,7 +3566,7 @@ def _get_next_job_locked(
                         db.commit()
                     cleanup_held_ids = mc.compute_cleanup_held_job_ids(db, worker_name, rep_held)
             p_mode = getattr(pol, 'power_mode', 'AUTO') or "AUTO"
-            c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', ''))
+            c_cores, n_hours = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')), mc.worker_night_hours(pol)
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode)
             if not taken:
                 taken.update(upd=mc.take_worker_update_now(worker_name, version), gpu=mc.take_worker_gpu_retest(worker_name))
@@ -3570,6 +3577,8 @@ def _get_next_job_locked(
             idle_resp = {
                 "job_id": None,
                 "power_mode": p_mode,
+                "night_hours": n_hours,
+                "wake": wake.relay(worker_name),
                 "custom_cores": c_cores,
                 "is_enabled": is_en,
                 "ui_lang": mc.AppState.ui_lang,
@@ -3698,9 +3707,11 @@ def _get_next_job_locked(
             by_plan = sq.pick(worker_name, {j.id for j in wait_all}, {j.id: j for j in wait_list}, compute_jobs, used_slots, max_slots, gpu_free_devs, now_t)
             if by_plan is not sq.OLD:
                 chosen = by_plan
+            elif sq.mode() == "on":                            # plán chybí → po staru, a to i s Rozlišením workeru
+                wait_list = [j for j in wait_list if mc.worker_takes_job_resolution(pol, j, smart=False)]
 
             # 1) Volné místo na grafice si vezme první úlohu pro tu grafiku kdekoli ve frontě (i pod úlohami pro CPU).
-            elif gpu_free_devs:
+            if by_plan is sq.OLD and gpu_free_devs:
                 chosen = next((j for j in wait_list if mc.job_gpu_device(j) in gpu_free_devs), None)
 
             # 2) Volný slot procesoru: první úloha pro procesor (úlohy pro grafiku se tu přeskakují)
@@ -3803,6 +3814,7 @@ def _get_next_job_locked(
                     "ineffective_subfolder": mc.AppState.ineffective_subfolder,
                     "min_free_output_gb": mc.AppState.min_free_output_gb,
                     "power_mode": p_mode,
+                    "night_hours": n_hours,
                     "custom_cores": c_cores,
                     "is_enabled": is_en,
                     "ui_lang": mc.AppState.ui_lang,
@@ -4058,7 +4070,7 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 db.commit()
                 mc.save_manager_config(db)
             p_mode = (getattr(pol, 'power_mode', 'AUTO') or "AUTO") if pol else "AUTO"
-            c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')) if pol else []
+            c_cores, n_hours = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')) if pol else [], mc.worker_night_hours(pol)
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode) if pol else True
 
             job = (
@@ -4154,6 +4166,8 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 "status": st,
                 "is_paused": paused_flag,
                 "power_mode": p_mode,
+                "night_hours": n_hours,
+                "wake": wake.relay(data.worker_name),
                 "custom_cores": c_cores,
                 "is_enabled": is_en,
                 "ui_lang": mc.AppState.ui_lang,
@@ -4624,7 +4638,7 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 if err_code == "ERR_HB_FAILED" and w_name and hb_fail:
                     mc.note_gpu_job_failure(w_name, job)
                 if w_name:
-                    mc.note_job_failure(job, w_name, audit=audit_fail)
+                    mc.note_job_failure(job, w_name, audit=audit_fail, encode=err_code == "ERR_HB_FAILED" and hb_fail)
                 # Neprošlá kontrola výstupu (2.14): nejvýš jeden další pokus, a to na jiném workeru
                 stop_reason = ""
                 if audit_fail and job.attempt_count < 3:
@@ -4880,7 +4894,7 @@ def api_v2_get_state(request: Request):
         all_names = sorted(set(list(pol_map.keys()) + list(mc.active_workers.keys())))
         smart = sq.view(sorted_q, q_ser)               # kdy a kde která úloha začne a kdy bude hotová (2.19.0-dev.3)
 
-        w_list = []
+        w_list, smart_on = [], sq.mode() == "on"
         svc_hb = prep.hb_version_nowait()
         for w_name in all_names:
             l_seen = mc.active_workers.get(w_name, 0)
@@ -4920,11 +4934,14 @@ def api_v2_get_state(request: Request):
                 "max_slots": int(pol.max_slots if pol else def_ms),
                 "capability": cap_v,
                 "allow_4k": a4k_v,
+                "smart_limit": mc.worker_smart_limit(w_name) if smart_on else "",      # co omezí chytrou frontu (jinak o rozlišení rozhoduje sama)
                 "no_dv": mc.worker_no_dv(w_name),
                 "hb12": mc.hbx.ver_at_least(mc.worker_hb_version(w_name), "1.12"),   # HandBrake 1.12 (2.17.0-dev.1)
                 "staging_mode": (getattr(pol, "staging_mode", mc.AppState.default_staging_mode) if pol else mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
                 "power_mode": (getattr(pol, "power_mode", mc.AppState.default_power_mode) if pol else mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
                 "custom_cores": mc.parse_custom_cores_list(getattr(pol, "custom_cores", "")) if pol else [],
+                "night_hours": mc.worker_night_hours(pol),
+                "wake": wake.view(w_name, on_flag, w_left),       # tlačítko Probudit (2.19.0-dev.4)
                 "prioritize_4k": bool(pol.prioritize_4k) if pol else mc.AppState.default_prioritize_4k,
                 "svc_help": mc.worker_svc_help(pol),
                 "svc_paused": bool(getattr(pol, "svc_paused", False)) if pol else False,
@@ -5040,7 +5057,8 @@ def api_v2_get_state(request: Request):
                 {w["worker_name"]: w.get("gpu_slots_dev") or {} for w in w_list
                  if w.get("is_online") and w.get("is_enabled") and not mc.worker_waits_for_update(w)}),
             "queue_4k_unservable": bool(w_list) and not any(
-                bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and (int(w.get("max_slots") or 0) >= 4 or sq.mode() == "on") for w in w_list),
+                bool(w.get("is_enabled")) and (w["smart_limit"] == "" if smart_on and w["smart_limit"] != "new" else
+                                               bool(w.get("allow_4k")) and (smart_on or int(w.get("max_slots") or 0) >= 4)) for w in w_list),
             "workers": w_list,
             "system_tasks": mc.system_tasks_snapshot(w_list),       # 2.16.0-dev.18: aktualizace workerů ve Frontě
             "queue": q_ser,
@@ -5719,6 +5737,8 @@ def api_v2_bulk_update_worker_policy(req: V2WorkerPolicyRequest):
                     pol.svc_help = mc.sanitize_svc_help(req.svc_help)
                 if req.svc_paused is not None:
                     pol.svc_paused = bool(req.svc_paused)
+                if mc.parse_night_hours(req.night_hours):
+                    pol.night_hours = mc.parse_night_hours(req.night_hours)
                 if _reconcile_4k_slots(pol, old_state, req.max_slots is not None) in ("slots_up_4", "slots_4k_off"):
                     n_fixed += 1
                 aff += 1
@@ -5787,6 +5807,8 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
                 pol.svc_help = mc.sanitize_svc_help(req.svc_help)
             if req.svc_paused is not None:
                 pol.svc_paused = bool(req.svc_paused)
+            if mc.parse_night_hours(req.night_hours):
+                pol.night_hours = mc.parse_night_hours(req.night_hours)
             note = _reconcile_4k_slots(pol, old_state, req.max_slots is not None)
             db.flush()
             pm_ok = mc.enforce_premux_local_disk_guard(db)
@@ -5795,7 +5817,8 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
                     "policy": {"max_slots": int(pol.max_slots or 0), "capability": pol.capability or "all",
                                "allow_4k": mc.worker_allows_4k(pol), "prioritize_4k": bool(pol.prioritize_4k),
                                "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol),
-                               "svc_help": mc.worker_svc_help(pol), "svc_paused": bool(pol.svc_paused)}}
+                               "svc_help": mc.worker_svc_help(pol), "svc_paused": bool(pol.svc_paused),
+                               "night_hours": mc.worker_night_hours(pol)}}
     except HTTPException:
         raise
     except Exception as e:
@@ -5880,6 +5903,7 @@ def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = Fals
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
         svc.forget_worker(worker_name)
+        wake.forget(worker_name)
         mc.save_manager_config(db)
     out = {"ok": True, "revoked": 0}
     if revoke:
@@ -6273,6 +6297,15 @@ def api_v2_worker_gpu_retest(worker_name: str):
     mc.request_worker_gpu_retest(worker_name)
     mc.append_manager_log(mc.T("api_worker_gpu_retest_requested", worker_name))
     return {"ok": True, "queued": True}
+
+
+@fastapi_app.post("/api/v2/workers/{worker_name}/wake")
+def api_v2_worker_wake(worker_name: str):
+    """Probudit (2.19.0-dev.4): magický paket pro uspaný nebo vypnutý počítač workeru; jak to dopadlo, ukáže karta workeru."""
+    why = wake.start(worker_name)
+    if why:
+        raise HTTPException(status_code=409, detail=why)
+    return {"ok": True}
 
 
 # Komprese (D1) jako poslední = nejvnější middleware: komprimuje už hotové odpovědi.

@@ -4,7 +4,7 @@
 
 ## Where jobs come from
 
-**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
+**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. A TV series goes to the queue as a whole or by seasons, and each season can have its own preset. A film that was already converted, also from another file or another release, says so and waits for a check, so it is not converted twice by accident. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
 
 **HandBrake** – HB Cluster does not invent its own encoding settings. You can also prepare jobs in desktop **HandBrake** – one movie at a time with its own preset, RF, crop, filters, audio and subtitle tracks, or a whole folder with one preset – and export the queue as `.json`. Every job keeps exactly those settings.
 
@@ -16,7 +16,7 @@ Each worker has a number of **slots**; a job takes slots by its target resolutio
 
 ## Smart queue
 
-Without it, a free worker takes the first job in the queue that it can. A long film then easily ends up on the slowest machine and short films wait behind it. The **smart queue** learns from your finished jobs how fast each worker really is and plans which film goes where and when, so that films are done as soon as possible.
+Without it, a free worker takes the first job in the queue that it can. A long film then easily ends up on the slowest machine and short films wait behind it. The **smart queue** learns from your finished jobs how fast each worker really is and plans which film goes where and when, so that films are done as soon as possible. The whole queue never ends later than it would without the plan.
 
 Choose in **Settings → General**:
 
@@ -31,12 +31,14 @@ When it is on:
 - **Every waiting job says** when it starts, on which worker, when it will be done and why. Jobs that start in more than 3 hours show only an approximate time, because the plan can still change. The *Plan* view shows the same as a timeline for each machine.
 - **Shorter films go before longer ones**, similar ones keep the queue order. The longer a film waits, the more it counts, so no film waits forever.
 - **A worker may stand idle on purpose** although something is waiting: the waiting films will be done sooner on other machines. A Windows computer can then go to sleep.
-- *Slots*, *Resolution*, job intake and graphics card slots stay fixed rules; *Prefer 4K* is not used. A worker with fewer than 4 slots and *Resolution: All* may get a 4K film too – it runs alone there, and only when that pays off.
+- **4K goes where it pays off.** The plan decides about it by how fast each worker is, so *Resolution* and *Prefer 4K* on the worker card are not used. On a worker with fewer than 4 slots a 4K film runs alone. A computer with less than 12 GB of memory gets no 4K, and a new worker follows its *Resolution* until it finishes its first encode.
+- *Slots*, job intake and graphics card slots stay fixed rules.
+- **Advice above the plan** – when a computer that sleeps, is switched off or has its job intake off would help a lot, *Plan* says how much sooner everything would be done, and offers to [wake it up](workers.md#waking-a-computer) or to turn its intake on.
 
 **Place in the queue** – the icon on a waiting job, also for several selected jobs – replaces the arrows. The menu shows for every choice when the film would be done:
 
-- **Right now** – the job starts on the machine where it will be done first. Other encodes there are paused and continue afterwards.
-- **Next** – the first free place on the machine where it will be done first.
+- **Right now** – the job starts on the computer where it will be done first. Other encodes there are paused and continue afterwards.
+- **Next** – the first free place on the computer where it will be done first.
 - **Last** – after all others.
 - **Only on… / Not on…** – chosen workers. This applies even when the smart queue is turned off later.
 

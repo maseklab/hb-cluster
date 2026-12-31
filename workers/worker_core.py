@@ -70,6 +70,35 @@ VERSION = CURRENT_VERSION
 UDP_DISCOVERY_PORT = 8383
 
 VALID_POWER_MODES = ("AUTO", "FULL", "ECO", "NIGHT", "HYBRID_ECO", "CUSTOM")
+
+# Režim NIGHT: od–do v minutách od půlnoci, místní čas workeru. Hodiny nastavuje Manager (klíč night_hours, 2.19.0-dev.4).
+_night = [22 * 60, 6 * 60]
+
+
+def set_night_hours(v) -> bool:
+    """„22:00-06:00“ z Manageru. True = změnily se; nesmysl nebo starší Manager bez klíče nic nemění."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})", str(v or ""))
+    if not m:
+        return False
+    a, b, c, d = (int(x) for x in m.groups())
+    new = [a * 60 + b, c * 60 + d]
+    if new == _night or new[0] == new[1] or max(a, c) > 23 or max(b, d) > 59:
+        return False
+    _night[:] = new
+    return True
+
+
+def night_hours_text() -> tuple:
+    """(od, do) pro texty: ("22:00", "6:00")."""
+    return tuple(f"{x // 60}:{x % 60:02d}" for x in _night)
+
+
+def is_night(now=None) -> bool:
+    t = now or datetime.datetime.now()
+    a, b, x = *_night, t.hour * 60 + t.minute
+    return a <= x < b if a < b else (x >= a or x < b)
+
+
 _INVISIBLE_WS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff\u00a0]+")
 
 
@@ -4257,7 +4286,7 @@ _net_info_cache = {"ts": 0.0, "url": "", "data": {}}
 def get_worker_network_info(server_url: str) -> dict:
     """Skutečné IPv4 adresy tohoto stroje pro zobrazení v Manageru.
     route_ip = adresa rozhraní, přes které vede cesta k Manageru (kabel / Wi-Fi / VPN);
-    ips = ostatní adresy (bez 127.x a 169.254.x), max 8. Cache 60 s. V Dockeru (bridge) to bývá 172.x –
+    ips = ostatní adresy (bez 127.x a 169.254.x), max 8; macs = adresy síťových karet pro Probudit (iface_macs). Cache 60 s. V Dockeru (bridge) to bývá 172.x –
     takovou adresu web nezobrazí a použije adresu, kterou vidí Manager."""
     now = time.time()
     if _net_info_cache["data"] and _net_info_cache["url"] == server_url and now - _net_info_cache["ts"] < 60:
@@ -4296,9 +4325,49 @@ def get_worker_network_info(server_url: str) -> dict:
             pass
     if route_ip.startswith("127."):
         route_ip = ""
-    data = {"route_ip": route_ip, "ips": ips[:8]}
+    data = {"route_ip": route_ip, "ips": ips[:8], "macs": iface_macs(route_ip)}
     _net_info_cache.update(ts=now, url=server_url, data=data)
     return data
+
+
+# Síťové karty Dockeru a virtuálních strojů (stejný seznam má Manager, manager_core.VIRTUAL_MACS)
+VIRTUAL_MACS = ("0242", "00155d", "005056", "000c29", "000569", "0a0027", "080027", "525400")
+
+
+def iface_macs(route_ip: str = "") -> list:
+    """Adresy (MAC) síťových karet, přes které jde počítač probudit – běží a mají adresu IPv4; karta s cestou k Manageru první
+    (2.19.0-dev.4). V kontejneru se sítí Dockeru žádná: jeho adresu přidělil Docker, kartu počítače nevidí."""
+    rows = []
+    try:
+        import psutil
+        st = psutil.net_if_stats() or {}
+        for nic, addrs in (psutil.net_if_addrs() or {}).items():
+            ips = [str(a.address) for a in addrs if getattr(a, "family", None) == socket.AF_INET and a.address]
+            if (nic in st and not st[nic].isup) or not [x for x in ips if not x.startswith(("127.", "169.254."))]:
+                continue
+            for a in addrs:
+                h = re.sub(r"[^0-9a-f]", "", str(a.address).lower()) if a.family == psutil.AF_LINK else ""
+                if len(h) != 12 or not int(h, 16) or int(h[1], 16) & 1 or h.startswith(VIRTUAL_MACS) or (os.name != "nt" and int(h[1], 16) & 2):
+                    continue
+                rows.append((route_ip not in ips, ":".join(h[i:i + 2] for i in range(0, 12, 2))))
+    except Exception:
+        pass
+    return list(dict.fromkeys(m for _, m in sorted(rows, key=lambda x: x[0])))[:4]
+
+
+def send_wake(macs):
+    """Magický paket (Wake-on-LAN, 2.19.0-dev.4): Manager budí jiný počítač a žádá o pomoc i připojené workery – v síti Dockeru by
+    se k němu sám nedostal."""
+    try:
+        data = [b"\xff" * 6 + bytes.fromhex(re.sub(r"[^0-9A-Fa-f]", "", str(m))) * 16 for m in list(macs)[:8]]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            for ip in discovery_targets():
+                for d in data:
+                    if len(d) == 102:
+                        s.sendto(d, (ip, 9))
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def _iface_ipv4() -> list:
@@ -5631,8 +5700,8 @@ def check_mkv_edits(mkv_path: str):
 # při převodu). Přímé přehrávání to nevadí, Plex takový film ale nepřekóduje. Opravu dělá pevná kopie jádra TrackForge v jednom
 # souboru (Python ho načte přímo ze zipu). Upravuje se jen v TrackForge – novou verzi převezme scripts/update_trackforge_core.py.
 TF_CORE_FILE = "trackforge_core.zip"
-TF_CORE_VERSION = "0.35.0-dev.15"
-TF_CORE_SHA256 = "454750b269238e908610bdeac0cb68f533557f886a9559b168f42fec2f1aaf67"
+TF_CORE_VERSION = "0.36.0-dev.1"
+TF_CORE_SHA256 = "3f055ad424f75f0c8b76a1e9b92f58b1f316b4b5d4941e3c7a1fb80e564f1b95"
 GAP_TRACK_NAME = "Compatibility Track"          # = prep_rules.AC3_TRACK_NAME (záložní AC3)
 _tf_core = None
 _tf_core_lock = threading.Lock()
@@ -5735,7 +5804,7 @@ def fill_audio_gap(mkv_path: str, tools: dict, tmp_dir: str, cancel_fn=None, ste
             return res
         if status != "fixed":
             say(T('w_gap_failed', why, str(detail or "")[-200:]))
-            res["devs"].append({"k": "gap", "p": {"why": "fail", "t": at, "c": why if why in ("no_space", "cancelled") else "check", "k": _gap_list(late)}})
+            res["devs"].append({"k": "gap", "p": {"why": "fail", "t": at, "c": why if why in ("no_space", "cancelled") else ("busy" if why == "replace_failed" else "check"), "k": _gap_list(late)}})
             return res
         by = {s.idx: s for s in before}
         p = {"why": "fill", "t": at}

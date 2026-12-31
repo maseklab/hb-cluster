@@ -5,13 +5,17 @@
 
 Pruh     procesor nebo jedna grafika workeru: {"cap": sloty, "beta": souběh, "run": běžící úlohy, "est": {id: (před, převod, po)}}
          est = jen úlohy, které tam smějí; čas převodu, kdyby úloha běžela sama. n převodů naráz jede každý rychlostí n^-beta.
+         old = {id} úloh, které by tam směly bez chytré fronty (nepovinné; jinak ty, které se vejdou do slotů)
          run = [(před, převod, po, sloty, příznak)]; příznak -1 = vedle této úlohy se nic nového nespustí.
 Úloha    {"id", "order" pořadí ve frontě, "arr" kdy vznikla, "wt" sloty, "prio" 1 jako další / 0 / -1 až nakonec, "set" série}
 Cíl      průměr(váha × konec úlohy) + váha konce × konec fronty. Váha úlohy roste s čekáním; váha konce je u dlouhé fronty skoro 2,
          u krátké malá – jinak by pár dlouhých filmů obsadilo rychlé stroje a krátké by čekaly na nejpomalejší.
+Mez      celá fronta nesmí podle plánu skončit později než po staru (2.19.0-dev.4) – průměrný film dřív za to nestojí.
 
-Postup   1. čtyři hotové plány: minulý plán s novými úlohami, krátké první, dlouhé první, dlouhé rozdělit a na stroji krátké první
-         2. vyhraje nejlepší; úplně nový plán jen tehdy, když je aspoň o 10 % lepší než minulý (o 2 %, když se změnila sestava strojů)
+Postup   1. hotové plány: minulý plán s novými úlohami, krátké první, dlouhé první, dlouhé rozdělit a na stroji krátké první;
+            k tomu rozdělení po staru, tak jak je a s krátkými první – mez jde díky němu dodržet vždycky
+         2. vyhraje nejlepší; úplně nový plán jen tehdy, když je aspoň o 10 % lepší než minulý (o 2 %, když se změnila sestava strojů).
+            V náhledu, kdy fronta jede dál po staru, minulý plán zastará, tam nový stačí lepší o 1 %
          3. krátká fronta (do 12 úloh): každou úlohu zkusit na jiném místě, dokud to pomáhá
          4. podobně dlouhé úlohy (±30 %) a díly jedné série se vrátí do pořadí fronty
 Žádná náhoda: stejný stav dá vždycky stejný plán. Časy jsou v hodinách. Hodnoty níže jsou z přehrání skutečných front (12/2026)."""
@@ -24,6 +28,9 @@ AGE_PER_DAY = 0.5          # o kolik za den čekání vzroste váha úlohy
 SIMILAR = 0.30             # podobně dlouhé úlohy jdou v pořadí fronty
 KEEP_GAIN = 0.10           # o tolik musí být nový plán lepší než minulý …
 NEW_LANE_GAIN = 0.02       # … když se nějaký worker zapnul nebo vypnul (jinak by ten, který se vrátil, mohl zůstat bez práce)
+PREVIEW_GAIN = 0.01        # … v náhledu (Jen plán) – jen aby se plán nepřeskládával kvůli maličkostem
+LATE_H = 0.1               # konec fronty smí být nejvýš o 6 minut za mezí (po staru) …
+LATE_STEP, LATE_COST = 1e4, 20.0   # … plán za ní vyhraje, jen když se mez dodržet nedá (přednosti), a pak ten, který ji překročí nejmíň
 HOLD_H = 1.0               # úloha, která má začít do hodiny, stroj nemění
 STICK_H = 2.0              # podobná úloha zůstane na svém stroji, když tím začne nejvýš o 2 h později (a nejvýš o svou délku)
 SMALL_QUEUE = 12           # do kolika úloh se zkoušejí všechna jiná místa
@@ -37,13 +44,18 @@ def _speeds(beta: float) -> list:
     return [1.0, 1.0] + [n ** -beta for n in range(2, 18)]
 
 
+class Played(dict):
+    """{id: (pruh, začátek, konec)}; end = kdy doběhlo všechno i s úlohami, které na začátku běžely."""
+    end = 0.0
+
+
 class Planner:
-    """Pamatuje si minulý plán. plan(teď, pruhy, úlohy) → ({pruh: [id v pořadí]}, {id: začátek}, {id: konec})"""
+    """Pamatuje si minulý plán. plan(teď, pruhy, úlohy, po staru) → ({pruh: [id v pořadí]}, {id: začátek}, {id: konec})"""
 
     def __init__(self):
         self.prev, self.prev_start = None, {}          # minulý plán a kdy v něm úlohy měly začít (hrubě – podle toho se drží stroj)
         self.begin, self.end = {}, {}                  # přesné začátky a konce posledního plánu
-        self.ids = []
+        self.ids, self.limit, self.last = [], math.inf, 0.0      # last = kdy doběhne všechno i s úlohami, které už běží
 
     def copy(self):
         """Pro otázku „co kdyby“: plán z kopie původní plánovač nezmění."""
@@ -176,6 +188,20 @@ class Planner:
             seq[best[1]].insert(best[2], i)
         return seq
 
+    def _from_old(self, old, order):
+        """Rozdělení, jaké by vyšlo po staru. Úlohy, které by po staru nikdo nevzal, tam, kde nejmíň oddálí konec."""
+        seq, rest = {l: [] for l in self.L}, []
+        for i, v in enumerate(self.ids):
+            x = old.get(v)
+            if x and x[0] in self.fit[i]:
+                seq[x[0]].append((x[1], order[i], i))
+            else:
+                rest.append(i)
+        seq = {l: [i for _, _, i in sorted(q)] for l, q in seq.items()}
+        for i in sorted(rest, key=lambda i: (self.dur[i], order[i])):
+            seq[min(self.fit[i], key=lambda l: self._run(self.L[l], seq[l] + [i])[1])].append(i)
+        return seq
+
     # ------------------------------------------------------------------ úpravy vítězného plánu
     def _improve_small(self, seq, val, cur, held, was, extra):
         """Krátká fronta: vždycky ten jeden přesun, který pomůže nejvíc (nejvýš 12×)."""
@@ -212,7 +238,22 @@ class Planner:
             cur = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values()))
 
     def _queue_order(self, seq, group, order):
-        """Podobné úlohy (délka, sloty, kam smějí) si v plánu nechají svá místa, ale obsadí je v pořadí fronty."""
+        """Podobné úlohy v pořadí fronty (_swap), jen když se tím neoddálí konec fronty; jinak po skupinách a co zbude, aspoň v rámci
+        jednoho stroje (podobná je i úloha o 30 % delší – prohodit ji na pomalejší stroj může stát hodiny, 2.19.0-dev.4)."""
+        last = lambda q: max(self._run(self.L[l], x)[1] for l, x in q.items())  # noqa: E731
+        whole, end = self._swap(seq, group, order), last(seq)
+        top = max(end, min(end, self.limit) + LATE_H)
+        if last(whole) <= top:
+            return whole
+        for g in sorted(set(group), key=str):
+            part = self._swap(seq, group, order, g)
+            if last(part) <= top:
+                seq = part
+        part = self._swap(seq, {i: (*group[i], l) for l, q in seq.items() for i in q}, order)
+        return part if last(part) <= top else seq
+
+    def _swap(self, seq, group, order, only=None):
+        """Podobné úlohy (délka, sloty, kam smějí) si v plánu nechají svá místa, ale obsadí je v pořadí fronty. only = jen tahle skupina."""
         out = {l: list(q) for l, q in seq.items()}
         st, G = self._starts(seq), {}
         for l, q in seq.items():
@@ -220,7 +261,7 @@ class Planner:
                 G.setdefault(group[i], []).append((st[i], l, p))
         old = {v: l for l, q in (self.prev or {}).items() for v in q}
         for g, places in G.items():
-            if len(places) < 2 or g[2] > 0:
+            if len(places) < 2 or g[2] > 0 or only not in (None, g):
                 continue
             places.sort()
             for i in sorted((seq[l][p] for _, l, p in places), key=lambda i: order[i]):
@@ -240,15 +281,18 @@ class Planner:
         return o
 
     def _cost(self, total, last):
-        return total / len(self.ids) + self.mu * last
+        late = last - self.limit - LATE_H
+        return total / len(self.ids) + self.mu * last + (LATE_STEP + LATE_COST * late if late > 0 else 0.0)
 
     # ------------------------------------------------------------------ hlavní funkce
-    def plan(self, t0, lanes, jobs):
+    def plan(self, t0, lanes, jobs, old=None, follow=True):
+        """old = jak by to dopadlo po staru (replay bez plánovače): konec fronty nebude později. follow = podle plánu se opravdu rozděluje."""
         self.t0 = t0
         jobs = [j for j in jobs if any(j["id"] in L["est"] for L in lanes.values())]
         N = len(jobs)
         if not N:
             self.prev, self.ids, self.begin, self.end = {}, [], {}, {}
+            self.last = max([t0] + [lane_end(t0, L) for L in lanes.values()])
             return {}, {}, {}
         ids = self.ids = [j["id"] for j in jobs]
         self.mu = QUEUE_END_WEIGHT * N / (N + QUEUE_END_HALF)
@@ -272,12 +316,13 @@ class Planner:
         self.dur = dur
         size = lambda x: round(math.log(max(1e-6, x)) / SIMILAR)       # stejné číslo = podobně dlouhé  # noqa: E731
         group = [(j.get("set") or size(dur[i]), self.wt[i], self.pr[i], tuple(self.fit[i])) for i, j in enumerate(jobs)]
+        self.limit = old.end if old else math.inf
 
         kept = self._from_previous(ix, N, dur, order) if self.prev else None
         was = {i: l for l, q in kept.items() for i in q} if kept else {}
         # úlohy, které mají začít do hodiny, zůstanou na svém stroji
         held = {}
-        if was:
+        if was and follow:
             for l, q in self.prev.items():
                 for v in q[:2]:
                     i = ix.get(v)
@@ -290,8 +335,12 @@ class Planner:
         plans = ([kept] if kept else []) + [
             self._greedy(short, fix), by_long,
             {l: sorted(q, key=lambda i: (-self.pr[i], i not in fix, size(self.L[l]["enc"][i]), order[i])) for l, q in by_long.items()}]
+        if old:
+            by_old = self._from_old(old, order)
+            plans += [{l: sorted(q, key=lambda i: -self.pr[i]) for l, q in by_old.items()},
+                      {l: sorted(q, key=lambda i: (-self.pr[i], size(self.L[l]["enc"][i]), order[i])) for l, q in by_old.items()}]
         base, best = t0 * (1 + self.mu), None
-        gain = KEEP_GAIN if set(self.prev or ()) == set(self.L) else NEW_LANE_GAIN
+        gain = PREVIEW_GAIN if not follow else (KEEP_GAIN if set(self.prev or ()) == set(self.L) else NEW_LANE_GAIN)
         for c, seq in enumerate(plans):
             val = {l: self._run(self.L[l], seq[l])[:2] for l in self.L}
             cost = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values()))
@@ -305,10 +354,12 @@ class Planner:
         st = self._starts(seq)
         self.prev = {l: [ids[i] for i in q] for l, q in seq.items()}
         self.prev_start = {ids[i]: s for i, s in st.items()}
-        self.begin, self.end = {}, {}
+        self.begin, self.end, self.last = {}, {}, t0
         for l, q in seq.items():
             b = {}
-            for i, e in self._run(self.L[l], q, True, b)[2].items():
+            _, last, ends = self._run(self.L[l], q, True, b)
+            self.last = max(self.last, last)
+            for i, e in ends.items():
                 self.begin[ids[i]], self.end[ids[i]] = b[i], e
         return self.prev, self.begin, self.end
 
@@ -355,6 +406,19 @@ class Planner:
         return out
 
 
+def old_lanes(lanes: dict, jobs: list) -> dict:
+    """Pruhy, jak fungují bez chytré fronty: platí Rozlišení workerů („old“), 4K na stroj s méně sloty nesmí a přednosti ze Zařazení
+    ve frontě nic neznamenají."""
+    wt = {j["id"]: j["wt"] for j in jobs}
+    return {l: dict(L, est={v: e for v, e in L["est"].items() if wt.get(v, 99) <= L["cap"] and (L.get("old") is None or v in L["old"])},
+                    run=[(*x[:4], None) for x in L["run"]]) for l, L in lanes.items()}
+
+
+def old_way(t0: float, lanes: dict, jobs: list, first4k=()) -> Played:
+    """Jak by čekající úlohy dopadly odteď po staru."""
+    return replay(t0, old_lanes(lanes, jobs), [dict(j, prio=0, arr=t0) for j in jobs], first4k=first4k)
+
+
 def lane_end(t0: float, lane: dict) -> float:
     """Kdy doběhnou úlohy, které na pruhu běží."""
     p = Planner()
@@ -365,14 +429,15 @@ def lane_end(t0: float, lane: dict) -> float:
 # ==============================================================================
 # PŘEHRÁNÍ FRONTY – jak dopadne po staru (kdo se zeptá dřív) a jak podle plánu
 # ==============================================================================
-def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> dict:
-    """Přehraje frontu a vrátí {id: (pruh, začátek, konec)}. Bez planneru platí pravidla bez chytré fronty: volný pruh vezme první úlohu
+def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played:
+    """Přehraje frontu. Bez planneru platí pravidla bez chytré fronty: volný pruh vezme první úlohu
     ve frontě, která tam smí a vejde se; first4k = pruhy s Upřednostnit 4K. S plannerem se po každé změně spočítá nový plán.
     Pruh smí mít navíc "true" {id: (před, převod, po)} = jak dlouho to opravdu trvalo (est vidí jen planner) a "on" [(od, do)] = kdy
-    je worker zapnutý; když se vypne, jeho úlohy stojí a po návratu pokračují. Úloha s "arr" > t0 přibude až v té chvíli."""
+    je worker zapnutý; když se vypne, jeho úlohy se vrátí do fronty a začnou znovu (jako po výpadku workeru). Úloha s "arr" > t0
+    přibude až v té chvíli."""
     L, out, by = {}, {}, {j["id"]: j for j in jobs}
     for name, x in lanes.items():
-        L[name] = dict(cap=x["cap"], speed=_speeds(x["beta"]), beta=x["beta"], est=x["est"], true=x.get("true") or x["est"], on=x.get("on"),
+        L[name] = dict(cap=x["cap"], speed=_speeds(x["beta"]), beta=x["beta"], est=x["est"], true=x.get("true") or x["est"], on=x.get("on"), old=x.get("old"),
                        act=[[a, c, b, w, None, f] for a, c, b, w, f in x["run"]], todo={})
     names, t = sorted(L, key=str), t0
     is_on = lambda x, t: x["on"] is None or any(a <= t < b for a, b in x["on"])  # noqa: E731
@@ -413,9 +478,10 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> dict:
             snap, act = {}, {n: L[n]["act"] for n in on}
             for n in on:
                 x = L[n]
-                snap[n] = dict(cap=x["cap"], beta=x["beta"], est={v: x["est"][v] for v in waiting if v in x["est"]},
+                snap[n] = dict(cap=x["cap"], beta=x["beta"], old=x["old"], est={v: x["est"][v] for v in waiting if v in x["est"]},
                                run=[(a[0], a[1], max(a[2], 1e-6), a[3], a[5]) for a in act[n]])
-            seq = planner.plan(t, snap, [by[v] for v in sorted(waiting, key=lambda v: (by[v]["order"], v))])[0]
+            todo = [by[v] for v in sorted(waiting, key=lambda v: (by[v]["order"], v))]
+            seq = planner.plan(t, snap, todo, old_way(t, snap, todo, first4k))[0]
             for n, q in seq.items():
                 x = L[n]
                 for v in q:
@@ -437,9 +503,18 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> dict:
                     start(n, v)
                     again = True
 
+    def drop():
+        for x in L.values():
+            if x["act"] and not is_on(x, t):
+                for a in [a for a in x["act"] if a[4] is not None]:
+                    x["act"].remove(a)
+                    out.pop(a[4], None)
+                    add(a[4])
+
     while True:
         while arrivals and arrivals[0][0] <= t + 1e-9:
             add(arrivals.pop(0)[2])
+        drop()
         give()
         step = min([arrivals[0][0] - t] if arrivals else [1e18])
         while edges and edges[0] <= t + 1e-9:
@@ -468,4 +543,6 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> dict:
                 if max(a[:3]) <= 1e-9 and a[4] is not None:
                     out[a[4]][2] = t
             x["act"] = [a for a in x["act"] if max(a[:3]) > 1e-9]
-    return {v: tuple(x) for v, x in out.items() if x[2] is not None}
+    res = Played({v: tuple(x) for v, x in out.items() if x[2] is not None})
+    res.end = t
+    return res

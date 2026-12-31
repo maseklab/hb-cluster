@@ -878,10 +878,18 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
     want = want[:6000 - len(mpls_order)] + mpls_order
     os.makedirs(tmp_dir, exist_ok=True)
     tmp_real = os.path.realpath(tmp_dir)
+    big = {it["path"]: int(it.get("size") or 0) for it in listing}
+
+    def whole(paths):
+        """Vybalilo se všechno a celé? Obraz z některých programů končí jinak, než 7-Zip čeká („Headers Error“, kód 2),
+        soubory z něj ale vybalí správně – přehrávače ani HandBrake to nepoznají (2.19.0-dev.4)."""
+        fp = [(os.path.join(tmp_dir, *p.split("/")), big.get(p, -1)) for p in paths]
+        return all(os.path.isfile(f) and os.path.getsize(f) == n for f, n in fp)
     if want:
         rc, out, err = extract(want)
-        if rc not in (0, 1):
-            raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"7-Zip rc={rc}")
+        text = (err or b"").decode("utf-8", "replace").strip()
+        if rc not in (0, 1) and not (rc == 2 and "Unexpected end" not in text and whole(want)):      # useknutý obraz (nedokončené stahování) je chyba
+            raise RuntimeError(text[-300:] or f"7-Zip rc={rc}")
 
     def rd(rel):
         p = os.path.join(tmp_dir, *rel.split("/"))
@@ -914,7 +922,7 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
         if not paths:
             return {}
         rc, out, err = extract(paths)
-        return {os.path.basename(p): rd(p) for p in paths} if rc in (0, 1) else {}
+        return {os.path.basename(p): rd(p) for p in paths} if rc in (0, 1) or whole(paths) else {}
     return bd_structure(mpls_files, clpi, sizes, idx, meta, backup)
 
 

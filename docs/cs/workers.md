@@ -122,17 +122,27 @@ Počítejte s mnohem nižší rychlostí než u stolního PC: x265 na Raspberry 
 
 Karta workeru má dvě části: **Procesor** (vytížení procesoru a paměti, sloty, *Rozlišení*, režim výkonu, *Upřednostnit 4K*) a **Grafika** (každá grafická karta s vytížením, s pamětí grafiky, pokud má vlastní, se sloty a s kodéry, které si vyzkoušela). V pruzích vytížení je šedě celý počítač nebo karta a modře převody HB Clusteru.
 
-- **Sloty** – úloha zabere sloty podle cílového rozlišení: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K má ve výchozím stavu 4 sloty (1× 4K, 2× 1080p, 4× SD…), worker pro 1080p 2, worker jen pro SD 1. Změníte to na kartě workeru. Nastavení *Rozlišení* určuje, jaké úlohy worker bere pro převod na procesoru; úlohy pro grafiku řídí sloty jednotlivých grafických karet níže. Se zapnutou chytrou frontou může 4K dostat i worker s méně než 4 sloty; běží tam pak samo.
+- **Sloty** – úloha zabere sloty podle cílového rozlišení: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K má ve výchozím stavu 4 sloty (1× 4K, 2× 1080p, 4× SD…), worker pro 1080p 2, worker jen pro SD 1. Změníte to na kartě workeru. Nastavení *Rozlišení* určuje, jaké úlohy worker bere pro převod na procesoru; úlohy pro grafiku řídí sloty jednotlivých grafických karet níže. Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) se *Rozlišení* nepoužije a o tom, kam půjde 4K, rozhoduje plán; na workeru s méně než 4 sloty běží samo.
 - **Režim výkonu** (karta workeru v Manageru nebo okno workeru):
   - **AUTO** – na Windows ECO, když s počítačem pracujete, a FULL po 3 minutách nečinnosti; na Linuxu FULL.
   - **FULL** – všechna vlákna, snížená priorita.
   - **ECO** – méně vláken a nižší priorita; počítač zůstane použitelný.
-  - **NIGHT** – FULL od 22:00 do 6:00, jinak ECO (nebo úsporná jádra).
+  - **NIGHT** – FULL v noci, jinak ECO (nebo úsporná jádra). Výchozí hodiny jsou 22:00–6:00, změníte je u každého workeru zvlášť na jeho kartě. Platí místní čas workeru, v kontejneru ten nastavený přes `TZ`.
   - **HYBRID ECO** – jen úsporná jádra u procesorů s P- a E-jádry.
   - **CUSTOM** – výběr konkrétních jader (P-jádra / E-jádra / SMT); výběr jader se na kartě workeru ukáže, když CUSTOM zvolíte.
 - **Sloty grafiky** – kolik úloh běží najednou na grafické kartě, pro každou kartu zvlášť (výchozí 1, 0 = karta úlohy nebere). Jsou oddělené od slotů procesoru výše – viz [Převod na grafické kartě](encoding.md#převod-na-grafické-kartě-beta).
 - **Upřednostnit 4K** – worker bere nejdřív úlohy ve 4K. Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) se nepoužívá.
 - **Příjem úloh** – worker s vypnutým příjmem dokončí rozpracované úlohy a nové už nebere. **Zastavit** jeho rozpracované úlohy hned zruší a příjem vypne.
+
+## Probuzení počítače
+
+Počítač, který spí nebo je vypnutý, jde z Manageru probudit po síti (Wake on LAN) – ikonou slunce na kartě workeru, v *Monitoringu*, nebo rovnou z rady v *Plánu* chytré fronty. Signál posílá Manager a k němu i workery, které jsou online, takže to funguje i s Managerem v síti bridge Dockeru.
+
+- **Počítač to musí mít povolené:** připojte ho kabelem (přes Wi-Fi to většinou nejde), v BIOSu (UEFI) zapněte *Wake on LAN* a ve Windows otevřete *Správce zařízení → síťová karta → Řízení spotřeby → Povolit tomuto zařízení probouzet počítač*. Nastavení Windows worker kontroluje sám; když je vypnuté, ikona to napíše.
+- **Ze spánku** worker pokračuje do minuty. **Vypnutý počítač** se jen zapne, worker se spustí až po přihlášení do Windows. Když se počítač do pár minut neozve, jeho karta to ukáže.
+- Manager musel worker od verze 2.19 aspoň jednou vidět; adresu jeho síťové karty si pamatuje.
+
+Windows worker, který nechá počítač usnout, ho také sám každou půlhodinu probudí a podívá se po práci (*Nastavení → Výkon a spánek*).
 
 ## Aktualizace
 

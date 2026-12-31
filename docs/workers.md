@@ -44,7 +44,7 @@ services:
     environment:
       - WORKER_NAME=Linux-Worker-1             # name shown in the Manager
       - MANAGER_URL=http://192.168.1.100:8383  # address of your Manager
-      - TZ=UTC                                 # set your timezone (used for NIGHT power mode 22:00-06:00)
+      - TZ=UTC                                 # set your timezone (the NIGHT power mode goes by it)
     volumes:
       - ./data:/data                           # temp, tools and log of the worker (NAS/Portainer: absolute path)
       - /mnt/nas/inputs:/inputs:ro             # without access to the NAS leave out both lines –
@@ -122,17 +122,27 @@ Expect much lower speed than a desktop PC: x265 on a Raspberry Pi 5 encodes 1080
 
 The worker card has two parts: **CPU** (CPU and memory load, slots, *Resolution*, power mode, *Prefer 4K*) and **Graphics** (every graphics card with its load, its video memory if it has its own, its slots and the encoders it tested). In the load bars grey is the whole computer or card and blue the HB Cluster jobs.
 
-- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting sets which jobs the worker takes for CPU encoding; graphics card jobs follow the slots of each graphics card below. With the smart queue on, a worker with fewer than 4 slots can take 4K too; it then runs alone.
+- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting sets which jobs the worker takes for CPU encoding; graphics card jobs follow the slots of each graphics card below. With the [smart queue](encoding.md#smart-queue) on, *Resolution* is not used and the plan decides where 4K goes; on a worker with fewer than 4 slots it runs alone.
 - **Power mode** (worker card in the Manager or the worker window):
   - **AUTO** – on Windows ECO while you use the computer and FULL after 3 minutes of inactivity; FULL on Linux.
   - **FULL** – all threads, below-normal priority.
   - **ECO** – fewer threads, lower priority; the computer stays usable.
-  - **NIGHT** – FULL from 22:00 to 06:00, otherwise ECO (or E-cores).
+  - **NIGHT** – FULL at night, otherwise ECO (or E-cores). The hours are 22:00–06:00; you can change them for each worker on its card. The local time of the worker applies, in a container the one set by `TZ`.
   - **HYBRID ECO** – only efficiency cores on CPUs with P- and E-cores.
   - **CUSTOM** – choose exact cores (P-cores / E-cores / SMT); the core selection appears on the worker card when you choose CUSTOM.
 - **Graphics card slots** – how many jobs run at once on a graphics card, set separately for each card (default 1, 0 = that card takes no jobs). They are separate from the CPU slots above – see [Graphics card encoding](encoding.md#graphics-card-encoding-beta).
 - **Prefer 4K** – the worker takes 4K jobs first. Not used while the [smart queue](encoding.md#smart-queue) is on.
 - **Job intake** – a worker with intake off finishes its running jobs and takes no new ones. **Stop** cancels its running jobs immediately and turns intake off.
+
+## Waking a computer
+
+A computer that sleeps or is switched off can be woken up from the Manager over the network (Wake on LAN) – with the sun icon on the worker card, in *Monitoring*, or right from the advice in the *Plan* of the smart queue. The signal is sent by the Manager and also by the workers that are online, so it works even when the Manager runs in a Docker bridge network.
+
+- **The computer has to allow it:** connect it by cable (Wi-Fi usually does not work), turn on *Wake on LAN* in its BIOS (UEFI) and in Windows open *Device Manager → network adapter → Power Management → Allow this device to wake the computer*. The worker checks the Windows part itself; when it is off, the icon tells you.
+- **From sleep** the worker continues within a minute. **A switched-off computer** only turns on – the worker starts after you sign in to Windows. If the computer does not report within a few minutes, its card says so.
+- The Manager needs to have seen the worker at least once since version 2.19; it remembers the address of its network card.
+
+A Windows worker that lets the computer sleep also wakes it up by itself every half an hour to look for work (*Settings → Performance and sleep*).
 
 ## Updates
 

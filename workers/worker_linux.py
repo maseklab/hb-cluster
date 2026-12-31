@@ -16,7 +16,6 @@ import shutil
 import signal
 import copy
 import hashlib
-import datetime
 
 # O1: zkušební načtení této verze před aktualizací (python worker_linux.py --selftest; nic nespouští ani nezapisuje)
 SELFTEST = "--selftest" in sys.argv[1:]
@@ -1472,7 +1471,7 @@ def sample_telemetry():
 
 def resolve_linux_power_mode(mode=None, hyb=None):
     """Skutečný režim pro procesy (stejná pravidla jako Windows worker):
-    AUTO → FULL (server bez uživatele), NIGHT → 22:00–06:00 FULL, jinak ECO (na hybridních CPU jen E-cores),
+    AUTO → FULL (server bez uživatele), NIGHT → ve svých hodinách FULL, jinak ECO (na hybridních CPU jen E-cores),
     HYBRID_ECO bez E-cores → ECO. Čas = časové pásmo kontejneru (TZ)."""
     m = str(mode or current_power_mode or "AUTO").strip().upper()
     if hyb is None:
@@ -1481,13 +1480,23 @@ def resolve_linux_power_mode(mode=None, hyb=None):
     if m == "AUTO":
         return "FULL"
     if m == "NIGHT":
-        hr_now = datetime.datetime.now().hour
-        if hr_now >= 22 or hr_now < 6:
+        if wc.is_night():
             return "FULL"
         return "HYBRID_ECO" if is_hyb else "ECO"
     if m == "HYBRID_ECO" and not is_hyb:
         return "ECO"
     return m if m in ("FULL", "ECO", "HYBRID_ECO", "CUSTOM") else "FULL"
+
+
+def apply_power_from_manager(d: dict):
+    """Režim výkonu, vlastní jádra a hodiny režimu NIGHT z odpovědi Manageru – použije, co se změnilo."""
+    pm, cc = d.get("power_mode"), d.get("custom_cores")
+    hours = wc.set_night_hours(d.get("night_hours"))
+    if (pm and pm != current_power_mode) or (hours and current_power_mode == "NIGHT") or \
+            (cc is not None and wc.normalize_custom_cores(cc, get_effective_cpu_cores()) != current_custom_cores):
+        apply_linux_power_mode(pm or current_power_mode, cc)
+    if d.get("wake"):                                          # Manager budí jiný počítač a chce, ať paket pošle i tenhle worker
+        wc.send_wake(d["wake"])
 
 
 def apply_linux_power_mode(mode, custom_cores=None):
@@ -1918,10 +1927,7 @@ def heartbeat_loop():
                         gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
-                    pm = rd.get("power_mode")
-                    cc = rd.get("custom_cores")
-                    if (pm and pm != current_power_mode) or (cc is not None and wc.normalize_custom_cores(cc, get_effective_cpu_cores()) != current_custom_cores):
-                        apply_linux_power_mode(pm or current_power_mode, cc)
+                    apply_power_from_manager(rd)
                     rg = int(rd.get("binary_generation") or 0)
                     if rg and rg != TOOLS.current_gen():
                         force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
@@ -1976,8 +1982,7 @@ def heartbeat_loop():
                         gpu_probe.set_qsv_low_power(rd.get("qsv_low_power"))
                     if rd.get("update_required") and time.time() >= update_blocked_until:
                         force_update_check = True
-                    if (rd.get("power_mode") and rd.get("power_mode") != current_power_mode) or (rd.get("custom_cores") is not None and wc.normalize_custom_cores(rd.get("custom_cores"), get_effective_cpu_cores()) != current_custom_cores):
-                        apply_linux_power_mode(rd.get("power_mode") or current_power_mode, rd.get("custom_cores"))
+                    apply_power_from_manager(rd)
                     jd["user_paused"] = bool(rd.get("is_paused", False))
                     st = rd.get("status")
                     if st in ["CANCELLED", "REVOKED"]:
@@ -3762,8 +3767,7 @@ def worker_loop():
                 rg = int(d.get("binary_generation") or 0)
                 if rg and rg != TOOLS.current_gen():
                     force_update_check = True   # „Stáhnout znovu“ na Manageru → hned čerstvé nástroje (nová složka)
-                if (d.get("power_mode") and d.get("power_mode") != current_power_mode) or (d.get("custom_cores") is not None and wc.normalize_custom_cores(d.get("custom_cores"), get_effective_cpu_cores()) != current_custom_cores):
-                    apply_linux_power_mode(d.get("power_mode") or current_power_mode, d.get("custom_cores"))
+                apply_power_from_manager(d)
                 if d.get("job_id"):
                     jid = d["job_id"]
                     j_pl = d.get("payload") or {}

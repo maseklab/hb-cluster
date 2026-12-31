@@ -129,9 +129,10 @@ class WorkerPolicy(Base):
     gpu_slots = Column(Integer, default=1)   # úlohy na grafice zároveň na každé grafice (2.14), 0 = grafiku nebere
     gpu_slots_dev = Column(String, nullable=True)   # 2.14: sloty po výrobcích grafiky, JSON {"nvidia": 1, "intel": 2}; chybí = gpu_slots
     # Servisní úlohy (2.16.0-dev.6, sken Nových úloh na workeru): „Pomáhat s přípravou úloh“ busy = i během převodu
-    # (výchozí), idle = jen když nepřevádí, off = ne; svc_paused = i když má worker vypnutý příjem / NIGHT mimo 22–6
+    # (výchozí), idle = jen když nepřevádí, off = ne; svc_paused = i když má worker vypnutý příjem / NIGHT mimo svůj čas
     svc_help = Column(String, default="busy")
     svc_paused = Column(Boolean, default=False)
+    night_hours = Column(String, default="")        # 2.19.0-dev.4: od–do režimu NIGHT („22:00-06:00“), prázdné = výchozí
 
 
 class WorkerInfo(Base):
