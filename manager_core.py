@@ -56,7 +56,7 @@ import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.19.0-dev.5"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.19.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -94,6 +94,7 @@ VALID_POWER_MODES = ("AUTO", "FULL", "ECO", "NIGHT", "HYBRID_ECO", "CUSTOM")
 VALID_TELEMETRY_SOURCES = ("system", "hb", "both")
 VALID_RAM_FORMATS = ("gb_ratio", "gb_pct", "pct_gb", "pct_only")
 SMART_QUEUE_MODES = ("off", "plan", "on")
+SMART_QUEUE_4K_MAX_H = 240
 
 
 def parse_custom_cores_list(val) -> list:
@@ -450,6 +451,8 @@ class AppState:
     default_prioritize_4k = False
     # Chytrá fronta (2.19.0-dev.3, smart_queue.py): off = po staru, plan = jen ukazovat plán, on = rozdělovat podle plánu
     smart_queue = "plan"
+    tune_new_workers = True              # nový worker se po prvním přihlášení krátce otestuje a nastaví (worker_tune.py, 2.19.0-dev.6)
+    smart_queue_4k_h = 24                # 4K film nedostane stroj, kde by podle odhadu trval déle (h), když ho jiný zvládne rychleji; 0 = bez stropu
     smart_queue_since = 0.0              # od kdy se rozděluje podle plánu / po staru (porovnání v Nastavení)
     smart_queue_cmp = {}                 # poslední porovnání: za jak dlouho byl průměrný film hotový a jak by to bylo opačně
     min_free_output_gb = 10.0
@@ -1130,6 +1133,7 @@ DB_MIGRATION_COLS = [
     ("jobs", "pin_workers", "VARCHAR DEFAULT ''"),
     ("jobs", "frozen_for", "INTEGER DEFAULT 0"),
     ("worker_policies", "night_hours", "VARCHAR DEFAULT ''"),     # 2.19.0-dev.4 – vlastní hodiny režimu NIGHT
+    ("worker_policies", "tune", "VARCHAR DEFAULT ''"),            # 2.19.0-dev.6 – krátký test rychlosti workeru
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -1384,7 +1388,7 @@ CONFIG_KEYS = (
     "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
-    "default_prioritize_4k", "smart_queue", "min_free_output_gb", "nas_low_pct", "continue_encoding_on_disk_full",
+    "default_prioritize_4k", "tune_new_workers", "smart_queue", "smart_queue_4k_h", "min_free_output_gb", "nas_low_pct", "continue_encoding_on_disk_full",
     "telemetry_source", "worker_cpu_source", "worker_ram_source", "ram_format",
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
@@ -1560,6 +1564,7 @@ def load_manager_config():
             AppState.default_power_mode = "AUTO"
         if AppState.smart_queue not in SMART_QUEUE_MODES:
             AppState.smart_queue = "plan"
+        AppState.smart_queue_4k_h = clamp_num(AppState.smart_queue_4k_h, 0, SMART_QUEUE_4K_MAX_H, 24, as_int=True)
         AppState.smart_queue_since = _eta_num(cfg.get("smart_queue_since"))
         if not isinstance(AppState.prep_default_preset, str) or len(AppState.prep_default_preset) > 200 or \
                 not re.match(r"^(auto|manual|(hbc|hb|user):.+)$", AppState.prep_default_preset or ""):
@@ -1599,6 +1604,7 @@ def save_manager_config(db_session=None):
                         "svc_help": worker_svc_help(p),
                         "svc_paused": bool(getattr(p, "svc_paused", False)),
                         "night_hours": parse_night_hours(getattr(p, "night_hours", "")),
+                        "tune": str(getattr(p, "tune", "") or ""),
                     }
             AppState.worker_policies_backup = wp_snap
         except Exception:
@@ -2529,6 +2535,8 @@ def record_worker_seen_ip(w_name: str, ip: str, now: float | None = None):
         except Exception:
             pass
 worker_telemetry = {}
+worker_bench = {}                # krátký test rychlosti: worker → (rychlost pro odhady, jak moc se převody naráz brzdí) – worker_tune.py
+worker_bench_busy = set()        # workery, které na test čekají nebo ho dělají (zatím nedostanou novou úlohu)
 worker_telemetry_history = {}
 # Poslední známé údaje workerů pro kartu offline workeru (2.15.0-dev.21, tabulka worker_info): jméno → {"telemetry", "version", "ts"}
 worker_last_info = {}
@@ -6281,6 +6289,19 @@ def eta_load_samples(db):
         eta_model_ver += 1
 
 
+def eta_note_bench(w_name: str, speed):
+    """Nový výsledek krátkého testu workeru (None = žádný) – odhady i plán se přepočítají."""
+    global eta_model_ver
+    if worker_bench.get(w_name) == speed:
+        return
+    if speed is None:
+        worker_bench.pop(w_name, None)
+    else:
+        worker_bench[w_name] = speed
+    with eta_lock:
+        eta_model_ver += 1
+
+
 def _eta_learn_now():
     """Naučí rovnici z dosavadních úloh (tisíce úloh ~0,1 s, na NASu asi sekunda)."""
     with _eta_fit_lock:
@@ -6290,7 +6311,7 @@ def _eta_learn_now():
             return _eta_fit[0][1]
         names = {s["w"] for s in rows} | set(worker_telemetry)
         thr = {w: _eta_worker_threads(w) or max((s.get("threads") or 0 for s in rows if s["w"] == w), default=0) for w in names}
-        fit = etm.learn(rows, time.time(), {w: n for w, n in thr.items() if n > 0})
+        fit = etm.learn(rows, time.time(), {w: n for w, n in thr.items() if n > 0}, worker_bench)
         _eta_fit[0] = (ver, fit)
         return fit
 
@@ -6485,7 +6506,7 @@ def eta_overlap(w_name: str, lane: str) -> float:
     """Jak se na workeru zpomalí převody, které běží naráz: n převodů jede každý rychlostí n^-hodnota (0 = nezpomalí se)."""
     m = eta_model_now()
     v = m.b.get(("conc", w_name, lane))
-    return max(0.0, min(1.0, v if v is not None else etm._prior(("conc", w_name, lane), m.threads)[0]))
+    return max(0.0, min(1.0, v if v is not None else etm._prior(("conc", w_name, lane), m.threads, m.tests)[0]))
 
 
 def _eta_lane_util(w_name: str, lane: str):
@@ -7182,6 +7203,7 @@ def restore_worker_policies_from_backup(db_session):
                 svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
                 svc_paused=bool(b_cfg.get("svc_paused", False)),
                 night_hours=parse_night_hours(b_cfg.get("night_hours")),
+                tune=str(b_cfg.get("tune") or "")[:4000],
             )
             db_session.add(pol)
         else:
@@ -7245,6 +7267,7 @@ def get_or_create_worker_policy(db_session, w_name: str):
             svc_help=sanitize_svc_help(b_cfg.get("svc_help")),
             svc_paused=bool(b_cfg.get("svc_paused", False)),
             night_hours=parse_night_hours(b_cfg.get("night_hours")),
+            tune=str(b_cfg.get("tune") or "")[:4000] if b_cfg else '{"new": 1}',       # úplně nový worker se otestuje (worker_tune.py)
         )
         try:
             db_session.add(pol)

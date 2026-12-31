@@ -13874,7 +13874,7 @@ def hb_child_pids() -> set:
 # Kód je celý tady a ve worker.pyw / worker_linux.py: starší Windows worker si při aktualizaci stáhne jen pevné
 # soubory programu (OTA_FILES_WINDOWS) – nový modul by nová verze neměla.
 SVC_PROTO = 1
-SVC_KINDS = ("scan", "bd_title", "frames")   # 2.16.0-dev.7: + náhledy (frames)
+SVC_KINDS = ("scan", "bd_title", "frames", "bench")   # 2.16.0-dev.7: + náhledy, 2.19.0-dev.6: + krátký test rychlosti
 SVC_DIR_PREFIX = "svc_"
 SVC_SCAN_TIMEOUT_S = 1800
 SVC_PROGRESS_S = 5.0
@@ -14132,6 +14132,8 @@ def svc_scan_bd_title(hb_bin: str, src: str, title: int, playlist: int, previews
 def svc_task_args_ok(task: dict) -> bool:
     try:
         a = task.get("args") or {}
+        if task.get("kind") == "bench":                       # nemá zdroj
+            return bench_args_ok(a)
         if task.get("kind") not in SVC_KINDS or not svc_safe_rel(task.get("rel")):
             return False
         if task.get("kind") == "frames":
@@ -14150,6 +14152,8 @@ def svc_execute(task: dict, hb_bin: str, src: str, work_dir: str, should_stop=No
     """Provede servisní úlohu (bez komunikace s Managerem). Výsledek jde Manageru beze změny.
     src = cesta pro HandBrakeCLI (na Linuxu případně zrcadlo Blu-ray), orig_src = zdroj sám (náhledy ho čtou přímo)."""
     a = task.get("args") or {}
+    if task.get("kind") == "bench":
+        return svc_bench(a, dict(tools or {}, hbcli=hb_bin), work_dir, should_stop, on_frac, cpus)
     if task.get("kind") == "frames":
         return svc_frames(a, dict(tools or {}, hbcli=hb_bin), orig_src or src, work_dir, should_stop, on_frac, cpus,
                           hb_src=src)
@@ -15371,6 +15375,184 @@ def svc_frames(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, 
     return res
 
 
+# ==============================================================================
+# KRÁTKÝ TEST RYCHLOSTI (2.19.0-dev.6, bod 8.25) – servisní úloha „bench“
+# ==============================================================================
+# Kolik snímků za sekundu worker převede sám a kolik dva (na velkém procesoru i čtyři) převody naráz. Manager z toho doporučí sloty
+# a rozlišení a odhady času i chytrá fronta vědí, jak je worker rychlý, ještě než něco převede. Ukázku si worker vyrobí sám z FFmpeg
+# (na všech strojích stejná), převádí se jako preset 1080p Digital a výsledek se zahodí. Zdroje ani Outputs se nedotkne.
+BENCH_VER = 1                          # zvýšit při změně ukázky nebo převodu – výsledky různých verzí se nedají porovnat
+BENCH_CLIP_FRAMES, BENCH_FRAMES = 96, 2400     # délka ukázky a souboru, ve kterém se opakuje (stačí i na 60 snímků/s)
+BENCH_WARM, BENCH_WARM_S = 62, 4.0     # HandBrake si napřed rychle načte asi 60 snímků dopředu, měří se až potom
+BENCH_SECS, BENCH_PASS_MAX_S = 25.0, 180.0
+BENCH_SPACE_GB = 2.0
+BENCH_X265 = "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1:b-pyramid=1:bframes=4"
+BENCH_GRAPH = ("[0:v]trim=end_frame=1,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(24*TB),split[a][b];"
+               "[a]crop=1920:1080:x='320+300*sin(n/37)':y='180+160*sin(n/53)'[bg];"
+               "[b]crop=900:700:x='500+400*sin(n/23)':y='300+250*cos(n/31)',hflip,lutyuv=y='clip(val*0.7+60,16,235)'[fg];"
+               "[bg][fg]overlay=x='500+450*sin(n/29)':y='190+150*cos(n/41)',noise=c0s=9:c0f=t+u:c0_seed=11[v]")
+
+
+def bench_args_ok(a: dict) -> bool:
+    try:
+        return int(a.get("v") or 0) == BENCH_VER and 1.0 <= float(a.get("secs", BENCH_SECS)) <= 60.0
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _bench_cpu_s(pids) -> float:
+    """Kolik sekund procesoru procesy a jejich potomci spotřebovali (0 = nejde zjistit)."""
+    total = 0.0
+    for pid in pids:
+        try:
+            if os.name == "nt":
+                import psutil  # noqa: WPS433
+                pr = psutil.Process(int(pid))
+                total += sum(sum(x.cpu_times()[:2]) for x in [pr, *pr.children(recursive=True)])
+                continue
+            for c in get_process_tree_pids(int(pid)) or [int(pid)]:
+                with open(f"/proc/{c}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                    v = f.read().rsplit(")", 1)[1].split()
+                total += (int(v[11]) + int(v[12])) / os.sysconf("SC_CLK_TCK")
+        except Exception:
+            continue
+    return total
+
+
+def _bench_at(pts: list, t: float) -> float:
+    """Kolik snímků bylo hotových v čase t (přímka mezi hlášeními HandBrake)."""
+    for (a, x), (b, y) in zip(pts, pts[1:]):
+        if a <= t <= b:
+            return x + (y - x) * (t - a) / (b - a) if b > a else y
+    return pts[-1][1] if t > pts[-1][0] else pts[0][1]
+
+
+def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: str, should_stop, on_part, cpus, popen_kw) -> dict:
+    """n převodů naráz → {"fps": snímků za sekundu dohromady, "use": kolik jader vytížily}, jinak {"err", "detail"}."""
+    procs, pts, tails = [], [[] for _ in range(n)], [b""] * n
+
+    def _read(i, p):
+        buf = b""
+        while True:
+            d = os.read(p.stdout.fileno(), 4096)
+            if not d:
+                return
+            buf = (buf + d)[-400:]
+            m = None
+            for m in _HB_PROGRESS_RE.finditer(buf.decode("utf-8", "replace")):
+                pass
+            if m:
+                pts[i].append((time.monotonic(), float(m.group(1)) / 100.0 * frames))
+                buf = buf[-60:]
+
+    def _errs(i, p):
+        for d in iter(lambda: p.stderr.read(4096), b""):
+            tails[i] = (tails[i] + d)[-3000:]
+
+    try:
+        for i in range(n):
+            p = subprocess.Popen([hb, "-i", clip, "-o", os.path.join(work_dir, f"b{n}_{i}.mkv"), "-f", "av_mkv", "-e", "x265_10bit", "--encoder-preset", "slow",
+                                  "-q", "20", "-x", BENCH_X265, "-a", "none", "-s", "none", "--crop", "0:0:0:0", "--previews", "2:0"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **(popen_kw if popen_kw is not None else svc_popen_kwargs()))
+            procs.append(p)
+            for fn in (_read, _errs):
+                threading.Thread(target=fn, args=(i, p), name="bench-read", daemon=True).start()
+        t_start, t0, c0, last_aff = time.monotonic(), 0.0, 0.0, 0.0
+        while True:
+            time.sleep(0.1)
+            now = time.monotonic()
+            if should_stop is not None and should_stop():
+                return {"err": "cancelled"}
+            if now - last_aff > 1.5:                               # potomek spouštěče staticx vzniká až po startu
+                last_aff = now
+                for p in procs:
+                    svc_apply_affinity(p.pid, cpus)
+            done = [p.poll() is not None for p in procs]
+            if any(d and p.returncode for d, p in zip(done, procs)) or (all(done) and not t0):
+                i = next((k for k, p in enumerate(procs) if p.poll() is not None and p.returncode), 0)
+                return {"err": "hb_failed", "detail": _svc_error_line(tails[i].decode("utf-8", "replace"))}
+            if not t0 and all(x and x[-1][1] >= BENCH_WARM and now - x[0][0] >= BENCH_WARM_S for x in pts):
+                t0, c0 = now, _bench_cpu_s([p.pid for p in procs])
+            if now - t_start > BENCH_PASS_MAX_S and not t0:
+                return {"err": "slow"}
+            if t0:
+                on_part(min(1.0, (now - t0) / secs))
+                if now - t0 >= secs or any(done):
+                    t1 = min([now] + [x[-1][0] for x, d in zip(pts, done) if d])
+                    if t1 - t0 < 0.4 * secs:
+                        return {"err": "short"}
+                    return {"fps": sum((_bench_at(x, t1) - _bench_at(x, t0)) / (t1 - t0) for x in pts),
+                            "use": max(0.0, _bench_cpu_s([p.pid for p in procs if p.poll() is None]) - c0) / (now - t0)}
+            else:
+                on_part(0.0)
+    finally:
+        kill_process_trees(procs, wait_s=3.0)
+        for p in procs:
+            for f in (p.stdout, p.stderr):
+                try:
+                    f.close()
+                except Exception:
+                    pass
+
+
+def svc_bench(a: dict, tools: dict, work_dir: str, should_stop=None, on_frac=None, cpus=None, popen_kw=None) -> dict:
+    """Krátký test rychlosti (servisní úloha „bench“) → {"ok", "v", "threads" (vláken pro převody), "fps": {"1": x, "2": y, "4": z} dohromady,
+    "use": kolik jader vytíží jeden převod, "err", "detail", "ms"}."""
+    t_all, secs = time.monotonic(), float(a.get("secs") or BENCH_SECS)
+    thr = len(cpus) if cpus else (os.cpu_count() or 1)
+    res = {"ok": False, "v": BENCH_VER, "threads": thr, "fps": {}, "use": 0.0, "err": "", "detail": "", "ms": 0}
+    ff, hb = str((tools or {}).get("ffmpeg") or ""), str((tools or {}).get("hbcli") or "")
+    if not (ff and os.path.isfile(ff) and hb and os.path.isfile(hb)):
+        res["err"] = "tools_missing"
+        return res
+    os.makedirs(work_dir, exist_ok=True)
+    top = [0.0]
+
+    def step(x):
+        top[0] = max(top[0], min(1.0, x))                          # po přidání čtyř převodů naráz by ukazatel skočil zpátky
+        if on_frac:
+            on_frac(top[0])
+    try:
+        if shutil.disk_usage(work_dir).free < BENCH_SPACE_GB * 1024 ** 3:
+            res["err"] = "no_space"
+            return res
+        one, clip = os.path.join(work_dir, "bench1.mkv"), os.path.join(work_dir, "bench.mkv")
+        rc, err = frames_run([ff, "-nostdin", "-v", "error", "-y", "-filter_complex_threads", "1", "-f", "lavfi", "-i",
+                              "perlin=s=2560x1440:r=24:octaves=8:persistence=0.7:xscale=9:yscale=5:random_mode=seed:random_seed=7",
+                              "-filter_complex", BENCH_GRAPH, "-map", "[v]", "-frames:v", str(BENCH_CLIP_FRAMES), "-c:v", "mpeg2video", "-q:v", "3", "-g", "12",
+                              "-threads", "1", one], should_stop, cpus=cpus, popen_kw=popen_kw)
+        if rc == 0:
+            rc, err = frames_run([ff, "-nostdin", "-v", "error", "-y", "-stream_loop", str(BENCH_FRAMES // BENCH_CLIP_FRAMES - 1), "-i", one, "-c", "copy", clip],
+                                 should_stop, cpus=cpus, popen_kw=popen_kw)
+        if rc != 0:
+            res.update(err="cancelled" if err == "cancelled" else "clip_failed", detail=err[-300:])
+            return res
+        frames, plan = BENCH_FRAMES // BENCH_CLIP_FRAMES * BENCH_CLIP_FRAMES, [1, 2]
+        for k, n in enumerate(plan):
+            if n > 1 and (free_ram_gb() or 99.0) < 2.5 * n:       # na další převod není paměť
+                break
+            r = _bench_pass(hb, clip, frames, n, secs, work_dir, should_stop, lambda x, k=k: step(0.04 + 0.96 * (k + x) / len(plan)), cpus, popen_kw)
+            if not r.get("err") and r["fps"] <= 0:                 # za celé měření ani jeden nový snímek
+                r = {"err": "slow"}
+            if r.get("err"):
+                if n == 1 or r["err"] == "cancelled":
+                    res.update(err=r["err"], detail=str(r.get("detail") or "")[:300])
+                    return res
+                break
+            res["fps"][str(n)] = round(r["fps"], 3)
+            if n == 1:
+                res["use"] = round(r["use"], 2)
+            elif n == 2 and thr >= 24 and r["fps"] >= 1.5 * res["fps"]["1"]:
+                plan.append(4)                                     # dva převody procesor zdaleka nevytížily
+        res["ok"] = True
+    except OSError as e:
+        res.update(err="failed", detail=str(e)[:300])
+    finally:
+        res["ms"] = int((time.monotonic() - t_all) * 1000)
+    step(1.0)
+    return res
+
+
 SVC_MAX_SLOTS = 4                  # servisních úloh najednou (měření 15. 12. 2026: čtyři skeny trvají skoro jako jeden)
 SVC_THREADS_PER_SLOT = 4           # slabší počítač: jedna úloha na každá 4 vlákna, která smějí používat převody
 SVC_RAM_PER_SLOT_GB = 1.0          # … a jen když na ni zbývá paměť (sken 4K zdroje potřebuje stovky MB)
@@ -15526,7 +15708,7 @@ class ServiceTaskRunner:
                   "busy": "1" if st.get("busy") else "0", "direct": "1" if st.get("direct") else "0",
                   "hb": st.get("hb") or "", "night": "1" if st.get("night") else "0",
                   # náhledy jen s FFmpeg (sada nástrojů) – worker bez něj dostane jen skeny (2.16.0-dev.7)
-                  "kinds": ",".join(k for k in SVC_KINDS if k != "frames" or st.get("ffmpeg_bin"))}
+                  "kinds": ",".join(k for k in SVC_KINDS if k not in ("frames", "bench") or st.get("ffmpeg_bin"))}
         with self._lock:
             ids = sorted(self._tasks)
         params["slots"] = svc_slots(st.get("cpus"), len(ids), free_ram_gb())
@@ -15597,8 +15779,9 @@ class ServiceTaskRunner:
         if not svc_task_args_ok(task):
             self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "error": "bad_task"})
             return
-        src = svc_resolve_source(st.get("inputs") or "", task.get("rel"))
-        if not src:
+        bench = task.get("kind") == "bench"
+        src = "" if bench else svc_resolve_source(st.get("inputs") or "", task.get("rel"))
+        if not src and not bench:
             self._post(srv, f"/api/jobs/svc/{tid}/result", {"worker_name": wname, "ok": False, "error": "no_access"})
             return
         tkey = f"svc-{tid}"
@@ -15656,7 +15839,7 @@ class ServiceTaskRunner:
         try:
             os.makedirs(wdir, exist_ok=True)
             view = src
-            if self.source_view_fn is not None:
+            if self.source_view_fn is not None and not bench:
                 try:
                     view = self.source_view_fn(src, wdir) or src
                 except Exception:
@@ -15677,7 +15860,7 @@ class ServiceTaskRunner:
                            timeout=30)
                 self.done_count += 1
                 sec = f"{time.monotonic() - t0:.1f}"
-                self.log_fn(T('w_svc_frames_done' if task.get("kind") == "frames" else 'w_svc_done', task.get("rel") or "?",
+                self.log_fn(T({"frames": "w_svc_frames_done", "bench": "w_svc_bench_done"}.get(task.get("kind"), "w_svc_done"), task.get("rel") or "?",
                               sec.replace(".", ",") if WORKER_LANG == "cs" else sec))
         except Exception as e:
             hb_stop.set()

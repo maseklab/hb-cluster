@@ -2963,6 +2963,12 @@ Core UI Architecture:
                 </button>
               </div>
               <div v-if="smartRes(w)?.note" class="text-xs text-amber-300" data-wrk-res-note>{{ smartRes(w).note }}</div>
+              <!-- krátký test rychlosti a doporučené nastavení (2.19.0-dev.6) -->
+              <div v-if="tuneLine(w)" class="text-xs flex flex-wrap items-center gap-x-3 gap-y-1.5" data-wrk-tune :data-tune-st="w.tune.st">
+                <span class="min-w-0" :class="tuneLine(w).cls" data-tune-text>{{ tuneLine(w).text }}</span>
+                <button v-for="b in tuneLine(w).btns" :key="b.act" type="button" @click="tuneAct(w, b.act)" class="hb-btn hb-btn-xs shrink-0" :class="b.pri ? 'hb-btn-pri' : 'hb-btn-sec'" :data-tune-act="b.act">{{ b.t }}</button>
+                <div v-if="w.tune.st === 'run'" class="basis-full h-1.5 bg-slate-900 rounded-full overflow-hidden border border-slate-700/80"><div class="h-full bg-sky-500 transition-all duration-500" :style="{ width: Math.round(100 * (w.tune.frac || 0)) + '%' }"></div></div>
+              </div>
               <!-- servisní úlohy (2.16.0-dev.6): sken Nových úloh na tomto workeru -->
               <div class="flex flex-wrap items-end gap-x-3 gap-y-2" data-wrk-svc>
                 <div class="w-48"><label class="block text-slate-400 mb-1 font-semibold cursor-help" :title="t('wrk_svc_tip')">{{ t('wrk_svc_help') }}</label>
@@ -3529,6 +3535,24 @@ Core UI Architecture:
                 <div class="min-w-0"><div class="text-sm font-bold text-slate-100">{{ t('set_sq_lbl') }}<hb-q k="set_sq_desc"></hb-q></div><hb-help k="set_sq_desc" class="text-xs mt-0.5"></hb-help>
                   <div class="text-xs text-slate-300 mt-1" data-sq-mode-d>{{ t('set_sq_' + sqMode + '_d') }}</div></div>
                 <div class="hb-seg hb-seg-l" role="radiogroup" :aria-label="t('set_sq_title')"><button v-for="x in ['off', 'plan', 'on']" :key="x" type="button" role="radio" :aria-checked="sqMode === x" @click="setSmartQueue(x)" :class="sqMode === x ? 'is-on' : ''" :data-sq-mode="x">{{ t('sq_mode_' + x) }}</button></div>
+              </div>
+              <div v-if="setAdv" class="hb-adv" data-adv="sq4k">
+                <div class="hb-row">
+                  <div class="min-w-0"><div class="text-sm font-bold text-slate-100">{{ t('set_sq_4k_title') }}<hb-q k="set_sq_4k_desc"></hb-q></div><hb-help k="set_sq_4k_desc" class="text-xs mt-0.5"></hb-help></div>
+                  <div class="flex items-center gap-2"><input type="number" name="smart_queue_4k_h" :aria-label="t('set_sq_4k_title')" min="0" max="240" step="1" v-model.number="state.settings.smart_queue_4k_h" @change="saveGlobalSettings()" class="hb-field-lg font-mono font-bold text-sky-300 w-24"><span class="text-sm text-slate-400">h</span></div>
+                </div>
+              </div>
+              <div v-if="setAdv" class="hb-adv" data-adv="tune">
+                <div class="hb-set">
+                  <div class="hb-swrow">
+                    <button type="button" role="switch" :aria-checked="state.settings.tune_new_workers !== false" @click="state.settings.tune_new_workers = state.settings.tune_new_workers === false; saveGlobalSettings()" class="text-left flex items-start gap-3 cursor-pointer" data-set-tune>
+                      <div :class="state.settings.tune_new_workers !== false ? 'bg-sky-600' : 'bg-slate-700'" class="hb-sw mt-0.5"><div :class="state.settings.tune_new_workers !== false ? 'translate-x-5' : 'translate-x-0'" class="hb-sw-knob"></div></div>
+                      <div><div class="text-sm font-bold text-slate-100">{{ t('set_tune_title') }}</div></div>
+                    </button>
+                    <hb-q k="set_tune_desc"></hb-q>
+                  </div>
+                  <hb-help k="set_tune_desc" class="text-xs hb-help-sw"></hb-help>
+                </div>
               </div>
               <div v-if="sqMode !== 'off'" class="hb-well p-3.5" data-sq-cmp>
                 <template v-if="sqCmp"><div class="text-xs text-slate-400 mb-1.5">{{ sqCmp.head }}</div>

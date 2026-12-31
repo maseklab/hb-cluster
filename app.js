@@ -11,6 +11,10 @@ const UI_THEMES = ['dark', 'light', 'oled', 'graphite', 'contrast'];
 // Rozšířené možnosti v Nastavení (2.17.0-dev.11, bod 8.48): stránka → [klíč = data-adv v index.html, název volby, liší se od
 // výchozí?]. Bez zapnutých rozšířených možností stránka řekne, kolik jich je a které jsou změněné.
 const SET_ADV = {
+  general: [
+    ['sq4k', 'set_sq_4k_title', v => Number(v.setS.smart_queue_4k_h ?? 24) !== 24],
+    ['tune', 'set_tune_title', v => v.setS.tune_new_workers === false]
+  ],
   appearance: [
     ['logo', 'set_logo_motion', v => v.logoMotion !== 'on'],
     ['telem', 'set_cpu_source_lbl', v => (v.setS.worker_cpu_source || 'both') !== 'both'],
@@ -606,7 +610,7 @@ const HB_APP = createApp({
           default_staging_mode: 'Všechny formáty', default_power_mode: 'AUTO',
           default_use_local_temp: true, default_prioritize_4k: false,
           telemetry_source: 'both', worker_cpu_source: 'both', worker_ram_source: 'both', ram_format: 'gb_ratio',
-          min_free_output_gb: 10.0, nas_low_pct: 2.0, continue_encoding_on_disk_full: true,
+          min_free_output_gb: 10.0, nas_low_pct: 2.0, continue_encoding_on_disk_full: true, smart_queue_4k_h: 24, tune_new_workers: true,
           win_default_inputs_dir: '', win_default_outputs_dir: '',
           smb_username: '', smb_password: '',
           linux_default_inputs_dir: '/mnt/nas/inputs', linux_default_outputs_dir: '/mnt/nas/outputs', linux_default_temp_dir: '/mnt/nvme/hb_temp'
@@ -10857,11 +10861,31 @@ const HB_APP = createApp({
       const sv = (w && w.svc) || {};
       if (!w || !w.is_online) return '';
       if (sv.task && sv.n > 1) return this.t('wrk_svc_now_n', sv.n);           // víc úloh najednou (2.16.0-dev.19)
-      if (sv.task) return this.t(sv.kind === 'frames' ? 'wrk_svc_now_frames' : 'wrk_svc_now');
+      if (sv.task) return this.t({ frames: 'wrk_svc_now_frames', bench: 'wrk_svc_now_bench' }[sv.kind] || 'wrk_svc_now');
       if (sv.ok && sv.why) return this.t('wrk_svc_why_' + sv.why);   // jiná verze HandBrake: jen náhledy (2.16.0-dev.7)
       if (sv.ok) return this.t('wrk_svc_ready');
       if (sv.why === 'relay' && w.storage === 'wait') return this.t('wrk_svc_why_noaccess');   // zadané složky nevidí
       return sv.why ? this.t('wrk_svc_why_' + sv.why) : '';
+    },
+    // Krátký test rychlosti a doporučené nastavení (2.19.0-dev.6, worker_tune.py): věta a tlačítka pod nastavením procesoru
+    tuneLine(w) {
+      const k = (w && w.tune) || {}, b = (act, t, pri = false) => ({ act, t: this.t(t), pri });
+      if (k.st === 'wait') return { text: this.t(k.auto ? 'tune_wait_new' : 'tune_wait'), cls: 'text-sky-300', btns: [k.auto ? b('own', 'tune_own') : b('cancel', 'tune_cancel')] };
+      if (k.st === 'run') return { text: this.t(k.auto ? 'tune_run_new' : 'tune_run', Math.round(100 * (k.frac || 0))), cls: 'text-sky-300', btns: [k.auto ? b('own', 'tune_own') : b('cancel', 'tune_cancel')] };
+      const err = k.err ? this.t('tune_err', this.t('tune_err_' + (['no_space', 'slow', 'gone'].includes(k.err) ? k.err : 'other'))) : '';
+      if (k.st !== 'done') return k.can || err ? { text: err || this.t('tune_none'), cls: err ? 'text-amber-300' : 'text-slate-400', btns: k.can ? [b('test', err ? 'tune_again' : 'tune_btn')] : [] } : null;
+      const num = (x) => String(x).replace('.', this.uiLang === 'cs' ? ',' : '.'), r = k.rec;
+      const why = r.capability === 'all' ? '' : (r.no4 === 'ram' ? this.t('tune_no4_ram') : this.t('tune_no4_slow', Math.round(r.h4)));
+      const text = [err || this.t('tune_done', new Date(k.ts * 1000).toLocaleDateString(this.uiLang === 'en' ? 'en-GB' : 'cs-CZ', { day: 'numeric', month: 'numeric' }), num(k.fps >= 10 ? Math.round(k.fps) : k.fps)),
+        k.gain4 != null && r.n === 4 ? this.t('tune_gain4', k.gain4) : (k.gain == null ? '' : (k.gain >= 3 ? this.t('tune_gain', k.gain) : this.t('tune_gain0'))), k.same ? '' : why,
+        k.hw ? this.t('tune_hw') : (k.same ? this.t('tune_same') : this.t('tune_rec', r.max_slots, this.t(r.capability === 'all' ? 'wrk_res_all' : 'wrk_res_1080p')))];
+      return { text: text.filter(Boolean).join(' '), cls: k.hw || err ? 'text-amber-300' : (k.same ? 'text-slate-400' : 'text-slate-200'),
+        btns: [...(k.same || k.hw ? [] : [b('apply', 'tune_apply', true)]), ...(k.can ? [b('test', 'tune_again', k.hw)] : [])] };
+    },
+    async tuneAct(w, act) {
+      const r = await this.apiFetch(`/api/v2/workers/${encodeURIComponent(w.worker_name)}/tune`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ act }) });
+      if (!r || !r.ok) this.toast(this.t('toast_action_failed'), 'error');
+      this.fetchState(true);
     },
     async saveWorkerPolicy(w, extra = null) {
       const defSlots = this.defaultSlotsForCap(w.capability);

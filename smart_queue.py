@@ -150,7 +150,7 @@ def _workers_print() -> tuple:
                     round(mc._eta_threads_share(w), 1), tuple(sorted(e for e in mc.worker_verified_encoders(w) if mc.worker_gpu_block_left(w, e) <= 0)),
                     mc.worker_no_dv(w), mc.worker_hb_version(w), now - _asked.get(w, _T0) > ASK_S))
     a = mc.AppState
-    return (tuple(out), a.smart_queue, a.maintenance_mode, a.smart_premux, a.default_staging_mode, a.continue_encoding_on_disk_full,
+    return (tuple(out), tuple(sorted(mc.worker_bench_busy)), a.smart_queue, a.smart_queue_4k_h, a.maintenance_mode, a.smart_premux, a.default_staging_mode, a.continue_encoding_on_disk_full,
             mc.eta_model_ver, (mc._eta_fit[0] or (0,))[0], bool(mc._inputs_watch["told"]))       # nové měření a pak i nově naučená rovnice
 
 
@@ -197,7 +197,8 @@ def start():
 
 # ------------------------------------------------------------------------------ vstupy plánovače
 def _waits_update(w: str) -> bool:
-    return mc.worker_waits_for_update({"version": mc.worker_versions.get(w), "telemetry": mc.worker_telemetry.get(w)})
+    """Dodělá, co má, a pak se aktualizuje nebo krátce otestuje (worker_tune.py) – do té doby nic nového nedostane."""
+    return w in mc.worker_bench_busy or mc.worker_waits_for_update({"version": mc.worker_versions.get(w), "telemetry": mc.worker_telemetry.get(w)})
 
 
 def _out_of_play(w: str, pol, now: float, held: int, forced: bool) -> bool:
@@ -242,6 +243,24 @@ def _disc_bytes(j, pol) -> int:
     if not mc.is_job_disc_or_iso(j) or not mc.job_source_phases(j, pol)[0] or not j.source_path:
         return 0
     return mc.disc_bytes_cached(j.source_path)
+
+
+def _cap_4k(lanes: dict, ids, limit_h: float) -> set:
+    """Strop pro 4K (2.19.0-dev.6, AppState.smart_queue_4k_h): film nedostane stroj, na kterém by podle odhadu trval déle než limit_h, když ho
+    jiný zvládne rychleji. Když se do stropu nevejde nikde, zůstane mu jen nejrychlejší stroj. Vrací úlohy, kterým nějaký stroj ubyl.
+    Po staru strop neplatí – původní odhady si pruh nechá v est_old."""
+    cut = set()
+    for i in ids if limit_h > 0 else ():
+        t = {l: sum(L["est"][i]) for l, L in lanes.items() if i in L["est"]}
+        if len(t) < 2 or max(t.values()) <= limit_h:
+            continue
+        keep = {l for l, h in t.items() if h <= limit_h} or {min(t, key=lambda l: (t[l], l))}
+        for l in t:
+            if l not in keep:
+                lanes[l].setdefault("est_old", dict(lanes[l]["est"]))
+                lanes[l]["est"].pop(i)
+                cut.add(i)
+    return cut
 
 
 def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
@@ -327,6 +346,7 @@ def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
         if not any(i in L["est"] for L in out["lanes"].values()):
             for l, est in v:
                 out["lanes"][l]["est"][i] = est
+    out["cut"] = _cap_4k(out["lanes"], [j.id for j in waiting if dev[j.id] == "cpu" and wt[j.id] >= 4], float(mc.AppState.smart_queue_4k_h or 0))
     if not out["lanes"] and waiting and not forced:
         return _inputs(db, now, True)
     return out
@@ -416,6 +436,9 @@ def _compute(now: float) -> dict:
     P["n"], P["gain"] = len(both), sum(both) / len(both) if both else 0.0
     for i, (why, l, t) in _planner.reasons().items():
         P["why"][i] = (why, l[0], round(_T0 + t * _H) if t else 0)
+    for i in I["cut"]:                                         # čeká na rychlejší stroj kvůli stropu pro 4K
+        if i in P["place"] and P["why"].get(i, ("",))[0] in ("", "only", "long", "wait"):
+            P["why"][i] = ("cap", str(mc.AppState.smart_queue_4k_h), 0)
     P["why"].update({i: ("now", l[0], 0) for i, l in P["now"].items()})
     P["idle"] = sorted({l[0] for l, L in I["lanes"].items() if l[1] == "cpu" and not L["run"] and L["est"] and not P["seq"].get(l)})
     return P
@@ -803,6 +826,7 @@ def compare(now: float, days: float = COMPARE_DAYS):
             jobs.append({"id": j.id, "order": 0, "arr": max(t0, _h(arr)), "wt": wt, "prio": 0, "set": f"s:{f['series']}" if f.get("series") else None})
     if len(jobs) < COMPARE_MIN:
         return None
+    _cap_4k(lanes, [x["id"] for x in jobs if x["wt"] >= 4], float(mc.AppState.smart_queue_4k_h or 0))
     # jaké bylo tehdy pořadí ve frontě, se už neví: po staru to, ve kterém úlohy začaly, podle plánu to, ve kterém přibyly
     on = mode() == "on" and bool(since)
     begins = {j.id: _ts(j.created_at if on else j.completed_at, now) - (0 if on else s.wall_sec) for j, s in rows}

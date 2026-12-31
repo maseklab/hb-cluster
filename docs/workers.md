@@ -134,6 +134,16 @@ The worker card has two parts: **CPU** (CPU and memory load, slots, *Resolution*
 - **Prefer 4K** – the worker takes 4K jobs first. Not used while the [smart queue](encoding.md#smart-queue) is on.
 - **Job intake** – a worker with intake off finishes its running jobs and takes no new ones. **Stop** cancels its running jobs immediately and turns intake off.
 
+## Speed test and suggested settings
+
+How many encodes at once pay off, and whether a computer is any good for 4K, differs from one to another. HB Cluster finds out with a short test: for about two minutes the worker encodes a clip it makes by itself – first once, then twice at a time, on a large processor also four times – and the result is thrown away. It does not touch Inputs or Outputs.
+
+- **A new worker** is tested right after it connects for the first time, before its first film, and its *Slots* and *Resolution* are set by the result. *Set up by hand* on its card skips the test, and what you change yourself in the meantime stays. Turn it off for all in *Settings → General → Advanced options → Test a new worker*.
+- **Workers you already have** never change by themselves. *Test* on the worker card measures them too – once the running encodes are done – and only offers *Use the suggestion*.
+- **The card says** how fast an average film in 1080p would be encoded, how much two encodes at once add, and why the computer is not suggested for 4K: too little memory (less than about 12 GB), or a 4K film would take longer than the limit of the smart queue (24 hours).
+- **Time estimates and the [smart queue](encoding.md#smart-queue)** use the measured speed right away, so they know a new worker before it finishes its first film.
+- When the processor or the memory changes, the card suggests testing again.
+
 ## Waking a computer
 
 A computer that sleeps or is switched off can be woken up from the Manager over the network (Wake on LAN) – with the sun icon on the worker card, in *Monitoring*, or right from the advice in the *Plan* of the smart queue. The signal is sent by the Manager and also by the workers that are online, so it works even when the Manager runs in a Docker bridge network.

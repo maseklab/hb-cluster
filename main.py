@@ -46,6 +46,7 @@ import service_tasks as svc  # servisní úlohy – sken Nových úloh na worker
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 import smart_queue as sq     # chytrá fronta: plán, rozdělování podle plánu, Zařazení ve frontě (2.19.0-dev.3)
 import wake                  # tlačítko Probudit u workeru, Wake-on-LAN (2.19.0-dev.4)
+import worker_tune as tune   # krátký test rychlosti a doporučené nastavení workeru (2.19.0-dev.6)
 
 mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
 
@@ -1022,6 +1023,7 @@ def startup_event():
         prep.warm_up()                            # verze HandBrakeCLI a přehled úloh na pozadí
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
+    tune.start()                                  # výsledky testů rychlosti pro odhady (2.19.0-dev.6)
     sq.start()                                    # chytrá fronta: plán a předpověď fronty na pozadí (2.19.0-dev.3)
     try:
         prep_frames.start()                       # náhledy: složka mezipaměti, úklid nad limitem (2.16.0-dev.7)
@@ -3600,6 +3602,8 @@ def _get_next_job_locked(
             # úloha visela, než by ji Manager vrátil do fronty. Dokončí rozběhnuté, aktualizuje se a pak si řekne.
             if upd_req:
                 return idle_resp
+            if tune.wanted(worker_name) or tune.hold_new(worker_name, version, pol):      # napřed krátký test rychlosti (2.19.0-dev.6)
+                return idle_resp
 
             wait_all = (
                 db.query(models.Job)
@@ -3892,6 +3896,9 @@ def api_svc_next(request: Request, worker_name: str = "", version: str = "", pro
                 mc.append_manager_log(mc.T("svc_log_setting", w, mc.T("wrk_svc_help_" + mc.worker_svc_help(pol)),
                                            mc.T("svc_yes" if pol.svc_paused else "svc_no")))
             help_mode, help_p, enabled = mc.worker_svc_help(pol), bool(pol.svc_paused), bool(pol.is_enabled)
+            tune_state, clear = tune.load(pol), True
+            if tune.wanted(w):
+                clear = db.query(models.Job.id).filter(models.Job.worker_name == w, models.Job.status.in_(mc.ACTIVE_JOB_STATUSES)).first() is None
     except HTTPException:
         raise
     except Exception as e:
@@ -3900,9 +3907,10 @@ def api_svc_next(request: Request, worker_name: str = "", version: str = "", pro
     mc.active_workers[w] = time.time()
     if mc.worker_left_info(w):
         return {"task": None, "help": help_mode, "help_paused": help_p, "poll_s": svc.POLL_S, "proto": svc.PROTO}
-    return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night),
-                    [k for k in str(kinds or "").split(",") if k][:10], help_mode, help_p, enabled,
-                    slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
+    kind_list = [k for k in str(kinds or "").split(",") if k][:10]
+    tune.note_poll(w, kind_list, tune_state)
+    return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night), kind_list, help_mode, help_p, enabled,
+                    clear=clear, slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
 
 
 @fastapi_app.post("/api/jobs/svc/{tid}/progress")
@@ -4946,6 +4954,7 @@ def api_v2_get_state(request: Request):
                 "svc_help": mc.worker_svc_help(pol),
                 "svc_paused": bool(getattr(pol, "svc_paused", False)) if pol else False,
                 "svc": _svc_card_view(w_name, svc_hb, disp["version"]),
+                "tune": tune.view(w_name, pol, on_flag),
                 "use_local_temp": u_loc,
                 "premux_capable": pm_ok,
                 "version": disp["version"],
@@ -5028,6 +5037,8 @@ def api_v2_get_state(request: Request):
                 "default_use_local_temp": mc.AppState.default_use_local_temp,
                 "default_prioritize_4k": mc.AppState.default_prioritize_4k,
                 "smart_queue": mc.AppState.smart_queue,
+                "smart_queue_4k_h": mc.AppState.smart_queue_4k_h,
+                "tune_new_workers": mc.AppState.tune_new_workers,
                 "min_free_output_gb": mc.AppState.min_free_output_gb,
                 "nas_low_pct": mc.AppState.nas_low_pct,
                 "continue_encoding_on_disk_full": mc.AppState.continue_encoding_on_disk_full,
@@ -5903,6 +5914,7 @@ def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = Fals
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
         svc.forget_worker(worker_name)
+        tune.forget(worker_name)
         wake.forget(worker_name)
         mc.save_manager_config(db)
     out = {"ok": True, "revoked": 0}
@@ -6044,7 +6056,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
                     "auto_extract_forced_subs", "write_mkv_stats", "audio_gap_fill", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
                     "qsv_low_power", "smart_premux", "auto_update_binaries", "auto_update_cluster",
-                    "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full",
+                    "default_use_local_temp", "default_prioritize_4k", "tune_new_workers", "continue_encoding_on_disk_full",
                     "prep_interlace_auto"
                 ):
                     if bk in req.settings:
@@ -6057,6 +6069,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     mc.AppState.dts_hd_mode = str(req.settings["dts_hd_mode"])
                 if "smart_queue" in req.settings:
                     smart_mode = str(req.settings["smart_queue"])      # přepne se až po uvolnění databáze
+                if req.settings.get("smart_queue_4k_h") is not None:
+                    mc.AppState.smart_queue_4k_h = mc.clamp_num(req.settings["smart_queue_4k_h"], 0, mc.SMART_QUEUE_4K_MAX_H, mc.AppState.smart_queue_4k_h, as_int=True)
                 if "min_free_output_gb" in req.settings and req.settings["min_free_output_gb"] is not None:
                     mc.AppState.min_free_output_gb = mc.clamp_num(req.settings["min_free_output_gb"], 1.0, 100000.0, mc.AppState.min_free_output_gb)
                 if "nas_low_pct" in req.settings and req.settings["nas_low_pct"] is not None:
@@ -6297,6 +6311,27 @@ def api_v2_worker_gpu_retest(worker_name: str):
     mc.request_worker_gpu_retest(worker_name)
     mc.append_manager_log(mc.T("api_worker_gpu_retest_requested", worker_name))
     return {"ok": True, "queued": True}
+
+
+class V2TuneRequest(BaseModel):
+    act: str
+
+
+@fastapi_app.post("/api/v2/workers/{worker_name}/tune")
+def api_v2_worker_tune(worker_name: str, req: V2TuneRequest):
+    """Krátký test rychlosti (2.19.0-dev.6): test = otestovat, cancel = zrušit, own = nový worker nastavím ručně, apply = použít doporučené."""
+    if req.act == "test":
+        if not mc.active_workers.get(worker_name) or not svc.worker_can(worker_name, "bench"):
+            raise HTTPException(status_code=409, detail="not_ready")
+        tune.request(worker_name)
+    elif req.act in ("cancel", "own"):
+        tune.cancel(worker_name, own=req.act == "own")
+    elif req.act == "apply":
+        if not tune.apply(worker_name):
+            raise HTTPException(status_code=409, detail="no_result")
+    else:
+        raise HTTPException(status_code=400, detail="act")
+    return {"ok": True}
 
 
 @fastapi_app.post("/api/v2/workers/{worker_name}/wake")

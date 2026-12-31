@@ -5794,7 +5794,9 @@ class HandBrakeWorkerApp:
         sekundy po posledním, ať karty pod ním neposkakují."""
         runner = getattr(self, "svc_runner", None)
         tasks = [t for t in (runner.active() if runner is not None else []) if t["sec"] >= 1.0 or self._svc_seen[0] > now - 4.0]
-        if tasks:
+        if any(t["kind"] == "bench" for t in tasks):                # krátký test rychlosti (2.19.0-dev.6)
+            self._svc_seen = (now, wc.T("wnd_b_bench"), "")
+        elif tasks:
             scans = [t for t in tasks if t["kind"] != "frames"]
             names = " · ".join(dict.fromkeys(os.path.basename(t["rel"].rstrip("/")) for t in (scans or tasks)))
             self._svc_seen = (now, win_plural("wnd_b_scan", len(scans)) if scans else wc.T("wnd_b_frames"), names)

@@ -16,7 +16,7 @@ Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozli
 
 ## Chytrá fronta
 
-Bez ní si volný worker vezme první úlohu ve frontě, kterou smí převést. Dlouhý film pak snadno skončí na nejpomalejším stroji a krátké filmy čekají za ním. **Chytrá fronta** se z dokončených úloh učí, jak rychlý který worker opravdu je, a naplánuje, který film poběží kde a kdy, aby byly filmy hotové co nejdřív. Celá fronta podle plánu nikdy neskončí později, než by skončila bez něj.
+Bez ní si volný worker vezme první úlohu ve frontě, kterou smí převést. Dlouhý film pak snadno skončí na nejpomalejším stroji a krátké filmy čekají za ním. **Chytrá fronta** se z dokončených úloh učí, jak rychlý který worker opravdu je, a naplánuje, který film poběží kde a kdy, aby byla celá fronta hotová co nejdřív – a nikdy později, než by byla bez plánu. Krátké filmy při tom jdou napřed, takže většina z nich je hotová o hodně dřív.
 
 Vyberete v **Nastavení → Obecné**:
 
@@ -32,6 +32,7 @@ Když je zapnutá:
 - **Kratší filmy jdou před delšími**, podobně dlouhé si nechají pořadí ve frontě. Čím déle film čeká, tím větší má váhu, takže žádný nečeká donekonečna.
 - **Worker může stát záměrně,** i když něco čeká: čekající filmy budou na jiných strojích hotové dřív. Počítač s Windows pak může usnout.
 - **4K jde tam, kde se to vyplatí.** Rozhoduje o tom plán podle toho, jak je který worker rychlý, proto se *Rozlišení* a *Upřednostnit 4K* na kartě workeru nepoužijí. Na workeru s méně než 4 sloty běží film ve 4K sám. Počítač s méně než 12 GB paměti 4K nedostane a nový worker se řídí svým *Rozlišením*, dokud nedokončí první převod.
+- **Žádný film ve 4K se nepřevádí celé dny na pomalém počítači.** Když by převod ve 4K trval na stroji přes 24 hodin a jiný ho zvládne rychleji, film na rychlejší počká. Když by trval déle všude, dostane ho nejrychlejší z nich. Hranici změníte v *Nastavení → Obecné → Rozšířené možnosti* (0 = bez omezení).
 - *Sloty*, příjem úloh a sloty grafiky platí dál jako pevná pravidla.
 - **Rada nad plánem** – když by hodně pomohl počítač, který spí, je vypnutý nebo má vypnutý příjem úloh, *Plán* napíše, o kolik dřív by bylo všechno hotové, a nabídne ho [probudit](workers.md#probuzení-počítače) nebo mu zapnout příjem.
 

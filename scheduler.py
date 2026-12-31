@@ -6,23 +6,27 @@
 Pruh     procesor nebo jedna grafika workeru: {"cap": sloty, "beta": souběh, "run": běžící úlohy, "est": {id: (před, převod, po)}}
          est = jen úlohy, které tam smějí; čas převodu, kdyby úloha běžela sama. n převodů naráz jede každý rychlostí n^-beta.
          old = {id} úloh, které by tam směly bez chytré fronty (nepovinné; jinak ty, které se vejdou do slotů)
+         est_old = est bez stropu pro 4K (nepovinné, jen když strop něco vyřadil – po staru strop neplatí)
          run = [(před, převod, po, sloty, příznak)]; příznak -1 = vedle této úlohy se nic nového nespustí.
 Úloha    {"id", "order" pořadí ve frontě, "arr" kdy vznikla, "wt" sloty, "prio" 1 jako další / 0 / -1 až nakonec, "set" série}
-Cíl      průměr(váha × konec úlohy) + váha konce × konec fronty. Váha úlohy roste s čekáním; váha konce je u dlouhé fronty skoro 2,
-         u krátké malá – jinak by pár dlouhých filmů obsadilo rychlé stroje a krátké by čekaly na nejpomalejší.
-Mez      celá fronta nesmí podle plánu skončit později než po staru (2.19.0-dev.4) – průměrný film dřív za to nestojí.
+Cíl      konec celé fronty (2.19.0-dev.6: hlavní), při podobném konci průměrný film: průměr(váha × konec úlohy) + váha konce × konec
+         fronty. Váha úlohy roste s čekáním; váha konce je u dlouhé fronty skoro 4, u pár úloh kolem půlky – jinak by krátké filmy
+         čekaly na nejpomalejším stroji jen kvůli minutám na konci.
+Mez      celá fronta nesmí podle plánu skončit později než po staru (2.19.0-dev.4) – průměrný film dřív za to nestojí. Ani průměrný film
+         nemá být hotový později než po staru, i kdyby fronta skončila dřív (FLOW_COST, 2.19.0-dev.6).
 
 Postup   1. hotové plány: minulý plán s novými úlohami, krátké první, dlouhé první, dlouhé rozdělit a na stroji krátké první;
             k tomu rozdělení po staru, tak jak je a s krátkými první – mez jde díky němu dodržet vždycky
          2. vyhraje nejlepší; úplně nový plán jen tehdy, když je aspoň o 10 % lepší než minulý (o 2 %, když se změnila sestava strojů).
             V náhledu, kdy fronta jede dál po staru, minulý plán zastará, tam nový stačí lepší o 1 %
-         3. krátká fronta (do 12 úloh): každou úlohu zkusit na jiném místě, dokud to pomáhá
+         3. krátká fronta (do 12 úloh): každou úlohu zkusit na jiném místě, dokud to pomáhá; delší: úlohy ze stroje, který končí poslední,
+            zkusit jinde nebo vyměnit (2.19.0-dev.6)
          4. podobně dlouhé úlohy (±30 %) a díly jedné série se vrátí do pořadí fronty
 Žádná náhoda: stejný stav dá vždycky stejný plán. Časy jsou v hodinách. Hodnoty níže jsou z přehrání skutečných front (12/2026)."""
 import bisect
 import math
 
-QUEUE_END_WEIGHT = 2.0     # hodina na konci fronty váží jako dvě hodiny u průměrného filmu …
+QUEUE_END_WEIGHT = 4.0     # hodina na konci fronty váží jako čtyři hodiny u průměrného filmu (do dev.5 dvě; osm už konec nezkrátí) …
 QUEUE_END_HALF = 25.0      # … při dlouhé frontě; při 25 čekajících úlohách váží polovinu, u kratší fronty ještě míň
 AGE_PER_DAY = 0.5          # o kolik za den čekání vzroste váha úlohy
 SIMILAR = 0.30             # podobně dlouhé úlohy jdou v pořadí fronty
@@ -31,10 +35,12 @@ NEW_LANE_GAIN = 0.02       # … když se nějaký worker zapnul nebo vypnul (ji
 PREVIEW_GAIN = 0.01        # … v náhledu (Jen plán) – jen aby se plán nepřeskládával kvůli maličkostem
 LATE_H = 0.1               # konec fronty smí být nejvýš o 6 minut za mezí (po staru) …
 LATE_STEP, LATE_COST = 1e4, 20.0   # … plán za ní vyhraje, jen když se mez dodržet nedá (přednosti), a pak ten, který ji překročí nejmíň
+FLOW_COST = 6.0            # za hodinu, o kterou by byl průměrný film hotový později než po staru: konec fronty se nehoní na úkor všech ostatních (dev.6)
 HOLD_H = 1.0               # úloha, která má začít do hodiny, stroj nemění
 STICK_H = 2.0              # podobná úloha zůstane na svém stroji, když tím začne nejvýš o 2 h později (a nejvýš o svou délku)
 SMALL_QUEUE = 12           # do kolika úloh se zkoušejí všechna jiná místa
 MOVE_COST = 1.5            # přesun úlohy na jiný stroj musí přinést aspoň tolikhle průměrných podílů na cíli
+IMPROVE_STEPS, IMPROVE_TRIES = 40, 6   # delší fronta: nejvýš tolik přesunů a výměn, z každého kola se přesně spočítá jen několik nejlepších
 W_NEXT, W_LAST = 50.0, 0.02    # váha „Jako další“ a „Až nakonec“
 NEVER = 1e6
 EPS = 1e-12
@@ -55,7 +61,7 @@ class Planner:
     def __init__(self):
         self.prev, self.prev_start = None, {}          # minulý plán a kdy v něm úlohy měly začít (hrubě – podle toho se drží stroj)
         self.begin, self.end = {}, {}                  # přesné začátky a konce posledního plánu
-        self.ids, self.limit, self.last = [], math.inf, 0.0      # last = kdy doběhne všechno i s úlohami, které už běží
+        self.ids, self.limit, self.flow, self.last = [], math.inf, math.inf, 0.0      # last = kdy doběhne všechno i s úlohami, které už běží
 
     def copy(self):
         """Pro otázku „co kdyby“: plán z kopie původní plánovač nezmění."""
@@ -237,6 +243,48 @@ class Planner:
             val[l1], val[l2] = self._run(self.L[l1], seq[l1])[:2], self._run(self.L[l2], seq[l2])[:2]
             cur = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values()))
 
+    def _improve_end(self, seq, val, cur, held, was, extra, key):
+        """Delší fronta (2.19.0-dev.6): z pruhu, který končí poslední, přesune úlohu jinam nebo ji vymění za jinou, dokud to celku pomáhá.
+        Které výměny za to stojí, řekne rychlý odhad (kolik času úloha na pruhu zabere); dobrý pokus se spočítá přesně."""
+        n_of = {(l, w): max(1, L["cap"] // w) for l, L in self.L.items() for w in set(self.wt)}
+        load = {l: [(L["before"][i] + L["enc"][i] / L["speed"][min(n_of[l, w], len(L["speed"]) - 1)] + L["after"][i]) / n_of[l, w] for i, w in enumerate(self.wt)]
+                for l, L in self.L.items()}
+        place = lambda q, i: next((p for p, j in enumerate(q) if key(j) > key(i)), len(q))  # noqa: E731
+        free = lambda i: i not in held and self.pr[i] <= 0  # noqa: E731
+        moved = lambda i, l: extra if was.get(i, l) != l else 0.0  # noqa: E731
+        for _ in range(IMPROVE_STEPS):
+            a = max(seq, key=lambda l: val[l][1])
+            tries, last = [], val[a][1]
+            for l in seq:
+                if l == a:
+                    continue
+                rest = max([val[m][1] for m in seq if m not in (a, l)] or [0.0])
+                for i in seq[a]:
+                    if not free(i) or l not in self.fit[i]:
+                        continue
+                    ea, eb = last - load[a][i], val[l][1] + load[l][i]
+                    if max(ea, eb, rest) < last - 1e-3:
+                        tries.append((max(ea, eb, rest), ea + eb, i, l, None))
+                    for j in seq[l]:
+                        if free(j) and a in self.fit[j]:
+                            top = max(ea + load[a][j], eb - load[l][j], rest)
+                            if top < last - 1e-3:
+                                tries.append((top, ea + load[a][j] + eb - load[l][j], i, l, j))
+            best = None
+            for _t, _s, i, l, j in sorted(tries, key=lambda x: (round(x[0], 2), x[1], x[2]))[:IMPROVE_TRIES]:
+                qa, qb = [x for x in seq[a] if x != i], [x for x in seq[l] if x != j]
+                if j is not None:
+                    qa.insert(place(qa, j), j)
+                qb.insert(place(qb, i), i)
+                va, vb = self._run(self.L[a], qa)[:2], self._run(self.L[l], qb)[:2]
+                c = self._cost(sum(v[0] for m, v in val.items() if m not in (a, l)) + va[0] + vb[0], max([v[1] for m, v in val.items() if m not in (a, l)] + [va[1], vb[1]]))
+                c += moved(i, l) - moved(i, a) + ((moved(j, a) - moved(j, l)) if j is not None else 0.0)
+                if c < cur - 1e-6 and (best is None or c < best[0]):
+                    best = (c, l, qa, qb, va, vb)
+            if best is None:
+                return
+            cur, l, seq[a], seq[l], val[a], val[l] = best[0], best[1], best[2], best[3], best[4], best[5]
+
     def _queue_order(self, seq, group, order):
         """Podobné úlohy v pořadí fronty (_swap), jen když se tím neoddálí konec fronty; jinak po skupinách a co zbude, aspoň v rámci
         jednoho stroje (podobná je i úloha o 30 % delší – prohodit ji na pomalejší stroj může stát hodiny, 2.19.0-dev.4)."""
@@ -281,8 +329,8 @@ class Planner:
         return o
 
     def _cost(self, total, last):
-        late = last - self.limit - LATE_H
-        return total / len(self.ids) + self.mu * last + (LATE_STEP + LATE_COST * late if late > 0 else 0.0)
+        late, flow = last - self.limit - LATE_H, total / len(self.ids)
+        return flow + FLOW_COST * max(0.0, flow - self.flow) + self.mu * last + (LATE_STEP + LATE_COST * late if late > 0 else 0.0)
 
     # ------------------------------------------------------------------ hlavní funkce
     def plan(self, t0, lanes, jobs, old=None, follow=True):
@@ -317,6 +365,7 @@ class Planner:
         size = lambda x: round(math.log(max(1e-6, x)) / SIMILAR)       # stejné číslo = podobně dlouhé  # noqa: E731
         group = [(j.get("set") or size(dur[i]), self.wt[i], self.pr[i], tuple(self.fit[i])) for i, j in enumerate(jobs)]
         self.limit = old.end if old else math.inf
+        self.flow = sum(self.wg[ix[v]] * x[2] for v, x in old.items() if v in ix) / N if old and len(old) >= N else math.inf
 
         kept = self._from_previous(ix, N, dur, order) if self.prev else None
         was = {i: l for l, q in kept.items() for i in q} if kept else {}
@@ -348,8 +397,11 @@ class Planner:
                 best = (cost, seq, val, c)
         cost, seq, val, _ = best
         seq = {l: list(q) for l, q in seq.items()}
+        extra = MOVE_COST * max(1e-9, cost - base) / N if was else 0.0
         if N <= SMALL_QUEUE:
-            self._improve_small(seq, val, cost, held, was, MOVE_COST * max(1e-9, cost - base) / N if was else 0.0)
+            self._improve_small(seq, val, cost, held, was, extra)
+        else:
+            self._improve_end(seq, val, cost, held, was, extra, lambda i: (-self.pr[i], size(dur[i]), order[i]))
         seq = {l: sorted(q, key=lambda i: -self.pr[i]) for l, q in self._queue_order(seq, group, order).items()}      # přednost první, „Až nakonec“ poslední
         st = self._starts(seq)
         self.prev = {l: [ids[i] for i in q] for l, q in seq.items()}
@@ -410,7 +462,7 @@ def old_lanes(lanes: dict, jobs: list) -> dict:
     """Pruhy, jak fungují bez chytré fronty: platí Rozlišení workerů („old“), 4K na stroj s méně sloty nesmí a přednosti ze Zařazení
     ve frontě nic neznamenají."""
     wt = {j["id"]: j["wt"] for j in jobs}
-    return {l: dict(L, est={v: e for v, e in L["est"].items() if wt.get(v, 99) <= L["cap"] and (L.get("old") is None or v in L["old"])},
+    return {l: dict(L, est={v: e for v, e in (L.get("est_old") or L["est"]).items() if wt.get(v, 99) <= L["cap"] and (L.get("old") is None or v in L["old"])},
                     run=[(*x[:4], None) for x in L["run"]]) for l, L in lanes.items()}
 
 

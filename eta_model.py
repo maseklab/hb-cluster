@@ -105,9 +105,14 @@ def _solve(A, b):
     return x
 
 
-def _prior(key, threads: dict) -> tuple:
-    """(výchozí hodnota, nejistota) jednoho čísla rovnice; key = (druh, …) – viz _terms."""
-    k = key[0]
+def _prior(key, threads: dict, tests: dict = None) -> tuple:
+    """(výchozí hodnota, nejistota) jednoho čísla rovnice; key = (druh, …) – viz _terms. tests = {worker: (rychlost, souběh nebo None)}
+    z krátkého testu (2.19.0-dev.6) – přesnější než počet vláken."""
+    k, test = key[0], (tests or {}).get(key[1]) if len(key) > 2 and key[2] == "cpu" else None
+    if test and k == "speed":
+        return (test[0], .20)
+    if test and k == "conc" and test[1] is not None:
+        return (test[1], .10)
     if k == "speed":
         thr = threads.get(key[1], 0) if key[2] == "cpu" else 0
         return (0.8 * math.log(thr / 16.0), .7) if thr > 0 else (0.0, 1.0)
@@ -185,6 +190,7 @@ class EtaModel:
 
     def __init__(self):
         self.b, self.threads, self.thr_ref = {}, {}, {}
+        self.tests, self.shift = {}, 0.0                       # krátké testy workerů a o kolik se film převádí rychleji, než test čeká
         self.series, self.source, self.recent = {}, {}, {}
         self.count, self.lanes, self.fams = {}, {}, set()
         self.n = 0
@@ -201,9 +207,9 @@ class EtaModel:
         for k, v in _terms(s, w, conc, thr, self.thr_ref):
             q = self.b.get(k)
             if q is None:
-                q = _prior(k, self.threads)[0]
-                if k[0] == "speed" and self.lanes.get(lane):
-                    q += self.lanes[lane]                      # nový worker: jako ostatní, přepočtené na jeho vlákna
+                q = _prior(k, self.threads, self.tests)[0]
+                if k[0] == "speed":                            # nový worker: podle testu, jinak jako ostatní, přepočtené na jeho vlákna
+                    q += self.shift if lane == "cpu" and w in self.tests else self.lanes.get(lane, 0.0)
             y += v * q
         n_ser, e_ser = self.series.get(s.get("series") or None, (0, 0.0))
         n_src, e_src = self.source.get(s.get("src") or None, (0, 0.0))
@@ -217,12 +223,12 @@ class EtaModel:
         return max(1.0, _num(s.get("dur"))) / math.exp(max(-7.0, min(7.0, y))), n, basis
 
 
-def learn(samples: list, now: float, threads: dict = None) -> EtaModel:
+def learn(samples: list, now: float, threads: dict = None, tests: dict = None) -> EtaModel:
     """samples = hotové úlohy v pořadí dokončení: w, lane (cpu / výrobce grafiky), gpu, enc, fam, pre, kind, rf, px, res_in, flt, mp,
     vk (datový tok zdroje kb/s), dur, enc_s (čas převodu), conc, thr (podíl vláken, 0 = neví se), ts, series, src, leg, io.
-    threads = {worker: počet vláken} pro odhad workeru, který ještě nic nepřevedl."""
+    threads = {worker: počet vláken} pro odhad workeru, který ještě nic nepřevedl, tests = {worker: (rychlost, souběh)} z krátkého testu."""
     m = EtaModel()
-    m.threads = dict(threads or {})
+    m.threads, m.tests = dict(threads or {}), dict(tests or {})
     rows = [s for s in samples[-KEEP:] if _num(s.get("dur")) > 0 and _num(s.get("enc_s")) > 0]
     m.n = len(rows)
     m.fams = {s["fam"] for s in rows}
@@ -240,7 +246,7 @@ def learn(samples: list, now: float, threads: dict = None) -> EtaModel:
     n = len(idx)
     if not n:
         return m
-    pri = [_prior(k, m.threads) for k in idx]
+    pri = [_prior(k, m.threads, m.tests) for k in idx]
     w, b, err = w0[:], [], []
     for _ in range(5):                                         # úlohy mimo řadu dostanou menší váhu
         A = [[0.0] * n for _ in range(n)]
@@ -263,6 +269,8 @@ def learn(samples: list, now: float, threads: dict = None) -> EtaModel:
         if k == "speed":
             byl.setdefault(rest[1], []).append(v - _prior(("speed", *rest), m.threads)[0])
     m.lanes = {lane: sum(v) / len(v) for lane, v in byl.items()}
+    miss = [m.b["speed", w, "cpu"] - t[0] for w, t in m.tests.items() if ("speed", w, "cpu") in m.b]
+    m.shift = sum(miss) / (len(miss) + 1.0)                    # opatrně: jeden naučený worker posune ostatní jen o polovinu
     for s in rows:
         k = m._similar_key(s, s["w"])
         m.count[k] = m.count.get(k, 0) + 1

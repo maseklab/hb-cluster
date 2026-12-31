@@ -6,7 +6,7 @@
 Zkontrolujte, že worker dosáhne na adresu Manageru (`MANAGER_URL` u Linuxu, adresa v okně Windows workeru) a že port **8383** neblokuje firewall. Podívejte se do logu workeru – **Živé logy** v Manageru, `docker logs <kontejner>` u Linux workeru nebo log v okně Windows workeru.
 
 **Nový worker nedostává žádné úlohy.**
-Pokud je zapnuté přihlášení (a s ním schvalování workerů), čeká na vás – viz oranžový štítek v hlavičce nebo horní část záložky **Workery**. Zkontrolujte také, že má zapnutý **příjem úloh** a volné sloty. *Nevidí složky* na jeho kartě znamená, že se worker nedostane do složek Inputs a Outputs – viz další otázka.
+Pokud je zapnuté přihlášení (a s ním schvalování workerů), čeká na vás – viz oranžový štítek v hlavičce nebo horní část záložky **Workery**. První minuty se také může měřit jeho rychlost, na kartě je to napsané ([test rychlosti](workers.md#test-rychlosti-a-doporučené-nastavení)). Zkontrolujte i to, že má zapnutý **příjem úloh** a volné sloty. *Nevidí složky* na jeho kartě znamená, že se worker nedostane do složek Inputs a Outputs – viz další otázka.
 
 **Worker stojí, i když ve frontě něco čeká.**
 Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) to může být záměr – na kartě workeru je *Stojí záměrně* a čekající filmy budou na jiných strojích hotové dřív. Jinak zkontrolujte na jeho kartě *Rozlišení* a sloty a jestli úlohy nemají nastavené *Jen na…* jiný worker.

@@ -134,6 +134,16 @@ Karta workeru má dvě části: **Procesor** (vytížení procesoru a paměti, s
 - **Upřednostnit 4K** – worker bere nejdřív úlohy ve 4K. Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) se nepoužívá.
 - **Příjem úloh** – worker s vypnutým příjmem dokončí rozpracované úlohy a nové už nebere. **Zastavit** jeho rozpracované úlohy hned zruší a příjem vypne.
 
+## Test rychlosti a doporučené nastavení
+
+Kolik převodů naráz se vyplatí a jestli se počítač hodí na 4K, je na každém stroji jiné. HB Cluster to zjistí krátkým testem: worker asi dvě minuty převádí ukázku, kterou si sám vyrobí – napřed jednou, potom dvakrát naráz a na velkém procesoru i čtyřikrát – a výsledek zahodí. Inputs ani Outputs se nedotkne.
+
+- **Nový worker** se otestuje hned po prvním přihlášení, ještě před prvním filmem, a podle výsledku se mu nastaví *Sloty* a *Rozlišení*. *Nastavím ručně* na jeho kartě test přeskočí, a co mezitím změníte sami, zůstane. Pro všechny ho vypnete v *Nastavení → Obecné → Rozšířené možnosti → Otestovat nový worker*.
+- **Workery, které už máte,** se samy nemění. *Otestovat* na kartě workeru změří i je – až doběhnou rozdělané převody – a potom jen nabídne *Použít doporučené*.
+- **Na kartě je napsané,** jak rychle by se převáděl běžný film v 1080p, o kolik víc udělají dva převody naráz a proč se počítač nedoporučuje na 4K: má málo paměti (méně než asi 12 GB), nebo by na něm film ve 4K trval déle než hranice chytré fronty (24 hodin).
+- **Odhady času a [chytrá fronta](encoding.md#chytrá-fronta)** s naměřenou rychlostí počítají hned, takže nový worker znají ještě dřív, než dokončí první film.
+- Když se změní procesor nebo paměť, karta navrhne otestovat znovu.
+
 ## Probuzení počítače
 
 Počítač, který spí nebo je vypnutý, jde z Manageru probudit po síti (Wake on LAN) – ikonou slunce na kartě workeru, v *Monitoringu*, nebo rovnou z rady v *Plánu* chytré fronty. Signál posílá Manager a k němu i workery, které jsou online, takže to funguje i s Managerem v síti bridge Dockeru.

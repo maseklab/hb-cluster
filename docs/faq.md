@@ -6,7 +6,7 @@
 Check that the worker can reach the Manager address (`MANAGER_URL` for Linux, the address in the Windows worker window) and that port **8383** is not blocked by a firewall. Look at the worker log – **Live Logs** in the Manager, `docker logs <container>` for a Linux worker, or the log in the Windows worker window.
 
 **A new worker does not get any jobs.**
-If sign-in is on (worker approval goes with it), it waits for you – see the orange notice in the header or the top of the **Workers** tab. Also check that its **job intake** is on and that it has free slots. *Folders unavailable* on its card means that the worker cannot reach its Inputs and Outputs folders – see the next question.
+If sign-in is on (worker approval goes with it), it waits for you – see the orange notice in the header or the top of the **Workers** tab. For the first few minutes it may be measuring its speed – its card says so ([speed test](workers.md#speed-test-and-suggested-settings)). Also check that its **job intake** is on and that it has free slots. *Folders unavailable* on its card means that the worker cannot reach its Inputs and Outputs folders – see the next question.
 
 **A worker stands idle although jobs are waiting.**
 With the [smart queue](encoding.md#smart-queue) on, this can be on purpose – the worker card says *Idle on purpose* and the waiting films will be done sooner on other machines. Otherwise check *Resolution* and the slots on its card, and whether the jobs are not set to *Only on…* another worker.

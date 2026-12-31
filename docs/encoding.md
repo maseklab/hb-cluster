@@ -16,7 +16,7 @@ Each worker has a number of **slots**; a job takes slots by its target resolutio
 
 ## Smart queue
 
-Without it, a free worker takes the first job in the queue that it can. A long film then easily ends up on the slowest machine and short films wait behind it. The **smart queue** learns from your finished jobs how fast each worker really is and plans which film goes where and when, so that films are done as soon as possible. The whole queue never ends later than it would without the plan.
+Without it, a free worker takes the first job in the queue that it can. A long film then easily ends up on the slowest machine and short films wait behind it. The **smart queue** learns from your finished jobs how fast each worker really is and plans which film goes where and when, so that the whole queue is done as soon as possible – and never later than it would be without the plan. Along the way short films go first, so most of them are done much sooner.
 
 Choose in **Settings → General**:
 
@@ -32,6 +32,7 @@ When it is on:
 - **Shorter films go before longer ones**, similar ones keep the queue order. The longer a film waits, the more it counts, so no film waits forever.
 - **A worker may stand idle on purpose** although something is waiting: the waiting films will be done sooner on other machines. A Windows computer can then go to sleep.
 - **4K goes where it pays off.** The plan decides about it by how fast each worker is, so *Resolution* and *Prefer 4K* on the worker card are not used. On a worker with fewer than 4 slots a 4K film runs alone. A computer with less than 12 GB of memory gets no 4K, and a new worker follows its *Resolution* until it finishes its first encode.
+- **No 4K film takes days on a slow computer.** When a 4K encode would take more than 24 hours on a machine and another one can do it faster, the film waits for the faster one. When it would take longer everywhere, the fastest machine gets it. The limit is in *Settings → General → Advanced options* (0 = no limit).
 - *Slots*, job intake and graphics card slots stay fixed rules.
 - **Advice above the plan** – when a computer that sleeps, is switched off or has its job intake off would help a lot, *Plan* says how much sooner everything would be done, and offers to [wake it up](workers.md#waking-a-computer) or to turn its intake on.
 

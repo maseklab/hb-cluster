@@ -133,6 +133,7 @@ class WorkerPolicy(Base):
     svc_help = Column(String, default="busy")
     svc_paused = Column(Boolean, default=False)
     night_hours = Column(String, default="")        # 2.19.0-dev.4: od–do režimu NIGHT („22:00-06:00“), prázdné = výchozí
+    tune = Column(String, default="")               # 2.19.0-dev.6: výsledek krátkého testu rychlosti, JSON (worker_tune.py)
 
 
 class WorkerInfo(Base):
