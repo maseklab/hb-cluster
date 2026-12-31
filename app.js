@@ -2271,6 +2271,8 @@ const HB_APP = createApp({
       };
 
       const workerCanTakeJob = (w, job) => {
+        // kdo úlohu smí dostat, říká Manager (odhad posílá jen pro takové workery, 2.19.0-dev.1); níž jen bez odhadu
+        if (job?.eta_w && w?.is_enabled !== false) return Boolean(job.eta_w[w.worker_name]);
         const cap = String(w?.capability || 'all').toLowerCase();
         const wNeed = jobWeight(job);
         const is4k = (wNeed === 4);
@@ -5864,10 +5866,15 @@ const HB_APP = createApp({
     // HDR ve sloupci Obraz (2.16.0-dev.10, bod 8.40): Dolby Vision i se základem pro televize bez Dolby Vision („DV · HDR10“),
     // u DV bez základu HDR10 (profil 5 – časté u WEB-DL) upozornění; souhrn z dřívějška bez nových údajů = jen štítek hdr
     prepHdrChips(m) {
-      if (!m || !(m.hdr_label || m.hdr)) return [];
-      const out = [{ k: 'hdr', label: m.hdr_label || m.hdr, cls: 'hb-chip-violet', tip: this.prepHdrTip(m) }];
+      if (!m) return [];
+      const out = (m.hdr_label || m.hdr) ? [{ k: 'hdr', label: m.hdr_label || m.hdr, cls: 'hb-chip-violet', tip: this.prepHdrTip(m) }] : [];
       if (m.hdr_warn === 'dv_no_base') out.push({ k: 'warn', label: this.t('prep_hdr_nobase'), cls: 'hb-chip-amber', tip: this.t('prep_hdr_nobase_tip') });
       if (this.prepDvPremuxOff(m)) out.push({ k: 'warn', label: this.t('prep_hdr_premux'), cls: 'hb-chip-amber', tip: this.t('prep_hdr_premux_tip') });
+      // klipy titulu spojit nejdou (2.19.0-dev.1): říct už tady, že film půjde rovnou z disku
+      if (m.premux === 'no' && this.state?.settings?.smart_premux) {
+        const dv = m.hdr_warn === 'dv_premux';
+        out.push({ k: 'pm', label: this.t('prep_premux_no'), cls: dv ? 'hb-chip-amber' : 'hb-chip-slate', tip: this.t('prep_premux_no_tip') + (dv ? ' ' + this.t('prep_premux_no_dv') : '') });
+      }
       return out;
     },
     // Dolby Vision z UHD Blu-ray (2.16.0-dev.29): je ve druhé obrazové stopě, zachová ji jen Pre-Mux – bez Smart Pre-Muxu upozornit
@@ -5876,7 +5883,7 @@ const HB_APP = createApp({
     },
     prepHdrTip(m) {
       if (!m) return '';
-      if (m.hdr_warn === 'dv_premux') return this.t('prep_hdr_disc_tip', m.hdr_base) + ' ' + this.t(this.prepDvPremuxOff(m) ? 'prep_hdr_premux_tip' : 'prep_hdr_premux_on');
+      if (m.hdr_warn === 'dv_premux') return this.t('prep_hdr_disc_tip', m.hdr_base) + ' ' + this.t(this.prepDvPremuxOff(m) ? 'prep_hdr_premux_tip' : (m.premux === 'no' ? 'prep_premux_no_dv' : 'prep_hdr_premux_on'));
       if (m.dv_name && m.hdr_base) return this.t('prep_hdr_dv_tip', m.dv_name, m.hdr_base);
       if (m.hdr_warn === 'dv_no_base') return this.t('prep_hdr_nobase_tip');
       if ((m.hdr_label || m.hdr) === 'HDR10+') return this.t('prep_hdr_10p_tip');
@@ -10174,10 +10181,14 @@ const HB_APP = createApp({
           if (RUNNING_STATES.includes(q[idx].status)) {
             q[idx].is_paused = false;
           } else {
-            const [it] = q.splice(idx, 1);
+            // odložená se vrátí na své místo (kolik čekajících je před ní, ví Manager), ostatní na začátek (2.19.0-dev.1)
+            const it = q[idx], waits = it.status === 'WAITING', at = it.status === 'PAUSED' ? Number(it.back_at || 0) : 0;
             it.status = 'WAITING'; it.is_paused = false; it.progress = 0; it.attempt_count = 0; it.error_code = '';
-            const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status));
-            q.splice(fIdx >= 0 ? fIdx : 0, 0, it);
+            if (!waits) {
+              q.splice(idx, 1);
+              const fIdx = q.findIndex(x => !RUNNING_STATES.includes(x.status) && x.status !== 'WAITING_DISK');
+              q.splice((fIdx >= 0 ? fIdx : q.length) + at, 0, it);
+            }
           }
         } else if (act === 'release_disk') {
           q[idx].status = 'COPYING';
@@ -11667,7 +11678,7 @@ HB_APP.component('hb-job-tech', {
     <template v-if="!hist">
       <span v-if="job.premux_applied || job.premux_status === 'OK'" class="hb-chip hb-chip-teal">{{ R.t('premux_ok') }}</span>
       <span v-else-if="job.premux_status === 'FALLBACK' && !R.jobDevs(job).some(d => d.pm)" class="hb-chip hb-chip-amber">{{ R.t('premux_fallback') }}</span>
-      <span v-else-if="job.premux_status === 'OFF' && job.is_disc_source && job.status !== 'WAITING'" class="hb-tag font-mono">{{ R.t('premux_off') }}</span>
+      <span v-else-if="job.premux_status === 'OFF' && job.is_disc_source && job.status !== 'WAITING' && !R.jobDevs(job).some(d => d.pm)" class="hb-tag font-mono">{{ R.t('premux_off') }}</span>
       <span v-if="job.is_net_fallback" @mouseenter="R.showNetFallbackTip($event, job)" @mouseleave="R.hideNetFallbackTip()" class="hb-chip hb-chip-sky font-mono cursor-help transition">{{ R.t('direct_net_io_badge') }}</span>
     </template>
     <button v-if="hist && R.planDiffers(job)" type="button" class="hb-chip hb-chip-amber cursor-help" data-hb-tip-rich :hbTip.prop="() => R.planTip(job, 'd')" @click.stop data-plan-differs><span class="ico-box" v-html="R.ico('alert', 'w-3 h-3')"></span>{{ R.t('plan_differs') }}</button>

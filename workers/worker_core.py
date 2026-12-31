@@ -1564,8 +1564,9 @@ def hb_cli_list_item(name: str) -> str:
 # ==============================================================================
 # 1. BINÁRNÍ PARSER BLU-RAY .MPLS (STN_table) A VÝBĚR PLAYLISTU
 # ==============================================================================
-def parse_mpls_stn_table_streams(mpls_bytes: bytes) -> dict:
-    res = {"audio": [], "pg": [], "pid_lang": {}}
+def parse_mpls_stn_table_streams(mpls_bytes: bytes, item: int = 0) -> dict:
+    """Stopy z tabulky STN klipu „item“ v playlistu (0 = první)."""
+    res = {"video": [], "audio": [], "pg": [], "pid_lang": {}}
     if not mpls_bytes or len(mpls_bytes) < 64 or b"MPLS" not in mpls_bytes[:8]:
         return res
     try:
@@ -1577,6 +1578,8 @@ def parse_mpls_stn_table_streams(mpls_bytes: bytes) -> dict:
             return res
 
         pos = pl_offset + 10
+        for _ in range(item if 0 <= item < num_items else 0):
+            pos += 2 + struct.unpack_from(">H", mpls_bytes, pos)[0]
         item_len = struct.unpack_from(">H", mpls_bytes, pos)[0]
         item_end = pos + 2 + item_len
         if item_len < 34 or item_end > len(mpls_bytes):
@@ -1648,6 +1651,7 @@ def parse_mpls_stn_table_streams(mpls_bytes: bytes) -> dict:
             info = {
                 "pid": pid,
                 "coding": coding,
+                "fmt": mpls_bytes[sa_start + 1] if sa_len >= 2 else 0,      # obraz: rozlišení a snímky, zvuk: kanály a vzorkování
                 "family": codec_fam,
                 "channels": ch_hint,
                 "raw_lang": lang_raw.lower() if lang_raw else "und",
@@ -1658,7 +1662,9 @@ def parse_mpls_stn_table_streams(mpls_bytes: bytes) -> dict:
             return sa_next, info
 
         for _ in range(num_v):
-            p, _ = _read_one_stn_entry(p)
+            p, inf = _read_one_stn_entry(p)
+            if inf:
+                res["video"].append(inf)
         for _ in range(num_a):
             p, inf = _read_one_stn_entry(p)
             if inf:
@@ -1679,7 +1685,8 @@ def save_premux_mpls_metadata(job_temp_dir: str, mpls_bytes: bytes, mpls_name: s
         return
     try:
         os.makedirs(job_temp_dir, exist_ok=True)
-        stn_info = parse_mpls_stn_table_streams(mpls_bytes)
+        # stopy podle nejdelšího klipu: první bývá logo studia, které zvuk mít nemusí (V.H.S. 2)
+        stn_info = parse_mpls_stn_table_streams(mpls_bytes, mpls_main_item(mpls_bytes))
         clips, dur_s = parse_mpls_header_info(mpls_bytes)
         stn_info["mpls_name"] = mpls_name or ""
         stn_info["clips"] = clips
@@ -3025,13 +3032,14 @@ def _job_audio_fallback_raw(job_node: dict) -> str:
 
 def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict = None, ffprobe_bin: str = None, auto_clean_empty_subs: bool = True,
                                   burn_in_respected: bool = False, dts_hd_mode: str = "keep_both", premux_used: bool = False,
-                                  lpcm_tracks: list = None, hb_version: str = None):
-    """burn_in_respected (R1): vypálené titulky ve výstupu jako stopa nejsou – nepočítají se do očekávaných.
+                                  lpcm_tracks: list = None, hb_version: str = None, predicted: tuple = None):
+    """predicted = (zvuk, titulky), které teprve vzniknou (premux_tracks_problem) – soubor se nečte.
+    burn_in_respected (R1): vypálené titulky ve výstupu jako stopa nejsou – nepočítají se do očekávaných.
     dts_hd_mode: 'merge' vynechává nadbytečné DTS jádro, pokud úloha současně obsahuje DTS-HD MA téhož jazyka.
     premux_used: výstup vznikl z Pre-Mux zdroje – nepodporovaný passthru tam řeší Pre-Mux (např. DTS jádro), ne záložní enkodér.
     lpcm_tracks: stopy, které přimuxoval postprocesing ze zdroje (detect_lpcm_audio_tracks_in_source) – čeká se jejich kodek, ne HandBrake."""
     fp_b = ffprobe_bin or shutil.which("ffprobe") or shutil.which("ffprobe.exe")
-    if not fp_b or not mkv_path or not os.path.isfile(mkv_path):
+    if predicted is None and (not fp_b or not mkv_path or not os.path.isfile(mkv_path)):
         return True, STREAM_AUDIT_SKIPPED
 
     r_it = root_item if isinstance(root_item, dict) else {}
@@ -3167,12 +3175,14 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         })
 
     try:
-        cmd = [
-            fp_b, "-v", "error",
-            "-show_entries", "format=duration:stream=index,codec_type,codec_name,profile,channels:stream_tags=language,title",
-            "-of", "json", mkv_path
-        ]
-        rc, d = ffprobe_streams_json(cmd, 25)
+        rc, d = 0, {}
+        if predicted is None:
+            cmd = [
+                fp_b, "-v", "error",
+                "-show_entries", "format=duration:stream=index,codec_type,codec_name,profile,channels:stream_tags=language,title",
+                "-of", "json", mkv_path
+            ]
+            rc, d = ffprobe_streams_json(cmd, 25)
         if rc != 0:
             return False, f"ffprobe failed on output (rc={rc})"
         streams = d.get("streams") or []
@@ -3188,7 +3198,7 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         if not is_partial_range and exp_dur > 600.0 and out_dur > 0.0 and out_dur < exp_dur * 0.85:
             return False, f"Output duration ({out_dur:.0f}s) is much shorter than expected ({exp_dur:.0f}s)!"
 
-        act_audio, act_subs = [], []
+        act_audio, act_subs = predicted or ([], [])
         for st in streams:
             ct = st.get("codec_type")
             tgs = st.get("tags") or {}
@@ -3268,7 +3278,7 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
                     errors.append(f"Audio #{i} channels {aa['channels']}ch != expected {ea['channels']}ch")
 
         non_forced_subs = [s for s in exp_subs if not s["forced"]]
-        if len(non_forced_subs) > 0 and len(act_subs) == 0 and not auto_clean_empty_subs:
+        if len(non_forced_subs) > 0 and len(act_subs) == 0 and not auto_clean_empty_subs and predicted is None:
             errors.append(f"All subtitles missing (0 != expected {len(exp_subs)})")
         elif act_subs and exp_subs:
             exp_s_langs = {s["lang_grp"] for s in exp_subs if s["lang_grp"] != "und"}
@@ -3285,6 +3295,37 @@ def verify_output_stream_contract(mkv_path: str, job_node: dict, root_item: dict
         return True, f"Audio:{len(act_audio)}/{len(exp_audio)} OK, Sub:{len(act_subs)} OK"
     except Exception:
         return True, STREAM_AUDIT_SKIPPED
+
+
+def premux_tracks_problem(cmd: list, mkv_path: str, job_node: dict, root_item: dict = None, ffprobe_bin: str = None, lpcm_tracks: list = None,
+                          dts_hd_mode: str = "keep_both", burn_in_respected: bool = False) -> str:
+    """Stopy složeného filmu (Pre-Mux) ještě před převodem (2.19.0-dev.1): co si z něj HandBrake podle příkazu vezme, se porovná
+    s úlohou stejně jako hotový film (verify_output_stream_contract). Dřív se to zjistilo až po hodinách převodu (The Little
+    Things, 24. 12. 2026). "" = sedí, nebo to předem poznat nejde."""
+    try:
+        a_src, s_src = probe_premux_streams_info(mkv_path, ffprobe_bin=ffprobe_bin)
+        opt = {k: cmd[cmd.index(k) + 1].split(",") for k in ("-a", "-E", "-s") if k in cmd}
+        nums = opt.get("-a") or []
+        if not a_src or not nums or (nums != ["none"] and len(nums) != len(opt.get("-E") or [])):
+            return ""
+
+        def one(st, fam, ch):
+            return {"lang_grp": st["lang_grp"], "raw_lang": st["raw_lang"], "family": fam, "channels": ch}
+        audio = []
+        for n, enc in zip(nums, opt.get("-E") or []):
+            st = a_src[int(n) - 1]
+            copy = "copy" in enc
+            fam = _passthru_target_family(enc, st["family"]) if copy else _norm_codec_family(enc, "")
+            audio.append(one(st, st["family"] if (copy and fam != "dts") else fam, st["channels"] if copy else 0))
+        for lp in sorted(lpcm_tracks or [], key=lambda x: int(x.get("out_audio_idx") or 0)):
+            st = a_src[int(lp["src_audio_zero_idx"])]
+            audio.insert(int(lp.get("out_audio_idx") or 0), one(st, "dts" if lp.get("bsf") == "dca_core" else "pcm", 0 if lp.get("bsf") else st["channels"]))
+        subs = [one(s_src[int(n) - 1], s_src[int(n) - 1]["family"], 0) for n in opt.get("-s") or [] if n.isdigit()]
+        ok, detail = verify_output_stream_contract(mkv_path, job_node, root_item=root_item, ffprobe_bin=ffprobe_bin, burn_in_respected=burn_in_respected,
+                                                   dts_hd_mode=dts_hd_mode, premux_used=True, lpcm_tracks=lpcm_tracks, predicted=(audio, subs))
+        return "" if ok else detail
+    except Exception:
+        return ""
 
 
 # Vynucené titulky podle názvu stopy („Czech Forced“, „vynucené“, „Forcés“…), ne „non-forced“
@@ -3597,19 +3638,19 @@ def iso_clip_sizes(sevenzip_bin: str, iso_path: str, clip_ids) -> dict:
 def premux_skip_params(pm_try: int, blocked_partial: bool, tried: bool, local_write: bool, sp_plan: dict,
                        why_info: dict = None) -> dict:
     """Proč se Pre-Mux neprovedl – parametry odchylky „premux_skip“ pro kartu úlohy (2.16.0-dev.14, R5):
-    failed (převod se souborem Pre-Mux selhal, druhý pokus bez něj / nečekaná chyba), partial (úloha od půlky filmu),
-    space (málo místa v Temp: free_gb, need_gb), iso_check (klipy po vybalení z ISO: n z m), mkvmerge (rc), clips (klipy
-    titulu mají různé formáty a spojit je nejde – 2.16.0-dev.18)."""
+    failed (převod se souborem Pre-Mux selhal, druhý pokus bez něj / nečekaná chyba), tracks (složený film nemá stopy, které
+    úloha chce – 2.19.0-dev.1), partial (úloha od půlky filmu), space (málo místa v Temp: free_gb, need_gb), iso_check (klipy
+    po vybalení z ISO: n z m), mkvmerge (rc), clips (klipy titulu mají různé formáty a spojit je nejde – 2.16.0-dev.18)."""
+    w = why_info if isinstance(why_info, dict) else {}
     if pm_try >= 1:
-        return {"why": "failed"}
+        return {"why": "tracks" if w.get("why") == "tracks" else "failed"}
     if blocked_partial:
         return {"why": "partial"}
     sp = sp_plan if isinstance(sp_plan, dict) else {}
     if not local_write or (tried and not sp.get("allow_premux")):
         return {"why": "space", "free_gb": sp.get("free_temp_gb", 0), "need_gb": sp.get("premux_need_gb", 0)}
-    w = why_info if isinstance(why_info, dict) else {}
     if w.get("why") in ("iso_check", "mkvmerge", "clips"):
-        return {k: v for k, v in w.items() if k in ("why", "n", "m", "rc")}
+        return {k: v for k, v in w.items() if k in ("why", "n", "m", "rc", "keep")}
     return {"why": "failed"}
 
 
@@ -3640,6 +3681,63 @@ def mpls_items_marks(mpls_bytes: bytes) -> tuple:
     except (struct.error, IndexError):
         pass
     return items, marks
+
+
+def mpls_main_item(mpls_bytes: bytes) -> int:
+    """Pořadí nejdelšího klipu playlistu (film)."""
+    items, _ = mpls_items_marks(mpls_bytes)
+    return max(range(len(items)), key=lambda i: items[i][2] - items[i][1]) if items else 0
+
+
+_PM_HEIGHT = {1: 480, 3: 480, 2: 576, 7: 576, 4: 1080, 6: 1080, 5: 720, 8: 2160}      # formát obrazu v playlistu → výška
+_PM_FAMILY = {0x81: "ac3", 0x83: "ac3", 0x84: "ac3", 0xA1: "ac3", 0x82: "dts", 0x85: "dts", 0x86: "dts", 0xA2: "dts"}
+_PM_SOUND = {12: 6}, {12: 5, 14: 4}      # kanály „stereo i vícekanálový“ a dvojí vzorkování – o rozdílu nic jistého neříkají
+
+
+def premux_clips_kind(mpls_bytes: bytes) -> str:
+    """Jak jde titul Blu-ray složit do jednoho souboru (Smart Pre-Mux) – jen podle playlistu, ještě před vybalením klipů
+    (2.19.0-dev.1): "" = klipy na sebe navazují, "film" = některému klipu před filmem chybí zvuk (premux_join_clips ho vezme jen
+    z klipů, které ho mají), "no" = delší klip má jiný obraz nebo zvuk v jiném formátu a spojit nejde. Co jisté není, je "".
+    Stejné pravidlo má Manager (disc_structure.premux_kind), shodu hlídá test t97."""
+    items, _ = mpls_items_marks(mpls_bytes)
+    clips = []
+    for i, (_, t_in, t_out) in enumerate(items[:61]):
+        stn = parse_mpls_stn_table_streams(mpls_bytes, i)
+        clips.append(((t_out - t_in) / 45000.0, {x["pid"]: (x["coding"], _PM_HEIGHT.get(x["fmt"] >> 4, 0)) for x in stn["video"]},
+                      {x["pid"]: (_PM_FAMILY.get(x["coding"], x["coding"]), *(m.get(v, v) for m, v in zip(_PM_SOUND, (x["fmt"] >> 4, x["fmt"] & 15)))) for x in stn["audio"]}))
+    return premux_clips_rule(clips)
+
+
+def premux_file_kind(mpls_path: str) -> str:
+    try:
+        with open(mpls_path, "rb") as f:
+            return premux_clips_kind(f.read())
+    except OSError:
+        return ""
+
+
+def premux_clips_rule(clips) -> str:
+    """clips = [(délka v s, {PID obrazu: formát}, {PID zvuku: formát})] v pořadí playlistu – viz premux_clips_kind. Stejně jako
+    premux_join_clips: stopy navíc nevadí, krátký klip s jiným formátem se vynechá."""
+    if not 2 <= len(clips) <= 60 or not all(c[1] for c in clips):
+        return ""
+    main = max(range(len(clips)), key=lambda i: clips[i][0])
+    _, video, audio = clips[main]
+    pic = [any(v.get(p) != f for p, f in video.items()) for _, v, _ in clips]                    # jiný obraz
+    snd = [any(a.get(p) != f for p, f in audio.items()) for _, _, a in clips]                    # zvuk filmu chybí nebo je jiný
+    if not any((x or y) and (dur > PREMUX_SHORT_CLIP_S or not a) for (dur, _, a), x, y in zip(clips, pic, snd)):
+        return ""
+    has = [set() for _ in clips]                              # stopy filmu, které jdou v klipu plynule od hlavního klipu
+    for pid, f in audio.items():
+        for rng in (range(main, -1, -1), range(main, len(clips))):
+            for i in rng:
+                if clips[i][2].get(pid) != f:
+                    break
+                has[i].add(pid)
+    lost = any(dur > PREMUX_SHORT_CLIP_S and set(a) - h and (set(a) & set(audio) - h or set(audio) - h) for (dur, _, a), h in zip(clips, has))
+    if any(pic) or lost:                                      # zvuk vzatý jen z filmu nepomůže; delší klip se vynechat nesmí
+        return "no" if any((x or y) and dur > PREMUX_SHORT_CLIP_S for (dur, _, _), x, y in zip(clips, pic, snd)) else ""
+    return "film" if any(set(audio) - has[i] for i in range(main)) else ""      # klip bez zvuku až za filmem spojí mkvmerge sám
 
 
 def _mkvmerge_tracks(mm_bin: str, path: str) -> dict:
@@ -3682,16 +3780,125 @@ def mkvmerge_error_text(errors) -> str:
     return re.sub(r"'[^']*[\\/]([^'\\/]+)'", r"'\1'", t)[:400]
 
 
+def _clip_times(ffprobe_bin: str, path: str) -> dict:
+    """Časy klipu .m2ts v s od jeho začátku: {"v": délka obrazu, PID zvuku: (začátek, konec)}; {} = nejde zjistit."""
+    try:
+        r = subprocess.run([ffprobe_bin, "-v", "error", "-show_entries", "stream=codec_type,id,start_time,duration:format=start_time", "-of", "json", path],
+                           capture_output=True, text=True, timeout=60, creationflags=SubprocFlags())
+        d = json.loads(r.stdout or "{}")
+        t0, out = float((d.get("format") or {}).get("start_time") or 0), {}
+        for s in d.get("streams") or []:
+            if s.get("codec_type") in ("video", "audio") and s.get("duration"):
+                a = float(s.get("start_time") or t0) - t0
+                b = a + float(s["duration"])
+                out.setdefault(*(("v", b) if s["codec_type"] == "video" else (int(str(s.get("id") or "0"), 0), (a, b))))
+        return out
+    except Exception:
+        return {}
+
+
+def _premux_sound_from_film(mpls_bytes: bytes, paths, dur, trk, main: int, ffprobe_bin: str) -> dict:
+    """Klip, kterému před filmem nebo za ním chybí zvuk (logo studia – V.H.S. 2, The Physician), mkvmerge s filmem nespojí.
+    Obraz se vezme ze všech klipů, každá stopa zvuku a titulků jen z klipů, které ji mají, posunutá o délku klipů před nimi –
+    stejně to skládá MakeMKV. Vrátí {} (jiný obraz, nebo zvuk v jiném formátu, který by se ztratil) nebo {"args": argumenty
+    mkvmerge za -o, "off": posun zvuku v s, "less": [klipy bez některého zvuku], "check": [(pořadí zvuku, délka v s)]}."""
+    ref = trk[paths[main]]
+    vids = [k for k, t in ref.items() if t["type"] == "video"]
+    if not vids or not all(_tracks_fit(ref[v], trk[p].get(v)) for p in paths for v in vids):
+        return {}
+    listed = []                                   # {PID: jazyk} stop, které playlist u klipu uvádí – disk mívá i skryté
+    for i in range(len(paths)):
+        stn = parse_mpls_stn_table_streams(mpls_bytes, i)
+        listed.append({x["pid"]: x["raw_lang"] for x in stn["audio"] + stn["pg"]})
+    rank = {pid: n for n, pid in enumerate(listed[main])}
+    use = sorted((k for k, t in ref.items() if t["type"] in ("audio", "subtitles") and (not rank or k[0] in rank)),
+                 key=lambda k: rank.get(k[0], 0))
+    sound = [k for k in use if ref[k]["type"] == "audio"]
+    chains = {}                                   # (první, poslední klip) → stopy filmu, které tyhle klipy mají ve stejném formátu
+    for k in use:
+        lo = hi = main
+        while lo > 0 and _tracks_fit(ref[k], trk[paths[lo - 1]].get(k)):
+            lo -= 1
+        while hi < len(paths) - 1 and _tracks_fit(ref[k], trk[paths[hi + 1]].get(k)):
+            hi += 1
+        chains.setdefault((lo, hi), []).append(k)
+    has = [{k for (lo, hi), ks in chains.items() if lo <= i <= hi for k in ks} for i in range(len(paths))]
+    for i, p in enumerate(paths):                               # zvuk delšího klipu, který by se ztratil (stopa navíc vedle zvuku filmu nevadí)
+        own = {k for k, t in trk[p].items() if t["type"] == "audio" and k not in has[i] and (not listed[i] or k[0] in listed[i])}
+        if dur[i] > PREMUX_SHORT_CLIP_S and own and (own & set(sound) or set(sound) - has[i]):
+            return {}
+    tm = {p: _clip_times(ffprobe_bin, p) if ffprobe_bin else {} for p in dict.fromkeys(paths)}
+    length = [tm[p].get("v") or d for p, d in zip(paths, dur)]                   # klip se bere celý, i když playlist kousek vynechá
+    if any(k[0] not in tm[paths[i]] for (lo, hi), ks in chains.items() if hi > lo for i in range(lo, hi + 1) for k in ks if k in sound):
+        return {}                                                               # bez přesných časů by se zvuk mohl rozejít s obrazem
+    args, maps, first, check, prev, n = [], [], {}, [], None, 0
+    for p in paths:                                                             # 1. obraz všech klipů za sebou
+        cur = [trk[p][v]["id"] for v in vids]
+        args += (["+"] if prev else []) + ["-d", ",".join(map(str, cur)), "-A", "-S", p]
+        maps += [f"{n}:{x}:{n - 1}:{y}" for x, y in zip(cur, prev or [])]
+        first.update(zip(vids, (f"{n}:{x}" for x in cur)) if not prev else ())
+        prev, n = cur, n + 1
+    for (lo, hi), ks in chains.items():                                         # 2. zvuk a titulky z klipů, které je mají
+        prev, shift = None, sum(length[:lo])
+        for i in range(lo, hi + 1):
+            t = trk[paths[i]]
+            cur = [t[k]["id"] for k in ks]
+            args += (["+"] if prev else []) + ["-D"]
+            for kind, opt, no in (("audio", "-a", "-A"), ("subtitles", "-s", "-S")):
+                v = [str(t[k]["id"]) for k in ks if t[k]["type"] == kind]
+                args += [opt, ",".join(v)] if v else [no]
+            for k in ks:
+                args += ["--sync", f"{t[k]['id']}:{round(shift * 1000)}"]
+                lang = listed[main].get(k[0], "")
+                if not prev and len(lang) == 3 and lang != "und":
+                    args += ["--language", f"{t[k]['id']}:{lang}"]
+            args.append(paths[i])
+            maps += [f"{n}:{x}:{n - 1}:{y}" for x, y in zip(cur, prev or [])]
+            first.update(zip(ks, (f"{n}:{x}" for x in cur)) if not prev else ())
+            # mkvmerge naváže další klip za konec zvuku, má ale začít s koncem obrazu
+            ends = [tm[paths[i]][k[0]][1] for k in ks if k in sound and k[0] in tm[paths[i]]]
+            shift = length[i] - max(ends) if ends else 0.0
+            prev, n = cur, n + 1
+        lead = next((k for k in ks if k in sound), None)
+        if hi > lo and lead:
+            check.append((sound.index(lead), sum(length[lo:hi]) + tm[paths[hi]][lead[0]][1] - tm[paths[lo]][lead[0]][0]))
+    out = ["--append-to", ",".join(maps), "--track-order", ",".join(first[k] for k in vids + use)]
+    off = next((sum(length[:lo]) for (lo, _), ks in chains.items() if sound and sound[0] in ks), 0.0)
+    return {"args": out + args, "off": off, "less": [i for i in range(len(paths)) if set(sound) - has[i]], "check": check}
+
+
+def premux_join_in_sync(join: dict, mkv_path: str, ffprobe_bin: str) -> bool:
+    """Spojený film: zvuk složený z víc klipů má takovou délku, jakou má mít (víc než 60 ms = rozešel by se s obrazem)."""
+    if not (join or {}).get("check"):
+        return True
+    try:
+        r = subprocess.run([ffprobe_bin, "-v", "error", "-select_streams", "a", "-show_entries", "stream_tags=DURATION", "-of", "json", mkv_path],
+                           capture_output=True, text=True, timeout=60, creationflags=SubprocFlags())
+        got = []
+        for s in json.loads(r.stdout or "{}").get("streams") or []:
+            h, m, x = str((s.get("tags") or {}).get("DURATION") or "0:0:0").split(":")
+            got.append(int(h) * 3600 + int(m) * 60 + float(x))
+        return all(n < len(got) and abs(got[n] - want) <= 0.06 for n, want in join["check"])
+    except Exception:
+        return False
+
+
+def mkvmerge_error_is_lasting(errors) -> bool:
+    """Chyba, která se u stejného disku zopakuje (klipy k sobě nejdou) – ne plný disk nebo výpadek sítě (2.19.0-dev.1)."""
+    return bool(re.search(r"append|do not match|does not contain a track|recogni", " ".join(map(str, errors or [])), re.I))
+
+
 def premux_join_clips(mm_bin: str, mpls_path: str, clip_paths, out_mkv: str, work_dir: str, ffprobe_bin: str = None) -> dict:
     """Příkaz mkvmerge, který spojí klipy playlistu přímo, když mkvmerge samotný playlist odmítl. Vrátí {"cmd": [...],
     "notes": [(klíč textu, parametry)…], "why": ""}; cmd [] = spojit nejde („clips“ = klipy s různými formáty, „part“ =
     playlist používá jen část klipu). clip_paths = cesty klipů v pořadí playlistu (jako dosud)."""
-    res = {"cmd": [], "notes": [], "why": ""}
+    res, raw = {"cmd": [], "notes": [], "why": ""}, b""
     try:
         with open(mpls_path, "rb") as f:
-            items, marks = mpls_items_marks(f.read())
+            raw = f.read()
     except OSError:
-        items, marks = [], []
+        pass
+    items, marks = mpls_items_marks(raw)
     by_id = {os.path.basename(p).upper()[:5]: p for p in clip_paths or []}
     plain = [mm_bin, "--gui-mode", "-o", out_mkv, "--chapters", mpls_path] + [x for i, p in enumerate(clip_paths or []) for x in (["+", p] if i else [p])]
     if not items or len(items) > 60 or any(c not in by_id for c, _, _ in items):
@@ -3711,6 +3918,12 @@ def premux_join_clips(mm_bin: str, mpls_path: str, clip_paths, out_mkv: str, wor
     main = max(range(len(items)), key=lambda i: dur[i])
     ref = trk[paths[main]]
     fits = [all(_tracks_fit(t, trk[p].get(pid)) for pid, t in ref.items()) for p in paths]
+    if any(not f and (d > PREMUX_SHORT_CLIP_S or not any(t["type"] == "audio" for t in trk[p].values())) for f, d, p in zip(fits, dur, paths)):
+        film = _premux_sound_from_film(raw, paths, dur, trk, main, ffprobe_bin)
+        if film:
+            names = ", ".join(f"{os.path.basename(paths[i])} ({dur[i]:.1f} s)" for i in film["less"])
+            return dict(res, cmd=[mm_bin, "--gui-mode", "-o", out_mkv, "--chapters", mpls_path] + film["args"], check=film["check"],
+                        notes=[("w_pm_sound_from_film", (names, f"{film['off']:.1f}"))])
     keep, tail = [], None
     for i, p in enumerate(paths):
         if fits[i]:

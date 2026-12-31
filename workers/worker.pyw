@@ -9057,6 +9057,16 @@ class HandBrakeWorkerApp:
             jd = self.active_jobs.get(job_id)
             return bool(jd and jd.get("user_paused"))
 
+    def _premux_clips_no(self, job_id: int, mpls_bytes: bytes, mpls_name: str) -> bool:
+        """Klipy titulu podle playlistu spojit nejdou (2.19.0-dev.1) → Pre-Mux se vůbec nespustí, nic se nevybaluje."""
+        if wc.premux_clips_kind(mpls_bytes) != "no":
+            return False
+        self.log(wc.T('w_pm_clips_no', job_id, mpls_name))
+        with self.jobs_lock:
+            if job_id in self.active_jobs:
+                self.active_jobs[job_id]["premux_why"] = {"why": "clips"}
+        return True
+
     def extract_iso_playlist_for_premux(self, job_id: int, iso_path: str, mpls_name: str, job_temp_dir: str, expected_bytes: int = 0, orig_display_name: str = ""):
         sz_b = TOOLS.job_paths(job_id, _tool_globals).get("7z")
         if not sz_b or not mpls_name:
@@ -9082,7 +9092,7 @@ class HandBrakeWorkerApp:
 
         ext_mpls_p = wc.resolve_bdmv_mpls_path(ext_d, m_clean, require_stream_dir=False)
 
-        clips = []
+        clips, md = [], b""
         if ext_mpls_p and os.path.isfile(ext_mpls_p):
             try:
                 with open(ext_mpls_p, "rb") as mf:
@@ -9098,7 +9108,7 @@ class HandBrakeWorkerApp:
         if not clips:
             clips = u_clips
 
-        if not clips:
+        if not clips or self._premux_clips_no(job_id, md or mb_iso, m_clean):
             shutil.rmtree(ext_d, ignore_errors=True)
             return "", 0, []
 
@@ -9262,6 +9272,8 @@ class HandBrakeWorkerApp:
                     try:
                         with open(t_in, "rb") as mf:
                             mb = mf.read()
+                        if self._premux_clips_no(job_id, mb, os.path.basename(t_in)):
+                            return ""
                         wc.save_premux_mpls_metadata(job_temp_dir, mb, mpls_name.strip().upper())
                         clips, _ = wc.parse_mpls_header_info(mb)
                         sd = os.path.join(os.path.dirname(os.path.dirname(t_in)), "STREAM")
@@ -9301,8 +9313,11 @@ class HandBrakeWorkerApp:
         p_out = os.path.join(job_temp_dir, "premux_source.mkv")
         self.update_job_ui(job_id, "premux2")
         self.log(wc.T('w_id_starting_mkvmerge_premux', job_id, d_title, os.path.basename(t_in), len(extracted_clips) or 1))
-        mm_err, why = [], ""
-        rc = self._run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, d_title, mm_err)
+        mm_err, why, rc = [], "", 2
+        # klip bez zvuku před filmem (2.19.0-dev.1): mkvmerge by playlist odmítl, klipy se rovnou spojí jinak
+        film = bool(extracted_clips and allow_raw_m2ts_fallback and wc.premux_file_kind(t_in) == "film")
+        if not film:
+            rc = self._run_mkvmerge_process_with_progress(job_id, [mm_b, "--gui-mode", "-o", p_out, t_in], p_out, ref_b, d_title, mm_err)
 
         if self.is_job_cancelled(job_id):
             shutil.rmtree(iso_clean_d, ignore_errors=True)
@@ -9319,17 +9334,22 @@ class HandBrakeWorkerApp:
                 self.log(f"ID {job_id}: Pre-Mux raw M2TS fallback skipped (low temp disk space: {free_gb_pre:.1f} GB)")
             else:
                 # 2.16.0-dev.18: skutečný důvod do logu; krátký klip s jiným formátem (1 s s PCM za dílem s DTS-HD MA) Pre-Mux nezastaví
-                self.log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
+                if not film:
+                    self.log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
                 jn = wc.premux_join_clips(mm_b, t_in, extracted_clips, p_out, job_temp_dir, jt.get("ffprobe"))
                 for k_n, a_n in jn["notes"]:
                     self.log(wc.T(k_n, job_id, *a_n))
-                why = jn["why"]
+                why = "clips" if film and not jn["cmd"] else jn["why"]
                 if jn["cmd"]:
-                    self.log(wc.T('w_id_mkvmerge_mpls_returned', job_id, d_title, rc, len(extracted_clips)))
+                    if not film:
+                        self.log(wc.T('w_id_mkvmerge_mpls_returned', job_id, d_title, rc, len(extracted_clips)))
                     mm_err = []
                     rc = self._run_mkvmerge_process_with_progress(job_id, jn["cmd"], p_out, ref_b, d_title, mm_err)
                     if rc not in (0, 1) and mm_err:
                         self.log(wc.T('w_pm_playlist_err', job_id, rc, wc.mkvmerge_error_text(mm_err)))
+                    elif rc in (0, 1) and not wc.premux_join_in_sync(jn, p_out, jt.get("ffprobe")):
+                        rc, why = 2, "clips"
+                        self.log(wc.T('w_pm_join_out_of_sync', job_id))
 
         shutil.rmtree(iso_clean_d, ignore_errors=True)
 
@@ -9356,7 +9376,8 @@ class HandBrakeWorkerApp:
         self.log(wc.T('w_id_mkvmerge_pre_mux', job_id, rc))
         with self.jobs_lock:
             if job_id in self.active_jobs:
-                self.active_jobs[job_id]["premux_why"] = {"why": "clips"} if why == "clips" else {"why": "mkvmerge", "rc": rc}
+                self.active_jobs[job_id]["premux_why"] = {"why": "clips"} if why == "clips" else {
+                    "why": "mkvmerge", "rc": rc, "keep": int(wc.mkvmerge_error_is_lasting(mm_err))}      # keep: příště to nezkoušet
         return ""
     def worker_loop(self):
         l_clean = time.time()
@@ -9936,6 +9957,7 @@ class HandBrakeWorkerApp:
             )
             s_rem, s_stat, lpcm_c = 0, "OK", 0
             job_devs = []                              # odchylky od Nastavení za běhu (2.16.0-dev.14, R5) → Manager
+            pm_fail = {}                                # proč se nepoužil hotový Pre-Mux (druhý pokus, 2.19.0-dev.1)
             hbo, pic = None, {"level": "skip"}               # výpis HandBrake a kontrola obrazu (2.16.0-dev.29)
 
             def _set_devs():
@@ -10071,7 +10093,7 @@ class HandBrakeWorkerApp:
                         pm_stat = "FALLBACK" if smart_premux else "OFF"
                     if smart_premux and not pm_done:
                         with self.jobs_lock:
-                            pm_why = dict((self.active_jobs.get(job_id) or {}).get("premux_why") or {})
+                            pm_why = dict((self.active_jobs.get(job_id) or {}).get("premux_why") or {}) or pm_fail
                         job_devs.append({"k": "premux_skip", "p": wc.premux_skip_params(
                             _pm_try, premux_blocked_partial, eff_try_premux, use_local_write, sp_plan, pm_why)})
                         _set_devs()
@@ -10250,6 +10272,14 @@ class HandBrakeWorkerApp:
                     eco_mode=(eff_pm in ("ECO", "HYBRID_ECO", "CUSTOM")), eco_threads=eco_t_cmd,
                     burn_in_mode=burn_in_mode, dts_hd_mode=dts_hd_mode, marker_dir=j_tmp
                 )
+                if pm_done and _pm_try == 0:
+                    # stopy složeného filmu proti úloze hned, ne až po hodinách převodu (2.19.0-dev.1)
+                    bad_tr = wc.premux_tracks_problem(cmd, orig_s, job_node, root_item=it, ffprobe_bin=jt.get("ffprobe"), lpcm_tracks=lpcm_tr,
+                                                      dts_hd_mode=dts_hd_mode, burn_in_respected=(burn_in_mode == "respect"))
+                    if bad_tr:
+                        self.log(wc.T('w_pm_tracks_differ', job_id, bad_tr))
+                        pm_fail = {"why": "tracks"}
+                        continue
                 # Dekódování na grafice (2.15.0-dev.13): když na tomto počítači dřív selhalo, dekóduje procesor, kodér grafiky zůstává
                 cmd, hwd = wc.plan_hw_decode(cmd, self.gpu_probe)
                 if hwd["skipped"]:

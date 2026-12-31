@@ -166,6 +166,17 @@ class EncodeSample(Base):
     threads = Column(Integer, default=0)
     legacy = Column(Boolean, default=False)         # doplněno z historie (méně přesné)
     pred_sec = Column(Float, default=-1.0)          # odhad v okamžiku přidělení (přesnost odhadů)
+    # 2.19.0-dev.1: co ještě o délce převodu rozhoduje (eta_model.py) a jak dlouho trvaly ostatní fáze
+    kind = Column(String, nullable=True)            # preset bez rozlišení („analog“, „digital“…)
+    res_in = Column(String, default="")
+    src_kbps = Column(Integer, default=0)           # datový tok obrazu zdroje
+    thr_share = Column(Float, default=0.0)          # s jakým podílem vláken worker převáděl (režim výkonu), 0 = neví se
+    series = Column(String, default="")             # díly jedné série mají stejný klíč
+    src_key = Column(String, default="")            # stejný zdroj = stejný klíč
+    stage_sec = Column(Float, nullable=True)        # kopie zdroje, Pre-Mux a uložení výsledku (NULL = neměřeno)
+    premux_sec = Column(Float, nullable=True)
+    save_sec = Column(Float, nullable=True)
+    out_bytes = Column(BigInteger, default=0)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 
@@ -205,6 +216,21 @@ class PrepDone(Base):
     job_id = Column(Integer, unique=True, index=True)
     out_name = Column(String, default="")          # název hotového souboru (bez složky)
     done_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
+class PremuxFail(Base):
+    """Titul disku, u kterého se Smart Pre-Mux nepovedl z důvodu, který se zopakuje (2.19.0-dev.1). Další úloha ze stejného zdroje
+    ho přeskočí, dokud ji nebere novější worker nebo není novější sada nástrojů; Načíst znovu v Přípravě záznam smaže."""
+    __tablename__ = "premux_fails"
+
+    id = Column(Integer, primary_key=True, index=True)
+    path_key = Column(String, index=True)          # cesta zdroje jako v prep_done
+    title_key = Column(String, default="")         # playlist („00800“), jinak číslo titulu („t3“)
+    why = Column(String, default="")               # clips, mkvmerge, tracks, failed (viz worker_core.premux_skip_params)
+    job_id = Column(Integer, index=True)
+    worker_version = Column(String, default="")
+    toolset = Column(String, default="")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class Preset(Base):

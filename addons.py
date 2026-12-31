@@ -430,14 +430,23 @@ def store_runtime(raw, lst) -> str:
     d = _store(raw)
     d["rt"] = runtime_devs(lst)
     d.pop("st", None)
-    return json.dumps(d, ensure_ascii=False) if (d.get("rt") or d.get("st")) else ""
+    return json.dumps(d, ensure_ascii=False) if (d.get("rt") or d.get("pm")) else ""
+
+
+def store_premux_known(raw, fail) -> str:
+    """Pre-Mux, který se u tohoto titulu už nepovedl a teď se přeskočí (prep.premux_fail_for); None = zkusí se, záznam pryč."""
+    d = _store(raw)
+    d.pop("pm", None)
+    if fail:
+        d["pm"] = {"why": "clips"} if fail["why"] == "clips" else {"why": "known", "w": f"#{fail['job_id']}"}
+    return json.dumps(d, ensure_ascii=False) if any(d.get(k) for k in ("rt", "st", "pm")) else ""
 
 
 def freeze_static(raw, meta) -> str:
     """Po dokončení se statické odchylky zmrazí (Dokončené ukazují stav při převodu, ne dnešní Nastavení)."""
     d = _store(raw)
     d["st"] = static_devs_from_meta(meta)
-    return json.dumps(d, ensure_ascii=False) if (d.get("rt") or d.get("st")) else ""
+    return json.dumps(d, ensure_ascii=False) if any(d.get(k) for k in ("rt", "st", "pm")) else ""
 
 
 def job_devs(meta, raw, no_premux: bool = False) -> list:
@@ -447,6 +456,8 @@ def job_devs(meta, raw, no_premux: bool = False) -> list:
     st = [x for x in st if isinstance(x, dict)]
     if no_premux and not any(x.get("k") == "premux_skip" for x in st):
         st = st + [{"k": "premux_skip", "o": "manual", "p": {"why": "user"}}]
+    elif isinstance(d.get("pm"), dict):
+        st = st + [{"k": "premux_skip", "p": d["pm"]}]
     seen = {(x.get("k"), (x.get("p") or {}).get("why", "")) for x in st}
     rt = [x for x in runtime_devs(d.get("rt")) if (x["k"], (x.get("p") or {}).get("why", "")) not in seen]
     return st + rt

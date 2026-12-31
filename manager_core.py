@@ -22,6 +22,7 @@ import threading
 import subprocess
 import tempfile
 from collections import deque, OrderedDict
+from functools import lru_cache
 from sqlalchemy import text, func, Column, Integer, BigInteger, Float, String, Boolean, DateTime
 from sqlalchemy.orm import defer
 from sqlalchemy.schema import CreateTable
@@ -52,9 +53,10 @@ import tool_procs  # noqa: E402  (ukončování nástrojů zabalených přes sta
 import docker_selfupdate as dsu  # noqa: E402  (sdílený GHCR / docker.sock modul ve workers/)
 import hb_encoders as hbe  # noqa: E402  (katalog video kodérů HandBrake – workers/hb_encoders.py, 2.14)
 import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
+import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.18.0"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.19.0-dev.1"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1108,6 +1110,16 @@ DB_MIGRATION_COLS = [
     ("jobs", "hbc_plan", "VARCHAR"),                             # 2.16.0-dev.18 – plán výsledku (N9)
     ("jobs", "hbc_out", "VARCHAR"),                              # 2.16.0-dev.18 – skutečné stopy hotového souboru
     ("jobs", "hb_min", "VARCHAR"),                               # 2.17.0-dev.1 – úloha potřebuje HandBrake 1.12
+    ("encode_samples", "kind", "VARCHAR"),                       # 2.19.0-dev.1 – přesnější odhady (eta_model.py), časy fází
+    ("encode_samples", "res_in", "VARCHAR DEFAULT ''"),
+    ("encode_samples", "src_kbps", "INTEGER DEFAULT 0"),
+    ("encode_samples", "thr_share", "FLOAT DEFAULT 0"),
+    ("encode_samples", "series", "VARCHAR DEFAULT ''"),
+    ("encode_samples", "src_key", "VARCHAR DEFAULT ''"),
+    ("encode_samples", "stage_sec", "FLOAT"),
+    ("encode_samples", "premux_sec", "FLOAT"),
+    ("encode_samples", "save_sec", "FLOAT"),
+    ("encode_samples", "out_bytes", "BIGINT DEFAULT 0"),
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -3960,6 +3972,31 @@ def sources_gone(w_name: str) -> bool:
     return not manager_inputs_ready()
 
 
+def worker_job_rule(w_name: str, pol, now: float = None):
+    """Kdo smí co (2.19.0-dev.1) – jedno pravidlo pro přidělování, počet úloh, které worker může dostat, opakování po chybě
+    i odhady. Vrátí funkci úloha → "" (smí), nebo proč ne: encoder (kodér grafiky), resolution (Rozlišení a 4K), premux (disk
+    se Smart Pre-Muxem), hb (HandBrake 1.12), dv (Dolby Vision), failed (neprošla tu kontrola výstupu). Jen to, co platí trvale –
+    volné sloty, pauza workeru, úložiště nebo úloha otevřená v editoru sem nepatří."""
+    now = time.time() if now is None else now
+    gpu = worker_gpu_slots_map(pol) if pol is not None else None
+    can_premux = is_worker_premux_capable(w_name, bool(pol.use_local_temp) if pol is not None else bool(AppState.default_use_local_temp))
+    no_dv = worker_no_dv(w_name)
+
+    def why(job) -> str:
+        if not worker_can_encode_job(w_name, job, gpu):
+            return "encoder"
+        if not worker_takes_job_resolution(pol, job):
+            return "resolution"
+        if not can_premux and job_needs_premux_worker(job):
+            return "premux"
+        if not worker_hb_ok_for(w_name, job):                   # HandBrake 1.12 (2.17.0-dev.1)
+            return "hb"
+        if no_dv and job_wants_dv(job):                         # 2.16.0-dev.28: bez Dolby Vision film nepřevádět
+            return "dv"
+        return "failed" if job_avoids_worker(job, w_name, now) == 2 else ""
+    return why
+
+
 def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list:
     """Online workery s příjmem úloh (kromě exclude), které by úlohu mohly převést (kodér grafiky, rozlišení, Pre-Mux,
     neprošlá kontrola výstupu u nich). Rozhoduje, jestli úlohu po chybě zkusit jinde.
@@ -3981,15 +4018,7 @@ def job_other_candidates(db_session, job, exclude=(), now: float = None) -> list
         if worker_storage_unavailable(w_name, now) or worker_cooldown_left(w_name) > 0 \
                 or worker_waits_for_tools(w_name):
             continue
-        if not worker_can_encode_job(w_name, job, worker_gpu_slots_map(pol)):
-            continue
-        if not worker_takes_job_resolution(pol, job):
-            continue
-        if job_needs_premux_worker(job) and not is_worker_premux_capable(w_name, bool(pol.use_local_temp)):
-            continue
-        if job_avoids_worker(job, w_name, now) == 2 or (worker_no_dv(w_name) and job_wants_dv(job)):
-            continue
-        if not worker_hb_ok_for(w_name, job):            # HandBrake 1.12 (2.17.0-dev.1)
+        if worker_job_rule(w_name, pol, now)(job):
             continue
         out.append(w_name)
     return out
@@ -5899,36 +5928,23 @@ def record_job_to_encoding_stats(db_session, job: models.Job):
 # ==============================================================================
 # ODHAD ČASU PŘEVODU (2.14) – učí se z dokončených úloh
 # ==============================================================================
-# Rychlost se počítá v „jednotkách náročnosti za sekundu“: náročnost úlohy = pixely výstupu (po ořezu) × předvolba
-# kodéru × RF × filtry × víc průchodů. Z dokončených úloh se pro každého workera a kodér zjistí, kolik jednotek
-# zvládne za sekundu; nejvíc váží podobné úlohy (stejná předvolba, filtry, rozlišení, RF, režim výkonu, novější).
-# Úlohy, které brzdila síť nebo disk (nízké vytížení HandBrake), mají malou váhu. Bez dat = výchozí odhady.
+# Rovnice odhadu je v eta_model.py (2.19.0-dev.1); tady se sbírá, co o úlohách víme: z hlášení workeru čas převodu, souběh,
+# počet vláken a časy ostatních fází (kopie zdroje, Pre-Mux, uložení), z úlohy preset, rozlišení a zdroj. Úlohy, které brzdila
+# síť nebo disk (nízké vytížení HandBrake), mají malou váhu. Bez dat = výchozí odhady podle kodéru a počtu vláken.
 ETA_SAMPLES_KEEP = 4000
-ETA_HALF_LIFE_S = 120 * 86400
-ETA_PX_1080 = 1920 * 1080
+ETA_PX_1080 = etm.PX_1080
 ETA_PRED_CACHE_MAX = 30000
 ETA_RES_DIMS = {"4K": (3840, 2160), "1080p": (1920, 1080), "720p": (1280, 720), "576p": (720, 576), "480p": (720, 480)}
-ETA_FILTER_COST = {"nlmeans": 1.8, "hqdn3d": 1.1, "deint": 1.1, "detel": 1.05, "sharp": 1.1, "deblock": 1.15,
-                   "chroma": 1.05, "rotate": 1.05}
-ETA_X265_SPEED = {"ultrafast": 7.0, "superfast": 6.0, "veryfast": 4.5, "faster": 3.0, "fast": 1.8, "medium": 1.0,
-                  "slow": 0.45, "slower": 0.17, "veryslow": 0.08, "placebo": 0.03}
-ETA_X264_SPEED = {"ultrafast": 9.0, "superfast": 7.0, "veryfast": 5.0, "faster": 3.0, "fast": 1.6, "medium": 1.0,
-                  "slow": 0.7, "slower": 0.35, "veryslow": 0.18, "placebo": 0.06}
-ETA_NVENC_SPEED = {"fastest": 1.6, "faster": 1.4, "fast": 1.2, "medium": 1.0, "slow": 0.8, "slower": 0.65, "slowest": 0.5,
-                   "p1": 1.6, "p2": 1.4, "p3": 1.2, "p4": 1.0, "p5": 0.8, "p6": 0.65, "p7": 0.5}
-ETA_HW_SPEED = {"speed": 1.3, "veryfast": 1.4, "faster": 1.25, "fast": 1.15, "balanced": 1.0, "medium": 1.0,
-                "slow": 0.85, "quality": 0.75, "slower": 0.75, "veryslow": 0.65}
 ETA_IO_UTIL_CPU = 30.0     # HandBrake vytížil procesor méně → převod brzdilo něco jiného
 ETA_IO_UTIL_GPU = 25.0     # video kodér grafiky vytížený méně
 
 eta_lock = threading.Lock()
 eta_samples = deque(maxlen=ETA_SAMPLES_KEEP)
-eta_model_ver = 0
-_eta_index = {"ver": -1, "wf": {}, "f": {}, "w": {}}
+eta_model_ver = 0                    # roste s každou hotovou úlohou
+_eta_fit = [None]                    # (verze dat, EtaModel) – naučená rovnice, čte se bez zámku
+_eta_fit_lock = threading.Lock()
+_eta_learning = [False]              # učí se vlákno na pozadí → zatím platí předchozí rovnice
 _eta_pred_cache = OrderedDict()
-_eta_speed_cache = OrderedDict()    # rychlost pro (worker, kodér, předvolba, RF, filtry, …) – sdílí ji úlohy se stejným nastavením
-_eta_ratio_cache = {}
-_eta_ratio_lock = threading.Lock()   # S8 (2.16.0-dev.16, AUD-1.6)
 job_perf = OrderedDict()            # job_id -> průběžné měření převodu (čas, souběh, vytížení)
 encoding_now = {}                   # worker -> {job_id: (čas posledního hlášení, řada)}
 job_hb_tasks = OrderedDict()        # job_id -> {"n", "of", "kind"} – krok HandBrake běžící úlohy (2.15.0-dev.17), jen v paměti
@@ -6048,65 +6064,7 @@ def job_eta_features(job) -> dict:
     return d
 
 
-def _eta_enc_family(enc: str) -> str:
-    return re.sub(r"_(10|12)bit$", "", str(enc or "").lower())
-
-
-def _eta_preset_speed(enc: str, preset: str) -> float:
-    e, p = str(enc or "").lower(), str(preset or "").lower().strip()
-    if not p:
-        return 1.0
-    if "x265" in e:
-        return ETA_X265_SPEED.get(p, 1.0)
-    if "x264" in e:
-        return ETA_X264_SPEED.get(p, 1.0)
-    if "svt" in e:
-        try:
-            return 1.55 ** (int(float(p)) - 6)
-        except ValueError:
-            return 1.0
-    if "nvenc" in e:
-        return ETA_NVENC_SPEED.get(p, 1.0)
-    if hbe.needs_hw_encoder(e):
-        return ETA_HW_SPEED.get(p, 1.0)
-    return 1.0
-
-
-def _eta_cost(enc: str, preset: str, rf, feat: dict) -> float:
-    """Náročnost jedné sekundy videa (relativní jednotky)."""
-    e = str(enc or "").lower()
-    gpu = hbe.needs_hw_encoder(e)
-    c = max(50000.0, _eta_num(feat.get("px"), ETA_PX_1080)) ** 0.92
-    c /= max(0.01, _eta_preset_speed(e, preset))
-    r = _eta_num(rf, -1.0)
-    if not gpu and 0 < r < 60 and any(k in e for k in ("x265", "x264", "svt")):
-        c *= min(1.2, max(0.85, 1.0 + 0.015 * (22.0 - r)))
-    for t in [x for x in str(feat.get("flt") or "").split(",") if x]:
-        fc = ETA_FILTER_COST.get(t, 1.0)
-        c *= (1.0 + (fc - 1.0) * 4.0) if gpu else fc
-    if feat.get("mp") and not gpu:
-        c *= 1.7
-    return c
-
-
-def _eta_conc_factor(conc, gpu: bool) -> float:
-    """Rychlost jedné úlohy, když jich ve stejné řadě běží víc najednou (podíl proti samotné úloze)."""
-    n = max(1.0, _eta_num(conc, 1.0))
-    return n ** (-0.85 if gpu else -0.7)
-
-
-def _eta_base_rt(enc: str) -> float:
-    """Výchozí rychlost (násobek reálného času) pro 1080p, střední předvolbu, jednu úlohu a 16 vláken."""
-    e = str(enc or "").lower()
-    if hbe.needs_hw_encoder(e):
-        return 6.7
-    if "x265" in e:
-        return 1.6
-    if "x264" in e:
-        return 4.0
-    if "svt" in e:
-        return 3.7      # předvolba 3 = 1,0–1,7× rychlost x265 slow (měření na filmech autora, 12/2026; dřív 1.2 = trojnásobný odhad)
-    return 6.0
+_eta_enc_family = etm.encoder_family
 
 
 def _eta_worker_threads(w_name: str) -> int:
@@ -6118,29 +6076,66 @@ def _eta_worker_threads(w_name: str) -> int:
         return 0
 
 
+@lru_cache(maxsize=256)
+def _threads_share_of(power_mode_active: str) -> float:
+    m = re.search(r"(\d+)/(\d+)t", power_mode_active)
+    return max(0.02, min(1.0, int(m.group(1)) / int(m.group(2)))) if m and int(m.group(2)) > 0 else 0.0
+
+
+def _eta_threads_share(w_name: str) -> float:
+    """Kolik ze svých vláken worker převodu právě dává (0–1) – hlásí to v režimu výkonu („AUTO (ECO (22/24t))“). 0 = neví se."""
+    return _threads_share_of(str((worker_telemetry.get(w_name) or {}).get("power_mode_active") or ""))
+
+
+@lru_cache(maxsize=10000)
+def eta_series_key(name: str) -> str:
+    """Díly jedné série mají stejný klíč („frasier|3“) – podle hotových dílů se zpřesní odhad dalších. Film = ""."""
+    import media_names as mn
+    stem = os.path.basename(str(name or "").replace("\\", "/"))
+    ep = mn.episode_of(stem)
+    if not ep:
+        return ""
+    head = re.split(r"s\d{1,2}[ ._-]*e\d|(?<!\d)\d{1,2}x\d{2}|season|s[eé]rie", stem.lower(), maxsplit=1)[0]
+    head = " ".join(re.findall(r"[^\W_]+", head))
+    return f"{head}|{ep[0]}" if head else ""
+
+
+@lru_cache(maxsize=10000)
+def _eta_src_key(path: str) -> str:
+    p = str(path or "").replace("\\", "/").strip().rstrip("/").lower()
+    return hashlib.md5(p.encode("utf-8", "replace")).hexdigest()[:12] if p else ""
+
+
 def _eta_sample_from_row(r) -> dict:
+    gpu = hbe.needs_hw_encoder(r.encoder)
+    dur, src_b = float(r.dur_sec or 0.0), float(r.src_bytes or 0)
     return {
         "id": r.id, "job": r.job_id, "w": r.worker_name or "", "enc": str(r.encoder or "").lower(),
         "fam": _eta_enc_family(r.encoder), "pre": str(r.preset or "").lower(), "rf": r.rf,
         "px": int(r.px or ETA_PX_1080), "flt": r.filters or "", "mp": 1 if r.multipass else 0,
-        "dur": float(r.dur_sec or 0.0), "enc_s": float(r.enc_sec or 0.0), "wall": float(r.wall_sec or 0.0),
-        "src_gb": float(r.src_bytes or 0) / (1024 ** 3), "part": bool(r.partial), "conc": r.conc,
-        "io": bool(r.io_bound), "pm": str(r.power_mode or ""), "thr": int(r.threads or 0), "leg": bool(r.legacy),
+        "dur": dur, "enc_s": float(r.enc_sec or 0.0), "wall": float(r.wall_sec or 0.0),
+        "src_gb": src_b / (1024 ** 3), "part": bool(r.partial), "conc": r.conc,
+        "io": bool(r.io_bound), "pm": str(r.power_mode or ""), "threads": int(r.threads or 0), "leg": bool(r.legacy),
         "ts": (r.created_at.replace(tzinfo=datetime.timezone.utc).timestamp() if r.created_at else time.time()),
         "pred": float(r.pred_sec if r.pred_sec is not None else -1.0),
-        "gpu": hbe.needs_hw_encoder(r.encoder),
+        "gpu": gpu, "lane": (hbe.encoder_device(r.encoder) or "gpu") if gpu else "cpu",
+        "kind": r.kind or "", "res_in": r.res_in or "", "vk": _eta_src_kbps(r.src_kbps, src_b, dur, bool(r.partial)),
+        "thr": float(r.thr_share or 0.0), "series": r.series or "", "src": r.src_key or "",
+        "stage": r.stage_sec, "premux": r.premux_sec, "save": r.save_sec, "out_gb": float(r.out_bytes or 0) / (1024 ** 3),
     }
 
 
-def _eta_finish_sample(s: dict) -> dict:
-    s["T"] = _eta_sample_T(s)
-    return s
+def _eta_src_kbps(v_kbps, src_bytes, dur, partial) -> int:
+    """Datový tok obrazu zdroje: změřený, jinak z velikosti a délky (obraz bývá 87 % celku). 0 = neví se."""
+    if _eta_num(v_kbps) > 0:
+        return int(v_kbps)
+    return int(float(src_bytes) * 8 / 1000 / dur * 0.87) if (src_bytes or 0) > 1e8 and dur > 0 and not partial else 0
 
 
 def _eta_add_sample(s: dict):
     global eta_model_ver
     with eta_lock:
-        eta_samples.append(_eta_finish_sample(s))
+        eta_samples.append(s)
         eta_model_ver += 1
 
 
@@ -6152,191 +6147,116 @@ def eta_load_samples(db):
         eta_samples.clear()
         for r in reversed(rows):
             if (r.dur_sec or 0) > 0 and (r.enc_sec or 0) > 0:
-                eta_samples.append(_eta_finish_sample(_eta_sample_from_row(r)))
+                eta_samples.append(_eta_sample_from_row(r))
         eta_model_ver += 1
 
 
-def _eta_rebuild_index():
-    with eta_lock:
-        if _eta_index["ver"] == eta_model_ver:
-            return _eta_index
-        wf, f, w = {}, {}, {}
-        for s in eta_samples:
-            wf.setdefault((s["w"], s["fam"]), []).append(s)
-            f.setdefault(s["fam"], []).append(s)
-            w.setdefault(s["w"], []).append(s)
-        _eta_index.update({"ver": eta_model_ver, "wf": wf, "f": f, "w": w})
-        return _eta_index
+def _eta_learn_now():
+    """Naučí rovnici z dosavadních úloh (tisíce úloh ~0,1 s, na NASu asi sekunda)."""
+    with _eta_fit_lock:
+        with eta_lock:
+            ver, rows = eta_model_ver, list(eta_samples)
+        if _eta_fit[0] is not None and _eta_fit[0][0] == ver:
+            return _eta_fit[0][1]
+        names = {s["w"] for s in rows} | set(worker_telemetry)
+        thr = {w: _eta_worker_threads(w) or max((s.get("threads") or 0 for s in rows if s["w"] == w), default=0) for w in names}
+        fit = etm.learn(rows, time.time(), {w: n for w, n in thr.items() if n > 0})
+        _eta_fit[0] = (ver, fit)
+        return fit
 
 
-def _eta_sample_T(s: dict) -> float:
-    """Kolik jednotek náročnosti zvládl worker za sekundu (při souběhu, v jakém úloha opravdu běžela)."""
-    c = _eta_cost(s["enc"], s["pre"], s["rf"], {"px": s["px"], "flt": s["flt"], "mp": s["mp"]})
-    return s["dur"] * c / max(1.0, s["enc_s"])
+def _eta_learn_bg():
+    """Po dokončené úloze na pozadí: dokončení úlohy ani web na učení nečekají."""
+    if _eta_learning[0]:
+        return
+    _eta_learning[0] = True
+
+    def _run():
+        try:
+            time.sleep(1.0)
+            _eta_learn_now()
+        except Exception as e:
+            logger.error(f"Error learning time estimates: {e}")
+        finally:
+            _eta_learning[0] = False
+    threading.Thread(target=_run, daemon=True, name="eta-learn").start()
 
 
-def _eta_weighted_median(pairs):
-    pairs = sorted(p for p in pairs if p[1] > 0)
-    if not pairs:
-        return None
-    tot = sum(w for _, w in pairs)
-    acc = 0.0
-    for v, w in pairs:
-        acc += w
-        if acc >= tot / 2.0:
-            return v
-    return pairs[-1][0]
+def eta_model_now():
+    f = _eta_fit[0]
+    if f is not None and (f[0] == eta_model_ver or _eta_learning[0]):
+        return f[1]
+    return _eta_learn_now()
 
 
-def _eta_similarity(s: dict, enc: str, pre: str, rf, feat: dict, pm: str, now: float) -> float:
-    wt = 0.5 ** (max(0.0, now - s["ts"]) / ETA_HALF_LIFE_S)
-    if s["enc"] != enc:
-        wt *= 0.6
-    if s["pre"] != pre:
-        wt *= 0.35
-    if (s["flt"] or "") != (feat.get("flt") or ""):
-        wt *= 0.35
-    if bool(s["mp"]) != bool(feat.get("mp")):
-        wt *= 0.5
-    px_t = max(1.0, _eta_num(feat.get("px"), ETA_PX_1080))
-    wt *= math.exp(-abs(math.log(px_t / max(1.0, s["px"]))) * 0.8)
-    r1, r2 = _eta_num(rf, -1.0), _eta_num(s["rf"], -1.0)
-    if r1 > 0 and r2 > 0:
-        wt *= math.exp(-abs(r1 - r2) / 6.0)
-    if pm and s["pm"] and s["pm"] != pm:
-        wt *= 0.6
-    if s["io"]:
-        wt *= 0.1
-    if s["leg"]:
-        wt *= 0.5
-    return wt
-
-
-def eta_predict_speed(w_name: str, enc: str, preset: str, rf, feat: dict, power_mode: str = "", conc: float = 1.0):
-    """Rychlost jedné úlohy (jednotky náročnosti za sekundu) na daném workeru. Vrací (rychlost, počet podobných,
-    základ): 2 = podobné úlohy tohoto workeru, 1 = úlohy jiných workerů nebo méně podobné, 0 = výchozí odhad."""
+def eta_predict_encode(w_name: str, enc: str, preset: str, rf, feat: dict, dur: float, conc: float = 1.0, **more):
+    """Odhad čistého času převodu (s). Vrací (sekundy, počet podobných úloh, základ): 2 = podobné úlohy tohoto workeru,
+    1 = úlohy jiných workerů nebo méně podobné, 0 = výchozí odhad. more = kind, res_in, vk, series, src (viz eta_model)."""
     enc = str(enc or "").lower() or "x265_10bit"
-    pre = str(preset or "").lower()
-    pm = str(power_mode or "").upper()
     gpu = hbe.needs_hw_encoder(enc)
-    fam = _eta_enc_family(enc)
-    g_t = _eta_conc_factor(conc, gpu)
-    idx = _eta_rebuild_index()
-    px_k = int(round(math.log(max(1.0, _eta_num(feat.get("px"), ETA_PX_1080))) * 25))
-    ck = (idx["ver"], w_name, enc, pre, _eta_num(rf, -1.0), str(feat.get("flt") or ""), int(bool(feat.get("mp"))), px_k, pm,
-          round(float(conc or 1.0), 2), _eta_worker_threads(w_name))
-    hit = _eta_speed_cache.get(ck)
+    s = {"enc": enc, "fam": _eta_enc_family(enc), "pre": str(preset or "").lower(), "rf": rf, "px": feat.get("px"), "flt": feat.get("flt") or "",
+         "mp": feat.get("mp"), "dur": dur, "gpu": gpu, "lane": (hbe.encoder_device(enc) or "gpu") if gpu else "cpu", **more}
+    m = eta_model_now()
+    if w_name not in m.threads and _eta_worker_threads(w_name) > 0:
+        m.threads[w_name] = _eta_worker_threads(w_name)         # worker, který se připojil až po posledním učení
+    return m.predict(s, w_name, conc, _eta_threads_share(w_name))
+
+
+ETA_PHASE_GB_S = {"stage": 9.0, "premux": 12.0, "save": 9.0}     # výchozí s na GB, než worker nějakou úlohu dokončí (~110 MB/s)
+
+
+def _eta_worker_phases(w_name: str) -> dict:
+    """Čas mimo převod podle posledních úloh workeru: stage / premux / save = s na GB, rest = zbytek v s (kontroly, statistiky),
+    gb = celý čas mimo převod na GB zdroje, part = v s u části filmu. Úlohy z 2.18 a starší fáze rozdělené nemají – podle nich
+    se jen přizpůsobí výchozí rychlost (pomalá Wi-Fi, rychlá síť)."""
+    ck = (eta_model_ver, "phases", w_name)
+    hit = _eta_pred_cache.get(ck)
     if hit is not None:
         return hit
-    now = time.time()
-    own = idx["wf"].get((w_name, fam), [])[-400:]
-    pairs, n_sim = [], 0
-    for sm in own:
-        wt = _eta_similarity(sm, enc, pre, rf, feat, pm, now)
-        if wt <= 0.001:
-            continue
-        g_s = _eta_conc_factor(sm["conc"], gpu) if sm["conc"] else g_t
-        pairs.append((math.log(max(1e-9, sm["T"] / g_s)), wt))
-        if wt >= 0.25:
-            n_sim += 1
-    t1 = _eta_weighted_median(pairs)
-    basis = 2 if (t1 is not None and n_sim > 0) else (1 if t1 is not None else 0)
+    with eta_lock:
+        mine = [x for x in eta_samples if x["w"] == w_name and x["wall"] > 0 and not x["leg"]][-60:]
 
-    if t1 is None:
-        # Jiné workery se stejným kodérem; rozdíl výkonu podle společných úloh, u procesoru i podle počtu vláken
-        others = [sm for sm in idx["f"].get(fam, []) if sm["w"] != w_name][-400:]
-        if others:
-            ratio = _eta_worker_ratio(idx, w_name)
-            thr_w = _eta_worker_threads(w_name)
-            for sm in others:
-                wt = _eta_similarity(sm, enc, pre, rf, feat, pm, now) * 0.5
-                if wt <= 0.001:
-                    continue
-                g_s = _eta_conc_factor(sm["conc"], gpu) if sm["conc"] else g_t
-                r = ratio.get(sm["w"])
-                if r is None:
-                    r = ((thr_w / sm["thr"]) ** 0.8) if (not gpu and thr_w > 0 and sm["thr"] > 0) else 1.0
-                pairs.append((math.log(max(1e-9, sm["T"] / g_s * r)), wt))
-            t1 = _eta_weighted_median(pairs)
-            basis = 1 if t1 is not None else 0
-
-    if t1 is None:
-        base = _eta_base_rt(enc) * (ETA_PX_1080 ** 0.92)
-        thr_w = _eta_worker_threads(w_name)
-        if not gpu and thr_w > 0:
-            base *= (thr_w / 16.0) ** 0.8
-        if not gpu and pm in ("ECO", "HYBRID_ECO"):
-            base *= 0.6
-        t1 = math.log(base)
-        basis = 0
-
-    res = (math.exp(t1) * g_t, n_sim, basis)
-    _lru_set(_eta_speed_cache, ck, res, 4000)
-    return res
-
-
-def eta_predict_encode(w_name: str, enc: str, preset: str, rf, feat: dict, dur: float, power_mode: str = "",
-                       conc: float = 1.0):
-    """Odhad čistého času převodu (s). Vrací (sekundy, počet podobných úloh, základ – viz eta_predict_speed)."""
-    t_job, n_sim, basis = eta_predict_speed(w_name, enc, preset, rf, feat, power_mode, conc)
-    c_t = _eta_cost(str(enc or "").lower() or "x265_10bit", str(preset or "").lower(), rf, feat)
-    return max(1.0, float(dur or 0.0)) * c_t / max(1e-6, t_job), n_sim, basis
-
-
-def _eta_worker_ratio(idx: dict, w_name: str) -> dict:
-    """Jak rychlý je worker proti ostatním (medián přes kodéry, které oba používali). S8 (2.16.0-dev.16, AUD-1.6):
-    výsledek se do mezipaměti uloží až hotový a pod zámkem – dřív jiné vlákno dostalo rozpracovaný (prázdný) slovník."""
-    ck = (idx["ver"], w_name)
-    with _eta_ratio_lock:
-        hit = _eta_ratio_cache.get(ck)
-    if hit is not None:
-        return hit
-    out = _eta_worker_ratio_calc(idx, w_name)
-    with _eta_ratio_lock:
-        if len(_eta_ratio_cache) > 200:
-            _eta_ratio_cache.clear()
-        _eta_ratio_cache[ck] = out
+    def med(v, default=0.0):
+        v = sorted(v[-20:])
+        return v[len(v) // 2] if v else default
+    side = lambda x: max(0.0, x["wall"] - x["enc_s"])  # noqa: E731
+    out, old = {}, [side(x) / (ETA_PHASE_GB_S["stage"] * (x["src_gb"] + _eta_num(x.get("out_gb")))) for x in mine if x.get("save") is None and not x["part"] and x["src_gb"] > 1]
+    speed = max(0.3, min(5.0, med(old))) if len(old) > 1 else 1.0
+    for ph, dflt in ETA_PHASE_GB_S.items():
+        gb = "out_gb" if ph == "save" else "src_gb"
+        out[ph] = med([x[ph] / x[gb] for x in mine if _eta_num(x.get(ph)) > 0 and _eta_num(x.get(gb)) > 0.2], dflt * speed)
+    out["rest"] = min(900.0, med([max(0.0, side(x) - sum(_eta_num(x.get(p)) for p in ETA_PHASE_GB_S)) for x in mine if x.get("save") is not None and not x["part"]]))
+    whole, part = [side(x) / max(0.5, x["src_gb"]) for x in mine if not x["part"]], [side(x) for x in mine if x["part"]]
+    out["gb"], out["part"] = (med(whole) if len(whole) > 1 else 0.0), (med(part) if len(part) > 1 else 0.0)
+    _lru_set(_eta_pred_cache, ck, out, ETA_PRED_CACHE_MAX)
     return out
 
 
-def _eta_worker_ratio_calc(idx: dict, w_name: str) -> dict:
-    out = {}
-    mine = {}
-    for s in idx["w"].get(w_name, []):
-        if not s["io"]:
-            mine.setdefault(s["fam"], []).append(s["T"])
-    if not mine:
-        return out
-    for o_name, o_list in list(idx["w"].items()):
-        if o_name == w_name:
-            continue
-        theirs = {}
-        for s in o_list:
-            if not s["io"]:
-                theirs.setdefault(s["fam"], []).append(s["T"])
-        rs = []
-        for fam, mv in mine.items():
-            if fam in theirs:
-                rs.append(sorted(mv)[len(mv) // 2] / max(1e-9, sorted(theirs[fam])[len(theirs[fam]) // 2]))
-        if rs:
-            out[o_name] = sorted(rs)[len(rs) // 2]
-    return out
+def job_source_phases(job, pol) -> tuple:
+    """Co worker se zdrojem úlohy udělá, než začne převádět: (zkopíruje ho, složí ho Pre-Muxem) – stejná pravidla jako worker."""
+    disc = is_job_disc_or_iso(job)
+    local = bool(pol.use_local_temp) if pol is not None else True
+    if disc and local and AppState.smart_premux and not getattr(job, "no_premux", False):
+        return False, True
+    if float(getattr(job, "range_duration_sec", 0) or 0) > 0:
+        return False, False                                    # část filmu se nekopíruje, HandBrake čte jen svůj úsek
+    if pol is not None and worker_reads_via_manager(pol.worker_name):
+        return True, False                                     # zdroj posílá Manager (worker sdílenou složku nevidí)
+    mode = str(getattr(pol, "staging_mode", "") or AppState.default_staging_mode)
+    src = str(getattr(job, "source_path", "") or "").lower()
+    return mode == "Všechny formáty" or (mode == "Jen ISO" and src.endswith(".iso")) or (mode == "ISO a BDMV" and (disc or src.endswith(".m2ts"))), False
 
 
-def eta_predict_overhead(w_name: str, src_bytes: int, partial: bool) -> float:
-    """Čas mimo převod (kopírování zdroje, Pre-Mux, kopírování výsledku) podle posledních úloh workeru."""
-    idx = _eta_rebuild_index()
-    lst = [s for s in idx["w"].get(w_name, [])[-60:] if s["wall"] > 0 and not s["leg"] and s["part"] == bool(partial)][-20:]
-    if len(lst) < 2:
-        return 0.0
+def eta_predict_overhead(w_name: str, src_bytes: int, partial: bool, stage: bool = None, premux: bool = False, out_bytes: float = 0.0) -> float:
+    """Čas mimo převod: kopie zdroje, Pre-Mux a uložení výsledku podle toho, co worker u téhle úlohy opravdu udělá.
+    stage None = neví se (celý čas mimo převod na GB zdroje jako do 2.18)."""
+    ph, gb = _eta_worker_phases(w_name), float(src_bytes or 0) / (1024 ** 3)
     if partial:
-        vals = sorted(max(0.0, s["wall"] - s["enc_s"]) for s in lst)
-        return vals[len(vals) // 2]
-    gb = float(src_bytes or 0) / (1024 ** 3)
-    if gb <= 0:
-        return 0.0
-    rates = sorted(max(0.0, s["wall"] - s["enc_s"]) / max(0.5, s["src_gb"]) for s in lst)
-    return min(3 * 3600.0, rates[len(rates) // 2] * gb)
+        return ph["part"]
+    if stage is None:
+        return min(3 * 3600.0, ph["gb"] * gb)
+    sec = (ph["stage"] * gb if stage else 0.0) + (ph["premux"] * gb if premux else 0.0)
+    return min(6 * 3600.0, sec + ph["save"] * float(out_bytes or 0) / (1024 ** 3) + ph["rest"])
 
 
 def _eta_job_lane_conc(pol, job) -> float:
@@ -6350,23 +6270,51 @@ def _eta_job_lane_conc(pol, job) -> float:
     return float(max(1, min(4, ms // max(1, get_job_weight(job)))))
 
 
-def eta_job_prediction(job, w_name: str, pol) -> tuple:
+def eta_job_facts(job) -> dict:
+    """Co o úloze ví databáze a rozhoduje to o délce převodu (eta_model): preset, zdroj, jeho datový tok, série."""
+    dur = job_effective_duration_sec(job)
+    part = float(getattr(job, "range_duration_sec", 0) or 0) > 0
+    return {"kind": etm.preset_kind(str(getattr(job, "preset_name", "") or "")), "res_in": str(getattr(job, "res_in", "") or ""),
+            "vk": _eta_src_kbps(getattr(job, "v_bitrate_in_kbps", 0), getattr(job, "src_size_bytes", 0), dur, part),
+            "series": eta_series_key(str(getattr(job, "original_filename", "") or "")), "src": _eta_src_key(str(getattr(job, "source_path", "") or ""))}
+
+
+def eta_out_bytes(job, src_bytes: int) -> int:
+    """Odhad velikosti výsledku (kvůli času uložení): podle hotových úloh se stejným rozlišením výstupu, jinak čtvrtina zdroje."""
+    if int(getattr(job, "out_size_bytes", 0) or 0) > 0:
+        return int(job.out_size_bytes)
+    big, dur = get_job_weight(job) >= 4, job_effective_duration_sec(job)
+    ck = (eta_model_ver, "out", big)
+    r = _eta_pred_cache.get(ck)
+    if r is None:
+        with eta_lock:
+            v = sorted(s["out_gb"] / s["dur"] for s in eta_samples if _eta_num(s.get("out_gb")) > 0 and s["dur"] > 0 and (s["px"] > 3.2e6) == big)
+        r = v[len(v) // 2] if v else 0.0
+        _lru_set(_eta_pred_cache, ck, r, ETA_PRED_CACHE_MAX)
+    return int(r * dur * 1024 ** 3) if r > 0 else int(src_bytes * 0.25)
+
+
+def eta_job_prediction(job, w_name: str, pol, facts: dict = None) -> tuple:
     """(sekundy převodu, sekundy mimo převod, počet podobných, základ) s mezipamětí – volá se z /api/v2/state."""
     dur = job_effective_duration_sec(job)
     if dur <= 0:
         return None
-    pm = str(getattr(pol, "power_mode", "") or "") if pol is not None else ""
     conc = _eta_job_lane_conc(pol, job)
     enc = job_video_encoder_id(job)
-    key = (job.id, w_name, eta_model_ver, enc, job.video_preset, job.video_rf, getattr(job, "eta_feat", None), dur, pm, conc,
-           int(job.src_size_bytes or 0))
+    stage, premux = job_source_phases(job, pol)
+    src_b = int(job.src_size_bytes or 0)
+    more = facts or eta_job_facts(job)
+    eta_model_now()
+    key = (job.id, w_name, _eta_fit[0][0], enc, job.video_preset, job.video_rf, getattr(job, "eta_feat", None), dur, conc,
+           src_b, stage, premux, more["vk"], more["kind"], _eta_threads_share(w_name))
     hit = _eta_pred_cache.get(key)
     if hit is not None:
         return hit
     feat = job_eta_features(job)
-    sec, n_sim, basis = eta_predict_encode(w_name, enc, job.video_preset, job.video_rf, feat, dur, pm, conc)
+    sec, n_sim, basis = eta_predict_encode(w_name, enc, job.video_preset, job.video_rf, feat, dur, conc, **more)
     part = float(getattr(job, "range_duration_sec", 0) or 0) > 0
-    ovh = eta_predict_overhead(w_name, int(job.src_size_bytes or 0), part)
+    save = eta_out_bytes(job, src_b) if (pol is None or pol.use_local_temp) else 0
+    ovh = eta_predict_overhead(w_name, src_b, part, stage, premux, save)
     res = (int(round(sec)), int(round(ovh)), n_sim, basis)
     _lru_set(_eta_pred_cache, key, res, ETA_PRED_CACHE_MAX)
     return res
@@ -6374,17 +6322,18 @@ def eta_job_prediction(job, w_name: str, pol) -> tuple:
 
 def annotate_queue_eta(sorted_q, q_ser, pol_map: dict, online: set):
     """Ke každé čekající (a kopírující / Pre-Mux) úloze přidá odhad pro každého online workera, který ji smí převést."""
+    rule = {w: worker_job_rule(w, pol_map.get(w)) for w in online}
     for j, d in zip(sorted_q, q_ser):
         if d.get("is_system_job") or j.status not in ("WAITING", "STAGING", "PREMUX"):
             continue
         names = [j.worker_name] if (j.status != "WAITING" and j.worker_name) else sorted(online)
-        out = {}
+        out, facts = {}, eta_job_facts(j)
         for w in names:
             pol = pol_map.get(w)
-            if j.status == "WAITING" and not worker_can_encode_job(w, j, worker_gpu_slots_map(pol) if pol is not None else None):
+            if j.status == "WAITING" and rule[w](j):
                 continue
             try:
-                p = eta_job_prediction(j, w, pol)
+                p = eta_job_prediction(j, w, pol, facts)
             except Exception:
                 p = None
             if p:
@@ -6419,13 +6368,15 @@ def eta_note_progress(job, w_name: str, paused: bool, fps_cur: float, fps_avg: f
         acc = job_perf.get(jid)
         if acc is None or acc.get("w") != w_name:
             acc = {"w": w_name, "enc_s": 0.0, "last": None, "phase": "", "conc_sum": 0.0, "conc_n": 0,
-                   "util_sum": 0.0, "util_n": 0, "cpu_sum": 0.0, "cpu_n": 0, "fps": 0.0, "lane": lane}
+                   "util_sum": 0.0, "util_n": 0, "cpu_sum": 0.0, "cpu_n": 0, "fps": 0.0, "lane": lane, "ph": {}, "thr_sum": 0.0, "thr_n": 0}
             _lru_set(job_perf, jid, acc, 600)
         last = acc.get("last")
         if last is not None and acc.get("phase") == "enc" and not acc.get("paused"):
             gap = now - last
             if 0 < gap <= 90:
                 acc["enc_s"] += gap
+        elif last is not None and acc.get("phase") in ("STAGING", "PREMUX", "COPYING") and 0 < now - last <= 90:
+            acc["ph"][acc["phase"]] = acc["ph"].get(acc["phase"], 0.0) + now - last      # časy ostatních fází (2.19.0-dev.1)
         acc["last"], acc["phase"], acc["paused"] = now, phase, bool(paused)
         wn = encoding_now.setdefault(w_name, {})
         if encoding and not paused:
@@ -6436,6 +6387,10 @@ def eta_note_progress(job, w_name: str, paused: bool, fps_cur: float, fps_avg: f
                 wn.pop(k, None)
             acc["conc_sum"] += sum(1 for v in wn.values() if v[1] == lane)
             acc["conc_n"] += 1
+            share = _eta_threads_share(w_name)
+            if share > 0:
+                acc["thr_sum"] += share
+                acc["thr_n"] += 1
         else:
             wn.pop(jid, None)
     if encoding and not paused:
@@ -6497,7 +6452,7 @@ def eta_record_completed_job(db, job, wall_sec: float = 0.0, power_mode: str = "
         if io and lane != "cpu" and acc.get("cpu_n", 0) >= 3 and (acc["cpu_sum"] / acc["cpu_n"]) >= ETA_IO_UTIL_CPU:
             io = False   # grafika čekala na procesor, ne na síť nebo disk
         conc = (acc["conc_sum"] / acc["conc_n"]) if (acc and acc.get("conc_n")) else None
-        feat = job_eta_features(job)
+        feat, more, ph = job_eta_features(job), eta_job_facts(job), (acc or {}).get("ph")
         row = models.EncodeSample(
             job_id=job.id, worker_name=job.worker_name or "", encoder=job_video_encoder_id(job),
             preset=str(job.video_preset or "").lower(), rf=job.video_rf, px=int(_eta_num(feat.get("px"), ETA_PX_1080)),
@@ -6506,11 +6461,16 @@ def eta_record_completed_job(db, job, wall_sec: float = 0.0, power_mode: str = "
             partial=float(getattr(job, "range_duration_sec", 0) or 0) > 0, conc=round(conc, 2) if conc else None,
             util=round(util, 1) if util is not None else None, io_bound=io, power_mode=str(power_mode or "").upper(),
             threads=_eta_worker_threads(job.worker_name or ""), legacy=False, pred_sec=round(pred, 1),
+            kind=more["kind"], res_in=more["res_in"], src_kbps=int(more["vk"]), series=more["series"], src_key=more["src"],
+            thr_share=round(acc["thr_sum"] / acc["thr_n"], 3) if (acc and acc.get("thr_n")) else 0.0,
+            stage_sec=round(ph.get("STAGING", 0.0), 1) if ph is not None else None, premux_sec=round(ph.get("PREMUX", 0.0), 1) if ph is not None else None,
+            save_sec=round(ph.get("COPYING", 0.0), 1) if ph is not None else None, out_bytes=int(job.out_size_bytes or 0),
             created_at=datetime.datetime.utcnow(),
         )
         db.add(row)
         db.flush()
-        _eta_add_sample(_eta_sample_from_row(row))   # T se dopočítá v _eta_add_sample
+        _eta_add_sample(_eta_sample_from_row(row))
+        _eta_learn_bg()
         if row.id and row.id % 200 == 0:
             cut = row.id - 2 * ETA_SAMPLES_KEEP
             if cut > 0:
@@ -6534,7 +6494,7 @@ def eta_backfill_from_history(db, completed_jobs):
             enc_s = dur * 24.0 / fps if fps > 0 else wall
             if enc_s < 20:
                 continue
-            feat = job_eta_features(j)
+            feat, more = job_eta_features(j), eta_job_facts(j)
             db.add(models.EncodeSample(
                 job_id=j.id, worker_name=j.worker_name, encoder=job_video_encoder_id(j),
                 preset=str(j.video_preset or "").lower(), rf=j.video_rf, px=int(_eta_num(feat.get("px"), ETA_PX_1080)),
@@ -6542,12 +6502,26 @@ def eta_backfill_from_history(db, completed_jobs):
                 enc_sec=round(enc_s, 1), wall_sec=round(wall, 1) if fps > 0 else 0.0, src_bytes=int(j.src_size_bytes or 0),
                 partial=float(getattr(j, "range_duration_sec", 0) or 0) > 0, conc=None, util=None, io_bound=False,
                 power_mode="", threads=0, legacy=True, pred_sec=-1.0,
+                kind=more["kind"], res_in=more["res_in"], src_kbps=int(more["vk"]), series=more["series"], src_key=more["src"],
+                out_bytes=int(j.out_size_bytes or 0),
                 created_at=j.completed_at or datetime.datetime.utcnow(),
             ))
             added += 1
         except Exception:
             continue
     return added
+
+
+def eta_backfill_facts(db, jobs_by_id: dict) -> int:
+    """Po aktualizaci na 2.19: ke starším měřením doplní preset, zdroj a jeho datový tok z úloh, které jsou ještě v historii."""
+    n = 0
+    for r in db.query(models.EncodeSample).filter(models.EncodeSample.kind.is_(None)).all():
+        j = jobs_by_id.get(r.job_id)
+        f = eta_job_facts(j) if j is not None else {}
+        r.kind, r.res_in, r.src_kbps = f.get("kind", ""), f.get("res_in", ""), int(f.get("vk") or 0)
+        r.series, r.src_key, r.out_bytes = f.get("series", ""), f.get("src", ""), int(getattr(j, "out_size_bytes", 0) or 0)
+        n += 1
+    return n
 
 
 def eta_accuracy_summary(limit: int = 50) -> dict:
@@ -6710,6 +6684,7 @@ def initialize_structured_metadata():
             if n_bf:
                 db.flush()
                 append_manager_log(T("mgr_eta_backfill_done", n_bf))
+        eta_backfill_facts(db, {j.id: j for j in all_jobs})
 
         if db.query(models.EncodingStats).count() == 0 and not getattr(AppState, "analytics_seeded", False):
             for cj in [j for j in all_jobs if j.status == "COMPLETED"]:

@@ -3,11 +3,13 @@
 # ==============================================================================
 
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from contextlib import contextmanager, asynccontextmanager
 from collections import OrderedDict
+import bisect
 import os
 import re
 import errno
@@ -1566,9 +1568,8 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             return 0
         if mc.worker_storage_unavailable(worker_name):
             return 0
-        can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
         ed_locked = je.locked_ids()
-        no_dv = mc.worker_no_dv(worker_name)
+        rule = mc.worker_job_rule(worker_name, pol)
         n = 0
         for j in (
             db.query(models.Job)
@@ -1576,19 +1577,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             .filter(models.Job.status == "WAITING")
             .all()
         ):
-            if getattr(j, "is_paused", False) or j.id in ed_locked:
-                continue
-            if no_dv and mc.job_wants_dv(j):
-                continue
-            if not mc.worker_hb_ok_for(worker_name, j):          # HandBrake 1.12 (2.17.0-dev.1)
-                continue
-            if not can_premux and mc.job_needs_premux_worker(j):
-                continue
-            if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots_map(pol)):   # kodér grafiky, který worker neověřil (2.14)
-                continue
-            if not mc.worker_takes_job_resolution(pol, j):        # „Rozlišení“ / 4K jen pro úlohy na procesoru (2.14)
-                continue
-            if mc.job_avoids_worker(j, worker_name) == 2:          # tady neprošla kontrola výstupu (2.14)
+            if getattr(j, "is_paused", False) or j.id in ed_locked or rule(j):
                 continue
             n += 1
         if n and mc.hold_jobs_without_inputs(worker_name):          # zdroj by posílal Manager, ale svou Inputs nevidí
@@ -3649,9 +3638,10 @@ def _get_next_job_locked(
             if not cpu_free and not gpu_free_devs:
                 return idle_resp
 
-            # Úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér ověřil testem (2.14).
-            # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
-            wait_list = [j for j in wait_all if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
+            # Úlohy, které tenhle worker smí dostat (mc.worker_job_rule: kodér grafiky, Rozlišení, Pre-Mux, HandBrake 1.12, Dolby
+            # Vision, neprošlá kontrola). Ostatní přeskočí – nezablokují mu úlohy pod nimi a kodér se nikdy nezamění.
+            rule = mc.worker_job_rule(worker_name, pol, now_t)
+            wait_list = [j for j in wait_all if not rule(j)]
             # Úlohu se složkou výstupu (film s bonusy z Nových úloh, 2.16.0-dev.5) dostane jen worker, který složku umí;
             # starší worker (čeká po neúspěšné aktualizaci) by výstup uložil do kořene Outputs. Ruční LPCM 1:1 u stopy
             # (copy:pcm) a „Převést bez Pre-Muxu“ umí worker od 2.16.0-dev.14.
@@ -3672,27 +3662,15 @@ def _get_next_job_locked(
                     wait_list = [j for j in wait_list
                                  if ad.worker_ok_for(pl_map.get(j.id), version, bool(getattr(j, "no_premux", False)))]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
-            if not can_premux:
-                wait_list = [j for j in wait_list if not mc.job_needs_premux_worker(j)]
-
             # Opakování po chybě (2.14): úloha, která tu selhala, jde přednostně na jiný worker – jen když ji nějaký
-            # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (na stejném PC by neprošla).
-            def _skip_failed_here(j) -> bool:
-                a = mc.job_avoids_worker(j, worker_name, now_t)
-                if a == 0:
-                    return False
-                return a == 2 or bool(mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t))
-            wait_list = [j for j in wait_list if not _skip_failed_here(j)]
-            if mc.worker_no_dv(worker_name):               # 2.16.0-dev.28: bez Dolby Vision film nepřevádět
-                wait_list = [j for j in wait_list if not mc.job_wants_dv(j)]
-            # 2.17.0-dev.1: úloha s filtrem nebo mixdownem z HandBrake 1.12 jen workeru, jehož HandBrake ho umí
-            wait_list = [j for j in wait_list if mc.worker_hb_ok_for(worker_name, j)]
+            # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (rule → failed).
+            wait_list = [j for j in wait_list if mc.job_avoids_worker(j, worker_name, now_t) == 0
+                         or not mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t)]
 
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
 
             # 1) Volné místo na grafice si vezme první úlohu pro tu grafiku kdekoli ve frontě (i pod úlohami pro CPU).
-            #    „Rozlišení“ a 4K pravidlo workeru platí jen pro procesor (2.14) – úloha pro grafiku zabere jeden slot grafiky.
             if gpu_free_devs:
                 chosen = next((j for j in wait_list if mc.job_gpu_device(j) in gpu_free_devs), None)
 
@@ -3709,14 +3687,7 @@ def _get_next_job_locked(
                             return idle_resp
 
                 if not chosen:
-                    for j_cand in cpu_list:
-                        jw = mc.get_job_weight(j_cand)
-                        if not mc.worker_takes_job_resolution(pol, j_cand):
-                            continue
-                        if used_slots + jw > max_slots:
-                            continue
-                        chosen = j_cand
-                        break
+                    chosen = next((j for j in cpu_list if used_slots + mc.get_job_weight(j) <= max_slots), None)
 
             if chosen and not need_write:
                 return _ASSIGN_NEEDS_WRITE               # 2.18.0-dev.2: výběr zopakovat v zápisové transakci
@@ -3762,6 +3733,16 @@ def _get_next_job_locked(
                 stg_m = getattr(pol, 'staging_mode', mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode
                 use_loc = bool(pol.use_local_temp)
                 eff_premux = bool(mc.AppState.smart_premux and can_premux and not getattr(chosen, "no_premux", False))
+                if mc.is_job_disc_or_iso(chosen):
+                    # Pre-Mux, který se u tohoto titulu už nepovedl, se nezkouší znovu (2.19.0-dev.1)
+                    pm_fail = prep.premux_fail_for(db, chosen, version, j_pl) if eff_premux else None
+                    devs = ad.store_premux_known(getattr(chosen, "hbc_devs", None), pm_fail)
+                    if devs != (getattr(chosen, "hbc_devs", None) or ""):
+                        chosen.hbc_devs = devs
+                        db.commit()
+                    if pm_fail:
+                        eff_premux = False
+                        mc.append_manager_log(mc.T("api_premux_known_fail", jid, chosen.original_filename, f"#{pm_fail['job_id']}"))
                 # doplňky HB Clusteru této úlohy: ruční volba → preset → Nastavení (2.16.0-dev.14, R14)
                 _addons = ad.values(j_pl)
 
@@ -4125,6 +4106,7 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 setattr(job, "premux_status", data.premux_status)
             if data.devs is not None:
                 job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
+                prep.premux_fail_note(db, job, data.devs, data.version)
 
             if job.status in ("PREMUX", "IN_PROGRESS", "STAGING") and data.step_message is not None:
                 # STAGING (2.15, D-1): „Sdílená kopie (ID …)“ – úloha čeká na kopii zdroje, kterou dělá jiná úloha
@@ -4428,6 +4410,7 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     job.dest_path = data.final_dest_path
                 if data.devs is not None:
                     job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
+                    prep.premux_fail_note(db, job, data.devs, data.version or job.worker_version, done=True)
                 job.hbc_out = ad.out_tracks(data.out_tracks)
             # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4) – S6 (2.16.0-dev.16, AUD-1.8): až po
             # zápisu skutečné cesty výsledku (worker mohl název upravit, např. „Název [ID 1234].mkv“ při kolizi)
@@ -4814,6 +4797,15 @@ def api_v2_save_ui_prefs(req: UiPrefsRequest):
     return {"ok": True, "ui_prefs": mc.get_effective_ui_prefs()}
 
 
+def _plain_json(d: dict):
+    """Velká odpověď z obyčejných hodnot rovnou do JSON (2.19.0-dev.1). FastAPI by ji nejdřív celou prošlo a zkopírovalo – u fronty
+    se 400 úlohami třetina času každé odpovědi, na kterou se web ptá každé 2 sekundy."""
+    try:
+        return JSONResponse(d)
+    except TypeError:                         # hodnota, kterou JSON nezná (datum…)
+        return JSONResponse(jsonable_encoder(d))
+
+
 @fastapi_app.get("/api/v2/state")
 def api_v2_get_state(request: Request):
     now_t = time.time()
@@ -4827,11 +4819,16 @@ def api_v2_get_state(request: Request):
         sorted_q = mc.sort_jobs_logic(raw_q)
         q_ser = [mc.serialize_job(j) for j in sorted_q]
         # Vizuální pořadí #1, #2, #3... se počítá v RAM bez přepisování celé fronty v SQLite
-        disp_pos = 1
+        disp_pos, wait_keys = 1, []
         for j_obj, d_obj in zip(sorted_q, q_ser):
             if j_obj.status in ("WAITING", "PAUSED"):
                 d_obj["priority"] = disp_pos
                 disp_pos += 1
+                k = (j_obj.priority, j_obj.created_at, j_obj.id)
+                if j_obj.status == "WAITING":
+                    wait_keys.append(k)
+                else:                                        # odložená je ve výpisu dole; kolikátá bude, až se vrátí (2.19.0-dev.1)
+                    d_obj["back_at"] = bisect.bisect(wait_keys, k)
         mc.annotate_queue_duplicates(db, sorted_q, q_ser)
 
         act_by_w, held_by_w, used_slots_by_w, gpu_used_by_w = {}, {}, {}, {}
@@ -4933,7 +4930,7 @@ def api_v2_get_state(request: Request):
         ts_snap = mc.toolsets.status()
         ts_snap["missing_binaries"] = mc.missing_needed_tools()
 
-        return {
+        return _plain_json({
             "server_time": int(now_t),
             "version": mc.MANAGER_VERSION,
             "manager_version": mc.MANAGER_VERSION,
@@ -5020,7 +5017,7 @@ def api_v2_get_state(request: Request):
             "system_tasks": mc.system_tasks_snapshot(w_list),       # 2.16.0-dev.18: aktualizace workerů ve Frontě
             "queue": q_ser,
             "analytics": mc.get_cached_analytics(db),
-        }
+        })
 
 
 @fastapi_app.get("/api/v2/logs")
@@ -5360,15 +5357,13 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                         mc.release_output_upload_slot(j.id)
                         aff += 1
             elif act in ("requeue", "resume"):
-                bp = mc.next_top_priority(db) - len(req.job_ids) + 1
-                for idx, jid in enumerate(req.job_ids):
-                    j = (
-                        db.query(models.Job)
-                        .options(defer(models.Job.hb_json_payload))
-                        .filter(models.Job.id == jid)
-                        .first()
-                    )
-                    if j:
+                # čekající a odložená úloha zůstane na svém místě (2.19.0-dev.1), na začátek jde jen chybná, zastavená a hotová
+                rows = {j.id: j for j in db.query(models.Job).options(defer(models.Job.hb_json_payload)).filter(models.Job.id.in_(req.job_ids)).all()}
+                stay = ("WAITING", "PAUSED", *mc.COMPUTE_ACTIVE_STATUSES)
+                bp = mc.next_top_priority(db) - sum(1 for j in rows.values() if j.status not in stay) + 1
+                for jid in req.job_ids:
+                    j = rows.get(jid)
+                    if j and (j.status != "WAITING" or j.attempt_count or j.error_code):
                         if j.status in mc.COMPUTE_ACTIVE_STATUSES:
                             if bool(getattr(j, "is_paused", False)):
                                 _note("api_jobs_unpaused_user", j)
@@ -5377,12 +5372,9 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                             aff += 1
                             continue
                         _note("api_jobs_requeued_user", j)
-                        mc.reset_job_for_requeue(
-                            j,
-                            priority=bp + idx,
-                            reset_attempts=True,
-                            clear_errors=True,
-                        )
+                        top = j.status not in stay
+                        mc.reset_job_for_requeue(j, priority=bp if top else None, reset_attempts=True, clear_errors=True)
+                        bp += int(top)
                         aff += 1
             elif act == "pause":
                 for jid in req.job_ids:

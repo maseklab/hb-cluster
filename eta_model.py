@@ -1,0 +1,275 @@
+# ==============================================================================
+# HB CLUSTER MANAGER - ODHAD DOBY PŘEVODU (eta_model.py, 2.19.0)
+# ==============================================================================
+"""Jedna rovnice pro celý cluster (2.19.0-dev.1), čistý Python bez databáze a bez knihoven:
+
+  log(délka filmu / čas převodu) = základ kodéru a předvolby + rychlost workeru − souběh workeru × log(převodů naráz) + vlivy
+
+Základ (tabulky níže) stačí, dokud cluster nic nepřevedl. Vlivy – rozlišení, preset, RF, 4K zdroj, filtry, datový tok zdroje,
+počet vláken – jsou společné všem workerům, takže odhad má i ten, který převádí zřídka. Každá hodnota má výchozí odhad
+a nejistotu; s přibývajícími úlohami rozhodují data (ridge regrese). Starší úlohy váží míň (poločas 120 dní), úlohy mimo řadu
+se potlačí. Nakonec se přičte, o kolik se rovnice mýlí u podobných úloh: díly téže série, stejný zdroj, poslední úlohy workeru.
+
+Na 181 skutečných převodech (12/2026) typická chyba 12 % místo 17 %, u každé desáté úlohy víc než 40 % místo 56 %."""
+import math
+import re
+from functools import lru_cache
+
+PX_1080 = 1920 * 1080
+HALF_LIFE_S = 120 * 86400
+KEEP = 2000                        # z kolika posledních úloh se učí
+NOISE = 0.22                       # jak moc se úlohy běžně liší od rovnice
+SERIES, SOURCE, RECENT, CAREFUL = 3.0, 1.0, 0.15, 2.0      # váhy podobných úloh a „kolik úloh“ váží nulová oprava
+NEAR_LAST, RECENT_S = 250, 14 * 86400
+
+# --- základ: násobek reálného času pro 1080p, předvolbu medium a jednu úlohu na 16 vláknech; rychlost předvoleb proti medium
+FILTER_COST = {"nlmeans": 1.65, "hqdn3d": 1.1, "deint": 1.05, "detel": 1.05, "sharp": 1.1, "deblock": 1.15, "chroma": 1.05, "rotate": 1.05}
+X265_SPEED = {"ultrafast": 7.0, "superfast": 6.0, "veryfast": 4.5, "faster": 3.0, "fast": 1.8, "medium": 1.0,
+              "slow": 0.45, "slower": 0.17, "veryslow": 0.08, "placebo": 0.03}
+X264_SPEED = {"ultrafast": 9.0, "superfast": 7.0, "veryfast": 5.0, "faster": 3.0, "fast": 1.6, "medium": 1.0,
+              "slow": 0.7, "slower": 0.35, "veryslow": 0.18, "placebo": 0.06}
+NVENC_SPEED = {"fastest": 1.6, "faster": 1.4, "fast": 1.2, "medium": 1.0, "slow": 0.8, "slower": 0.65, "slowest": 0.5,
+               "p1": 1.6, "p2": 1.4, "p3": 1.2, "p4": 1.0, "p5": 0.8, "p6": 0.65, "p7": 0.5}
+HW_SPEED = {"speed": 1.3, "veryfast": 1.4, "faster": 1.25, "fast": 1.15, "balanced": 1.0, "medium": 1.0,
+            "slow": 0.85, "quality": 0.75, "slower": 0.75, "veryslow": 0.65}
+# presety, u kterých je předem známo, jak se liší; ostatní začínají na nule a naučí se
+PRESET_PRIOR = {"analog": (-0.30, .30), "digital": (0.0, .05)}
+
+
+def encoder_family(enc: str) -> str:
+    return re.sub(r"_(10|12)bit$", "", str(enc or "").lower())
+
+
+@lru_cache(maxsize=2000)
+def preset_kind(name: str) -> str:
+    """Preset bez rozlišení a poznámek: „1080p Analog (Filmové zrno) (Modified)“ i „4K Analog“ → „analog“."""
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(name or "").lower())
+    s = re.sub(r"\b(?:4k|8k|uhd|fhd|hd|sd|\d{3,4}[pi]\d{0,2})\b", " ", s)
+    s = " ".join(s.split())
+    return "" if s in ("unknown preset", "neznámý preset", "custom preset", "vlastní preset") else s[:60]
+
+
+def preset_speed(enc: str, preset: str) -> float:
+    e, p = str(enc or "").lower(), str(preset or "").lower().strip()
+    if not p:
+        return 1.0
+    if "x265" in e:
+        return X265_SPEED.get(p, 1.0)
+    if "x264" in e:
+        return X264_SPEED.get(p, 1.0)
+    if "svt" in e:
+        try:
+            return 1.55 ** (int(float(p)) - 6)
+        except ValueError:
+            return 1.0
+    if "nvenc" in e:
+        return NVENC_SPEED.get(p, 1.0)
+    return HW_SPEED.get(p, 1.0) if re.search(r"qsv|vce|mf_|vt_", e) else 1.0
+
+
+def base_speed(enc: str, gpu: bool) -> float:
+    e = str(enc or "").lower()
+    if gpu:
+        return 6.7
+    if "x265" in e:
+        return 1.0
+    if "x264" in e:
+        return 2.6
+    return 2.4 if "svt" in e else 4.0
+
+
+def _num(v, default=0.0) -> float:
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _solve(A, b):
+    """A x = b pro symetrickou kladně definitní A (Choleského rozklad)."""
+    n = len(b)
+    L = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        Li = L[i]
+        for j in range(i + 1):
+            Lj = L[j]
+            s = A[i][j] - sum(Li[k] * Lj[k] for k in range(j) if Li[k] and Lj[k])
+            Li[j] = math.sqrt(max(s, 1e-12)) if i == j else s / Lj[j]
+    y = [0.0] * n
+    for i in range(n):
+        y[i] = (b[i] - sum(L[i][k] * y[k] for k in range(i))) / L[i][i]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        x[i] = (y[i] - sum(L[k][i] * x[k] for k in range(i + 1, n))) / L[i][i]
+    return x
+
+
+def _prior(key, threads: dict) -> tuple:
+    """(výchozí hodnota, nejistota) jednoho čísla rovnice; key = (druh, …) – viz _terms."""
+    k = key[0]
+    if k == "speed":
+        thr = threads.get(key[1], 0) if key[2] == "cpu" else 0
+        return (0.8 * math.log(thr / 16.0), .7) if thr > 0 else (0.0, 1.0)
+    if k == "conc":
+        return (0.5, .30) if key[2] == "cpu" else (0.85, .30)
+    if k == "enc":
+        return (0.0, .5)
+    if k == "own":
+        return (0.0, .12)
+    if k == "res":
+        return (-0.72, .05) if key[1] == "cpu" else (-0.92, .15)
+    if k == "preset":
+        return PRESET_PRIOR.get(key[1], (0.0, .25))
+    if k == "rf":
+        return (0.03, .02)
+    if k == "down":
+        return (0.10, .15) if key[1] == "cpu" else (0.0, .30)
+    if k == "flt":
+        c = FILTER_COST.get(key[2], 1.0)
+        return (-math.log(c), .30 if key[2] in ("nlmeans", "bm3d") else .15) if key[1] == "cpu" else (-math.log(1.0 + (c - 1.0) * 4.0), .40)
+    if k == "rate":
+        return (-0.10, .10)
+    if k == "mp":
+        return (-math.log(1.7), .20)
+    return (0.8, .20)                                          # "thr"
+
+
+def _terms(s: dict, w: str, conc: float, thr: float, thr_ref: dict) -> list:
+    """Členy rovnice pro úlohu s na workeru w: [(klíč, hodnota)]. thr = podíl vláken, se kterými worker převádí (0 = neví se)."""
+    gpu = bool(s.get("gpu"))
+    lane = str(s.get("lane") or ("gpu" if gpu else "cpu"))
+    grp, fam = ("gpu" if gpu else "cpu"), s["fam"]
+    px = max(50000.0, _num(s.get("px"), PX_1080))
+    out = [(("speed", w, lane), 1.0), (("conc", w, lane), -math.log(max(1.0, _num(conc, 1.0)))), (("res", grp), math.log(px / PX_1080))]
+    if fam != "x265":
+        out += [(("enc", fam), 1.0), (("own", w, fam), 1.0)]
+    kind = s.get("kind") or ""
+    if kind and kind != "digital":
+        out.append((("preset", kind), 1.0))
+    rf = _num(s.get("rf"), 0.0)
+    if not gpu and 0 < rf < 64:
+        out.append((("rf", "svt" if "svt" in fam else "x26x"), max(-8.0, min(12.0, rf - (28.0 if "svt" in fam else 20.0)))))
+    if s.get("res_in") == "4K" and px < 3.2e6:
+        out.append((("down", grp), 1.0))
+    out += [(("flt", grp, t), 1.0) for t in str(s.get("flt") or "").split(",") if t and (t in FILTER_COST or t in ("bm3d", "deband"))]
+    if not gpu:
+        vk = _num(s.get("vk"), 0.0)
+        if vk > 0:
+            out.append((("rate",), math.log(max(3000.0, min(120000.0, vk)) / 27000.0)))
+        if s.get("mp"):
+            out.append((("mp",), 1.0))
+        if thr > 0 and thr_ref.get(w):
+            out.append((("thr",), math.log(thr / thr_ref[w])))
+    return [(k, v) for k, v in out if v]
+
+
+def _base(s: dict) -> float:
+    return math.log(base_speed(s["enc"], bool(s.get("gpu"))) * max(0.01, preset_speed(s["enc"], s.get("pre"))))
+
+
+def _in_common(v: list) -> tuple:
+    """(kolik úloh, součet odchylek) podobných úloh, v = [(o kolik se u úlohy rovnice mýlí, váha)]. Úloha mimo řadu ostatní
+    nestrhne; když se ale víc úloh mýlí stejně (celá série), počítají se naplno."""
+    x = sorted(e for e, _ in v)
+    mid = (x[(len(x) - 1) // 2] + x[len(x) // 2]) / 2 if len(x) > 1 else 0.0
+    n = q = 0.0
+    for e, g in v:
+        g *= min(1.0, 1.5 * NOISE / max(1e-9, min(abs(e), abs(e - mid))))
+        n, q = n + g, q + g * e
+    return n, q
+
+
+class EtaModel:
+    """Naučená rovnice. learn() vrátí nový objekt, předpověď ho jen čte – během učení platí ten předchozí."""
+
+    def __init__(self):
+        self.b, self.threads, self.thr_ref = {}, {}, {}
+        self.series, self.source, self.recent = {}, {}, {}
+        self.count, self.lanes, self.fams = {}, {}, set()
+        self.n = 0
+
+    @staticmethod
+    def _similar_key(s, w):
+        return (w, s["fam"], str(s.get("pre") or ""), s.get("kind") or "", str(s.get("flt") or ""), round(math.log(max(50000.0, _num(s.get("px"), PX_1080)) / PX_1080) / .7))
+
+    def predict(self, s: dict, w: str, conc: float = 1.0, thr: float = 0.0) -> tuple:
+        """(čas převodu v s, kolik podobných úloh na tomto workeru, základ): 2 = podobné úlohy tohoto workeru, 1 = úlohy jiných
+        workerů nebo méně podobné, 0 = výchozí odhad. s = úloha (viz learn), conc = kolik převodů poběží naráz."""
+        lane = str(s.get("lane") or ("gpu" if s.get("gpu") else "cpu"))
+        y = _base(s)
+        for k, v in _terms(s, w, conc, thr, self.thr_ref):
+            q = self.b.get(k)
+            if q is None:
+                q = _prior(k, self.threads)[0]
+                if k[0] == "speed" and self.lanes.get(lane):
+                    q += self.lanes[lane]                      # nový worker: jako ostatní, přepočtené na jeho vlákna
+            y += v * q
+        n_ser, e_ser = self.series.get(s.get("series") or None, (0, 0.0))
+        n_src, e_src = self.source.get(s.get("src") or None, (0, 0.0))
+        n_rec, e_rec = self.recent.get((w, lane), (0, 0.0))
+        if n_ser:                                              # díl téže série je i „stejný zdroj“ – počítat jednou
+            n_src = e_src = 0
+        sw = SERIES * n_ser + SOURCE * n_src + RECENT * n_rec
+        y += (SERIES * e_ser + SOURCE * e_src + RECENT * e_rec) / (sw + CAREFUL)
+        n = self.count.get(self._similar_key(s, w), 0)
+        basis = 2 if n else (1 if s["fam"] in self.fams else 0)
+        return max(1.0, _num(s.get("dur"))) / math.exp(max(-7.0, min(7.0, y))), n, basis
+
+
+def learn(samples: list, now: float, threads: dict = None) -> EtaModel:
+    """samples = hotové úlohy v pořadí dokončení: w, lane (cpu / výrobce grafiky), gpu, enc, fam, pre, kind, rf, px, res_in, flt, mp,
+    vk (datový tok zdroje kb/s), dur, enc_s (čas převodu), conc, thr (podíl vláken, 0 = neví se), ts, series, src, leg, io.
+    threads = {worker: počet vláken} pro odhad workeru, který ještě nic nepřevedl."""
+    m = EtaModel()
+    m.threads = dict(threads or {})
+    rows = [s for s in samples[-KEEP:] if _num(s.get("dur")) > 0 and _num(s.get("enc_s")) > 0]
+    m.n = len(rows)
+    m.fams = {s["fam"] for s in rows}
+    known = {}
+    for s in rows:
+        if _num(s.get("thr")) > 0:
+            known.setdefault(s["w"], []).append(_num(s["thr"]))
+    m.thr_ref = {w: math.exp(sum(math.log(x) for x in v) / len(v)) for w, v in known.items()}
+    X, y, w0, idx = [], [], [], {}
+    for s in rows:
+        t = [(idx.setdefault(k, len(idx)), v) for k, v in _terms(s, s["w"], s.get("conc") or 1.0, _num(s.get("thr")), m.thr_ref)]
+        X.append(t)
+        y.append(math.log(_num(s["dur"]) / max(1.0, _num(s["enc_s"]))) - _base(s))
+        w0.append((.1 if s.get("io") else (.6 if s.get("leg") else 1.0)) * .5 ** (max(0.0, now - s["ts"]) / HALF_LIFE_S) / NOISE ** 2)
+    n = len(idx)
+    if not n:
+        return m
+    pri = [_prior(k, m.threads) for k in idx]
+    w, b, err = w0[:], [], []
+    for _ in range(5):                                         # úlohy mimo řadu dostanou menší váhu
+        A = [[0.0] * n for _ in range(n)]
+        r = [0.0] * n
+        for i, (p, sd) in enumerate(pri):
+            A[i][i], r[i] = 1.0 / sd ** 2, p / sd ** 2
+        for t, v, g in zip(X, y, w):
+            for i, xi in t:
+                gx, Ai = g * xi, A[i]
+                r[i] += gx * v
+                for j, xj in t:
+                    if j <= i:
+                        Ai[j] += gx * xj
+        b = _solve(A, r)
+        err = [v - sum(b[i] * x for i, x in t) for t, v in zip(X, y)]
+        w = [g * min(1.0, 1.5 * NOISE / max(1e-9, abs(e))) for g, e in zip(w0, err)]
+    m.b = dict(zip(idx, b))
+    byl = {}
+    for (k, *rest), v in m.b.items():
+        if k == "speed":
+            byl.setdefault(rest[1], []).append(v - _prior(("speed", *rest), m.threads)[0])
+    m.lanes = {lane: sum(v) / len(v) for lane, v in byl.items()}
+    for s in rows:
+        k = m._similar_key(s, s["w"])
+        m.count[k] = m.count.get(k, 0) + 1
+    near = ({}, {}, {})                                        # série, stejný zdroj, poslední úlohy workeru
+    for s, e in list(zip(rows, err))[-NEAR_LAST:]:
+        for d, k in zip(near, (s.get("series"), s.get("src"), (s["w"], str(s.get("lane") or ("gpu" if s.get("gpu") else "cpu"))) if now - s["ts"] < RECENT_S else None)):
+            if k:
+                d.setdefault(k, []).append((e, .1 if s.get("io") else 1.0))
+    m.series, m.source, m.recent = ({k: _in_common(v) for k, v in d.items()} for d in near)
+    return m

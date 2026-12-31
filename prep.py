@@ -1550,6 +1550,79 @@ def record_done(db, job) -> bool:
         return False
 
 
+# ------------------------------------------------------------------------------ Smart Pre-Mux, který se nepovedl (2.19.0-dev.1)
+_pm_noted = set()                  # úlohy, u kterých už je neúspěch zapsaný (hlášení workeru chodí každých pár sekund)
+
+
+def _premux_title_key(job, payload=None) -> str:
+    pl, jn = mc.unwrap_job_payload_nodes(payload if payload is not None else job.hb_json_payload)
+    for d in (pl.get("Title"), pl.get("SourceTitleInfo")) if isinstance(pl, dict) else ():
+        v = d.get("Playlist") if isinstance(d, dict) else None
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            return f"{v:05d}"
+        m = re.search(r"(\d{1,5})\.mpls", str(v or ""), re.I)
+        if m:
+            return f"{int(m.group(1)):05d}"
+    return f"t{mc.extract_title_and_range_from_job_node(jn, pl)[0]}"
+
+
+def _active_toolset() -> str:
+    try:
+        return str((mc.toolsets.active_set() or {}).get("set") or "")
+    except Exception:
+        return ""
+
+
+def premux_fail_note(db, job, devs, version: str, done: bool = False) -> bool:
+    """Neúspěšný Pre-Mux z hlášení workeru, který by se u další úlohy ze stejného disku zopakoval → premux_fails. Převod, který
+    se souborem Pre-Mux selhal („failed“), se zapíše až po dokončení bez něj. Dolby Vision z disku zachová jen Pre-Mux, proto se
+    u takového filmu zapíše jen to, co spojit opravdu nejde."""
+    p = next((x.get("p") or {} for x in devs or [] if isinstance(x, dict) and x.get("k") == "premux_skip"), None)
+    why = str((p or {}).get("why") or "")
+    if why not in ("clips", "tracks", "mkvmerge", "failed") or (why == "mkvmerge" and not p.get("keep")) or (why == "failed" and not done) \
+            or job.id in _pm_noted or (why != "clips" and mc.job_wants_dv(job)):
+        return False
+    _pm_noted.add(job.id)
+    try:
+        key, title = norm_key(job.source_path)[:2000], _premux_title_key(job)
+        if not key:
+            return False
+        db.query(models.PremuxFail).filter(models.PremuxFail.path_key == key, models.PremuxFail.title_key == title).delete(synchronize_session=False)
+        db.add(models.PremuxFail(path_key=key, title_key=title, why=why, job_id=job.id, worker_version=str(version or ""), toolset=_active_toolset()))
+        return True
+    except Exception as e:
+        mc.logger.warning(f"prep: premux record {getattr(job, 'id', '?')}: {e}")
+        return False
+
+
+def premux_fail_for(db, job, version: str, payload=None):
+    """Záznam o neúspěšném Pre-Muxu tohoto titulu ({"why", "job_id"}), když pro worker této verze pořád platí, jinak None."""
+    try:
+        key = norm_key(job.source_path)[:2000]
+        rows = db.query(models.PremuxFail).filter(models.PremuxFail.path_key == key).all() if key else []
+        if not rows:
+            return None
+        title = _premux_title_key(job, payload)
+        r = next((r for r in rows if r.title_key == title), None)
+        if r is None or r.toolset != _active_toolset() or mc._version_tuple(str(version or "")) > mc._version_tuple(r.worker_version or "0"):
+            return None
+        return {"why": r.why, "job_id": r.job_id}
+    except Exception as e:
+        mc.logger.warning(f"prep: premux record {getattr(job, 'id', '?')}: {e}")
+        return None
+
+
+def _premux_forget(db, rel_paths) -> None:
+    """Načíst znovu: Pre-Mux se u zdrojů zkusí znovu. Úloha nese celou cestu, zdroj relativní k Inputs."""
+    root = _path_parts(inputs_root())
+    want = [_path_parts(p) for p in rel_paths]
+    for r in db.query(models.PremuxFail).all():
+        parts = str(r.path_key or "").split("/")
+        if any(same_source(parts, w, root) for w in want):
+            _pm_noted.discard(r.job_id)
+            db.delete(r)
+
+
 def backfill_done() -> int:
     """Dokončené úlohy z doby před 2.16.0-dev.4 (a úlohy dokončené mimo complete_job) → prep_done. Jen chybějící."""
     prev = set_tx_immediate(True)
@@ -2570,6 +2643,8 @@ def build_info(data: dict) -> dict:
         # DVD-Video je vždy 480i / 576i (i film se ukládá po půlsnímcích) – odstranění prokládání s detekcí česání
         # zpracuje jen snímky, na kterých česání najde (2.16.0-dev.14, R1)
         m["interlaced"], m["interlaced_by"] = True, "dvd"
+    if any(t.get("premux") == "no" and t.get("mpls") == m.get("mpls") for t in st.get("titles") or [] if m.get("mpls")):
+        m["premux"] = "no"                             # klipy titulu spojit nejdou – Příprava to řekne dopředu (2.19.0-dev.1)
     _add_bitrate(info, data)
     if m.get("interlaced"):
         info["warnings"].append("interlaced")
@@ -3229,11 +3304,16 @@ def rescan(ids, all_flag: bool = False) -> dict:
     if not ids:
         return {"ok": True, "count": 0}
     ENGINE.cancel(ids)
+    prev = set_tx_immediate(True)
     db = SessionLocal()
     try:
-        keys = [r.cache_key for r in db.query(models.PrepSource).filter(models.PrepSource.id.in_(ids)).all() if r.cache_key]
+        rows = db.query(models.PrepSource).filter(models.PrepSource.id.in_(ids)).all()
+        keys = [r.cache_key for r in rows if r.cache_key]
+        _premux_forget(db, [r.rel_path for r in rows])
+        db.commit()
     finally:
         db.close()
+        set_tx_immediate(prev)
     for k in keys:
         _silent_remove(_cache_path(k))
     deadline = time.monotonic() + 5

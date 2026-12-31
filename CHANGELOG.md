@@ -1,6 +1,17 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.19.0] - Unreleased
+### Changed
+- **More accurate time estimates:** they learn from the whole cluster at once – resolution, preset, bitrate of the source, the speed of each worker and how much it slows down with more conversions at a time. A worker that converts rarely and further episodes of a series get a good estimate too, and copying the source, Pre-Mux and saving the result are counted by what the worker really does.
+- **A postponed job keeps its place:** *Back to queue* returns it where it was, not to the beginning of the queue. Only failed and stopped jobs go first.
+- **Long queues:** the web interface with hundreds of jobs gets its data about a third faster.
+
+### Fixed
+- **Blu-ray films with a silent logo before the film:** Pre-Mux could not join such a disc and the time spent on unpacking was lost. The worker now joins the picture of all clips and puts the audio and subtitles of the film in the right place.
+- **Discs that cannot be joined:** when the clips of a film have different picture or audio formats, *Prepare* says *without Pre-Mux* in advance and the worker converts straight from the disc without unpacking it. A Pre-Mux that failed is not tried again for the same title until you use *Read again* or the worker is updated.
+- **Paused conversion in Monitoring** says *Paused* and no longer shows the last speed.
+
 ## [2.18.0] - 2026-12-30
 ### Added
 - **Audio that begins late plays in Plex too:** in some films the audio starts only after several seconds, and Plex cannot transcode such a file. After the conversion the worker fills the start with silence – AC3, E-AC3, FLAC and PCM without loss; DTS, TrueHD and Atmos stay untouched and get an AC3 track from the start next to them. Other films are not changed (Settings → Video processing, *Advanced options*).

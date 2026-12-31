@@ -2397,10 +2397,10 @@ Core UI Architecture:
                   <div :style="{ width: jobProg(job) + '%' }" :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-400' : (jobStep(job) && !jobStep(job).last ? 'bg-sky-500' : 'bg-emerald-500')" class="h-full transition-all duration-500 ease-linear"></div>
                 </div>
                 <div class="flex items-center gap-2 text-[11px] font-mono text-slate-400 flex-wrap">
-                  <span :class="statusBadgeClass(job.status, job)" class="px-1.5 rounded">{{ statusLabel(job.status, job) }}</span>
+                  <span :class="isJobFrozenOrDiskPaused(job) ? 'bg-amber-700 text-amber-100 font-bold' : statusBadgeClass(job.status, job)" class="px-1.5 rounded" data-mon-job-st>{{ isJobFrozenOrDiskPaused(job) ? t('paused_lbl') : statusLabel(job.status, job) }}</span>
                   <span v-if="jobEncDevice(job)" :title="jobEncTip(job)" :class="jobEncDevice(job) === 'cpu' ? 'border-slate-600 text-slate-300' : 'border-slate-400 text-slate-100'" class="border px-1.5 rounded inline-flex items-center gap-1 font-sans font-bold cursor-help"><span class="ico-box" v-html="ico(jobEncDevice(job) === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span>{{ encDevLabel(jobEncDevice(job)) }}<span v-if="jobEncShort(job)" class="font-normal text-slate-400">· {{ jobEncShort(job) }}</span></span>
                   <template v-for="st in [jobStep(job)]" :key="'mst'"><span v-if="st" data-hb-step :title="st.tip" :class="st.last ? 'border-emerald-700 text-emerald-200' : 'border-sky-700 text-sky-200'" class="border px-1.5 rounded font-sans font-bold cursor-help">{{ st.text }}</span></template>
-                  <span v-if="job.fps_current > 0">{{ job.fps_current.toFixed(1) }} fps</span>
+                  <span v-if="job.fps_current > 0 && !isJobFrozenOrDiskPaused(job)">{{ job.fps_current.toFixed(1) }} fps</span>
                   <span v-if="job.eta_sec > 0">{{ t(jobStep(job) && !jobStep(job).last ? 'mon_eta_left_step' : 'mon_eta_left', formatSecondsHM(jobEtaLive(job))) }}</span>
                 </div>
               </div>
