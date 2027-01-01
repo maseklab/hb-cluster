@@ -24,7 +24,7 @@ services:
   #   environment:
   #     - MANAGER_URL=http://192.168.1.100:8383   # or AUTO (UDP discovery when network_mode: host)
   #     - WORKER_NAME=Linux-Node-1
-  #     - TZ=UTC                                  # set your timezone (used for NIGHT power mode 22:00-06:00)
+  #     - TZ=UTC                                  # set your timezone (the NIGHT power mode goes by it)
   #   volumes:
   #     - ./worker-data:/data                     # Separate worker storage (NEVER share ./data with hb-manager!); Portainer / NAS: use an absolute path (e.g. /opt/hb_worker/data:/data)
   #     - /mnt/nas/inputs:/inputs:ro

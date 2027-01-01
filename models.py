@@ -101,6 +101,11 @@ class Job(Base):
     hbc_plan = Column(String, nullable=True)
     hbc_out = Column(String, nullable=True)
     hb_min = Column(String, nullable=True)        # 2.17.0-dev.1: úloha potřebuje HandBrake aspoň této verze („1.12“)
+    # 2.19.0-dev.3: Zařazení ve frontě (chytrá fronta, smart_queue.py)
+    run_when = Column(Integer, default=0)         # 0 podle plánu, 1 jako další, 2 hned teď, -1 až nakonec
+    pin_mode = Column(String, default="")         # "only" = jen na workerech v pin_workers, "not" = kromě nich, "" = kdekoli
+    pin_workers = Column(String, default="")      # JSON – jména workerů
+    frozen_for = Column(Integer, default=0)       # převod pozastavený kvůli „Hned teď“ úlohy N; -N = uživatel ho mezitím pustil dál
 
 
 # Alias pro sjednocený přístup k LPCM atributu
@@ -124,9 +129,11 @@ class WorkerPolicy(Base):
     gpu_slots = Column(Integer, default=1)   # úlohy na grafice zároveň na každé grafice (2.14), 0 = grafiku nebere
     gpu_slots_dev = Column(String, nullable=True)   # 2.14: sloty po výrobcích grafiky, JSON {"nvidia": 1, "intel": 2}; chybí = gpu_slots
     # Servisní úlohy (2.16.0-dev.6, sken Nových úloh na workeru): „Pomáhat s přípravou úloh“ busy = i během převodu
-    # (výchozí), idle = jen když nepřevádí, off = ne; svc_paused = i když má worker vypnutý příjem / NIGHT mimo 22–6
+    # (výchozí), idle = jen když nepřevádí, off = ne; svc_paused = i když má worker vypnutý příjem / NIGHT mimo svůj čas
     svc_help = Column(String, default="busy")
     svc_paused = Column(Boolean, default=False)
+    night_hours = Column(String, default="")        # 2.19.0-dev.4: od–do režimu NIGHT („22:00-06:00“), prázdné = výchozí
+    tune = Column(String, default="")               # 2.19.0-dev.6: výsledek krátkého testu rychlosti, JSON (worker_tune.py)
 
 
 class WorkerInfo(Base):
@@ -166,6 +173,17 @@ class EncodeSample(Base):
     threads = Column(Integer, default=0)
     legacy = Column(Boolean, default=False)         # doplněno z historie (méně přesné)
     pred_sec = Column(Float, default=-1.0)          # odhad v okamžiku přidělení (přesnost odhadů)
+    # 2.19.0-dev.1: co ještě o délce převodu rozhoduje (eta_model.py) a jak dlouho trvaly ostatní fáze
+    kind = Column(String, nullable=True)            # preset bez rozlišení („analog“, „digital“…)
+    res_in = Column(String, default="")
+    src_kbps = Column(Integer, default=0)           # datový tok obrazu zdroje
+    thr_share = Column(Float, default=0.0)          # s jakým podílem vláken worker převáděl (režim výkonu), 0 = neví se
+    series = Column(String, default="")             # díly jedné série mají stejný klíč
+    src_key = Column(String, default="")            # stejný zdroj = stejný klíč
+    stage_sec = Column(Float, nullable=True)        # kopie zdroje, Pre-Mux a uložení výsledku (NULL = neměřeno)
+    premux_sec = Column(Float, nullable=True)
+    save_sec = Column(Float, nullable=True)
+    out_bytes = Column(BigInteger, default=0)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 
@@ -205,6 +223,22 @@ class PrepDone(Base):
     job_id = Column(Integer, unique=True, index=True)
     out_name = Column(String, default="")          # název hotového souboru (bez složky)
     done_at = Column(DateTime, default=datetime.datetime.utcnow)
+    part = Column(Integer, default=0)              # 1 = jen kousek filmu, bonus nebo díl z disku (2.19.0-dev.7)
+
+
+class PremuxFail(Base):
+    """Titul disku, u kterého se Smart Pre-Mux nepovedl z důvodu, který se zopakuje (2.19.0-dev.1). Další úloha ze stejného zdroje
+    ho přeskočí, dokud ji nebere novější worker nebo není novější sada nástrojů; Načíst znovu v Přípravě záznam smaže."""
+    __tablename__ = "premux_fails"
+
+    id = Column(Integer, primary_key=True, index=True)
+    path_key = Column(String, index=True)          # cesta zdroje jako v prep_done
+    title_key = Column(String, default="")         # playlist („00800“), jinak číslo titulu („t3“)
+    why = Column(String, default="")               # clips, mkvmerge, tracks, failed (viz worker_core.premux_skip_params)
+    job_id = Column(Integer, index=True)
+    worker_version = Column(String, default="")
+    toolset = Column(String, default="")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class Preset(Base):

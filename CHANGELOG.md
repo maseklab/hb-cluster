@@ -1,6 +1,35 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
+## [2.19.0] - 2027-01-01
+### Added
+- **Smart queue:** the Manager learns from finished jobs how fast each worker is and plans which film goes where and when, so the whole queue is done sooner – never later than without it – and most films much sooner. After the update it only shows the plan and compares both ways on your own films; turn it on in Settings → General. While it is on, it also decides where 4K goes (*Resolution* and *Prefer 4K* of the workers are not used), and a 4K film waits for a faster machine rather than being encoded for more than 24 hours on a slow one.
+- **Start and end of every waiting job:** each one says where and when it starts, when it will be done and why. *Plan* shows the same as a timeline for each computer, and how much sooner everything would be done with one that sleeps or is switched off.
+- **Place in the queue:** one icon instead of the arrows, also for several selected jobs – *Right now* (other encodes on that machine are paused and continue afterwards), *Next*, *Last*, and *Only on* or *Not on* chosen workers. The menu shows when the film would be done with each choice.
+- **Waking computers:** a computer that sleeps or is switched off can be woken up from the Manager over the network (Wake on LAN).
+- **Speed test of a worker:** a new worker measures its speed for about two minutes before its first film and gets its slots and resolution set by it. Workers you already have can be tested from their card, which then offers the suggested settings.
+- **Color themes:** dark, light, OLED black, graphite and high contrast (Settings → Appearance), also on the sign-in page and in the window of Windows workers. A single browser can have its own – for example OLED black only on the phone.
+- **TV series and films you already converted in *Prepare*:** a whole show or one season goes to the queue at once, and each season can have its own preset. A film you already converted is recognized also when it comes from another release and is marked *Check*. The window for choosing sources stays open after adding and marks what is already added, queued or converted.
+- **Preview over the whole screen** in the job editor: the source and the result with arrows between the frames and a 100 % view, on phones too.
+- **Hours of the NIGHT power mode** can be set for each worker.
+
+### Changed
+- **One color, one meaning:** green is running or done, cyan is copying, Pre-Mux and saving, orange is paused or needs attention, red is an error, blue is waiting in the queue, and purple is used only for updates.
+- **More accurate time estimates:** they learn from the whole cluster at once – resolution, preset, bitrate of the source, the speed of each worker and how much it slows down with more conversions at a time – and count copying, Pre-Mux and saving by what the worker really does.
+- **First start of a Windows worker:** it looks like the worker window, finds and checks the address of the Manager by itself, and lets you try again when a download fails.
+- **A postponed job keeps its place:** *Back to queue* returns it where it was, not to the beginning of the queue.
+
+### Fixed
+- **Films with a gap inside the audio stay complete:** when a part of a copied audio track is missing in the middle – a dub put together from pieces, or a disc whose clips have shorter audio than picture – HandBrake skipped a piece of the film of the same length, without any error. The worker now recognizes such a track and adds it from the source afterwards, so the picture stays whole. *Prepare* shows the gap in advance.
+- **LPCM 1:1 and DTS core play smoothly:** in films with subtitles this audio could end up at the end of the file instead of next to its picture, so players stuttered or stayed silent, mostly over the network.
+- **Blu-ray discs that Pre-Mux could not join:** a disc with a silent logo before the film is now joined correctly. When the clips of a film have different picture or audio formats, *Prepare* says *without Pre-Mux* in advance and the worker converts straight from the disc, without unpacking it for nothing.
+- **Workers that write straight to Outputs:** when the network failed just as the finished film was being saved, the film was lost and had to be converted again. It is now kept and saved as soon as the folder is back, and a film that failed the final check is no longer saved as finished.
+- **NAS or network outage during a conversion:** the job goes back to the queue and waits for its source. It no longer counts as a failed conversion and does not switch off the encoder of the graphics card.
+- **A film shorter than its source is marked:** when a source is not complete, for example after an unfinished download, HandBrake ends without any error where the file ends. The finished job now says how much is missing and why, so you can check it before you delete the source.
+- **Converting a finished job again** over HTTP transfer saves the new film under its own name and leaves the earlier one alone.
+- **Presets:** one that does not keep the aspect ratio can be used again, and a preset saved from a job no longer turns on BM3D denoising or drops HDR10+ and Dolby Vision.
+- **Smaller fixes:** `Start_Worker.bat` can download Python again on a computer that does not have it, Blu-ray `.iso` images made by some programs no longer end with *Headers Error*, *Edit selected* applies Yadif *Skip Spatial Check* and AMD *High quality*, Atmos in E-AC3 that begins late stays untouched, two notices at once in the header no longer cover the name *HB Manager*, a paused conversion in *Monitoring* says *Paused*, and the Windows worker window opens right away after hours near the clock.
+
 ## [2.18.0] - 2026-12-30
 ### Added
 - **Audio that begins late plays in Plex too:** in some films the audio starts only after several seconds, and Plex cannot transcode such a file. After the conversion the worker fills the start with silence – AC3, E-AC3, FLAC and PCM without loss; DTS, TrueHD and Atmos stay untouched and get an AC3 track from the start next to them. Other films are not changed (Settings → Video processing, *Advanced options*).

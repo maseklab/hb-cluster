@@ -1,0 +1,7 @@
+/* Barevná témata – doladění, která nejdou jen proměnnými z themes.js (build-vendor.js je připojí za ně do hb-themes.css) */
+[data-theme="light"] .hb-modal-ov { background: rgb(15 23 42 / 0.45); }
+/* průhledné písmo je na světlém podkladu špatně čitelné */
+[data-theme="light"] .text-emerald-300\/90 { color: rgb(var(--t-emerald-200)); }
+[data-theme="light"] .text-amber-300\/70, [data-theme="light"] .text-amber-300\/90 { color: rgb(var(--t-amber-300)); }
+/* vysoký kontrast: zapnutý přepínač má jasnou výplň, knoflík proto černý */
+[data-theme="contrast"] .bg-sky-600 > .hb-sw-knob, [data-theme="contrast"] .bg-emerald-600 > .hb-sw-knob, [data-theme="contrast"] .bg-emerald-500 > .hb-sw-knob { background: #000; }

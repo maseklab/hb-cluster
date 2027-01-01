@@ -149,6 +149,10 @@ def anamorphic_size(src_w, src_h, src_par, crop, pad, max_w, max_h, mode, keep, 
     elif mode == ANAM_NONE:
         in_par = (1, 1)
     dst_num, dst_den = _reduce(in_par[0], in_par[1])
+
+    def _dar():
+        """Poměr stran výstupu, když se poměr zdroje nedrží; bez zadané šířky zobrazení podle rozměrů obrazu (2.19.0-dev.7 – dřív dělení nulou)."""
+        return dwidth / dheight if dwidth > 0 and dheight > 0 else width * dst_num / dst_den / max(1, height)
     if mode in (ANAM_LOOSE, ANAM_NONE, ANAM_CUSTOM):
         dar = 0.0
         if keep_da:
@@ -161,12 +165,12 @@ def anamorphic_size(src_w, src_h, src_par, crop, pad, max_w, max_h, mode, keep, 
                 height = _mod_up(height, mod)
                 width = _mod_up(dar * height * dst_den / dst_num, mod)
         elif keep_dw:
-            dar = dwidth / dheight if dheight else 1.0
+            dar = _dar()
             dw = dwidth * dst_den / dst_num
             width = _mod_up(int(dw), mod) if dw > geo_w else _mod_down(int(dw), mod)
             height = _mod_up(height, mod)
         else:
-            dar = dwidth / dheight if dheight else 1.0
+            dar = _dar()
             if not keep_h:
                 width = _mod_up(width, mod)
                 height = _mod(width * dst_num / dst_den / dar, mod)

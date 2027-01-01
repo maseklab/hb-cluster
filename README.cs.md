@@ -41,11 +41,12 @@
 
 - 🎯 **Vaše nastavení pro každý film** – nic nerozhoduje jedno společné pravidlo, každá úloha si nese přesně to, co jste nastavili, v prohlížeči nebo v HandBrake. Jde i celá složka s jedním presetem.
 - 🧭 **Příprava úloh v prohlížeči (beta)** – tituly disku jako v MakeMKV (hlavní film, jiné střihy, bonusy, díly seriálu), vaše jazyky zvuku a titulků jako pravidla, presety H.265 i AV1 pro filmy *Analog* a *Digital*, názvy pro Plex, Jellyfin, Emby nebo Kodi a editor úlohy s volbami HandBrake GUI včetně filtrů BM3D a Deband a zvukových filtrů z HandBrake 1.12.
-- 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru, i na ARM jako Raspberry Pi (beta); fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
+- 🖥️ **Všechny stroje najednou** – Windows počítače a notebooky, Linux servery v Dockeru, i na ARM jako Raspberry Pi (beta); fronta se rozděluje mezi workery podle **vážených slotů** (4K = 4, 1080p = 2, SD = 1) a režimy výkonu AUTO / ECO / E-cores / NIGHT nechají počítač použitelný i při práci. Nový worker si za dvě minuty změří rychlost a podle ní si nastaví sloty. *(Rozdělení jednoho filmu na části je v plánu jako režim Turbo.)*
+- 🗓️ **Chytrá fronta** – Manager se učí, jak rychlý který stroj opravdu je, a naplánuje, který film poběží kde a kdy, aby byla celá fronta hotová dřív. U každého čekajícího filmu je napsané, kdy začne a kdy bude hotový; jednou ikonou ho dáte na začátek, na konec nebo na vybraný stroj a uspaný počítač probudíte přímo z Manageru. Chytrou frontu můžete zapnout, nebo plán jen sledovat.
 - 🎮 **I na grafické kartě (beta)** – NVIDIA NVENC a Intel Quick Sync ve Windows i Linux workerech, AMD ve Windows. Úlohu dostane jen worker, který si přesně její kodér vyzkoušel, a každá grafika má vlastní sloty – worker tak může převádět na procesoru i na grafice zároveň. Když grafika při čtení zdroje vynechá snímky, worker to pozná a film převede znovu s dekódováním na procesoru.
 - 🧰 **Stejné nástroje na všech workerech** – HandBrakeCLI, FFmpeg, MKVToolNix a 7-Zip přicházejí jako jedna sada nástrojů, kterou z oficiálních zdrojů sestavuje a testuje GitHub Actions v tomto repozitáři. Manager ji ověří a rozdá workerům, takže celý cluster převádí se stejnými verzemi; nové verze nástrojů můžou přijít i bez čekání na další verzi HB Cluster.
 - 💿 **Blu-ray složky a `.iso` (i obrazy, které HandBrake neotevře), HDR a Dolby Vision** – výběr playlistu (`.MPLS`) a volitelný Smart Pre-Mux (beta), bezztrátové LPCM, DTS core, vynucené titulky, které přehrávač zapne sám, zachované příznaky SDH a komentáře, doplněný začátek zvuku, který ve zdroji začíná pozdě (Plex by takový film nepřekódoval); po každém převodu worker porovná HDR10, HDR10+, Dolby Vision, barvy a bitovou hloubku se zdrojem.
-- 📱 **Ovládání z jednoho místa** – fronta s odhady času, které se učí z dokončených úloh, monitoring procesoru, paměti i grafik, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace.
+- 📱 **Ovládání z jednoho místa** – fronta s odhady času, které se učí z dokončených úloh, monitoring procesoru, paměti i grafik, živé logy, statistiky; funguje i na mobilu a jde nainstalovat jako aplikace. Pět barevných témat: tmavé, světlé, OLED černé, grafit a vysoký kontrast.
 - 🔄 **Aktualizuje se sám** – Manager i workery jedním klepnutím (nebo automaticky); workery napřed dokončí rozpracovanou úlohu.
 - 🔒 **Přihlášení do webu a schvalování workerů** – heslo, passkeys, schvalování nových workerů. Doporučené v úvodním průvodci (v důvěryhodné domácí síti jde vypnout), viz [Zabezpečení](docs/cs/security.md).
 
@@ -105,13 +106,17 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 <p align="center"><img src="docs/screenshots/prepare.png" alt="Příprava – filmy z NASu s navrženým presetem, zvukem a titulky" width="900"></p>
 
+<p align="center"><img src="docs/screenshots/plan.png" alt="Chytrá fronta – plán celé fronty pro každý počítač" width="900"></p>
+
 | Monitoring | Workery | Mobil |
 |---|---|---|
 | <img src="docs/screenshots/monitoring.png" alt="Monitoring" width="420"> | <img src="docs/screenshots/workers.png" alt="Workery" width="420"> | <img src="docs/screenshots/mobile.png" alt="Mobil" width="200"> |
 
-<p align="center"><img src="docs/screenshots/demo.gif" alt="Ukázka: fronta s živým průběhem převodů, workery a monitoring (zrychleně)" width="900"></p>
+<p align="center"><img src="docs/screenshots/themes.png" alt="Stejná fronta v pěti barevných tématech: tmavé, světlé, OLED černé, grafit a vysoký kontrast" width="900"></p>
 
-<sub>Snímky ukazují zkušební cluster s otevřenými filmy <a href="https://studio.blender.org/films/">Blender Studia</a> (CC BY); animace je zrychlená.</sub>
+<p align="center"><img src="docs/screenshots/demo.gif" alt="Ukázka: fronta s živým průběhem převodů, plán, workery a monitoring (zrychleně)" width="900"></p>
+
+<sub>Snímky ukazují zkušební cluster s otevřenými filmy <a href="https://studio.blender.org/films/">Blender Studia</a> (CC BY) a starými filmy, které jsou volným dílem; animace je zrychlená.</sub>
 
 ## Požadavky
 
@@ -138,11 +143,9 @@ HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHu
 
 - **Příprava bez bety** – až jí projde víc disků a filmů; totéž Smart Pre-Mux.
 - **Preset podle obrazu** – navrhnout *Analog*, nebo *Digital* podle samotného filmu (zrno, šum), ne jen podle roku.
-- **Chytrá fronta** – volitelně: Manager naplánuje, která úloha poběží na kterém workeru, aby celá fronta doběhla dřív; vybrané úlohy půjde dál upřednostnit.
-- **Doporučené nastavení workerů** – sloty procesoru i grafiky navržené podle hardwaru a krátkého testu; vlastní hodnoty zůstanou.
+- **Doporučené sloty grafiky** – podle krátkého testu, jako to už umí sloty procesoru; vlastní hodnoty zůstanou.
 - **TrueNAS a Unraid** – vyzkoušená instalace a hotové šablony.
 - **Režim Turbo** – rozdělit jeden dlouhý film na části, převést je na všech workerech najednou a spojit.
-- **Motivy vzhledu** – světlý, tmavý, OLED černý a další.
 - **ARM** – opustit betu po dalším testování na skutečných zařízeních (Raspberry Pi, ARM NAS).
 
 ## Podpora

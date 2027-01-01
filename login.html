@@ -1,27 +1,30 @@
 <!DOCTYPE html>
-<html lang="__LANG__" class="dark">
+<html lang="__LANG__" class="dark" data-theme="__THEME__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#020617">
+  <meta name="theme-color" content="__THEME_BAR__">
+  <!-- Barevné téma (2.19.0-dev.2): výchozí vloží Manager do data-theme, volbu „Jen v tomto prohlížeči“ použije skript ještě před vykreslením -->
+  <script>try { var hbT = localStorage.getItem('hb_theme') || ''; if (/^[a-z]+$/.test(hbT)) document.documentElement.setAttribute('data-theme', hbT); } catch (e) {}</script>
   <meta name="robots" content="noindex">
   <title>HB Manager</title>
   <link rel="icon" href="/favicon.ico">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/static/vendor/hb-fonts.css">
+  <link rel="stylesheet" href="/static/vendor/hb-themes.css">
   <style>
     *, *::before, *::after { box-sizing: border-box; }
-    html, body { margin: 0; min-height: 100%; background: #020617; color: #e2e8f0;
+    html, body { margin: 0; min-height: 100%; background: rgb(var(--b-slate-950)); color: rgb(var(--t-slate-200));
       font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
     body { display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px 16px; }
     body { flex-direction: column; gap: 18px; }
-    .card { width: 100%; max-width: 400px; background: #0f172a; border: 1px solid #1e293b; border-radius: 20px;
-      padding: 32px 28px 24px; box-shadow: 0 20px 50px rgba(0,0,0,.45), 0 0 60px rgba(25,224,200,.05); }
+    .card { width: 100%; max-width: 400px; background: rgb(var(--b-slate-900)); border: 1px solid rgb(var(--l-slate-800)); border-radius: 20px;
+      padding: 32px 28px 24px; box-shadow: 0 20px 50px rgb(0 0 0 / calc(0.45 * var(--shadow))), 0 0 60px rgba(25,224,200,.05); }
     .logo { display: flex; flex-direction: column; align-items: center; text-align: center; margin-bottom: 26px; }
     .logo svg { width: 84px; height: 84px; margin-bottom: 14px; }
-    .logo .eyebrow { font-size: 11px; font-weight: 800; letter-spacing: .18em; text-transform: uppercase; color: #5eead4; margin: 0 0 4px; }
-    .logo h1 { margin: 0; font-size: 26px; font-weight: 900; letter-spacing: -.01em; color: #fff; }
-    .logo p { margin: 6px 0 0; font-size: 13px; color: #94a3b8; }
+    .logo .eyebrow { font-size: 11px; font-weight: 800; letter-spacing: .18em; text-transform: uppercase; color: rgb(var(--t-teal-300)); margin: 0 0 4px; }
+    .logo h1 { margin: 0; font-size: 26px; font-weight: 900; letter-spacing: -.01em; color: rgb(var(--t-white)); }
+    .logo p { margin: 6px 0 0; font-size: 13px; color: rgb(var(--t-slate-400)); }
     /* logo: po načtení se rohy (workery) postupně rozsvítí a zůstanou – cluster je „sestavený“ */
     .lg-node { opacity: 0; animation: lgNode .45s ease-out forwards; }
     .lg-node.n1 { animation-delay: .55s; } .lg-node.n2 { animation-delay: .7s; } .lg-node.n3 { animation-delay: .85s; } .lg-node.n0 { animation-delay: .4s; }
@@ -31,26 +34,26 @@
     @keyframes lgHub { 0%, 45%, 100% { transform: scale(1); } 18% { transform: scale(1.08); } }
     @keyframes lgPing { 0% { opacity: .75; transform: scale(1); } 70%, 100% { opacity: 0; transform: scale(1.6); } }
     @media (prefers-reduced-motion: reduce) { .lg-node { animation: none; opacity: 1; } .lg-hub, .lg-ping { animation: none; } }
-    .brand { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #7f8ea3; }
+    .brand { display: flex; align-items: center; gap: 7px; font-size: 12px; color: rgb(var(--t-mute)); }
     .brand svg { width: 16px; height: 16px; }
-    .brand b { color: #cbd5e1; font-weight: 800; } .brand b span { color: #34d399; }
-    label { display: block; font-size: 12px; font-weight: 700; color: #cbd5e1; margin: 0 0 6px; }
-    input[type=password], input[type=text] { width: 100%; min-height: 46px; background: #090d16; border: 1px solid #334155;
-      border-radius: 10px; padding: 10px 12px; font-size: 16px; color: #f8fafc; outline: none; }
-    input[type=password]:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56,189,248,.18); }
+    .brand b { color: rgb(var(--t-slate-300)); font-weight: 800; } .brand b span { color: rgb(var(--t-emerald-400)); }
+    label { display: block; font-size: 12px; font-weight: 700; color: rgb(var(--t-slate-300)); margin: 0 0 6px; }
+    input[type=password], input[type=text] { width: 100%; min-height: 46px; background: rgb(var(--b-well)); border: 1px solid rgb(var(--l-slate-700));
+      border-radius: 10px; padding: 10px 12px; font-size: 16px; color: rgb(var(--t-slate-50)); outline: none; }
+    input[type=password]:focus { border-color: rgb(var(--l-sky-400)); box-shadow: 0 0 0 3px rgb(var(--l-sky-400) / 0.18); }
     .user { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
-    .row { display: flex; align-items: center; gap: 10px; margin: 16px 0 18px; font-size: 13px; color: #cbd5e1; cursor: pointer; user-select: none; }
-    .row input { width: 18px; height: 18px; accent-color: #0ea5e9; cursor: pointer; }
-    .hint { font-size: 12px; color: #94a3b8; margin: -12px 0 18px 28px; line-height: 1.4; }
-    button { width: 100%; min-height: 46px; border: 0; border-radius: 10px; background: #0284c7; color: #fff;
-      font-size: 15px; font-weight: 800; cursor: pointer; transition: background .15s; }
-    button:hover:not(:disabled) { background: #0ea5e9; }
+    .row { display: flex; align-items: center; gap: 10px; margin: 16px 0 18px; font-size: 13px; color: rgb(var(--t-slate-300)); cursor: pointer; user-select: none; }
+    .row input { width: 18px; height: 18px; accent-color: rgb(var(--b-sky-500)); cursor: pointer; }
+    .hint { font-size: 12px; color: rgb(var(--t-slate-400)); margin: -12px 0 18px 28px; line-height: 1.4; }
+    button { width: 100%; min-height: 46px; border: 0; border-radius: 10px; background: rgb(var(--b-sky-600)); color: rgb(var(--t-white));
+      font-size: 15px; font-weight: 800; cursor: pointer; transition: background .15s; --t-white: var(--on-solid); --t-slate-950: var(--on-bright); --t-slate-900: var(--on-bright); }
+    button:hover:not(:disabled) { background: rgb(var(--b-sky-500)); }
     button:disabled { opacity: .55; cursor: default; }
-    .pk { display: none; margin-top: 10px; background: transparent; border: 1px solid #334155; color: #e2e8f0; }
-    .pk:hover:not(:disabled) { background: #1e293b; }
-    .or { display: none; margin: 14px 0 0; font-size: 12px; color: #94a3b8; text-align: center; }
-    .err { min-height: 18px; margin: 12px 0 0; font-size: 13px; font-weight: 700; color: #fda4af; text-align: center; }
-    .foot { margin-top: 20px; padding-top: 14px; border-top: 1px solid #1e293b; font-size: 12px; color: #8796ab; text-align: center; line-height: 1.45; }
+    .pk { display: none; margin-top: 10px; background: transparent; border: 1px solid rgb(var(--l-slate-700)); color: rgb(var(--t-slate-200)); }
+    .pk:hover:not(:disabled) { background: rgb(var(--b-slate-800)); }
+    .or { display: none; margin: 14px 0 0; font-size: 12px; color: rgb(var(--t-slate-400)); text-align: center; }
+    .err { min-height: 18px; margin: 12px 0 0; font-size: 13px; font-weight: 700; color: rgb(var(--t-rose-300)); text-align: center; }
+    .foot { margin-top: 20px; padding-top: 14px; border-top: 1px solid rgb(var(--l-slate-800)); font-size: 12px; color: rgb(var(--t-mute)); text-align: center; line-height: 1.45; }
   </style>
 </head>
 <body>
@@ -86,6 +89,8 @@
               btn: 'Přihlásit se', or: 'nebo', pk: 'Přihlásit se passkey (otisk prstu / obličej)', pkfail: 'Přihlášení passkey se nepovedlo nebo bylo zrušeno.', bad: 'Nesprávné heslo.', wait: 'Příliš mnoho pokusů. Zkuste to znovu za {0} s.', net: 'Manager není dostupný. Zkuste to za chvíli.',
               foot: 'Zapomenuté heslo? Ve složce /data Manageru vytvořte prázdný soubor reset_admin_password, počkejte 10 sekund a obnovte stránku.' }
       };
+      var bar = getComputedStyle(document.documentElement).getPropertyValue('--b-slate-950').trim();
+      if (bar) document.querySelector('meta[name=theme-color]').content = 'rgb(' + bar.split(' ').join(', ') + ')';
       var lang = (document.documentElement.lang || 'en').slice(0, 2);
       var t = T[lang] || T.en;
       document.getElementById('sub').textContent = t.sub;

@@ -5,7 +5,9 @@
 Servisní úlohy = krátké práce pro záložku Příprava, které místo Manageru udělá worker:
   - "scan"     – HandBrakeCLI --scan celého zdroje nebo jednoho titulu (soubor, DVD, ISO),
   - "bd_title" – titul Blu-ray s ověřením playlistu (při nesouladu worker sám přečísluje a naskenuje správný titul),
-  - "frames"   – náhledy (2.16.0-dev.7, prep_frames.py): JPEG z vybraných míst titulu (worker_core.svc_frames).
+  - "frames"   – náhledy (2.16.0-dev.7, prep_frames.py): JPEG z vybraných míst titulu (worker_core.svc_frames),
+  - "bench"    – krátký test rychlosti jednoho určitého workeru (2.19.0-dev.6, worker_tune.py, run_on): bez zdroje, jen když worker nic
+    nedělá, bez ohledu na „Pomáhat s přípravou úloh“ a příjem úloh.
 Manager čte strukturu disků sám (prep.py); sken (dekódování obrazu) dá workeru nebo ho udělá sám.
 
 Kdo sken udělá (2.16.0-dev.19): ten, kdo ho podle odhadu dokončí nejdřív – počítají se volná místa i skeny, které už
@@ -25,7 +27,7 @@ Pravidla:
   nepřevádí, off = ne; přímý přístup ke zdrojům (ne přes HTTP relay); u skenu stejná verze HandBrake jako Manager (jiná
   verze může dát jiná čísla stop) – náhledy dělá FFmpeg, ty verzi HandBrake nehlídají. Worker ≤ 2.16.0-dev.18 dělá
   jednu servisní úlohu po druhé. Omezení rozlišení workeru se na ně nevztahuje.
-- Pozastavený worker (vypnutý příjem úloh, pozastavený cluster, režim NIGHT mimo 22–6) jen s volbou
+- Pozastavený worker (vypnutý příjem úloh, pozastavený cluster, režim NIGHT mimo svůj čas) jen s volbou
   „I při pozastavení“ (WorkerPolicy.svc_paused, výchozí vypnuto).
 - Pořadí: zdroj otevřený v detailu (posledních 20 s), pak zaškrtnuté tituly, pak zbytek dávky; jinak podle pořadí.
 - Worker hlásí průběh nejvýš po 5 s; po 20 s bez hlášení se úloha vrátí a ten worker ji už nedostane. Odhlášený worker
@@ -47,9 +49,9 @@ import manager_core as mc
 
 PROTO = 1                       # verze dohody Manager ↔ worker (worker posílá proto=1)
 MIN_VERSION = "2.16.0-dev.6"
-KINDS = ("scan", "bd_title", "frames")
+KINDS = ("scan", "bd_title", "frames", "bench")
 HB_KINDS = ("scan", "bd_title")                     # potřebují stejnou verzi HandBrake jako Manager
-KIND_MIN_VERSION = {"frames": "2.16.0-dev.7"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
+KIND_MIN_VERSION = {"frames": "2.16.0-dev.7", "bench": "2.19.0-dev.6"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
 WHERE_MODES = ("auto", "fallback", "workers", "manager")
 HELP_MODES = ("busy", "idle", "off")
 LOCAL = ""                      # Manager v plánu a v naučených časech
@@ -156,19 +158,21 @@ def _prio(t, now) -> int:
     return int(t["prio"])
 
 
+def version_has(version: str, kind: str) -> bool:
+    """Umí tahle verze workeru daný druh úlohy (podle čísla verze)?"""
+    try:
+        return mc._version_tuple(str(version or "")) >= mc._version_tuple(KIND_MIN_VERSION.get(kind, MIN_VERSION))
+    except Exception:
+        return False
+
+
 def kind_ok(kind: str, info: dict) -> bool:
     """Umí worker tenhle druh úlohy? (posílá ho v seznamu druhů a má na něj dost novou verzi)"""
     if not kind:
         return True
     if kind not in (info.get("kinds") or ()):
         return False
-    need = KIND_MIN_VERSION.get(kind)
-    if not need:
-        return True
-    try:
-        return mc._version_tuple(str(info.get("version") or "")) >= mc._version_tuple(need)
-    except Exception:
-        return False
+    return kind not in KIND_MIN_VERSION or version_has(info.get("version"), kind)
 
 
 def _worker_ok(name: str, info: dict, now: float, hb: str = None, kind: str = None) -> bool:
@@ -179,6 +183,8 @@ def _worker_ok(name: str, info: dict, now: float, hb: str = None, kind: str = No
     if not info.get("ver_ok") or info.get("proto") != PROTO:
         return False
     if info.get("help") == "off" or not info.get("direct"):
+        return False
+    if any(_tasks[i]["kind"] == "bench" for i in _running.get(name, ()) if i in _tasks):      # test rychlosti nic nesmí rušit
         return False
     if _blocked.get(name, 0) > now:
         return False
@@ -284,7 +290,7 @@ def _plan_locked(now: float, polling: str = None) -> dict:
     if polling is None and _plan_cache[0] == _rev[0] and abs(now - _plan_cache[1]) < 0.2:
         return _plan_cache[2]
     mode = where()
-    wait = [t for t in _tasks.values() if t["state"] == "wait"]
+    wait = [t for t in _tasks.values() if t["state"] == "wait" and not t.get("to")]
     out = {}
     if wait:
         wait.sort(key=lambda t: (_prio(t, now), t["created"], t["id"]))
@@ -390,8 +396,8 @@ def status() -> dict:
     """Přehled pro web a testy."""
     now = time.monotonic()
     with _cv:
-        return {"where": where(), "waiting": sum(1 for t in _tasks.values() if t["state"] == "wait"),
-                "waiting_kinds": sorted({t["kind"] for t in _tasks.values() if t["state"] == "wait"}),
+        return {"where": where(), "waiting": sum(1 for t in _tasks.values() if t["state"] == "wait" and not t.get("to")),
+                "waiting_kinds": sorted({t["kind"] for t in _tasks.values() if t["state"] == "wait" and not t.get("to")}),
                 "running": {w: sorted(ids) for w, ids in _running.items() if ids}, "local": len(_local_run),
                 "workers": sorted(n for n, i in _polls.items() if _worker_ok(n, i, now)),
                 "counts": dict(_counts)}
@@ -528,6 +534,53 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
             _changed_locked()
 
 
+def worker_can(worker: str, kind: str) -> bool:
+    """Ptá se worker na servisní úlohy a umí tenhle druh?"""
+    with _cv:
+        i = _polls.get(worker)
+        return bool(i and time.monotonic() - i["ts"] <= 2 * POLL_IDLE_S and i.get("ver_ok") and i.get("proto") == PROTO and kind_ok(kind, i))
+
+
+def run_on(worker: str, kind: str, args: dict, should_stop, on_status=None, on_frac=None) -> dict:
+    """Úloha pro jednoho určitého workera (krátký test rychlosti); čeká, až ji udělá nebo až should_stop() řekne dost. Když worker odejde
+    nebo test vrátí, začne znovu. on_status("wait" / "worker", jméno) po každé změně."""
+    now, last = time.monotonic(), None
+    with _cv:
+        tid = next(_seq)
+        t = _tasks[tid] = {"id": tid, "kind": kind, "cls": "", "sid": 0, "rel": "", "args": dict(args or {}), "prio": 0, "hb": "", "state": "wait", "worker": None,
+                           "since": now, "seen": now, "run_since": now, "busy": False, "k": 1, "excluded": set(), "result": None, "frac": 0.0, "tries": 0,
+                           "created": now, "only": False, "to": worker}
+        _changed_locked()
+    try:
+        while True:
+            stop = should_stop()                            # mimo zámek (viz run)
+            with _cv:
+                if t["state"] == "done":
+                    return t["result"]
+                if stop:
+                    _cancel_locked(t)
+                    return {"ok": False, "err": "cancelled", "cancelled": True}
+                if t["state"] == "run" and time.monotonic() - t["seen"] > LEASE_S:
+                    _requeue_locked(t, t["worker"], exclude=False)
+                if t["tries"] >= MAX_TRIES:
+                    return {"ok": False, "err": "svc_failed"}
+                st, frac = t["state"], t["frac"]
+                _cv.wait(0.5)
+            if on_frac:
+                on_frac(frac if st == "run" else 0.0)
+            if on_status and st != last:
+                last = st
+                on_status("worker" if st == "run" else "wait", worker)
+    finally:
+        with _cv:
+            if _tasks.get(tid) is t:
+                if t["state"] == "run":                     # nikdo už na výsledek nečeká, worker ať skončí (2.19.0-dev.7)
+                    _cancel_locked(t)
+                elif t["state"] != "cancel":
+                    _tasks.pop(tid, None)
+            _changed_locked()
+
+
 def _result_counts(data) -> bool:
     """Počítá se čas tohoto skenu do odhadu? Jen povedený sken bez přečíslování titulů (to trvá několikrát déle)."""
     if not isinstance(data, dict) or data.get("cancelled") or data.get("numbering") or data.get("renumbered"):
@@ -610,9 +663,10 @@ def forget_worker(worker: str):
 
 # ------------------------------------------------------------------------------ strana workeru (main.py)
 def poll(worker: str, version: str, proto: int, busy: bool, direct: bool, hb: str, night: bool, kinds,
-         help_mode: str, help_paused: bool, enabled: bool, slots=None, running=None) -> dict:
+         help_mode: str, help_paused: bool, enabled: bool, slots=None, running=None, clear: bool = True) -> dict:
     """Dotaz workeru. help_mode / help_paused / enabled = jeho volby z databáze (main.py), slots = kolik úloh zvládne
     najednou, running = id úloh, které právě dělá (oboje posílá worker od 2.16.0-dev.19; starší dělá jednu po druhé).
+    clear = worker nemá podle databáze žádnou úlohu (jen kvůli testu rychlosti).
     Vrací úlohy, které má začít ("tasks"; starší worker čte jen první – "task")."""
     now = time.monotonic()
     help_mode = sanitize_help(help_mode)
@@ -643,10 +697,16 @@ def poll(worker: str, version: str, proto: int, busy: bool, direct: bool, hb: st
                 if t is not None and t["state"] == "run" and now - t["run_since"] > LOST_S:
                     _requeue_locked(t, worker, exclude=False)
         free = n_slots - len(_running.get(worker) or ())
-        if free <= 0 or not _worker_ok(worker, info, now):
+        mine = next((t["id"] for t in _tasks.values() if t.get("to") == worker and t["state"] == "wait"), None)
+        if mine is not None and not busy and kind_ok(_tasks[mine]["kind"], info):
+            if not clear or _running.get(worker) or not info["ver_ok"] or info["proto"] != PROTO:
+                return out                              # test rychlosti čeká, až worker dodělá, co má – nic dalšího mu nedávat
+            take = [mine]
+        elif free <= 0 or not _worker_ok(worker, info, now):
             return out
-        plan = _plan_locked(now, polling=worker)
-        take = [tid for tid, (who, start) in plan.items() if who == worker and start <= now + 0.05][:free]
+        else:
+            plan = _plan_locked(now, polling=worker)
+            take = [tid for tid, (who, start) in plan.items() if who == worker and start <= now + 0.05][:free]
         for tid in take:
             t = _tasks[tid]
             t["state"] = "run"
@@ -657,7 +717,7 @@ def poll(worker: str, version: str, proto: int, busy: bool, direct: bool, hb: st
             _running.setdefault(worker, set()).add(tid)
             t["k"] = len(_running[worker])
             out["tasks"].append({"id": t["id"], "kind": t["kind"], "rel": t["rel"], "args": dict(t["args"]),
-                                 "yield_on_busy": help_mode == "idle", "lease_s": LEASE_S})
+                                 "yield_on_busy": help_mode == "idle" or t["kind"] == "bench", "lease_s": LEASE_S})
         if take:
             out["task"] = out["tasks"][0]
             _changed_locked()

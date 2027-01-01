@@ -18,9 +18,9 @@ A **worker** is a computer that encodes. You can mix Windows PCs and laptops wit
 
 `HBWorker.exe` is signed by your own Manager (each Manager creates its own signing key in `/data/certs/` – no private key is in this repository). **Python** is needed: the launcher finds an existing installation, and only if none is found installs the newest Python automatically (winget, otherwise python.org – only an installer with a valid Python Software Foundation signature is run).
 
-**From GitHub Releases** – download [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), extract it and run `HBWorker.exe`. The first-run wizard automatically searches for the Manager on your LAN (UDP 8383) – click **Verify** (or **Find** in the main window) to retry, or enter the Manager address manually.
+**From GitHub Releases** – download [`HB-Worker-Windows.zip`](https://github.com/maseklab/hb-cluster/releases/latest/download/HB-Worker-Windows.zip), extract it and run `HBWorker.exe`. The first-run window finds the Manager on your LAN (UDP 8383) and checks its address by itself – click **Find** to search again, or enter the address manually.
 
-**The worker window** looks like the Manager in the browser and has three tabs. Job intake, the power mode, *Pause encodes* and *Quit* are always at the top, the load of the computer is at the bottom.
+**The worker window** looks like the Manager in the browser, in the same color theme, and has three tabs. Job intake, the power mode, *Pause encodes* and *Quit* are always at the top, the load of the computer is at the bottom.
 - **Jobs** – one card per job: the film, its source, what the worker is doing right now, speed and remaining time. When something needs you (the folders are not available, the worker waits for approval, another Manager answers), a bar at the top says what and has the right button.
 - **Settings** – *Connection* (Manager address, worker name, Inputs and Outputs folders; *Folders from the Manager* fills in the ones set in the Manager; saved with *Save and check*), *Startup and window*, *Performance and sleep* (power mode with selected cores, keeping the computer awake, waking it up), *Prepare* (help with scans and previews) and *Program* (graphics card test, worker folder, uninstall). Everything except the connection is saved right away.
 - **Log** – the same log as *Live logs* in the Manager, with a filter for encodes and errors.
@@ -44,7 +44,7 @@ services:
     environment:
       - WORKER_NAME=Linux-Worker-1             # name shown in the Manager
       - MANAGER_URL=http://192.168.1.100:8383  # address of your Manager
-      - TZ=UTC                                 # set your timezone (used for NIGHT power mode 22:00-06:00)
+      - TZ=UTC                                 # set your timezone (the NIGHT power mode goes by it)
     volumes:
       - ./data:/data                           # temp, tools and log of the worker (NAS/Portainer: absolute path)
       - /mnt/nas/inputs:/inputs:ro             # without access to the NAS leave out both lines –
@@ -122,17 +122,37 @@ Expect much lower speed than a desktop PC: x265 on a Raspberry Pi 5 encodes 1080
 
 The worker card has two parts: **CPU** (CPU and memory load, slots, *Resolution*, power mode, *Prefer 4K*) and **Graphics** (every graphics card with its load, its video memory if it has its own, its slots and the encoders it tested). In the load bars grey is the whole computer or card and blue the HB Cluster jobs.
 
-- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting sets which jobs the worker takes for CPU encoding; graphics card jobs follow the slots of each graphics card below.
+- **Slots** – a job takes slots by its target resolution: **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker has 4 slots by default (1× 4K, 2× 1080p, 4× SD…), a 1080p worker 2, an SD-only worker 1. You can change it on the worker card. The *Resolution* setting sets which jobs the worker takes for CPU encoding; graphics card jobs follow the slots of each graphics card below. With the [smart queue](encoding.md#smart-queue) on, *Resolution* is not used and the plan decides where 4K goes; on a worker with fewer than 4 slots it runs alone.
 - **Power mode** (worker card in the Manager or the worker window):
   - **AUTO** – on Windows ECO while you use the computer and FULL after 3 minutes of inactivity; FULL on Linux.
   - **FULL** – all threads, below-normal priority.
   - **ECO** – fewer threads, lower priority; the computer stays usable.
-  - **NIGHT** – FULL from 22:00 to 06:00, otherwise ECO (or E-cores).
+  - **NIGHT** – FULL at night, otherwise ECO (or E-cores). The hours are 22:00–06:00; you can change them for each worker on its card. The local time of the worker applies, in a container the one set by `TZ`.
   - **HYBRID ECO** – only efficiency cores on CPUs with P- and E-cores.
   - **CUSTOM** – choose exact cores (P-cores / E-cores / SMT); the core selection appears on the worker card when you choose CUSTOM.
 - **Graphics card slots** – how many jobs run at once on a graphics card, set separately for each card (default 1, 0 = that card takes no jobs). They are separate from the CPU slots above – see [Graphics card encoding](encoding.md#graphics-card-encoding-beta).
-- **Prefer 4K** – the worker takes 4K jobs first.
+- **Prefer 4K** – the worker takes 4K jobs first. Not used while the [smart queue](encoding.md#smart-queue) is on.
 - **Job intake** – a worker with intake off finishes its running jobs and takes no new ones. **Stop** cancels its running jobs immediately and turns intake off.
+
+## Speed test and suggested settings
+
+How many encodes at once pay off, and whether a computer is any good for 4K, differs from one to another. HB Cluster finds out with a short test: for about two minutes the worker encodes a clip it makes by itself – first once, then twice at a time, on a large processor also four times – and the result is thrown away. It does not touch Inputs or Outputs.
+
+- **A new worker** is tested right after it connects for the first time, before its first film, and its *Slots* and *Resolution* are set by the result. *Set up by hand* on its card skips the test, and what you change yourself in the meantime stays. Turn it off for all in *Settings → General → Advanced options → Test a new worker*.
+- **Workers you already have** never change by themselves. *Test* on the worker card measures them too – once the running encodes are done – and only offers *Use the suggestion*.
+- **The card says** how fast an average film in 1080p would be encoded, how much two encodes at once add, and why the computer is not suggested for 4K: too little memory (less than about 12 GB), or a 4K film would take longer than the limit of the smart queue (24 hours).
+- **Time estimates and the [smart queue](encoding.md#smart-queue)** use the measured speed right away, so they know a new worker before it finishes its first film.
+- When the processor or the memory changes, the card suggests testing again.
+
+## Waking a computer
+
+A computer that sleeps or is switched off can be woken up from the Manager over the network (Wake on LAN) – with the sun icon on the worker card, in *Monitoring*, or right from the advice in the *Plan* of the smart queue. The signal is sent by the Manager and also by the workers that are online, so it works even when the Manager runs in a Docker bridge network.
+
+- **The computer has to allow it:** connect it by cable (Wi-Fi usually does not work), turn on *Wake on LAN* in its BIOS (UEFI) and in Windows open *Device Manager → network adapter → Power Management → Allow this device to wake the computer*. The worker checks the Windows part itself; when it is off, the icon tells you.
+- **From sleep** the worker continues within a minute. **A switched-off computer** only turns on – the worker starts after you sign in to Windows. If the computer does not report within a few minutes, its card says so.
+- The Manager needs to have seen the worker at least once since version 2.19; it remembers the address of its network card.
+
+A Windows worker that lets the computer sleep also wakes it up by itself every half an hour to look for work (*Settings → Performance and sleep*).
 
 ## Updates
 

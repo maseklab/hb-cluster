@@ -4,7 +4,7 @@
 
 ## Where jobs come from
 
-**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
+**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. A TV series goes to the queue as a whole or by seasons, and each season can have its own preset. A film that was already converted, also from another file or another release, says so and waits for a check, so it is not converted twice by accident. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
 
 **HandBrake** – HB Cluster does not invent its own encoding settings. You can also prepare jobs in desktop **HandBrake** – one movie at a time with its own preset, RF, crop, filters, audio and subtitle tracks, or a whole folder with one preset – and export the queue as `.json`. Every job keeps exactly those settings.
 
@@ -12,7 +12,36 @@ Import the queue by dropping the `.json` file anywhere on the Manager page, with
 
 ## Weighted slots
 
-Each worker has a number of **slots**; a job takes slots by its target resolution – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker (4 slots) can therefore run 1× 4K, 2× 1080p, 1× 1080p + 2× SD or 4× SD at once. The Manager hands out jobs by queue order, free slots and the *Prefer 4K* setting, so strong machines get the heavy titles. Jobs for a graphics card encoder do not use these slots – see [Graphics card encoding](#graphics-card-encoding-beta).
+Each worker has a number of **slots**; a job takes slots by its target resolution – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. A 4K-capable worker (4 slots) can therefore run 1× 4K, 2× 1080p, 1× 1080p + 2× SD or 4× SD at once. The Manager hands out jobs by queue order, free slots and the *Prefer 4K* setting, so strong machines get the heavy titles, or by the plan of the [smart queue](#smart-queue). Jobs for a graphics card encoder do not use these slots – see [Graphics card encoding](#graphics-card-encoding-beta).
+
+## Smart queue
+
+Without it, a free worker takes the first job in the queue that it can. A long film then easily ends up on the slowest machine and short films wait behind it. The **smart queue** learns from your finished jobs how fast each worker really is and plans which film goes where and when, so that the whole queue is done as soon as possible – and never later than it would be without the plan. Along the way short films go first, so most of them are done much sooner.
+
+Choose in **Settings → General**:
+
+- **Off** – jobs go out in queue order, as before.
+- **Plan only** (default) – jobs still go out in queue order, but the *Queue* tab also shows how the plan would hand them out.
+- **On** – workers get jobs by the plan. If the plan cannot be calculated, queue order applies until it can.
+
+Once at least 5 films were finished in the last 7 days, the same page compares both ways on your own films: how long the average film took from adding to done, and how long it would have taken the other way.
+
+When it is on:
+
+- **Every waiting job says** when it starts, on which worker, when it will be done and why. Jobs that start in more than 3 hours show only an approximate time, because the plan can still change. The *Plan* view shows the same as a timeline for each machine.
+- **Shorter films go before longer ones**, similar ones keep the queue order. The longer a film waits, the more it counts, so no film waits forever.
+- **A worker may stand idle on purpose** although something is waiting: the waiting films will be done sooner on other machines. A Windows computer can then go to sleep.
+- **4K goes where it pays off.** The plan decides about it by how fast each worker is, so *Resolution* and *Prefer 4K* on the worker card are not used. On a worker with fewer than 4 slots a 4K film runs alone. A computer with less than 12 GB of memory gets no 4K, and a new worker follows its *Resolution* until it finishes its first encode.
+- **No 4K film takes days on a slow computer.** When a 4K encode would take more than 24 hours on a machine and another one can do it faster, the film waits for the faster one. When it would take longer everywhere, the fastest machine gets it. The limit is in *Settings → General → Advanced options* (0 = no limit).
+- *Slots*, job intake and graphics card slots stay fixed rules.
+- **Advice above the plan** – when a computer that sleeps, is switched off or has its job intake off would help a lot, *Plan* says how much sooner everything would be done, and offers to [wake it up](workers.md#waking-a-computer) or to turn its intake on.
+
+**Place in the queue** – the icon on a waiting job, also for several selected jobs – replaces the arrows. The menu shows for every choice when the film would be done:
+
+- **Right now** – the job starts on the computer where it will be done first. Other encodes there are paused and continue afterwards.
+- **Next** – the first free place on the computer where it will be done first.
+- **Last** – after all others.
+- **Only on… / Not on…** – chosen workers. This applies even when the smart queue is turned off later.
 
 ## CPU encoding into `.mkv`
 
@@ -23,6 +52,7 @@ HB Cluster is built for software encoding (**x265, x264, SVT-AV1**) where qualit
 - **Clean subtitles** – analyse subtitle packets and drop empty or duplicate tracks.
 - **Forced subtitles** – create a separate forced track during encoding and remove it again if it stays empty. Forced subtitles always get the *forced* flag in the MKV – also those that are forced in the source or in a file named `Film.en.forced.srt` – so players turn them on by themselves; HandBrake alone does not write it. The *hearing impaired* (SDH), *original language*, *commentary* and *audio description* flags of a source file are kept the same way.
 - **Audio that begins late** – when an audio track starts more than half a second after the picture, the start is filled with silence; Plex cannot transcode a file without it. AC3, E-AC3, FLAC and PCM are filled without loss, AAC and MP3 are encoded again; DTS, TrueHD and Atmos stay as they are, and a language that has no AC3 gets one from the start (*Compatibility Track*). The repair compares the picture and all other tracks with the original; if anything differs, the film is saved unchanged with a note. On by default, see *Advanced options*. It is done by the core of [TrackForge](https://github.com/maseklab/trackforge).
+- **Gap inside the audio** – in some films a part of an audio track is missing in the middle: a dub put together from pieces, or a disc made of clips with shorter audio than picture. HandBrake cannot copy such a track without skipping a piece of the film of the same length. The worker therefore leaves it out and adds it from the source after the conversion, unchanged and in its place, so the film stays complete. It recognizes the gap from the track details in the MKV, also after Pre-Mux; in a file without these details it shows during the conversion, which then starts once more. This needs MKV as the output. Straight from a disc without Pre-Mux, for a part of a film that does not begin at its start and for MP4, the job only says that frames are missing and how many.
 - **ASS / SSA → SRT** – for players that cannot render ASS and burn it in (e.g. Plex on a TV). *Keep ASS and add SRT* puts SRT first and keeps the original default / forced flags; *Replace* keeps only SRT.
 - **MKV statistics** – write exact track statistics into the MKV header (`mkvpropedit`).
 
@@ -114,7 +144,7 @@ The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip**
 
 ## Queue, monitoring and statistics
 
-- Drag & drop ordering, move to top / bottom, postpone, requeue, cancel – with two-click confirmation for destructive actions.
+- Drag & drop ordering, move to top / bottom (with the [smart queue](#smart-queue) on, *Place in the queue* instead), postpone, requeue, cancel – with two-click confirmation for destructive actions.
 - **Time estimates** for every waiting job and for the whole queue. They learn from finished jobs: how fast each worker really encoded jobs with the same encoder, encoder preset, filters, resolution and RF (copying and pauses are not counted; jobs slowed down by the network count very little). Hover the ≈ badge to see the worker and how many similar jobs the estimate is based on. Monitoring shows how accurate the estimates have been.
 - Live FPS and progress, **live logs** of the Manager and every worker in one timeline (shown in your browser's time zone, kept after a Manager restart).
 - **Statistics** that survive clearing the history: total space saved and speed profiles of every worker by resolution, encoder, preset, RF and bitrate.

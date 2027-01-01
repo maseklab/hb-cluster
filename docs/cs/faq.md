@@ -6,7 +6,10 @@
 Zkontrolujte, že worker dosáhne na adresu Manageru (`MANAGER_URL` u Linuxu, adresa v okně Windows workeru) a že port **8383** neblokuje firewall. Podívejte se do logu workeru – **Živé logy** v Manageru, `docker logs <kontejner>` u Linux workeru nebo log v okně Windows workeru.
 
 **Nový worker nedostává žádné úlohy.**
-Pokud je zapnuté přihlášení (a s ním schvalování workerů), čeká na vás – viz oranžový štítek v hlavičce nebo horní část záložky **Workery**. Zkontrolujte také, že má zapnutý **příjem úloh** a volné sloty. *Nevidí složky* na jeho kartě znamená, že se worker nedostane do složek Inputs a Outputs – viz další otázka.
+Pokud je zapnuté přihlášení (a s ním schvalování workerů), čeká na vás – viz oranžový štítek v hlavičce nebo horní část záložky **Workery**. První minuty se také může měřit jeho rychlost, na kartě je to napsané ([test rychlosti](workers.md#test-rychlosti-a-doporučené-nastavení)). Zkontrolujte i to, že má zapnutý **příjem úloh** a volné sloty. *Nevidí složky* na jeho kartě znamená, že se worker nedostane do složek Inputs a Outputs – viz další otázka.
+
+**Worker stojí, i když ve frontě něco čeká.**
+Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) to může být záměr – na kartě workeru je *Stojí záměrně* a čekající filmy budou na jiných strojích hotové dřív. Jinak zkontrolujte na jeho kartě *Rozlišení* a sloty a jestli úlohy nemají nastavené *Jen na…* jiný worker.
 
 **Windows worker nemá přístup ke složkám na NASu.**
 Zadejte SMB účet v **Nastavení → Úložiště a síť** (*Nastavit / Změnit SMB účet → Uložit a otestovat*, případně *Otestovat SMB & Uložit cesty*). Složky se zadávají jako UNC cesty, např. `\\nas\video\inputs` (chybějící `\\` na začátku se doplní samo). Worker, který své složky minutu nevidí, zatím pracuje přes Manager, jen pomaleji – na kartě je pak oranžově *Přes Manager*. Když počítač k NASu přístup vůbec nemá, smažte v okně workeru obě složky (**Nastavení → Připojení**, *Uložit a ověřit*) a worker je přestane hledat.
@@ -25,6 +28,9 @@ Nová verze Manageru je vydaná, ale obraz workeru stejné verze zatím ne. Mana
 
 **Zapomněl jsem heslo do webu.**
 Ve složce `/data` Manageru vytvořte prázdný soubor `reset_admin_password` a počkejte 10 sekund – přihlášení se vypne.
+
+**Co znamenají barvy?**
+Ve webu i v okně Windows workeru totéž: **zelená** běží, hotovo nebo online · **tyrkysová** přenos souborů (kopie, Pre-Mux, ukládání) · **oranžová** pozastaveno nebo je potřeba vaše pozornost · **červená** chyba · **modrá** čeká ve frontě, výběr a tlačítka · **indigová** worker spí, nebo hotový film čeká na vypnutý worker · **fialová** aktualizace · šedá jen údaj. Barevná témata v **Nastavení → Vzhled** mění pozadí, význam barev nikdy.
 
 **Běží to na Raspberry Pi?**
 Ano, v betě: Manager i Linux worker běží na 64bitovém ARM (Raspberry Pi 4 / 5 s 64bitovým systémem, ARM NAS). Viz [ARM (beta)](workers.md#arm-arm64--beta). Když se připojí první ARM worker, Manager stáhne nástroje pro ARM (minuta či dvě); do té doby worker ukazuje *Čeká na nástroje*.
@@ -70,6 +76,9 @@ Ikona se načítá z tohoto repozitáře. V [docs/brand/icons](../brand/icons/) 
 
 **Worker píše „Jiný Manager – nic nepřijímám“.**
 Worker je navázaný na jiné ID Manageru, než má Manager, který teď odpovídá na jeho adrese (např. po přeinstalaci Manageru s prázdným `/data`). Je-li tento Manager ten správný, navažte worker znovu – viz [Workery zůstávají u svého Manageru](security.md#workery-zůstávají-u-svého-manageru).
+
+**Můžu po převodu smazat zdroj?**
+Worker každý hotový film kontroluje: délku, zvukové stopy a titulky, obraz i vynechané snímky. Oranžový štítek u úlohy v *Dokončených* řekne, na co se napřed podívat – třeba *Kratší o 12 min*, když se zdroj nestáhl celý. HB Cluster sám ve složce Inputs nikdy nic nemaže ani nemění.
 
 **Hotový soubor má v názvu `[ID 1234]`.**
 V Outputs už byl soubor stejného jména. HB Cluster existující soubor nikdy nepřepíše, nový proto dostal do názvu ID úlohy; skutečné jméno je v logu i v **Dokončených**.

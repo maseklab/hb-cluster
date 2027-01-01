@@ -148,10 +148,10 @@ class JsonSaver:
             self._pending[path] = (txt, mode, self._seq)
             self._queued[path] = self._seq
             seq = self._seq
+            if self._th is None or not self._th.is_alive():        # pod zámkem, ať vlákno nevznikne dvakrát
+                self._th = threading.Thread(target=self._loop, name="hb-json-saver", daemon=True)
+                self._th.start()
             self._cv.notify()
-        if self._th is None or not self._th.is_alive():
-            self._th = threading.Thread(target=self._loop, name="hb-json-saver", daemon=True)
-            self._th.start()
         return seq
 
     def last(self, path: str) -> int:
@@ -968,8 +968,9 @@ class WorkerRegistry:
             state_changed = False
             if rec is None:
                 pend = sum(1 for r in self.keys.values() if r.get("status") == "pending")
-                if pend >= self.MAX_PENDING:
-                    return "pending"          # ochrana proti zahlcení žádostmi – další se nezapisují
+                invited = now < self.auto_until or bool(join_token and self.join_valid(join_token, need_join=True))
+                if pend >= self.MAX_PENDING and not invited:
+                    return "pending"          # ochrana proti zahlcení žádostmi – další se nezapisují; pozvaný worker ale projde (2.19.0-dev.7)
                 rec = {"id": kh[:12], "name": name, "first_seen": now, "last_seen": now, "ip": ip,
                        "version": version, "status": "pending"}
                 self.keys[kh] = rec
@@ -1090,8 +1091,10 @@ class WorkerRegistry:
             elif action == "reject":
                 r["status"] = "rejected"
                 r["until"] = time.time() + self.REJECT_SEC
+                r.pop("prev_name", None)      # odmítnutý se návratem ke starému jménu sám neschválí (2.19.0-dev.7)
             elif action == "ignore":
                 r["status"] = "ignored"
+                r.pop("prev_name", None)
                 r.pop("until", None)
             elif action == "remove":
                 self.keys.pop(kh, None)

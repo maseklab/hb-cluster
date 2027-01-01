@@ -502,6 +502,39 @@ def hb_audio_tracks(audio: list) -> list:
     return out
 
 
+PREMUX_SHORT_CLIP_S = 3.0        # = worker_core.PREMUX_SHORT_CLIP_S
+_PM_FAMILY = {0x81: "ac3", 0x83: "ac3", 0x84: "ac3", 0xA1: "ac3", 0x82: "dts", 0x85: "dts", 0x86: "dts", 0xA2: "dts"}
+_PM_SOUND = {12: 6}, {12: 5, 14: 4}      # kanály „stereo i vícekanálový“ a dvojí vzorkování – o rozdílu nic jistého neříkají
+
+
+def premux_kind(items: list) -> str:
+    """Jak jde titul složit do jednoho souboru (Smart Pre-Mux) podle tabulek stop v playlistu (2.19.0-dev.1): "" = klipy na sebe
+    navazují, "film" = klipu před filmem chybí zvuk (worker ho vezme jen z klipů, které ho mají), "no" = delší klip má jiný obraz
+    nebo zvuk v jiném formátu a spojit nejde. Stejné pravidlo jako worker_core.premux_clips_rule, shodu hlídá test t97."""
+    clips = [((it["out"] - it["in"]) / float(TICKS_PER_SEC),
+              {s["pid"]: (s["coding"], VIDEO_HEIGHT.get(s.get("format", ""), 0)) for s in it["stn"]["video"]},
+              {s["pid"]: (_PM_FAMILY.get(s["coding"], s["coding"]), *(m.get(v, v) for m, v in zip(_PM_SOUND, s["key"][5:7]))) for s in it["stn"]["audio"]}) for it in items[:61]]
+    if not 2 <= len(clips) <= 60 or not all(c[1] for c in clips):
+        return ""
+    main = max(range(len(clips)), key=lambda i: clips[i][0])
+    _, video, audio = clips[main]
+    pic = [any(v.get(p) != f for p, f in video.items()) for _, v, _ in clips]
+    snd = [any(a.get(p) != f for p, f in audio.items()) for _, _, a in clips]
+    if not any((x or y) and (dur > PREMUX_SHORT_CLIP_S or not a) for (dur, _, a), x, y in zip(clips, pic, snd)):
+        return ""
+    has = [set() for _ in clips]
+    for pid, f in audio.items():
+        for rng in (range(main, -1, -1), range(main, len(clips))):
+            for i in rng:
+                if clips[i][2].get(pid) != f:
+                    break
+                has[i].add(pid)
+    lost = any(dur > PREMUX_SHORT_CLIP_S and set(a) - h and (set(a) & set(audio) - h or set(audio) - h) for (dur, _, a), h in zip(clips, has))
+    if any(pic) or lost:
+        return "no" if any((x or y) and dur > PREMUX_SHORT_CLIP_S for (dur, _, _), x, y in zip(clips, pic, snd)) else ""
+    return "film" if any(set(audio) - has[i] for i in range(main)) else ""
+
+
 def _title_view(pl: dict, hb_index: int, sizes: dict, clpi: dict) -> dict:
     """Údaje titulu pro tabulku a detail: obraz z prvního úseku, zvuk a titulky z úseku, který vybere HandBrake
     (hlavní i vedlejší zvuk, titulky PGS včetně titulků pro obraz v obraze – jako v seznamu stop HandBrake)."""
@@ -523,7 +556,9 @@ def _title_view(pl: dict, hb_index: int, sizes: dict, clpi: dict) -> dict:
     subs = [{"lang": s.get("lang", "und"), "codec": s.get("codec", ""), "pid": s.get("pid", 0)}
             for s in (stn_a.get("pg") or []) + (stn_a.get("pip_pg") or []) if s.get("coding") == 0x90][:64]
     size = sum(_clip_size(it["clip"], sizes, clpi, it["in"], it["out"]) for it in items)
+    pm = premux_kind(items)
     return {
+        **({"premux": pm} if pm else {}),
         "hb": hb_index,
         "mpls": pl["name"],
         "num": pl["num"],
@@ -843,10 +878,18 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
     want = want[:6000 - len(mpls_order)] + mpls_order
     os.makedirs(tmp_dir, exist_ok=True)
     tmp_real = os.path.realpath(tmp_dir)
+    big = {it["path"]: int(it.get("size") or 0) for it in listing}
+
+    def whole(paths):
+        """Vybalilo se všechno a celé? Obraz z některých programů končí jinak, než 7-Zip čeká („Headers Error“, kód 2),
+        soubory z něj ale vybalí správně – přehrávače ani HandBrake to nepoznají (2.19.0-dev.4)."""
+        fp = [(os.path.join(tmp_dir, *p.split("/")), big.get(p, -1)) for p in paths]
+        return all(os.path.isfile(f) and os.path.getsize(f) == n for f, n in fp)
     if want:
         rc, out, err = extract(want)
-        if rc not in (0, 1):
-            raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or f"7-Zip rc={rc}")
+        text = (err or b"").decode("utf-8", "replace").strip()
+        if rc not in (0, 1) and not (rc == 2 and "Unexpected end" not in text and whole(want)):      # useknutý obraz (nedokončené stahování) je chyba
+            raise RuntimeError(text[-300:] or f"7-Zip rc={rc}")
 
     def rd(rel):
         p = os.path.join(tmp_dir, *rel.split("/"))
@@ -879,7 +922,7 @@ def read_bd_iso(iso: str, sz_bin: str, tmp_dir: str, listing: list = None, timeo
         if not paths:
             return {}
         rc, out, err = extract(paths)
-        return {os.path.basename(p): rd(p) for p in paths} if rc in (0, 1) else {}
+        return {os.path.basename(p): rd(p) for p in paths} if rc in (0, 1) or whole(paths) else {}
     return bd_structure(mpls_files, clpi, sizes, idx, meta, backup)
 
 

@@ -4,7 +4,7 @@
 
 ## Odkud se berou úlohy
 
-**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
+**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Seriál jde do fronty celý nebo po sériích a každá série může mít svůj preset. U filmu, který už je převedený, třeba i z jiného souboru nebo jiného vydání, to Příprava napíše a počká na kontrolu, aby se omylem nepřeváděl podruhé. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
 
 **HandBrake** – HB Cluster si nevymýšlí vlastní nastavení kódování. Úlohy můžete připravit i v desktopovém **HandBrake** – film po filmu s vlastním presetem, RF, ořezem, filtry, zvukovými stopami a titulky, nebo celou složku s jedním presetem – a frontu vyexportujete jako `.json`. Každá úloha si nese přesně tohle nastavení.
 
@@ -12,7 +12,36 @@ Frontu importujete přetažením souboru `.json` kamkoli na stránku Manageru, t
 
 ## Vážené sloty
 
-Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozlišení – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K (4 sloty) tak naráz převádí 1× 4K, 2× 1080p, 1× 1080p + 2× SD nebo 4× SD. Manager rozděluje úlohy podle pořadí ve frontě, volných slotů a volby *Upřednostnit 4K*, takže silné stroje dostanou náročné tituly. Úlohy pro kodér grafiky tyto sloty nezabírají – viz [Převod na grafické kartě](#převod-na-grafické-kartě-beta).
+Každý worker má počet **slotů**; úloha zabere sloty podle cílového rozlišení – **4K = 4**, **1080p = 2**, **SD / 720p = 1**. Worker pro 4K (4 sloty) tak naráz převádí 1× 4K, 2× 1080p, 1× 1080p + 2× SD nebo 4× SD. Manager rozděluje úlohy podle pořadí ve frontě, volných slotů a volby *Upřednostnit 4K*, takže silné stroje dostanou náročné tituly, nebo podle plánu [chytré fronty](#chytrá-fronta). Úlohy pro kodér grafiky tyto sloty nezabírají – viz [Převod na grafické kartě](#převod-na-grafické-kartě-beta).
+
+## Chytrá fronta
+
+Bez ní si volný worker vezme první úlohu ve frontě, kterou smí převést. Dlouhý film pak snadno skončí na nejpomalejším stroji a krátké filmy čekají za ním. **Chytrá fronta** se z dokončených úloh učí, jak rychlý který worker opravdu je, a naplánuje, který film poběží kde a kdy, aby byla celá fronta hotová co nejdřív – a nikdy později, než by byla bez plánu. Krátké filmy při tom jdou napřed, takže většina z nich je hotová o hodně dřív.
+
+Vyberete v **Nastavení → Obecné**:
+
+- **Vypnuto** – úlohy se rozdělují podle pořadí ve frontě jako dosud.
+- **Jen plán** (výchozí) – úlohy se dál rozdělují popořadě, záložka *Fronta* k tomu ale ukáže, jak by je rozdělil plán.
+- **Zapnuto** – workery dostávají úlohy podle plánu. Když se plán nepodaří spočítat, platí do té doby pořadí ve frontě.
+
+Jakmile se za posledních 7 dní dokončí aspoň 5 filmů, porovná stejná stránka oba způsoby na vašich filmech: za jak dlouho od přidání byl průměrný film hotový a za jak dlouho by byl druhým způsobem.
+
+Když je zapnutá:
+
+- **U každé čekající úlohy je napsané,** kdy začne, na kterém workeru, kdy bude hotová a proč. U úloh, které začnou za víc než 3 hodiny, je jen přibližný čas, protože plán se ještě může změnit. Pohled *Plán* ukazuje totéž jako časovou osu po strojích.
+- **Kratší filmy jdou před delšími**, podobně dlouhé si nechají pořadí ve frontě. Čím déle film čeká, tím větší má váhu, takže žádný nečeká donekonečna.
+- **Worker může stát záměrně,** i když něco čeká: čekající filmy budou na jiných strojích hotové dřív. Počítač s Windows pak může usnout.
+- **4K jde tam, kde se to vyplatí.** Rozhoduje o tom plán podle toho, jak je který worker rychlý, proto se *Rozlišení* a *Upřednostnit 4K* na kartě workeru nepoužijí. Na workeru s méně než 4 sloty běží film ve 4K sám. Počítač s méně než 12 GB paměti 4K nedostane a nový worker se řídí svým *Rozlišením*, dokud nedokončí první převod.
+- **Žádný film ve 4K se nepřevádí celé dny na pomalém počítači.** Když by převod ve 4K trval na stroji přes 24 hodin a jiný ho zvládne rychleji, film na rychlejší počká. Když by trval déle všude, dostane ho nejrychlejší z nich. Hranici změníte v *Nastavení → Obecné → Rozšířené možnosti* (0 = bez omezení).
+- *Sloty*, příjem úloh a sloty grafiky platí dál jako pevná pravidla.
+- **Rada nad plánem** – když by hodně pomohl počítač, který spí, je vypnutý nebo má vypnutý příjem úloh, *Plán* napíše, o kolik dřív by bylo všechno hotové, a nabídne ho [probudit](workers.md#probuzení-počítače) nebo mu zapnout příjem.
+
+**Zařazení ve frontě** – ikona u čekající úlohy, i pro víc vybraných úloh najednou – nahrazuje šipky. Nabídka u každé volby ukáže, kdy by byl film hotový:
+
+- **Hned teď** – úloha se spustí na stroji, kde bude hotová nejdřív. Ostatní převody tam se pozastaví a potom pokračují.
+- **Jako další** – první volné místo na stroji, kde bude hotová nejdřív.
+- **Až nakonec** – po všech ostatních.
+- **Jen na… / Kromě…** – vybrané workery. Platí to, i když chytrou frontu později vypnete.
 
 ## Kódování na procesoru do `.mkv`
 
@@ -23,6 +52,7 @@ HB Cluster je stavěný na softwarové kódování (**x265, x264, SVT-AV1**), kd
 - **Čištění titulků** – analyzovat pakety titulků a odstranit prázdné nebo duplicitní stopy.
 - **Vynucené titulky** – při kódování vytvořit samostatnou stopu forced a odstranit ji, pokud zůstane prázdná. Vynucené titulky mají v MKV vždy příznak *vynucené* – i ty, které ho mají ve zdroji nebo jsou v souboru s názvem `Film.cs.forced.srt` –, takže je přehrávač zapne sám; samotný HandBrake ho nezapisuje. Stejně se zachovají i příznaky *pro neslyšící* (SDH), *původní jazyk*, *komentář* a *popis pro nevidomé* ze zdrojového souboru.
 - **Zvuk, který začíná pozdě** – když zvuková stopa začíná víc než půl sekundy po obrazu, doplní se na začátek ticho; bez toho Plex takový soubor nepřekóduje. AC3, E-AC3, FLAC a PCM se doplní beze ztráty, AAC a MP3 se převedou znovu; DTS, TrueHD a Atmos zůstanou, jak jsou, a jazyk, který AC3 nemá, dostane vedle nich AC3 od začátku (*Compatibility Track*). Obraz a všechny ostatní stopy se porovnají s původním souborem; když něco nesedí, film se uloží beze změny a s poznámkou. Výchozí stav je zapnuto, volba je v *Rozšířených možnostech*. Opravu dělá jádro programu [TrackForge](https://github.com/maseklab/trackforge).
+- **Mezera uvnitř zvuku** – v některých filmech kus zvukové stopy uprostřed chybí: dabing složený z kusů nebo disk z klipů, které mají zvuk kratší než obraz. Takovou stopu HandBrake neumí zkopírovat, aniž by vynechal stejně dlouhý kus filmu. Worker ji proto vynechá a přidá ji ze zdroje až po převodu, beze změny a na své místo, takže film zůstane celý. Mezeru pozná z údajů o stopách v MKV, i po Pre-Muxu; u souboru bez těchto údajů se ukáže až při převodu, který pak začne ještě jednou. Výstup musí být MKV. Při převodu přímo z disku bez Pre-Muxu, u části filmu, která nezačíná jeho začátkem, a u MP4 úloha jen upozorní, že snímky chybí a kolik.
 - **ASS / SSA → SRT** – pro přehrávače, které ASS neumí a vypalují ho do obrazu (např. Plex na televizi). *Ponechat ASS a přidat SRT* dá SRT na první místo a převezme původní příznaky výchozí / vynucené; *Nahradit* ponechá jen SRT.
 - **Statistiky MKV** – zapsat přesné statistiky stop do hlavičky MKV (`mkvpropedit`).
 
@@ -114,7 +144,7 @@ Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a
 
 ## Fronta, monitoring a statistiky
 
-- Řazení přetažením, posun na začátek / konec, odložení, vrácení do fronty, zrušení – u nevratných akcí s potvrzením dvojím klepnutím.
+- Řazení přetažením, posun na začátek / konec (se zapnutou [chytrou frontou](#chytrá-fronta) místo nich *Zařazení ve frontě*), odložení, vrácení do fronty, zrušení – u nevratných akcí s potvrzením dvojím klepnutím.
 - **Odhad času** u každé čekající úlohy i pro celou frontu. Učí se z dokončených úloh: jak rychle který worker skutečně převáděl úlohy se stejným kodérem, předvolbou kodéru, filtry, rozlišením a RF (kopírování a pauzy se nepočítají; úlohy brzděné sítí mají malou váhu). Po najetí na štítek ≈ uvidíte workera a z kolika podobných úloh odhad vychází. Monitoring ukazuje, jak přesné odhady byly.
 - Živé FPS a průběh, **živé logy** Manageru i každého workeru v jedné časové ose (v čase vašeho prohlížeče, zachované i po restartu Manageru).
 - **Statistiky**, které přežijí i promazání historie: celková úspora místa a rychlostní profily každého workeru podle rozlišení, kodéru, presetu, RF a datového toku.

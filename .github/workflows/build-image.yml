@@ -110,7 +110,7 @@ jobs:
             done
             if [ "$ok" != "1" ]; then echo "::error::hb-manager did not answer on port 8383"; docker logs smoke 2>&1 | tail -80; exit 1; fi
             # 2.16.0-dev.16 (AUD-6.4g): i písmo webu (hb-fonts.css a 4 soubory .woff2), nejen knihovny
-            for f in vue.global.prod.js Sortable.min.js hb-tailwind.css hb-fonts.css \
+            for f in vue.global.prod.js Sortable.min.js hb-tailwind.css hb-fonts.css hb-themes.css \
                      fonts/inter-latin-wght-normal.woff2 fonts/inter-latin-ext-wght-normal.woff2 \
                      fonts/jetbrains-mono-latin-wght-normal.woff2 fonts/jetbrains-mono-latin-ext-wght-normal.woff2; do
               docker exec smoke curl -fsS -o /dev/null "http://127.0.0.1:8383/static/vendor/$f" || { echo "::error::web file $f is missing in the image"; exit 1; }

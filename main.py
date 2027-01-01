@@ -3,11 +3,13 @@
 # ==============================================================================
 
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from contextlib import contextmanager, asynccontextmanager
 from collections import OrderedDict
+import bisect
 import os
 import re
 import errno
@@ -42,6 +44,9 @@ import prep_rules           # Nové úlohy: pravidla stop a šablony názvů vý
 import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastavení) a odchylky od Nastavení (2.16.0-dev.14)
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
+import smart_queue as sq     # chytrá fronta: plán, rozdělování podle plánu, Zařazení ve frontě (2.19.0-dev.3)
+import wake                  # tlačítko Probudit u workeru, Wake-on-LAN (2.19.0-dev.4)
+import worker_tune as tune   # krátký test rychlosti a doporučené nastavení workeru (2.19.0-dev.6)
 
 mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
 
@@ -478,6 +483,12 @@ def _set_session_cookie(resp, request: Request, token: str, remember: bool):
     )
 
 
+def _themed(html: str) -> str:
+    """Vloží do stránky barevné téma z Nastavení, ať se nezobrazí nejdřív v jiném (2.19.0-dev.2)."""
+    t = mc.ui_theme()
+    return html.replace("__THEME__", t, 1).replace("__THEME_BAR__", mc.UI_THEMES[t], 1)
+
+
 @fastapi_app.get("/login", response_class=HTMLResponse)
 def serve_login_page(request: Request):
     if not SEC.enabled or SEC.is_authorized(request):
@@ -489,7 +500,7 @@ def serve_login_page(request: Request):
     except Exception:
         html = "<html><body><h2>login.html not found</h2></body></html>"
     lang = "cs" if str(mc.AppState.ui_lang or "en").lower().startswith("cs") else "en"
-    return HTMLResponse(html.replace("__LANG__", lang), headers={"Cache-Control": "no-store"})
+    return HTMLResponse(_themed(html.replace("__LANG__", lang)), headers={"Cache-Control": "no-store"})
 
 
 class AuthLoginData(BaseModel):
@@ -909,6 +920,13 @@ class V2ReorderRequest(BaseModel):
     ordered_ids: List[int]
 
 
+class V2PlaceRequest(BaseModel):
+    job_ids: List[int]
+    when: Optional[int] = None
+    pin_mode: Optional[str] = None
+    pin_workers: Optional[List[str]] = None
+
+
 class V2WorkerPolicyRequest(BaseModel):
     max_slots: Optional[int] = None
     capability: Optional[str] = None
@@ -923,6 +941,7 @@ class V2WorkerPolicyRequest(BaseModel):
     gpu_slots_dev: Optional[Dict[str, int]] = None   # 2.14: sloty po výrobcích grafiky {"nvidia": 1, "intel": 2}
     svc_help: Optional[str] = None                   # 2.16.0-dev.6: Pomáhat s přípravou úloh (busy / idle / off)
     svc_paused: Optional[bool] = None                # 2.16.0-dev.6: i při pozastavení
+    night_hours: Optional[str] = None                # 2.19.0-dev.4: od–do režimu NIGHT („22:00-06:00“)
 
 
 class V2WorkerWindowsSettingsRequest(BaseModel):
@@ -1004,12 +1023,15 @@ def startup_event():
         prep.warm_up()                            # verze HandBrakeCLI a přehled úloh na pozadí
     except Exception as e:
         mc.logger.warning(f"prep engine start failed: {e}")
+    tune.start()                                  # výsledky testů rychlosti pro odhady (2.19.0-dev.6)
+    sq.start()                                    # chytrá fronta: plán a předpověď fronty na pozadí (2.19.0-dev.3)
     try:
         prep_frames.start()                       # náhledy: složka mezipaměti, úklid nad limitem (2.16.0-dev.7)
     except Exception as e:
         mc.logger.warning(f"prep frames start failed: {e}")
     try:
         prep.backfill_done()                      # převedené zdroje z dokončených úloh (stav „Převedeno“, 2.16.0-dev.4)
+        je.drop_drafts_of_done()                  # a zdroje, o kterých se to ví až teď (2.19.0-dev.4)
     except Exception as e:
         mc.logger.warning(f"prep done backfill failed: {e}")
     try:
@@ -1115,7 +1137,7 @@ def serve_spa_frontend():
             html,
         )
         return HTMLResponse(
-            content=html,
+            content=_themed(html),
             headers={
                 "Cache-Control": "no-cache, no-store, must-revalidate",
                 "Pragma": "no-cache",
@@ -1137,8 +1159,8 @@ def serve_pwa_manifest():
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
-        "background_color": "#020617",
-        "theme_color": "#020617",
+        "background_color": mc.UI_THEMES[mc.ui_theme()],
+        "theme_color": mc.UI_THEMES[mc.ui_theme()],
         "icons": [
             {"src": "/static/pwa-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
             {"src": "/static/pwa-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
@@ -1560,15 +1582,18 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
     """Počet čekajících úloh, které by si worker mohl vzít (stejná pravidla jako /api/jobs/next, bez ohledu na volné sloty):
     rozlišení / 4K podle nastavení workeru, Pre-Mux disků jen u schopného workeru, bez systémových sestavení a pozastavených.
     2.16.0-dev.30: ani úlohy, které worker teď stejně nedostane (úložiště nevidí, zdroje nevidí ani Manager, úloha je
-    otevřená v editoru, film s Dolby Vision u workeru, který ji neumí) – jinak by Windows worker nenechal počítač usnout."""
+    otevřená v editoru, film s Dolby Vision u workeru, který ji neumí) – jinak by Windows worker nenechal počítač usnout.
+    Se zapnutou chytrou frontou jen ty, které pro něj má plán (2.19.0-dev.3)."""
     try:
         if not pol.is_enabled or mc.AppState.maintenance_mode:
             return 0
         if mc.worker_storage_unavailable(worker_name):
             return 0
-        can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
+        planned = sq.waiting_for(worker_name)
+        if planned is not None:
+            return planned
         ed_locked = je.locked_ids()
-        no_dv = mc.worker_no_dv(worker_name)
+        rule = mc.worker_job_rule(worker_name, pol)
         n = 0
         for j in (
             db.query(models.Job)
@@ -1576,19 +1601,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
             .filter(models.Job.status == "WAITING")
             .all()
         ):
-            if getattr(j, "is_paused", False) or j.id in ed_locked:
-                continue
-            if no_dv and mc.job_wants_dv(j):
-                continue
-            if not mc.worker_hb_ok_for(worker_name, j):          # HandBrake 1.12 (2.17.0-dev.1)
-                continue
-            if not can_premux and mc.job_needs_premux_worker(j):
-                continue
-            if not mc.worker_can_encode_job(worker_name, j, mc.worker_gpu_slots_map(pol)):   # kodér grafiky, který worker neověřil (2.14)
-                continue
-            if not mc.worker_takes_job_resolution(pol, j):        # „Rozlišení“ / 4K jen pro úlohy na procesoru (2.14)
-                continue
-            if mc.job_avoids_worker(j, worker_name) == 2:          # tady neprošla kontrola výstupu (2.14)
+            if getattr(j, "is_paused", False) or j.id in ed_locked or rule(j):
                 continue
             n += 1
         if n and mc.hold_jobs_without_inputs(worker_name):          # zdroj by posílal Manager, ale svou Inputs nevidí
@@ -1621,6 +1634,7 @@ def worker_ping(data: PingData, request: Request):
     _seen = client_ip_of(request)
     if not sec.is_masked_peer(_seen):            # brána Dockeru (Manager v bridge síti na NAS) není adresa workeru
         mc.record_worker_seen_ip(data.worker_name, _seen)
+        wake.note_ip(data.worker_name, _seen)
     mc.worker_versions[data.worker_name] = data.version or mc.WORKER_VERSION
     if data.telemetry:
         mc.record_telemetry_sample(data.worker_name, data.telemetry)
@@ -1634,7 +1648,7 @@ def worker_ping(data: PingData, request: Request):
     if data.ui_lang_override and data.ui_lang_override in ("en", "cs") and data.ui_lang_override != mc.AppState.ui_lang:
         mc.AppState.ui_lang = data.ui_lang_override
         mc.save_manager_config()
-    p_mode, is_en, c_cores = "AUTO", True, []
+    p_mode, is_en, c_cores, n_hours = "AUTO", True, [], mc.NIGHT_HOURS_DEFAULT
     q_wait = 0
     cleanup_held_ids = []
     will_write = bool(
@@ -1667,7 +1681,7 @@ def worker_ping(data: PingData, request: Request):
                     db.commit()
                 cleanup_held_ids = mc.compute_cleanup_held_job_ids(db, data.worker_name, data.held_job_ids)
             p_mode = getattr(pol, 'power_mode', 'AUTO') or "AUTO"
-            c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', ''))
+            c_cores, n_hours = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')), mc.worker_night_hours(pol)
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode)
             if is_en:
                 # chytrý režim spánku Windows workeru: dokud ve frontě čeká úloha, kterou TENTO worker může vzít, PC neusne
@@ -1682,9 +1696,12 @@ def worker_ping(data: PingData, request: Request):
         "ok": True,
         "queue_waiting": int(q_wait),
         "power_mode": p_mode,
+        "night_hours": n_hours,
+        "wake": wake.relay(data.worker_name),
         "custom_cores": c_cores,
         "is_enabled": is_en,
         "ui_lang": mc.AppState.ui_lang,
+        "ui_theme": mc.ui_theme(),
         "telemetry_source": mc.AppState.telemetry_source,
         "ram_format": mc.AppState.ram_format,
         "binary_generation": mc.AppState.binary_generation,
@@ -1748,7 +1765,7 @@ def worker_leaving(data: LeavingData, request: Request):
                     mc.job_heartbeats[j.id] = time.time()
                     kept.append((j.id, j.original_filename))
                     continue
-                mc.note_left_job(j.id, w, bool(getattr(j, "is_paused", False)))
+                mc.note_left_job(j, w)
                 mc.reset_job_for_requeue(j, priority=mc.next_top_priority(db), clear_errors=True)
                 j.error_code = mc.ERR_WORKER_LEFT
                 j.error_detail = f"{reason}|{w}"
@@ -1780,8 +1797,10 @@ def get_worker_config(worker_name: str, request: Request):
             "is_enabled": bool(pol.is_enabled and not mc.AppState.maintenance_mode),
             "staging_mode": getattr(pol, 'staging_mode', mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
             "power_mode": getattr(pol, 'power_mode', mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
+            "night_hours": mc.worker_night_hours(pol),
             "custom_cores": mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')),
             "ui_lang": mc.AppState.ui_lang,
+            "ui_theme": mc.ui_theme(),
             "telemetry_source": mc.AppState.telemetry_source,
             "ram_format": mc.AppState.ram_format,
             "win_default_inputs_dir": "" if is_lin_w else mc.AppState.win_default_inputs_dir,
@@ -1895,6 +1914,7 @@ def _build_windows_package_response(
         "first_run_completed": False,
         "lang": eff_lang,
         "ui_lang": eff_lang,
+        "ui_theme": mc.ui_theme(),
         "power_mode": mc.AppState.default_power_mode or "AUTO",
         "use_local_temp": bool(mc.AppState.default_use_local_temp),
         # předschválení (Zabezpečení): worker spuštěný do hodiny se schválí sám (jednorázově)
@@ -3004,6 +3024,7 @@ RELAY_PARTS_KEEP_S = 24 * 3600
 _relay_parts = None                  # cesta rozdělaného souboru → id úlohy (None = ještě nenačteno z disku)
 _relay_busy = set()                  # rozdělané soubory, do kterých se právě zapisuje
 _relay_parts_lock = threading.Lock()
+_relay_parts_save_lock = threading.Lock()
 
 
 def _relay_finals_load_locked():
@@ -3038,6 +3059,14 @@ def _relay_finals_save_locked():
         mc.logger.warning(f"relay_finals.json: {e}")
 
 
+def _relay_finals_forget(ids):
+    """Dokončené úlohy znovu do fronty: nový film dostane nové jméno, dřívější výsledek zůstane (2.19.0-dev.7)."""
+    with _relay_final_lock:
+        _relay_finals_load_locked()
+        if [i for i in ids if _relay_final_paths.pop(i, None)]:
+            _relay_finals_save_locked()
+
+
 def _relay_parts_update(add: dict = None, drop=()) -> dict:
     """Seznam rozdělaných nahrávání (v /data, ať úklid funguje i po restartu Manageru); vrací jeho kopii."""
     global _relay_parts
@@ -3057,9 +3086,11 @@ def _relay_parts_update(add: dict = None, drop=()) -> dict:
 
 
 def _relay_parts_save():
-    with _relay_parts_lock:
+    with _relay_parts_save_lock:                 # zapisuje jen jeden; seznam se zamkne jen na chvíli kopírování (2.19.0-dev.7)
+        with _relay_parts_lock:
+            data = dict(_relay_parts or {})
         try:
-            mc.atomic_write_json(_RELAY_PARTS_FILE, dict(_relay_parts or {}))
+            mc.atomic_write_json(_RELAY_PARTS_FILE, data)
         except Exception as e:
             mc.logger.warning(f"relay_uploads.json: {e}")
 
@@ -3261,11 +3292,10 @@ async def relay_upload_output_file(
     d_fn, want_p = await anyio.to_thread.run_sync(_relay_target, job_id, request, worker_name, dest_filename, subfolder)
     tmp_p = _relay_part_file(want_p, job_id, upload_id if parts else secrets.token_hex(4))
     keep = False                                   # rozdělaný soubor po chybě nechat (nahrávání po částech na něj naváže)
-    if parts:
-        with _relay_parts_lock:
-            if tmp_p in _relay_busy:
-                raise HTTPException(status_code=503, detail="relay_part_busy")     # předchozí pokus ještě doběhne
-            _relay_busy.add(tmp_p)
+    if parts:                                      # jen ve smyčce serveru, zámek netřeba – a na zámek by čekal celý Manager
+        if tmp_p in _relay_busy:
+            raise HTTPException(status_code=503, detail="relay_part_busy")         # předchozí pokus ještě doběhne
+        _relay_busy.add(tmp_p)
     try:
         if parts:
             keep = True
@@ -3340,6 +3370,9 @@ def _resume_left_job(job, worker_name: str, lj: dict):
         job.error_detail = None
     if lj:
         setattr(job, "is_paused", bool(lj.get("paused")))
+        if lj.get("frozen"):                                 # stála kvůli Hned teď: po té úloze zase pokračuje sama (2.19.0-dev.7)
+            job.frozen_for = int(lj["frozen"])
+            sq.note_frozen()
         mc.append_manager_log(mc.T("api_worker_back_continues", worker_name, job.id, job.original_filename))
 
 
@@ -3438,6 +3471,7 @@ def _get_next_job_locked(
     taken = {} if taken is None else taken       # jednorázové pokyny vyzvednuté v prvním průchodu
     mc.active_workers[worker_name] = now_t
     mc.worker_versions[worker_name] = version
+    sq.note_ask(worker_name)
     if telemetry:
         t_obj = mc.safe_json_loads(telemetry, default=None)
         if isinstance(t_obj, dict):
@@ -3547,7 +3581,7 @@ def _get_next_job_locked(
                         db.commit()
                     cleanup_held_ids = mc.compute_cleanup_held_job_ids(db, worker_name, rep_held)
             p_mode = getattr(pol, 'power_mode', 'AUTO') or "AUTO"
-            c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', ''))
+            c_cores, n_hours = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')), mc.worker_night_hours(pol)
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode)
             if not taken:
                 taken.update(upd=mc.take_worker_update_now(worker_name, version), gpu=mc.take_worker_gpu_retest(worker_name))
@@ -3558,9 +3592,12 @@ def _get_next_job_locked(
             idle_resp = {
                 "job_id": None,
                 "power_mode": p_mode,
+                "night_hours": n_hours,
+                "wake": wake.relay(worker_name),
                 "custom_cores": c_cores,
                 "is_enabled": is_en,
                 "ui_lang": mc.AppState.ui_lang,
+                "ui_theme": mc.ui_theme(),
                 "telemetry_source": mc.AppState.telemetry_source,
                 "ram_format": mc.AppState.ram_format,
                 "binary_generation": mc.AppState.binary_generation,
@@ -3577,6 +3614,8 @@ def _get_next_job_locked(
             # update_required celou přeskočí (worker.pyw / worker_linux.py: upd_pend → continue), takže by mu přidělená
             # úloha visela, než by ji Manager vrátil do fronty. Dokončí rozběhnuté, aktualizuje se a pak si řekne.
             if upd_req:
+                return idle_resp
+            if tune.wanted(worker_name) or tune.hold_new(worker_name, version, pol):      # napřed krátký test rychlosti (2.19.0-dev.6)
                 return idle_resp
 
             wait_all = (
@@ -3646,12 +3685,13 @@ def _get_next_job_locked(
             cpu_free = used_slots < max_slots
             gpu_free_devs = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(worker_name)}
             gpu_free_devs = {d for d in gpu_free_devs if d in hbe.GPU_DEVICES and gpu_used.get(d, 0) < gpu_slots.get(d, 0)}
-            if not cpu_free and not gpu_free_devs:
+            if not cpu_free and not gpu_free_devs and not sq.has_now(worker_name):      # Hned teď se pustí i vedle plných slotů
                 return idle_resp
 
-            # Úlohu s kodérem grafiky (NVENC / QSV / AMD) dostane jen worker, který ten kodér ověřil testem (2.14).
-            # Ostatní ji přeskočí – nezablokuje jim úlohy pro CPU pod ní a kodér se nikdy nezamění.
-            wait_list = [j for j in wait_all if mc.worker_can_encode_job(worker_name, j, gpu_slots)]
+            # Úlohy, které tenhle worker smí dostat (mc.worker_job_rule: kodér grafiky, Rozlišení, Pre-Mux, HandBrake 1.12, Dolby
+            # Vision, neprošlá kontrola). Ostatní přeskočí – nezablokují mu úlohy pod nimi a kodér se nikdy nezamění.
+            rule = mc.worker_job_rule(worker_name, pol, now_t)
+            wait_list = [j for j in wait_all if not rule(j)]
             # Úlohu se složkou výstupu (film s bonusy z Nových úloh, 2.16.0-dev.5) dostane jen worker, který složku umí;
             # starší worker (čeká po neúspěšné aktualizaci) by výstup uložil do kořene Outputs. Ruční LPCM 1:1 u stopy
             # (copy:pcm) a „Převést bez Pre-Muxu“ umí worker od 2.16.0-dev.14.
@@ -3672,32 +3712,27 @@ def _get_next_job_locked(
                     wait_list = [j for j in wait_list
                                  if ad.worker_ok_for(pl_map.get(j.id), version, bool(getattr(j, "no_premux", False)))]
             can_premux = mc.is_worker_premux_capable(worker_name, bool(pol.use_local_temp))
-            if not can_premux:
-                wait_list = [j for j in wait_list if not mc.job_needs_premux_worker(j)]
-
             # Opakování po chybě (2.14): úloha, která tu selhala, jde přednostně na jiný worker – jen když ji nějaký
-            # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (na stejném PC by neprošla).
-            def _skip_failed_here(j) -> bool:
-                a = mc.job_avoids_worker(j, worker_name, now_t)
-                if a == 0:
-                    return False
-                return a == 2 or bool(mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t))
-            wait_list = [j for j in wait_list if not _skip_failed_here(j)]
-            if mc.worker_no_dv(worker_name):               # 2.16.0-dev.28: bez Dolby Vision film nepřevádět
-                wait_list = [j for j in wait_list if not mc.job_wants_dv(j)]
-            # 2.17.0-dev.1: úloha s filtrem nebo mixdownem z HandBrake 1.12 jen workeru, jehož HandBrake ho umí
-            wait_list = [j for j in wait_list if mc.worker_hb_ok_for(worker_name, j)]
+            # jiný online worker opravdu může vzít; po neprošlé kontrole výstupu sem už nikdy (rule → failed).
+            wait_list = [j for j in wait_list if mc.job_avoids_worker(j, worker_name, now_t) == 0
+                         or not mc.job_other_candidates(db, j, exclude={worker_name}, now=now_t)]
 
             chosen = None
             cap_low = str(getattr(pol, "capability", "all") or "all").strip().lower()
 
+            # Chytrá fronta (2.19.0-dev.3): úloha, kterou má pro tenhle worker na řadě plán. Bez platného plánu po staru (níže).
+            by_plan = sq.pick(worker_name, {j.id for j in wait_all}, {j.id: j for j in wait_list}, compute_jobs, used_slots, max_slots, gpu_free_devs, now_t)
+            if by_plan is not sq.OLD:
+                chosen = by_plan
+            elif sq.mode() == "on":                            # plán chybí → po staru, a to i s Rozlišením workeru
+                wait_list = [j for j in wait_list if mc.worker_takes_job_resolution(pol, j, smart=False)]
+
             # 1) Volné místo na grafice si vezme první úlohu pro tu grafiku kdekoli ve frontě (i pod úlohami pro CPU).
-            #    „Rozlišení“ a 4K pravidlo workeru platí jen pro procesor (2.14) – úloha pro grafiku zabere jeden slot grafiky.
-            if gpu_free_devs:
+            if by_plan is sq.OLD and gpu_free_devs:
                 chosen = next((j for j in wait_list if mc.job_gpu_device(j) in gpu_free_devs), None)
 
             # 2) Volný slot procesoru: první úloha pro procesor (úlohy pro grafiku se tu přeskakují)
-            if not chosen and cpu_free:
+            if by_plan is sq.OLD and not chosen and cpu_free:
                 cpu_list = [j for j in wait_list if not mc.job_gpu_device(j)]
                 # Upřednostnit 4K jen u workeru se 4+ sloty – jinak by 4K nikdy nevzal a čekal by donekonečna bez práce (P2)
                 if pol.prioritize_4k and can_4k and max_slots >= 4 and cap_low not in ("1080p", "sd", "720p") and cpu_list:
@@ -3709,14 +3744,7 @@ def _get_next_job_locked(
                             return idle_resp
 
                 if not chosen:
-                    for j_cand in cpu_list:
-                        jw = mc.get_job_weight(j_cand)
-                        if not mc.worker_takes_job_resolution(pol, j_cand):
-                            continue
-                        if used_slots + jw > max_slots:
-                            continue
-                        chosen = j_cand
-                        break
+                    chosen = next((j for j in cpu_list if used_slots + mc.get_job_weight(j) <= max_slots), None)
 
             if chosen and not need_write:
                 return _ASSIGN_NEEDS_WRITE               # 2.18.0-dev.2: výběr zopakovat v zápisové transakci
@@ -3734,6 +3762,7 @@ def _get_next_job_locked(
                     chosen.error_detail = None
                 setattr(chosen, "disk_hold_reason", "")
                 db.commit()
+                set_tx_immediate(False)                  # zbytek už jen čte – zámek databáze ať mají ostatní (2.19.0-dev.7)
                 db.refresh(chosen)
 
                 jid = chosen.id
@@ -3755,13 +3784,27 @@ def _get_next_job_locked(
                 mc.job_heartbeats[jid] = now_t
                 mc.job_assigned_time[jid] = now_t
                 mc.eta_note_assigned(chosen, worker_name, pol)
-                mc.append_manager_log(
-                    mc.T("api_job_assigned_worker", jid, chosen.original_filename, worker_name)
-                )
+                if by_plan is sq.OLD:
+                    mc.append_manager_log(mc.T("api_job_assigned_worker", jid, chosen.original_filename, worker_name))
+                else:
+                    sq.note_assigned(chosen, worker_name)
 
                 stg_m = getattr(pol, 'staging_mode', mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode
                 use_loc = bool(pol.use_local_temp)
                 eff_premux = bool(mc.AppState.smart_premux and can_premux and not getattr(chosen, "no_premux", False))
+                if mc.is_job_disc_or_iso(chosen):
+                    # Pre-Mux, který se u tohoto titulu už nepovedl, se nezkouší znovu (2.19.0-dev.1)
+                    pm_fail = prep.premux_fail_for(db, chosen, version, j_pl) if eff_premux else None
+                    devs = ad.store_premux_known(getattr(chosen, "hbc_devs", None), pm_fail)
+                    if devs != (getattr(chosen, "hbc_devs", None) or ""):
+                        db.commit()                      # konec čtení; zápis je nová transakce se zámkem od začátku
+                        set_tx_immediate(True)
+                        chosen.hbc_devs = devs
+                        db.commit()
+                        set_tx_immediate(False)
+                    if pm_fail:
+                        eff_premux = False
+                        mc.append_manager_log(mc.T("api_premux_known_fail", jid, chosen.original_filename, f"#{pm_fail['job_id']}"))
                 # doplňky HB Clusteru této úlohy: ruční volba → preset → Nastavení (2.16.0-dev.14, R14)
                 _addons = ad.values(j_pl)
 
@@ -3792,9 +3835,11 @@ def _get_next_job_locked(
                     "ineffective_subfolder": mc.AppState.ineffective_subfolder,
                     "min_free_output_gb": mc.AppState.min_free_output_gb,
                     "power_mode": p_mode,
+                    "night_hours": n_hours,
                     "custom_cores": c_cores,
                     "is_enabled": is_en,
                     "ui_lang": mc.AppState.ui_lang,
+                    "ui_theme": mc.ui_theme(),
                     "telemetry_source": mc.AppState.telemetry_source,
                     "ram_format": mc.AppState.ram_format,
                     "binary_generation": mc.AppState.binary_generation,
@@ -3868,6 +3913,9 @@ def api_svc_next(request: Request, worker_name: str = "", version: str = "", pro
                 mc.append_manager_log(mc.T("svc_log_setting", w, mc.T("wrk_svc_help_" + mc.worker_svc_help(pol)),
                                            mc.T("svc_yes" if pol.svc_paused else "svc_no")))
             help_mode, help_p, enabled = mc.worker_svc_help(pol), bool(pol.svc_paused), bool(pol.is_enabled)
+            tune_state, clear = tune.load(pol), True
+            if tune.wanted(w):
+                clear = db.query(models.Job.id).filter(models.Job.worker_name == w, models.Job.status.in_(mc.ACTIVE_JOB_STATUSES)).first() is None
     except HTTPException:
         raise
     except Exception as e:
@@ -3876,9 +3924,10 @@ def api_svc_next(request: Request, worker_name: str = "", version: str = "", pro
     mc.active_workers[w] = time.time()
     if mc.worker_left_info(w):
         return {"task": None, "help": help_mode, "help_paused": help_p, "poll_s": svc.POLL_S, "proto": svc.PROTO}
-    return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night),
-                    [k for k in str(kinds or "").split(",") if k][:10], help_mode, help_p, enabled,
-                    slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
+    kind_list = [k for k in str(kinds or "").split(",") if k][:10]
+    tune.note_poll(w, kind_list, tune_state)
+    return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night), kind_list, help_mode, help_p, enabled,
+                    clear=clear, slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
 
 
 @fastapi_app.post("/api/jobs/svc/{tid}/progress")
@@ -3948,10 +3997,12 @@ def _pop_revoke_note(job_id: int, worker: str):
 
 
 def _hdr_worker_name(request) -> str:
+    """Jméno workeru z požadavku; se zapnutým schvalováním náhradou to, na které je vázaný jeho klíč."""
     try:
-        return urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80].strip()
+        n = urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80].strip()
     except Exception:
-        return ""
+        n = ""
+    return n or str(getattr(getattr(request, "state", None), "worker_bound_name", "") or "").strip()[:80]
 
 
 def _owner_gone(owner: str) -> bool:
@@ -4046,7 +4097,7 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 db.commit()
                 mc.save_manager_config(db)
             p_mode = (getattr(pol, 'power_mode', 'AUTO') or "AUTO") if pol else "AUTO"
-            c_cores = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')) if pol else []
+            c_cores, n_hours = mc.parse_custom_cores_list(getattr(pol, 'custom_cores', '')) if pol else [], mc.worker_night_hours(pol)
             is_en = bool(pol.is_enabled and not mc.AppState.maintenance_mode) if pol else True
 
             job = (
@@ -4056,9 +4107,9 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 .first()
             )
             if not job:
-                return {"success": True, "status": "CANCELLED", "is_paused": False, "power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
+                return {"success": True, "status": "CANCELLED", "is_paused": False, "power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "ui_theme": mc.ui_theme(), "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
 
-            base_r = {"power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
+            base_r = {"power_mode": p_mode, "is_enabled": is_en, "ui_lang": mc.AppState.ui_lang, "ui_theme": mc.ui_theme(), "telemetry_source": mc.AppState.telemetry_source, "ram_format": mc.AppState.ram_format}
             if job.status == "COMPLETED" and valid_w and job.worker_name and job.worker_name != data.worker_name:
                 # úlohu už dokončil jiný worker → tenhle ať zastaví (dřív dostal „COMPLETED“ a převáděl dál)
                 return _revoked_resp(job_id, data.worker_name, job.worker_name, **base_r)
@@ -4125,6 +4176,7 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 setattr(job, "premux_status", data.premux_status)
             if data.devs is not None:
                 job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
+                prep.premux_fail_note(db, job, data.devs, data.version)
 
             if job.status in ("PREMUX", "IN_PROGRESS", "STAGING") and data.step_message is not None:
                 # STAGING (2.15, D-1): „Sdílená kopie (ID …)“ – úloha čeká na kopii zdroje, kterou dělá jiná úloha
@@ -4141,9 +4193,12 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 "status": st,
                 "is_paused": paused_flag,
                 "power_mode": p_mode,
+                "night_hours": n_hours,
+                "wake": wake.relay(data.worker_name),
                 "custom_cores": c_cores,
                 "is_enabled": is_en,
                 "ui_lang": mc.AppState.ui_lang,
+                "ui_theme": mc.ui_theme(),
                 "telemetry_source": mc.AppState.telemetry_source,
                 "ram_format": mc.AppState.ram_format,
                 "force_upload": force_up,
@@ -4316,6 +4371,12 @@ def _update_job_phase(job_id: int, new_status: str, reset_transfer: bool = False
                 # hlášení, které doběhlo až po odhlášení workeru (2.16.0-dev.19): úloha už je ve frontě (nebo čeká hotový
                 # film na jeho návrat) a fáze končícího převodu na tom nic nemění
                 return {"success": False, "status": "LEFT"}
+            if job and job.status in ("WAITING", "PAUSED"):
+                # úloha mezitím spadla do fronty (výpadek spojení), worker na ní ale pořád dělá: má ji zase on, jako u průběhu. Odložená
+                # zůstane odložená. Dřív z ní byla běžící úloha bez workeru (2.19.0-dev.7).
+                if job.status == "PAUSED" or not w_name or not _claim_waiting_job(db, job_id):
+                    return {"success": False, "status": job.status}
+                job.worker_name = w_name
             if job and job.status not in ["CANCELLED", "COMPLETED", "ERROR"]:
                 mc.job_heartbeats[job_id] = time.time()
                 job.status = new_status
@@ -4428,6 +4489,7 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                     job.dest_path = data.final_dest_path
                 if data.devs is not None:
                     job.hbc_devs = ad.store_runtime(getattr(job, "hbc_devs", None), data.devs)
+                    prep.premux_fail_note(db, job, data.devs, data.version or job.worker_version, done=True)
                 job.hbc_out = ad.out_tracks(data.out_tracks)
             # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4) – S6 (2.16.0-dev.16, AUD-1.8): až po
             # zápisu skutečné cesty výsledku (worker mohl název upravit, např. „Název [ID 1234].mkv“ při kolizi)
@@ -4609,7 +4671,7 @@ def worker_reported_error(request: Request, job_id: int, data: ErrorData = None)
                 if err_code == "ERR_HB_FAILED" and w_name and hb_fail:
                     mc.note_gpu_job_failure(w_name, job)
                 if w_name:
-                    mc.note_job_failure(job, w_name, audit=audit_fail)
+                    mc.note_job_failure(job, w_name, audit=audit_fail, encode=err_code == "ERR_HB_FAILED" and hb_fail)
                 # Neprošlá kontrola výstupu (2.14): nejvýš jeden další pokus, a to na jiném workeru
                 stop_reason = ""
                 if audit_fail and job.attempt_count < 3:
@@ -4814,6 +4876,15 @@ def api_v2_save_ui_prefs(req: UiPrefsRequest):
     return {"ok": True, "ui_prefs": mc.get_effective_ui_prefs()}
 
 
+def _plain_json(d: dict):
+    """Velká odpověď z obyčejných hodnot rovnou do JSON (2.19.0-dev.1). FastAPI by ji nejdřív celou prošlo a zkopírovalo – u fronty
+    se 400 úlohami třetina času každé odpovědi, na kterou se web ptá každé 2 sekundy."""
+    try:
+        return JSONResponse(d)
+    except TypeError:                         # hodnota, kterou JSON nezná (datum…)
+        return JSONResponse(jsonable_encoder(d))
+
+
 @fastapi_app.get("/api/v2/state")
 def api_v2_get_state(request: Request):
     now_t = time.time()
@@ -4827,11 +4898,16 @@ def api_v2_get_state(request: Request):
         sorted_q = mc.sort_jobs_logic(raw_q)
         q_ser = [mc.serialize_job(j) for j in sorted_q]
         # Vizuální pořadí #1, #2, #3... se počítá v RAM bez přepisování celé fronty v SQLite
-        disp_pos = 1
+        disp_pos, wait_keys = 1, []
         for j_obj, d_obj in zip(sorted_q, q_ser):
             if j_obj.status in ("WAITING", "PAUSED"):
                 d_obj["priority"] = disp_pos
                 disp_pos += 1
+                k = (j_obj.priority, j_obj.created_at, j_obj.id)
+                if j_obj.status == "WAITING":
+                    wait_keys.append(k)
+                else:                                        # odložená je ve výpisu dole; kolikátá bude, až se vrátí (2.19.0-dev.1)
+                    d_obj["back_at"] = bisect.bisect(wait_keys, k)
         mc.annotate_queue_duplicates(db, sorted_q, q_ser)
 
         act_by_w, held_by_w, used_slots_by_w, gpu_used_by_w = {}, {}, {}, {}
@@ -4849,15 +4925,9 @@ def api_v2_get_state(request: Request):
 
         pol_map = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}
         all_names = sorted(set(list(pol_map.keys()) + list(mc.active_workers.keys())))
-        # Odhad času převodu pro každou čekající úlohu a každý online worker, který ji smí převést (2.14)
-        eta_online = {n for n in all_names
-                      if (now_t - mc.worker_seen_ts(n)) <= 45 and (pol_map.get(n) is None or pol_map[n].is_enabled)}
-        try:
-            mc.annotate_queue_eta(sorted_q, q_ser, pol_map, eta_online)
-        except Exception as e:
-            mc.logger.error(f"Error estimating queue times: {e}")
+        smart = sq.view(sorted_q, q_ser)               # kdy a kde která úloha začne a kdy bude hotová (2.19.0-dev.3)
 
-        w_list = []
+        w_list, smart_on = [], sq.mode() == "on"
         svc_hb = prep.hb_version_nowait()
         for w_name in all_names:
             l_seen = mc.active_workers.get(w_name, 0)
@@ -4897,15 +4967,19 @@ def api_v2_get_state(request: Request):
                 "max_slots": int(pol.max_slots if pol else def_ms),
                 "capability": cap_v,
                 "allow_4k": a4k_v,
+                "smart_limit": mc.worker_smart_limit(w_name) if smart_on else "",      # co omezí chytrou frontu (jinak o rozlišení rozhoduje sama)
                 "no_dv": mc.worker_no_dv(w_name),
                 "hb12": mc.hbx.ver_at_least(mc.worker_hb_version(w_name), "1.12"),   # HandBrake 1.12 (2.17.0-dev.1)
                 "staging_mode": (getattr(pol, "staging_mode", mc.AppState.default_staging_mode) if pol else mc.AppState.default_staging_mode) or mc.AppState.default_staging_mode,
                 "power_mode": (getattr(pol, "power_mode", mc.AppState.default_power_mode) if pol else mc.AppState.default_power_mode) or mc.AppState.default_power_mode,
                 "custom_cores": mc.parse_custom_cores_list(getattr(pol, "custom_cores", "")) if pol else [],
+                "night_hours": mc.worker_night_hours(pol),
+                "wake": wake.view(w_name, on_flag, w_left),       # tlačítko Probudit (2.19.0-dev.4)
                 "prioritize_4k": bool(pol.prioritize_4k) if pol else mc.AppState.default_prioritize_4k,
                 "svc_help": mc.worker_svc_help(pol),
                 "svc_paused": bool(getattr(pol, "svc_paused", False)) if pol else False,
                 "svc": _svc_card_view(w_name, svc_hb, disp["version"]),
+                "tune": tune.view(w_name, pol, on_flag),
                 "use_local_temp": u_loc,
                 "premux_capable": pm_ok,
                 "version": disp["version"],
@@ -4933,7 +5007,7 @@ def api_v2_get_state(request: Request):
         ts_snap = mc.toolsets.status()
         ts_snap["missing_binaries"] = mc.missing_needed_tools()
 
-        return {
+        return _plain_json({
             "server_time": int(now_t),
             "version": mc.MANAGER_VERSION,
             "manager_version": mc.MANAGER_VERSION,
@@ -4941,6 +5015,7 @@ def api_v2_get_state(request: Request):
             "workers_connect_grace_s": mc.WORKERS_CONNECT_GRACE_S,
             "tz_offset_min": mc.utc_offset_minutes(),
             "eta_accuracy": mc.eta_accuracy_summary(),
+            "smart": smart,
             "worker_target_version": mc.WORKER_VERSION,
             "maintenance_mode": mc.AppState.maintenance_mode,
             "output_storage": out_telem,
@@ -4986,6 +5061,9 @@ def api_v2_get_state(request: Request):
                 "default_power_mode": mc.AppState.default_power_mode,
                 "default_use_local_temp": mc.AppState.default_use_local_temp,
                 "default_prioritize_4k": mc.AppState.default_prioritize_4k,
+                "smart_queue": mc.AppState.smart_queue,
+                "smart_queue_4k_h": mc.AppState.smart_queue_4k_h,
+                "tune_new_workers": mc.AppState.tune_new_workers,
                 "min_free_output_gb": mc.AppState.min_free_output_gb,
                 "nas_low_pct": mc.AppState.nas_low_pct,
                 "continue_encoding_on_disk_full": mc.AppState.continue_encoding_on_disk_full,
@@ -5015,12 +5093,13 @@ def api_v2_get_state(request: Request):
                 {w["worker_name"]: w.get("gpu_slots_dev") or {} for w in w_list
                  if w.get("is_online") and w.get("is_enabled") and not mc.worker_waits_for_update(w)}),
             "queue_4k_unservable": bool(w_list) and not any(
-                bool(w.get("is_enabled")) and bool(w.get("allow_4k")) and int(w.get("max_slots") or 0) >= 4 for w in w_list),
+                bool(w.get("is_enabled")) and (w["smart_limit"] == "" if smart_on and w["smart_limit"] != "new" else
+                                               bool(w.get("allow_4k")) and (smart_on or int(w.get("max_slots") or 0) >= 4)) for w in w_list),
             "workers": w_list,
             "system_tasks": mc.system_tasks_snapshot(w_list),       # 2.16.0-dev.18: aktualizace workerů ve Frontě
             "queue": q_ser,
             "analytics": mc.get_cached_analytics(db),
-        }
+        })
 
 
 @fastapi_app.get("/api/v2/logs")
@@ -5262,7 +5341,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
     aff = 0
     # Ruční akce do logu Manageru (2.15): klíč textu → [(číslo, název)]; zapíše se až po uložení do databáze.
     # Přesuny ve frontě se nezapisují.
-    acted = {}
+    acted, again = {}, []
 
     def _note(key, j):
         if j is not None:
@@ -5360,15 +5439,13 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                         mc.release_output_upload_slot(j.id)
                         aff += 1
             elif act in ("requeue", "resume"):
-                bp = mc.next_top_priority(db) - len(req.job_ids) + 1
-                for idx, jid in enumerate(req.job_ids):
-                    j = (
-                        db.query(models.Job)
-                        .options(defer(models.Job.hb_json_payload))
-                        .filter(models.Job.id == jid)
-                        .first()
-                    )
-                    if j:
+                # čekající a odložená úloha zůstane na svém místě (2.19.0-dev.1), na začátek jde jen chybná, zastavená a hotová
+                rows = {j.id: j for j in db.query(models.Job).options(defer(models.Job.hb_json_payload)).filter(models.Job.id.in_(req.job_ids)).all()}
+                stay = ("WAITING", "PAUSED", *mc.COMPUTE_ACTIVE_STATUSES)
+                bp = mc.next_top_priority(db) - sum(1 for j in rows.values() if j.status not in stay) + 1
+                for jid in req.job_ids:
+                    j = rows.get(jid)
+                    if j and (j.status != "WAITING" or j.attempt_count or j.error_code):
                         if j.status in mc.COMPUTE_ACTIVE_STATUSES:
                             if bool(getattr(j, "is_paused", False)):
                                 _note("api_jobs_unpaused_user", j)
@@ -5377,12 +5454,11 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                             aff += 1
                             continue
                         _note("api_jobs_requeued_user", j)
-                        mc.reset_job_for_requeue(
-                            j,
-                            priority=bp + idx,
-                            reset_attempts=True,
-                            clear_errors=True,
-                        )
+                        if j.status == "COMPLETED":
+                            again.append(j.id)
+                        top = j.status not in stay
+                        mc.reset_job_for_requeue(j, priority=bp if top else None, reset_attempts=True, clear_errors=True)
+                        bp += int(top)
                         aff += 1
             elif act == "pause":
                 for jid in req.job_ids:
@@ -5426,9 +5502,33 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
     except Exception as e:
         mc.logger.error(f"Error in api_v2_jobs_action ({act}): {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+    if again:
+        _relay_finals_forget(again)
     for key, rows in acted.items():
         mc.log_user_job_action(key, rows)
     return {"ok": True, "affected": aff}
+
+
+@fastapi_app.post("/api/v2/jobs/place")
+def api_v2_place_jobs(req: V2PlaceRequest):
+    """Zařazení ve frontě (2.19.0-dev.3): kdy (hned teď, jako další, až nakonec, podle plánu) a kde (jen na, kromě, kdekoli)."""
+    try:
+        n = sq.place(req.job_ids[:5000], req.when, None if req.pin_mode is None else (req.pin_mode, list(req.pin_workers or [])[:200]))
+    except sq.PlaceError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        mc.logger.error(f"Error in api_v2_place_jobs: {e}")
+        raise HTTPException(status_code=503, detail="database_busy")
+    return {"ok": True, "affected": n}
+
+
+@fastapi_app.get("/api/v2/jobs/{job_id}/place")
+def api_v2_place_options(job_id: int):
+    """Nabídka Zařazení ve frontě: kdy by byla úloha hotová při každé volbě a které workery ji smějí převést."""
+    try:
+        return sq.options(job_id)
+    except sq.PlaceError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @fastapi_app.post("/api/v2/jobs/reorder")
@@ -5517,7 +5617,7 @@ def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
     log_key, log_rows = "", []   # ruční akce do logu Manageru (2.15) – zapíše se až po uložení do databáze
 
     try:
-        with db_scope(commit=True) as db:
+        with db_scope(commit=True, immediate=True) as db:
             if req.action == "rename_diff":
                 ren_c = 0
                 for g in df_g:
@@ -5541,6 +5641,7 @@ def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
                             del_ids.append(x["id"])
 
                 del_c = 0
+                del_ids = [i for (i,) in db.query(models.Job.id).filter(models.Job.id.in_(del_ids), models.Job.status.notin_(mc.ACTIVE_JOB_STATUSES)).all()]
                 if del_ids:
                     names = {x["id"]: x.get("original_filename") for g in t_grps for x in g}
                     with mc.media_cache_lock:
@@ -5583,10 +5684,12 @@ def api_v2_import_queue(file: UploadFile = File(...)):
     return {"ok": True, "added": added, "skipped": skipped}
 
 
-def _reconcile_4k_slots(pol, old_state) -> str:
+def _reconcile_4k_slots(pol, old_state, slots_asked: bool = False) -> str:
     """4K převod zabere 4 sloty → nastavení nesmí být v rozporu (P2). old_state = (sloty, 4K, Upřednostnit 4K) před změnou.
     Zapnutí 4K / Upřednostnit 4K zvedne sloty na 4; snížení slotů pod 4 vypne 4K i Upřednostnit 4K; vypnutí 4K vypne
-    i Upřednostnit 4K. Vrací "slots_up_4" / "slots_4k_off" / "" (pro text v rozhraní)."""
+    i Upřednostnit 4K. Vrací "slots_up_4" / "slots_4k_off" / "" (pro text v rozhraní). Se zapnutou chytrou frontou smí 4K
+    i stroj s méně sloty (běží tam samo, 2.19.0-dev.3) → sloty zůstanou, jak byly, a rozhraní to řekne ("4k_alone").
+    slots_asked = sloty zadal uživatel ve stejném požadavku."""
     o_slots, o_4k, o_prio = old_state
     n_4k = mc.worker_allows_4k(pol)
     if o_4k and not n_4k:                                   # uživatel vypnul 4K
@@ -5599,6 +5702,10 @@ def _reconcile_4k_slots(pol, old_state) -> str:
         n_4k = True
     turned_on = (n_4k and not o_4k) or (bool(pol.prioritize_4k) and not o_prio)
     slots = int(pol.max_slots or 0)
+    if sq.mode() == "on":
+        if turned_on and not slots_asked and 0 < int(o_slots or 0) < 4:
+            pol.max_slots = int(o_slots)
+        return "4k_alone" if n_4k and int(pol.max_slots or 0) < 4 and (turned_on or slots < int(o_slots or 0)) else ""
     if turned_on and slots < 4:
         pol.max_slots = 4
         return "slots_up_4"
@@ -5671,7 +5778,9 @@ def api_v2_bulk_update_worker_policy(req: V2WorkerPolicyRequest):
                     pol.svc_help = mc.sanitize_svc_help(req.svc_help)
                 if req.svc_paused is not None:
                     pol.svc_paused = bool(req.svc_paused)
-                if _reconcile_4k_slots(pol, old_state):
+                if mc.parse_night_hours(req.night_hours):
+                    pol.night_hours = mc.parse_night_hours(req.night_hours)
+                if _reconcile_4k_slots(pol, old_state, req.max_slots is not None) in ("slots_up_4", "slots_4k_off"):
                     n_fixed += 1
                 aff += 1
             db.flush()
@@ -5739,7 +5848,9 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
                 pol.svc_help = mc.sanitize_svc_help(req.svc_help)
             if req.svc_paused is not None:
                 pol.svc_paused = bool(req.svc_paused)
-            note = _reconcile_4k_slots(pol, old_state)
+            if mc.parse_night_hours(req.night_hours):
+                pol.night_hours = mc.parse_night_hours(req.night_hours)
+            note = _reconcile_4k_slots(pol, old_state, req.max_slots is not None)
             db.flush()
             pm_ok = mc.enforce_premux_local_disk_guard(db)
             mc.save_manager_config(db)
@@ -5747,7 +5858,8 @@ def api_v2_update_worker_policy(worker_name: str, req: V2WorkerPolicyRequest, re
                     "policy": {"max_slots": int(pol.max_slots or 0), "capability": pol.capability or "all",
                                "allow_4k": mc.worker_allows_4k(pol), "prioritize_4k": bool(pol.prioritize_4k),
                                "gpu_slots": mc.worker_gpu_slots(pol), "gpu_slots_dev": mc.worker_gpu_slots_map(pol),
-                               "svc_help": mc.worker_svc_help(pol), "svc_paused": bool(pol.svc_paused)}}
+                               "svc_help": mc.worker_svc_help(pol), "svc_paused": bool(pol.svc_paused),
+                               "night_hours": mc.worker_night_hours(pol)}}
     except HTTPException:
         raise
     except Exception as e:
@@ -5832,6 +5944,8 @@ def api_v2_delete_worker(worker_name: str, request: Request, revoke: bool = Fals
         mc.enforce_premux_local_disk_guard(db)
         mc.cleanup_deleted_worker_state(worker_name)
         svc.forget_worker(worker_name)
+        tune.forget(worker_name)
+        wake.forget(worker_name)
         mc.save_manager_config(db)
     out = {"ok": True, "revoked": 0}
     if revoke:
@@ -5857,7 +5971,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
         if not allowed_lang_only:
             mc.append_manager_log(mc.T("sec_log_wk_cluster_act", w_bound, act))
             raise HTTPException(status_code=403, detail="worker_action_not_allowed")
-    action_extra = {}
+    action_extra, smart_mode = {}, ""
     try:
         with db_scope(commit=True, immediate=True) as db:
             if act in ("toggle_maintenance", "toggle_all_workers_intake"):
@@ -5890,6 +6004,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     .all()
                 ):
                     setattr(j, "is_paused", target_freeze)
+                    if target_freeze:                  # stál kvůli Hned teď: teď stojí, protože to chce uživatel – sám se nerozběhne (2.19.0-dev.7)
+                        j.frozen_for = 0
                     mc.job_heartbeats[j.id] = time.time()
                 if target_freeze:
                     mc.append_manager_log(mc.T("api_all_running_jobs_frozen"))
@@ -5972,7 +6088,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
                     "auto_extract_forced_subs", "write_mkv_stats", "audio_gap_fill", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
                     "qsv_low_power", "smart_premux", "auto_update_binaries", "auto_update_cluster",
-                    "default_use_local_temp", "default_prioritize_4k", "continue_encoding_on_disk_full",
+                    "default_use_local_temp", "default_prioritize_4k", "tune_new_workers", "continue_encoding_on_disk_full",
                     "prep_interlace_auto"
                 ):
                     if bk in req.settings:
@@ -5983,6 +6099,10 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     mc.AppState.burn_in_subs = str(req.settings["burn_in_subs"])
                 if str(req.settings.get("dts_hd_mode") or "") in mc.VALID_DTS_HD_MODES:
                     mc.AppState.dts_hd_mode = str(req.settings["dts_hd_mode"])
+                if "smart_queue" in req.settings:
+                    smart_mode = str(req.settings["smart_queue"])      # přepne se až po uvolnění databáze
+                if req.settings.get("smart_queue_4k_h") is not None:
+                    mc.AppState.smart_queue_4k_h = mc.clamp_num(req.settings["smart_queue_4k_h"], 0, mc.SMART_QUEUE_4K_MAX_H, mc.AppState.smart_queue_4k_h, as_int=True)
                 if "min_free_output_gb" in req.settings and req.settings["min_free_output_gb"] is not None:
                     mc.AppState.min_free_output_gb = mc.clamp_num(req.settings["min_free_output_gb"], 1.0, 100000.0, mc.AppState.min_free_output_gb)
                 if "nas_low_pct" in req.settings and req.settings["nas_low_pct"] is not None:
@@ -6013,6 +6133,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                             continue
                         if sk not in ("default_staging_mode", "default_power_mode"):
                             vs = re.sub(r'[<>:"/\\|?*]', '_', vs)
+                        if sk == "ineffective_subfolder":
+                            vs = prep_rules.fix_win_reserved(vs.strip(" ."))      # „..“ by film uložil mimo Outputs
                         if vs:
                             setattr(mc.AppState, sk, vs)
                 for pk in (
@@ -6034,7 +6156,9 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 if prep_changed:
                     prep.ENGINE.bump()
                 if "auto_update_binaries" in req.settings:
-                    mc.toolsets.tick(force=True)   # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
+                    after_tx(lambda: mc.toolsets.tick(force=True))      # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
+        if smart_mode and sq.set_mode(smart_mode):
+            mc.save_manager_config()
     except HTTPException:
         raise
     except Exception as e:
@@ -6221,6 +6345,36 @@ def api_v2_worker_gpu_retest(worker_name: str):
     mc.request_worker_gpu_retest(worker_name)
     mc.append_manager_log(mc.T("api_worker_gpu_retest_requested", worker_name))
     return {"ok": True, "queued": True}
+
+
+class V2TuneRequest(BaseModel):
+    act: str
+
+
+@fastapi_app.post("/api/v2/workers/{worker_name}/tune")
+def api_v2_worker_tune(worker_name: str, req: V2TuneRequest):
+    """Krátký test rychlosti (2.19.0-dev.6): test = otestovat, cancel = zrušit, own = nový worker nastavím ručně, apply = použít doporučené."""
+    if req.act == "test":
+        if not mc.active_workers.get(worker_name) or not svc.worker_can(worker_name, "bench"):
+            raise HTTPException(status_code=409, detail="not_ready")
+        tune.request(worker_name)
+    elif req.act in ("cancel", "own"):
+        tune.cancel(worker_name, own=req.act == "own")
+    elif req.act == "apply":
+        if not tune.apply(worker_name):
+            raise HTTPException(status_code=409, detail="no_result")
+    else:
+        raise HTTPException(status_code=400, detail="act")
+    return {"ok": True}
+
+
+@fastapi_app.post("/api/v2/workers/{worker_name}/wake")
+def api_v2_worker_wake(worker_name: str):
+    """Probudit (2.19.0-dev.4): magický paket pro uspaný nebo vypnutý počítač workeru; jak to dopadlo, ukáže karta workeru."""
+    why = wake.start(worker_name)
+    if why:
+        raise HTTPException(status_code=409, detail=why)
+    return {"ok": True}
 
 
 # Komprese (D1) jako poslední = nejvnější middleware: komprimuje už hotové odpovědi.
