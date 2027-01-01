@@ -4,11 +4,51 @@
 
 ## Odkud se berou úlohy
 
-**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Seriál jde do fronty celý nebo po sériích a každá série může mít svůj preset. U filmu, který už je převedený, třeba i z jiného souboru nebo jiného vydání, to Příprava napíše a počká na kontrolu, aby se omylem nepřeváděl podruhé. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
+**Příprava (beta)** – v Manageru vyberete filmy, složky a Blu-ray nebo DVD disky (složky nebo `.iso`) ze složky Inputs. Manager je načte stejným HandBrake, jaký mají workery, a každý film hned dostane úlohu: preset z tabulky *Který preset kdy* (Nastavení → Příprava), zvuk a titulky podle vašich pravidel stop, odstranění prokládání u prokládaného zdroje a název výstupu podle šablony pro Plex, Jellyfin, Emby nebo Kodi. Disk ukáže své tituly jako MakeMKV – hlavní film, jiné střihy, bonusy, díly seriálu. Úlohy označené *Zkontrolovat* projděte, změňte, co chcete – u víc úloh najednou, nebo u jedné v editoru úlohy s volbami HandBrake GUI – a pošlete je do fronty. Seriál jde do fronty celý nebo po sériích a každá série může mít svůj preset. Řádek série ukazuje zvuk a titulky všech jejích dílů dohromady: stopa, která někde chybí, má počet, třeba *5/6*, a *Jinak* vypíše díly, které se od ostatních liší. U filmu, který už je převedený, třeba i z jiného souboru nebo jiného vydání, to Příprava napíše a počká na kontrolu, aby se omylem nepřeváděl podruhé. Čekající úlohy, i ty z HandBrake, otevře stejný editor tlačítkem *Upravit* ve frontě.
 
 **HandBrake** – HB Cluster si nevymýšlí vlastní nastavení kódování. Úlohy můžete připravit i v desktopovém **HandBrake** – film po filmu s vlastním presetem, RF, ořezem, filtry, zvukovými stopami a titulky, nebo celou složku s jedním presetem – a frontu vyexportujete jako `.json`. Každá úloha si nese přesně tohle nastavení.
 
 Frontu importujete přetažením souboru `.json` kamkoli na stránku Manageru, tlačítkem **+** nad frontou, nebo automaticky z volitelné sledované složky (`/watch_dir`). Manager umí ve frontě najít duplicitní úlohy a uklidit je.
+
+### Preset podle zrna filmu
+
+Film plný zrna potřebuje preset *Analog*, čistému digitálnímu obrazu stačí *Digital*. Rok v názvu je jen odhad: některé filmy z roku 2013 jsou plné zrna a některé z roku 1995 skoro žádné nemají. Příprava ho proto změří. Po načtení filmu přečte worker pět snímků na 12 místech rovnoměrně z celého filmu a spočítá, jak silné je v nich zrno nebo šum; platí prostřední hodnota, takže jedna neobvyklá scéna nerozhodne. Když výsledek vyjde těsně u hranice, změří se dalších 12 míst. Trvá to pár sekund až minutu a zdroj se jen čte.
+
+- Sloupec *Preset* ukazuje sílu zrna, například *zrno 1,5 – střední*. V tooltipu je, jak se měřilo a co by vyšlo podle roku.
+- Dokud film změřený není, má preset podle roku. Úloha, kterou pošlete do fronty dřív, na výsledek počká a pak odejde sama (*Po změření do fronty*); když ji otevřete v editoru, odeslání se zruší.
+- Preset, který jste vybrali sami, se nezmění; tooltip řekne, co by vyšlo podle obrazu.
+- U seriálu rozhodnou čtyři díly za celou sérii.
+- Film, který změřit nejde, třeba skoro černý, zůstane podle roku.
+
+Pět stupňů najdete v **Nastavení → Příprava → Rozšířené možnosti → Druh obrazu podle zrna**. Každý má svou hranici, druh obrazu a změnu RF, která se přičte k RF presetu (x265 a x264). Změna platí hned pro všechny úlohy v Přípravě, na které jste nesáhli. Stejným přepínačem se měření vypne.
+
+| Stupeň | Síla | Typický film |
+|---|---|---|
+| Čistý obraz | do 0,5 | animace, počítačová grafika |
+| Jemné | do 1,0 | většina digitálně natočených filmů |
+| Střední | do 1,8 | většina filmů natočených na film |
+| Silné | do 3,0 | starší a málo osvětlené filmy |
+| Velmi silné | nad 3,0 | nejhrubší zrno, film 16 mm |
+
+Síla je odchylka šumu ve stupních osmibitového jasu, u 4K po zmenšení na 1080p.
+
+### Odhad velikosti
+
+Pod názvem výstupu Příprava ukazuje, jak velký výsledek asi bude. Manager se to učí z vašich hotových úloh – rozlišení, preset, RF, datový tok zdroje a zrno filmu. *Malá úspora* znamená, že výsledek bude mít nejspíš přes tři čtvrtiny zdroje; tooltip pak řekne, s jakým RF by byl výrazně menší. Odhad je přibližný: do rozsahu v tooltipu se vejde osm výsledků z deseti.
+
+### Vyzkoušet nastavení na jednom místě filmu
+
+V editoru úlohy na kartě *Rozměry* zapněte **Skutečný převod**. Worker převede pět vteřin kolem zobrazeného snímku s tím, co je v editoru právě nastavené, a náhled *Po převodu* pak ukáže opravdový výsledek místo jen oříznutého zdroje. Přepněte na *100 %* a podržením obrázku ho porovnejte se zdrojem – hned je vidět, kolik zrna a detailů zůstane. Pod náhledem je datový tok v tomhle místě. Po vyzkoušení více míst je tam i průměr a odhad, kolik zabere obraz celého filmu. *Vyzkoušet všech 10 míst* je projde samo.
+
+Když změníte RF nebo předvolbu kodéru, místo se převede znovu, a k hodnotám, které už jste zkusili, se vrátíte bez čekání. Ukázku převádí vždycky worker, Manager nikdy, a smí to i během převodů (podle volby *Pomáhat s přípravou úloh*).
+
+Jak velký rozdíl udělá jiné RF zrovna u tohohle filmu, zjistí na kartě *Video* tlačítko **Porovnat RF na ukázkách filmu**. Worker převede čtyři místa se současným RF, s nižším a s vyšším a u každého ukáže, kolik by zabral obraz celého filmu. Hodnotu vyberete kliknutím a *Ukázat obraz* ji rovnou ukáže v náhledu.
+
+### Ukázka se zvukem
+
+Tlačítko ▶ u zvukové stopy, u titulků a v liště náhledu pustí 25 sekund filmu přímo v prohlížeči. Hodí se na rychlé ověření jazyka, komentáře, vynucených titulků nebo ořezu. Místo ve filmu, zvukovou stopu i titulky změníte pod obrazem. U disku má **Ukázku** každý titul v seznamu titulů, takže poznáte, který bonus je který, a úlohu kvůli tomu zakládat nemusíte.
+
+Ukázku připraví worker, a když žádný není, Manager. Obraz je nejvýš 1280×720 a převedený rychlou předvolbou, HDR v běžných barvách – kvalitu výsledku posuďte podle *Skutečného převodu*. Ukázky se ukládají do mezipaměti náhledů, takže podruhé se pustí hned.
 
 ## Vážené sloty
 
@@ -41,6 +81,7 @@ Když je zapnutá:
 - **Hned teď** – úloha se spustí na stroji, kde bude hotová nejdřív. Ostatní převody tam se pozastaví a potom pokračují.
 - **Jako další** – první volné místo na stroji, kde bude hotová nejdřív.
 - **Až nakonec** – po všech ostatních.
+- **Hotovo do…** – vyberete den a hodinu, u jednoho filmu i u víc najednou (třeba celá série do víkendu). Film půjde na řadu tak, aby byl včas, i s malou rezervou, protože odhady nikdy nesedí přesně; ostatní kvůli němu počkají jen, když je to potřeba. Kdyby to vedle dalšího převodu nestihl, dostane stroj jen pro sebe. Když se to stihnout nedá, nabídka to řekne předem a film půjde na řadu co nejdřív.
 - **Jen na… / Kromě…** – vybrané workery. Platí to, i když chytrou frontu později vypnete.
 
 ## Kódování na procesoru do `.mkv`
@@ -66,7 +107,7 @@ Vše se nastavuje v **Nastavení → Zpracování videa**. Každá stránka Nast
 
 - **Nic nevybráno** – zůstanou všechny zvukové stopy i titulky, jazyky v pořadí zdroje.
 - **Vybrané jazyky** – zůstanou ve vašem pořadí, první je váš, za nimi stopy bez uvedeného jazyka. Ostatní jazyky se vynechají, nebo zůstanou na konci. Film, který nemá žádný z vašich jazyků, si nechá nejlepší zvukovou stopu z každého jazyka, který má, a čeká na kontrolu.
-- **Komentáře** – zůstanou na konci svého jazyka, nebo se vynechají. Poznají se podle názvu stopy, který disky Blu-ray nemají.
+- **Komentáře a zvukový popis** – zůstanou na konci svého jazyka, nebo se vynechají. Poznají se podle názvu stopy, a protože disky Blu-ray názvy nemají, i podle zvuku: když má film v jednom jazyce víc stop, worker je na několika místech porovná s hlavní. Komentář je ztlumený film, přes který někdo mluví, zvukový popis je tentýž film s hlasem navíc v tichých místech. Stopa dostane název a v MKV příznak *komentář* nebo *pro nevidomé* a nikdy neposlouží jako záložní AC3. Porovnání jde vypnout v Nastavení → Příprava.
 - **Záložní AC3** – pro zařízení, která nepřehrají TrueHD, DTS-HD MA, LPCM nebo FLAC: pro každý jazyk, jen pro první, nebo vypnuto. Dokud to nenastavíte, dostane ji každý vybraný jazyk; bez vybraných jazyků jen první jazyk filmu. Stopa se jmenuje *Compatibility Track*, název jde změnit v editoru úlohy (*Zvuk → Název*).
 
 Preset může mít vlastní pravidla (ozubené kolečko u presetu v okně *Presety*) – např. japonština první pro anime. Když změníte jeho jazyky nebo pořadí zvuku, HB Cluster se zeptá, jestli je změnit i v ostatních presetech.
@@ -77,13 +118,15 @@ Presety HB Clusteru jsou v obou kodecích. *Nastavení → Příprava → Kodek*
 
 | | Presety H.265 | Presety AV1 |
 |---|---|---|
-| Kodér | x265 10 bitů, *slow* | SVT-AV1 10 bitů, předvolba 3 |
+| Kodér | x265 10 bitů, *medium* s RDOQ jako *slow* | SVT-AV1 10 bitů, předvolba 3 |
 | Obraz v kvalitě presetu | základ | malinko lepší |
 | Velikost souboru | základ | asi o pětinu menší; u filmů natočených na film podle zrna (níže) |
-| Doba převodu | základ | zhruba stejná, často kratší |
+| Doba převodu | základ | zpravidla o polovinu až dvakrát delší |
 | Přehrávání | prakticky každá televize a přehrávač | jen novější zařízení – pro ostatní musí film převádět mediální server |
 
 Čísla jsou z měření krátkých scén skutečných filmů (VMAF NEG, XPSNR a SSIMULACRA2); u konkrétního filmu se výsledek může hodně lišit oběma směry.
+
+**Proč *medium*, a ne *slow*.** Většina toho, co x265 u předvolby *slow* dělá navíc, stojí polovinu času a na výsledku není poznat. Jediné, na čem záleží, je RDOQ (`rdoq-level=2:psy-rdoq=1.0`), a to si presety H.265 nechávají. Na krátkých scénách ze 48 filmů, od čistých po hodně zrnité, vyšla velikost souboru, kvalita obrazu i zrno stejně jako se samotným *slow* a převod trval polovinu času. Výjimka jsou čistě kreslené filmy: s předvolbou *slow* je soubor až o čtvrtinu menší – u nich změňte předvolbu kodéru v úloze nebo ve své kopii presetu. *4K Purist* zůstává na *slower*. Úlohy, které čekají ve frontě se starší verzí těchto presetů, dostanou novou samy, pokud jste u nich nezměnili předvolbu nebo volby kodéru.
 
 **Filmové zrno – dva presety Analog.** Zrno je náhodné, proto zabírá u filmů natočených na film většinu místa. AV1 umí dvě cesty:
 
@@ -120,17 +163,18 @@ Worker po každém převodu porovná obraz hotového souboru se zdrojem a s tím
 
 - **Film se neuloží**, když z HDR vzniklo SDR, změnil se barevný prostor nebo ubyly bity, nebo když film s Dolby Vision profil 5 (bez základu HDR10, např. některé WEB-DL) přišel o její metadata – měl by špatné barvy na každé televizi. Úlohu pak dostane jiný worker.
 - **Film se uloží se štítkem**, když přišel o Dolby Vision nebo HDR10+, ale HDR10 má v pořádku, nebo když HDR převedl kodér, který zapisuje jen 8 bitů (H.264, část grafických karet). Štítek po najetí myší řekne proč.
+- Příprava dopředu napíše *Dolby Vision nezůstane*, když má zdroj profil 8.1 bez údajů o mastering displeji – HandBrake u něj Dolby Vision vynechá a výsledek je HDR10.
 - Dolby Vision a HDR10+ zapíše jen x265 a SVT-AV1 v 10 bitech. Sady nástrojů od verze 2.16.0 je zachovají na Windows i na Linuxu.
 - Volba *Video → HDR* v editoru úlohy vypne HDR10+, Dolby Vision nebo obojí. HandBrake GUI tuto volbu do fronty uloží, ale při převodu ji nepoužije – úloha z HandBrake GUI se proto převede jako v GUI, dokud volbu v editoru nezměníte.
 
 ## Úložiště: cesty na NAS a HTTP relay
 
 - Workery s přístupem ke sdíleným `/inputs` a `/outputs` čtou zdroj přímo z NASu, převádějí na rychlém lokálním disku (temp) a hotový soubor nahrají zpět.
-- Worker bez sdílených složek (např. notebook jinde) dostává zdroj a posílá výsledek **přes Manager (HTTP relay)**. Nic se nezapíná: jeho složky Inputs a Outputs nechte prázdné (Linux: bez svazků `/inputs` a `/outputs`). Worker, který složky zadané má, ale minutu je nevidí (odpojená sdílená složka, notebook mimo domov), přejde na přenos přes Manager sám, a až je zase uvidí, vrátí se k přímému přístupu. Po výpadku sítě přenos naváže tam, kde skončil, a výsledek se posílá po částech, takže nevadí ani reverse proxy, která omezuje velikost požadavku.
+- Worker bez sdílených složek (např. notebook jinde) dostává zdroj a posílá výsledek **přes Manager (HTTP relay)**. Nic se nezapíná: jeho složky Inputs a Outputs nechte prázdné (Linux: bez svazků `/inputs` a `/outputs`). Worker, který složky zadané má, ale minutu je nevidí (odpojená sdílená složka, notebook mimo domov), přejde na přenos přes Manager sám, a až je zase uvidí, vrátí se k přímému přístupu. Po výpadku sítě přenos naváže tam, kde skončil, a výsledek se posílá po částech, takže nevadí ani reverse proxy, která omezuje velikost požadavku. Ze složky Blu-ray nebo DVD si takový worker stáhne jen vybraný titul, ne celý disk.
 - Karta workeru, který své složky nevidí, ukazuje oranžově *Přes Manager* a co zkontrolovat. *Nevidí složky* znamená, že je nevidí ani Manager (vypnutý NAS) – úlohy počkají, než se složky vrátí.
 - Co worker ukládá na svůj lokální disk, řídí dvě nastavení workeru: **Výstup nejdřív na lokální disk** (hotové video se zapíše u workeru a na konci se zkopíruje do Outputs; potřebuje ho Smart Pre-Mux) a **Kopírovat zdroj na lokální disk** (*Nikdy*, *Jen ISO*, *ISO a BDMV*, *Všechny formáty* – před převodem se zkopíruje celý zdroj). Úlohy na jednom workeru se stejným zdrojem sdílejí jednu kopii: zdroj se zkopíruje jen jednou a ostatní úlohy na ni počkají. Úloha jen na část filmu (sekundy, snímky nebo některé kapitoly) nikdy nekopíruje celý zdroj; HandBrake si ze sdílené složky přečte jen potřebný úsek.
 - Když je lokální temp na úlohu malý, worker čte nebo zapisuje přímo přes síť.
-- **Ochrana místa** – když na výstupním disku klesne volné místo pod minimum, workery si hotové filmy nechají u sebe (dokud mají v temp aspoň 25 GB volno) a nahrají je, jakmile místo uvolníte.
+- **Ochrana místa** – když na výstupním disku klesne volné místo pod minimum, workery si hotové filmy nechají u sebe (dokud mají v temp aspoň 25 GB volno) a nahrají je, jakmile místo uvolníte. Když místo dojde i workeru, jeho hotové filmy převezme jiný, který ho má dost, a první může převádět dál. Kopie se před smazáním původního souboru ověří přes SHA-256.
 
 ## Kódovací nástroje
 

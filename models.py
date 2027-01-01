@@ -106,6 +106,9 @@ class Job(Base):
     pin_mode = Column(String, default="")         # "only" = jen na workerech v pin_workers, "not" = kromě nich, "" = kdekoli
     pin_workers = Column(String, default="")      # JSON – jména workerů
     frozen_for = Column(Integer, default=0)       # převod pozastavený kvůli „Hned teď“ úlohy N; -N = uživatel ho mezitím pustil dál
+    cut_ok = Column(Boolean, default=False)       # převést, i když zdroj není celý (2.20.0-dev.7, source_check.py)
+    due_at = Column(Integer, default=0)           # 2.20.0-dev.4: Hotovo do – termín (sekundy od epochy), 0 = bez termínu
+    enc_worker = Column(String, nullable=True)    # 2.20.0-dev.8: kdo film převedl, když hotový soubor drží jiný worker (handover.py)
 
 
 # Alias pro sjednocený přístup k LPCM atributu
@@ -184,6 +187,9 @@ class EncodeSample(Base):
     premux_sec = Column(Float, nullable=True)
     save_sec = Column(Float, nullable=True)
     out_bytes = Column(BigInteger, default=0)
+    # 2.20.0-dev.1: změřené zrno v rozlišení výsledku a střední jas filmu (NULL = neměřeno)
+    grain = Column(Float, nullable=True)
+    luma = Column(Float, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 

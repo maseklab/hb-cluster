@@ -131,6 +131,7 @@ Workery pak přidáte z Manageru – viz **[Workery](docs/cs/workers.md)** (bal�
 
 - **[Kódování a funkce](docs/cs/encoding.md)** – Příprava, vážené sloty, CPU pipeline do `.mkv`, jazyky, H.265, nebo AV1, převod na grafické kartě (beta), Blu-ray / ISO, Pre-Mux, HDR a Dolby Vision, HTTP relay, ochrana místa, sady nástrojů, odhady času.
 - **[Workery](docs/cs/workers.md)** – instalace pro Windows a Linux, grafika, ARM, režimy spouštění a výkonu, aktualizace.
+- **[NAS: Synology, Unraid, TrueNAS](docs/cs/nas.md)** – instalace na každém systému a komu patří hotové filmy.
 - **[Zabezpečení a přístup zvenku](docs/cs/security.md)** – přihlášení do webu, passkeys, schvalování workerů, HTTPS, reverse proxy, režim host.
 - **[Časté otázky a řešení potíží](docs/cs/faq.md)**
 - **[Historie změn](CHANGELOG.md)**
@@ -142,8 +143,6 @@ HB Cluster **nesbírá žádnou telemetrii**. Manager se připojuje jen ke GitHu
 ## Plánovaný vývoj
 
 - **Příprava bez bety** – až jí projde víc disků a filmů; totéž Smart Pre-Mux.
-- **Preset podle obrazu** – navrhnout *Analog*, nebo *Digital* podle samotného filmu (zrno, šum), ne jen podle roku.
-- **Doporučené sloty grafiky** – podle krátkého testu, jako to už umí sloty procesoru; vlastní hodnoty zůstanou.
 - **TrueNAS a Unraid** – vyzkoušená instalace a hotové šablony.
 - **Režim Turbo** – rozdělit jeden dlouhý film na části, převést je na všech workerech najednou a spojit.
 - **ARM** – opustit betu po dalším testování na skutečných zařízeních (Raspberry Pi, ARM NAS).

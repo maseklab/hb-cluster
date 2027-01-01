@@ -59,6 +59,8 @@ services:
 
 Worker uklízí jen své vlastní dočasné soubory. Když složka, kterou mu dáte jako Temp (např. `/temp` nebo vlastní složka Temp u Windows workeru), už obsahuje jiné soubory, worker si v ní založí podsložku `HB_Temp` a pracuje jen v ní – ostatní soubory zůstanou netknuté.
 
+Když je složka *Outputs* na stejném počítači jako worker, přidejte `PUID`, `PGID` a `UMASK`, ať hotové filmy patří vám, a ne rootovi – viz [NAS → Komu patří hotové filmy](nas.md#komu-patří-hotové-filmy). Na té stránce je i postup pro Unraid a TrueNAS.
+
 S namapovaným `docker.sock` se worker aktualizuje sám – stáhne nový obraz a znovu vytvoří svůj kontejner. Bez něj aktualizujte ručně: `docker compose pull && docker compose up -d`.
 
 ### Grafika (beta)
@@ -136,11 +138,13 @@ Karta workeru má dvě části: **Procesor** (vytížení procesoru a paměti, s
 
 ## Test rychlosti a doporučené nastavení
 
-Kolik převodů naráz se vyplatí a jestli se počítač hodí na 4K, je na každém stroji jiné. HB Cluster to zjistí krátkým testem: worker asi dvě minuty převádí ukázku, kterou si sám vyrobí – napřed jednou, potom dvakrát naráz a na velkém procesoru i čtyřikrát – a výsledek zahodí. Inputs ani Outputs se nedotkne.
+Kolik převodů naráz se vyplatí a jestli se počítač hodí na 4K, je na každém stroji jiné. HB Cluster to zjistí krátkým testem: worker dvě až čtyři minuty převádí ukázku, kterou si sám vyrobí – napřed jednou, potom dvakrát naráz, na velkém procesoru i třikrát a čtyřikrát a nakonec na každé grafice – a výsledek zahodí. Inputs ani Outputs se nedotkne.
 
 - **Nový worker** se otestuje hned po prvním přihlášení, ještě před prvním filmem, a podle výsledku se mu nastaví *Sloty* a *Rozlišení*. *Nastavím ručně* na jeho kartě test přeskočí, a co mezitím změníte sami, zůstane. Pro všechny ho vypnete v *Nastavení → Obecné → Rozšířené možnosti → Otestovat nový worker*.
 - **Workery, které už máte,** se samy nemění. *Otestovat* na kartě workeru změří i je – až doběhnou rozdělané převody – a potom jen nabídne *Použít doporučené*.
 - **Na kartě je napsané,** jak rychle by se převáděl běžný film v 1080p, o kolik víc udělají dva převody naráz a proč se počítač nedoporučuje na 4K: má málo paměti (méně než asi 12 GB), nebo by na něm film ve 4K trval déle než hranice chytré fronty (24 hodin).
+- **Grafika** dostane doporučené sloty taky: tolik, kolik převodů naráz ještě něco přidá. Grafiku s 0 sloty test vynechá.
+- **AVX-512:** mají ho novější procesory AMD Ryzen (od řady 7000) a některé od Intelu, x265 ho ale sám nepoužije, protože starší procesory Intel zpomaloval. Kolik přidá, je různé – na řadě Ryzen 9000 asi 6 %, na řadě 7000 skoro nic – proto ho test vyzkouší, a když je rychlejší, worker s ním od té chvíle převádí H.265 na procesoru. Obraz i velikost zůstanou úplně stejné. Preset, který má v možnostech kodéru vlastní `asm=`, si ho nechá.
 - **Odhady času a [chytrá fronta](encoding.md#chytrá-fronta)** s naměřenou rychlostí počítají hned, takže nový worker znají ještě dřív, než dokončí první film.
 - Když se změní procesor nebo paměť, karta navrhne otestovat znovu.
 

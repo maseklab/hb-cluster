@@ -59,6 +59,8 @@ services:
 
 The worker cleans up only its own temporary files. If a folder you give it as Temp (e.g. `/temp`, or a custom temp folder of a Windows worker) already contains other files, the worker creates an `HB_Temp` subfolder and works only there – the other files stay untouched.
 
+When *Outputs* is on the same computer as the worker, add `PUID`, `PGID` and `UMASK` so that the finished films belong to you and not to root – see [NAS → Who owns the finished films](nas.md#who-owns-the-finished-films). The page also has the steps for Unraid and TrueNAS.
+
 With `docker.sock` mounted, the worker updates itself by pulling its new image and recreating its own container. Without it, update manually: `docker compose pull && docker compose up -d`.
 
 ### Graphics card (beta)
@@ -136,11 +138,13 @@ The worker card has two parts: **CPU** (CPU and memory load, slots, *Resolution*
 
 ## Speed test and suggested settings
 
-How many encodes at once pay off, and whether a computer is any good for 4K, differs from one to another. HB Cluster finds out with a short test: for about two minutes the worker encodes a clip it makes by itself – first once, then twice at a time, on a large processor also four times – and the result is thrown away. It does not touch Inputs or Outputs.
+How many encodes at once pay off, and whether a computer is any good for 4K, differs from one to another. HB Cluster finds out with a short test: for two to four minutes the worker encodes a clip it makes by itself – first once, then twice at a time, on a large processor also three or four times, and then on each graphics card – and the result is thrown away. It does not touch Inputs or Outputs.
 
 - **A new worker** is tested right after it connects for the first time, before its first film, and its *Slots* and *Resolution* are set by the result. *Set up by hand* on its card skips the test, and what you change yourself in the meantime stays. Turn it off for all in *Settings → General → Advanced options → Test a new worker*.
 - **Workers you already have** never change by themselves. *Test* on the worker card measures them too – once the running encodes are done – and only offers *Use the suggestion*.
 - **The card says** how fast an average film in 1080p would be encoded, how much two encodes at once add, and why the computer is not suggested for 4K: too little memory (less than about 12 GB), or a 4K film would take longer than the limit of the smart queue (24 hours).
+- **Graphics cards** get their suggested slots too: as many as the encodes at once that still add something. A card with 0 slots is left out.
+- **AVX-512:** newer AMD Ryzen processors (the 7000 series and later) and some from Intel have it, but x265 does not use it by itself, because on older Intel processors it made encoding slower. How much it helps differs – about 6 % on a Ryzen 9000, next to nothing on the Ryzen 7000 series – so the test tries it, and when it is faster, the worker uses it for H.265 on the processor from then on. The picture and the size stay exactly the same. A preset with its own `asm=` in the encoder options keeps it.
 - **Time estimates and the [smart queue](encoding.md#smart-queue)** use the measured speed right away, so they know a new worker before it finishes its first film.
 - When the processor or the memory changes, the card suggests testing again.
 

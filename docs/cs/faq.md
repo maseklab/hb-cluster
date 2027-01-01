@@ -14,6 +14,9 @@ Se zapnutou [chytrou frontou](encoding.md#chytrá-fronta) to může být záměr
 **Windows worker nemá přístup ke složkám na NASu.**
 Zadejte SMB účet v **Nastavení → Úložiště a síť** (*Nastavit / Změnit SMB účet → Uložit a otestovat*, případně *Otestovat SMB & Uložit cesty*). Složky se zadávají jako UNC cesty, např. `\\nas\video\inputs` (chybějící `\\` na začátku se doplní samo). Worker, který své složky minutu nevidí, zatím pracuje přes Manager, jen pomaleji – na kartě je pak oranžově *Přes Manager*. Když počítač k NASu přístup vůbec nemá, smažte v okně workeru obě složky (**Nastavení → Připojení**, *Uložit a ověřit*) a worker je přestane hledat.
 
+**Hotové filmy přes síť nejdou přejmenovat ani smazat.**
+Worker běží v kontejneru jako root, takže na počítači, kde je i složka *Outputs*, filmy patří rootovi. Dejte workeru i Manageru proměnné `PUID`, `PGID` a `UMASK` – viz [NAS → Komu patří hotové filmy](nas.md#komu-patří-hotové-filmy).
+
 **Přestaly mi fungovat vlastní síťové disky na stejný NAS (chyba Windows 85 nebo 1219).**
 Windows dovolí k jednomu názvu serveru jen jedno přihlášení. Pokud máte na NAS namapované disky (např. `Z:` → `\\nas\video`) a worker se k témuž serveru přihlásí SMB účtem z Manageru, jedno z obou připojení Windows odmítne. Použijte pro stejný NAS na každém místě jiný název: v HB Clusteru zadejte IP adresu (`\\192.168.1.10\video\inputs`) a pro své síťové disky nechte název serveru (`\\nas\...`), nebo obráceně. Windows je pak bere jako dva různé servery. Windows worker to dělá sám: když najde vaše síťové disky na stejný název NASu s jiným účtem, připojí se k NASu pod jiným názvem (IP adresou, nebo názvem NASu nalezeným v síti) a napíše to do logu.
 
@@ -76,6 +79,9 @@ Ikona se načítá z tohoto repozitáře. V [docs/brand/icons](../brand/icons/) 
 
 **Worker píše „Jiný Manager – nic nepřijímám“.**
 Worker je navázaný na jiné ID Manageru, než má Manager, který teď odpovídá na jeho adrese (např. po přeinstalaci Manageru s prázdným `/data`). Je-li tento Manager ten správný, navažte worker znovu – viz [Workery zůstávají u svého Manageru](security.md#workery-zůstávají-u-svého-manageru).
+
+**Můžu film přidat, i když se ještě kopíruje nebo stahuje?**
+Ano. HB Cluster pozná, že zdroj ještě není celý: úloha ve frontě počká a začne sama, *Příprava* film znovu načte, až bude celý. Když kopírování skončilo v půlce, karta úlohy řekne, kolik chybí, a nabídne *Převést i tak*. Platí pro MKV, MP4, obrazy ISO a složky Blu-ray a DVD.
 
 **Můžu po převodu smazat zdroj?**
 Worker každý hotový film kontroluje: délku, zvukové stopy a titulky, obraz i vynechané snímky. Oranžový štítek u úlohy v *Dokončených* řekne, na co se napřed podívat – třeba *Kratší o 12 min*, když se zdroj nestáhl celý. HB Cluster sám ve složce Inputs nikdy nic nemaže ani nemění.

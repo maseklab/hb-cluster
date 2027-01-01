@@ -12,7 +12,13 @@ worker není (nebo úlohu do 10 s nevezme), udělá je Manager sám stejným kó
 (frames_local.py; nejvýš jeden najednou, s nižší prioritou). Pohled „Po převodu“ skládá Manager ze snímku ve skutečném
 rozlišení sám (FFmpeg nad JPEG, zlomek sekundy).
 
-Mezipaměť: /data/prep/frames/<2 znaky>/<klíč>/ (01.jpg …, meta.json, r_<…>.jpg). Klíč = zdroj (cesta a otisk – klíč
+Skutečný převod (2.20.0-dev.10): místo složeného pohledu „Po převodu“ worker pár vteřin kolem snímku opravdu převede se současným nastavením
+úlohy a vrátí tentýž snímek z výsledku a datový tok (servisní úloha „try“, encoded). Manager sám ho nedělá nikdy.
+
+Ukázka se zvukem (2.20.0-dev.12): 25 s filmu jako MP4 pro prohlížeč s vybranou zvukovou stopou a titulky v obraze (servisní úloha „clip“, sample).
+Převádí ji worker, když žádný není, tak Manager.
+
+Mezipaměť: /data/prep/frames/<2 znaky>/<klíč>/ (01.jpg …, meta.json, r_<…>.jpg, e_<…>.jpg a .json = skutečný převod, c_<…>.mp4 = ukázka). Klíč = zdroj (cesta a otisk – klíč
 mezipaměti skenu, u úlohy z fronty velikost a čas změny), titul, sada a polohy snímků. Limit velikosti v Nastavení →
 Nové úlohy (výchozí 500 MB); nad limitem se mažou nejdéle nepoužité náhledy – jen v této složce, odkazy se nenásledují.
 Zdroje se jen čtou."""
@@ -35,7 +41,7 @@ import service_tasks as svc
 
 FRAMES_FORMAT = 1                     # zvýšit, když se změní obsah mezipaměti (velikost, kvalita, převod barev)
 FRAMES_DIR = os.path.join(prep.PREP_DIR, "frames")
-SETS = {"list": {"n": 3, "width": 384}, "editor": {"n": 10, "width": 1280}, "full": {"n": 1, "width": 0}}
+SETS = {"list": {"n": 3, "width": 384}, "editor": {"n": 10, "width": 1280}, "full": {"n": 1, "width": 0}, "clip": {"n": 1, "width": 1280}}
 CACHE_MB_DEFAULT = 500
 CACHE_MB_MIN = 100
 CACHE_MB_MAX = 20000
@@ -47,7 +53,7 @@ PRUNE_EVERY_S = 30
 # S10 (2.16.0-dev.16, AUD-3.12i): \Z místo $ – „$“ propustí znak nového řádku na konci (např. barva okrajů „black\n“
 # se dostala do filtru FFmpeg a náhled Po převodu selhal)
 KEY_RE = re.compile(r"^[0-9a-f]{32}\Z")
-NAME_RE = re.compile(r"^(?:\d{2}|r_[0-9a-f]{16})\.jpg\Z")
+NAME_RE = re.compile(r"^(?:(?:\d{2}|[re]_[0-9a-f]{16})\.jpg|c_[0-9a-f]{16}\.mp4)\Z")
 HDR_TRANSFERS = (16, 18)              # PQ (HDR10, Dolby Vision s HDR10 základem), HLG
 
 _lock = threading.RLock()
@@ -542,13 +548,13 @@ def _manager_tools() -> dict:
     return {"ffmpeg": mc.resolve_manager_own_tool("ffmpeg") or shutil.which("ffmpeg") or "", "hbcli": prep.hb_binary()}
 
 
-def run_local(args: dict, abs_p: str, should_stop=None) -> dict:
-    """Náhledy na Manageru: stejný kód jako worker (worker_core.svc_frames) v samostatném procesu s nižší prioritou."""
+def run_local(args: dict, abs_p: str, should_stop=None, kind: str = "frames") -> dict:
+    """Náhledy (a od 2.20.0-dev.1 měření zrna, kind = "grain") na Manageru: stejný kód jako worker v samostatném procesu s nižší prioritou."""
     with _local:
         work = os.path.join(prep.TMP_DIR, f"frames-{uuid.uuid4().hex[:12]}")
         os.makedirs(work, exist_ok=True)
         hb_src = prep.bd_names.hb_view(abs_p, prep.MIRROR_DIR) if os.path.isdir(abs_p) else abs_p
-        req = {"args": args, "src": abs_p, "hb_src": hb_src, "work_dir": work, "tools": _manager_tools()}
+        req = {"kind": kind, "args": args, "src": abs_p, "hb_src": hb_src, "work_dir": work, "tools": _manager_tools()}
         here = os.path.dirname(os.path.abspath(__file__))
         cmd = prep._nice_prefix() + [sys.executable, os.path.join(here, "frames_local.py")]
         try:
@@ -806,6 +812,181 @@ def view(spec: dict, i: int, view_kind: str, geo: dict = None) -> dict:
         w, h = 0, 0
     return {"ok": True, "state": "ready", "key": key, "url": f"/api/v2/prep/frames/{key}/{name}", "w": w, "h": h,
             "pos": fr.get("pos")}
+
+
+# ------------------------------------------------------------------------------ skutečný převod jednoho místa (2.20.0-dev.10)
+TRY_VER = 1                           # stejná jako worker_core.TRY_VER
+TRY_IDLE_S = 20.0                     # web se přestal ptát (zavřený editor) → převod zastavit
+# co výsledný obraz nemění – kvůli tomu se znovu nepřevádí
+TRY_SAME = ("Source", "Destination", "AudioTracks", "SubtitleTracks", "ChapterNames", "IncludeChapterMarkers", "StartPoint", "EndPoint", "PointToPointMode", "MetaData",
+            "OptimizeMP4", "Optimize", "IPod5GSupport", "AlignAVStart", "OutputFormat")
+_tries = {}                           # úloha v editoru → převod, který se pro ni připravuje; jiné nastavení předchozí zastaví
+
+
+def try_sig(item: dict) -> str:
+    """Otisk všeho, na čem záleží výsledný obraz."""
+    t = {k: v for k, v in (item.get("Task") or {}).items() if k not in TRY_SAME}
+    return hashlib.sha256(json.dumps([TRY_VER, t, bool(mc.AppState.qsv_low_power)], sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def _try_workers(item: dict) -> list:
+    """Workery, které tenhle kousek umí převést: nová verze, ověřený kodér grafiky, HandBrake 1.12 pro volby z něj."""
+    import job_editor as je
+    t = item.get("Task") or {}
+    enc = mc.hbe.canonical_encoder_id((t.get("VideoEncoder") or {}).get("ShortName") if isinstance(t.get("VideoEncoder"), dict) else t.get("VideoEncoder"))
+    hw = mc.hbe.needs_hw_encoder(enc)
+    new = set(je.workers_with_hb("1.12")) if mc.hbx.job_needs_hb112(t) else None
+    return [w for w in list(mc.active_workers) if svc.worker_can(w, "try") and (new is None or w in new)
+            and (not hw or (enc in mc.worker_verified_encoders(w) and mc.worker_gpu_block_left(w, enc) <= 0))]
+
+
+def encoded(spec: dict, i: int, item: dict, who: str, retry: bool = False) -> dict:
+    """Snímek i editoru po skutečném převodu se současným nastavením úlohy (item): obraz, datový tok v tomhle místě a kdo ho převedl. who = úloha
+    v editoru; nové nastavení předchozí převod zastaví."""
+    if spec.get("error"):
+        return {"ok": True, "state": "none", "err": spec["error"]}
+    if not isinstance((item or {}).get("Task"), dict):
+        return {"ok": True, "state": "none", "err": "not_found"}
+    pos_all = _positions("editor", float(spec["dur"]))
+    i = max(0, min(len(pos_all) - 1, int(i)))
+    st = request(dict(spec, positions=[pos_all[i]]), "full")
+    if st.get("state") != "ready":
+        return st
+    key, fr = st["key"], (st.get("frames") or [{}])[0]
+    name = "e_" + try_sig(item)
+    path = os.path.join(_key_dir(key), name)
+    try:
+        with open(path + ".json", "r", encoding="utf-8") as f:
+            m = json.load(f)
+        if isinstance(m, dict) and os.path.isfile(path + ".jpg"):
+            return {"ok": True, "state": "ready", "key": key, "url": f"/api/v2/prep/frames/{key}/{name}.jpg", "pos": fr.get("pos"),
+                    **{k: m.get(k) for k in ("w", "h", "kbps", "fps", "by")}}
+    except (OSError, ValueError):
+        pass
+    def _args():
+        gm = result_geometry(item["Task"], int(fr.get("w") or 0), int(fr.get("h") or 0))
+        it = {x: item[x] for x in ("Task", "SourceTitleInfo", "HBCluster") if x in item}
+        it["HBClusterHW"] = {"hw_decode": False, "qsv_low_power": bool(mc.AppState.qsv_low_power)}
+        return {"v": TRY_VER, "src_kind": spec["src_kind"], "pos": float(pos_all[i]), "item": it, "geo": {"crop": gm["crop"], "pad": gm["pad"], "rot": gm["rot"], "hflip": gm["hflip"]},
+                "par": gm["par"], "hdr": bool(spec["hdr"]), "interlaced": bool(spec["interlaced"]), "title": int(spec["title"] or 0),
+                "playlist": int(spec["playlist"] if spec["playlist"] is not None else -1)}
+
+    def _save_try(res):
+        _put(path + ".jpg", res.get("jpg"), lambda d: d[:2] == b"\xff\xd8" and len(d) <= JPEG_MAX)
+        _put_json(path + ".json", {"w": int(_num(res.get("w"))), "h": int(_num(res.get("h"))), "kbps": int(_num(res.get("kbps"))), "fps": round(_num(res.get("fps")), 1),
+                                   "diff": _num(res.get("diff")), "by": str(res.get("by") or "")[:80]})
+    return _make(f"{key}|{name}", key, who, retry, spec, "try", _args, _save_try, lambda a, stop: {"ok": False, "err": "try_no_worker"}, allow=lambda: _try_workers(item))
+
+
+def _put(path: str, b64, good):
+    """Data z workeru → soubor v mezipaměti; co neprojde kontrolou, se neuloží."""
+    data = base64.b64decode(str(b64 or ""), validate=True)
+    if not good(data):
+        raise ValueError("bad_data")
+    tmp = f"{path}.tmp-{uuid.uuid4().hex[:6]}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _put_json(path: str, d: dict):
+    tmp = f"{path}.tmp-{uuid.uuid4().hex[:6]}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    os.replace(tmp, path)
+
+
+def _make(k: str, key: str, who: str, retry: bool, spec: dict, kind: str, args, save, local, allow=None) -> dict:
+    """Převod pro editor (skutečný převod „try“, ukázka „clip“), který v mezipaměti není: když už běží nebo se nepovedl, jen jeho stav, jinak ho
+    spustí. Jiný převod pro stejné místo webu (who) předchozí zastaví. local(args, stop) = co dělat, když ho worker nevezme."""
+    now = time.monotonic()
+    with _lock:
+        j = _jobs.get(k)
+        if j is not None and j["state"] == "pending":
+            j["asked"] = now
+            return {"ok": True, "state": "pending", "key": key, "svc": dict(j.get("svc") or {}), "frac": round(float(j.get("frac") or 0), 2)}
+        if j is not None and not retry and now - j["since"] < ERROR_HOLD_S:
+            return {"ok": True, "state": "error", "key": key, "err": j.get("err") or "", "detail": j.get("detail") or ""}
+        _jobs[k] = {"state": "pending", "since": now, "asked": now, "svc": {"state": "queue", "worker": ""}, "frac": 0.0}
+        _tries[who] = k
+        while len(_tries) > 50:
+            _tries.pop(next(iter(_tries)))
+    threading.Thread(target=_make_run, args=(k, key, who, dict(spec), kind, args, save, local, allow), name="prep-" + kind, daemon=True).start()
+    return {"ok": True, "state": "pending", "key": key, "svc": {"state": "queue", "worker": ""}, "frac": 0.0}
+
+
+def _make_run(k: str, key: str, who: str, spec: dict, kind: str, args, save, local, allow):
+    """Vlákno jednoho převodu: servisní úloha, výsledek do mezipaměti, chyba do stavu."""
+    def _stop():
+        with _lock:
+            j = _jobs.get(k) or {}
+            return _stopping.is_set() or _tries.get(who) != k or time.monotonic() - float(j.get("asked") or 0) > TRY_IDLE_S
+    with _lock:
+        _viewing[key] = _viewing.get(key, 0) + 1                # úklid složku mezitím nesmaže
+    try:
+        a = args()
+        res = svc.run(kind, int(spec.get("sid") or 0), spec["rel"], a, 0, "", should_stop=_stop, on_status=lambda st, w: _set_job(k, svc={"state": st, "worker": w or ""}),
+                      on_frac=lambda x: _set_job(k, frac=x), local_fn=lambda: local(a, _stop), allow=allow() if allow is not None else None)
+        res = res if isinstance(res, dict) else {}
+        if res.get("ok"):
+            save(res)
+            with _lock:
+                _jobs.pop(k, None)
+            prune_soon()
+            return
+        err, detail = "cancelled" if res.get("cancelled") else str(res.get("err") or ""), str(res.get("detail") or "")[:300]
+    except Exception as e:
+        mc.logger.error(f"prep {kind}: {e}", exc_info=True)
+        err, detail = "", str(e)[:300]
+    finally:
+        with _lock:
+            n = _viewing.get(key, 1) - 1
+            if n > 0:
+                _viewing[key] = n
+            else:
+                _viewing.pop(key, None)
+    if err == "cancelled":                                     # jiné nastavení nebo zavřený editor – příště znovu
+        with _lock:
+            _jobs.pop(k, None)
+        return
+    err = (err or kind + "_failed")[:60]
+    _set_job(k, state="error", since=time.monotonic(), err=err, detail=detail)
+    if err != "try_no_worker":
+        mc.append_manager_log(mc.T("frames_log_failed", spec.get("name") or spec["rel"], _err_text(err) + (f" ({detail})" if detail else "")))
+
+
+# ------------------------------------------------------------------------------ ukázka se zvukem (2.20.0-dev.12)
+CLIP_VER = 1                          # stejná jako worker_core.CLIP_VER
+CLIP_SECS = 25
+CLIP_MAX = 20 << 20
+
+
+def sample(spec: dict, fset: str, i: int, opt: dict, who: str, retry: bool = False) -> dict:
+    """Ukázka se zvukem od místa náhledu i. opt = {"audio": číslo stopy v HandBrake (0 = bez zvuku), "sub": titulky do obrazu (0 = bez), "forced": jen
+    vynucené, "geo": ořez a otočení podle úlohy v editoru}."""
+    if spec.get("error"):
+        return {"ok": True, "state": "none", "err": spec["error"]}
+    if int(spec.get("title") or 0) < 1:
+        return {"ok": True, "state": "none", "err": "no_title"}
+    pos_all, dur = _positions(fset, float(spec["dur"])), float(spec["dur"])
+    i = max(0, min(len(pos_all) - 1, int(i)))
+    pos = round(max(0.0, min(pos_all[i], dur - CLIP_SECS)), 1)
+    g = spec.get("geo") or {}
+    gm = result_geometry(opt.get("geo") or {}, int(g.get("w") or 0) or 8192, int(g.get("h") or 0) or 8192)
+    a = {"v": CLIP_VER, "src_kind": spec["src_kind"], "title": int(spec["title"]), "pos": pos, "secs": CLIP_SECS, "audio": _clamp_int(opt.get("audio"), 0, 999),
+         "sub": _clamp_int(opt.get("sub"), 0, 999), "forced": bool(opt.get("forced")), "crop": gm["crop"], "rot": gm["rot"], "hflip": gm["hflip"],
+         "hdr": bool(spec["hdr"]), "interlaced": bool(spec["interlaced"])}
+    key = frames_key(spec, "clip", [pos])
+    name = "c_" + hashlib.sha256(json.dumps(a, sort_keys=True).encode()).hexdigest()[:16] + ".mp4"
+    path = os.path.join(_key_dir(key), name)
+    if file_path(key, name):
+        return {"ok": True, "state": "ready", "key": key, "url": f"/api/v2/prep/frames/{key}/{name}", "pos": pos, "secs": min(CLIP_SECS, int(dur))}
+
+    def _save_clip(res):
+        os.makedirs(_key_dir(key), exist_ok=True)
+        _put_json(os.path.join(_key_dir(key), "meta.json"), {"format": FRAMES_FORMAT, "key": key, "created": time.time(), "frames": []})
+        _put(path, res.get("mp4"), lambda d: d[4:8] == b"ftyp" and len(d) <= CLIP_MAX)
+    return _make(f"{key}|{name}", key, who, retry, spec, "clip", lambda: a, _save_clip, lambda args, stop: run_local(args, spec["abs"], should_stop=stop, kind="clip"))
 
 
 def _jpeg_size(b: bytes) -> tuple:

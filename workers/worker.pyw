@@ -5797,9 +5797,10 @@ class HandBrakeWorkerApp:
         if any(t["kind"] == "bench" for t in tasks):                # krátký test rychlosti (2.19.0-dev.6)
             self._svc_seen = (now, wc.T("wnd_b_bench"), "")
         elif tasks:
-            scans = [t for t in tasks if t["kind"] != "frames"]
+            scans = [t for t in tasks if t["kind"] not in ("frames", "grain", "roles", "try", "clip")]
+            other = next((x for k, x in (("grain", "wnd_b_grain"), ("roles", "wnd_b_roles"), ("try", "wnd_b_try"), ("clip", "wnd_b_clip")) if any(t["kind"] == k for t in tasks)), "wnd_b_frames")
             names = " · ".join(dict.fromkeys(os.path.basename(t["rel"].rstrip("/")) for t in (scans or tasks)))
-            self._svc_seen = (now, win_plural("wnd_b_scan", len(scans)) if scans else wc.T("wnd_b_frames"), names)
+            self._svc_seen = (now, win_plural("wnd_b_scan", len(scans)) if scans else wc.T(other), names)
         if self._svc_seen[0] <= now - 4.0:
             return []
         return [{"id": "svc", "kind": "sky", "icon": "search", "title": self._svc_seen[1], "sub": self._svc_seen[2]}]
@@ -6460,7 +6461,8 @@ class HandBrakeWorkerApp:
             # a dokud ve frontě Manageru čekají úlohy, které může tento worker vzít (příjem zapnutý, online).
             with self.jobs_lock:
                 act_cnt = len(self.active_jobs)
-            busy = (act_cnt > 0 or self.uploading_held_job_id is not None)
+            hand = getattr(getattr(self, "svc_runner", None), "hand", None)
+            busy = (act_cnt > 0 or self.uploading_held_job_id is not None or bool(hand and hand.busy))
             now_t = time.time()
             if busy:
                 self._last_job_activity_ts = now_t
@@ -6555,7 +6557,20 @@ class HandBrakeWorkerApp:
                 "busy": busy, "direct": direct, "hb": str((self.cached_diag or {}).get("hb_version") or ""),
                 "night": night, "cpus": wc.power_mode_cpus(eff, list(range(os.cpu_count() or 1)), self.hybrid_cpu, self.custom_cores),
                 "hb_bin": HANDBRAKE_CLI, "ffmpeg_bin": FFMPEG_CLI or "", "inputs": self.get_inputs_dir(),
-                "version": CURRENT_VERSION}
+                "outputs": self.get_outputs_dir(), "version": CURRENT_VERSION,
+                "out_direct": bool(hs.get("verified") and hs.get("outputs_ok")) and not self.is_http_relay_active()}
+
+    def _hand_get(self, jid: int):
+        """Podržený hotový film k předání jinému workeru (worker_core.HandOver); None = nemá ho, nebo ho právě ukládá."""
+        with self.held_lock:
+            return dict(self.held_jobs[jid]) if jid in self.held_jobs and jid != self.uploading_held_job_id else None
+
+    def _hand_add(self, jid: int, meta: dict, peer: str):
+        """Převzatý hotový film: od teď ho drží a později uloží tenhle worker."""
+        with self.held_lock:
+            self.held_jobs[jid] = meta
+        self.set_job_info(jid, None, title=os.path.splitext(os.path.basename(str(meta.get("orig_d") or "")))[0])
+        self.update_job_ui(jid, "hold", 100.0, total_b=int(meta.get("out_size_bytes") or 0), note=wc.T('w_hand_from', peer))
 
     def start_service_tasks(self):
         try:
@@ -6563,7 +6578,8 @@ class HandBrakeWorkerApp:
                 lambda: self.config.get("server_url", ""), lambda: self.config.get("worker_name", ""), self.svc_state,
                 lambda: LOCAL_TEMP_DIR, log_fn=self.log,
                 tools_acquire_fn=lambda k: (TOOLS.acquire(k, _tool_globals), TOOLS.job_paths(k, _tool_globals))[1],
-                tools_release_fn=TOOLS.release, on_reply_fn=self.on_svc_reply, api_fn=api_request)
+                tools_release_fn=TOOLS.release, on_reply_fn=self.on_svc_reply, api_fn=api_request,
+                held={"get": self._hand_get, "add": self._hand_add})
             self.svc_runner.start()
         except Exception as e:
             self.log(f"[SVC] {e}")
@@ -8224,7 +8240,7 @@ class HandBrakeWorkerApp:
                 ids.add(self.uploading_held_job_id)
         return sorted(ids)
 
-    def discard_held_jobs_by_ids(self, cleanup_ids):
+    def discard_held_jobs_by_ids(self, cleanup_ids, handed=None):
         if not cleanup_ids:
             return
         cset = set()
@@ -8251,6 +8267,8 @@ class HandBrakeWorkerApp:
             with self.jobs_lock:
                 if jid in self.active_jobs:
                     continue
+            if str(jid) in (handed or {}):                 # film převzal jiný worker (2.20.0-dev.8)
+                self.log(wc.T('w_hand_out_done', jid, handed[str(jid)]))
             self.remove_job_ui(jid)
             shutil.rmtree(j_tmp, ignore_errors=True)
 
@@ -8372,7 +8390,7 @@ class HandBrakeWorkerApp:
                                 pass
                             continue
                         if st not in ("WAITING_DISK", "COPYING") or (w_own and w_own != self.config["worker_name"]):
-                            self.log(wc.T('w_id_waiting_disk_job', jid, st))
+                            self.log(wc.T('w_hand_out_done', jid, w_own) if sd.get("handed") else wc.T('w_id_waiting_disk_job', jid, st))
                             wc.drop_held_output(meta)
                             with self.held_lock:
                                 self.held_jobs.pop(jid, None)
@@ -8818,7 +8836,7 @@ class HandBrakeWorkerApp:
                             self._wake_check_pending = False
                             self._wake_check_until = time.time() + (90 if rd.get("update_required") else 8)
                         if rd.get("cleanup_held_job_ids"):
-                            self.discard_held_jobs_by_ids(rd.get("cleanup_held_job_ids"))
+                            self.discard_held_jobs_by_ids(rd.get("cleanup_held_job_ids"), rd.get("handed_to"))
                         if rd.get("ui_lang"):
                             self.sync_worker_lang(rd.get("ui_lang"))
                         if rd.get("update_now"):
@@ -9548,7 +9566,7 @@ class HandBrakeWorkerApp:
                     if d.get("pending_windows_settings"):
                         self.apply_remote_windows_settings(d.get("pending_windows_settings"))
                     if d.get("cleanup_held_job_ids"):
-                        self.discard_held_jobs_by_ids(d.get("cleanup_held_job_ids"))
+                        self.discard_held_jobs_by_ids(d.get("cleanup_held_job_ids"), d.get("handed_to"))
                     if d.get("ui_lang"):
                         self.sync_worker_lang(d.get("ui_lang"))
                     if d.get("update_now"):

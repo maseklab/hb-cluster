@@ -6,6 +6,9 @@ Servisní úlohy = krátké práce pro záložku Příprava, které místo Manag
   - "scan"     – HandBrakeCLI --scan celého zdroje nebo jednoho titulu (soubor, DVD, ISO),
   - "bd_title" – titul Blu-ray s ověřením playlistu (při nesouladu worker sám přečísluje a naskenuje správný titul),
   - "frames"   – náhledy (2.16.0-dev.7, prep_frames.py): JPEG z vybraných míst titulu (worker_core.svc_frames),
+  - "grain"    – měření zrna filmu (2.20.0-dev.1, prep_grain.py): jen čísla, žádné obrázky (worker_core.svc_grain),
+  - "try"      – skutečný převod několika vteřin filmu pro náhled v editoru (2.20.0-dev.10, prep_frames.encoded, worker_core.svc_try),
+  - "clip"     – ukázka se zvukem pro prohlížeč (2.20.0-dev.12, prep_frames.sample, worker_core.svc_clip),
   - "bench"    – krátký test rychlosti jednoho určitého workeru (2.19.0-dev.6, worker_tune.py, run_on): bez zdroje, jen když worker nic
     nedělá, bez ohledu na „Pomáhat s přípravou úloh“ a příjem úloh.
 Manager čte strukturu disků sám (prep.py); sken (dekódování obrazu) dá workeru nebo ho udělá sám.
@@ -49,17 +52,18 @@ import manager_core as mc
 
 PROTO = 1                       # verze dohody Manager ↔ worker (worker posílá proto=1)
 MIN_VERSION = "2.16.0-dev.6"
-KINDS = ("scan", "bd_title", "frames", "bench")
+KINDS = ("scan", "bd_title", "frames", "bench", "grain", "roles", "try", "clip")
 HB_KINDS = ("scan", "bd_title")                     # potřebují stejnou verzi HandBrake jako Manager
-KIND_MIN_VERSION = {"frames": "2.16.0-dev.7", "bench": "2.19.0-dev.6"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
+KIND_MIN_VERSION = {"frames": "2.16.0-dev.7", "bench": "2.19.0-dev.6", "grain": "2.20.0-dev.1", "roles": "2.20.0-dev.3", "try": "2.20.0-dev.10", "clip": "2.20.0-dev.12"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
 WHERE_MODES = ("auto", "fallback", "workers", "manager")
 HELP_MODES = ("busy", "idle", "off")
 LOCAL = ""                      # Manager v plánu a v naučených časech
 LOCAL_SLOTS = (1, 2, 4)         # „Skenů najednou na Manageru“
 MAX_SLOTS = 8                   # pojistka: víc úloh najednou worker nedostane, ať pošle cokoli
 TAKE_S = 30.0                   # úlohu nikdo nevzal → Manager (jen „fallback“)
-TAKE_S_KIND = {"frames": 10.0}  # náhled: uživatel čeká – Manager ho převezme dřív
-WAIT_MAX_KIND = {"frames": 180.0}   # „Jen workery“ a žádný worker náhled nevezme → po 3 min chyba (sken čeká dál)
+# náhled: uživatel čeká – Manager ho převezme dřív; měření zrna spíš počká na worker; skutečný převod za worker nikdo neudělá, počká tedy, až doběhne jeho jiná ukázka
+TAKE_S_KIND = {"frames": 10.0, "grain": 60.0, "roles": 90.0, "try": 180.0, "clip": 15.0}
+WAIT_MAX_KIND = {"frames": 180.0, "clip": 180.0, "try": 180.0}   # „Jen workery“ a žádný worker náhled nevezme → po 3 min chyba (sken čeká dál)
 LEASE_S = 20.0                  # worker 20 s nehlásí průběh → úloha se vrátí
 LOST_S = 3.0                    # worker úlohu ve svém seznamu nemá (odpověď se k němu nedostala) → vrátit už po 3 s
 POLL_FRESH_S = 15.0             # worker, který se ptal naposledy před víc než 15 s, se nepočítá
@@ -73,8 +77,9 @@ NOACC_LIMIT = 2                 # worker 2× po sobě nedosáhl na zdroj v Input
 NOACC_BLOCK_S = 600.0           # (2.16.0-dev.14, P31) – 10 min; karta workeru řekne proč, do logu jedna věta
 
 # Odhad délky skenu v sekundách, dokud ho neupřesní provoz (měření 15. 12. 2026: worker během převodu; Manager = NAS).
-BASE_S = {"bd": 2.6, "uhd": 7.0, "dvd": 2.2, "f_hd": 2.6, "f_4k": 5.6, "frames": 3.0}
+BASE_S = {"bd": 2.6, "uhd": 7.0, "dvd": 2.2, "f_hd": 2.6, "f_4k": 5.6, "frames": 3.0, "grain": 12.0, "roles": 25.0, "try": 15.0, "clip": 12.0}
 BASE_OTHER_S = 3.0
+OTHER_CLS = ("frames", "grain", "roles", "try", "clip")          # nejsou sken – z jejich časů se rychlost skenování neodhaduje
 LOCAL_FACTOR = 2.0              # Manager bývá NAS – sken na něm trvá asi dvakrát déle
 BUSY_FACTOR = 1.25              # převádějící worker proti témuž, když nepřevádí (jen když neznáme oba časy)
 SLOW_PER_SCAN = 0.14            # každý další souběžný sken na stejném stroji ho zpomalí asi o 14 %
@@ -235,8 +240,8 @@ def _estimate_locked(name: str, cls: str, busy: bool) -> float:
         m = statistics.median(other)
         return m * BUSY_FACTOR if busy else m / BUSY_FACTOR
     ratios = [statistics.median(v) / (BASE_S[c] * (LOCAL_FACTOR if name == LOCAL else 1.0))
-              for (n, c, _b), v in _times.items() if n == name and c in BASE_S and c != "frames" and v]
-    if ratios and cls != "frames":
+              for (n, c, _b), v in _times.items() if n == name and c in BASE_S and c not in OTHER_CLS and v]
+    if ratios and cls not in OTHER_CLS:
         return base * min(5.0, max(0.2, statistics.median(ratios)))
     return base
 
@@ -269,7 +274,7 @@ def _run_end_locked(name, t, now, k, est) -> float:
 
 def _fits(name: str, info: dict, t: dict) -> bool:
     """Smí tenhle worker tuhle úlohu (vyloučený, verze HandBrake u skenu, druh úlohy)?"""
-    return not t.get("only") and name not in t["excluded"] and (not t["hb"] or info.get("hb") == t["hb"]) and kind_ok(t["kind"], info)
+    return not t.get("only") and name not in t["excluded"] and (t.get("allow") is None or name in t["allow"]) and (not t["hb"] or info.get("hb") == t["hb"]) and kind_ok(t["kind"], info)
 
 
 def _local_fits_locked(t: dict, now: float, mode: str) -> bool:
@@ -405,12 +410,13 @@ def status() -> dict:
 
 # ------------------------------------------------------------------------------ strana Manageru (prep.py)
 def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_stop=None, on_status=None,
-        on_frac=None, local_fn=None, cls: str = "", only_local: bool = False):
+        on_frac=None, local_fn=None, cls: str = "", only_local: bool = False, allow=None):
     """Udělá servisní úlohu na workeru, nebo zavolá local_fn() (Manager). Blokuje, dokud není výsledek.
     Vrací výsledek workeru (dict, klíč "by" = jméno workeru) nebo výsledek local_fn(); při zastavení {"cancelled": True}.
     on_status(stav, worker) – "queue" (čeká na volné místo), "wait" (žádný vhodný worker tu není, čeká se na něj),
     "worker" (dělá worker), "local" (dělá Manager). cls = druh zdroje pro odhad času (BASE_S).
-    only_local = sken, který umí jen Manager (ISO z vlastní čtečky, 2.17.0-dev.8)."""
+    only_local = sken, který umí jen Manager (ISO z vlastní čtečky, 2.17.0-dev.8). allow = jen tyhle workery (skutečný převod v náhledu: ty,
+    které mají potřebný kodér, 2.20.0-dev.10)."""
     def _status(st, w=None):
         if on_status:
             try:
@@ -450,10 +456,10 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
     now = time.monotonic()
     with _cv:
         tid = next(_seq)
-        t = {"id": tid, "kind": kind, "cls": str(cls or ("frames" if not scan else "")), "sid": int(sid), "rel": str(rel or ""),
+        t = {"id": tid, "kind": kind, "cls": str(cls or (kind if not scan else "")), "sid": int(sid), "rel": str(rel or ""),
              "args": dict(args or {}), "prio": int(prio), "hb": hb, "state": "wait", "worker": None, "since": now,
              "seen": now, "run_since": now, "busy": False, "k": 1, "excluded": set(), "result": None, "frac": 0.0,
-             "tries": 0, "created": now, "only": bool(only_local)}
+             "tries": 0, "created": now, "only": bool(only_local), "allow": set(allow) if allow is not None else None}
         _tasks[tid] = t
         _changed_locked()
     first = True
@@ -585,7 +591,7 @@ def _result_counts(data) -> bool:
     """Počítá se čas tohoto skenu do odhadu? Jen povedený sken bez přečíslování titulů (to trvá několikrát déle)."""
     if not isinstance(data, dict) or data.get("cancelled") or data.get("numbering") or data.get("renumbered"):
         return False
-    return bool(data.get("titles") or data.get("title") or data.get("tj") or data.get("frames"))
+    return bool(data.get("titles") or data.get("title") or data.get("tj") or data.get("frames") or data.get("p") or data.get("jpg"))
 
 
 def _label(t) -> str:

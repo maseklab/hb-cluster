@@ -10,7 +10,10 @@ počet vláken – jsou společné všem workerům, takže odhad má i ten, kter
 a nejistotu; s přibývajícími úlohami rozhodují data (ridge regrese). Starší úlohy váží míň (poločas 120 dní), úlohy mimo řadu
 se potlačí. Nakonec se přičte, o kolik se rovnice mýlí u podobných úloh: díly téže série, stejný zdroj, poslední úlohy workeru.
 
-Na 181 skutečných převodech (12/2026) typická chyba 12 % místo 17 %, u každé desáté úlohy víc než 40 % místo 56 %."""
+Na 181 skutečných převodech (12/2026) typická chyba 12 % místo 17 %, u každé desáté úlohy víc než 40 % místo 56 %.
+
+Od 2.20.0-dev.1 zná i zrno filmu (prep_grain.py): zrnitý film se převádí déle a soubor je větší. A stejným způsobem se učí velikost
+výsledku (SizeModel): na 796 skutečných převodech bez zrna typicky o 25 % vedle, podle dosavadního odhadu z rozlišení o 67 %."""
 import math
 import re
 from functools import lru_cache
@@ -25,7 +28,10 @@ NEAR_LAST, RECENT_S = 250, 14 * 86400
 # --- základ: násobek reálného času pro 1080p, předvolbu medium a jednu úlohu na 16 vláknech; rychlost předvoleb proti medium
 FILTER_COST = {"nlmeans": 1.65, "hqdn3d": 1.1, "deint": 1.05, "detel": 1.05, "sharp": 1.1, "deblock": 1.15, "chroma": 1.05, "rotate": 1.05}
 X265_SPEED = {"ultrafast": 7.0, "superfast": 6.0, "veryfast": 4.5, "faster": 3.0, "fast": 1.8, "medium": 1.0,
-              "slow": 0.45, "slower": 0.17, "veryslow": 0.08, "placebo": 0.03}
+              "slow": 0.42, "slower": 0.16, "veryslow": 0.08, "placebo": 0.03}
+# RDOQ jako slow k rychlejší předvolbě (rdoq-level=2, presety HB Clusteru od 2.20.0-dev.6): medium je pak o šestinu pomalejší, soubor ale
+# při stejném RF stejně velký jako se slow. V datech má předvolba příponu „+rdoq“ (pre_key).
+RDOQ_SPEED, RDOQ_FAST = 0.84, ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium")
 X264_SPEED = {"ultrafast": 9.0, "superfast": 7.0, "veryfast": 5.0, "faster": 3.0, "fast": 1.6, "medium": 1.0,
               "slow": 0.7, "slower": 0.35, "veryslow": 0.18, "placebo": 0.06}
 NVENC_SPEED = {"fastest": 1.6, "faster": 1.4, "fast": 1.2, "medium": 1.0, "slow": 0.8, "slower": 0.65, "slowest": 0.5,
@@ -34,6 +40,11 @@ HW_SPEED = {"speed": 1.3, "veryfast": 1.4, "faster": 1.25, "fast": 1.15, "balanc
             "slow": 0.85, "quality": 0.75, "slower": 0.75, "veryslow": 0.65}
 # presety, u kterých je předem známo, jak se liší; ostatní začínají na nule a naučí se
 PRESET_PRIOR = {"analog": (-0.30, .30), "digital": (0.0, .05)}
+# --- zrno (síla v rozlišení výsledku): počítá se jen, o kolik se film liší od běžného filmu téhož druhu – bez měření odhad platí jako dřív.
+# Běžné hodnoty (do 1080p, 4K) z 238 filmů; pod GRAIN_SOFT o velikosti i čase rozhoduje víc obsah obrazu než zrno.
+GRAIN_TYPICAL = {"analog": (1.3, 1.0), "digital": (0.65, 0.35)}
+GRAIN_SOFT, GRAIN_MAX = 0.5, 6.0
+LUMA_TYPICAL = 80.0
 
 
 def encoder_family(enc: str) -> str:
@@ -49,12 +60,18 @@ def preset_kind(name: str) -> str:
     return "" if s in ("unknown preset", "neznámý preset", "custom preset", "vlastní preset") else s[:60]
 
 
+def pre_key(enc: str, preset: str, rdoq) -> str:
+    """Předvolba kodéru pro odhady: „medium“, s RDOQ jako slow „medium+rdoq“."""
+    p = str(preset or "").lower().strip()
+    return p + "+rdoq" if rdoq and p in RDOQ_FAST and "x265" in str(enc or "").lower() else p
+
+
 def preset_speed(enc: str, preset: str) -> float:
     e, p = str(enc or "").lower(), str(preset or "").lower().strip()
     if not p:
         return 1.0
     if "x265" in e:
-        return X265_SPEED.get(p, 1.0)
+        return X265_SPEED.get(p.split("+")[0], 1.0) * (RDOQ_SPEED if p.endswith("+rdoq") else 1.0)
     if "x264" in e:
         return X264_SPEED.get(p, 1.0)
     if "svt" in e:
@@ -105,6 +122,33 @@ def _solve(A, b):
     return x
 
 
+def grain_dev(gr, kind: str, px: float = PX_1080) -> float:
+    """O kolik má film víc (kladné) nebo míň zrna než běžný film stejného druhu, v logaritmu. Nezměřeno = 0."""
+    g = _num(gr)
+    return math.log((GRAIN_SOFT + min(GRAIN_MAX, g)) / (GRAIN_SOFT + GRAIN_TYPICAL.get(kind or "digital", (0.8, 0.5))[px > 3.2e6])) if g > 0 else 0.0
+
+
+def _ridge(X: list, y: list, w0: list, pri: list, noise: float) -> tuple:
+    """Regrese s výchozími hodnotami pri = [(hodnota, nejistota)]; úlohy mimo řadu dostanou menší váhu. → (čísla rovnice, o kolik se která úloha mýlí)"""
+    n, w, b, err = len(pri), w0[:], [], []
+    for _ in range(5):
+        A = [[0.0] * n for _ in range(n)]
+        r = [0.0] * n
+        for i, (p, sd) in enumerate(pri):
+            A[i][i], r[i] = 1.0 / sd ** 2, p / sd ** 2
+        for t, v, g in zip(X, y, w):
+            for i, xi in t:
+                gx, Ai = g * xi, A[i]
+                r[i] += gx * v
+                for j, xj in t:
+                    if j <= i:
+                        Ai[j] += gx * xj
+        b = _solve(A, r)
+        err = [v - sum(b[i] * x for i, x in t) for t, v in zip(X, y)]
+        w = [g * min(1.0, 1.5 * noise / max(1e-9, abs(e))) for g, e in zip(w0, err)]
+    return b, err
+
+
 def _prior(key, threads: dict, tests: dict = None) -> tuple:
     """(výchozí hodnota, nejistota) jednoho čísla rovnice; key = (druh, …) – viz _terms. tests = {worker: (rychlost, souběh nebo None)}
     z krátkého testu (2.19.0-dev.6) – přesnější než počet vláken."""
@@ -120,6 +164,8 @@ def _prior(key, threads: dict, tests: dict = None) -> tuple:
         return (0.5, .30) if key[2] == "cpu" else (0.85, .30)
     if k == "enc":
         return (0.0, .5)
+    if k == "pre":
+        return (0.0, .10)
     if k == "own":
         return (0.0, .12)
     if k == "res":
@@ -127,7 +173,9 @@ def _prior(key, threads: dict, tests: dict = None) -> tuple:
     if k == "preset":
         return PRESET_PRIOR.get(key[1], (0.0, .25))
     if k == "rf":
-        return (0.03, .02)
+        return (0.05, .02)
+    if k == "grain":
+        return (-0.32, .10)
     if k == "down":
         return (0.10, .15) if key[1] == "cpu" else (0.0, .30)
     if k == "flt":
@@ -149,12 +197,16 @@ def _terms(s: dict, w: str, conc: float, thr: float, thr_ref: dict) -> list:
     out = [(("speed", w, lane), 1.0), (("conc", w, lane), -math.log(max(1.0, _num(conc, 1.0)))), (("res", grp), math.log(px / PX_1080))]
     if fam != "x265":
         out += [(("enc", fam), 1.0), (("own", w, fam), 1.0)]
+    elif s.get("pre") and s["pre"] != "slow":                  # o kolik se skutečný poměr předvoleb liší od tabulky
+        out.append((("pre", s["pre"]), 1.0))
     kind = s.get("kind") or ""
     if kind and kind != "digital":
         out.append((("preset", kind), 1.0))
     rf = _num(s.get("rf"), 0.0)
     if not gpu and 0 < rf < 64:
         out.append((("rf", "svt" if "svt" in fam else "x26x"), max(-8.0, min(12.0, rf - (28.0 if "svt" in fam else 20.0)))))
+    if not gpu:
+        out.append((("grain", grp), grain_dev(s.get("gr"), kind, px)))
     if s.get("res_in") == "4K" and px < 3.2e6:
         out.append((("down", grp), 1.0))
     out += [(("flt", grp, t), 1.0) for t in str(s.get("flt") or "").split(",") if t and (t in FILTER_COST or t in ("bm3d", "deband"))]
@@ -194,6 +246,7 @@ class EtaModel:
         self.series, self.source, self.recent = {}, {}, {}
         self.count, self.lanes, self.fams = {}, {}, set()
         self.n = 0
+        self.size = SizeModel()                                # velikost výsledku (doplní ji learn_size)
 
     @staticmethod
     def _similar_key(s, w):
@@ -246,23 +299,7 @@ def learn(samples: list, now: float, threads: dict = None, tests: dict = None) -
     n = len(idx)
     if not n:
         return m
-    pri = [_prior(k, m.threads, m.tests) for k in idx]
-    w, b, err = w0[:], [], []
-    for _ in range(5):                                         # úlohy mimo řadu dostanou menší váhu
-        A = [[0.0] * n for _ in range(n)]
-        r = [0.0] * n
-        for i, (p, sd) in enumerate(pri):
-            A[i][i], r[i] = 1.0 / sd ** 2, p / sd ** 2
-        for t, v, g in zip(X, y, w):
-            for i, xi in t:
-                gx, Ai = g * xi, A[i]
-                r[i] += gx * v
-                for j, xj in t:
-                    if j <= i:
-                        Ai[j] += gx * xj
-        b = _solve(A, r)
-        err = [v - sum(b[i] * x for i, x in t) for t, v in zip(X, y)]
-        w = [g * min(1.0, 1.5 * NOISE / max(1e-9, abs(e))) for g, e in zip(w0, err)]
+    b, err = _ridge(X, y, w0, [_prior(k, m.threads, m.tests) for k in idx], NOISE)
     m.b = dict(zip(idx, b))
     byl = {}
     for (k, *rest), v in m.b.items():
@@ -280,4 +317,96 @@ def learn(samples: list, now: float, threads: dict = None, tests: dict = None) -
             if k:
                 d.setdefault(k, []).append((e, .1 if s.get("io") else 1.0))
     m.series, m.source, m.recent = ({k: _in_common(v) for k, v in d.items()} for d in near)
+    return m
+
+
+# ------------------------------------------------------------------------------ velikost výsledku (2.20.0-dev.1)
+# log(kb/s celého výsledku) = základ + rozlišení + preset + RF + datový tok zdroje + zrno a jas filmu; učí se z hotových úloh stejně jako čas.
+# Vliv RF je pevný (změřený na 47 filmech): v historii se RF volí podle filmu, takže by se z ní naučil špatně.
+SIZE_NOISE = 0.30
+SIZE_RF = {"x26x": -0.17, "svt": -0.06}
+SIZE_RF_GRAIN = -0.03                                          # u zrnitých filmů dělá RF víc
+# Předvolba x265 při stejném RF (změřeno na 55 filmech: medium ×0,73 proti slow, bez RDOQ kodér víc zahodí); s RDOQ stejně jako slow
+SIZE_X265 = {"medium": -0.31, "fast": -0.31, "faster": -0.31, "veryfast": -0.31}
+SIZE_PRIOR = {"base": (9.02, .5), "res": (.45, .25), "enc": (0.0, .4), "preset": (0.0, .3), "preset4k": (0.0, .3), "rate": (.45, .25), "rate2": (.08, .1), "down": (-.5, .3),
+              "flt": (0.0, .3), "grain": (.95, .25), "luma": (.5, .2), "pre": (0.0, .1)}
+
+
+def rf_size_slope(fam: str, gr, kind: str = "") -> float:
+    """O kolik se změní logaritmus velikosti, když se RF zvýší o 1 (u kodérů grafiky a bitrate 0 = neví se)."""
+    if "svt" in fam:
+        return SIZE_RF["svt"]
+    if fam not in ("x265", "x264"):
+        return 0.0
+    return max(-0.30, min(-0.10, SIZE_RF["x26x"] + SIZE_RF_GRAIN * (math.log(max(0.1, min(GRAIN_MAX, _num(gr))) / 0.8) if _num(gr) > 0 else 0.0)))
+
+
+def _size_terms(s: dict) -> tuple:
+    """(členy rovnice, pevná část) – klíče jako v _terms."""
+    fam, kind, px = s["fam"], s.get("kind") or "", max(50000.0, _num(s.get("px"), PX_1080))
+    out = [(("base",), 1.0), (("res",), math.log(px / PX_1080))]
+    if fam != "x265":
+        out.append((("enc", fam), 1.0))
+    if kind and kind != "digital":
+        out.append((("preset", kind), 1.0))
+        if px > 3.2e6:
+            out.append((("preset4k", kind), 1.0))
+    src = _num(s.get("sk"))                                    # datový tok celého zdroje
+    if src > 0:
+        r = math.log(max(800.0, min(120000.0, src)) / 30000.0)
+        out += [(("rate",), r), (("rate2",), r * r)]
+    if s.get("res_in") == "4K" and px < 3.2e6:
+        out.append((("down",), 1.0))
+    out += [(("flt", t), 1.0) for t in str(s.get("flt") or "").split(",") if t in ("nlmeans", "bm3d", "hqdn3d")]
+    out.append((("grain",), grain_dev(s.get("gr"), kind, px)))
+    if _num(s.get("y")) > 0:
+        out.append((("luma",), math.log(max(25.0, min(180.0, _num(s["y"]))) / LUMA_TYPICAL)))
+    pre = str(s.get("pre") or "") if fam == "x265" else ""
+    if pre in SIZE_X265:
+        out.append((("pre", pre), 1.0))
+    rf = _num(s.get("rf"))
+    fix = rf_size_slope(fam, s.get("gr"), kind) * (max(8.0, min(40.0, rf)) - (28.0 if "svt" in fam else 20.0)) if rf > 0 else 0.0
+    return [(k, v) for k, v in out if v], fix + SIZE_X265.get(pre, 0.0)
+
+
+class SizeModel:
+    """Naučená velikost výsledku. predict() → (bajty, kolikrát se typicky mýlí nahoru i dolů u osmi úloh z deseti)."""
+
+    def __init__(self):
+        self.b, self.series, self.source, self.n, self.spread = {}, {}, {}, 0, 1.8
+
+    def predict(self, s: dict) -> tuple:
+        t, fix = _size_terms(s)
+        y = fix + sum(v * self.b.get(k, SIZE_PRIOR[k[0]][0]) for k, v in t)
+        n_ser, e_ser = self.series.get(s.get("series") or None, (0, 0.0))
+        n_src, e_src = self.source.get(s.get("src") or None, (0, 0.0)) if not n_ser else (0, 0.0)
+        y += (SERIES * e_ser + 2.0 * e_src) / (SERIES * n_ser + 2.0 * n_src + 1.0)
+        near = n_ser + n_src
+        return math.exp(max(4.0, min(12.5, y))) * 125.0 * max(1.0, _num(s.get("dur"))), 1.0 + (self.spread - 1.0) * (0.5 if near >= 2 else 1.0)
+
+
+def learn_size(samples: list, now: float) -> SizeModel:
+    """samples jako u learn(); potřebuje out_gb (velikost výsledku) a src_gb. Části filmu se neučí."""
+    m = SizeModel()
+    rows = [dict(s, sk=_num(s.get("src_gb")) * 1024 ** 3 / 125.0 / s["dur"]) for s in samples[-KEEP:] if _num(s.get("out_gb")) > 0.01 and _num(s.get("dur")) > 300 and not s.get("part") and not s.get("gpu")]
+    m.n = len(rows)
+    X, y, w0, idx = [], [], [], {}
+    for s in rows:
+        t, fix = _size_terms(s)
+        X.append([(idx.setdefault(k, len(idx)), v) for k, v in t])
+        y.append(math.log(_num(s["out_gb"]) * 1024 ** 3 / 125.0 / s["dur"]) - fix)
+        w0.append(.5 ** (2 * max(0.0, now - s["ts"]) / HALF_LIFE_S) / SIZE_NOISE ** 2)
+    if not idx:
+        return m
+    b, err = _ridge(X, y, w0, [SIZE_PRIOR[k[0]] for k in idx], SIZE_NOISE)
+    m.b = dict(zip(idx, b))
+    near = ({}, {})
+    for s, e in list(zip(rows, err))[-NEAR_LAST:]:
+        for d, k in zip(near, (s.get("series"), s.get("src"))):
+            if k:
+                d.setdefault(k, []).append((e, 1.0))
+    m.series, m.source = ({k: _in_common(v) for k, v in d.items()} for d in near)
+    if len(err) >= 20:
+        a = sorted(abs(e) for e in err[-300:])
+        m.spread = max(1.2, min(2.5, math.exp(a[int(.8 * len(a))])))
     return m

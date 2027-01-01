@@ -5,12 +5,14 @@
 import os
 import re
 import ast
+import array
 import time
 import errno
 import zlib
 import json
 import copy
 import math
+import operator
 import datetime
 import base64
 import bisect
@@ -28,6 +30,7 @@ import ipaddress
 import threading
 import subprocess
 import sys
+import statistics
 import tempfile
 import urllib.parse
 try:
@@ -4946,9 +4949,63 @@ def free_output_path(dest_path: str, job_id) -> str:
     raise RuntimeError(f"No free output file name for {dest_path}")
 
 
+# Vlastník a práva filmů v Outputs (2.20.0-dev.14). Linux worker běží v kontejneru jako root. Když Outputs leží na tomtéž stroji (Unraid,
+# TrueNAS), film by patřil rootovi a přes síť by ho uživatel nepřejmenoval ani nesmazal. PUID, PGID a UMASK znamenají totéž co u jiných
+# kontejnerů; bez nich se nemění nic. Platí jen pro hotový film a pro složky, které v Outputs založil worker sám.
+def share_env(env=None) -> tuple:
+    """(uid, gid, umask, [co nejde použít]) podle PUID, PGID a UMASK; nezadané = -1, -1, None."""
+    env, out, bad = os.environ if env is None else env, [], []
+    for k, base, top in (("PUID", 10, 2 ** 31 - 1), ("PGID", 10, 2 ** 31 - 1), ("UMASK", 8, 0o777)):
+        raw, v = str(env.get(k) or "").strip(), None
+        try:
+            v = int(raw, base) if raw else None
+        except ValueError:
+            v = -1
+        if v is not None and not 0 <= v <= top:
+            v = None
+            bad.append(f"{k}={raw[:20]}")
+        out.append(v)
+    return -1 if out[0] is None else out[0], -1 if out[1] is None else out[1], out[2], bad
+
+
+def share_output(path: str, mode: int = 0o666) -> None:
+    """Hotový film nebo nová složka v Outputs dostane vlastníka a práva podle PUID, PGID a UMASK. Síťová složka to smí odmítnout, film je
+    i tak uložený."""
+    uid, gid, mask, _bad = share_env()
+    if os.name == "nt" or (uid < 0 and gid < 0 and mask is None):
+        return
+    try:
+        if uid >= 0 or gid >= 0:
+            os.chown(path, uid, gid)
+    except OSError:
+        pass
+    try:
+        if mask is not None:
+            os.chmod(path, mode & ~mask)
+    except OSError:
+        pass
+
+
+def make_output_dir(folder: str) -> None:
+    """Složka pro film v Outputs i s chybějícími složkami nad ní. Vlastníka a práva dostanou jen ty, které teď vznikly."""
+    new, d = [], folder
+    while d and not os.path.isdir(d) and os.path.dirname(d) != d:
+        new.append(d)
+        d = os.path.dirname(d)
+    os.makedirs(folder, exist_ok=True)
+    for d in reversed(new):
+        share_output(d, 0o777)
+
+
 def place_output_file(tmp_path: str, dest_path: str, job_id, own: bool = False) -> str:
-    """Přesune hotový dočasný soubor na místo bez přepsání cizího souboru a vrátí skutečnou cestu.
+    """Přesune hotový dočasný soubor na místo bez přepsání cizího souboru, dá mu vlastníka a práva (share_output) a vrátí skutečnou cestu.
     own=True: dest_path si tato úloha vybrala už při předchozím pokusu → svůj soubor smí atomicky nahradit."""
+    final_p = _place_output_file(tmp_path, dest_path, job_id, own)
+    share_output(final_p)
+    return final_p
+
+
+def _place_output_file(tmp_path: str, dest_path: str, job_id, own: bool) -> str:
     if own:
         os.replace(tmp_path, dest_path)
         return dest_path
@@ -11055,6 +11112,9 @@ def build_hb_cmd_from_windows_json(
     # formátu libhb (Job.Video – export pro CLI) už obsahuje přesně to, co GUI předalo libhb -> bere se z ní.
     hw_opts = r_item.get("HBClusterHW") if isinstance(r_item.get("HBClusterHW"), dict) else {}
     ve_low = str(ve_s or "").lower()
+    # AVX-512 (2.20.0-dev.9): x265 ho sám nezapne. Manager ho posílá workeru, kterému podle testu rychlosti pomáhá; obraz je stejný.
+    if hw_opts.get("x265_asm") == "avx512" and "x265" in ve_low and not re.search(r"(^|:)\s*(no-)?asm\b", ex_a_str.lower()):
+        ex_a_str = f"{ex_a_str}:{BENCH_ASM}" if ex_a_str else BENCH_ASM
     is_qsv_enc = "qsv" in ve_low
     is_nvenc_enc = "nvenc" in ve_low
     gui_task = "VideoEncoder" in job_node
@@ -11220,6 +11280,8 @@ def build_hb_cmd_from_windows_json(
     for idx, t in enumerate(r_alist or []):
         if not isinstance(t, dict) or idx in redundant_dts_idxs:
             continue
+        # komentář a zvukový popis, které Příprava poznala podle zvuku (2.20.0-dev.3) – zdroj na to příznak nemá
+        rl_flag = {"commentary": "comment", "ad": "visual_impaired"}.get(str((t["HBC"] if isinstance(t.get("HBC"), dict) else {}).get("rl") or ""), "")
         sc = t.get("ScannedTrack") or t.get("SourceTrack") or {}
         tr = t.get("Track")
         if tr is not None and is_libhb_a and "ScannedTrack" not in t and "SourceTrack" not in t:
@@ -11279,7 +11341,7 @@ def build_hb_cmd_from_windows_json(
         pm_key = (int(s_tr), es.lower()) if (is_premux_src and is_p) else None
         if idx in skip_a:
             ordered_audio_titles.append(tn)
-            out_a_src.append((int(s_tr), sc))
+            out_a_src.append((int(s_tr), sc, rl_flag))
             a_out.append({"i": idx, "n": int(s_tr), "e": es, "name": tn, "sc": sc})
             seen_premux_passthru.add(pm_key)
             continue
@@ -11347,7 +11409,7 @@ def build_hb_cmd_from_windows_json(
 
         a_nm.append(hb_cli_list_item(tn))
         ordered_audio_titles.append(tn)
-        out_a_src.append((int(s_tr), sc))
+        out_a_src.append((int(s_tr), sc, rl_flag))
         a_out.append({"i": idx, "n": int(s_tr), "e": es, "name": tn, "sc": sc})
 
     if isinstance(root_item, dict):
@@ -11361,8 +11423,8 @@ def build_hb_cmd_from_windows_json(
         with _pending_audio_titles_lock:
             _pending_audio_titles[os.path.abspath(working_dest)] = list(ordered_audio_titles)
             _pending_audio_flags[os.path.abspath(working_dest)] = [
-                {"f": src_a_flags.get(n, []), "lang": _norm_lang_group(str(x.get("LanguageCode") or x.get("Language") or ""), "")}
-                for n, x in out_a_src]
+                {"f": src_a_flags.get(n, []) + [rf] * (rf != "" and rf not in src_a_flags.get(n, [])), "lang": _norm_lang_group(str(x.get("LanguageCode") or x.get("Language") or ""), "")}
+                for n, x, rf in out_a_src]
 
     if a_tr:
         cli.extend(["-a", ",".join(a_tr), "-E", ",".join(a_en)])
@@ -14014,7 +14076,7 @@ def hb_child_pids() -> set:
 # Kód je celý tady a ve worker.pyw / worker_linux.py: starší Windows worker si při aktualizaci stáhne jen pevné
 # soubory programu (OTA_FILES_WINDOWS) – nový modul by nová verze neměla.
 SVC_PROTO = 1
-SVC_KINDS = ("scan", "bd_title", "frames", "bench")   # 2.16.0-dev.7: + náhledy, 2.19.0-dev.6: + krátký test rychlosti
+SVC_KINDS = ("scan", "bd_title", "frames", "bench", "grain", "roles", "try", "clip")   # 2.16.0-dev.7: + náhledy, 2.19.0-dev.6: + krátký test rychlosti, 2.20.0-dev.1: + měření zrna, dev.3: + komentáře podle zvuku, dev.10: + skutečný převod v náhledu
 SVC_DIR_PREFIX = "svc_"
 SVC_SCAN_TIMEOUT_S = 1800
 SVC_PROGRESS_S = 5.0
@@ -14278,6 +14340,14 @@ def svc_task_args_ok(task: dict) -> bool:
             return False
         if task.get("kind") == "frames":
             return frames_args_ok(a)
+        if task.get("kind") == "grain":
+            return grain_args_ok(a)
+        if task.get("kind") == "roles":
+            return roles_args_ok(a)
+        if task.get("kind") == "try":
+            return try_args_ok(a)
+        if task.get("kind") == "clip":
+            return clip_args_ok(a)
         if not (0 <= int(a.get("title", 0)) <= SVC_MAX_ARGS_TITLE and 0 <= int(a.get("previews", 10)) <= 60):
             return False
         if task.get("kind") == "bd_title" and not (0 <= int(a.get("playlist", -1)) <= 99999):
@@ -14297,6 +14367,14 @@ def svc_execute(task: dict, hb_bin: str, src: str, work_dir: str, should_stop=No
     if task.get("kind") == "frames":
         return svc_frames(a, dict(tools or {}, hbcli=hb_bin), orig_src or src, work_dir, should_stop, on_frac, cpus,
                           hb_src=src)
+    if task.get("kind") == "grain":
+        return svc_grain(a, tools or {}, orig_src or src, work_dir, should_stop, on_frac, cpus)
+    if task.get("kind") == "roles":
+        return svc_roles(a, tools or {}, orig_src or src, work_dir, should_stop, on_frac, cpus)
+    if task.get("kind") == "try":
+        return svc_try(a, dict(tools or {}, hbcli=hb_bin), orig_src or src, work_dir, should_stop, on_frac, cpus, hb_src=src)
+    if task.get("kind") == "clip":
+        return svc_clip(a, {"hbcli": hb_bin}, src, work_dir, should_stop, on_frac, cpus)
     if task.get("kind") == "bd_title":
         return svc_scan_bd_title(hb_bin, src, int(a.get("title") or 0), int(a.get("playlist", -1)),
                                  int(a.get("previews", 10)), int(a.get("list_previews", 2)), work_dir,
@@ -14875,8 +14953,9 @@ def _frames_ci(names, want: str) -> str:
     return want
 
 
-def frames_bd_spots(reader, playlist: int, positions) -> tuple:
-    """Polohy v titulu Blu-ray (sekundy) → ([(soubor .m2ts, bajt, délka) nebo None], délka titulu v s)."""
+def frames_bd_spots(reader, playlist: int, positions, secs: float = 0.0) -> tuple:
+    """Polohy v titulu Blu-ray (sekundy) → ([(soubor .m2ts, bajt, délka) nebo None], délka titulu v s). secs = úsek dlouhý tolik sekund
+    (zvuk, svc_roles; nejvýš do konce klipu), jinak jen snímek."""
     pl_name = _frames_ci(reader.names("BDMV/PLAYLIST"), f"{int(playlist):05d}.mpls")
     items = frames_mpls_items(reader.read(f"BDMV/PLAYLIST/{pl_name}"))
     if not items:
@@ -14910,6 +14989,10 @@ def frames_bd_spots(reader, playlist: int, positions) -> tuple:
             a = ep[k][1] * 192
             nxt = ep[k + 1][1] * 192 if k + 1 < len(ep) else a + FRAMES_BD_CHUNK_MAX
             ln = max(FRAMES_BD_CHUNK_MIN, min(FRAMES_BD_CHUNK_MAX, nxt - a + FRAMES_BD_CHUNK_TAIL))
+            if secs:
+                end = min(t_out, ts + int(secs * FRAMES_T45))
+                b = next((spn * 192 for pts, spn in ep[k + 1:] if pts >= end), reader.size(m2ts))
+                ln = max(FRAMES_BD_CHUNK_MIN, min(ROLES_CHUNK_MAX, b - a))
         elif packets and c_len:                                    # bez mapy: odhad podle času, úsek 8 MB
             frac = max(0.0, min(1.0, (ts - c_start) / c_len))
             a = int(packets * frac) * 192
@@ -15186,8 +15269,8 @@ def frames_dvd_vobu_starts(ifo: bytes) -> list:
         return []
 
 
-def frames_dvd_spots(reader, title: int, positions) -> tuple:
-    """Polohy v titulu DVD → ([(seznam částí [(VOB, bajt, délka)]) nebo None], délka titulu v s)."""
+def frames_dvd_spots(reader, title: int, positions, size: int = 0) -> tuple:
+    """Polohy v titulu DVD → ([(seznam částí [(VOB, bajt, délka)]) nebo None], délka titulu v s). size = kolik bajtů (jinak jen snímek)."""
     vt_names = reader.names("VIDEO_TS")
     vmg = reader.read("VIDEO_TS/" + _frames_ci(vt_names, "VIDEO_TS.IFO"))
     vts, cells, ifo = frames_dvd_title_cells(
@@ -15216,7 +15299,7 @@ def frames_dvd_spots(reader, title: int, positions) -> tuple:
             i = bisect.bisect_right(vobu, sec) - 1
             if i >= 0:
                 sec = vobu[i]
-        off, left, parts = sec * FRAMES_SECTOR, FRAMES_DVD_CHUNK, []
+        off, left, parts = sec * FRAMES_SECTOR, size or FRAMES_DVD_CHUNK, []
         for nm, sz in vobs:
             if off >= sz:
                 off -= sz
@@ -15278,10 +15361,12 @@ def frames_ffmpeg_cmd(ffmpeg: str, inputs: list, out_pattern: str, vf: str, qual
                   "-frames:v", str(n), "-q:v", str(int(quality)), "-y", out_pattern]
 
 
-def frames_run(cmd: list, should_stop=None, timeout: float = FRAMES_TIMEOUT_S, cpus=None, popen_kw=None) -> tuple:
-    """Spustí nástroj (vlastní skupina procesů, jádra jako převody) a čeká; zastavení / limit času ukončí celý strom.
-    → (rc, posledních pár řádků chyb)"""
+def frames_run(cmd: list, should_stop=None, timeout: float = FRAMES_TIMEOUT_S, cpus=None, popen_kw=None, feed=None) -> tuple:
+    """Spustí nástroj (vlastní skupina procesů, jádra jako převody) a čeká; zastavení / limit času ukončí celý strom. feed = kousky dat
+    na jeho standardní vstup (úsek disku bez dočasného souboru). → (rc, posledních pár řádků chyb)"""
     kw = dict(popen_kw if popen_kw is not None else svc_popen_kwargs())
+    if feed is not None:
+        kw["stdin"] = subprocess.PIPE
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **kw)
     svc_apply_affinity(p.pid, cpus)
@@ -15299,8 +15384,25 @@ def frames_run(cmd: list, should_stop=None, timeout: float = FRAMES_TIMEOUT_S, c
                 kill_process_tree(p, wait_s=2.0)
                 return
     threading.Thread(target=_watch, name="frames-watch", daemon=True).start()
+
+    def _feed():
+        try:
+            for x in feed:
+                p.stdin.write(x)
+        except (OSError, ValueError, FramesError):                 # nástroj už má dost a vstup zavřel, nebo zdroj přestal odpovídat
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
     try:
-        err = p.communicate()[1] or b""
+        if feed is not None:
+            threading.Thread(target=_feed, name="frames-feed", daemon=True).start()
+            err = p.stderr.read() or b""
+            p.wait()
+        else:
+            err = p.communicate()[1] or b""
     except Exception:
         kill_process_tree(p, wait_s=2.0)
         err = b""
@@ -15405,6 +15507,50 @@ def frames_args_ok(a: dict) -> bool:
         return False
 
 
+def frames_inputs(kind: str, src: str, a: dict, positions: list, work_dir: str) -> tuple:
+    """Místa zdroje pro FFmpeg: soubor se skokem, u disku a obrazu malý úsek od klíčového snímku v dočasné složce (náhledy i měření zrna).
+    → ([{"path", "ss" / "fmt"} nebo None], přečteno bajtů, chyba, podrobnosti)"""
+    inputs, reader, read, err, detail = [None] * len(positions), None, 0, "", ""
+    try:
+        if kind == "file":
+            if not os.path.isfile(src):
+                raise FramesError("no_source")
+            return [{"path": src, "ss": p} for p in positions], 0, "", ""
+        reader, disc = frames_open_disc(src)
+        if disc == "bd":
+            spots, _dur = frames_bd_spots(reader, int(a.get("playlist", -1)), positions)
+            for i, sp in enumerate(spots):
+                if sp is None:
+                    continue
+                data = reader.read(sp[0], sp[1], sp[2])
+                if len(data) < 188 * 16:
+                    continue
+                p = os.path.join(work_dir, f"c{i:02d}.m2ts")
+                with open(p, "wb") as f:
+                    f.write(data[:len(data) - len(data) % 192])
+                inputs[i] = {"path": p, "fmt": "mpegts"}
+        else:
+            spots, _dur = frames_dvd_spots(reader, int(a.get("title") or 1), positions)
+            for i, parts in enumerate(spots):
+                if not parts:
+                    continue
+                p = os.path.join(work_dir, f"c{i:02d}.vob")
+                with open(p, "wb") as f:
+                    for nm, off, ln in parts:
+                        f.write(reader.read(nm, off, ln))
+                if os.path.getsize(p) >= 2048 * 4:
+                    inputs[i] = {"path": p, "fmt": "mpeg"}
+        read = int(reader.read_bytes)
+    except FramesError as e:
+        err, detail = e.code, e.detail
+    except OSError as e:
+        err, detail = "read", str(e)[:200]
+    finally:
+        if reader is not None:
+            reader.close()
+    return inputs, read, err, detail
+
+
 def svc_frames(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None,
                popen_kw=None, hb_src: str = "") -> dict:
     """Náhledy (servisní úloha „frames“): a = {"set", "src_kind", "positions" [s], "width", "hdr", "interlaced",
@@ -15423,47 +15569,7 @@ def svc_frames(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, 
     width = 0 if fset == "full" else int(a.get("width") or 0)
     hdr, inter = bool(a.get("hdr")), bool(a.get("interlaced"))
     kind = str(a.get("src_kind") or "file")
-    inputs = [None] * len(positions)
-    reader = None
-    err, detail = "", ""
-    try:
-        if kind == "file":
-            if not os.path.isfile(src):
-                raise FramesError("no_source")
-            inputs = [{"path": src, "ss": p} for p in positions]
-        else:
-            reader, disc = frames_open_disc(src)
-            if disc == "bd":
-                spots, _dur = frames_bd_spots(reader, int(a.get("playlist", -1)), positions)
-                for i, sp in enumerate(spots):
-                    if sp is None:
-                        continue
-                    data = reader.read(sp[0], sp[1], sp[2])
-                    if len(data) < 188 * 16:
-                        continue
-                    p = os.path.join(work_dir, f"c{i:02d}.m2ts")
-                    with open(p, "wb") as f:
-                        f.write(data[:len(data) - len(data) % 192])
-                    inputs[i] = {"path": p, "fmt": "mpegts"}
-            else:
-                spots, _dur = frames_dvd_spots(reader, int(a.get("title") or 1), positions)
-                for i, parts in enumerate(spots):
-                    if not parts:
-                        continue
-                    p = os.path.join(work_dir, f"c{i:02d}.vob")
-                    with open(p, "wb") as f:
-                        for nm, off, ln in parts:
-                            f.write(reader.read(nm, off, ln))
-                    if os.path.getsize(p) >= 2048 * 4:
-                        inputs[i] = {"path": p, "fmt": "mpeg"}
-            res["read"] = int(reader.read_bytes)
-    except FramesError as e:
-        err, detail = e.code, e.detail
-    except OSError as e:
-        err, detail = "read", str(e)[:200]
-    finally:
-        if reader is not None:
-            reader.close()
+    inputs, res["read"], err, detail = frames_inputs(kind, src, a, positions, work_dir)
     if should_stop is not None and should_stop():
         res.update(err="cancelled", ms=int((time.monotonic() - t0) * 1000))
         return res
@@ -15516,16 +15622,630 @@ def svc_frames(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, 
 
 
 # ==============================================================================
+# SKUTEČNÝ PŘEVOD V NÁHLEDU (2.20.0-dev.10) – servisní úloha „try“
+# ==============================================================================
+# Náhled Po převodu v editoru skládá Manager jen ze snímku zdroje (ořez a rozměr). Tahle úloha pár vteřin filmu kolem téhož místa opravdu
+# převede se současným nastavením úlohy a vrátí tentýž snímek z výsledku: je vidět, kolik zůstane zrna a detailů a jaký je tu datový tok.
+# Náhled ukazuje klíčový snímek před polohou (až o několik vteřin dřív) – stejný snímek se ve výsledku najde podle obrazu.
+TRY_VER = 1
+TRY_LEAD, TRY_SECS = 3, 5              # převádí se od 3 s před snímkem (kodér se rozjede), celkem 5 s
+TRY_TIMEOUT_S = 900
+TRY_W, TRY_H = 96, 54                  # malý černobílý obrázek, podle kterého se snímek hledá
+
+
+def try_args_ok(a: dict) -> bool:
+    """Kontrola úlohy od Manageru: druh zdroje, místo, úloha (Task) a úprava obrazu v číslech."""
+    try:
+        g = a.get("geo") or {}
+        return int(a.get("v") or 0) == TRY_VER and a.get("src_kind") in ("file", "bd", "dvd", "iso", "iso_bd", "iso_dvd") \
+            and 0 <= float(a.get("pos", -1)) < 360000 and isinstance((a.get("item") or {}).get("Task"), dict) and len(json.dumps(a["item"])) <= 400000 \
+            and all(len(g.get(k) or ()) == 4 and all(0 <= int(x) <= 8192 for x in g[k]) for k in ("crop", "pad")) and int(g.get("rot") or 0) in (0, 90, 180, 270) \
+            and 0 <= int(a.get("title", 0)) <= 100000 and -1 <= int(a.get("playlist", -1)) <= 99999
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _try_source(ffmpeg: str, inp: dict, g: dict, interlaced: bool, out: str, cpus=None) -> tuple:
+    """Snímek zdroje, který ukazuje náhled, po ořezu a otočení zmenšený na TRY_W × TRY_H → (obrázek, jeho čas ve filmu nebo None u úseku disku)."""
+    t, b, left, rt = (int(x) for x in g["crop"])
+    vf = ["trim=end_frame=1", "showinfo"] + (["hflip"] if g.get("hflip") else []) + {90: ["transpose=1"], 180: ["hflip", "vflip"], 270: ["transpose=2"]}.get(int(g.get("rot") or 0), []) \
+        + [f"crop=iw-{left}-{rt}:ih-{t}-{b}:{left}:{t}", f"scale={TRY_W}:{TRY_H}:flags=area", "format=gray"]
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "info", "-probesize", "1000000", "-analyzeduration", "0"]
+    if inp.get("ss") is not None:
+        cmd += ["-ss", f"{float(inp['ss']):.3f}", "-noaccurate_seek", "-copyts"]
+    else:
+        cmd += ["-skip_frame", "default" if interlaced else "nointra"]
+    cmd += (["-f", inp["fmt"]] if inp.get("fmt") else []) + ["-i", inp["path"], "-an", "-sn", "-dn", "-vf", ",".join(vf), "-frames:v", "1", "-f", "rawvideo", "-y", out]
+    r = run_tool(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=FRAMES_TIMEOUT_S, creationflags=SubprocFlags())
+    err = (r.stderr or b"").decode("utf-8", "replace")
+    try:
+        with open(out, "rb") as f:
+            img = f.read()
+    except OSError:
+        img = b""
+    at, first = re.search(r"pts_time:\s*(-?[0-9.]+)", err), re.search(r"Duration:[^\n]*?start:\s*(-?[0-9.]+)", err)
+    sec = max(0.0, float(at.group(1)) - (float(first.group(1)) if first else 0.0)) if at and inp.get("ss") is not None else None
+    return img if len(img) == TRY_W * TRY_H else b"", sec
+
+
+def _try_encode(cmd: list, should_stop, on_frac, cpus, popen_kw) -> tuple:
+    """HandBrakeCLI s průběhem → (kód, chybový řádek, rychlost ve snímcích za sekundu)."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **{"env": hb_subprocess_env(), **(popen_kw if popen_kw is not None else svc_popen_kwargs())})
+    tail, fps, t0, last_aff = [b""], [0.0], time.monotonic(), 0.0
+
+    def _out():
+        buf = b""
+        for d in iter(lambda: os.read(p.stdout.fileno(), 4096), b""):
+            buf = (buf + d)[-400:]
+            m = list(_HB_PROGRESS_RE.finditer(buf.decode("latin-1")))
+            if m:
+                on_frac(float(m[-1].group(1)) / 100.0)
+
+    def _err():
+        for d in iter(lambda: p.stderr.read(4096), b""):
+            tail[0] = (tail[0] + d)[-6000:]
+    ths = [threading.Thread(target=f, name="try-read", daemon=True) for f in (_out, _err)]
+    for t in ths:
+        t.start()
+    err = ""
+    try:
+        while p.poll() is None:
+            time.sleep(0.1)
+            now = time.monotonic()
+            if now - last_aff > 1.5:                               # potomek spouštěče staticx vzniká až po startu
+                last_aff = now
+                svc_apply_affinity(p.pid, cpus)
+            if should_stop is not None and should_stop():
+                err = "cancelled"
+                break
+            if now - t0 > TRY_TIMEOUT_S:
+                err = "timeout"
+                break
+    finally:
+        kill_process_tree(p, wait_s=3.0)
+        for t in ths:
+            t.join(2.0)
+        for f in (p.stdout, p.stderr):
+            try:
+                f.close()
+            except Exception:
+                pass
+    txt = tail[0].decode("utf-8", "replace")
+    m = re.search(r"average encoding speed for job is ([0-9.]+) fps", txt)
+    if m:
+        fps[0] = float(m.group(1))
+    return (-9 if err else p.returncode), err or _svc_error_line(txt), fps[0]
+
+
+def svc_try(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None, popen_kw=None, hb_src: str = "") -> dict:
+    """Skutečný převod kolem jednoho místa: a = {"v", "src_kind", "pos", "item" (úloha), "geo" {"crop", "pad", "rot", "hflip"}, "par" [x, y], "hdr",
+    "interlaced", "title", "playlist"} → {"ok", "jpg" (base64), "w", "h", "kbps" datový tok obrazu, "fps" rychlost převodu, "diff" jak moc se
+    nalezený snímek liší od zdroje (stupně jasu), "err", "detail", "ms"}."""
+    t0 = time.monotonic()
+    res = {"ok": False, "v": TRY_VER, "jpg": "", "w": 0, "h": 0, "kbps": 0, "fps": 0.0, "diff": 0.0, "err": "", "detail": "", "ms": 0}
+
+    def _end(err="", detail=""):
+        res.update(err=err, detail=str(detail)[-300:], ms=int((time.monotonic() - t0) * 1000))
+        return res
+    ffmpeg, hb = str((tools or {}).get("ffmpeg") or ""), str((tools or {}).get("hbcli") or "")
+    if not (ffmpeg and os.path.isfile(ffmpeg)):
+        return _end("ffmpeg_missing")
+    if not (hb and os.path.isfile(hb)):
+        return _end("try_failed", "HandBrakeCLI")
+    os.makedirs(work_dir, exist_ok=True)
+    g, kind, pos = a["geo"], str(a.get("src_kind") or "file"), float(a["pos"])
+    frac = on_frac or (lambda x: None)
+    inp, _read, err, detail = frames_inputs(kind, src, a, [pos], work_dir)
+    if not inp[0]:
+        return _end(err or "no_frames", detail)
+    want, at = _try_source(ffmpeg, inp[0], g, bool(a.get("interlaced")), os.path.join(work_dir, "src.raw"), cpus)
+    if not want:
+        return _end("no_frames")
+    frac(0.05)
+    start = max(0, int(at if at is not None else pos) - TRY_LEAD)
+    item = copy.deepcopy(a["item"])
+    task = item["Task"]
+    task.update(PointToPointMode=1, StartPoint=start, EndPoint=start + TRY_SECS, AudioTracks=[], SubtitleTracks=[], OutputFormat=2)
+    for k in ("Range", "Destination"):                            # fronta v jiném zápisu: platí jen úsek výš
+        if isinstance(task.get(k), dict):
+            task[k] = {}
+    out = os.path.join(work_dir, "try.mkv")
+    try:
+        cmd = build_hb_cmd_from_windows_json(hb, task, hb_src or src, out, False, set(), root_item=item, marker_dir="")
+    except HbTooOld as e:
+        return _end("try_old", e)
+    rc, err, res["fps"] = _try_encode([*[str(x) for x in cmd], "--previews", "2:0"], should_stop, lambda x: frac(0.05 + 0.8 * x), cpus, popen_kw)
+    if err in ("cancelled", "timeout"):
+        return _end(err)
+    if rc != 0 or not os.path.isfile(out) or os.path.getsize(out) < 200:
+        return _end("try_failed", err or f"rc {rc}")
+    # velikosti snímků → datový tok (první klíčový snímek se počítá napůl: ve filmu připadá jeden asi na 10 s, v ukázce na 5 s)
+    r = run_tool([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", out, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"],
+                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=FRAMES_TIMEOUT_S, creationflags=SubprocFlags())
+    tb = re.search(r"^#tb 0: (\d+)/(\d+)", r.stdout, re.M)
+    pk = [[int(y) for y in x.split(",")[1:5]] for x in r.stdout.splitlines() if re.match(r"^0,\s*-?\d+,\s*-?\d+,\s*\d+,\s*\d+,", x)]
+    if len(pk) > 2 and tb:
+        span = (max(x[1] for x in pk) - min(x[1] for x in pk)) * int(tb.group(1)) / max(1, int(tb.group(2))) * len(pk) / (len(pk) - 1)
+        res["kbps"] = int(round((sum(x[3] for x in pk) - pk[0][3] / 2) * 8 / 1000 / max(0.1, span)))
+    # tentýž snímek ve výsledku: nejmenší rozdíl malých obrázků
+    pt, pb, pl, pr = (int(x) for x in g["pad"])
+    raw = os.path.join(work_dir, "out.raw")
+    rc, e = frames_run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", out, "-vf", f"crop=iw-{pl}-{pr}:ih-{pt}-{pb}:{pl}:{pt},scale={TRY_W}:{TRY_H}:flags=area,format=gray",
+                        "-fps_mode", "passthrough", "-f", "rawvideo", "-y", raw], should_stop, cpus=cpus, popen_kw=popen_kw)
+    try:
+        with open(raw, "rb") as f:
+            small = f.read()
+    except OSError:
+        small = b""
+    n = TRY_W * TRY_H
+    if rc != 0 or len(small) < n:
+        return _end("cancelled" if e == "cancelled" else "try_failed", e)
+    diffs = [sum(map(abs, map(operator.sub, small[i * n:i * n + n], want))) for i in range(len(small) // n)]
+    k = diffs.index(min(diffs))
+    res["diff"] = round(diffs[k] / n, 1)
+    px, py = (max(1, int(x)) for x in (a.get("par") or (1, 1)))
+    vf = f"select=eq(n\\,{k})," + (f"scale=w='trunc(iw*{px}/{py}/2)*2':h=ih:flags=lanczos,setsar=1," if px != py else "") + frames_vf("full", 0, bool(a.get("hdr")))
+    frames_run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", out, "-vf", vf, "-frames:v", "1", "-q:v", "2", "-y", os.path.join(work_dir, "e_01.jpg")],
+               should_stop, cpus=cpus, popen_kw=popen_kw)
+    jpg = _frames_collect(work_dir, "e_", 1)[0]
+    if not jpg:
+        return _end("try_failed")
+    res["w"], res["h"] = _frames_jpeg_size(jpg)
+    res.update(ok=True, jpg=base64.b64encode(jpg).decode("ascii"))
+    frac(1.0)
+    return _end()
+
+
+# ==============================================================================
+# UKÁZKA SE ZVUKEM (2.20.0-dev.12) – servisní úloha „clip“
+# ==============================================================================
+# Krátký kousek filmu pro prohlížeč: MP4 s H.264 a AAC, který přehraje každý, s vybranou zvukovou stopou a s titulky přímo v obraze. Je z ní
+# poznat bonus, jazyk, komentář, vynucené titulky i ořez. HandBrakeCLI ji převede rychlou předvolbou, nejvýš 1280 × 720 bodů, HDR v běžných
+# barvách. Do výsledného filmu nepatří – jak bude vypadat ten, ukazuje skutečný převod výš.
+CLIP_VER = 1
+CLIP_MAX_S = 60
+CLIP_MAX = 20 << 20
+
+
+def clip_args_ok(a: dict) -> bool:
+    """Kontrola úlohy od Manageru: druh zdroje, místo a délka, číslo stopy a titulků (0 = bez), ořez a otočení."""
+    try:
+        return int(a.get("v") or 0) == CLIP_VER and a.get("src_kind") in ("file", "bd", "dvd", "iso", "iso_bd", "iso_dvd") and 0 <= float(a.get("pos", -1)) < 360000 \
+            and 1 <= int(a.get("secs", 0)) <= CLIP_MAX_S and all(0 <= int(a.get(k, 0)) <= 999 for k in ("audio", "sub")) and len(a.get("crop") or ()) == 4 \
+            and all(0 <= int(x) <= 8192 for x in a["crop"]) and int(a.get("rot") or 0) in (0, 90, 180, 270) and 1 <= int(a.get("title", 0)) <= 100000
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def clip_cmd(hb: str, src: str, a: dict, out: str) -> list:
+    t, b, left, r = (int(x) for x in a["crop"])
+    rot = [x for x in (f"angle={int(a.get('rot') or 0)}" if a.get("rot") else "", "hflip=1" if a.get("hflip") else "") if x]
+    return [hb, "-i", src, "-t", str(int(a["title"])), "--start-at", f"seconds:{int(float(a['pos']))}", "--stop-at", f"seconds:{int(a['secs'])}", "--previews", "2:0",
+            "-f", "av_mp4", "-O", "--no-markers", "-e", "x264", "--encoder-preset", "veryfast", "-q", "22", "-x", "vbv-maxrate=3000:vbv-bufsize=6000",
+            "--crop", f"{t}:{b}:{left}:{r}", "--non-anamorphic", "--keep-display-aspect", "-X", "1280", "-Y", "720", *(["--rotate=" + ":".join(rot)] if rot else []),
+            *(["--comb-detect", "--decomb"] if a.get("interlaced") else []), *(["--colorspace", "bt709"] if a.get("hdr") else []),
+            *(["-a", str(int(a["audio"])), "-E", "av_aac", "-B", "160", "-6", "stereo"] if a.get("audio") else ["-a", "none"]),
+            *(["-s", str(int(a["sub"])), "--subtitle-burned=1"] + (["--subtitle-forced=1"] if a.get("forced") else []) if a.get("sub") else ["-s", "none"]), "-o", out]
+
+
+def svc_clip(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None, popen_kw=None) -> dict:
+    """Ukázka se zvukem: a = {"v", "src_kind", "title", "pos" [s], "secs", "audio" (číslo stopy HandBrake, 0 = bez zvuku), "sub" (titulky do obrazu),
+    "forced", "crop" [nahoře, dole, vlevo, vpravo], "rot", "hflip", "hdr", "interlaced"} → {"ok", "mp4" (base64), "err", "detail", "ms"}."""
+    t0 = time.monotonic()
+    res = {"ok": False, "v": CLIP_VER, "mp4": "", "err": "", "detail": "", "ms": 0}
+    hb = str((tools or {}).get("hbcli") or "")
+    out = os.path.join(work_dir, "clip.mp4")
+    if hb and os.path.isfile(hb):
+        os.makedirs(work_dir, exist_ok=True)
+        rc, err, _fps = _try_encode(clip_cmd(hb, src, a, out), should_stop, on_frac or (lambda x: None), cpus, popen_kw)
+        if err not in ("cancelled", "timeout") and rc == 0 and os.path.isfile(out) and 1000 < os.path.getsize(out) <= CLIP_MAX:
+            with open(out, "rb") as f:
+                res.update(ok=True, mp4=base64.b64encode(f.read()).decode("ascii"))
+        else:
+            res.update(err=err if err in ("cancelled", "timeout") else "clip_failed", detail=(err or f"rc {rc}")[-300:])
+    else:
+        res.update(err="clip_failed", detail="HandBrakeCLI")
+    res["ms"] = int((time.monotonic() - t0) * 1000)
+    return res
+
+
+# ==============================================================================
+# MĚŘENÍ ZRNA (2.20.0-dev.1, bod 8.68) – servisní úloha „grain“
+# ==============================================================================
+# Kolik zrna (šumu) má obraz filmu: na několika místech se přečte pět snímků po sobě a v blocích 16 × 16 bodů se porovná, o kolik se
+# body liší od svého okolí (jemné detaily i zrno) a o kolik se ten rozdíl změní do dalšího snímku (zrno je v každém jiné, detail zůstává).
+# Zrno je to menší z obojího; za film platí pětina nejklidnějších bloků, aby výsledek nezvedal pohyb a ostrý detail. Jednotka = stupně
+# osmibitového jasu (směrodatná odchylka zrna). Počítají filtry FFmpeg, Python dostane jen malé mapy bloků. Zdroj se jen čte.
+GRAIN_VER = 1                          # zvýšit, když se změní výpočet – výsledky různých verzí se neporovnávají
+GRAIN_BLOCK, GRAIN_FRAMES = 16, 5
+GRAIN_K, GRAIN_U = 512.0, 257.0        # druhá mocnina rozdílu / K se vejde do 16 bitů; jeden stupeň osmibitového jasu v 16 bitech
+GRAIN_LO, GRAIN_HI = 24.0, 220.0       # bloky mimo tenhle jas (černé pruhy, přepaly) se nepočítají
+GRAIN_FLAT = 0.0008                    # úplně hladký blok (titulky, umělé pozadí) o zrnu nic neříká
+GRAIN_Q = 0.20
+GRAIN_DARK = 50.0                      # blok tmavší než tohle je tmavý
+GRAIN_MAX_N = 24
+GRAIN_PLACE_S = 90
+
+
+def grain_args_ok(a: dict) -> bool:
+    """Kontrola úlohy od Manageru: verze výpočtu, druh zdroje, rozměry, polohy."""
+    try:
+        pos = a.get("positions")
+        if int(a.get("v") or 0) != GRAIN_VER or a.get("src_kind") not in ("file", "bd", "dvd", "iso", "iso_bd", "iso_dvd"):
+            return False
+        if not isinstance(pos, list) or not 1 <= len(pos) <= GRAIN_MAX_N or any(not (0 <= float(x) < 360000) for x in pos):
+            return False
+        return 64 <= int(a.get("w") or 0) <= 8192 and 64 <= int(a.get("h") or 0) <= 8192 and \
+            0 <= int(a.get("title", 0)) <= 100000 and -1 <= int(a.get("playlist", -1)) <= 99999
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _grain_maps(w: int, h: int, tag: str) -> tuple:
+    """Filtry za převodem na jas → tři mapy bloků pod sebou (jas, rozdíl proti okolí, jeho změna do dalšího snímku), sloupce, řádky."""
+    bw, bh = w // GRAIN_BLOCK, h // GRAIN_BLOCK
+    W, H, k = bw * GRAIN_BLOCK, bh * GRAIN_BLOCK, f"{GRAIN_K:g}"
+    return (f"crop={W}:{H}:{(w - W) // 4 * 2}:{(h - H) // 4 * 2},split=3[{tag}a][{tag}b][{tag}c];"
+            f"[{tag}b]avgblur=sizeX=2:sizeY=2[{tag}l];[{tag}a][{tag}l]blend=all_mode=grainextract,split[{tag}h][{tag}i];"
+            f"[{tag}h]lut=y='min(65535,(val-32768)*(val-32768)/{k})',scale={bw}:{bh}:flags=area[{tag}v];"
+            f"[{tag}i]tblend=all_mode=difference,lut=y='min(65535,val*val/{k})',scale={bw}:{bh}:flags=area[{tag}t];"
+            f"[{tag}c]scale={bw}:{bh}:flags=area[{tag}m];[{tag}m][{tag}v][{tag}t]vstack=inputs=3"), bw, bh
+
+
+def grain_ffmpeg_cmd(ffmpeg: str, inp: dict, w: int, h: int, interlaced: bool, outs: list) -> tuple:
+    """Jedno místo → mapy bloků do souborů outs[0] (rozlišení zdroje) a u 4K i outs[1] (zmenšeno na 1080p). → (příkaz, [(sloupce, řádky)])"""
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2", "-y"]
+    if inp.get("ss") is not None:                                 # soubor: od klíčového snímku před polohou
+        cmd += ["-ss", f"{float(inp['ss']):.3f}", "-noaccurate_seek"]
+    if inp.get("fmt"):
+        cmd += ["-f", inp["fmt"]]
+    h1 = h // 2 if interlaced else h                              # prokládaný obraz: jen liché řádky (jedno pole) – nic se nedopočítává
+    pre = f"[0:v:0]trim=end_frame={GRAIN_FRAMES},setpts=N/(25*TB)," + ("field=type=top," if interlaced else "") + "format=gray16le"
+    a, bw, bh = _grain_maps(w, h1, "n")
+    if w > 1920 and len(outs) > 1:
+        h2 = int(round(h1 * 1920.0 / w / 2)) * 2
+        b, bw2, bh2 = _grain_maps(1920, h2, "d")
+        g = f"{pre},split[n0][d0];[n0]{a}[n];[d0]scale=1920:{h2}:flags=bicubic,{b}[d]"
+        dims, maps = [(bw, bh), (bw2, bh2)], ["[n]", "[d]"]
+    else:
+        g, dims, maps = f"{pre},{a}[n]", [(bw, bh)], ["[n]"]
+    cmd += ["-i", inp["path"], "-an", "-sn", "-dn", "-filter_complex", g]
+    for m, o in zip(maps, outs):
+        cmd += ["-map", m, "-fps_mode", "passthrough", "-pix_fmt", "gray16le", "-f", "rawvideo", o]
+    return cmd, dims
+
+
+def grain_from_maps(data: bytes, bw: int, bh: int) -> dict:
+    """Mapy bloků jednoho místa → {"s": síla zrna (chybí, když nejde určit), "y": střední jas, "k": podíl tmavých bloků}; {} = žádný obraz."""
+    n, vals, light = bw * bh, [], None
+    a = array.array("H")
+    a.frombytes(data[:len(data) // (6 * n) * (6 * n)])            # tři mapy po dvou bajtech
+    if sys.byteorder != "little":
+        a.byteswap()
+    lo, hi, flat = GRAIN_LO * GRAIN_U, GRAIN_HI * GRAIN_U, GRAIN_FLAT * GRAIN_U * GRAIN_U / GRAIN_K
+    for f in range(len(a) // (3 * n)):
+        o = f * 3 * n
+        m, v, t = a[o:o + n], a[o + n:o + 2 * n], a[o + 2 * n:o + 3 * n]
+        if light is None:
+            vis = [x / GRAIN_U for x in m if x > 20 * GRAIN_U]     # bez černých pruhů
+            light = {"y": round(sum(vis) / len(vis), 1), "k": round(sum(1 for x in vis if x < GRAIN_DARK) / len(vis), 2)} if vis else {"y": 0.0, "k": 1.0}
+        ok = [i for i in range(n) if lo < m[i] < hi and v[i] > flat]
+        if len(ok) < max(60, n // 50):
+            continue
+        half = len(ok) // 2
+        if sorted(t[i] for i in ok)[half] < 0.03 * sorted(v[i] for i in ok)[half]:      # stejný snímek dvakrát (animace) o zrnu nic neříká
+            continue
+        s = sorted(min(v[i], t[i] / 2.0) for i in ok)
+        vals.append(math.sqrt(s[int(GRAIN_Q * len(s))] * GRAIN_K) / GRAIN_U)
+    if light is None:
+        return {}
+    return dict(light, s=round(statistics.median(vals), 3)) if vals else light
+
+
+def svc_grain(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None, popen_kw=None) -> dict:
+    """Měření zrna: a = {"v", "src_kind", "positions" [s], "w", "h", "interlaced", "title", "playlist"}. → {"ok", "v", "p": [{"t": poloha, "s": síla
+    v rozlišení zdroje, "d": u 4K síla po zmenšení na 1080p, "y": jas, "k": podíl tmavých bloků}], "err", "detail", "ms", "read"}"""
+    t0 = time.monotonic()
+    res = {"ok": False, "v": GRAIN_VER, "p": [], "err": "", "detail": "", "ms": 0, "read": 0}
+    ffmpeg = str((tools or {}).get("ffmpeg") or "")
+    if not ffmpeg or not os.path.isfile(ffmpeg):
+        res["err"] = "ffmpeg_missing"
+        return res
+    os.makedirs(work_dir, exist_ok=True)
+    pos, w, h = [float(x) for x in a["positions"]][:GRAIN_MAX_N], int(a["w"]), int(a["h"])
+    kind, last, bad = str(a.get("src_kind") or "file"), "", 0
+    outs = [os.path.join(work_dir, "g_n.raw")] + ([os.path.join(work_dir, "g_d.raw")] if w > 1920 else [])
+    for i, p in enumerate(pos):                                    # po jednom místě: v dočasné složce je vždycky nejvýš jeden úsek disku
+        if should_stop is not None and should_stop():
+            res["err"] = "cancelled"
+            break
+        inp, read, err, detail = frames_inputs(kind, src, a, [p], work_dir)
+        res["read"] += read
+        if inp[0] is None:
+            bad, last = bad + 1, detail or err
+            res["err"] = res["err"] or err
+            if bad >= 3 and not res["p"]:                          # zdroj se nedá číst – další místa nezkoušet
+                break
+            continue
+        for o in outs:
+            if os.path.exists(o):
+                os.remove(o)
+        cmd, dims = grain_ffmpeg_cmd(ffmpeg, inp[0], w, h, bool(a.get("interlaced")), outs)
+        rc, e = frames_run(cmd, should_stop, timeout=GRAIN_PLACE_S, cpus=cpus, popen_kw=popen_kw)
+        if e == "cancelled":
+            res["err"] = "cancelled"
+            break
+        got = []
+        for o, (bw, bh) in zip(outs, dims):
+            try:
+                with open(o, "rb") as f:
+                    got.append(grain_from_maps(f.read(), bw, bh))
+            except OSError:
+                got.append({})
+        if got and got[0]:
+            r = dict(got[0], t=round(p, 1))
+            if len(got) > 1 and got[1].get("s") is not None:
+                r["d"] = got[1]["s"]
+            res["p"].append(r)
+        else:
+            bad, last = bad + 1, e[-300:] or f"rc {rc}"
+        if inp[0].get("fmt"):
+            try:
+                os.remove(inp[0]["path"])
+            except OSError:
+                pass
+        if on_frac:
+            on_frac((i + 1) / len(pos))
+    good = [x for x in res["p"] if x.get("s") is not None]
+    if res["err"] != "cancelled":
+        res["ok"] = bool(good)
+        res["err"] = "" if good else (res["err"] or "no_picture")
+        res["detail"] = "" if good else last
+    res["ms"] = int((time.monotonic() - t0) * 1000)
+    return res
+
+
+# ==============================================================================
+# KOMENTÁŘ A ZVUKOVÝ POPIS PODLE ZVUKU (2.20.0-dev.3, body 8.34 a 8.35) – servisní úloha „roles“
+# ==============================================================================
+# Stopy z Blu-ray nemají názvy, takže komentář režiséra ani popis pro nevidomé se podle popisku nepozná. Každá další stopa jazyka se proto
+# porovná s hlavní stopou téhož jazyka: stejný mix v jiném formátu zní skoro stejně, zvukový popis je tentýž film s hlasem navíc v tichých
+# místech, u komentáře je film ztlumený a mluví přes něj někdo jiný. Výpočet a hranice jsou z jádra TrackForge (roles.py, 0.35.0), jen bez
+# knihovny numpy, kterou worker nemá; pásmo řeči vyřízne FFmpeg. Worker vrací čísla, rozhoduje Manager (prep_roles.py).
+ROLES_VER = 1
+ROLES_STEP = 80                        # blok 10 ms při 8 kHz; porovnávají se úseky 100 ms = 10 bloků
+ROLES_MAX_N, ROLES_MAX_T = 8, 16       # nejvýš míst a stop v jedné úloze
+ROLES_LAG = 200                        # o kolik bloků (10 ms) může být stopa posunutá
+ROLES_CHUNK_MAX = 900 << 20            # pojistka: nejdelší úsek disku
+ROLES_DVD_BPS = 1_250_000              # datový tok DVD i s obrazem (nejvýš 10 Mb/s)
+ROLES_PLACE_S = 240
+# sloučení do mono a převzorkování jedním krokem a pro oba výstupy stejně (s desetinnými vzorky FFmpeg mísí stereo o 3 dB hlasitěji)
+ROLES_FULL = "aformat=sample_fmts=s16:sample_rates=8000:channel_layouts=mono"
+ROLES_BAND = ROLES_FULL + ",highpass=f=300:p=2,highpass=f=300:p=2,lowpass=f=3400:p=2"
+
+
+def roles_args_ok(a: dict) -> bool:
+    """Kontrola úlohy od Manageru: verze výpočtu, druh zdroje, polohy a skupiny stop [[hlavní, další…], …]."""
+    try:
+        pos, grp = a.get("positions"), a.get("groups")
+        if int(a.get("v") or 0) != ROLES_VER or a.get("src_kind") not in ("file", "bd", "dvd", "iso", "iso_bd", "iso_dvd"):
+            return False
+        if not isinstance(pos, list) or not 1 <= len(pos) <= ROLES_MAX_N or any(not (0 <= float(x) < 360000) for x in pos):
+            return False
+        if not isinstance(grp, list) or not grp or any(not isinstance(g, list) or len(g) < 2 for g in grp) or \
+                sum(len(g) for g in grp) > ROLES_MAX_T or any(not (0 <= int(x) <= 0x1FFFF) for g in grp for x in g):
+            return False
+        return 5 <= float(a.get("secs") or 0) <= 60 and 0 <= int(a.get("title", 0)) <= 100000 and -1 <= int(a.get("playlist", -1)) <= 99999
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def role_blocks(data: bytes) -> list:
+    """Zvuk (16 bitů, 8 kHz, mono) → střední energie po 10 ms."""
+    a = array.array("h")
+    a.frombytes(data[:len(data) // 2 * 2])
+    if sys.byteorder != "little":
+        a.byteswap()
+    n = ROLES_STEP
+    return [sum(x * x for x in a[i:i + n]) / n for i in range(0, len(a) - n + 1, n)]
+
+
+def _role_onset(e: list) -> list:
+    """Náběhy hlasitosti – podle nich se pozná, o kolik je stopa posunutá."""
+    r = [math.sqrt(x) for x in e]
+    s = [max(0.0, b - a) for a, b in zip(r[:1] + r, r)]
+    m = sum(s) / max(1, len(s))
+    return [x - m for x in s]
+
+
+def role_lag(main: list, other: list) -> int:
+    """O kolik bloků (10 ms) je other proti main pozdě (záporné = dřív)."""
+    a, b = _role_onset(main), _role_onset(other)
+    best, at = None, 0
+    for k in list(range(ROLES_LAG + 1)) + list(range(-ROLES_LAG, 0)):
+        v = sum(map(operator.mul, b[k:], a)) if k >= 0 else sum(map(operator.mul, b, a[-k:]))
+        if best is None or v > best:
+            best, at = v, k
+    return at
+
+
+def _role_db(e: list, n: int) -> list:
+    return [10.0 * math.log10(sum(e[i * 10:i * 10 + 10]) / 10.0 + 1e-3) for i in range(n)]
+
+
+def _role_pct(v: list, q: float) -> float:
+    s = sorted(v)
+    x = q * (len(s) - 1)
+    i = int(x)
+    return s[i] + (s[min(i + 1, len(s) - 1)] - s[i]) * (x - i)
+
+
+def role_compare(main: tuple, other: tuple):
+    """Stejné místo dvou stop, každá = (energie celého zvuku, energie pásma řeči) po 10 ms → {"m": podíl úseků, kde zní stejně, "x": podíl
+    úseků, kde je řeč aspoň o 8 dB hlasitější, "l": posun v ms}; None = ticho nebo málo zvuku."""
+    if not main or not other or min(len(main[0]), len(main[1]), len(other[0]), len(other[1])) < 500:
+        return None
+    lag = role_lag(main[0], other[0])
+    a, b = [x[max(0, -lag):] for x in main], [x[max(0, lag):] for x in other]
+    n = min(len(x) for x in a + b) // 10
+    if n < 20:
+        return None
+    (mf, ms), (of, os_) = [_role_db(x, n) for x in a], [_role_db(x, n) for x in b]
+    fm, fo = _role_pct(mf, .2) + 6, _role_pct(of, .2) + 6
+    act = [i for i in range(n) if mf[i] > fm or of[i] > fo]
+    if len(act) < 20:
+        return None
+    both = [mf[i] - of[i] for i in range(n) if mf[i] > fm and of[i] > fo]
+    gain = statistics.median(both) if len(both) > 10 else 0.0
+    same = sum(1 for i in act if abs(of[i] + gain - mf[i]) <= 3 and abs(os_[i] + gain - ms[i]) <= 3)
+    more = sum(1 for i in act if os_[i] + gain - ms[i] >= 8)
+    return {"m": round(same / len(act), 3), "x": round(more / len(act), 3), "l": lag * 10}
+
+
+def _roles_streams(ffmpeg: str, path: str, fmt: str, cpus=None, popen_kw=None) -> list:
+    """Zvukové stopy úseku disku podle FFmpeg: [(pořadí ve vstupu, číslo PID nebo podproudu)]."""
+    kw = dict(popen_kw if popen_kw is not None else svc_popen_kwargs(), stdin=subprocess.DEVNULL)
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-probesize", "50M", "-analyzeduration", "50M", "-f", fmt, "-i", path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, **kw)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rx = re.compile(r"Stream #0:(\d+)\[0x([0-9a-fA-F]+)\][^:]*: Audio:")
+    return [(int(m.group(1)), int(m.group(2), 16)) for m in rx.finditer((r.stderr or b"").decode("utf-8", "replace"))]
+
+
+def _roles_read(reader, parts):
+    """Úsek disku po kouscích (části [(soubor, bajt, délka)])."""
+    for nm, off, ln in parts:
+        while ln > 0:
+            d = reader.read(nm, off, min(ln, 4 << 20))
+            if not d:
+                return
+            yield d
+            off, ln = off + len(d), ln - len(d)
+
+
+def svc_roles(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None, popen_kw=None) -> dict:
+    """Porovná stopy téhož jazyka. a = {"v", "src_kind", "positions" [s], "secs", "title", "playlist", "groups": [[hlavní, další…], …]}; stopa =
+    PID u Blu-ray, jinak pořadí zvukové stopy (od 0). → {"ok", "v", "p": [{"t": poloha, "r": {stopa: {"m", "x", "l"} nebo None}}], "err", "detail", "ms", "read"}"""
+    t0 = time.monotonic()
+    res = {"ok": False, "v": ROLES_VER, "p": [], "err": "", "detail": "", "ms": 0, "read": 0}
+    ffmpeg = str((tools or {}).get("ffmpeg") or "")
+    if not ffmpeg or not os.path.isfile(ffmpeg):
+        res["err"] = "ffmpeg_missing"
+        return res
+    os.makedirs(work_dir, exist_ok=True)
+    kind, secs = str(a.get("src_kind") or "file"), float(a["secs"])
+    pos, groups = [float(x) for x in a["positions"]][:ROLES_MAX_N], [[int(x) for x in g] for g in a["groups"]]
+    want = list(dict.fromkeys(x for g in groups for x in g))
+    reader, disc, spots, idx, fmt, bad = None, "", [], {}, "", 0
+    try:
+        if kind == "file":
+            if not os.path.isfile(src):
+                raise FramesError("no_source")
+            maps = {x: f"0:a:{x}" for x in want}
+        else:
+            reader, disc = frames_open_disc(src)
+            fmt = "mpegts" if disc == "bd" else "mpeg"
+            if disc == "bd":
+                spots = [[x] if x else None for x in frames_bd_spots(reader, int(a.get("playlist", -1)), pos, secs)[0]]
+            else:
+                spots = frames_dvd_spots(reader, int(a.get("title") or 1), pos, int(secs * ROLES_DVD_BPS))[0]
+            head = next((x for x in spots if x), None)
+            if head is None:
+                raise FramesError("no_playlist")
+            hp = os.path.join(work_dir, "r_head")
+            with open(hp, "wb") as f:                              # začátek prvního úseku: která stopa je která
+                left = 24 << 20
+                for d in _roles_read(reader, head):
+                    f.write(d[:left])
+                    left -= len(d)
+                    if left <= 0:
+                        break
+            found = _roles_streams(ffmpeg, hp, fmt, cpus, popen_kw)
+            os.remove(hp)
+            if disc == "bd":
+                for i, pid in found:
+                    idx.setdefault(pid, i)                         # TrueHD a jeho jádro AC3 mají stejné PID – stačí první z nich
+            else:
+                idx = {n: i for n, (i, _sid) in enumerate(sorted(found, key=lambda x: x[1]))}
+            maps = {x: f"0:{idx[x]}" for x in want if x in idx}
+            if len(maps) < 2:
+                raise FramesError("no_audio", f"{len(found)} / {len(want)}")
+        for i, p in enumerate(pos):
+            if should_stop is not None and should_stop():
+                res["err"] = "cancelled"
+                break
+            if reader is not None and not spots[i]:
+                continue
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+            cmd += ["-nostdin", "-ss", f"{p:.3f}", "-t", f"{secs:g}", "-i", src] if reader is None else ["-probesize", "50M", "-analyzeduration", "50M", "-f", fmt, "-i", "pipe:0"]
+            out = {}
+            for x, m in maps.items():
+                out[x] = [os.path.join(work_dir, f"r{x}_{c}.raw") for c in "fb"]
+                for o, flt in zip(out[x], (ROLES_FULL, ROLES_BAND)):
+                    if os.path.exists(o):
+                        os.remove(o)
+                    cmd += ["-map", m, "-vn", "-sn", "-dn", "-t", f"{secs:g}", "-af", flt, "-f", "s16le", o]
+            rc, e = frames_run(cmd, should_stop, timeout=ROLES_PLACE_S, cpus=cpus, popen_kw=popen_kw, feed=None if reader is None else _roles_read(reader, spots[i]))
+            if e == "cancelled":
+                res["err"] = "cancelled"
+                break
+            tr = {}
+            for x, files in out.items():
+                try:
+                    b = []
+                    for o in files:
+                        with open(o, "rb") as f:
+                            b.append(role_blocks(f.read()))
+                        os.remove(o)
+                    tr[x] = tuple(b)
+                except OSError:
+                    pass
+            r = {str(x): role_compare(tr.get(g[0]), tr.get(x)) for g in groups for x in g[1:]}
+            if tr:
+                res["p"].append({"t": round(p, 1), "r": r})
+            else:
+                bad += 1
+                res["err"], res["detail"] = res["err"] or "ffmpeg", e[-300:] or f"rc {rc}"
+                if bad >= 3 and not res["p"]:
+                    break
+            if on_frac:
+                on_frac((i + 1) / len(pos))
+        if reader is not None:
+            res["read"] = int(reader.read_bytes)
+    except FramesError as e:
+        res["err"], res["detail"] = e.code, e.detail
+    except OSError as e:
+        res["err"], res["detail"] = "read", str(e)[:200]
+    finally:
+        if reader is not None:
+            reader.close()
+    if res["err"] != "cancelled":
+        res["ok"] = any(v for x in res["p"] for v in x["r"].values())
+        if res["ok"]:
+            res["err"] = res["detail"] = ""
+        elif not res["err"]:
+            res["err"] = "silent"
+    res["ms"] = int((time.monotonic() - t0) * 1000)
+    return res
+
+
+
+# ==============================================================================
 # KRÁTKÝ TEST RYCHLOSTI (2.19.0-dev.6, bod 8.25) – servisní úloha „bench“
 # ==============================================================================
 # Kolik snímků za sekundu worker převede sám a kolik dva (na velkém procesoru i čtyři) převody naráz. Manager z toho doporučí sloty
 # a rozlišení a odhady času i chytrá fronta vědí, jak je worker rychlý, ještě než něco převede. Ukázku si worker vyrobí sám z FFmpeg
-# (na všech strojích stejná), převádí se jako preset 1080p Digital a výsledek se zahodí. Zdroje ani Outputs se nedotkne.
+# (na všech strojích stejná), převádí se jako preset 1080p Digital (jeho dnešní podobu pošle Manager) a výsledek se zahodí. Zdroje ani
+# Outputs se nedotkne. Od 2.20.0-dev.9 navíc: jestli převodu pomůže AVX-512 (x265 ho sám nezapne, obraz je stejný; na Zen 5 asi o 6 % rychlejší, na starších
+# procesorech Intel pomalejší) a kolik převodů naráz se vyplatí na každé grafice.
 BENCH_VER = 1                          # zvýšit při změně ukázky nebo převodu – výsledky různých verzí se nedají porovnat
 BENCH_CLIP_FRAMES, BENCH_FRAMES = 96, 2400     # délka ukázky a souboru, ve kterém se opakuje (stačí i na 60 snímků/s)
 BENCH_WARM, BENCH_WARM_S = 62, 4.0     # HandBrake si napřed rychle načte asi 60 snímků dopředu, měří se až potom
 BENCH_SECS, BENCH_PASS_MAX_S = 25.0, 180.0
-BENCH_SPACE_GB = 2.0
+BENCH_SPACE_GB, BENCH_GPU_SPACE_GB = 2.0, 2.0              # pro grafiku navíc
+BENCH_GPU_FRAMES, BENCH_GPU_SHORT, BENCH_GPU_MAX = 9600, 2.5, 3     # delší soubor (grafika je rychlejší), kratší měření, nejvýš převodů naráz
+BENCH_ASM = "asm=avx512"
 BENCH_X265 = "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1:b-pyramid=1:bframes=4"
 BENCH_GRAPH = ("[0:v]trim=end_frame=1,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/(24*TB),split[a][b];"
                "[a]crop=1920:1080:x='320+300*sin(n/37)':y='180+160*sin(n/53)'[bg];"
@@ -15535,9 +16255,34 @@ BENCH_GRAPH = ("[0:v]trim=end_frame=1,format=yuv420p,loop=loop=-1:size=1:start=0
 
 def bench_args_ok(a: dict) -> bool:
     try:
-        return int(a.get("v") or 0) == BENCH_VER and 1.0 <= float(a.get("secs", BENCH_SECS)) <= 60.0
+        gpu, cpu = a.get("gpu") or [], a.get("enc") or ["slow", 20, ""]
+        return int(a.get("v") or 0) == BENCH_VER and 1.0 <= float(a.get("secs", BENCH_SECS)) <= 60.0 and isinstance(gpu, list) and len(gpu) <= 4 \
+            and all(re.fullmatch(r"[a-z0-9_]{4,32}", str(e)) and gpu_vendor_of_encoder(e) for e in gpu) \
+            and len(cpu) == 3 and re.fullmatch(r"[a-z]{4,12}", str(cpu[0])) and 10 <= float(cpu[1]) <= 40 and bool(re.fullmatch(r"[a-z0-9=:.,-]{0,400}", str(cpu[2])))
     except (TypeError, ValueError, AttributeError):
         return False
+
+
+def cpu_has_avx512() -> bool:
+    """Má procesor (a systém) AVX-512, jak ho potřebuje x265 (F, DQ, CD, BW, VL)?"""
+    try:
+        if os.name == "nt":
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(41))      # PF_AVX512F_INSTRUCTIONS_AVAILABLE; zbytek si ověří x265
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+            flags = next((ln for ln in f if ln.startswith("flags")), "").split()
+        return {"avx512f", "avx512dq", "avx512cd", "avx512bw", "avx512vl"} <= set(flags)
+    except Exception:
+        return False
+
+
+def _bench_enc(enc: str = "", asm: bool = False, low_power: bool = True, cpu=None) -> list:
+    """Přepínače kodéru pro test: bez enc procesor – cpu = [předvolba, RF, možnosti x265] presetu 1080p Digital, jinak grafika."""
+    if not enc:
+        pre, rf, x = cpu or ("slow", 20, BENCH_X265)
+        return ["-e", "x265_10bit", "--encoder-preset", str(pre), "-q", f"{float(rf):g}", "-x", ":".join(y for y in (str(x), BENCH_ASM if asm else "") if y)]
+    v = gpu_vendor_of_encoder(enc)
+    return ["-e", enc, "-q", "28", *(["--encoder-preset", GPU_PROBE_ENCODER_PRESET[v]] if GPU_PROBE_ENCODER_PRESET.get(v) else []),
+            *(["-x", f"lowpower={int(low_power)}"] if v == "intel" else [])]
 
 
 def _bench_cpu_s(pids) -> float:
@@ -15567,8 +16312,8 @@ def _bench_at(pts: list, t: float) -> float:
     return pts[-1][1] if t > pts[-1][0] else pts[0][1]
 
 
-def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: str, should_stop, on_part, cpus, popen_kw) -> dict:
-    """n převodů naráz → {"fps": snímků za sekundu dohromady, "use": kolik jader vytížily}, jinak {"err", "detail"}."""
+def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: str, should_stop, on_part, cpus, popen_kw, enc: list = None) -> dict:
+    """n převodů naráz → {"fps": snímků za sekundu dohromady, "use": kolik jader vytížily}, jinak {"err", "detail"}. enc = _bench_enc()."""
     procs, pts, tails, readers = [], [[] for _ in range(n)], [b""] * n, []
 
     def _read(i, p):
@@ -15591,9 +16336,9 @@ def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: 
 
     try:
         for i in range(n):
-            p = subprocess.Popen([hb, "-i", clip, "-o", os.path.join(work_dir, f"b{n}_{i}.mkv"), "-f", "av_mkv", "-e", "x265_10bit", "--encoder-preset", "slow",
-                                  "-q", "20", "-x", BENCH_X265, "-a", "none", "-s", "none", "--crop", "0:0:0:0", "--previews", "2:0"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **(popen_kw if popen_kw is not None else svc_popen_kwargs()))
+            p = subprocess.Popen([hb, "-i", clip, "-o", os.path.join(work_dir, f"b{n}_{i}.mkv"), "-f", "av_mkv", *(enc or _bench_enc()),
+                                  "-a", "none", "-s", "none", "--crop", "0:0:0:0", "--previews", "2:0"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **{"env": hb_subprocess_env(), **(popen_kw if popen_kw is not None else svc_popen_kwargs())})
             procs.append(p)
             for fn in (_read, _errs):
                 readers.append(threading.Thread(target=fn, args=(i, p), name="bench-read", daemon=True))
@@ -15639,14 +16384,45 @@ def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: 
                     f.close()
                 except Exception:
                     pass
+        for i in range(len(procs)):
+            try:
+                os.remove(os.path.join(work_dir, f"b{n}_{i}.mkv"))
+            except OSError:
+                pass
+
+
+def _bench_gpu(res: dict, hb: str, ff: str, one: str, n: int, enc: str, secs: float, work_dir: str, should_stop, on_part, cpus, popen_kw, low_power: bool) -> str:
+    """n převodů naráz na grafice → zapíše do res["gpu"]; vrací "" nebo důvod, proč to nešlo."""
+    v, clip = gpu_vendor_of_encoder(enc), os.path.join(work_dir, "benchg.mkv")
+    d = res.setdefault("gpu", {}).setdefault(v, {"enc": enc, "fps": {}})
+    if not os.path.isfile(clip):                                   # menší datový tok než u procesoru, ať soubor není obří
+        small = os.path.join(work_dir, "benchg1.mkv")
+        rc, err = frames_run([ff, "-nostdin", "-v", "error", "-y", "-i", one, "-c:v", "mpeg2video", "-q:v", "8", "-g", "12", small], should_stop, cpus=cpus, popen_kw=popen_kw)
+        if rc == 0:
+            rc, err = frames_run([ff, "-nostdin", "-v", "error", "-y", "-stream_loop", str(BENCH_GPU_FRAMES // BENCH_CLIP_FRAMES - 1), "-i", small, "-c", "copy", clip],
+                                 should_stop, cpus=cpus, popen_kw=popen_kw)
+        if rc != 0:
+            d["err"] = "cancelled" if err == "cancelled" else "clip_failed"
+            return d["err"]
+    r = _bench_pass(hb, clip, BENCH_GPU_FRAMES // BENCH_CLIP_FRAMES * BENCH_CLIP_FRAMES, n, secs, work_dir, should_stop, on_part, cpus, popen_kw, _bench_enc(enc, low_power=low_power))
+    if r.get("err") or r["fps"] <= 0:
+        if n == 1:
+            d.update(err=r.get("err") or "slow", detail=str(r.get("detail") or "")[:200])
+        return r.get("err") or "slow"
+    d["fps"][str(n)] = round(r["fps"], 1)
+    if n == 1:
+        d["use"] = round(r["use"], 1)
+    return ""
 
 
 def svc_bench(a: dict, tools: dict, work_dir: str, should_stop=None, on_frac=None, cpus=None, popen_kw=None) -> dict:
-    """Krátký test rychlosti (servisní úloha „bench“) → {"ok", "v", "threads" (vláken pro převody), "fps": {"1": x, "2": y, "4": z} dohromady,
-    "use": kolik jader vytíží jeden převod, "err", "detail", "ms"}."""
+    """Krátký test rychlosti (servisní úloha „bench“) → {"ok", "v", "pre" předvolba x265, "threads" (vláken pro převody), "fps": {"1": x, "2": y, "3", "4"} dohromady,
+    "use": kolik jader vytíží jeden převod, "asm": kolikrát je převod s AVX-512 rychlejší (jen když ho procesor má a a["asm"]),
+    "gpu": {výrobce: {"enc", "fps": {"1", "2", "3"}, "use"} nebo {"enc", "err"}} podle a["gpu"] (kodéry), "err", "detail", "ms"}."""
     t_all, secs = time.monotonic(), float(a.get("secs") or BENCH_SECS)
     thr = len(cpus) if cpus else (os.cpu_count() or 1)
-    res = {"ok": False, "v": BENCH_VER, "threads": thr, "fps": {}, "use": 0.0, "err": "", "detail": "", "ms": 0}
+    cpu = a.get("enc") or None
+    res = {"ok": False, "v": BENCH_VER, "pre": str(cpu[0]) if cpu else "slow", "threads": thr, "fps": {}, "use": 0.0, "err": "", "detail": "", "ms": 0}
     ff, hb = str((tools or {}).get("ffmpeg") or ""), str((tools or {}).get("hbcli") or "")
     if not (ff and os.path.isfile(ff) and hb and os.path.isfile(hb)):
         res["err"] = "tools_missing"
@@ -15658,10 +16434,14 @@ def svc_bench(a: dict, tools: dict, work_dir: str, should_stop=None, on_frac=Non
         top[0] = max(top[0], min(1.0, x))                          # po přidání čtyř převodů naráz by ukazatel skočil zpátky
         if on_frac:
             on_frac(top[0])
+    gpus = [str(e) for e in (a.get("gpu") or [])]
     try:
-        if shutil.disk_usage(work_dir).free < BENCH_SPACE_GB * 1024 ** 3:
+        free = shutil.disk_usage(work_dir).free / 1024 ** 3
+        if free < BENCH_SPACE_GB:
             res["err"] = "no_space"
             return res
+        if free < BENCH_SPACE_GB + BENCH_GPU_SPACE_GB:
+            gpus = []
         one, clip = os.path.join(work_dir, "bench1.mkv"), os.path.join(work_dir, "bench.mkv")
         rc, err = frames_run([ff, "-nostdin", "-v", "error", "-y", "-filter_complex_threads", "1", "-f", "lavfi", "-i",
                               "perlin=s=2560x1440:r=24:octaves=8:persistence=0.7:xscale=9:yscale=5:random_mode=seed:random_seed=7",
@@ -15673,23 +16453,55 @@ def svc_bench(a: dict, tools: dict, work_dir: str, should_stop=None, on_frac=Non
         if rc != 0:
             res.update(err="cancelled" if err == "cancelled" else "clip_failed", detail=err[-300:])
             return res
-        frames, plan = BENCH_FRAMES // BENCH_CLIP_FRAMES * BENCH_CLIP_FRAMES, [1, 2]
-        for k, n in enumerate(plan):
+        # co se bude měřit: (kolik převodů naráz, s AVX-512, kodér grafiky); když dvojice hodně přidala, zkusí se i trojice a na velkém
+        # procesoru čtveřice (film v 1080p sám ani s druhým procesor s dvaceti čtyřmi vlákny nevytíží)
+        frames, plan = BENCH_FRAMES // BENCH_CLIP_FRAMES * BENCH_CLIP_FRAMES, [(1, False, "")]
+        if a.get("asm") and cpu_has_avx512():
+            plan.append((1, True, ""))
+        plan.append((2, False, ""))
+        for e in gpus:
+            plan += [(1, False, e), (2, False, e)]
+        k = -1
+        while k + 1 < len(plan):
+            k += 1
+            n, asm, enc = plan[k]
+            on = lambda x, k=k: step(0.04 + 0.96 * (k + x) / len(plan))  # noqa: E731
+            if enc:
+                if _bench_gpu(res, hb, ff, one, n, enc, secs / BENCH_GPU_SHORT, work_dir, should_stop, on, cpus, popen_kw, bool(a.get("lp", True))) == "cancelled":
+                    res.update(err="cancelled")
+                    return res
+                f = (res["gpu"].get(gpu_vendor_of_encoder(enc)) or {}).get("fps") or {}
+                if n == 1 and "1" not in f:                        # nejde ani jeden
+                    plan.remove((2, False, enc))
+                elif n == 2 and f.get("2", 0) >= 1.25 * f.get("1", 9e9) and BENCH_GPU_MAX >= 3:
+                    plan.insert(k + 1, (3, False, enc))
+                continue
+            if asm:
+                r = _bench_pass(hb, clip, frames, 1, secs, work_dir, should_stop, on, cpus, popen_kw, _bench_enc(asm=True, cpu=cpu))
+                if r.get("err") == "cancelled":
+                    res.update(err="cancelled")
+                    return res
+                if r.get("fps", 0) > 0:
+                    a1, b1 = res["fps"]["1"], r["fps"]
+                    if res["use"] > 0.05 and r["use"] > 0.05:      # podle času procesoru na snímek: co na počítači běží vedle, ho zkreslí míň než hodiny
+                        a1, b1 = a1 / res["use"], b1 / r["use"]
+                    res["asm"] = round(b1 / a1, 3)
+                continue
             if n > 1 and (free_ram_gb() or 99.0) < 2.5 * n:       # na další převod není paměť
-                break
-            r = _bench_pass(hb, clip, frames, n, secs, work_dir, should_stop, lambda x, k=k: step(0.04 + 0.96 * (k + x) / len(plan)), cpus, popen_kw)
+                continue
+            r = _bench_pass(hb, clip, frames, n, secs, work_dir, should_stop, on, cpus, popen_kw, _bench_enc(cpu=cpu))
             if not r.get("err") and r["fps"] <= 0:                 # za celé měření ani jeden nový snímek
                 r = {"err": "slow"}
             if r.get("err"):
                 if n == 1 or r["err"] == "cancelled":
                     res.update(err=r["err"], detail=str(r.get("detail") or "")[:300])
                     return res
-                break
+                continue
             res["fps"][str(n)] = round(r["fps"], 3)
             if n == 1:
                 res["use"] = round(r["use"], 2)
-            elif n == 2 and thr >= 24 and r["fps"] >= 1.5 * res["fps"]["1"]:
-                plan.append(4)                                     # dva převody procesor zdaleka nevytížily
+            elif (n == 2 and thr >= 12 and r["fps"] >= 1.25 * res["fps"]["1"]) or (n == 3 and thr >= 24 and r["fps"] >= 1.1 * res["fps"]["2"]):
+                plan.insert(k + 1, (n + 1, False, ""))             # procesor to zdaleka nevytížilo
         res["ok"] = True
     except OSError as e:
         res.update(err="failed", detail=str(e)[:300])
@@ -15746,6 +16558,212 @@ def free_ram_gb():
     return None if free is None else free / 1024 ** 3
 
 
+# ------------------------------------------------------------------------------
+# PŘEDÁNÍ HOTOVÉHO FILMU JINÉMU WORKERU (2.20.0-dev.8) – na Manageru handover.py
+# Outputs je plné a workeru s hotovými filmy dochází místo v Temp: film přes Manager převezme jiný worker a uloží ho, až se tam vejde.
+# Odesílatel svou kopii smaže, až když úloha podle Manageru patří příjemci (held_jobs_upload_loop). Do té doby platí jeho kopie.
+# ------------------------------------------------------------------------------
+HAND_PART_SIZES = (16 * 1024 ** 2, 4 * 1024 ** 2, 1024 ** 2)      # Manager větší část nevezme; menší, když ji nepustí proxy
+HAND_ROOM_GB = 20.0                                                # tolik v Temp příjemce zůstane volných i podle něj samotného
+
+
+class HandOver:
+    """Jedno předání najednou, ve vlastním vlákně. held = {"get": úloha → záznam podržené úlohy v Temp (None = nemá ji, nebo ji právě ukládá),
+    "add": (úloha, záznam, odesílatel) – od teď ji drží tenhle worker}. state_fn jako u ServiceTaskRunner, navíc "outputs" a "out_direct"."""
+
+    def __init__(self, server_url_fn, worker_name_fn, temp_dir_fn, state_fn, held, log_fn):
+        self.srv, self.wname, self.temp, self.state_fn, self.held, self.log = server_url_fn, worker_name_fn, temp_dir_fn, state_fn, held, log_fn
+        self.busy = False
+        self.stop = False
+        self._seen = ""
+
+    def params(self, st: dict) -> dict:
+        """Co se Manager potřebuje dozvědět s každým dotazem: vidí worker Outputs přímo a kolik má volných GB v Temp."""
+        free = get_disk_free_gb(self.temp())
+        return {"hand": "1" if st.get("out_direct") else "0", "tfree": round(free, 1)} if free >= 0 else {}
+
+    def order(self, h):
+        """Pokyn Manageru; opakuje se v každé odpovědi, dokud předání běží."""
+        if not isinstance(h, dict) or h.get("role") not in ("in", "out") or not h.get("token") or self.busy or h["token"] == self._seen:
+            return
+        self._seen, self.busy = h["token"], True
+        threading.Thread(target=self._run, args=(dict(h),), name="hb-hand", daemon=True).start()
+
+    def _ends(self, *_a) -> bool:
+        return self.stop or not (self.state_fn() or {}).get("ok")
+
+    def _post(self, h: dict, what: str, **data):
+        try:
+            return http_request("POST", f"{self.srv().rstrip('/')}/api/jobs/{int(h['job'])}/{what}", retries=2, timeout=(10, 60),
+                                json=dict(data, token=h["token"], worker_name=self.wname()))
+        except Exception:
+            return None
+
+    def _run(self, h: dict):
+        job, why = int(h["job"]), ""
+        try:
+            why = (self._send if h["role"] == "out" else self._receive)(h, job, int(h["size"]))
+        except InterruptedError:
+            why = "other"                                                 # worker končí nebo se aktualizuje
+        except Exception as e:
+            why = "disk" if _is_disk_full(e) else "other"
+            self.log(T('w_hand_failed', job, _relay_error_text(e)))
+        finally:
+            self.busy = False
+        if why:
+            self._post(h, "hand_fail", why=why)
+
+    def _session(self):
+        s = requests.Session()
+        s.headers.update(worker_auth_headers())
+        return s
+
+    def _send(self, h: dict, job: int, size: int) -> str:
+        meta = self.held["get"](job) or {}
+        path, sha, hashed, off, lvl = str(meta.get("w_dest") or ""), hashlib.sha256(), 0, 0, 0
+        if not path or held_in_place(path, str(meta.get("job_temp_dir") or "")) or get_file_size(path) != size:
+            return "gone"                                                 # už se ukládá, nebo leží rovnou v Outputs a v Temp nic nezabírá
+        name = os.path.basename(str(meta.get("orig_d") or "").replace("\\", "/"))
+        self.log(T('w_hand_out_start', job, name, h.get("peer") or "?", f"{size / 1024 ** 3:.2f}"))
+        url, retry, sess = f"{self.srv().rstrip('/')}/api/jobs/{job}/hand", _RelayRetry(job, self._ends, self.log), self._session()
+        try:
+            with open(path, "rb") as f:
+                while off < size:
+                    if self._ends():
+                        raise InterruptedError("Cancelled")
+                    f.seek(off)
+                    buf = f.read(min(HAND_PART_SIZES[lvl], size - off))
+                    if not buf:
+                        return "gone"
+                    if off <= hashed < off + len(buf):                    # část poslaná podruhé už v otisku je
+                        sha.update(memoryview(buf)[hashed - off:])
+                        hashed = off + len(buf)
+                    try:
+                        r = sess.put(manager_url_now(url), params={"token": h["token"], "worker_name": self.wname(), "offset": off}, data=buf, allow_redirects=False,
+                                     headers={"Content-Type": "application/octet-stream"}, timeout=(RELAY_TIMEOUT[0], RELAY_TIMEOUT[1]))
+                        if r.status_code == 413 and lvl < len(HAND_PART_SIZES) - 1:
+                            lvl += 1
+                            continue
+                        _relay_check(r, self._ends)
+                        d = r.json()
+                    except (InterruptedError, ManagerMismatchError, RelayRefused):
+                        raise
+                    except Exception as e:
+                        if retry.n >= 1 and lvl < len(HAND_PART_SIZES) - 1:
+                            lvl += 1                                      # některé proxy velký požadavek rovnou zavřou
+                        retry.again(e)
+                        continue
+                    if d.get("stop"):
+                        return ""                                         # zrušené na Manageru, film zůstává tady
+                    if int(d["next"]) > off:
+                        off = int(d["next"])
+                        retry.progress()
+                    elif time.time() - retry.last > RELAY_STALL_S:
+                        return "other"                                    # příjemce nestíhá
+        finally:
+            sess.close()
+        cp = dict(meta.get("complete_payload") or {})
+        info = {"name": name, "sub": str(meta.get("relay_subfolder") or ""), "own_name": bool(cp.get("final_dest_path")), "payload": cp}
+        r = self._post(h, "hand_end", sha256=sha.hexdigest(), meta=info)
+        return "" if r is not None and r.status_code == 200 else "other"
+
+    def _receive(self, h: dict, job: int, size: int) -> str:
+        temp = self.temp()
+        dname, d = f"job_{job}", os.path.join(temp, f"job_{job}")
+        if os.path.isfile(os.path.join(d, HELD_META_FILENAME)):
+            return "other"                                                # hotový film téhle úlohy už tu je – nesahat na něj
+        if get_disk_free_gb(temp) - size / 1024 ** 3 < HAND_ROOM_GB:
+            return "space"
+        with _svc_live_lock:
+            _svc_live_dirs.add(dname)                                     # úklid Temp složku nechá být
+        keep, todo = False, ("hand", job)
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(d, exist_ok=True)
+            self.log(T('w_hand_in_start', job, h.get("peer") or "?", f"{size / 1024 ** 3:.2f}"))
+            part, sha = os.path.join(d, "film.part"), hashlib.sha256()
+            end = self._fetch(h, job, size, part, sha, todo)
+            if end is None:
+                return ""                                                 # zrušené na Manageru
+            info = end.get("meta") if isinstance(end.get("meta"), dict) else {}
+            if get_file_size(part) != size or sha.hexdigest() != end.get("sha256"):
+                self.log(T('w_hand_hash', job))
+                return "hash"
+            name = os.path.basename(str(info.get("name") or "").replace("\\", "/"))
+            sub = svc_safe_rel(info.get("sub") or "") if info.get("sub") else ""
+            if not name or name in (".", "..") or (info.get("sub") and not sub):
+                return "other"
+            film = os.path.join(d, "film" + os.path.splitext(name)[1].lower())
+            os.replace(part, film)
+            st = self.state_fn() or {}
+            orig = os.path.normpath(os.path.join(st.get("outputs") or "", *[x for x in sub.split("/") if x], name))
+            cp = dict(info.get("payload") or {})
+            cp["final_dest_path"] = orig if info.get("own_name") else None
+            cp.pop("worker_name", None)
+            meta = {"job_id": job, "job_temp_dir": d, "w_dest": film, "orig_d": orig, "out_size_bytes": size, "use_relay_output": not st.get("out_direct"),
+                    "relay_subfolder": sub, "complete_payload": cp}
+            if not save_held_job_meta(d, meta):
+                return "disk"
+            keep = True                                                   # odteď film nesmaže nikdo, dokud Manager neřekne, čí je
+            while True:
+                r = self._post(h, "hand_done", sha256=sha.hexdigest())
+                if r is not None and r.status_code == 200:
+                    break
+                for _ in range(20):
+                    if self._ends():
+                        return ""                                         # po startu se worker zeptá znovu (restore_held_jobs_on_startup)
+                    time.sleep(0.25)
+            if not (r.json() or {}).get("ok"):
+                keep = False
+                return "gone"                                             # úlohu mezitím někdo zrušil nebo si film uložil odesílatel
+            self.held["add"](job, meta, str(h.get("peer") or ""))
+            self.log(T('w_hand_in_done', job, name, sha.hexdigest()[:12]))
+            return ""
+        finally:
+            with _relay_todo_lock:
+                _RELAY_TODO.pop(todo, None)
+            if not keep:
+                shutil.rmtree(d, ignore_errors=True)
+            with _svc_live_lock:
+                _svc_live_dirs.discard(dname)
+
+    def _fetch(self, h: dict, job: int, size: int, part: str, sha, todo):
+        """Stáhne film do souboru. Vrátí závěrečnou odpověď Manageru (otisk, údaje), None = předání je zrušené."""
+        url, retry, sess, off = f"{self.srv().rstrip('/')}/api/jobs/{job}/hand", _RelayRetry(job, self._ends, self.log), self._session(), 0
+        try:
+            with open(part, "wb") as f:
+                while True:
+                    if self._ends():
+                        raise InterruptedError("Cancelled")
+                    with _relay_todo_lock:
+                        _RELAY_TODO[todo] = size - off                    # s tímhle místem další úloha počítat nesmí
+                    try:
+                        r = sess.get(manager_url_now(url), params={"token": h["token"], "worker_name": self.wname(), "offset": off}, timeout=RELAY_TIMEOUT, allow_redirects=False)
+                        _relay_check(r, self._ends)
+                        n = int(r.headers.get("X-HB-Len") or 0)
+                        if n and len(r.content) != n:
+                            raise requests.exceptions.ConnectionError("short part")
+                        d = None if n else r.json()
+                    except (InterruptedError, ManagerMismatchError, RelayRefused):
+                        raise
+                    except Exception as e:
+                        retry.again(e)
+                        continue
+                    if n:
+                        f.write(r.content)
+                        sha.update(r.content)
+                        off += n
+                        retry.progress()
+                    elif d.get("stop"):
+                        return None
+                    elif d.get("end"):
+                        f.flush()
+                        os.fsync(f.fileno())
+                        return d
+        finally:
+            sess.close()
+
+
 def svc_slots(cpus=None, running: int = 0, free_gb=None) -> int:
     """Kolik servisních úloh smí worker dělat najednou (2.16.0-dev.19): podle vláken, která mají převody k dispozici
     (režim výkonu), a volné paměti; aspoň jednu vždycky, jako dřív."""
@@ -15765,10 +16783,12 @@ class ServiceTaskRunner:
     "cpus" (jádra podle režimu výkonu), "hb_bin" (HandBrakeCLI), "ffmpeg_bin" (FFmpeg – náhledy, 2.16.0-dev.7),
     "inputs" (kořen Inputs), "version".
     source_view_fn(cesta, pracovní složka) → cesta pro HandBrakeCLI (Linux: zrcadlo Blu-ray s velkými písmeny).
-    tools_acquire_fn(klíč) / tools_release_fn(klíč) – zamknou sadu nástrojů na dobu úlohy (jako převod)."""
+    tools_acquire_fn(klíč) / tools_release_fn(klíč) – zamknou sadu nástrojů na dobu úlohy (jako převod).
+    held – přístup k podrženým hotovým filmům, viz HandOver (předání filmu jinému workeru, 2.20.0-dev.8)."""
 
     def __init__(self, server_url_fn, worker_name_fn, state_fn, temp_dir_fn, log_fn=None, source_view_fn=None,
-                 tools_acquire_fn=None, tools_release_fn=None, on_reply_fn=None, api_fn=None):
+                 tools_acquire_fn=None, tools_release_fn=None, on_reply_fn=None, api_fn=None, held=None):
+        self.hand = HandOver(server_url_fn, worker_name_fn, temp_dir_fn, state_fn, held, log_fn or (lambda m: None)) if held else None
         self.server_url_fn = server_url_fn
         self.worker_name_fn = worker_name_fn
         self.state_fn = state_fn
@@ -15787,6 +16807,7 @@ class ServiceTaskRunner:
         self.help_paused = False
         self.pending_help = None       # změna volby z okna workeru, dokud ji Manager nepotvrdí
         self.pending_help_paused = None
+        self._avx = None               # má procesor AVX-512? (zjistí se při prvním dotazu)
         self._thread = None
         self._wake = threading.Event()
         self._no_endpoint_until = 0.0
@@ -15796,6 +16817,8 @@ class ServiceTaskRunner:
         if self._thread is not None and self._thread.is_alive():
             return
         self.running = True
+        if self.hand is not None:
+            self.hand.stop = False
         self._thread = threading.Thread(target=self._loop, name="hb-service-tasks", daemon=True)
         self._thread.start()
 
@@ -15818,6 +16841,8 @@ class ServiceTaskRunner:
         po os._exit by nástroj bez Job Objectu běžel dál a Temp zůstal neuklizený – AUD-2.5b, 2.16.0-dev.17).
         Vrátí True, když už žádná úloha neběží."""
         self.running = False
+        if self.hand is not None:
+            self.hand.stop = True
         self._wake.set()
         t_end = time.monotonic() + max(0.0, wait_s)
         with self._lock:
@@ -15854,11 +16879,16 @@ class ServiceTaskRunner:
                   "busy": "1" if st.get("busy") else "0", "direct": "1" if st.get("direct") else "0",
                   "hb": st.get("hb") or "", "night": "1" if st.get("night") else "0",
                   # náhledy jen s FFmpeg (sada nástrojů) – worker bez něj dostane jen skeny (2.16.0-dev.7)
-                  "kinds": ",".join(k for k in SVC_KINDS if k not in ("frames", "bench") or st.get("ffmpeg_bin"))}
+                  "kinds": ",".join(k for k in SVC_KINDS if k not in ("frames", "bench", "grain", "roles", "try") or st.get("ffmpeg_bin"))}
         with self._lock:
             ids = sorted(self._tasks)
         params["slots"] = svc_slots(st.get("cpus"), len(ids), free_ram_gb())
         params["running"] = ",".join(str(i) for i in ids)
+        if self._avx is None:
+            self._avx = cpu_has_avx512()
+        params["avx"] = "1" if self._avx else "0"                         # test rychlosti umí i AVX-512 a grafiku (2.20.0-dev.9)
+        if self.hand is not None:
+            params.update(self.hand.params(st))
         if self.pending_help is not None:
             params["help"] = self.pending_help
         if self.pending_help_paused is not None:
@@ -15882,6 +16912,8 @@ class ServiceTaskRunner:
         if self.pending_help_paused is not None and hp == self.pending_help_paused:
             self.pending_help_paused = None
         self.help, self.help_paused = h, hp
+        if self.hand is not None and d.get("hand"):
+            self.hand.order(d["hand"])
         tasks = d.get("tasks") if isinstance(d.get("tasks"), list) else [d.get("task")]    # Manager ≤ 2.16.0-dev.18: jen "task"
         for task in tasks:
             if isinstance(task, dict) and str(task.get("id") or "").isdigit():
@@ -16006,7 +17038,7 @@ class ServiceTaskRunner:
                            timeout=30)
                 self.done_count += 1
                 sec = f"{time.monotonic() - t0:.1f}"
-                self.log_fn(T({"frames": "w_svc_frames_done", "bench": "w_svc_bench_done"}.get(task.get("kind"), "w_svc_done"), task.get("rel") or "?",
+                self.log_fn(T({"frames": "w_svc_frames_done", "bench": "w_svc_bench_done", "grain": "w_svc_grain_done", "roles": "w_svc_roles_done", "try": "w_svc_try_done", "clip": "w_svc_clip_done"}.get(task.get("kind"), "w_svc_done"), task.get("rel") or "?",
                               sec.replace(".", ",") if WORKER_LANG == "cs" else sec))
         except Exception as e:
             hb_stop.set()

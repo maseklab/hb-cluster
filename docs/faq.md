@@ -14,6 +14,9 @@ With the [smart queue](encoding.md#smart-queue) on, this can be on purpose – t
 **A Windows worker cannot access the NAS folders.**
 Enter the SMB account in **Settings → Storage & Network** (*Set / Change SMB Account → Save & test*, or *Test SMB & Save Paths*). Folders are UNC paths, e.g. `\\nas\video\inputs` (a missing `\\` at the start is added automatically). A worker that cannot see its folders for a minute works through the Manager in the meantime, just more slowly – the card shows *Through the Manager* in orange. When the computer has no access to the NAS at all, clear both folders in the worker window (**Settings → Connection**, *Save and check*) and the worker stops looking for them.
 
+**I cannot rename or delete finished films over the network.**
+The worker runs in its container as root, so on a computer that also holds *Outputs* the films belong to root. Give the worker and the Manager the variables `PUID`, `PGID` and `UMASK` – see [NAS → Who owns the finished films](nas.md#who-owns-the-finished-films).
+
 **My own network drives on the same NAS stop working (Windows error 85 or 1219).**
 Windows allows only one sign-in per server name. If you have drives mapped to the NAS (for example `Z:` → `\\nas\video`) and the worker signs in to the same server with the SMB account from the Manager, one of the two connections gets refused. Use a different name for the same NAS in each place: give HB Cluster the IP address (`\\192.168.1.10\video\inputs`) and keep the server name (`\\nas\...`) for your mapped drives, or the other way round. Windows treats them as two separate servers. The Windows worker does this on its own: when it finds your mapped drives to the same NAS name with a different account, it connects under another name of the NAS (the IP address, or the NAS name found in the network) and says so in its log.
 
@@ -76,6 +79,9 @@ The icon comes from this repository. [docs/brand/icons](brand/icons/) has four v
 
 **A worker says "Other Manager – accepting nothing".**
 The worker is bound to a different Manager ID than the Manager now answering at its address (for example after reinstalling the Manager with an empty `/data`). If this Manager is the right one, re-bind the worker – see [Workers stay with their Manager](security.md#workers-stay-with-their-manager).
+
+**Can I add a film that is still being copied or downloaded?**
+Yes. HB Cluster can tell that the source is not complete yet: the job waits in the queue and starts by itself, and *Prepare* scans the film again once it is complete. When the copy stopped halfway, the job card says how much is missing and offers *Convert anyway*. This works for MKV, MP4, ISO images and Blu-ray and DVD folders.
 
 **Can I delete the source when a film is done?**
 The worker checks every finished film: its length, audio and subtitle tracks, picture, and frames that were skipped. An orange label on the job in *Completed* tells you what to look at first – for example *Shorter by 12 min* when the source was not downloaded completely. HB Cluster itself never deletes or changes anything in Inputs.

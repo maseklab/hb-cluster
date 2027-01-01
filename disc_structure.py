@@ -24,6 +24,8 @@ import struct
 import shutil
 import subprocess
 
+import source_check             # je zdroj celý? (2.20.0-dev.7)
+
 TICKS_PER_SEC = 45000          # časy v MPLS a CLPI (45 kHz)
 MAX_PLAYLISTS = 3000           # pojistka proti nesmyslně velkým složkám (běžné disky mají do ~1000 playlistů)
 MAX_SMALL_FILE = 4 * 1024 * 1024
@@ -556,9 +558,13 @@ def _title_view(pl: dict, hb_index: int, sizes: dict, clpi: dict) -> dict:
     subs = [{"lang": s.get("lang", "und"), "codec": s.get("codec", ""), "pid": s.get("pid", 0)}
             for s in (stn_a.get("pg") or []) + (stn_a.get("pip_pg") or []) if s.get("coding") == 0x90][:64]
     size = sum(_clip_size(it["clip"], sizes, clpi, it["in"], it["out"]) for it in items)
+    # velikost klipů proti jejich popisu: ještě se kopíruje, nebo se nestáhl celý (2.20.0-dev.7, source_check.py)
+    clips = [(int(sizes.get(c) or 0), int((clpi.get(c) or {}).get("packets") or 0) * 192) for c in {it["clip"] for it in items}]
+    cut = any(w - h > source_check.MIN_MISS for h, w in clips)
     pm = premux_kind(items)
     return {
         **({"premux": pm} if pm else {}),
+        **({"cut": {"have": sum(min(h, w) for h, w in clips if w), "want": sum(w for _, w in clips)}} if cut else {}),
         "hb": hb_index,
         "mpls": pl["name"],
         "num": pl["num"],
@@ -754,14 +760,10 @@ def read_bd_folder(root: str) -> dict:
     for e in _sorted_dir(ci_dir) if ci_dir else []:
         if e.name.lower().endswith(".clpi") and e.is_file(follow_symlinks=False):
             clpi_files[e.name[:5]] = _read_small(e.path)
-    sizes = {}
-    for e in _sorted_dir(st_dir) if st_dir else []:
-        if e.name.lower().endswith((".m2ts", ".ssif")) and e.is_file(follow_symlinks=False):
-            try:
-                if e.name.lower().endswith(".m2ts"):
-                    sizes[e.name[:5]] = e.stat(follow_symlinks=False).st_size
-            except OSError:
-                pass
+    try:
+        sizes = {n[:5]: s for n, s in source_check.disc_sizes(st_dir, (".M2TS",)).items()} if st_dir else {}
+    except OSError:
+        sizes = {}
     meta = {}
     meta_dir = fci(bdmv, "META")
     dl = fci(meta_dir, "DL") if meta_dir else ""

@@ -8,12 +8,16 @@ Pruh     procesor nebo jedna grafika workeru: {"cap": sloty, "beta": souběh, "r
          old = {id} úloh, které by tam směly bez chytré fronty (nepovinné; jinak ty, které se vejdou do slotů)
          est_old = est bez stropu pro 4K (nepovinné, jen když strop něco vyřadil – po staru strop neplatí)
          run = [(před, převod, po, sloty, příznak)]; příznak -1 = vedle této úlohy se nic nového nespustí.
-Úloha    {"id", "order" pořadí ve frontě, "arr" kdy vznikla, "wt" sloty, "prio" 1 jako další / 0 / -1 až nakonec, "set" série}
+Úloha    {"id", "order" pořadí ve frontě, "arr" kdy vznikla, "wt" sloty, "prio" 1 jako další / 0 / -1 až nakonec, "set" série,
+          "due" do kdy má být hotová (nepovinné, 2.20.0-dev.4)}
 Cíl      konec celé fronty (2.19.0-dev.6: hlavní), při podobném konci průměrný film: průměr(váha × konec úlohy) + váha konce × konec
          fronty. Váha úlohy roste s čekáním; váha konce je u dlouhé fronty skoro 4, u pár úloh kolem půlky – jinak by krátké filmy
          čekaly na nejpomalejším stroji jen kvůli minutám na konci.
 Mez      celá fronta nesmí podle plánu skončit později než po staru (2.19.0-dev.4) – průměrný film dřív za to nestojí. Ani průměrný film
          nemá být hotový později než po staru, i kdyby fronta skončila dřív (FLOW_COST, 2.19.0-dev.6).
+
+Termín   úloha s „due“ jde na řadu tak brzy, aby byla včas i s rezervou na nepřesný odhad, a jinak jako ostatní – dřív, než je potřeba, ostatní
+         nepředbíhá. Termín má přednost před mezí. Když se stihnout nedá, bude hotová co nejdřív.
 
 Postup   1. hotové plány: minulý plán s novými úlohami, krátké první, dlouhé první, dlouhé rozdělit a na stroji krátké první;
             k tomu rozdělení po staru, tak jak je a s krátkými první – mez jde díky němu dodržet vždycky
@@ -42,8 +46,17 @@ SMALL_QUEUE = 12           # do kolika úloh se zkoušejí všechna jiná místa
 MOVE_COST = 1.5            # přesun úlohy na jiný stroj musí přinést aspoň tolikhle průměrných podílů na cíli
 IMPROVE_STEPS, IMPROVE_TRIES = 40, 6   # delší fronta: nejvýš tolik přesunů a výměn, z každého kola se přesně spočítá jen několik nejlepších
 W_NEXT, W_LAST = 50.0, 0.02    # váha „Jako další“ a „Až nakonec“
+DUE_SPARE, DUE_SPARE_MAX = 0.10, 1.5   # rezerva termínu: desetina doby, která do něj zbývá, nejvýš 1,5 h
+DUE_STEP, DUE_COST = 3.0, 5e4  # promeškaný termín = 3 h a k tomu každá hodina zpoždění; v plánu váží víc než mez
+DUE_TOL = 0.25                 # o kolik hodin smí být součet zpoždění jiný, aby plány byly v termínech stejné
+DUE_MOVES = 40                 # kolika promeškaným úlohám nejvýš hledat jiný stroj
 NEVER = 1e6
 EPS = 1e-12
+
+
+def due_spare(left: float) -> float:
+    """Rezerva termínu, do kterého zbývá left hodin."""
+    return min(DUE_SPARE_MAX, DUE_SPARE * max(0.0, left))
 
 
 def _speeds(beta: float) -> list:
@@ -62,6 +75,8 @@ class Planner:
         self.prev, self.prev_start = None, {}          # minulý plán a kdy v něm úlohy měly začít (hrubě – podle toho se drží stroj)
         self.begin, self.end = {}, {}                  # přesné začátky a konce posledního plánu
         self.ids, self.limit, self.flow, self.last = [], math.inf, math.inf, 0.0      # last = kdy doběhne všechno i s úlohami, které už běží
+        self.due, self.due_w, self.goal = None, 0.0, {}        # termíny s rezervou, váha zpoždění, {úloha: skutečný termín}
+        self.solo, self.alone = frozenset(), set()             # úlohy, vedle kterých se kvůli termínu nic nového nespustí (pořadí v ids; id)
 
     def copy(self):
         """Pro otázku „co kdyby“: plán z kopie původní plánovač nezmění."""
@@ -74,7 +89,7 @@ class Planner:
         """(součet váha × konec, konec pruhu, {úloha: konec}) při pořadí seq. Úloha začne, až když se vejde do volných slotů; převody,
         které běží naráz, se navzájem zpomalí, kopírování a ukládání procesor nezatěžuje. Do begin zapíše začátky."""
         t, cap, speed, before, enc, after = self.t0, L["cap"], L["speed"], L["before"], L["enc"], L["after"]
-        wt, wg, pr = self.wt, self.wg, self.pr
+        wt, wg, pr, due, solo = self.wt, self.wg, self.pr, self.due, self.solo
         act = [list(x) for x in L["run"]]
         used = sum(x[3] for x in act)
         alone = any(x[4] == -1 for x in act)
@@ -89,7 +104,7 @@ class Planner:
                 used += w
                 if begin is not None:
                     begin[j] = t
-                if pr[j] > 0:
+                if pr[j] > 0 or j in solo:
                     alone = True
                 i += 1
             running = 0
@@ -116,6 +131,8 @@ class Planner:
                     j = a[4]
                     if j is not None and j >= 0:
                         total += wg[j] * t
+                        if due and t > due[j]:
+                            total += self.due_w * (DUE_STEP + t - due[j])
                         if want:
                             ends[j] = t
                 else:
@@ -124,7 +141,7 @@ class Planner:
             if k != len(act):
                 del act[k:]
                 if alone:
-                    alone = any(x[4] == -1 or (x[4] is not None and x[4] >= 0 and pr[x[4]] > 0) for x in act)
+                    alone = any(x[4] == -1 or (x[4] is not None and x[4] >= 0 and (pr[x[4]] > 0 or x[4] in solo)) for x in act)
         return total, t, ends
 
     def _free(self, L):
@@ -208,6 +225,97 @@ class Planner:
             seq[min(self.fit[i], key=lambda l: self._run(self.L[l], seq[l] + [i])[1])].append(i)
         return seq
 
+    # ------------------------------------------------------------------ termíny (Hotovo do)
+    def _late(self, seq) -> float:
+        """O kolik plán promešká termíny (DUE_STEP za úlohu a hodiny zpoždění); 0 = všechny stihne."""
+        out = 0.0
+        for l, q in seq.items() if self.due else ():
+            if any(self.due[i] < math.inf for i in q):
+                ends = self._run(self.L[l], q, True)[2]
+                out += sum(DUE_STEP + ends[i] - self.due[i] for i in q if ends[i] > self.due[i])
+        return out
+
+    def _due_lane(self, l, q):
+        """Pořadí na pruhu: úlohy s termínem jdou před ostatní teprve, když by to jinak nestihly (hrubý průběh podle volných slotů)."""
+        head, rest = [i for i in q if self.pr[i] > 0], [i for i in q if self.pr[i] <= 0]
+        todo = sorted((i for i in rest if self.due[i] < math.inf), key=lambda i: (self.due[i], self.order[i]))
+        if not todo:
+            return q
+        L, fr = self.L[l], sorted(self._free(self.L[l]))
+        if any(x[4] == -1 for x in L["run"]):
+            fr = [fr[-1]] * len(fr)
+        cost = {}                                              # úloha → (sloty, jak dlouho tu bude, když pojede plný počet převodů naráz)
+        for i in q:
+            w = L["cap"] if i in self.solo else min(self.wt[i], L["cap"])
+            cost[i] = (w, L["before"][i] + L["enc"][i] / L["speed"][min(L["cap"] // w, len(L["speed"]) - 1)] + L["after"][i])
+
+        def put(fr, i):
+            w, d = cost[i]
+            e = fr[w - 1] + d
+            return sorted(fr[w:] + [e] * w), e
+
+        def late(fr):
+            x = 0.0
+            for i in todo:
+                fr, e = put(fr, i)
+                if e > self.due[i]:
+                    x += DUE_STEP + e - self.due[i]
+            return x
+        for i in head:
+            fr = put(fr, i)[0]
+        now = late(fr)
+        while todo:
+            i = rest[0]
+            after = put(fr, i)[0]
+            then = late(after) if i not in todo else 0.0
+            if i in todo or then > now + 1e-6:                 # kdyby šla napřed tahle, termín by se nestihl
+                i = todo.pop(0)
+                fr = put(fr, i)[0]
+                now = late(fr)
+            else:
+                fr, now = after, then
+            rest.remove(i)
+            head.append(i)
+        return head + rest
+
+    def _with_due(self, seq):
+        """Plán, který stihne co nejvíc termínů: nejdřív jiné pořadí na stroji, potom jiný stroj, nakonec stroj jen pro sebe (solo)."""
+        self.solo = set()
+        seq = {l: self._due_lane(l, q) for l, q in seq.items()}
+        val = {l: self._run(self.L[l], q)[:2] for l, q in seq.items()}
+        cur, late = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values())), []
+        for l, q in seq.items():
+            if any(self.due[i] < math.inf for i in q):
+                ends = self._run(self.L[l], q, True)[2]
+                late += [(self.due[i], self.order[i], i) for i in q if ends[i] > self.due[i]]
+        for _d, _o, i in sorted(late)[:DUE_MOVES]:
+            a = next(l for l, q in seq.items() if i in q)
+            if self._run(self.L[a], seq[a], True)[2][i] <= self.due[i]:      # mezitím to vyřešil přesun jiné úlohy
+                continue
+            qa, best = self._due_lane(a, [x for x in seq[a] if x != i]), None
+            va = self._run(self.L[a], qa)[:2]
+            for alone in (False, True):
+                if alone:
+                    self.solo.add(i)
+                for l in self.fit[i]:
+                    if l == a and not alone:
+                        continue
+                    qb = self._due_lane(l, (seq[l] if l != a else qa) + [i])
+                    vb = self._run(self.L[l], qb)[:2]
+                    rest = [v for m, v in val.items() if m not in (a, l)] + ([va] if l != a else [])
+                    c = self._cost(sum(v[0] for v in rest) + vb[0], max([v[1] for v in rest] + [vb[1]]))
+                    if c < cur - 1e-6 and (best is None or c < best[0]):
+                        best = (c, l, qb, vb, alone)
+                if best and self._run(self.L[best[1]], best[2], True)[2][i] <= self.due[i]:
+                    break
+            if not best or not best[4]:
+                self.solo.discard(i)
+            if best:
+                cur, l = best[0], best[1]
+                seq[a], val[a] = qa, va
+                seq[l], val[l] = best[2], best[3]
+        return seq
+
     # ------------------------------------------------------------------ úpravy vítězného plánu
     def _improve_small(self, seq, val, cur, held, was, extra):
         """Krátká fronta: vždycky ten jeden přesun, který pomůže nejvíc (nejvýš 12×)."""
@@ -289,7 +397,10 @@ class Planner:
     def _queue_order(self, seq, group, order):
         """Podobné úlohy v pořadí fronty (_swap), jen když se tím neoddálí konec fronty; jinak po skupinách a co zbude, aspoň v rámci
         jednoho stroje (podobná je i úloha o 30 % delší – prohodit ji na pomalejší stroj může stát hodiny, 2.19.0-dev.4)."""
-        last = lambda q: max(self._run(self.L[l], x)[1] for l, x in q.items())  # noqa: E731
+        late = self._late(seq)
+
+        def last(q):
+            return max(self._run(self.L[l], x)[1] for l, x in q.items()) if not self.due or self._late(q) <= late + 1e-6 else math.inf
         whole, end = self._swap(seq, group, order), last(seq)
         top = max(end, min(end, self.limit) + LATE_H)
         if last(whole) <= top:
@@ -340,7 +451,7 @@ class Planner:
         jobs = [j for j in jobs if any(j["id"] in L["est"] for L in lanes.values())]
         N = len(jobs)
         if not N:
-            self.prev, self.ids, self.begin, self.end = {}, [], {}, {}
+            self.prev, self.ids, self.begin, self.end, self.goal, self.solo, self.alone = {}, [], {}, {}, {}, frozenset(), set()
             self.last = max([t0] + [lane_end(t0, L) for L in lanes.values()])
             return {}, {}, {}
         ids = self.ids = [j["id"] for j in jobs]
@@ -353,6 +464,10 @@ class Planner:
         plain = [w for w, p in zip(wg, self.pr) if p == 0] or [1.0]
         k = len(plain) / sum(plain)
         self.wg = [W_NEXT if p > 0 else (W_LAST if p < 0 else w * k) for w, p in zip(wg, self.pr)]
+        # termíny s rezervou; u úloh s předností ze Zařazení ve frontě neplatí
+        due = [math.inf if j.get("due") is None or p else max(t0, j["due"] - due_spare(j["due"] - t0)) for j, p in zip(jobs, self.pr)]
+        self.due, self.due_w = due if min(due) < math.inf else None, DUE_COST * N
+        self.goal, self.solo = {j["id"]: j["due"] for j, d in zip(jobs, due) if d < math.inf}, frozenset()
         self.L = {}
         for name, x in lanes.items():
             before, enc, after = [0.0] * N, [NEVER] * N, [0.0] * N
@@ -364,7 +479,7 @@ class Planner:
         dur = [min(self.L[l]["before"][i] + self.L[l]["enc"][i] + self.L[l]["after"][i] for l in self.fit[i]) for i in range(N)]
         self.dur = dur
         size = lambda x: round(math.log(max(1e-6, x)) / SIMILAR)       # stejné číslo = podobně dlouhé  # noqa: E731
-        group = [(j.get("set") or size(dur[i]), self.wt[i], self.pr[i], tuple(self.fit[i])) for i, j in enumerate(jobs)]
+        group = [(j.get("set") or size(dur[i]), self.wt[i], self.pr[i], tuple(self.fit[i]), due[i]) for i, j in enumerate(jobs)]
         self.limit = old.end if old else math.inf
         self.flow = sum(self.wg[ix[v]] * x[2] for v, x in old.items() if v in ix) / N if old and all(v in old for v in ix) else math.inf
 
@@ -392,19 +507,32 @@ class Planner:
         base, best = t0 * (sum(self.wg) / N + self.mu), None            # cena, kdyby bylo všechno hotové hned (přednost má jinou váhu než 1)
         gain = PREVIEW_GAIN if not follow else (KEEP_GAIN if set(self.prev or ()) == set(self.L) else NEW_LANE_GAIN)
         for c, seq in enumerate(plans):
+            late, self.solo = 0.0, frozenset()
+            if self.due:
+                if best and best[4] <= 0:                      # nejlepší plán termíny stihne: jiný se kvůli nim upravuje, jen když je i bez nich lepší
+                    val = [self._run(self.L[l], q)[:2] for l, q in seq.items()]
+                    if self._cost(sum(v[0] for v in val) - self.due_w * self._late(seq), max(v[1] for v in val)) >= best[0]:
+                        continue
+                seq = self._with_due(seq)
+                late = self._late(seq)
             val = {l: self._run(self.L[l], seq[l])[:2] for l in self.L}
-            cost = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values()))
-            if best is None or cost < best[0] - (gain * (best[0] - base) if (was and best[3] == 0) else 1e-9):
-                best = (cost, seq, val, c)
-        cost, seq, val, _ = best
+            cost = self._cost(sum(v[0] for v in val.values()) - self.due_w * late, max(v[1] for v in val.values()))      # zpoždění termínů zvlášť
+            if best is None or late < best[4] - DUE_TOL or late <= best[4] + DUE_TOL and cost < best[0] - (gain * (best[0] - base) if (was and best[3] == 0) else 1e-9):
+                best = (cost, seq, val, c, late, self.solo)
+        cost, seq, val, _, late, self.solo = best
         seq = {l: list(q) for l, q in seq.items()}
         extra = MOVE_COST * max(1e-9, cost - base) / N if was else 0.0
+        if late:
+            cost = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values()))
         if N <= SMALL_QUEUE:
             self._improve_small(seq, val, cost, held, was, extra)
         else:
             self._improve_end(seq, val, cost, held, was, extra, lambda i: (-self.pr[i], size(dur[i]), order[i]))
+        if self.due and self._late(seq) > 0:
+            seq = self._with_due(seq)
         seq = {l: sorted(q, key=lambda i: -self.pr[i]) for l, q in self._queue_order(seq, group, order).items()}      # přednost první, „Až nakonec“ poslední
         st = self._starts(seq)
+        self.alone = {ids[i] for i in self.solo}
         self.prev = {l: [ids[i] for i in q] for l, q in seq.items()}
         self.prev_start = {ids[i]: s for i, s in st.items()}
         self.begin, self.end, self.last = {}, {}, t0
@@ -419,7 +547,7 @@ class Planner:
     # ------------------------------------------------------------------ proč zrovna tam a tehdy
     def reasons(self) -> dict:
         """K poslednímu plánu: {id: (důvod, pruh, čas)}. Důvody: next / last = přednost z fronty; only = smí jen tam; wait = počká na lepší
-        stroj, na volném pruhu by byla hotová až v čas; slow = dlouhá úloha na pomalejším stroji, rychlejší mezitím stihnou víc
+        stroj, na volném pruhu by byla hotová až v čas; due / late = má termín a stihne ho / nestihne (čas = termín); slow = dlouhá úloha na pomalejším stroji, rychlejší mezitím stihnou víc
         krátkých; short = kratší, jde před delší; long = delší, pustí před sebe kratší. Úloha bez zvláštního důvodu v něm není."""
         if not self.ids:
             return {}
@@ -437,6 +565,9 @@ class Planner:
             l, s, e = where[v], self.begin[v], self.end[v]
             if self.pr[i]:
                 out[v] = ("next" if self.pr[i] > 0 else "last", l, 0.0)
+                continue
+            if v in self.goal:
+                out[v] = ("due" if e <= self.goal[v] else "late", l, self.goal[v])
                 continue
             if len(self.fit[i]) == 1:
                 if len(self.L) > 1:
@@ -519,7 +650,7 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played
     def start(name, v):
         x, w = L[name], by[v]["wt"]
         a, c, b = x["true"][v]
-        x["act"].append([a, c, b, min(w, x["cap"]), v, -1 if by[v].get("prio", 0) > 0 and planner else None])
+        x["act"].append([a, c, b, min(w, x["cap"]), v, -1 if planner and (by[v].get("prio", 0) > 0 or v in planner.alone) else None])
         waiting.discard(v)
         out[v] = [name, t, None]
 

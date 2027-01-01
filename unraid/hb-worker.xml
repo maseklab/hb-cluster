@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>hb-worker</Name>
+  <Repository>ghcr.io/maseklab/hb-worker:latest</Repository>
+  <Registry>https://github.com/maseklab/hb-cluster/pkgs/container/hb-worker</Registry>
+  <Network>host</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <Support>https://github.com/maseklab/hb-cluster/issues</Support>
+  <Project>https://github.com/maseklab/hb-cluster</Project>
+  <Overview>HB Worker encodes films for HB Cluster. It gets its jobs, settings and the encoding tools (HandBrake, FFmpeg and others) from HB Manager, so install the Manager first. Every computer runs its own worker; this one uses the processor of this server and, when you add it, an Intel or NVIDIA graphics card.</Overview>
+  <Category>MediaApp:Video Tools:Utilities</Category>
+  <TemplateURL>https://raw.githubusercontent.com/maseklab/hb-cluster/main/unraid/hb-worker.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/maseklab/hb-cluster/main/docs/brand/icons/hb-cluster.png</Icon>
+  <ReadMe>https://github.com/maseklab/hb-cluster/blob/main/docs/nas.md</ReadMe>
+  <Requires>HB Manager, on this server or on another computer.</Requires>
+  <Config Name="Manager address" Target="MANAGER_URL" Default="http://localhost:8383" Mode="" Description="Address of HB Manager. Keep localhost when the Manager runs on this server, otherwise enter its IP address with the same port." Type="Variable" Display="always" Required="true" Mask="false">http://localhost:8383</Config>
+  <Config Name="Worker name" Target="WORKER_NAME" Default="Unraid" Mode="" Description="Name shown in the Manager." Type="Variable" Display="always" Required="true" Mask="false">Unraid</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/hb-worker" Mode="rw" Description="Tools, log and settings of this worker. Never use the same folder as the Manager or another worker." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/hb-worker</Config>
+  <Config Name="Temp" Target="/temp" Default="" Mode="rw" Description="Fast disk for films being encoded, best an NVMe or SSD cache with 100 GB free. Empty: the Data folder is used." Type="Path" Display="always" Required="false" Mask="false"/>
+  <Config Name="Inputs" Target="/inputs" Default="" Mode="ro" Description="The same folder with films as in the Manager, connected read-only." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Outputs" Target="/outputs" Default="" Mode="rw" Description="The same folder for finished films as in the Manager." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User who will own the finished films (99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group who will own the finished films (100 = users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="000" Mode="" Description="Permissions of finished films. 000 lets everybody on the network rename and delete them, 022 only the owner." Type="Variable" Display="advanced" Required="false" Mask="false">000</Config>
+  <Config Name="Intel graphics" Target="" Default="" Mode="" Description="For encoding on an Intel graphics card enter /dev/dri. Empty: the worker encodes on the processor." Type="Device" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Docker socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="rw" Description="Lets the Manager update this worker without interrupting encodes. Remove it if you want to update only from the Docker tab." Type="Path" Display="advanced" Required="false" Mask="false">/var/run/docker.sock</Config>
+</Container>

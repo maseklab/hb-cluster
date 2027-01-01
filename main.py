@@ -44,9 +44,12 @@ import prep_rules           # Nové úlohy: pravidla stop a šablony názvů vý
 import addons as ad         # doplňky HB Clusteru (úloha → preset → Nastavení) a odchylky od Nastavení (2.16.0-dev.14)
 import service_tasks as svc  # servisní úlohy – sken Nových úloh na workerech (2.16.0-dev.6)
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
+import prep_grain            # Příprava: preset podle změřeného zrna (2.20.0-dev.1)
+import prep_roles            # Příprava: komentář a zvukový popis podle zvuku (2.20.0-dev.3)
 import smart_queue as sq     # chytrá fronta: plán, rozdělování podle plánu, Zařazení ve frontě (2.19.0-dev.3)
 import wake                  # tlačítko Probudit u workeru, Wake-on-LAN (2.19.0-dev.4)
 import worker_tune as tune   # krátký test rychlosti a doporučené nastavení workeru (2.19.0-dev.6)
+import handover              # hotové filmy z plného workeru převezme jiný (2.20.0-dev.8)
 
 mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
 
@@ -786,7 +789,7 @@ async def disable_api_keepalive(request: Request, call_next):
             resp.headers["X-HB-Manager-Update"] = upd_to
     # Webové rozhraní (/api/v2/*, /api/auth/*, /api/stats) smí používat HTTP keep-alive (méně TCP/TLS handshaků).
     # Krátké worker endpointy mimo relay drží Connection: close kvůli rychlému uvolnění socketů po restartu.
-    if path.startswith(("/api/jobs/", "/api/workers/", "/api/update/")) and not path.endswith(("/relay_download", "/relay_upload", "/relay_source_info")):
+    if path.startswith(("/api/jobs/", "/api/workers/", "/api/update/")) and not path.endswith(("/relay_download", "/relay_upload", "/relay_source_info", "/hand")):
         resp.headers["Connection"] = "close"
     return resp
 
@@ -925,6 +928,7 @@ class V2PlaceRequest(BaseModel):
     when: Optional[int] = None
     pin_mode: Optional[str] = None
     pin_workers: Optional[List[str]] = None
+    due: Optional[int] = None
 
 
 class V2WorkerPolicyRequest(BaseModel):
@@ -1003,7 +1007,13 @@ def startup_event():
     if VERSION != mc.MANAGER_VERSION:
         mc.logger.warning(f"VERSION in main.py ({VERSION}) != MANAGER_VERSION in manager_core.py ({mc.MANAGER_VERSION})")
     mc.ensure_shared_dir(mc.WATCH_DIR)
-    for target_fn in (mc.poll_directory, mc.ffprobe_worker_loop, mc.background_watcher_loop, mc.udp_discovery_responder_loop):
+    s_uid, s_gid, s_mask, s_bad = mc.share_env()                 # čí budou soubory, které Manager zakládá v Outputs (2.20.0-dev.14)
+    if s_bad:
+        mc.append_manager_log(mc.T("share_bad", ", ".join(s_bad)))
+    if s_uid >= 0 or s_gid >= 0 or s_mask is not None:
+        mc.append_manager_log(mc.T("share_owner", s_uid if s_uid >= 0 else 0, s_gid if s_gid >= 0 else 0, f"{s_mask:03o}" if s_mask is not None else "–"))
+    handover.eligible_fn = _eligible_waiting_count
+    for target_fn in (mc.poll_directory, mc.ffprobe_worker_loop, mc.source_watch_loop, handover.loop, mc.background_watcher_loop, mc.udp_discovery_responder_loop):
         threading.Thread(target=target_fn, daemon=True).start()
     threading.Thread(target=maintenance_loop, name="hb-maintenance", daemon=True).start()
     threading.Thread(target=_sec_reset_watch_loop, name="hb-sec-reset", daemon=True).start()
@@ -1029,6 +1039,8 @@ def startup_event():
         prep_frames.start()                       # náhledy: složka mezipaměti, úklid nad limitem (2.16.0-dev.7)
     except Exception as e:
         mc.logger.warning(f"prep frames start failed: {e}")
+    prep_grain.start()                            # měření zrna rozpracovaných úloh (2.20.0-dev.1)
+    prep_roles.start()                            # porovnání zvuku stop (2.20.0-dev.3)
     try:
         prep.backfill_done()                      # převedené zdroje z dokončených úloh (stav „Převedeno“, 2.16.0-dev.4)
         je.drop_drafts_of_done()                  # a zdroje, o kterých se to ví až teď (2.19.0-dev.4)
@@ -1112,6 +1124,8 @@ def shutdown_event():
     try:
         mc.tool_procs.shut_down(2.0)              # verze a presety HandBrake zjišťované na pozadí (2.18.0-dev.4)
         prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
+        prep_grain.stop()                         # měření zrna: po startu začne znovu
+        prep_roles.stop()
         prep_frames.stop()                        # připravované náhledy (servisní úlohy, Manager) se ukončí
         prep.FOLDERS.stop()                       # uložit spočítané velikosti složek (výběr zdrojů)
         je.stop()
@@ -1592,7 +1606,7 @@ def _eligible_waiting_count(db, pol, worker_name: str) -> int:
         planned = sq.waiting_for(worker_name)
         if planned is not None:
             return planned
-        ed_locked = je.locked_ids()
+        ed_locked = je.locked_ids() | mc.source_held()
         rule = mc.worker_job_rule(worker_name, pol)
         n = 0
         for j in (
@@ -1711,6 +1725,7 @@ def worker_ping(data: PingData, request: Request):
         "qsv_low_power": bool(mc.AppState.qsv_low_power),   # test grafiky zkouší Quick Sync stejně jako úlohy (2.15)
         "target_version": mc.WORKER_VERSION,
         "cleanup_held_job_ids": cleanup_held_ids,
+        "handed_to": handover.handed(cleanup_held_ids),
         "win_default_inputs_dir": "" if is_lin_w else mc.AppState.win_default_inputs_dir,
         "win_default_outputs_dir": "" if is_lin_w else mc.AppState.win_default_outputs_dir,
         "smb_username": "" if is_lin_w else mc.AppState.smb_username,
@@ -2231,6 +2246,8 @@ def api_v2_prep_add(data: PrepAddData):
 def api_v2_prep_sources(since: int = 0):
     svc.note_web()                               # otevřená Příprava: workery se ptají na skeny častěji (2.16.0-dev.19)
     res = prep.list_sources(since)
+    res["grain"] = prep_grain.live()             # kde se právě měří zrno (2.20.0-dev.1)
+    res["roles"] = prep_roles.live()             # a porovnává zvuk stop (2.20.0-dev.3)
     res["task"] = je.task_view()                 # hromadná akce na pozadí – i pro jiný prohlížeč a obnovenou stránku
     try:
         res["drafts"] = je.drafts_by_source()
@@ -2327,7 +2344,10 @@ def api_v2_prep_titles_series(sid: int, data: PrepSeriesData):
 
 @fastapi_app.post("/api/v2/prep/rescan")
 def api_v2_prep_rescan(data: PrepIdsData):
-    return prep.rescan((data.ids or [])[:PREP_MAX_IDS], all_flag=bool(data.all))
+    ids = (data.ids or [])[:PREP_MAX_IDS]
+    prep_grain.retry_failed(ids, all_flag=bool(data.all))          # nepovedené měření zrna a zvuku zkusit znovu
+    prep_roles.retry_failed(ids, all_flag=bool(data.all))
+    return prep.rescan(ids, all_flag=bool(data.all))
 
 
 @fastapi_app.post("/api/v2/prep/remove")
@@ -2394,6 +2414,9 @@ class PrepFramesViewData(BaseModel):
     i: int = 0
     view: str = "source"
     geo: Optional[dict] = None
+    task: Optional[dict] = None               # view = enc: úloha, jak je teď v editoru (i neuložená)
+    retry: bool = False
+    lane: str = ""                            # porovnání RF běží vedle náhledu, navzájem se nezastavují (2.20.0-dev.13)
 
 
 def _frames_spec(data) -> tuple:
@@ -2416,9 +2439,29 @@ def api_v2_prep_frames(data: PrepFramesData):
 
 @fastapi_app.post("/api/v2/prep/frames/view")
 def api_v2_prep_frames_view(data: PrepFramesViewData):
-    """Snímek editoru ve skutečném rozlišení: zdroj (source) nebo výsledek převodu podle úlohy (result)."""
+    """Snímek editoru ve skutečném rozlišení: zdroj (source), výsledek podle úlohy složený ze snímku zdroje (result), nebo opravdu převedený
+    workerem (enc, 2.20.0-dev.10)."""
     spec, _ = _frames_spec(PrepFramesData(draft=data.draft, job=data.job))
+    if data.view == "enc":
+        item = je.try_item(data.draft, data.job, data.task) if not spec.get("error") else {}
+        return prep_frames.encoded(spec, int(data.i), item, (f"d{data.draft}" if data.draft is not None else f"j{data.job}") + data.lane[:4], bool(data.retry))
     return prep_frames.view(spec, int(data.i), str(data.view or "")[:10], data.geo if isinstance(data.geo, dict) else {})
+
+
+class PrepSampleData(PrepFramesData):
+    i: int = 0
+    audio: int = 0                            # číslo stopy v HandBrake, 0 = bez zvuku
+    sub: int = 0                              # titulky přímo do obrazu, 0 = bez
+    forced: bool = False
+    geo: Optional[dict] = None
+
+
+@fastapi_app.post("/api/v2/prep/sample")
+def api_v2_prep_sample(data: PrepSampleData):
+    """Ukázka se zvukem (2.20.0-dev.12): 25 s filmu od místa náhledu i pro přehrání v prohlížeči, s vybranou stopou a titulky v obraze."""
+    spec, fset = _frames_spec(data)
+    who = f"c{data.sid}" if fset == "list" else f"c{data.draft or 0}-{data.job or 0}"
+    return prep_frames.sample(spec, fset, int(data.i), {"audio": data.audio, "sub": data.sub, "forced": data.forced, "geo": data.geo}, who, bool(data.retry))
 
 
 @fastapi_app.get("/api/v2/prep/frames/usage")
@@ -2437,7 +2480,7 @@ def api_v2_prep_frames_file(key: str, name: str):
     p = prep_frames.file_path(key, name)
     if not p:
         return JSONResponse({"ok": False, "detail": "not_found"}, status_code=404)
-    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=604800, immutable"})
+    return FileResponse(p, media_type="video/mp4" if p.endswith(".mp4") else "image/jpeg", headers={"Cache-Control": "private, max-age=604800, immutable"})
 
 
 # ------------------------------------------------------------------------------
@@ -2892,6 +2935,41 @@ def _relay_subtitles(job, src_file: str) -> dict:
     return out
 
 
+_relay_part_told = OrderedDict()      # úloha → True: v logu už je, že se z disku posílá jen vybraný titul
+
+
+def _relay_disc_part(job, root: str):
+    """Worker bez sdílených složek si ze složky disku stáhne jen titul úlohy (2.20.0-dev.11): u Blu-ray klipy jeho playlistu, u DVD soubory VOB
+    jeho sady titulů. Popisy disku (playlisty, IFO) jdou vždycky všechny, podle nich HandBrake tituly čísluje. Vrací funkci
+    (cesta v disku) → nepotřebuje ho, nebo None = poslat celý disk (nejistý nebo neobvyklý disk, jiný úhel kamery)."""
+    import source_check as sck
+    try:
+        pl, jn = mc.unwrap_job_payload_nodes(job.hb_json_payload)
+        if int(jn.get("Angle") or 1) > 1:
+            return None
+        vts = sck.find(root, "VIDEO_TS")
+        if vts:
+            n = int(mc.extract_title_and_range_from_job_node(jn, pl)[0])
+            with open(sck.find(vts, "VIDEO_TS.IFO"), "rb") as f:
+                ifo = f.read(4 << 20)
+            at = int.from_bytes(ifo[196:200], "big") * 2048          # tabulka titulů disku (TT_SRPT), 12 bajtů na titul
+            if ifo[:12] != b"DVDVIDEO-VMG" or not 1 <= n <= int.from_bytes(ifo[at:at + 2], "big"):
+                return None
+            keep = f"VTS_{ifo[at + 8 + 12 * (n - 1) + 6]:02d}_"
+            if not any(e.name.upper().startswith(keep) and e.name.upper().endswith(".VOB") for e in os.scandir(vts)):
+                return None
+            return lambda rel: rel.upper().rsplit("/", 1)[-1].endswith(".VOB") and not rel.upper().rsplit("/", 1)[-1].startswith((keep, "VIDEO_TS."))
+        bd = sck.find(root, "BDMV") or root
+        with open(sck.find(sck.find(bd, "PLAYLIST"), prep._premux_title_key(None, job.hb_json_payload) + ".MPLS"), "rb") as f:
+            clips = {c.decode() for c in re.findall(rb"(\d{5})M2TS", f.read(1 << 20))}     # i klipy vedlejších cest a úhlů
+        have = {e.name.upper()[:5] for e in os.scandir(sck.find(bd, "STREAM")) if e.name.upper().endswith(".M2TS")}
+        if not clips or not clips <= have:
+            return None
+        return lambda rel: bool(re.search(r"(?:^|/)STREAM/(?:SSIF/|(?!(?:" + "|".join(sorted(clips)) + r")\.)[^/]*\.M2TS$)", rel.upper()))
+    except (OSError, KeyError, TypeError, ValueError, IndexError):
+        return None
+
+
 @fastapi_app.get("/api/jobs/{job_id}/relay_source_info")
 def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
     _guard_worker_name(request, worker_name)
@@ -2914,15 +2992,24 @@ def relay_get_source_info(job_id: int, request: Request, worker_name: str = ""):
             return {"ok": True, "is_dir": False, "base_name": bn, "total_bytes": sz, "files": [{"rel_path": bn, "size": sz}],
                     "subtitles": [{"rel_path": r, "size": os.path.getsize(p)} for r, p in _relay_subtitles(job, full_p).items()]}
 
-        files_out, tot_b = [], 0
+        files_out, tot_b, skipped = [], 0, 0
+        useless = _relay_disc_part(job, full_p)
         for root_d, _, fns in os.walk(full_p):
             for f in fns:
                 fp = os.path.join(root_d, f)
                 if not os.path.islink(fp) and os.path.isfile(fp):
                     fsz = os.path.getsize(fp)
                     rel_f = os.path.relpath(fp, full_p).replace("\\", "/")
+                    if useless is not None and useless(rel_f):
+                        skipped += fsz
+                        continue
                     files_out.append({"rel_path": rel_f, "size": fsz})
                     tot_b += fsz
+        if skipped > 100 * 1024 ** 2 and job_id not in _relay_part_told:
+            _relay_part_told[job_id] = True
+            while len(_relay_part_told) > 500:
+                _relay_part_told.popitem(last=False)
+            mc.append_manager_log(mc.T("relay_log_part", job_id, job.original_filename or "?", job.worker_name or "?", f"{tot_b / 1024 ** 3:.1f}", f"{(tot_b + skipped) / 1024 ** 3:.1f}"))
         return {
             "ok": True,
             "is_dir": True,
@@ -3202,10 +3289,7 @@ def _relay_finalize(job_id: int, worker_name: str, want_p: str, tmp_p: str, size
         mc._lru_set(_relay_final_paths, job_id, (want_p, final_p, upload_id, size), _RELAY_FINAL_PATHS_MAX)
         _relay_finals_save_locked()
         os.replace(tmp_p, final_p)
-    try:
-        os.chmod(final_p, 0o666)
-    except Exception:
-        pass
+    mc.share_output(final_p, 0o666)
     return final_p
 
 
@@ -3341,6 +3425,78 @@ async def relay_upload_output_file(
     finally:
         if parts:
             _relay_busy.discard(tmp_p)
+
+
+# ------------------------------------------------------------------------------ předání hotového filmu jinému workeru (handover.py, 2.20.0-dev.8)
+@fastapi_app.put("/api/jobs/{job_id}/hand")
+async def hand_put(job_id: int, request: Request, token: str = "", offset: int = 0, worker_name: str = ""):
+    """Část hotového filmu od workeru, kterému dochází místo. Odpověď říká, odkud pokračovat."""
+    _guard_worker_name(request, worker_name)
+    m = handover.find(job_id, token, worker_name, "out")
+    if m is None:
+        return {"stop": True}
+    mc.active_workers[worker_name] = time.time()
+    data = bytearray()
+    try:
+        async for chunk in request.stream():
+            data.extend(chunk)
+            if len(data) > handover.PART_MAX:
+                raise HTTPException(status_code=413, detail="part_too_large")
+    except ClientDisconnect:                          # odesílatel uprostřed části skončil nebo vypadla síť; pošle ji znovu, v logu serveru to chyba není
+        raise HTTPException(status_code=503, detail="interrupted") from None
+    data, t_end = bytes(data), time.monotonic() + handover.WAIT_S
+    while (r := handover.put(m, offset, data)) == "full" and time.monotonic() < t_end:
+        await anyio.sleep(0.05)
+    return {"stop": True} if r == "stop" else {"next": m.next}
+
+
+@fastapi_app.get("/api/jobs/{job_id}/hand")
+async def hand_get(job_id: int, request: Request, token: str = "", offset: int = 0, worker_name: str = ""):
+    """Další část filmu pro příjemce. offset = kolik už má uložené."""
+    _guard_worker_name(request, worker_name)
+    m = handover.find(job_id, token, worker_name, "in")
+    if m is None:
+        return {"stop": True}
+    mc.active_workers[worker_name] = time.time()
+    t_end = time.monotonic() + handover.WAIT_S
+    while (r := handover.take(m, offset)) == "wait" and time.monotonic() < t_end:
+        await anyio.sleep(0.05)
+    if isinstance(r, bytes):
+        return Response(content=r, media_type="application/octet-stream", headers={"X-HB-Len": str(len(r))})
+    return {"stop": True} if r in ("stop", "lost") else dict(m.end, end=True) if r == "end" else {"wait": True}
+
+
+@fastapi_app.post("/api/jobs/{job_id}/hand_end")
+def hand_end(job_id: int, request: Request, data: dict):
+    """Odesílatel poslal celý film: otisk SHA-256 a údaje, se kterými ho příjemce později uloží."""
+    w = str(data.get("worker_name") or "")
+    _guard_worker_name(request, w)
+    m, meta = handover.find(job_id, str(data.get("token") or ""), w, "out"), data.get("meta")
+    ok = m is not None and isinstance(meta, dict) and handover.finish(m, str(data.get("sha256") or ""), meta)
+    return {"ok": bool(ok)}
+
+
+@fastapi_app.post("/api/jobs/{job_id}/hand_done")
+def hand_done(job_id: int, request: Request, data: dict):
+    """Příjemce má film celý, ověřený a uložený i se záznamem → úloha je jeho, odesílatel svou kopii smaže."""
+    w, ok = str(data.get("worker_name") or ""), False
+    _guard_worker_name(request, w)
+    try:
+        with db_scope(commit=True, immediate=True) as db:
+            ok = handover.done(db, job_id, str(data.get("token") or ""), w, str(data.get("sha256") or ""))
+    except BaseException:
+        handover.settle(job_id, False)
+        raise
+    handover.settle(job_id, ok)
+    return {"ok": ok}
+
+
+@fastapi_app.post("/api/jobs/{job_id}/hand_fail")
+def hand_fail(job_id: int, request: Request, data: dict):
+    w = str(data.get("worker_name") or "")
+    _guard_worker_name(request, w)
+    handover.fail(job_id, str(data.get("token") or ""), w, str(data.get("why") or ""))
+    return {"ok": True}
 
 
 # ==============================================================================
@@ -3607,6 +3763,7 @@ def _get_next_job_locked(
                 "qsv_low_power": bool(mc.AppState.qsv_low_power),
                 "target_version": mc.WORKER_VERSION,
                 "cleanup_held_job_ids": cleanup_held_ids,
+                "handed_to": handover.handed(cleanup_held_ids),
                 "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
             }
 
@@ -3627,7 +3784,7 @@ def _get_next_job_locked(
             )
             if rep_run:
                 wait_all = [j for j in wait_all if j.id not in rep_run]
-            ed_locked = je.locked_ids()                 # úloha otevřená v editoru (Fronta → Upravit, 2.16.0-dev.3)
+            ed_locked = je.locked_ids() | mc.source_held()       # úloha otevřená v editoru (2.16.0-dev.3), zdroj není celý (2.20.0-dev.7)
             if ed_locked:
                 wait_all = [j for j in wait_all if j.id not in ed_locked]
 
@@ -3756,6 +3913,7 @@ def _get_next_job_locked(
                 setattr(chosen, "is_paused", False)
                 chosen.progress = 0.0
                 chosen.worker_name = worker_name
+                chosen.enc_worker = None
                 chosen.worker_version = version
                 if (chosen.attempt_count or 0) == 0 or chosen.error_code in mc.JOB_INFO_CODES:
                     chosen.error_code = None
@@ -3772,7 +3930,7 @@ def _get_next_job_locked(
                 _hw_item = j_pl[0] if (isinstance(j_pl, list) and j_pl and isinstance(j_pl[0], dict)) else j_pl
                 if isinstance(_hw_item, dict):
                     _hw_item["HBClusterHW"] = {"hw_decode": bool(mc.AppState.gpu_hw_decode),
-                                               "qsv_low_power": bool(mc.AppState.qsv_low_power)}
+                                               "qsv_low_power": bool(mc.AppState.qsv_low_power), "x265_asm": mc.worker_asm.get(worker_name, "")}
                     # Délka části filmu (2.14): worker podle ní pozná úlohu jen na část (bez kopírování celého zdroje)
                     # a kontrola výstupu porovná délku s touto částí. 0 = celý film / nejde zjistit. Starší workery klíč ignorují.
                     _rng = float(getattr(chosen, "range_duration_sec", 0) or 0)
@@ -3844,6 +4002,7 @@ def _get_next_job_locked(
                     "ram_format": mc.AppState.ram_format,
                     "binary_generation": mc.AppState.binary_generation,
                     "cleanup_held_job_ids": cleanup_held_ids,
+                    "handed_to": handover.handed(cleanup_held_ids),
                     "pending_windows_settings": mc.get_pending_worker_windows_settings(worker_name),
                     "gpu_retest": gpu_rt,
                     "qsv_low_power": bool(mc.AppState.qsv_low_power),
@@ -3892,7 +4051,8 @@ class SvcProgressData(BaseModel):
 @fastapi_app.get("/api/jobs/svc/next")
 def api_svc_next(request: Request, worker_name: str = "", version: str = "", proto: int = 0, busy: str = "0",
                  direct: str = "0", hb: str = "", night: str = "0", kinds: str = "", help: Optional[str] = None,
-                 help_paused: Optional[str] = None, slots: Optional[int] = None, running: Optional[str] = None):
+                 help_paused: Optional[str] = None, slots: Optional[int] = None, running: Optional[str] = None,
+                 hand: Optional[str] = None, tfree: Optional[float] = None, avx: Optional[str] = None):
     w = _svc_worker(request, worker_name)
     if not w:
         raise HTTPException(status_code=400, detail="worker_name")
@@ -3925,9 +4085,15 @@ def api_svc_next(request: Request, worker_name: str = "", version: str = "", pro
     if mc.worker_left_info(w):
         return {"task": None, "help": help_mode, "help_paused": help_p, "poll_s": svc.POLL_S, "proto": svc.PROTO}
     kind_list = [k for k in str(kinds or "").split(",") if k][:10]
-    tune.note_poll(w, kind_list, tune_state)
-    return svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night), kind_list, help_mode, help_p, enabled,
-                    clear=clear, slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
+    tune.note_poll(w, kind_list, tune_state, avx)
+    out = svc.poll(w, version, proto, _svc_flag(busy), _svc_flag(direct), str(hb or "")[:40], _svc_flag(night), kind_list, help_mode, help_p, enabled,
+                   clear=clear, slots=slots, running=None if running is None else {int(x) for x in running.split(",")[:50] if x.isdigit()})
+    if hand is not None and tfree is not None:                 # předání hotového filmu jinému workeru (2.20.0-dev.8, handover.py)
+        handover.note(w, _svc_flag(hand), tfree)
+        todo = handover.orders(w)
+        if todo:
+            out["hand"] = todo
+    return out
 
 
 @fastapi_app.post("/api/jobs/svc/{tid}/progress")
@@ -4439,6 +4605,9 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                 return {"success": True, "already_completed": True}
             if c_name and job.worker_name and job.worker_name != c_name:
                 _hand_over_job(job, c_name, mc.T("api_takeover_r_finished"))   # dokončený převod vyhrává
+            elif job.enc_worker:
+                mc.append_manager_log(mc.T("hand_log_saved", job_id, job.original_filename, job.worker_name, job.enc_worker))
+                job.worker_name = job.enc_worker                    # hotový film jen držel, převedl ho jiný worker (2.20.0-dev.8)
 
             mc.release_output_upload_slot(job_id)
 
@@ -4728,7 +4897,7 @@ def get_job_status(job_id: int, request: Request, worker_name: str = "", held_ch
             if worker_name and job.worker_name and job.worker_name != worker_name and \
                     (job.status in mc.ACTIVE_JOB_STATUSES or job.status == "COMPLETED"):
                 return {"status": "REVOKED", "worker_name": job.worker_name, "is_paused": False, "ui_lang": mc.AppState.ui_lang,
-                        "reason": _get_revoke_note(job_id, worker_name)}
+                        "reason": _get_revoke_note(job_id, worker_name), "handed": bool(job.enc_worker)}
             return {
                 "status": job.status,
                 "worker_name": job.worker_name,
@@ -5067,6 +5236,7 @@ def api_v2_get_state(request: Request):
                 "min_free_output_gb": mc.AppState.min_free_output_gb,
                 "nas_low_pct": mc.AppState.nas_low_pct,
                 "continue_encoding_on_disk_full": mc.AppState.continue_encoding_on_disk_full,
+                "hand_over": bool(mc.AppState.hand_over),
                 "telemetry_source": mc.AppState.telemetry_source,
                 "worker_cpu_source": mc.AppState.worker_cpu_source,
                 "worker_ram_source": mc.AppState.worker_ram_source,
@@ -5361,6 +5531,15 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                         j.no_premux = want
                         _note("api_jobs_no_premux_user" if want else "api_jobs_premux_on_user", j)
                         aff += 1
+            elif act == "cut_ok":
+                # Převést i tak: zdroj není celý a uživatel to ví (2.20.0-dev.7)
+                for j in db.query(models.Job).options(defer(models.Job.hb_json_payload)).filter(models.Job.id.in_(req.job_ids), models.Job.status.in_(["WAITING", "PAUSED"])).all():
+                    if not j.cut_ok:
+                        j.cut_ok = True
+                        _note("api_jobs_cut_ok_user", j)
+                        aff += 1
+                        if j.id in mc.source_cut:
+                            mc.source_cut[j.id] = dict(mc.source_cut[j.id], ok=True)
             elif act in ("freeze", "unfreeze"):
                 target_pause = (act == "freeze")
                 for jid in req.job_ids:
@@ -5511,9 +5690,9 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
 
 @fastapi_app.post("/api/v2/jobs/place")
 def api_v2_place_jobs(req: V2PlaceRequest):
-    """Zařazení ve frontě (2.19.0-dev.3): kdy (hned teď, jako další, až nakonec, podle plánu) a kde (jen na, kromě, kdekoli)."""
+    """Zařazení ve frontě (2.19.0-dev.3): kdy (hned teď, jako další, až nakonec, podle plánu, hotovo do) a kde (jen na, kromě, kdekoli)."""
     try:
-        n = sq.place(req.job_ids[:5000], req.when, None if req.pin_mode is None else (req.pin_mode, list(req.pin_workers or [])[:200]))
+        n = sq.place(req.job_ids[:5000], req.when, None if req.pin_mode is None else (req.pin_mode, list(req.pin_workers or [])[:200]), req.due)
     except sq.PlaceError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
@@ -5523,10 +5702,10 @@ def api_v2_place_jobs(req: V2PlaceRequest):
 
 
 @fastapi_app.get("/api/v2/jobs/{job_id}/place")
-def api_v2_place_options(job_id: int):
-    """Nabídka Zařazení ve frontě: kdy by byla úloha hotová při každé volbě a které workery ji smějí převést."""
+def api_v2_place_options(job_id: int, due: int = 0):
+    """Nabídka Zařazení ve frontě: kdy by byla úloha hotová při každé volbě a které workery ji smějí převést. due = vybíraný termín."""
     try:
-        return sq.options(job_id)
+        return sq.options(job_id, due)
     except sq.PlaceError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -6088,7 +6267,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     "auto_clean_history", "convert_ass_to_srt", "auto_clean_empty_subs",
                     "auto_extract_forced_subs", "write_mkv_stats", "audio_gap_fill", "write_encoding_tags", "lpcm_passthru", "gpu_hw_decode",
                     "qsv_low_power", "smart_premux", "auto_update_binaries", "auto_update_cluster",
-                    "default_use_local_temp", "default_prioritize_4k", "tune_new_workers", "continue_encoding_on_disk_full",
+                    "default_use_local_temp", "default_prioritize_4k", "tune_new_workers", "continue_encoding_on_disk_full", "hand_over",
                     "prep_interlace_auto"
                 ):
                     if bk in req.settings:
@@ -6191,6 +6370,10 @@ def _prep_settings_view() -> dict:
         # 2.16.0-dev.9: tabulka „Který preset kdy“ (každá buňka vyplněná) a hranice roků pro druh obrazu
         "prep_preset_table": prep_rules.preset_table(getattr(mc.AppState, "prep_preset_table", {})),
         "prep_year_rules": prep_rules.year_rules(getattr(mc.AppState, "prep_year_rules", {})),
+        # 2.20.0-dev.1: druh obrazu podle změřeného zrna (vypínač a tabulka stupňů)
+        "prep_grain": bool(getattr(mc.AppState, "prep_grain", True)),
+        "prep_roles": bool(getattr(mc.AppState, "prep_roles", True)),
+        "prep_grain_rules": prep_rules.grain_rules(getattr(mc.AppState, "prep_grain_rules", {})),
         "prep_track_rules": prep_rules.sanitize_track_rules(getattr(mc.AppState, "prep_track_rules", {})),
         "prep_naming": prep_rules.sanitize_naming(getattr(mc.AppState, "prep_naming", {})),
         "prep_add_1080p": str(getattr(mc.AppState, "prep_add_1080p", "never") or "never"),
@@ -6253,6 +6436,16 @@ def _apply_prep_settings(st: dict) -> bool:
         mc.AppState.prep_preset_table = prep_rules.preset_table_store(st["prep_preset_table"])
     if isinstance(st.get("prep_year_rules"), dict):
         mc.AppState.prep_year_rules = prep_rules.year_rules_store(st["prep_year_rules"])
+    g_before = (mc.AppState.prep_grain, prep_grain.rules())
+    if "prep_grain" in st:
+        mc.AppState.prep_grain = bool(st["prep_grain"])
+    if isinstance(st.get("prep_grain_rules"), dict):
+        mc.AppState.prep_grain_rules = prep_rules.grain_rules_store(st["prep_grain_rules"])
+    if (mc.AppState.prep_grain, prep_grain.rules()) != g_before:
+        prep_grain.rules_changed()               # nedotčené rozpracované úlohy hned podle nových hranic
+    if "prep_roles" in st:
+        mc.AppState.prep_roles = bool(st["prep_roles"])
+        prep_roles.trigger()
     if st.get("prep_scan_where") in svc.WHERE_MODES:
         mc.AppState.prep_scan_where = st["prep_scan_where"]
     if st.get("prep_frames_cache_mb") is not None:
@@ -6388,7 +6581,7 @@ fastapi_app.add_middleware(SelectiveGZipMiddleware)
 # hned 503 „Manager nestíhá“ a worker to zkusí znovu (jako u výpadku). Přenosy filmů (relay) a odhlášení se nepočítají.
 # ------------------------------------------------------------------------------
 WORKER_INFLIGHT_MAX = 16
-_WORKER_LIMIT_SKIP = ("/relay_download", "/relay_upload", "/relay_source_info")
+_WORKER_LIMIT_SKIP = ("/relay_download", "/relay_upload", "/relay_source_info", "/hand")
 
 
 def worker_request_limited(path: str, headers) -> bool:

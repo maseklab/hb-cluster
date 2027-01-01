@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>hb-manager</Name>
+  <Repository>ghcr.io/maseklab/hb-manager:latest</Repository>
+  <Registry>https://github.com/maseklab/hb-cluster/pkgs/container/hb-manager</Registry>
+  <Network>host</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <Support>https://github.com/maseklab/hb-cluster/issues</Support>
+  <Project>https://github.com/maseklab/hb-cluster</Project>
+  <Overview>HB Cluster encodes your films and series with HandBrake on all your computers at once - Windows PCs, laptops and Linux servers. This is the Manager: the web page where you prepare films, choose presets and watch the queue. It does not encode anything by itself. Install HB Worker on this server too, or add Windows computers from the web page (Workers, the plus button).</Overview>
+  <Category>MediaApp:Video Tools:Utilities</Category>
+  <WebUI>http://[IP]:[PORT:8383]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/maseklab/hb-cluster/main/unraid/hb-manager.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/maseklab/hb-cluster/main/docs/brand/icons/hb-cluster.png</Icon>
+  <ReadMe>https://github.com/maseklab/hb-cluster/blob/main/docs/nas.md</ReadMe>
+  <Config Name="Web page" Target="8383" Default="8383" Mode="tcp" Description="Port of the web page, workers use it too. Change it only with the Bridge network; with Host it is always 8383." Type="Port" Display="advanced" Required="true" Mask="false">8383</Config>
+  <Config Name="Finding on the network" Target="8383" Default="8383" Mode="udp" Description="Only for the Bridge network: Windows workers find the Manager through this port by themselves." Type="Port" Display="advanced" Required="false" Mask="false">8383</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/hb-manager" Mode="rw" Description="Database, settings, logs and the encoding tools." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/hb-manager</Config>
+  <Config Name="Inputs" Target="/inputs" Default="" Mode="ro" Description="Folder with films to encode. It is connected read-only, source films are never changed." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Outputs" Target="/outputs" Default="" Mode="rw" Description="Folder for finished films." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User who will own the files the Manager saves to Outputs (99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group who will own the files the Manager saves to Outputs (100 = users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="000" Mode="" Description="Permissions of those files. 000 lets everybody on the network rename and delete them, 022 only the owner." Type="Variable" Display="advanced" Required="false" Mask="false">000</Config>
+  <Config Name="Docker socket" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="rw" Description="Lets the Manager update itself and the workers from its web page without interrupting encodes. Remove it if you want to update only from the Docker tab." Type="Path" Display="advanced" Required="false" Mask="false">/var/run/docker.sock</Config>
+</Container>

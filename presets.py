@@ -57,12 +57,17 @@ HBC_FOLDER = "HB Cluster"
 #     místo 4 a b-pyramid 2 místo 1, slower b-pyramid 2 místo 1 a intra-64x64. Při stejném RF pak vychází horší obraz
 #     (Digital by na stejnou kvalitu potřeboval o 15–21 % větší soubor). Presety proto mají původní hodnoty napsané:
 #     s HandBrake 1.11 se nemění nic, s 1.12 je nastavení x265 stejné jako s 1.11.
+#   - generace 3 (2.20.0-dev.6): předvolba medium místo slow a k ní to jediné ze slow, co na obrazu a velikosti je poznat – RDOQ
+#     (rdoq-level=2, psy-rdoq=1.0). Zbytek slow (dělení na obdélníky, hledání pohybu star a subme 3, čtvrtý referenční snímek)
+#     stojí polovinu času a nic nepřinese: na 48 filmech při stejném RF velikost ×0,99, VMAF NEG −0,15, SSIMULACRA2, XPSNR i zrno
+#     beze změny, čas ×0,50. 4K Purist zůstává slower.
 # ------------------------------------------------------------------------------
 _X265_OLD = {"digital": "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1",                                   # generace 1
              "analog": "no-sao=1:aq-mode=3:psy-rd=1.0:deblock=-1,-1:qcomp=0.65",
              "purist": "no-sao=1:aq-mode=3:psy-rd=2.0:psy-rdoq=1.5:deblock=-1,-1:qcomp=0.65"}
 _X265_SLOW = ":b-pyramid=1:bframes=4"                       # hodnoty předvolby slow z x265 v HandBrake 1.11
 _X265_SLOWER = ":b-pyramid=1:intra-64x64=0"                 # totéž pro slower (bframes 8 má v obou)
+_X265_RDOQ = ":rdoq-level=2:psy-rdoq=1.0"                   # generace 3: k předvolbě medium hodnoty RDOQ ze slow
 _HBC_BASE = {
     "AlignAVStart": False, "AudioAutomaticNamingBehavior": "unnamed",
     "AudioCopyMask": ["copy:aac", "copy:ac3", "copy:eac3", "copy:truehd", "copy:dts", "copy:dtshd", "copy:opus", "copy:flac"],
@@ -90,12 +95,12 @@ _HBC_BASE = {
     "SubtitleBurnDVDSub": False, "SubtitleLanguageList": ["any"], "SubtitleTrackNamePassthru": True,
     "SubtitleTrackSelectionBehavior": "all", "Type": 1, "VideoAvgBitrate": 0, "VideoColorMatrixCode": 0,
     "VideoColorRange": "auto", "VideoEncoder": "x265_10bit", "VideoFramerateMode": "vfr", "VideoGrayScale": False,
-    "VideoLevel": "auto", "VideoMultiPass": True, "VideoOptionExtra": _X265_OLD["digital"] + _X265_SLOW,
-    "VideoPasshtruHDRDynamicMetadata": "all", "VideoPreset": "slow", "VideoProfile": "auto", "VideoQualitySlider": 20,
+    "VideoLevel": "auto", "VideoMultiPass": True, "VideoOptionExtra": _X265_OLD["digital"] + _X265_SLOW + _X265_RDOQ,
+    "VideoPasshtruHDRDynamicMetadata": "all", "VideoPreset": "medium", "VideoProfile": "auto", "VideoQualitySlider": 20,
     "VideoQualityType": 2, "VideoScaler": "swscale", "VideoTune": "", "VideoTurboMultiPass": False,
     "x264UseAdvancedOptions": False,
 }
-_ANALOG_X265 = _X265_OLD["analog"] + _X265_SLOW
+_ANALOG_X265 = _X265_OLD["analog"] + _X265_SLOW + _X265_RDOQ
 _PURIST_X265 = _X265_OLD["purist"] + _X265_SLOWER
 _P1080 = {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "off"}
 _PSD = {"PictureWidth": 1920, "PictureHeight": 1080, "PicturePAR": "auto"}
@@ -147,14 +152,14 @@ _HBC_DEFS = [
 ]
 # Generace presetů HB Clusteru – zapisuje se do výsledného MKV (tag ENCODING_PRESET_VER). Při změně parametrů
 # presetu zvýšit o 1 (t43 hlídá otisk parametrů každé generace).
-HBC_GEN = {"4K Analog": 2, "4K Digital": 2, "1080p Analog": 2, "1080p Digital": 2, "SD Analog": 2, "SD Digital": 2,
+HBC_GEN = {"4K Analog": 3, "4K Digital": 3, "1080p Analog": 3, "1080p Digital": 3, "SD Analog": 3, "SD Digital": 3,
            "4K Purist": 2, "AV1 4K Analog": 1, "AV1 4K Analog Original Grain": 1, "AV1 4K Digital": 1, "AV1 1080p Analog": 1,
            "AV1 1080p Analog Original Grain": 1, "AV1 1080p Digital": 1, "AV1 SD Analog": 1, "AV1 SD Analog Original Grain": 1,
            "AV1 SD Digital": 1}
-# Volby kodéru starších generací: úloha z presetu této generace, která je má beze změny, dostane při startu Manageru dnešní
-# (job_editor.refresh_hbc_presets) – {název: {generace: volby}}
-HBC_OLD_EXTRA = {n: {1: _X265_OLD["purist" if n.endswith("Purist") else "analog" if n.endswith("Analog") else "digital"]}
-                 for n, g in HBC_GEN.items() if g == 2}
+# Volby kodéru starších generací (k nim předvolba slow, u 4K Purist slower): úloha z presetu této generace, která je má beze změny,
+# dostane při startu Manageru dnešní (job_editor.refresh_hbc_presets) – {název: {generace: volby}}
+HBC_OLD_EXTRA = {n: ({1: _X265_OLD["purist"]} if n.endswith("Purist") else {1: x, 2: x + _X265_SLOW})
+                 for n, x in ((n, _X265_OLD["analog" if n.endswith("Analog") else "digital"]) for n in HBC_GEN if not n.startswith("AV1"))}
 # Popisy pro export a pro případ, že web locales nemá (česky / anglicky)
 HBC_DESC = {
     "preset_desc_hbc_4k_analog": (
@@ -230,8 +235,8 @@ def hbc_preset_entry(key: str):
 
 
 def refresh_task(item: dict, preset_key: str = "", test: bool = False) -> bool:
-    """Úloha z presetu HB Clusteru starší generace: volby kodéru, které si uživatel nezměnil, převede na dnešní generaci
-    a číslo generace opraví. True = změněno (test = jen zjistit, nic neměnit)."""
+    """Úloha z presetu HB Clusteru starší generace: předvolbu a volby kodéru, které si uživatel nezměnil, převede na dnešní
+    generaci a číslo generace opraví. True = změněno (test = jen zjistit, nic neměnit)."""
     hbo = item.get("HBCluster") if isinstance(item, dict) else None
     t = item.get("Task") if isinstance(item, dict) else None
     if not isinstance(hbo, dict) or not isinstance(t, dict):
@@ -242,11 +247,15 @@ def refresh_task(item: dict, preset_key: str = "", test: bool = False) -> bool:
         old = HBC_OLD_EXTRA.get(name, {}).get(int(hbo.get("preset_ver") or 0))
     except (TypeError, ValueError):
         return False
-    if old is None or str(t.get("ExtraAdvancedArguments") or "") != old:
+    vp = t.get("VideoPreset")
+    speed = str(vp.get("ShortName") if isinstance(vp, dict) else vp or "").lower()
+    if old is None or str(t.get("ExtraAdvancedArguments") or "") != old or speed != ("slower" if name.endswith("Purist") else "slow"):
         return False
     if test:
         return True
-    t["ExtraAdvancedArguments"] = str(hbc_preset_entry(key)["data"]["VideoOptionExtra"])
+    new = hbc_preset_entry(key)["data"]
+    t["ExtraAdvancedArguments"] = str(new["VideoOptionExtra"])
+    t["VideoPreset"] = {**vp, "DisplayName": hc.nice_name(new["VideoPreset"]), "ShortName": new["VideoPreset"]} if isinstance(vp, dict) else new["VideoPreset"]
     hbo["preset_ver"] = HBC_GEN[name]
     return True
 

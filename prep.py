@@ -34,7 +34,7 @@ import subprocess
 from collections import deque
 
 from sqlalchemy import event as _sa_event
-from sqlalchemy import func as _sa_func
+from sqlalchemy import func as _sa_func, or_ as _sa_or
 
 import models
 import manager_core as mc
@@ -42,6 +42,7 @@ import bd_names  # noqa: E402  (workers/bd_names.py – zrcadlo Blu-ray s nespr�
 import disc_structure as ds
 import disc_titles as dt
 import media_names as mn
+import source_check  # je zdroj celý? (2.20.0-dev.7)
 import service_tasks as svc   # 2.16.0-dev.6: sken na workeru (servisní úloha), jinak na Manageru jako dřív
 from database import SessionLocal, DATA_DIR, set_tx_immediate
 
@@ -1230,6 +1231,8 @@ def hb_title_summary(t: dict) -> dict:
     hf = hdr_fields(dv=bool(dvr), dv_profile=_int(dvr.get("DVProfile")), dv_compat=_int(dvr.get("BLSignalCompatibilityId"), -1),
                     transfer="pq" if tr == HDR_TRANSFER_PQ else ("hlg" if tr == HDR_TRANSFER_HLG else ""),
                     hdr10plus=bool(t.get("HDR10+")))
+    if (_int(dvr.get("DVProfile")) in (8, 10)) and _int(dvr.get("BLSignalCompatibilityId"), -1) == 1 and not t.get("MasteringDisplayColorVolume"):
+        hf["hdr_warn"] = "dv_meta"             # HandBrake u profilu 8.1 a 10.1 bez údajů o mastering displeji Dolby Vision vynechá (bod 8.53)
     w, h = int(geo.get("Width") or 0), int(geo.get("Height") or 0)
     audio = []
     for a in t.get("AudioList") or []:
@@ -1835,6 +1838,7 @@ class _Engine:
         self.saves = 0
         self._times_saved = 0
         self.last_presence_check = 0.0
+        self._cut_done = {}                                # zdroje načtené znovu, protože už jsou celé: {id: kdy se do nich zapisovalo}
         self._pending = {}        # id → struktura čekající na sken HandBrake (jen v paměti)
         self._scan_data = {}      # id → struktura právě skenovaného zdroje (pro detail během skenu)
         # Sken zaškrtnutých titulů (2.16.0-dev.5): (id zdroje, číslo titulu, klíč titulu) – mají přednost před
@@ -2141,6 +2145,41 @@ class _Engine:
             auto_clean()
         except Exception as e:
             mc.logger.warning(f"prep: auto clean: {e}")
+        self._cut_check()
+
+    def _cut_check(self):
+        """Zdroje, které nebyly celé (2.20.0-dev.7): ještě se kopírují → nová čísla, už jsou celé → načíst znovu od začátku."""
+        db = SessionLocal()
+        try:
+            rows = db.query(models.PrepSource.id, models.PrepSource.rel_path, models.PrepSource.info, models.PrepSource.status, models.PrepSource.detail, models.PrepSource.kind).filter(
+                models.PrepSource.status.in_(("ready", "error")), _sa_or(models.PrepSource.info.like('%"cut": {"%'), models.PrepSource.info.like('%"cuts": {"%'))).all()
+        finally:
+            db.close()
+        whole = []
+        for sid, rel, raw, st, detail, kind in rows:
+            info = _jdict(raw)
+            old = info.get("cut") or {}
+            if not old and kind != "bd":                # celý obraz disku, ve kterém chybí jen klip některého titulu – líp už nebude
+                continue
+            try:
+                p = resolve_rel(rel)
+                if not os.path.exists(p):
+                    continue
+                now_ = source_check.look(p, None, old)
+            except (ValueError, OSError):
+                continue
+            if not now_:
+                if not source_check.readable(p):        # NAS zrovna neodpovídá – o zdroji to nic neříká
+                    continue
+                t = source_check.touched(p)
+                if self._cut_done.get(sid) != t:        # jednou na každou změnu zdroje
+                    self._cut_done[sid] = t
+                    whole.append(sid)
+            elif old and (now_["have"], now_["grow"]) != (old.get("have"), old.get("grow")):
+                info["cut"] = now_
+                self._set_status([sid], st, detail or "", info=json.dumps(info, ensure_ascii=False))
+        if whole:
+            rescan(whole)
 
     def _set_proc(self, who, p):
         with self.lock:
@@ -2181,7 +2220,9 @@ class _Engine:
             return
         key = cache_key(row["rel"], kind, fp, hb_ver)
         cached = cache_load(key)
+        cut = source_check.look(abs_p) if kind != "bd" else {}          # disk Blu-ray po titulech (disc_structure._title_view)
         if cached and cached.get("complete") and not cached.get("iso_7z"):      # ISO, které 7-Zip neotevřel, zkusit znovu
+            cached["cut"] = cut
             info = build_info(cached)
             tm = dict(cached.get("timings") or {})
             tm["cache"] = True
@@ -2191,7 +2232,7 @@ class _Engine:
                              cache_key=key, size_bytes=size, kind=cached.get("kind") or kind)
             return
         data = {"rel": row["rel"], "kind": kind, "fp_len": len(fp), "hb_version": hb_ver, "created": time.time(),
-                "structure": None, "probe": None, "hb": {}, "complete": False,
+                "structure": None, "probe": None, "hb": {}, "complete": False, "cut": cut,
                 "size": _source_size(kind, abs_p, {}) if kind in ("file", "iso") else 0}
         timings = {}
         on_proc = lambda p: self._set_proc(sid, p)  # noqa: E731
@@ -2242,7 +2283,7 @@ class _Engine:
             if self._stopped(sid):
                 self._set_status([sid], "cancelled", "")
                 return
-            self._finish_error(sid, _err_text(e))
+            self._finish_error(sid, ("incomplete\n" + str(e))[:400] if cut else _err_text(e), info={"cut": cut} if cut else None)
             return
         if self._stopped(sid):
             self._set_status([sid], "cancelled", "")
@@ -2747,6 +2788,11 @@ def build_info(data: dict) -> dict:
     info = {"kind": kind, "disc": "", "titles": 0, "titles_long": 0, "main": None, "candidates": [], "disc_name": "",
             "hb_version": data.get("hb_version", ""), "numbering": hbres.get("numbering") or st.get("numbering") or "",
             "warnings": [], "cf": CACHE_FORMAT, "if": INFO_FORMAT}
+    if data.get("cut"):
+        info["cut"] = data["cut"]                      # soubor, ISO nebo DVD není celé (2.20.0-dev.7)
+    cuts = {str(t["hb"]): t["cut"] for t in st.get("titles") or [] if t.get("cut") and t.get("hb") is not None}
+    if cuts:
+        info["cuts"] = cuts                            # Blu-ray: které tituly nejsou celé
     if kind == "file":
         pr = data.get("probe") or {}
         info["disc"] = "file"
@@ -3003,14 +3049,21 @@ def film_of(rel: str, name: str, kind: str) -> dict:
 HARD_REVIEW = ("no_preset", "prefill_failed", "cuts", "no_titles")
 
 
-def draft_view(d: dict, marks: dict, sctx: str = "", elsewhere: dict = None) -> dict:
+def cut_of(info: dict, title) -> dict:
+    """Není zdroj (u Blu-ray titul úlohy) celý? {"have", "want" v bajtech, "grow"}, nebo {}."""
+    return (info or {}).get("cut") or ((info or {}).get("cuts") or {}).get(str(title or 1)) or {}
+
+
+def draft_view(d: dict, marks: dict, sctx: str = "", elsewhere: dict = None, hold=False, cut: dict = None) -> dict:
     """Jedna rozpracovaná úloha zdroje pro seznam: stav Připraveno / Zkontrolovat s důvody. elsewhere = film už je převedený nebo
     čeká z jiného zdroje (film_elsewhere) – důvod, dokud uživatel tuhle úlohu neprojde; potvrzení série na něj nestačí.
     sctx = rozhodnutí u série (2.16.0-dev.15, R4 / P7): "ok" = sérii uživatel potvrdil (preset série nebo „Potvrdit
     sérii“) – platí i pro díly načtené později; "others" = dílu chybí jazyk, který ostatní díly série mají – potvrzení
-    série se na něj nevztahuje (zůstane Zkontrolovat s poznámkou)."""
+    série se na něj nevztahuje (zůstane Zkontrolovat s poznámkou).
+    hold = na co čeká odeslání do fronty (prep_grain.holds): True = preset teprve vybere měření zrna, ověřovat ten podle roku nemá smysl;
+    "roles" = porovnává se zvuk a komentáře se mají vynechat (2.20.0-dev.3)."""
     notes = d.get("notes") or {}
-    reasons = [dict(x) for x in (notes.get("review") or []) if isinstance(x, dict) and x.get("code")]
+    reasons = [dict(x) for x in (notes.get("review") or []) if isinstance(x, dict) and x.get("code") and not (hold is True and x["code"] == "verify_preset")]
     if notes.get("variant", "main") == "main" and marks.get("failed") and not marks.get("queued") and not marks.get("done"):
         reasons.append({"code": "failed", "job": (marks.get("f") or [None])[-1]})
     reviewed = bool(notes.get("reviewed"))
@@ -3025,6 +3078,8 @@ def draft_view(d: dict, marks: dict, sctx: str = "", elsewhere: dict = None) -> 
         reasons = []
     if elsewhere and notes.get("variant", "main") == "main" and not notes.get("reviewed"):
         reasons.insert(0, elsewhere)
+    if cut and not (d.get("notes") or {}).get("reviewed"):
+        reasons.insert(0, dict(cut, code="incomplete"))
     k = "review" if reasons else "ready"
     sm = notes.get("sum") or {}
     return {"draft": d["id"], "k": k, "reasons": reasons if k == "review" else [], "variant": notes.get("variant", "main"),
@@ -3038,7 +3093,9 @@ def draft_view(d: dict, marks: dict, sctx: str = "", elsewhere: dict = None) -> 
             "extra": notes.get("extra") or None, "dir": sm.get("dir", ""),
             "episode": notes.get("episode") or None,                       # díl seriálu na disku (2.16.0-dev.11)
             # prokládání (2.16.0-dev.13): None = úloha z doby před dev.13 (neví se), "" = bez odstranění, jinak filtr
-            "interlaced": sm.get("interlaced"), "deint": sm.get("deint")}
+            "interlaced": sm.get("interlaced"), "deint": sm.get("deint"),
+            # 2.20.0-dev.1: změřené zrno, jestli na něj preset teprve čeká a jestli má úloha po změření sama do fronty
+            "grain": notes.get("grain") or None, "hold": hold or False, "send": bool(hold and notes.get("send"))}
 
 
 def title_reasons(tsel: dict, drafts: list) -> list:
@@ -3109,6 +3166,7 @@ def source_state(status: str, marks: dict, drafts: list, prefill_err: str = "", 
             if d["k"] == "review":
                 st["reasons"] += [r for r in d["reasons"] if r not in st["reasons"]]
         st["done_before"] = any(d["done_before"] for d in drafts)
+        st["send"] = st["k"] == "ready" and all(d.get("send") for d in drafts)
     elif marks.get("done"):
         st["k"] = "done"
     elif tsm.get("pending"):
@@ -3311,7 +3369,13 @@ def _row_view(r, index, live, drafts=None, sent=None, sctx=None) -> dict:
          "film": film_of(r.rel_path, r.name, r.kind)}
     sctx = sctx or {}
     els = film_elsewhere(v["film"], marks, index)
-    dv = [draft_view(d, marks, sctx.get(d["id"], ""), None if marks.get("queued") else els) for d in (drafts or [])]
+    import prep_grain
+    dv = [draft_view(d, marks, sctx.get(d["id"], ""), None if marks.get("queued") else els,
+                     r.status == "ready" and prep_grain.holds(r, d["notes"], d["preset_key"], int(d.get("title") or 1)), cut_of(info, d.get("title"))) for d in (drafts or [])]
+    if dv:
+        import job_editor as je                      # odhad velikosti výsledku (2.20.0-dev.1)
+        for d, x in zip(drafts, dv):
+            x["est"] = je.size_estimate((d["notes"].get("sum") or {}).get("ef"), v["size"] if r.kind == "file" else 0, r.name, resolve_rel(r.rel_path))
     v["jobs"] = dv
     v["sent"] = list(sent or [])
     tsel = titles_sel_of(r)

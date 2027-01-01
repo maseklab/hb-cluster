@@ -700,7 +700,7 @@ def get_held_job_ids() -> list:
     return sorted(ids)
 
 
-def discard_held_jobs_by_ids(cleanup_ids):
+def discard_held_jobs_by_ids(cleanup_ids, handed=None):
     if not cleanup_ids:
         return
     cset = set()
@@ -727,6 +727,8 @@ def discard_held_jobs_by_ids(cleanup_ids):
         with jobs_lock:
             if jid in active_jobs:
                 continue
+        if str(jid) in (handed or {}):                 # film převzal jiný worker (2.20.0-dev.8)
+            log(wc.T('w_hand_out_done', jid, handed[str(jid)]))
         shutil.rmtree(j_tmp, ignore_errors=True)
 
 
@@ -1916,7 +1918,7 @@ def heartbeat_loop():
                 if rp.status_code == 200:
                     rd = rp.json()
                     if rd.get("cleanup_held_job_ids"):
-                        discard_held_jobs_by_ids(rd.get("cleanup_held_job_ids"))
+                        discard_held_jobs_by_ids(rd.get("cleanup_held_job_ids"), rd.get("handed_to"))
                     if rd.get("ui_lang"):
                         sync_worker_lang(rd.get("ui_lang"))
                     if rd.get("update_now"):
@@ -2103,7 +2105,7 @@ def held_jobs_upload_loop():
                             pass
                         continue
                     if st not in ("WAITING_DISK", "COPYING") or (w_own and w_own != WORKER_NAME):
-                        log(wc.T('w_id_waiting_disk_job', jid, st))
+                        log(wc.T('w_hand_out_done', jid, w_own) if sd.get("handed") else wc.T('w_id_waiting_disk_job', jid, st))
                         wc.drop_held_output(meta)
                         with held_lock:
                             held_jobs.pop(jid, None)
@@ -2192,10 +2194,10 @@ def held_jobs_upload_loop():
                     if own_final and os.path.isfile(own_final) and wc.get_file_size(own_final) == o_sz:
                         final_d = own_final            # doručeno už při minulém pokusu (pád před potvrzením)
                     elif in_place:
-                        os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                        wc.make_output_dir(os.path.dirname(orig_d))
                         final_d = meta["w_dest"] = wc.place_output_file(w_dest, orig_d, jid)
                     else:
-                        os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                        wc.make_output_dir(os.path.dirname(orig_d))
                         wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _chk_c, _on_p)
                         final_d = wc.place_output_file(tmp_orig_d, own_final or orig_d, jid, own=bool(own_final))
                     if final_d != orig_d:
@@ -2470,7 +2472,7 @@ def process_job_thread(
                 tmp_orig_d = ""                       # nic v cílové složce nemazat ani nevytvářet
                 raise RuntimeError(o_refuse)
             if out_parts and not use_local_write:     # zápis rovnou do Outputs: složka filmu musí být před převodem
-                os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                wc.make_output_dir(os.path.dirname(orig_d))
         if out_parts:
             log(wc.T('w_id_out_dir', job_id, "/".join(out_parts)))
 
@@ -2652,7 +2654,10 @@ def process_job_thread(
                         active_jobs[job_id]["transferred_bytes"] = 0
 
             w_dest = os.path.normpath(os.path.join(j_tmp, d_base) if use_local_write else tmp_orig_d)
-            os.makedirs(os.path.dirname(w_dest), exist_ok=True)
+            if use_local_write:
+                os.makedirs(os.path.dirname(w_dest), exist_ok=True)
+            else:
+                wc.make_output_dir(os.path.dirname(w_dest))
 
             if do_stg:
                 try:
@@ -3213,7 +3218,7 @@ def process_job_thread(
                     relay_sub = "/".join([ineffective_subfolder] + out_parts)
                     t_odir = os.path.join(out_r, ineffective_subfolder, *out_parts)
                     if not use_relay_mode:
-                        os.makedirs(t_odir, exist_ok=True)
+                        wc.make_output_dir(t_odir)
                 d_base = f_fn
                 orig_d = os.path.normpath(os.path.join(t_odir, f_fn))
                 tmp_orig_d = orig_d + ".tmp"
@@ -3316,7 +3321,7 @@ def process_job_thread(
                         log(wc.T('w_job_http_relay_upload', job_id))
                     else:
                         log(wc.T('w_job_encoding_finished_moving', job_id))
-                        os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                        wc.make_output_dir(os.path.dirname(orig_d))
                         wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _check_cancel, _on_cpy_prog)
                         final_d = wc.place_output_file(tmp_orig_d, orig_d, job_id)
                         if final_d != orig_d:
@@ -3363,7 +3368,7 @@ def process_job_thread(
                         return
                     raise
             else:
-                os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                wc.make_output_dir(os.path.dirname(orig_d))
                 # záznam jako u přenosu z Temp: výpadek složky nebo konec workeru před potvrzením film nezahodí (2.19.0-dev.7)
                 saved_meta_obj = {"job_id": job_id, "job_temp_dir": j_tmp, "w_dest": w_dest, "orig_d": orig_d, "out_size_bytes": int(o_sz),
                                   "use_relay_output": use_relay_mode, "relay_subfolder": relay_sub, "complete_payload": complete_pl}
@@ -3376,6 +3381,8 @@ def process_job_thread(
                     w_dest = final_d
                     saved_meta_obj.update(w_dest=final_d, final_d=final_d)
                     wc.save_held_job_meta(j_tmp, saved_meta_obj)
+                else:
+                    wc.share_output(w_dest)
                 log(wc.T('w_job_finished_renamed_clean', job_id))
 
             confirmed = False
@@ -3651,7 +3658,20 @@ def svc_state() -> dict:
             "hb": str(cached_diagnostics.get("hb_version") or ""), "night": night,
             "cpus": wc.power_mode_cpus(eff, INITIAL_ALLOWED_CPUS, hyb, current_custom_cores),
             "hb_bin": HANDBRAKE_CLI, "ffmpeg_bin": FFMPEG_CLI or "", "inputs": get_linux_inputs_dir(),
-            "version": CURRENT_VERSION}
+            "outputs": get_linux_outputs_dir(), "version": CURRENT_VERSION,
+            "out_direct": bool(handshake_status.get("verified") and handshake_status.get("outputs_ok")) and not is_http_relay_active()}
+
+
+def _hand_get(jid: int):
+    """Podržený hotový film k předání jinému workeru (worker_core.HandOver); None = nemá ho, nebo ho právě ukládá."""
+    with held_lock:
+        return dict(held_jobs[jid]) if jid in held_jobs and jid != uploading_held_job_id else None
+
+
+def _hand_add(jid: int, meta: dict, peer: str):
+    """Převzatý hotový film: od teď ho drží a později uloží tenhle worker."""
+    with held_lock:
+        held_jobs[jid] = meta
 
 
 def start_service_tasks():
@@ -3661,7 +3681,7 @@ def start_service_tasks():
             lambda: MANAGER_URL, lambda: WORKER_NAME, svc_state, lambda: LOCAL_TEMP_DIR, log_fn=log,
             source_view_fn=hb_source_view,
             tools_acquire_fn=lambda k: (TOOLS.acquire(k, _tool_globals), TOOLS.job_paths(k, _tool_globals))[1],
-            tools_release_fn=TOOLS.release, api_fn=api_request)
+            tools_release_fn=TOOLS.release, api_fn=api_request, held={"get": _hand_get, "add": _hand_add})
         svc_runner.start()
     except Exception as e:
         log(f"[SVC] {e}")
@@ -3678,6 +3698,11 @@ def worker_loop():
     perform_storage_handshake()                      # výsledek zapíše do logu ten, kdo ho zjistí první (nebo už heartbeat_loop)
     restore_held_jobs_on_startup()
     log(wc.T('w_hb_cluster_worker_linux', CURRENT_VERSION, wc.CURRENT_VERSION, cached_diagnostics.get('hb_version'), HB_BINARY_SOURCE, cached_diagnostics.get('x265_version'), get_effective_cpu_cores(), LOCAL_TEMP_DIR))
+    s_uid, s_gid, s_mask, s_bad = wc.share_env()                 # PUID, PGID, UMASK: čí budou hotové filmy v Outputs (2.20.0-dev.14)
+    if s_bad:
+        log(wc.T('share_bad', ', '.join(s_bad)))
+    if s_uid >= 0 or s_gid >= 0 or s_mask is not None:
+        log(wc.T('share_owner', s_uid if s_uid >= 0 else os.geteuid(), s_gid if s_gid >= 0 else os.getegid(), f"{s_mask:03o}" if s_mask is not None else '–'))
     l_clean = time.time()
     l_upd = 0
     l_diag = time.time()
@@ -3835,7 +3860,7 @@ def worker_loop():
                     perform_storage_handshake(force_log=False)
                 d = resp.json()
                 if d.get("cleanup_held_job_ids"):
-                    discard_held_jobs_by_ids(d.get("cleanup_held_job_ids"))
+                    discard_held_jobs_by_ids(d.get("cleanup_held_job_ids"), d.get("handed_to"))
                 if d.get("ui_lang"):
                     sync_worker_lang(d.get("ui_lang"))
                 if d.get("update_now"):

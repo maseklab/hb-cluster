@@ -57,6 +57,35 @@ FORCED_RE = re.compile(r"forced|vynucen|nur.?erzwungen|forc[ée]s?", re.I)
 # Titulky ze souboru: „forced“ na konci názvu („Film.cs.forced.srt“); stejné jako worker_core.SUB_FILE_FORCED_RE
 SUB_FILE_FORCED_RE = re.compile(r".[^a-z]forced(?:[^a-z0-9]{1,3}[a-z0-9-]{2,5}){0,2}[^a-z0-9]*$", re.I)
 SDH_RE = re.compile(r"(?<![a-z])(?:sdh|cc|hi|hoh)(?![a-z])|hearing.?impaired|neslyš|hörgeschädigt", re.I)
+# Druh stopy poznaný podle zvuku (2.20.0-dev.3, prep_roles.py): sti["HBC"]["AudioRole"] = {číslo stopy: druh}, u stopy úlohy HBC.rl
+ROLE_NAMES = {"commentary": "Commentary", "ad": "Audio Description"}
+
+
+def audio_roles(sti: dict) -> dict:
+    r = ((sti or {}).get("HBC") or {}).get("AudioRole")
+    return r if isinstance(r, dict) else {}
+
+
+def is_comment(st: dict, roles: dict = None) -> bool:
+    """Komentář nebo zvukový popis: podle názvu stopy, nebo podle zvuku (roles)."""
+    nm = str((st or {}).get("Name") or "")
+    return bool(nm and COMMENTARY_RE.search(nm)) or (roles or {}).get(str((st or {}).get("TrackNumber") or "")) in ROLE_NAMES
+
+
+def mark_track_roles(task: dict, sti: dict, name: bool = False):
+    """Druh poznaný podle zvuku ke stopám úlohy (HBC.rl: příznak v MKV, štítek na webu); name = doplnit i název, když ho stopa nemá."""
+    roles = audio_roles(sti)
+    for tr in (task or {}).get("AudioTracks") or []:
+        st = tr.get("ScannedTrack") or {}
+        r = roles.get(str(st.get("TrackNumber") or ""))
+        if r in ROLE_NAMES:
+            tr["HBC"] = dict(tr.get("HBC") or {}, rl=r)
+            if name and not str(tr.get("TrackName") or "").strip() and not str(st.get("Name") or "").strip():
+                tr["TrackName"] = ROLE_NAMES[r]
+        elif isinstance(tr.get("HBC"), dict) and "rl" in tr["HBC"]:
+            tr["HBC"] = {k: v for k, v in tr["HBC"].items() if k != "rl"}
+            if not tr["HBC"]:
+                tr.pop("HBC")
 
 
 def sanitize_track_rules(d) -> dict:
@@ -313,8 +342,9 @@ def ac3_scope_now(rules: dict) -> str:
     return sc if sc != "auto" else ("each" if r.get("langs") else "first")
 
 
-def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str = "settings") -> int:
-    """Záložní AC3 po jazycích (R2 + R3, 2.16.0-dev.14). Upraví seznam stop audio na místě, vrátí počet přidaných."""
+def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str = "settings", roles: dict = None) -> int:
+    """Záložní AC3 po jazycích (R2 + R3, 2.16.0-dev.14). Upraví seznam stop audio na místě, vrátí počet přidaných.
+    roles = komentáře poznané podle zvuku: AC3 s komentářem není záložní stopa filmu (2.20.0-dev.3)."""
     rules = rules or {}
     scope = ac3_scope_now(rules)
     if scope == "off" or not audio:
@@ -332,7 +362,7 @@ def add_fallback_ac3(audio: list, src_a: list, v: dict, rules: dict, origin: str
     added = 0
     for lc in langs:
         own = [t for t in audio if _lang_of(t.get("ScannedTrack")) == lc and (t.get("HBC") or {}).get("role") != "ac3"
-               and not COMMENTARY_RE.search(str((t.get("ScannedTrack") or {}).get("Name") or ""))]
+               and not is_comment(t.get("ScannedTrack"), roles)]
         if not own:
             continue
         best = min(own, key=lambda t: audio_quality_key(t.get("ScannedTrack") or {}))
@@ -401,13 +431,11 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
         audio = []
     if rules.get("audio_order") == "quality" and audio:
         audio = order_audio_by_quality(audio, langs_a)
-    comm, keep = [], []
+    comm, keep, roles = [], [], audio_roles(sti)
     for tr in audio:
-        nm = str((tr.get("ScannedTrack") or {}).get("Name") or "")
-        if nm and COMMENTARY_RE.search(nm):
-            comm.append(tr)
-        else:
-            keep.append(tr)
+        (comm if is_comment(tr.get("ScannedTrack"), roles) else keep).append(tr)
+    if comm and not keep:                      # jediná stopa vybraných jazyků je komentář: bez zvuku film nenechat
+        comm, keep = [], comm
     if foreign:
         keep = _best_per_lang(keep)
     rep["commentary"] = len(comm)
@@ -422,7 +450,7 @@ def apply_track_rules(task: dict, sti: dict, preset: dict, rules: dict, ac3_orig
     else:
         audio = keep
     # záložní AC3 po jazycích (2.16.0-dev.14, R2 + R3; dřív jedna na film, jen když film neměl žádnou AC3 / E-AC3 / AAC)
-    rep["ac3_added"] = add_fallback_ac3(audio, src_a, v, rules, ac3_origin)
+    rep["ac3_added"] = add_fallback_ac3(audio, src_a, v, rules, ac3_origin, roles)
     task["AudioTracks"] = audio
     # --- titulky: jazyky z pravidel, všechny stopy; v jazyce vynucené → plné → SDH → ostatní (komentáře)
     v3 = dict(v)
@@ -554,6 +582,9 @@ def tracks_summary(task: dict, lpcm: dict = None, dts: dict = None, forced_src=(
                "mix": str(tr.get("MixDown") or "") if not is_pass else ""}
         if (tr.get("HBC") or {}).get("role") == "ac3":
             row["role"] = "ac3"
+        rl = (tr.get("HBC") or {}).get("rl") or ("name" if is_comment(st) else "")
+        if rl:
+            row["rl"] = rl                     # komentář / zvukový popis podle zvuku, „name“ = podle názvu stopy
         if hc.is_pcm_source(st) and sn in ("copy", "copy:pcm"):
             sib = any(u is not tr and (u.get("ScannedTrack") or {}).get("TrackNumber") == st.get("TrackNumber")
                       and not (hc.audio_encoder(str((u.get("Encoder") or {}).get("ShortName") or "")) or {}).get("IsPassthru")
@@ -725,6 +756,56 @@ def kind_by_year(year, rules=None) -> tuple:
     if y <= r["verify_until"]:
         return "analog", True
     return "digital", False
+
+
+# Druh obrazu podle zrna (2.20.0-dev.1, bod 8.68): změřená síla zrna (prep_grain.py, v obraze 1080p) → stupeň → Analog / Digital a změna RF.
+# Hranice stupňů, druh i RF si uživatel upraví (Nastavení → Příprava, Rozšířené možnosti). Výchozí hodnoty z měření 238 filmů (12/2026).
+GRAIN_LEVELS = ("clean", "light", "grain", "strong", "extreme")
+DEFAULT_GRAIN_RULES = {"max": [0.5, 1.0, 1.8, 3.0], "kind": ["digital", "digital", "analog", "analog", "analog"], "rf": [0.0, 0.0, 0.0, 0.0, 0.0]}
+GRAIN_MAX_LIMIT, GRAIN_RF_LIMIT = 20.0, 6.0
+
+
+def _limited(v, lo: float, hi: float, d: float) -> float:
+    try:
+        f = float(v)
+        return max(lo, min(hi, f)) if f == f else d
+    except (TypeError, ValueError):
+        return d
+
+
+def grain_rules(d) -> dict:
+    """Celá tabulka: {"max": horní hranice prvních čtyř stupňů (vzestupně), "kind": druh obrazu, "rf": změna RF po půl stupni}."""
+    d, D = d if isinstance(d, dict) else {}, DEFAULT_GRAIN_RULES
+    mx, kd, rf = (d.get(k) if isinstance(d.get(k), list) else [] for k in ("max", "kind", "rf"))
+    top, out = 0.05, {"max": [], "kind": [], "rf": []}
+    for i, v in enumerate(D["max"]):
+        top = max(top, round(_limited(mx[i] if i < len(mx) else v, 0.1, GRAIN_MAX_LIMIT, v), 2))
+        out["max"].append(top)
+    for i in range(len(GRAIN_LEVELS)):
+        k = kd[i] if i < len(kd) else ""
+        out["kind"].append(k if k in ("analog", "digital") else D["kind"][i])
+        out["rf"].append(round(2 * _limited(rf[i] if i < len(rf) else D["rf"][i], -GRAIN_RF_LIMIT, GRAIN_RF_LIMIT, D["rf"][i])) / 2)
+    return out
+
+
+def grain_rules_store(d) -> dict:
+    r = grain_rules(d)
+    return {} if r == DEFAULT_GRAIN_RULES else r
+
+
+def kind_by_grain(s, rules=None) -> dict:
+    """Síla zrna → {"lvl": stupeň 0–4, "kind": analog / digital, "rf": změna RF}; nezměřeno → {}."""
+    if s is None:
+        return {}
+    r = grain_rules(rules)
+    i = next((n for n, m in enumerate(r["max"]) if float(s) < m), len(r["max"]))
+    return {"lvl": i, "kind": r["kind"][i], "rf": r["rf"][i]}
+
+
+def grain_near_edge(s: float, rules=None) -> bool:
+    """Je výsledek tak blízko hranice, za kterou by film dostal něco jiného, že se vyplatí změřit ještě jednou tolik míst?"""
+    r = grain_rules(rules)
+    return any(abs(float(s) - m) < max(0.12, 0.12 * m) and (r["kind"][i], r["rf"][i]) != (r["kind"][i + 1], r["rf"][i + 1]) for i, m in enumerate(r["max"]))
 
 
 def res_class(sti: dict) -> str:

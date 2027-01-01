@@ -4,11 +4,51 @@
 
 ## Where jobs come from
 
-**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. A TV series goes to the queue as a whole or by seasons, and each season can have its own preset. A film that was already converted, also from another file or another release, says so and waits for a check, so it is not converted twice by accident. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
+**Prepare (beta)** – in the Manager pick films, folders and Blu-ray or DVD discs (folders or `.iso`) from Inputs. The Manager scans them with the same HandBrake as the workers and gives every film a job right away: a preset from the *Which preset when* table (Settings → Prepare), audio and subtitles by your track rules, deinterlacing for interlaced sources and an output name by a template for Plex, Jellyfin, Emby or Kodi. A disc lists its titles like MakeMKV – main film, other cuts, bonuses, episodes of a TV series. Check the jobs marked *Check*, change what you want – for many jobs at once, or one job in the job editor with the options of the HandBrake GUI – and send them to the queue. A TV series goes to the queue as a whole or by seasons, and each season can have its own preset. The row of a season shows the audio and subtitles of its episodes together: a track that is missing somewhere has a count such as *5/6*, and *Different* lists the episodes that are not like the others. A film that was already converted, also from another file or another release, says so and waits for a check, so it is not converted twice by accident. Waiting jobs, imported from HandBrake too, open in the same editor with *Edit* in the queue.
 
 **HandBrake** – HB Cluster does not invent its own encoding settings. You can also prepare jobs in desktop **HandBrake** – one movie at a time with its own preset, RF, crop, filters, audio and subtitle tracks, or a whole folder with one preset – and export the queue as `.json`. Every job keeps exactly those settings.
 
 Import the queue by dropping the `.json` file anywhere on the Manager page, with the **+** button above the queue, or automatically from an optional watch folder (`/watch_dir`). The Manager can find duplicate jobs in the queue and clean them up.
+
+### Preset by the grain of the film
+
+A film full of grain needs the *Analog* preset, a clean digital picture is fine with *Digital*. The year in the name is only a guess: some films from 2013 are full of grain and some from 1995 have almost none. *Prepare* therefore measures it. When a film is loaded, a worker reads five frames at 12 places spread over the whole film and calculates how strong the grain or noise is; the middle value counts, so one unusual scene does not decide. When the result is close to a limit, 12 more places are measured. It takes from a few seconds to a minute and the source is only read.
+
+- The *Preset* column shows the strength, for example *grain 1.5 – medium*. The tooltip says how it was measured and what the year would have chosen.
+- Until a film is measured, it has the preset by the year. A job you send to the queue earlier waits for the result and then goes by itself (*Queue once measured*); opening it in the editor cancels that.
+- A preset you picked yourself does not change; the tooltip says what the picture would have chosen.
+- For a TV series, four episodes decide for the whole season.
+- A film that cannot be measured, for example an almost black one, keeps the preset by the year.
+
+The five levels are in **Settings → Prepare → Advanced options → Picture type by film grain**. Each has its limit, the picture type and a change of RF that is added to the RF of the preset (x265 and x264). A change applies right away to all jobs in *Prepare* that you have not touched. The same switch turns the measuring off.
+
+| Level | Strength | Typical film |
+|---|---|---|
+| Clean picture | up to 0.5 | animation, computer graphics |
+| Fine | up to 1.0 | most films shot digitally |
+| Medium | up to 1.8 | most films shot on film |
+| Strong | up to 3.0 | older and poorly lit films |
+| Very strong | over 3.0 | the coarsest grain, 16 mm film |
+
+The strength is the deviation of the noise in steps of 8-bit brightness, for 4K after scaling to 1080p.
+
+### Estimated size
+
+Under the output name *Prepare* shows about how big the result will be. The Manager learns it from your finished jobs – resolution, preset, RF, bitrate of the source and the grain of the film. *Little saved* means that the result will probably have more than three quarters of the source; the tooltip then says with which RF it would be clearly smaller. The estimate is approximate: eight results out of ten fit into the range in the tooltip.
+
+### Try the settings on one place of the film
+
+In the job editor, on the *Dimensions* tab, turn on **Real encode**. A worker encodes five seconds around the frame you see with the current settings of the editor, and the *After encoding* preview then shows the real result instead of just the cropped source. Switch to *100 %* and hold the picture to compare it with the source – you see right away how much grain and detail is left. Below the preview is the bitrate of this place. After you try more places, there is also the average and an estimate of how much space the picture of the whole film would take. *Try all 10 places* goes through them by itself.
+
+When you change the RF or the encoder preset, the place is encoded again, and you can go back to values you already tried without waiting. The sample is always encoded by a worker, never by the Manager, also while it converts films (see *Help prepare jobs*).
+
+How much a different RF changes this particular film is shown by **Compare RF on samples of the film** on the *Video* tab. A worker encodes four places with the current RF, a lower one and a higher one, and shows for each how much space the picture of the whole film would take. Pick a value with a click; *Show the picture* opens it in the preview right away.
+
+### Sample with sound
+
+The ▶ button next to an audio track, next to subtitles and above the preview plays 25 seconds of the film right in the browser. Use it for a quick check of the language, a commentary, forced subtitles or the crop. You can change the place in the film, the audio track and the subtitles below the picture. On a disc, every title in the list of titles has a **Sample**, so you can find out which bonus is which without creating a job.
+
+A worker prepares the sample, or the Manager when there is no worker. The picture is at most 1280×720 and encoded with a fast preset, HDR in standard colors – judge the quality of the result by *Real encode*. Samples are kept in the preview cache, so they play right away the second time.
 
 ## Weighted slots
 
@@ -41,6 +81,7 @@ When it is on:
 - **Right now** – the job starts on the computer where it will be done first. Other encodes there are paused and continue afterwards.
 - **Next** – the first free place on the computer where it will be done first.
 - **Last** – after all others.
+- **Done by…** – choose a day and an hour, for a single film or for several at once (a whole season before the weekend). The film gets its turn so that it is done in time, with a small reserve because estimates are never exact; others wait for it only when necessary. When it would not make it next to another encode, it gets the computer for itself. If it cannot be done in time at all, the menu says so in advance and the film goes as soon as possible.
 - **Only on… / Not on…** – chosen workers. This applies even when the smart queue is turned off later.
 
 ## CPU encoding into `.mkv`
@@ -66,7 +107,7 @@ Jobs prepared in the web interface follow your languages. Choose them in the fir
 
 - **No language chosen** – all audio tracks and subtitles stay, with the languages in the order of the source.
 - **Languages chosen** – they stay in your order, the first one is yours, and tracks without a language come after them. The other languages are left out, or kept at the end. A film that has none of your languages keeps the best audio track of each language it has and waits for a check.
-- **Commentaries** – kept at the end of their language, or left out. They are recognized by the name of the track, which Blu-ray discs do not have.
+- **Commentaries and audio description** – kept at the end of their language, or left out. They are recognized by the name of the track and, because Blu-ray discs have no names, by the sound too: when a film has more tracks in one language, a worker compares them with the main one at a few places. A commentary is the film turned down with somebody talking over it, an audio description is the same film with an extra voice in quiet places. The track gets a name and the *commentary* or *visually impaired* mark in the MKV, and it is never used as the fallback AC3. The comparison can be turned off in Settings → Prepare.
 - **Fallback AC3** – for devices that cannot play TrueHD, DTS-HD MA, LPCM or FLAC: for every language, only for the first one, or off. Until you set it, every language you chose gets one; with no languages chosen only the first language of the film. The track is named *Compatibility Track*; you can change the name in the job editor (*Audio → Name*).
 
 A preset can have its own rules (the cog next to it in *Presets*) – for example Japanese first for anime. When you change its languages or the audio order, HB Cluster asks whether to change the other presets too.
@@ -77,13 +118,15 @@ The HB Cluster presets come in both codecs. *Settings → Prepare → Codec* swi
 
 | | H.265 presets | AV1 presets |
 |---|---|---|
-| Encoder | x265 10-bit, *slow* | SVT-AV1 10-bit, preset 3 |
+| Encoder | x265 10-bit, *medium* with the RDOQ of *slow* | SVT-AV1 10-bit, preset 3 |
 | Picture at the preset quality | reference | slightly better |
 | File size | reference | about a fifth smaller; for films shot on film it depends on the grain (below) |
-| Encoding time | reference | about the same, often shorter |
+| Encoding time | reference | usually one and a half to two times longer |
 | Playback | practically every TV and player | newer devices only – for the others the media server has to transcode the film |
 
 The numbers come from measuring short scenes of real films (VMAF NEG, XPSNR and SSIMULACRA2); a particular film can differ a lot in both directions.
+
+**Why *medium* and not *slow*.** Most of what x265 does extra at *slow* costs half of the time and cannot be seen in the result. The one thing that matters is RDOQ (`rdoq-level=2:psy-rdoq=1.0`), so the H.265 presets keep it. On short scenes of 48 films, from clean to very grainy, the file size, picture quality and grain came out the same as with plain *slow*, and encoding took half the time. The exception are clean hand-drawn cartoons, where *slow* makes the file up to a quarter smaller – for those change the encoder preset in the job or in your own copy of the preset. *4K Purist* stays at *slower*. Jobs that wait in the queue with an older version of these presets get the new one by themselves, unless you changed their encoder preset or options.
 
 **Film grain – two Analog presets.** Grain is random, so it takes most of the space in a film shot on film. AV1 offers two ways:
 
@@ -120,17 +163,18 @@ After every conversion the worker compares the picture of the finished file with
 
 - **The film is not saved** when HDR turned into SDR, the color space changed or bits were lost, or when a Dolby Vision profile 5 film (no HDR10 base, for example some WEB-DL releases) lost its metadata – it would have wrong colors on every TV. Another worker then gets the job.
 - **The film is saved with a label** when it lost Dolby Vision or HDR10+ but its HDR10 is fine, or when HDR was encoded by an encoder that writes only 8 bits (H.264, some graphics cards). Hovering the label says why.
+- *Prepare* says *Dolby Vision will be lost* in advance when the source has profile 8.1 without mastering display data – HandBrake leaves Dolby Vision out of such a film and the result is HDR10.
 - Only x265 and SVT-AV1 in 10 bits write Dolby Vision and HDR10+. The tool sets from version 2.16.0 keep them on Windows and on Linux.
 - *Video → HDR* in the job editor turns off HDR10+, Dolby Vision or both. The HandBrake GUI stores this option in its queue but does not use it when converting, so a job from the HandBrake GUI converts like in the GUI until you change the option in the editor.
 
 ## Storage: NAS paths and HTTP relay
 
 - Workers with access to the shared `/inputs` and `/outputs` read the source directly from the NAS, encode on a fast local disk (temp) and upload the finished file.
-- A worker without shared folders (e.g. a laptop elsewhere) gets the source and sends the result **through the Manager (HTTP relay)**. There is nothing to turn on: leave its Inputs and Outputs folders empty (Linux: no `/inputs` and `/outputs` volumes). A worker that has its folders set but cannot see them for a minute (NAS share disconnected, a laptop away from home) switches to the transfer through the Manager by itself, and back once the folders are available again. After a network outage the transfer continues where it stopped, and the result is sent in parts, so a reverse proxy that limits the size of a request does not matter.
+- A worker without shared folders (e.g. a laptop elsewhere) gets the source and sends the result **through the Manager (HTTP relay)**. There is nothing to turn on: leave its Inputs and Outputs folders empty (Linux: no `/inputs` and `/outputs` volumes). A worker that has its folders set but cannot see them for a minute (NAS share disconnected, a laptop away from home) switches to the transfer through the Manager by itself, and back once the folders are available again. After a network outage the transfer continues where it stopped, and the result is sent in parts, so a reverse proxy that limits the size of a request does not matter. From a Blu-ray or DVD folder such a worker downloads only the chosen title, not the whole disc.
 - The card of a worker that cannot see its folders shows *Through the Manager* in orange and says what to check. *Folders unavailable* means that the Manager cannot see them either (NAS off) – the jobs wait until the folders are back.
 - Two worker settings decide what uses the worker's local disk: **Output to local disk first** (the finished video is written locally and copied to Outputs at the end; Smart Pre-Mux needs it) and **Copy source to local disk** (*Never*, *ISO only*, *ISO & BDMV*, *All formats* – the whole source is copied before encoding). Jobs on one worker with the same source share one copy: the source is copied only once and the other jobs wait for it. A job that encodes only part of a film (seconds, frames or some chapters) never copies the whole source; HandBrake reads just that part from the shared folder.
 - When the local temp disk is too small for a job, the worker reads or writes directly over the network instead.
-- **Storage guard** – when the output disk gets below the minimum free space, workers keep finished movies on their own disk (as long as they have at least 25 GB free in temp) and upload them once you free up space.
+- **Storage guard** – when the output disk gets below the minimum free space, workers keep finished movies on their own disk (as long as they have at least 25 GB free in temp) and upload them once you free up space. When a worker runs out of space, another one with enough of it takes over its finished films, so the first can keep converting. The copy is checked with SHA-256 before the original is deleted.
 
 ## Encoding tools
 

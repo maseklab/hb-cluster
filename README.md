@@ -131,6 +131,7 @@ Then add workers from the Manager – see **[Workers](docs/workers.md)** (Window
 
 - **[Encoding & features](docs/encoding.md)** – Prepare, weighted slots, CPU `.mkv` pipeline, languages, H.265 or AV1, graphics card encoding (beta), Blu-ray / ISO, Pre-Mux, HDR and Dolby Vision, HTTP relay, storage guard, tool sets, time estimates.
 - **[Workers](docs/workers.md)** – Windows and Linux installation, graphics cards, ARM, startup and power modes, updates.
+- **[NAS: Synology, Unraid, TrueNAS](docs/nas.md)** – installation on each system and who owns the finished films.
 - **[Security & remote access](docs/security.md)** – web sign-in, passkeys, worker approval, HTTPS, reverse proxy, host mode.
 - **[FAQ & troubleshooting](docs/faq.md)**
 - **[Changelog](CHANGELOG.md)**
@@ -142,8 +143,6 @@ HB Cluster has **no telemetry**. The Manager connects only to GitHub (update che
 ## Roadmap
 
 - **Prepare out of beta** – after more discs and films have gone through it; also Smart Pre-Mux.
-- **Presets from the picture** – suggest *Analog* or *Digital* from the film itself (grain, noise), not only from its year.
-- **Recommended graphics card slots** – from a short test, as CPU slots already are; your own values stay.
 - **TrueNAS and Unraid** – tested installation and ready-made templates.
 - **Turbo mode** – split one long movie into segments, encode them on all workers at once and join them.
 - **ARM** – leave beta after more testing on real devices (Raspberry Pi, ARM NAS).
