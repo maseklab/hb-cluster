@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to HB Cluster (HB Manager and HB Workers) are documented in this file. The format is based on Keep a Changelog and the project uses Semantic Versioning.
 
-## [2.19.0] - Unreleased
+## [2.19.0] - 2027-01-01
 ### Added
 - **Smart queue:** the Manager learns from finished jobs how fast each worker is and plans which film goes where and when, so the whole queue is done sooner – never later than without it – and most films much sooner. After the update it only shows the plan and compares both ways on your own films; turn it on in Settings → General. While it is on, it also decides where 4K goes (*Resolution* and *Prefer 4K* of the workers are not used), and a 4K film waits for a faster machine rather than being encoded for more than 24 hours on a slow one.
 - **Start and end of every waiting job:** each one says where and when it starts, when it will be done and why. *Plan* shows the same as a timeline for each computer, and how much sooner everything would be done with one that sleeps or is switched off.
