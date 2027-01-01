@@ -41,8 +41,8 @@
 
 - 🎯 **Your settings, per title** – nothing is decided by a global rule; every job keeps exactly what you set, in the browser or in HandBrake. A whole folder with one preset works too.
 - 🧭 **Prepare jobs in the browser (beta)** – disc titles like in MakeMKV (main film, other cuts, bonuses, TV series episodes), your audio and subtitle languages as rules, H.265 and AV1 presets for *Analog* and *Digital* films, names for Plex, Jellyfin, Emby or Kodi, and a job editor with the options of the HandBrake GUI, including the BM3D, Deband and audio filters of HandBrake 1.12.
-- 🖥️ **All your machines at once** – Windows PCs and laptops, Linux servers in Docker, also on ARM such as a Raspberry Pi (beta); your queue is distributed across workers by **weighted slots** (4K = 4, 1080p = 2, SD = 1), with AUTO / ECO / E-core / NIGHT power modes so your desktop stays usable. *(Splitting one movie across workers is planned as Turbo mode.)*
-- 🗓️ **Smart queue** – the Manager learns how fast each machine really is and plans which film goes where and when, so the whole queue is done sooner. Every waiting film says when it starts and when it will be done; one icon puts it first, last or on a chosen machine. You can turn it on or only watch the plan.
+- 🖥️ **All your machines at once** – Windows PCs and laptops, Linux servers in Docker, also on ARM such as a Raspberry Pi (beta); your queue is distributed across workers by **weighted slots** (4K = 4, 1080p = 2, SD = 1), with AUTO / ECO / E-core / NIGHT power modes so your desktop stays usable. A new worker measures its speed for two minutes and sets its slots by it. *(Splitting one movie across workers is planned as Turbo mode.)*
+- 🗓️ **Smart queue** – the Manager learns how fast each machine really is and plans which film goes where and when, so the whole queue is done sooner. Every waiting film says when it starts and when it will be done; one icon puts it first, last or on a chosen machine, and a sleeping computer can be woken up from the Manager. You can turn it on or only watch the plan.
 - 🎮 **Graphics cards too (beta)** – NVIDIA NVENC and Intel Quick Sync on Windows and Linux workers, AMD on Windows. A job goes only to a worker that has tested exactly its encoder, and every card has its own slots – a worker can encode on its CPU and its graphics card at the same time. If a card skips frames while reading the source, the worker notices and encodes the film again with decoding on the processor.
 - 🧰 **The same tools on every worker** – HandBrakeCLI, FFmpeg, MKVToolNix and 7-Zip come as one tool set, built from the official sources and tested by GitHub Actions in this repository. The Manager verifies it and hands it out, so the whole cluster encodes with the same versions; new tool versions can come without waiting for the next HB Cluster version.
 - 💿 **Blu-ray folders and `.iso` (also images that HandBrake cannot open), HDR and Dolby Vision** – playlist (`.MPLS`) selection and optional Smart Pre-Mux (beta), lossless LPCM, DTS core, forced subtitles that players turn on by themselves, SDH and commentary flags kept, audio that begins late filled so that Plex can transcode the film; after every conversion the worker checks HDR10, HDR10+, Dolby Vision, colors and bit depth against the source.
@@ -106,13 +106,17 @@ Then add workers from the Manager – see **[Workers](docs/workers.md)** (Window
 
 <p align="center"><img src="docs/screenshots/prepare.png" alt="Prepare – films from the NAS with suggested presets, audio and subtitles" width="900"></p>
 
+<p align="center"><img src="docs/screenshots/plan.png" alt="Smart queue – plan of the whole queue for every computer" width="900"></p>
+
 | Monitoring | Workers | Phone |
 |---|---|---|
 | <img src="docs/screenshots/monitoring.png" alt="Monitoring" width="420"> | <img src="docs/screenshots/workers.png" alt="Workers" width="420"> | <img src="docs/screenshots/mobile.png" alt="Phone" width="200"> |
 
-<p align="center"><img src="docs/screenshots/demo.gif" alt="Demo: queue with live encoding progress, workers and monitoring (time-lapse)" width="900"></p>
+<p align="center"><img src="docs/screenshots/themes.png" alt="The same queue in five color themes: dark, light, OLED black, graphite and high contrast" width="900"></p>
 
-<sub>Screenshots show a demo cluster with the open movies of the <a href="https://studio.blender.org/films/">Blender Studio</a> (CC BY); the animation is sped up.</sub>
+<p align="center"><img src="docs/screenshots/demo.gif" alt="Demo: queue with live encoding progress, plan, workers and monitoring (time-lapse)" width="900"></p>
+
+<sub>Screenshots show a demo cluster with the open movies of the <a href="https://studio.blender.org/films/">Blender Studio</a> (CC BY) and classics in the public domain; the animation is sped up.</sub>
 
 ## Requirements
 
@@ -139,7 +143,7 @@ HB Cluster has **no telemetry**. The Manager connects only to GitHub (update che
 
 - **Prepare out of beta** – after more discs and films have gone through it; also Smart Pre-Mux.
 - **Presets from the picture** – suggest *Analog* or *Digital* from the film itself (grain, noise), not only from its year.
-- **Recommended worker settings** – CPU and graphics card slots suggested from the hardware and a short test; your own values stay.
+- **Recommended graphics card slots** – from a short test, as CPU slots already are; your own values stay.
 - **TrueNAS and Unraid** – tested installation and ready-made templates.
 - **Turbo mode** – split one long movie into segments, encode them on all workers at once and join them.
 - **ARM** – leave beta after more testing on real devices (Raspberry Pi, ARM NAS).

@@ -687,6 +687,8 @@ def preset_from_task(task: dict, base: dict, name: str, description: str = "") -
         p["PictureDenoisePreset"] = _k(t.get("DenoisePreset"), "ShortName", "medium")
         p["PictureDenoiseTune"] = _k(t.get("DenoiseTune"), "ShortName", "none")
     p["PictureDenoiseCustom"] = str(t.get("CustomDenoise") or "")
+    if "PictureBM3DPreset" in p:                          # preset HandBrake 1.12 má BM3D zvlášť; filtr úlohy je výš (2.19.0-dev.7)
+        p["PictureBM3DPreset"], p["PictureBM3DCustom"] = "off", ""
     ve = t.get("VideoEncoder")
     p["VideoEncoder"] = _k(ve, "ShortName", "x265_10bit")
     p["VideoQualityType"] = int(t.get("VideoEncodeRateType") or 2)
@@ -703,7 +705,8 @@ def preset_from_task(task: dict, base: dict, name: str, description: str = "") -
     fr = t.get("Framerate")
     p["VideoFramerate"] = ("%g" % float(fr)) if fr else "auto"
     p["VideoFramerateMode"] = _FR_NAME.get(int(t.get("FramerateMode") or 0), "vfr")
-    p["VideoPasshtruHDRDynamicMetadata"] = _HDR_NAME.get(int(t.get("PasshtruHDRDynamicMetadata") or 0), "all")
+    if t.get("PasshtruHDRDynamicMetadata") is not None:       # úloha, která to neurčuje, nechá volbu presetu
+        p["VideoPasshtruHDRDynamicMetadata"] = _HDR_NAME.get(int(t.get("PasshtruHDRDynamicMetadata") or 0), "all")
     p["VideoColorRange"] = {0: "auto", 1: "limited", 2: "full"}.get(int(t.get("VideoColourRange") or 0), "auto")
     p["ChapterMarkers"] = bool(t.get("IncludeChapterMarkers", True))
     return p

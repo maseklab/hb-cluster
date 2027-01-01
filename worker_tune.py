@@ -200,18 +200,18 @@ def _run(w: str, j: dict):
         res = svc.run_on(w, "bench", {"v": BENCH_VER, "secs": float(os.environ.get("HB_TUNE_SECS") or 25)}, stop, status, lambda x: j.update(frac=x))
     except Exception as e:
         res = {"err": f"{type(e).__name__}: {e}"[:200]}
-    finally:
-        with _lock:
-            _jobs.pop(w, None)
-            mc.worker_bench_busy.discard(w)
     try:
         _finish(w, j, res if isinstance(res, dict) else {})
     except Exception as e:
         mc.logger.error(f"Worker tune {w}: {e}", exc_info=True)
+    finally:                                               # až s uloženým výsledkem – dřív mohl worker dostat film podle starého nastavení, nebo druhý test
+        with _lock:
+            _jobs.pop(w, None)
+            mc.worker_bench_busy.discard(w)
 
 
 def _finish(w: str, j: dict, res: dict):
-    if res.get("cancelled") or res.get("err") == "cancelled":
+    if res.get("cancelled") or res.get("err") == "cancelled" or j["stop"].is_set():       # zrušený nebo smazaný worker, i když výsledek zrovna došel
         if not j["stop"].is_set():                         # worker mezitím odešel; nový se otestuje, až se vrátí
             _errors[w] = "gone"
         mc.append_manager_log(mc.T("tune_log_cancel", w))

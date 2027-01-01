@@ -573,8 +573,11 @@ def run_on(worker: str, kind: str, args: dict, should_stop, on_status=None, on_f
                 on_status("worker" if st == "run" else "wait", worker)
     finally:
         with _cv:
-            if _tasks.get(tid) is t and t["state"] in ("done", "wait"):
-                _tasks.pop(tid, None)
+            if _tasks.get(tid) is t:
+                if t["state"] == "run":                     # nikdo už na výsledek nečeká, worker ať skončí (2.19.0-dev.7)
+                    _cancel_locked(t)
+                elif t["state"] != "cancel":
+                    _tasks.pop(tid, None)
             _changed_locked()
 
 

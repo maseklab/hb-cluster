@@ -1765,7 +1765,7 @@ def worker_leaving(data: LeavingData, request: Request):
                     mc.job_heartbeats[j.id] = time.time()
                     kept.append((j.id, j.original_filename))
                     continue
-                mc.note_left_job(j.id, w, bool(getattr(j, "is_paused", False)))
+                mc.note_left_job(j, w)
                 mc.reset_job_for_requeue(j, priority=mc.next_top_priority(db), clear_errors=True)
                 j.error_code = mc.ERR_WORKER_LEFT
                 j.error_detail = f"{reason}|{w}"
@@ -3024,6 +3024,7 @@ RELAY_PARTS_KEEP_S = 24 * 3600
 _relay_parts = None                  # cesta rozdělaného souboru → id úlohy (None = ještě nenačteno z disku)
 _relay_busy = set()                  # rozdělané soubory, do kterých se právě zapisuje
 _relay_parts_lock = threading.Lock()
+_relay_parts_save_lock = threading.Lock()
 
 
 def _relay_finals_load_locked():
@@ -3058,6 +3059,14 @@ def _relay_finals_save_locked():
         mc.logger.warning(f"relay_finals.json: {e}")
 
 
+def _relay_finals_forget(ids):
+    """Dokončené úlohy znovu do fronty: nový film dostane nové jméno, dřívější výsledek zůstane (2.19.0-dev.7)."""
+    with _relay_final_lock:
+        _relay_finals_load_locked()
+        if [i for i in ids if _relay_final_paths.pop(i, None)]:
+            _relay_finals_save_locked()
+
+
 def _relay_parts_update(add: dict = None, drop=()) -> dict:
     """Seznam rozdělaných nahrávání (v /data, ať úklid funguje i po restartu Manageru); vrací jeho kopii."""
     global _relay_parts
@@ -3077,9 +3086,11 @@ def _relay_parts_update(add: dict = None, drop=()) -> dict:
 
 
 def _relay_parts_save():
-    with _relay_parts_lock:
+    with _relay_parts_save_lock:                 # zapisuje jen jeden; seznam se zamkne jen na chvíli kopírování (2.19.0-dev.7)
+        with _relay_parts_lock:
+            data = dict(_relay_parts or {})
         try:
-            mc.atomic_write_json(_RELAY_PARTS_FILE, dict(_relay_parts or {}))
+            mc.atomic_write_json(_RELAY_PARTS_FILE, data)
         except Exception as e:
             mc.logger.warning(f"relay_uploads.json: {e}")
 
@@ -3281,11 +3292,10 @@ async def relay_upload_output_file(
     d_fn, want_p = await anyio.to_thread.run_sync(_relay_target, job_id, request, worker_name, dest_filename, subfolder)
     tmp_p = _relay_part_file(want_p, job_id, upload_id if parts else secrets.token_hex(4))
     keep = False                                   # rozdělaný soubor po chybě nechat (nahrávání po částech na něj naváže)
-    if parts:
-        with _relay_parts_lock:
-            if tmp_p in _relay_busy:
-                raise HTTPException(status_code=503, detail="relay_part_busy")     # předchozí pokus ještě doběhne
-            _relay_busy.add(tmp_p)
+    if parts:                                      # jen ve smyčce serveru, zámek netřeba – a na zámek by čekal celý Manager
+        if tmp_p in _relay_busy:
+            raise HTTPException(status_code=503, detail="relay_part_busy")         # předchozí pokus ještě doběhne
+        _relay_busy.add(tmp_p)
     try:
         if parts:
             keep = True
@@ -3360,6 +3370,9 @@ def _resume_left_job(job, worker_name: str, lj: dict):
         job.error_detail = None
     if lj:
         setattr(job, "is_paused", bool(lj.get("paused")))
+        if lj.get("frozen"):                                 # stála kvůli Hned teď: po té úloze zase pokračuje sama (2.19.0-dev.7)
+            job.frozen_for = int(lj["frozen"])
+            sq.note_frozen()
         mc.append_manager_log(mc.T("api_worker_back_continues", worker_name, job.id, job.original_filename))
 
 
@@ -3749,6 +3762,7 @@ def _get_next_job_locked(
                     chosen.error_detail = None
                 setattr(chosen, "disk_hold_reason", "")
                 db.commit()
+                set_tx_immediate(False)                  # zbytek už jen čte – zámek databáze ať mají ostatní (2.19.0-dev.7)
                 db.refresh(chosen)
 
                 jid = chosen.id
@@ -3783,8 +3797,11 @@ def _get_next_job_locked(
                     pm_fail = prep.premux_fail_for(db, chosen, version, j_pl) if eff_premux else None
                     devs = ad.store_premux_known(getattr(chosen, "hbc_devs", None), pm_fail)
                     if devs != (getattr(chosen, "hbc_devs", None) or ""):
+                        db.commit()                      # konec čtení; zápis je nová transakce se zámkem od začátku
+                        set_tx_immediate(True)
                         chosen.hbc_devs = devs
                         db.commit()
+                        set_tx_immediate(False)
                     if pm_fail:
                         eff_premux = False
                         mc.append_manager_log(mc.T("api_premux_known_fail", jid, chosen.original_filename, f"#{pm_fail['job_id']}"))
@@ -3980,10 +3997,12 @@ def _pop_revoke_note(job_id: int, worker: str):
 
 
 def _hdr_worker_name(request) -> str:
+    """Jméno workeru z požadavku; se zapnutým schvalováním náhradou to, na které je vázaný jeho klíč."""
     try:
-        return urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80].strip()
+        n = urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80].strip()
     except Exception:
-        return ""
+        n = ""
+    return n or str(getattr(getattr(request, "state", None), "worker_bound_name", "") or "").strip()[:80]
 
 
 def _owner_gone(owner: str) -> bool:
@@ -4352,6 +4371,12 @@ def _update_job_phase(job_id: int, new_status: str, reset_transfer: bool = False
                 # hlášení, které doběhlo až po odhlášení workeru (2.16.0-dev.19): úloha už je ve frontě (nebo čeká hotový
                 # film na jeho návrat) a fáze končícího převodu na tom nic nemění
                 return {"success": False, "status": "LEFT"}
+            if job and job.status in ("WAITING", "PAUSED"):
+                # úloha mezitím spadla do fronty (výpadek spojení), worker na ní ale pořád dělá: má ji zase on, jako u průběhu. Odložená
+                # zůstane odložená. Dřív z ní byla běžící úloha bez workeru (2.19.0-dev.7).
+                if job.status == "PAUSED" or not w_name or not _claim_waiting_job(db, job_id):
+                    return {"success": False, "status": job.status}
+                job.worker_name = w_name
             if job and job.status not in ["CANCELLED", "COMPLETED", "ERROR"]:
                 mc.job_heartbeats[job_id] = time.time()
                 job.status = new_status
@@ -5316,7 +5341,7 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
     aff = 0
     # Ruční akce do logu Manageru (2.15): klíč textu → [(číslo, název)]; zapíše se až po uložení do databáze.
     # Přesuny ve frontě se nezapisují.
-    acted = {}
+    acted, again = {}, []
 
     def _note(key, j):
         if j is not None:
@@ -5429,6 +5454,8 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
                             aff += 1
                             continue
                         _note("api_jobs_requeued_user", j)
+                        if j.status == "COMPLETED":
+                            again.append(j.id)
                         top = j.status not in stay
                         mc.reset_job_for_requeue(j, priority=bp if top else None, reset_attempts=True, clear_errors=True)
                         bp += int(top)
@@ -5475,6 +5502,8 @@ def api_v2_jobs_action(req: V2JobActionRequest, request: Request):
     except Exception as e:
         mc.logger.error(f"Error in api_v2_jobs_action ({act}): {e}")
         raise HTTPException(status_code=503, detail="database_busy")
+    if again:
+        _relay_finals_forget(again)
     for key, rows in acted.items():
         mc.log_user_job_action(key, rows)
     return {"ok": True, "affected": aff}
@@ -5588,7 +5617,7 @@ def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
     log_key, log_rows = "", []   # ruční akce do logu Manageru (2.15) – zapíše se až po uložení do databáze
 
     try:
-        with db_scope(commit=True) as db:
+        with db_scope(commit=True, immediate=True) as db:
             if req.action == "rename_diff":
                 ren_c = 0
                 for g in df_g:
@@ -5612,6 +5641,7 @@ def api_v2_resolve_duplicates(req: V2DuplicatesResolveRequest):
                             del_ids.append(x["id"])
 
                 del_c = 0
+                del_ids = [i for (i,) in db.query(models.Job.id).filter(models.Job.id.in_(del_ids), models.Job.status.notin_(mc.ACTIVE_JOB_STATUSES)).all()]
                 if del_ids:
                     names = {x["id"]: x.get("original_filename") for g in t_grps for x in g}
                     with mc.media_cache_lock:
@@ -5974,6 +6004,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     .all()
                 ):
                     setattr(j, "is_paused", target_freeze)
+                    if target_freeze:                  # stál kvůli Hned teď: teď stojí, protože to chce uživatel – sám se nerozběhne (2.19.0-dev.7)
+                        j.frozen_for = 0
                     mc.job_heartbeats[j.id] = time.time()
                 if target_freeze:
                     mc.append_manager_log(mc.T("api_all_running_jobs_frozen"))
@@ -6101,6 +6133,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                             continue
                         if sk not in ("default_staging_mode", "default_power_mode"):
                             vs = re.sub(r'[<>:"/\\|?*]', '_', vs)
+                        if sk == "ineffective_subfolder":
+                            vs = prep_rules.fix_win_reserved(vs.strip(" ."))      # „..“ by film uložil mimo Outputs
                         if vs:
                             setattr(mc.AppState, sk, vs)
                 for pk in (
@@ -6122,7 +6156,7 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                 if prep_changed:
                     prep.ENGINE.bump()
                 if "auto_update_binaries" in req.settings:
-                    mc.toolsets.tick(force=True)   # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
+                    after_tx(lambda: mc.toolsets.tick(force=True))      # zapnutá automatika na kanálu dev → hned přejít na nejnovější sadu
         if smart_mode and sq.set_mode(smart_mode):
             mc.save_manager_config()
     except HTTPException:

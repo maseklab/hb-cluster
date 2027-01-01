@@ -56,7 +56,7 @@ import hb_compat as hbx  # noqa: E402  (úlohy z HandBrake 1.12, 2.17.0-dev.1)
 import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.19.0-dev.6"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.19.0-dev.7"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -720,8 +720,8 @@ class LogFileWriter:
             self._q.append(op)
             self._seq += 1
             seq = self._seq
+            self._ensure()                       # pod zámkem, ať vlákno nevznikne dvakrát
             self._cv.notify()
-        self._ensure()
         return seq
 
     def wait(self, seq: int = 0, timeout: float = 2.0) -> bool:
@@ -1134,6 +1134,7 @@ DB_MIGRATION_COLS = [
     ("jobs", "frozen_for", "INTEGER DEFAULT 0"),
     ("worker_policies", "night_hours", "VARCHAR DEFAULT ''"),     # 2.19.0-dev.4 – vlastní hodiny režimu NIGHT
     ("worker_policies", "tune", "VARCHAR DEFAULT ''"),            # 2.19.0-dev.6 – krátký test rychlosti workeru
+    ("prep_done", "part", "INTEGER DEFAULT 0"),                  # 2.19.0-dev.7 – převedený byl jen kousek filmu nebo bonus
 ]
 
 # Indexy přidané po 2.12.0 (CREATE INDEX IF NOT EXISTS …). Všechny dosavadní jsou v models.py a měla je už 2.12.0;
@@ -2427,6 +2428,7 @@ def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: i
                 "reason": "",
             }
 
+        active_upload_reservations.pop(job_id, None)      # na film místo není: rezervace z minulého pokusu nesmí blokovat ostatní (2.19.0-dev.7)
         missing_gb = max(0.1, (needed_b - avail_b) / (1024**3))
         reason_str = T("mgr_insufficient_space_outputs_gb", f'{free_b / 1024 ** 3:.1f}', f'{other_reserved / 1024 ** 3:.1f}', f'{file_size_bytes / 1024 ** 3:.1f}', f'{AppState.min_free_output_gb:.0f}', f'{missing_gb:.1f}')
         return {
@@ -2464,7 +2466,7 @@ ERR_NO_DV = "ERR_NO_DV"                        # film s Dolby Vision dostal work
 ERR_HB_OLD = "ERR_HB_OLD"                      # úloha potřebuje HandBrake 1.12, worker má starší; error_detail = "co|verze|worker"
 JOB_INFO_CODES = (ERR_WORKER_LEFT, ERR_PAUSED_WORKER_GONE, ERR_NO_DV, ERR_HB_OLD)   # vrácení do fronty, které není chyba převodu
 worker_left = {}                               # worker → {"ts": čas, "reason": důvod}
-left_jobs = OrderedDict()                      # id úlohy → {"worker", "ts", "paused"} (do dalšího převzetí úlohy)
+left_jobs = OrderedDict()                      # id úlohy → {"worker", "ts", "paused", "frozen"} (do dalšího převzetí úlohy)
 worker_left_lock = threading.Lock()
 
 worker_versions = {}
@@ -2541,6 +2543,7 @@ worker_telemetry_history = {}
 # Poslední známé údaje workerů pro kartu offline workeru (2.15.0-dev.21, tabulka worker_info): jméno → {"telemetry", "version", "ts"}
 worker_last_info = {}
 worker_last_info_lock = threading.Lock()
+_worker_info_write_lock = threading.Lock()
 _worker_info_saving = set()      # workery, jejichž údaje se právě ukládají na pozadí (2.15.0-dev.23)
 worker_handshakes = {}
 active_handshake_tokens = {}
@@ -3892,10 +3895,8 @@ FAILS_4K, FAILS_4K_DAYS = 2, 14  # tolik různých 4K filmů na workeru selhalo 
 
 def worker_smart_limit(w_name: str) -> str:
     """Chytrá fronta si o rozlišení rozhoduje sama podle toho, jak rychle worker převádí (2.19.0-dev.4, přání autora). Co ji omezí:
-    new = ještě nic nepřevedl, zatím platí jeho nastavení Rozlišení; memory = na 4K má málo paměti; fails = 4K na něm opakovaně
-    selhalo; "" = nic."""
-    if (w_name, "cpu") not in eta_model_now().recent:
-        return "new"
+    memory = na 4K má málo paměti; fails = 4K na něm opakovaně selhalo – obojí i u workeru, který ještě nic nepřevedl (2.19.0-dev.7);
+    new = ještě nic nepřevedl, zatím platí jeho nastavení Rozlišení; "" = nic."""
     ram = _eta_num((worker_telemetry.get(w_name) or {}).get("ram_total_gb") or (worker_display_info(w_name)["telemetry"] or {}).get("ram_total_gb"))
     if 0 < ram < RAM_4K_GB:
         return "memory"
@@ -3903,7 +3904,9 @@ def worker_smart_limit(w_name: str) -> str:
     bad = sum(1 for rec in list(job_failed_on.values()) if (rec.get(w_name) or {}).get("4k") and rec[w_name]["ts"] > since)
     with eta_lock:
         good = bad >= FAILS_4K and any(x["w"] == w_name and x["px"] > 3.2e6 and not x["gpu"] for x in eta_samples)
-    return "fails" if bad >= FAILS_4K and not good else ""
+    if bad >= FAILS_4K and not good:
+        return "fails"
+    return "" if ("speed", w_name, "cpu") in eta_model_now().b else "new"      # rychlost má každý, kdo kdy něco převedl
 
 
 def worker_takes_job_resolution(pol, job, smart: bool = None, limit: str = None) -> bool:
@@ -4570,7 +4573,11 @@ def _save_worker_info(w_name: str, new: dict):
     počká na zámek místo chyby „database is locked“ (WAL). Po neúspěchu do logu nic – zkusí se znovu při dalším hlášení."""
     ok = False
     prev_imm = set_tx_immediate(True)
+    _worker_info_write_lock.acquire()                             # zápisy po jednom a vždy s posledním odhlášením, ne s tím ze začátku vlákna (2.19.0-dev.7)
     try:
+        with worker_last_info_lock:
+            left = (worker_last_info.get(w_name) or {}).get("left")
+        new = dict({k: v for k, v in new.items() if k != "left"}, **({"left": left} if left else {}))
         payload = json.dumps(new, ensure_ascii=False)
         for attempt in range(3):
             db = SessionLocal()
@@ -4591,11 +4598,13 @@ def _save_worker_info(w_name: str, new: dict):
     except Exception:
         pass
     finally:
+        _worker_info_write_lock.release()
         set_tx_immediate(prev_imm)
         with worker_last_info_lock:
             _worker_info_saving.discard(w_name)
             if ok:
-                worker_last_info[w_name] = new
+                left = (worker_last_info.get(w_name) or {}).get("left")
+                worker_last_info[w_name] = dict({k: v for k, v in new.items() if k != "left"}, **({"left": left} if left else {}))
 
 
 def wait_worker_info_saved(timeout: float = 10.0) -> bool:
@@ -4720,10 +4729,11 @@ def _store_worker_left(w_name: str, inf):
             _worker_info_saving.discard(w_name)
 
 
-def note_left_job(job_id: int, w_name: str, paused: bool):
-    """Úloha vrácená do fronty, protože se její worker odhlásil. Po probuzení počítače v ní smí pokračovat."""
+def note_left_job(job, w_name: str):
+    """Úloha vrácená do fronty, protože se její worker odhlásil. Po probuzení počítače v ní smí pokračovat – i s tím, jestli stála a jestli
+    kvůli úloze Hned teď (frozen; bez něj by ji po ní už nikdo nepustil, 2.19.0-dev.7)."""
     with worker_left_lock:
-        _lru_set(left_jobs, int(job_id), {"worker": w_name, "ts": time.time(), "paused": bool(paused)}, 500)
+        _lru_set(left_jobs, int(job.id), {"worker": w_name, "ts": time.time(), "paused": bool(getattr(job, "is_paused", False)), "frozen": int(getattr(job, "frozen_for", 0) or 0)}, 500)
 
 
 def left_job(job_id: int, w_name: str) -> dict:
@@ -7676,7 +7686,7 @@ def check_zombie_jobs():
                 if left and now_t - left["ts"] > LEAVE_LATE_S:
                     # worker se odhlásil, ale úlohu se tehdy vrátit nepodařilo (třeba obsazená databáze) – 2.16.0-dev.19
                     w_gone = j.worker_name
-                    note_left_job(j.id, w_gone, bool(getattr(j, "is_paused", False)))
+                    note_left_job(j, w_gone)
                     reset_job_for_requeue(j, priority=next_top_priority(db), clear_errors=True)
                     j.error_code = ERR_WORKER_LEFT
                     j.error_detail = f"{left['reason']}|{w_gone}"

@@ -2054,6 +2054,12 @@ def held_jobs_upload_loop():
             use_relay_out = bool(meta.get("use_relay_output", False))
             relay_sub = str(meta.get("relay_subfolder") or "")
 
+            in_place = wc.held_in_place(w_dest, j_tmp)           # film je rovnou v Outputs, stačí ho přejmenovat
+            if in_place and not os.path.isfile(w_dest):
+                if not outputs_direct():
+                    continue                                   # složka zrovna není vidět – film v ní není ztracený
+                if o_sz > 0 and wc.get_file_size(orig_d) == o_sz:
+                    w_dest = meta["w_dest"] = meta["final_d"] = orig_d      # přejmenovat se ho povedlo těsně před koncem workeru
             if not w_dest or not os.path.isfile(w_dest):
                 log(wc.T('w_held_file_missing_error', jid, w_dest or j_tmp))
                 try:
@@ -2098,6 +2104,7 @@ def held_jobs_upload_loop():
                         continue
                     if st not in ("WAITING_DISK", "COPYING") or (w_own and w_own != WORKER_NAME):
                         log(wc.T('w_id_waiting_disk_job', jid, st))
+                        wc.drop_held_output(meta)
                         with held_lock:
                             held_jobs.pop(jid, None)
                         shutil.rmtree(j_tmp, ignore_errors=True)
@@ -2184,6 +2191,9 @@ def held_jobs_upload_loop():
                         raise RuntimeError(o_refuse)
                     if own_final and os.path.isfile(own_final) and wc.get_file_size(own_final) == o_sz:
                         final_d = own_final            # doručeno už při minulém pokusu (pád před potvrzením)
+                    elif in_place:
+                        os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                        final_d = meta["w_dest"] = wc.place_output_file(w_dest, orig_d, jid)
                     else:
                         os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                         wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _chk_c, _on_p)
@@ -2197,12 +2207,14 @@ def held_jobs_upload_loop():
                 rc = api_request("POST", f"{MANAGER_URL}/api/jobs/{jid}/complete", json=meta["complete_payload"], timeout=10)
                 if rc.status_code == 200:
                     log(wc.T('w_id_storage_guard_held', jid))
+                    wc.drop_held_output(meta)
                     wc.remove_held_job_meta(j_tmp)
                     with held_lock:
                         held_jobs.pop(jid, None)
                     shutil.rmtree(j_tmp, ignore_errors=True)
                 elif wc.is_own_manager_refusal(rc):
                     log(f"ID {jid}: Manager rejected held /complete (HTTP {rc.status_code}) - dropping held job.")
+                    wc.drop_held_output(meta)
                     wc.remove_held_job_meta(j_tmp)
                     with held_lock:
                         held_jobs.pop(jid, None)
@@ -2211,19 +2223,20 @@ def held_jobs_upload_loop():
                     log(f"ID {jid}: Held /complete returned HTTP {rc.status_code} - keeping held for retry.")
             except InterruptedError:
                 try:
-                    if os.path.exists(tmp_orig_d):
+                    if os.path.exists(tmp_orig_d) and not in_place:
                         os.remove(tmp_orig_d)
                 except Exception:
                     pass
                 # NIKDY nemazat hotové video v j_tmp při místním vypnutí/SIGTERM – smazat JEN při zrušení Managerem!
                 if remote_cancelled[0]:
+                    wc.drop_held_output(meta)
                     with held_lock:
                         held_jobs.pop(jid, None)
                     shutil.rmtree(j_tmp, ignore_errors=True)
             except Exception as e:
                 log(wc.T('w_id_storage_guard_target_3', jid, e))
                 try:
-                    if os.path.exists(tmp_orig_d):
+                    if os.path.exists(tmp_orig_d) and not in_place:
                         os.remove(tmp_orig_d)
                 except Exception:
                     pass
@@ -2275,7 +2288,7 @@ def process_job_thread(
     saved_meta_obj = None
     w_dest = ""
     orig_d = ""
-    tmp_orig_d = ""
+    tmp_orig_d = net_src = ""                          # net_src = zdroj čtený ze sdílené složky
     src_sz = 0
     v_in = 0
     a_in = 0
@@ -2331,9 +2344,10 @@ def process_job_thread(
         if not r_src and isinstance(it.get("uiSettings"), dict):
             r_src = str(it["uiSettings"].get("source") or "")
         recheck_shares()
-        orig_s = resolve_worker_source_path(r_src, verified_rel_source)
+        orig_s = net_src = resolve_worker_source_path(r_src, verified_rel_source)
 
         if SHARES.relay(0) or not os.path.exists(orig_s):
+            net_src = ""                               # zdroj přijde přes Manager, sdílená složka se nečte
             log(wc.T('w_id_source_not_locally', job_id, orig_s) if shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
             try:
                 api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/staging", timeout=5)
@@ -2796,10 +2810,10 @@ def process_job_thread(
             cmd = _hb_cmd(lpcm_tr)
             # Kopírovaný zvuk s mezerou uvnitř nejde přes HandBrake – vynechal by kus filmu (2.19.0-dev.5)
             src_audio = wc.SourceAudio(orig_s, job_node, it, jt, out_mkv=out_mkv_j, nonzero_start=is_nonzero_start_job,
-                                  log_fn=lambda m: log(f"ID {job_id}: {m}"))
+                                  log_fn=lambda m: log(f"ID {job_id}: {m}"), dur_s=job_dur_s)
 
             def _set_audio_dev(hbo=None):
-                job_devs[:] = [d for d in job_devs if d.get("k") != "hole"] + src_audio.devs(hbo)
+                job_devs[:] = [d for d in job_devs if d.get("k") not in ("hole", "short")] + src_audio.devs(hbo)
                 _set_devs()
             lpcm_tr = src_audio.before(lpcm_tr)
             if src_audio.miss:
@@ -3110,7 +3124,7 @@ def process_job_thread(
                 if pm_done and _pm_try == 0:
                     log(wc.T('w_id_premux_audit_fallback', job_id, err_ins))
                     continue
-                raise wc.OutputCheckFailure(err_ins)
+                raise src_audio.failure(err_ins)
 
             wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
             wc.check_mkv_edits(w_dest)
@@ -3133,6 +3147,8 @@ def process_job_thread(
             else:
                 log(wc.T('w_id_output_stream_contract', job_id, audit_detail))
             err_hole_msg = src_audio.finish(w_dest, lpcm_tr, cancel_fn=lambda: _check_cancel(False), step_fn=_gap_step)
+            if _check_cancel(False):                   # zrušená úloha: kontrola nedoběhla, film se nesmí dostat do Outputs (2.19.0-dev.7)
+                raise InterruptedError("Cancelled")
             if err_hole_msg:
                 encode_completed_ok = False
                 log(f"ID {job_id}: {err_hole_msg}")
@@ -3179,6 +3195,8 @@ def process_job_thread(
 
             v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
             wc.check_mkv_edits(w_dest)               # rozepsaný film neuložit (2.18.0-dev.4)
+            if _check_cancel(False):                   # zrušená při posledních úpravách (2.19.0-dev.7)
+                raise InterruptedError("Cancelled")
             o_sz = wc.get_file_size(w_dest)
             dur = time.time() - t0
 
@@ -3346,11 +3364,18 @@ def process_job_thread(
                     raise
             else:
                 os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                # záznam jako u přenosu z Temp: výpadek složky nebo konec workeru před potvrzením film nezahodí (2.19.0-dev.7)
+                saved_meta_obj = {"job_id": job_id, "job_temp_dir": j_tmp, "w_dest": w_dest, "orig_d": orig_d, "out_size_bytes": int(o_sz),
+                                  "use_relay_output": use_relay_mode, "relay_subfolder": relay_sub, "complete_payload": complete_pl}
+                wc.save_held_job_meta(j_tmp, saved_meta_obj)
                 if os.path.abspath(w_dest) != os.path.abspath(orig_d):
                     final_d = wc.place_output_file(w_dest, orig_d, job_id)
                     if final_d != orig_d:
                         log(wc.T('w_out_saved_new_name', job_id, os.path.basename(orig_d), os.path.basename(final_d)))
                         complete_pl["final_dest_path"] = final_d
+                    w_dest = final_d
+                    saved_meta_obj.update(w_dest=final_d, final_d=final_d)
+                    wc.save_held_job_meta(j_tmp, saved_meta_obj)
                 log(wc.T('w_job_finished_renamed_clean', job_id))
 
             confirmed = False
@@ -3377,8 +3402,9 @@ def process_job_thread(
             log(wc.T('w_job_cleanly_cancelled_temp', job_id))
     except Exception as e:
         if not is_job_cancelled(job_id):
-            if encode_completed_ok and w_dest and os.path.isfile(w_dest) and os.path.getsize(w_dest) > 256 * 1024 and "[AUDIT STOP" not in str(e) and "[STREAM AUDIT" not in str(e):
-                o_sz = os.path.getsize(w_dest)
+            away = bool(saved_meta_obj) and wc.held_in_place(w_dest, j_tmp) and not os.path.isfile(w_dest) and not outputs_direct()     # hotový film leží ve složce, která právě vypadla
+            if encode_completed_ok and w_dest and not isinstance(e, wc.OutputCheckFailure) and (away or os.path.isfile(w_dest) and os.path.getsize(w_dest) > 256 * 1024):
+                o_sz = saved_meta_obj["out_size_bytes"] if away else os.path.getsize(w_dest)
                 h_msg = wc.T('w_encoding_finished_but_post', e, f'{o_sz / 1024 ** 3:.1f}')
                 log(f"ID {job_id} [RESCUE]: {h_msg}")
                 if isinstance(saved_meta_obj, dict) and saved_meta_obj.get("complete_payload"):
@@ -3429,7 +3455,7 @@ def process_job_thread(
                 else:
                     log(wc.T('w_critical_error_job', job_id, e))
                 try:
-                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": wc.job_error_code(e), "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                    api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/error", json=wc.job_error_body(e, net_src, CURRENT_VERSION), timeout=5)
                 except Exception:
                     pass
     finally:
@@ -3442,7 +3468,8 @@ def process_job_thread(
                         shutil.rmtree(j_tmp, ignore_errors=True)
                 except Exception:
                     pass
-                for _lo in (tmp_orig_d, (orig_d + ".clean.tmp.mkv") if orig_d else ""):
+                wc.drop_held_output({"w_dest": w_dest, "job_temp_dir": j_tmp})
+                for _lo in (tmp_orig_d, (orig_d + ".clean.tmp.mkv") if orig_d else "", *wc.insert_leftovers(orig_d)):
                     try:
                         if _lo and os.path.exists(_lo):
                             os.remove(_lo)

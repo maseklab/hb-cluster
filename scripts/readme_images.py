@@ -2,7 +2,7 @@
 """Regenerates the images used in README.md / README.cs.md (docs/screenshots).
 
     python scripts/readme_images.py diagram      # how-it-works.png + how-it-works.cs.png
-    python scripts/readme_images.py screens      # prepare / queue / workers / monitoring / mobile .png + demo.gif
+    python scripts/readme_images.py screens      # prepare / queue / plan / workers / monitoring / mobile / themes .png + demo.gif
 
 ``screens`` starts a demo Manager (a copy of this folder in a temp folder, its own data, no network) with four
 simulated workers (CPU and graphics cards, the tool set from toolset.json), waits 5 minutes so the CPU / RAM / GPU
@@ -147,8 +147,8 @@ def _launch(p):
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Demo cluster for the UI screenshots: a real Manager (copy of this repo in a temp folder, own data folder, no network)
-# with four simulated workers. Movies = open movies of the Blender Studio (CC BY); worker names, CPUs, graphics cards
-# and IP addresses are made up. Nothing here touches the real data of a Manager.
+# with four simulated workers. Movies = open movies of the Blender Studio (CC BY) and classics in the public domain;
+# worker names, CPUs, graphics cards and IP addresses are made up. Nothing here touches the real data of a Manager.
 # ---------------------------------------------------------------------------------------------------------------------
 GB = 1024 ** 3
 
@@ -216,6 +216,13 @@ MOVIES = {
     "coffee": ("Coffee Run (2020) [4K].mkv", (3840, 1608), (3840, 1608), 184, "4K Animation", 18),
     "dweebs": ("The Daily Dweebs (2017) [1080p].mkv", (1920, 1080), (1920, 1080), 60, "1080p Animation", 18),
     "dillama": ("Caminandes - Gran Dillama (2013) [1080p].mkv", (1920, 1080), (1920, 1080), 146, "1080p Animation", 18),
+    # classics in the public domain: films of the usual length, so the plan of the smart queue covers hours
+    "night": ("Night of the Living Dead (1968) [4K].mkv", (3840, 2160), (2880, 2160), 5782, "4K Analog", 19),
+    "charade": ("Charade (1963) [1080p].mkv", (1920, 1080), (1920, 1036), 6790, "1080p Analog", 19),
+    "metropolis": ("Metropolis (1927) [1080p].mkv", (1920, 1080), (1440, 1080), 8930, "1080p Analog", 19),
+    "friday": ("His Girl Friday (1940) [1080p].mkv", (1920, 1080), (1440, 1080), 5523, "1080p Analog", 19),
+    "general": ("The General (1926) [4K].mkv", (3840, 2160), (2880, 2160), 4722, "4K Analog", 19),
+    "stranger": ("The Stranger (1946) [1080p].mkv", (1920, 1080), (1440, 1080), 5706, "1080p Analog", 19),
 }
 
 # Video encoder of a movie's job (default x265 10-bit on the CPU); a graphics card job goes to the card's own slots
@@ -233,7 +240,9 @@ RUNNING = [
     ("wingit", "Mini-Server", 52.0, 156.0, 16000, 1.6, 0),        # Intel Quick Sync
 ]
 # movie, source GB, fps, video bitrate in kb/s (used when a worker takes the job in the GIF)
-WAITING = [("sprite", 16.5, 7.2, 56000), ("charge", 6.1, 98.0, 54000), ("llamadrama", 0.7, 15.8, 15000)]
+WAITING = [("sprite", 16.5, 7.2, 56000), ("night", 61.2, 7.6, 71000), ("charade", 31.4, 14.2, 34000), ("charge", 6.1, 98.0, 54000),
+           ("metropolis", 36.8, 15.1, 32000), ("friday", 24.9, 15.4, 33000), ("general", 48.3, 7.9, 69000), ("stranger", 22.7, 15.2, 31000),
+           ("llamadrama", 0.7, 15.8, 15000)]
 # movie, worker, source GB, output GB, encoding time s, video kb/s in, out, finished minutes ago
 COMPLETED = [
     ("bbb", "Render-Node", 9.8, 2.6, 1810, 132000, 33500, 610),
@@ -247,17 +256,19 @@ COMPLETED = [
 ]
 
 
-# Prepare tab: sources in Inputs (file, source WxH, black bars top + bottom, length s, GB, HDR, audio, subtitles). The first
-# ones are also in the queue or finished, so the list shows every state; the rest is new. Audio: language, codec, channels.
+# Prepare tab: sources in Inputs (file, source WxH, black bars top + bottom, length s, GB, HDR, audio, subtitles). Three of
+# them are also in the queue or finished and one has another version there, so the list shows every state; the rest is new.
+# Audio: language, codec, channels.
 PREP_SOURCES = [
     ("Sintel (2010) [4K].mkv", (4096, 1744), 0, 888, 21.4, False, (("eng", "truehd", 8), ("eng", "ac3", 6)), ("eng", "ger", "spa")),
-    ("Sprite Fright (2021) [4K].mkv", (3840, 2160), 276, 629, 16.5, True, (("eng", "truehd", 8), ("eng", "ac3", 6)), ("eng", "fre")),
+    ("Charade (1963) [1080p].mkv", (1920, 1080), 22, 6790, 31.4, False, (("eng", "dts", 2), ("ger", "ac3", 2)), ("eng", "ger")),
     ("Big Buck Bunny (2008) [4K].mkv", (3840, 2160), 0, 596, 9.8, False, (("eng", "ac3", 6),), ()),
-    ("Spring (2019) [1080p].mkv", (1920, 1080), 138, 464, 3.9, False, (("eng", "dts", 6), ("eng", "ac3", 2)), ("eng",)),
     ("Tears of Steel (2012) [1080p].mkv", (1920, 1080), 111, 734, 5.2, False, (("eng", "dts", 6), ("ger", "ac3", 6)), ("eng", "ger", "fre")),
-    ("Elephants Dream (2006) [720p].mkv", (1280, 720), 0, 654, 1.4, False, (("eng", "ac3", 6),), ("eng", "spa")),
-    ("Charge (2022) [4K HDR].mkv", (3840, 2160), 276, 230, 7.3, True, (("eng", "truehd", 8), ("eng", "ac3", 6)), ("eng",)),
-    ("Coffee Run (2020) [1080p].mkv", (1920, 1080), 138, 184, 1.7, False, (("eng", "flac", 2),), ("eng",)),
+    ("Nosferatu (1922) [1080p].mkv", (1920, 1080), 0, 5671, 27.6, False, (("ger", "dts", 6), ("eng", "ac3", 2)), ("eng", "ger")),
+    ("Scarlet Street (1945) [1080p].mkv", (1920, 1080), 0, 6122, 29.3, False, (("eng", "flac", 2),), ("eng", "fre")),
+    ("Detour (1945) [4K].mkv", (3840, 2160), 0, 4128, 44.1, False, (("eng", "flac", 2), ("eng", "ac3", 2)), ("eng",)),
+    ("Project Gold (2024) [4K HDR].mkv", (3840, 2160), 276, 426, 11.8, True, (("eng", "truehd", 8), ("eng", "ac3", 6)), ("eng", "spa")),
+    ("The Hitch-Hiker (1953) [1080p].mkv", (1920, 1080), 0, 4252, 21.9, False, (("eng", "dts", 2),), ("eng",)),
 ]
 # codec → HandBrake codec number, name in the track description, profile in ffprobe, kb/s
 PREP_CODECS = {"ac3": (0x800, "AC3", "", 448), "dts": (0x2000, "DTS", "DTS", 1509), "truehd": (0x2000000, "TrueHD", "", 3200),
@@ -483,7 +494,7 @@ class DemoCluster:
                 f.truncate(int(x[4] * GB))
         # Settings live in the data folder (2.15); tips and "what's new" already seen, no automatic updates
         cfg = {
-            "ui_lang": "en", "onboarding_done": True, "auto_update_binaries": False, "auto_update_cluster": False,
+            "ui_lang": "en", "onboarding_done": True, "auto_update_binaries": False, "auto_update_cluster": False, "smart_queue": "on",
             "ui_prefs": {"tips_seen": ["queue_add", "workers_stop", "history_menu", "monitoring_ip"],
                          "changelog_seen": version, "logo_motion": "on"},
         }
@@ -603,6 +614,25 @@ class DemoCluster:
             self.api("POST", "/api/workers/ping", {"worker_name": w["name"], "version": self.version,
                                                     "telemetry": self.telemetry(w, busy), "storage_ok": True})
 
+    def ask_all(self):
+        """Ask for a job like a real worker does every few seconds (the smart queue plans only with workers that ask). The
+        Manager answers with a job when a slot is free, and the worker "encodes" it from then on."""
+        import json
+        import urllib.parse
+        for w in DEMO_WORKERS:
+            mine = [r for r in self.running if r["worker"] == w["name"]]
+            q = {"worker_name": w["name"], "version": self.version, "running": json.dumps([self.jobs[r["key"]] for r in mine]), "held": "[]",
+                 "telemetry": json.dumps(self.telemetry(w, bool(mine))), "storage_ok": "true"}
+            jid = (self.api("GET", "/api/jobs/next?" + urllib.parse.urlencode(q)) or {}).get("job_id")
+            item = next((x for x in self.waiting if jid and self.jobs[x[0]] == jid), None)
+            if item:
+                key, src_gb, fps, kbps = item
+                self.waiting.remove(item)
+                r = {"key": key, "worker": w["name"], "progress": 0.3, "fps": fps, "base_fps": fps, "enc_fps": fps, "kbps": kbps,
+                     "src_gb": src_gb, "hold": False}
+                self.running.append(r)
+                self.send_progress(r)
+
     def send_progress(self, r: dict):
         w = next(x for x in DEMO_WORKERS if x["name"] == r["worker"])
         length = MOVIES[r["key"]][3]
@@ -680,7 +710,7 @@ class DemoCluster:
         print("  Prepare: sources not ready:", st)
 
     def finish(self, r: dict):
-        """Encode done: report it like a worker does and let the worker take the next job it can do."""
+        """Encode done: report it like a worker does. The worker asks for its next job by itself (ask_all)."""
         length = MOVIES[r["key"]][3]
         src = int(r["src_gb"] * GB)
         self.api("POST", f"/api/jobs/{self.jobs[r['key']]}/complete", {
@@ -689,23 +719,6 @@ class DemoCluster:
             "a_bitrate_in_kbps": 1509, "v_bitrate_out_kbps": int(r["kbps"] * 0.27), "a_bitrate_out_kbps": 1509,
             "mkv_stats_written": True, "subs_status": "OK", "final_dest_path": f"/outputs/{MOVIES[r['key']][0]}"})
         self.running.remove(r)
-        w = next(x for x in DEMO_WORKERS if x["name"] == r["worker"])
-        dev = _encoder_device(_encoder(r["key"]))          # the freed line: the CPU ("") or one graphics card
-        for item in self.waiting:
-            key, src_gb, fps, kbps = item
-            enc = _encoder(key)
-            if _encoder_device(enc) != dev:
-                continue
-            if dev and enc not in DEMO_GPUS.get(w["name"], {}).get("enc", ()):
-                continue
-            if not dev and MOVIES[key][2][0] > 1920 and w["slots"] < 4:
-                continue
-            self.waiting.remove(item)
-            nr = {"key": key, "worker": w["name"], "progress": 0.3, "fps": fps, "base_fps": fps, "enc_fps": fps,
-                  "kbps": kbps, "src_gb": src_gb, "hold": False}
-            self.running.append(nr)
-            self.send_progress(nr)
-            break
 
     def _loop(self):
         import random
@@ -734,6 +747,7 @@ class DemoCluster:
                     else:
                         self.send_progress(r)
                 self.ping_all()
+                self.ask_all()
             except Exception as e:      # a busy Manager only delays the next tick
                 print("  tick failed:", e)
 
@@ -766,6 +780,42 @@ def _shoot(page, url: str, out: Path, wait_ms: int = 2500, prep=None):
     page.screenshot(path=str(out))
     # 256 colours are plenty for the dark UI and make the files ~7x smaller
     im = Image.open(out).convert("RGB")
+    im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).save(out, optimize=True)
+    print("wrote", out, f"({out.stat().st_size // 1024} kB)")
+
+
+def _open_plan(page):
+    """Queue: switch to the timeline of the smart queue."""
+    page.locator('[data-queue-view="plan"]').click()
+    page.wait_for_timeout(1500)
+
+
+THEMES = ("dark", "light", "oled", "graphite", "contrast")
+
+
+def _themes_strip(page, url: str, out: Path):
+    """One picture of the queue cut into slanted strips, each in another color theme."""
+    import io
+    from PIL import Image, ImageDraw
+    page.goto(url)
+    page.wait_for_timeout(2500)
+    shots = []
+    for t in THEMES:
+        page.evaluate("t => document.documentElement.setAttribute('data-theme', t)", t)
+        page.wait_for_timeout(500)
+        shots.append(Image.open(io.BytesIO(page.screenshot())).convert("RGB"))
+    w, h = shots[0].size
+    n, lean, line = len(shots), h // 5, max(2, w // 480)
+    im = shots[0].copy()
+    for i in range(1, n):
+        x = w * i // n                                 # the strip starts here at half the height
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).polygon([(x + lean, 0), (w * 2, 0), (w * 2, h), (x - lean, h)], fill=255)
+        im.paste(shots[i], (0, 0), mask)
+    d = ImageDraw.Draw(im)
+    for i in range(1, n):
+        x = w * i // n
+        d.line([(x + lean, 0), (x - lean, h)], fill=(25, 224, 200), width=line)
     im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).save(out, optimize=True)
     print("wrote", out, f"({out.stat().st_size // 1024} kB)")
 
@@ -805,6 +855,8 @@ def cmd_screens(args) -> int:
                 pg.add_init_script("localStorage.setItem('hb_prep_intro_ok', '1')")
                 _shoot(pg, demo.url + "/#prep", out / "prepare.png", wait_ms=4000)
                 _shoot(pg, demo.url + "/#queue", out / "queue.png")
+                _shoot(pg, demo.url + "/#queue", out / "plan.png", prep=_open_plan)
+                pg.evaluate("localStorage.removeItem('hb_queue_view')")
                 pg.set_viewport_size({"width": 1680, "height": 1050})
                 _shoot(pg, demo.url + "/#workers", out / "workers.png")
                 _shoot(pg, demo.url + "/#monitoring", out / "monitoring.png",
@@ -816,6 +868,10 @@ def cmd_screens(args) -> int:
                 pg = ctx.new_page()
                 _shoot(pg, demo.url + "/#queue", out / "mobile.png")
                 ctx.close()
+            if not only or "themes" in only:
+                pg = browser.new_page(viewport={"width": 1440, "height": 640}, device_scale_factor=2)
+                _themes_strip(pg, demo.url + "/#queue", out / "themes.png")
+                pg.close()
             if not only or "gif" in only:
                 make_gif(browser, demo, out / "demo.gif", args)
             browser.close()
@@ -827,7 +883,7 @@ def cmd_screens(args) -> int:
 
 
 def make_gif(browser, demo: DemoCluster, target: Path, args):
-    """Short tour: queue (time-lapse) → workers → monitoring → queue; frames from the browser, GIF made by ffmpeg."""
+    """Short tour: queue (time-lapse) → plan → workers → monitoring → queue; frames from the browser, GIF made by ffmpeg."""
     import shutil
     import subprocess
     import tempfile
@@ -861,11 +917,14 @@ def make_gif(browser, demo: DemoCluster, target: Path, args):
     demo.speed = args.gif_speed
     demo.release(args.gif_max_rate)
     try:
-        grab(7.0, scroll_px=args.gif_scroll)
-        go("workers")
-        grab(3.5)
-        go("monitoring")
         grab(6.0, scroll_px=args.gif_scroll)
+        _open_plan(pg)
+        grab(3.0)
+        pg.locator('[data-queue-view="list"]').click()
+        go("workers")
+        grab(3.0)
+        go("monitoring")
+        grab(5.0, scroll_px=args.gif_scroll)
         go("queue")
         grab(2.5)
     finally:
@@ -914,10 +973,10 @@ def main(argv=None) -> int:
     s.add_argument("--port", type=int, default=8399)
     s.add_argument("--vendor", default="", help="folder with the built web assets (default static/vendor)")
     s.add_argument("--warmup", type=int, default=300, help="seconds before the screenshots (CPU history), default 300")
-    s.add_argument("--only", nargs="*", choices=("desktop", "mobile", "gif"), help="make only some of the images")
-    s.add_argument("--gif-size", type=lambda v: tuple(int(x) for x in v.lower().split("x")), default=(1100, 860),
-                   help="GIF viewport in CSS px, default 1100x860")
-    s.add_argument("--gif-scale", type=float, default=1.5, help="GIF pixel ratio, default 1.5")
+    s.add_argument("--only", nargs="*", choices=("desktop", "mobile", "themes", "gif"), help="make only some of the images")
+    s.add_argument("--gif-size", type=lambda v: tuple(int(x) for x in v.lower().split("x")), default=(1200, 900),
+                   help="GIF viewport in CSS px, default 1200x900 (narrower, the tab bar scrolls sideways)")
+    s.add_argument("--gif-scale", type=float, default=1.4, help="GIF pixel ratio, default 1.4")
     s.add_argument("--gif-fps", type=int, default=5)
     s.add_argument("--gif-speed", type=float, default=40.0, help="time-lapse factor of the encodes in the GIF")
     s.add_argument("--gif-max-rate", type=float, default=6.0,

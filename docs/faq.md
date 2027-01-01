@@ -77,6 +77,9 @@ The icon comes from this repository. [docs/brand/icons](brand/icons/) has four v
 **A worker says "Other Manager – accepting nothing".**
 The worker is bound to a different Manager ID than the Manager now answering at its address (for example after reinstalling the Manager with an empty `/data`). If this Manager is the right one, re-bind the worker – see [Workers stay with their Manager](security.md#workers-stay-with-their-manager).
 
+**Can I delete the source when a film is done?**
+The worker checks every finished film: its length, audio and subtitle tracks, picture, and frames that were skipped. An orange label on the job in *Completed* tells you what to look at first – for example *Shorter by 12 min* when the source was not downloaded completely. HB Cluster itself never deletes or changes anything in Inputs.
+
 **A finished file has `[ID 1234]` in its name.**
 A file of the same name already existed in Outputs. HB Cluster never overwrites an existing file, so the new one got the job ID in its name; the real name is in the log and in **Completed**.
 

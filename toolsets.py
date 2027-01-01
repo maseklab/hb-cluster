@@ -1236,7 +1236,8 @@ def install_uploaded(path, filename, tools_json_bytes=None):
                                       PLATFORM_LABEL.get(platform, platform)))
             refs = []
             with _lock:
-                for m in (up_meta, load_embedded(), _saved["github"].get("newest_meta"), _saved.get("active")):
+                # popis, který Manager zná sám, má přednost před přiloženým (2.19.0-dev.7)
+                for m in (load_embedded(), _saved["github"].get("newest_meta"), _saved.get("active"), up_meta):
                     # S9 (AUD-1.5): popis odvozený z dřívějšího ručního nahrání (unverified) ověřením není – dřív druhé
                     # nahrání téhož neověřeného archivu prošlo „proti sobě“ a sada se označila jako ověřená
                     if m and not m.get("unverified") and m.get("set") == tag and platform in (m.get("platforms") or {}):

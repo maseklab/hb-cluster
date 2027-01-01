@@ -2116,8 +2116,8 @@ const HB_APP = createApp({
       copy.sort((a, b) => {
         let va, vb;
         if (k === 'saved_bytes') {
-          va = (a.v_bitrate_in_kbps || 0) - (a.v_bitrate_out_kbps || 0) || ((a.src_size_bytes || 0) - (a.out_size_bytes || 0));
-          vb = (b.v_bitrate_in_kbps || 0) - (b.v_bitrate_out_kbps || 0) || ((b.src_size_bytes || 0) - (b.out_size_bytes || 0));
+          va = (a.src_size_bytes || 0) - (a.out_size_bytes || 0);           // kolik místa ušetřil (2.19.0-dev.7 – dřív se míchaly kb/s a bajty)
+          vb = (b.src_size_bytes || 0) - (b.out_size_bytes || 0);
         } else if (k === 'completed_at') {
           va = a.completed_at ? new Date(a.completed_at).getTime() : 0;
           vb = b.completed_at ? new Date(b.completed_at).getTime() : 0;
@@ -2251,7 +2251,7 @@ const HB_APP = createApp({
         else if (j.status === 'WAITING' && p) row(p.w, p.d).list.push({ id: j.id, t: this.jobTitle(j), s: Math.max(now, p.s), e: p.e, run: false, four, cls: p.s > now + 3 * 3600 ? 'is-far' : '' });
         else if (j.status === 'WAITING') nobody.push(this.jobTitle(j));
       }
-      const list = Object.values(rows).sort((a, b) => a.w.localeCompare(b.w) || (a.d === 'cpu' ? -1 : 1));
+      const list = Object.values(rows).sort((a, b) => a.w.localeCompare(b.w) || (b.d === 'cpu') - (a.d === 'cpu') || a.d.localeCompare(b.d));
       const end = Math.max(now + 3600, ...list.flatMap(r => r.list.map(x => x.e)));
       const hours = (end - now) / 3600, px = Math.max(28, Math.min(150, 1300 / hours));                // px na hodinu; delší plán se posouvá do strany
       for (const r of list) {
@@ -2677,7 +2677,7 @@ const HB_APP = createApp({
       const dict = (window.HB_LOCALES && window.HB_LOCALES[this.uiLang]) ? window.HB_LOCALES[this.uiLang] : (window.HB_LOCALES?.en || {});
       let s = dict[key] || (window.HB_LOCALES?.en?.[key]) || key;
       if (args.length > 0 && typeof s === 'string') {
-        args.forEach((v, i) => { s = s.replaceAll(`{${i}}`, v ?? ''); });
+        s = s.replace(/\{(\d+)\}/g, (m, i) => (i < args.length ? args[i] ?? '' : m));      // najednou – název filmu smí obsahovat „{1}“
       }
       return s;
     },
@@ -8690,8 +8690,9 @@ const HB_APP = createApp({
       return ((j && j.devs) || []).filter(d => d && d.k).map((d, n) => {
         const p = d.p || {};
         const key = 'dev_' + d.k + (p.why ? '_' + p.why : '');
-        const short = this.t(key + '_s', p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
-        const long = d.k === 'gap' ? this.jobGapText(p) : d.k === 'hole' ? this.jobHoleText(p) : this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
+        const cut = d.k === 'short';                                             // film kratší než zdroj (2.19.0-dev.7)
+        const short = cut ? this.t('dev_short_s', p.s < 60 ? p.s + ' s' : this.durText(p.s)) : this.t(key + '_s', p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
+        const long = d.k === 'gap' ? this.jobGapText(p) : d.k === 'hole' ? this.jobHoleText(p) : cut ? this.t(key, p.a, p.b) : this.t(key, p.free_gb, p.need_gb, p.n, p.m, p.rc, p.w);
         const ob = d.o ? this.origBadge(d.o) : null;
         return { k: 'd' + n + d.k, short, tip: long + (ob ? '\n' + ob.tip : ''), ob, info: Boolean(d.info), pm: d.k === 'premux_skip' };
       });
@@ -8703,7 +8704,7 @@ const HB_APP = createApp({
     secTxt(s) { return Number(s || 0).toLocaleString(this.uiLang === 'cs' ? 'cs-CZ' : 'en-US', { maximumFractionDigits: Number(s) < 10 ? 1 : 0 }); },
     // Mezera uprostřed kopírovaného zvuku (2.19.0-dev.5): která stopa, kde a jak dlouhá
     jobHoleText(p) {
-      if (p.why === 'lost') return this.t('hole_lost', p.n, p.t);
+      if (p.why === 'lost' || p.why === 'skip') return this.t('hole_' + p.why, p.n, p.t);
       if (p.why === 'moved') return this.t('hole_moved', this.devTracks(p.k), p.s);
       const key = p.n > 1 ? 'hole_src_more' : p.t ? 'hole_src_one' : p.s ? 'hole_src_len' : 'hole_src';
       return [this.t(key, this.devTracks(p.k), this.secTxt(p.s), p.t, p.n), this.t('hole_fix'), p.r ? this.t('hole_again') : ''].filter(Boolean).join(' ');

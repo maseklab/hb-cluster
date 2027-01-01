@@ -223,6 +223,7 @@ class PrepDone(Base):
     job_id = Column(Integer, unique=True, index=True)
     out_name = Column(String, default="")          # název hotového souboru (bez složky)
     done_at = Column(DateTime, default=datetime.datetime.utcnow)
+    part = Column(Integer, default=0)              # 1 = jen kousek filmu, bonus nebo díl z disku (2.19.0-dev.7)
 
 
 class PremuxFail(Base):

@@ -221,7 +221,8 @@ SAMPLERATES = [("auto", 0), ("8", 8000), ("11.025", 11025), ("12", 12000), ("16"
                ("24", 24000), ("32", 32000), ("44.1", 44100), ("48", 48000), ("88.2", 88200), ("96", 96000),
                ("176.4", 176400), ("192", 192000)]
 _LAYOUT_CH = {"mono": 1, "stereo": 2, "2.1": 3, "3.0": 3, "quad": 4, "4.0": 4, "5.0": 5, "5.0(side)": 5, "5.1": 6,
-              "5.1(side)": 6, "6.0": 6, "6.1": 7, "7.0": 7, "7.1": 8, "7.1(wide)": 8, "7.1(wide-side)": 8}
+              "5.1(side)": 6, "6.0": 6, "6.1": 7, "7.0": 7, "7.1": 8, "7.1(wide)": 8, "7.1(wide-side)": 8,
+              "quad(side)": 4, "hexagonal": 6, "octagonal": 8, "cube": 8, "hexadecagonal": 16}
 
 
 _PCM_DESC_RE = re.compile(r"(?<![a-z])l?pcm(?![a-z])", re.I)
@@ -242,6 +243,9 @@ def layout_channels(layout: str) -> int:
     s = str(layout or "").strip().lower()
     if s in _LAYOUT_CH:
         return _LAYOUT_CH[s]
+    m = re.match(r"(\d+) channels", s)                      # rozložení, které nemá jméno: „7 channels (FL+FR+…)“
+    if m:
+        return max(1, int(m.group(1)))
     m = re.match(r"(\d+)\.(\d)", s)
     return int(m.group(1)) + int(m.group(2)) if m else 2
 

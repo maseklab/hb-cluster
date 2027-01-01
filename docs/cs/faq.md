@@ -77,6 +77,9 @@ Ikona se načítá z tohoto repozitáře. V [docs/brand/icons](../brand/icons/) 
 **Worker píše „Jiný Manager – nic nepřijímám“.**
 Worker je navázaný na jiné ID Manageru, než má Manager, který teď odpovídá na jeho adrese (např. po přeinstalaci Manageru s prázdným `/data`). Je-li tento Manager ten správný, navažte worker znovu – viz [Workery zůstávají u svého Manageru](security.md#workery-zůstávají-u-svého-manageru).
 
+**Můžu po převodu smazat zdroj?**
+Worker každý hotový film kontroluje: délku, zvukové stopy a titulky, obraz i vynechané snímky. Oranžový štítek u úlohy v *Dokončených* řekne, na co se napřed podívat – třeba *Kratší o 12 min*, když se zdroj nestáhl celý. HB Cluster sám ve složce Inputs nikdy nic nemaže ani nemění.
+
 **Hotový soubor má v názvu `[ID 1234]`.**
 V Outputs už byl soubor stejného jména. HB Cluster existující soubor nikdy nepřepíše, nový proto dostal do názvu ID úlohy; skutečné jméno je v logu i v **Dokončených**.
 

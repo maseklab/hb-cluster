@@ -56,6 +56,7 @@ _wake = threading.Event()
 _planner = sch.Planner()
 _plan = None                    # poslední plán (viz _compute); nikdy se nemění, jen vyměňuje
 _dirty = 0.0                    # od kdy čeká změna, kterou plán ještě nezná (0 = žádná)
+_counting = 0.0                 # totéž pro změnu, se kterou se plán právě počítá (2.19.0-dev.7)
 _refused = {}                   # (úloha, worker) → do kdy ji plán tomu workeru nedá
 _asked = {}                     # worker → kdy se naposledy zeptal na úlohu
 _watched = 0.0                  # kdy se web naposledy ptal na stav
@@ -179,6 +180,18 @@ def _loop():
                 _compare_when_due(now)
         except Exception as e:
             _note_error(e)
+
+
+def note_frozen():
+    """Vrátila se úloha, která stojí kvůli Hned teď – hlídat, kdy ji pustit."""
+    global _now_busy
+    _now_busy = True
+    _wake.set()
+
+
+def _stale() -> float:
+    """Od kdy plán nezná poslední změnu fronty (čeká na výpočet, nebo se právě počítá); 0 = zná všechno."""
+    return _dirty or _counting
 
 
 def _note_error(e: Exception):
@@ -330,10 +343,12 @@ def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
             for j in waiting:
                 if dev[j.id] != d or (wt[j.id] > lane["cap"] and not (wt[j.id] > cap == lane["cap"])) or rule(j):
                     continue
+                if _refused.get((j.id, w), 0) > now:           # přidělování ji tomuhle workeru odmítlo: 10 minut s ním nepočítat, ani když je sám
+                    continue
                 parts = mc.eta_job_parts(j, w, pol, facts[j.id], _disc_bytes(j, pol))
                 out["parts"][j.id, w] = parts
                 est = tuple(x / _H for x in parts[:3])
-                if mc.job_avoids_worker(j, w, now) or _refused.get((j.id, w), 0) > now:
+                if mc.job_avoids_worker(j, w, now):
                     out["second"].setdefault(j.id, []).append(((w, d), est))      # jen když ji nevezme nikdo jiný
                 else:
                     fits[j.id] = est
@@ -403,9 +418,10 @@ def _solve(I: dict, planner, now: float, old: dict) -> dict:
 
 def _refresh(now: float):
     """Nový plán a předpověď po staru. Změna, která přijde během počítání, zůstane označená."""
-    global _plan, _dirty
+    global _plan, _dirty, _counting
     with _lock:
         since, _dirty = _dirty, 0.0
+        _counting = since
     try:
         _plan = _compute(now)
     except Exception:
@@ -415,6 +431,8 @@ def _refresh(now: float):
         _plan = {"ts": now, "err": True, "smart": False, "seq": {}, "place": {}, "now": {}, "why": {}, "old": (old or {}).get("old", {}), "parts": (old or {}).get("parts", {}),
                  "online": set(), "idle": [], "end_old": 0.0, "end_new": 0.0, "gain": 0.0, "n": 0, "jobs": 0}
         raise
+    finally:
+        _counting = 0.0
 
 
 def _compute(now: float) -> dict:
@@ -524,7 +542,7 @@ def pick(w: str, known: set, can: dict, running: list, used: int, slots: int, gp
         return None
     if not valid(now):
         return OLD
-    if _dirty and now - _dirty < WAIT_PLAN_S:
+    if _stale() and now - _stale() < WAIT_PLAN_S:
         return None
     P = _plan
     if w not in P["online"]:                                   # worker se právě vrátil, plán s ním ještě nepočítá
@@ -556,7 +574,7 @@ def pick(w: str, known: set, can: dict, running: list, used: int, slots: int, gp
 
 def waiting_for(w: str):
     """Kolik čekajících úloh plán dává tomuhle workeru (Windows podle toho smí usnout). None = plán není, počítat po staru."""
-    if not valid() or _dirty or time.time() - _T0 < START_HOLD_S:
+    if not valid() or _stale() or time.time() - _T0 < START_HOLD_S:
         return None
     return sum(len(q) for l, q in _plan["seq"].items() if l[0] == w)
 
@@ -637,12 +655,14 @@ def place(ids: list, when=None, pin=None) -> int:
         if pin is not None:
             names = sorted({str(x) for x in pin[1] if str(x) in known})
             kind = pin[0] if names and pin[0] in ("only", "not") else ""
+        # pravidla workerů jednou pro všechny úlohy (u stovek úloh by jinak zápis držel databázi vteřiny); po staru platí i Rozlišení
+        rules = [mc.worker_job_rule(w, p, smart=mode() == "on") for w, p in known.items()] if kind else []
         for j in db.query(models.Job).options(defer(models.Job.hb_json_payload)).filter(models.Job.id.in_(ids)).all():
             if j.status not in ("WAITING", "PAUSED"):
                 continue
             if pin is not None:
                 j.pin_mode, j.pin_workers = kind, json.dumps(names, ensure_ascii=False) if kind else ""
-                if kind and all(mc.worker_job_rule(w, p, smart=True)(j) for w, p in known.items()):
+                if kind and all(r(j) for r in rules):
                     raise PlaceError("nobody")
             if when is not None:
                 j.run_when = when
@@ -666,7 +686,7 @@ def options(job_id: int) -> dict:
         I, workers, free = _inputs(db, now), [], _Unpinned(j)
         for w, p in _known_workers(db).items():
             seen = mc.worker_seen_ts(w)
-            workers.append({"name": w, "online": bool(seen) and now - seen <= 45, "why": mc.worker_job_rule(w, p, now, smart=True)(free)})
+            workers.append({"name": w, "online": bool(seen) and now - seen <= 45, "why": mc.worker_job_rule(w, p, now, smart=mode() == "on")(free)})
     out, old = {"workers": workers, "when": {}, "cur": int(j.run_when or 0), "pin": [j.pin_mode or "", sorted(mc.job_pins(j))]}, _old_way(I, now)
     for key, v in (("plan", 0), ("now", 2), ("next", 1), ("last", -1)):
         jobs = [dict(x, prio=v) if x["id"] == job_id else x for x in I["jobs"]]
@@ -693,7 +713,7 @@ class _Unpinned:
 
 def set_mode(v: str) -> bool:
     """Vypnuto / Jen plán / Zapnuto. Po vypnutí se přednost převede na místo ve frontě (šipky ji pak umí změnit)."""
-    old = mode()
+    old, freed = mode(), []
     if v not in mc.SMART_QUEUE_MODES or v == old:
         return False
     if old == "on":
@@ -708,10 +728,18 @@ def set_mode(v: str) -> bool:
                 j.priority = end + n
             for j in rows:
                 j.run_when = 0
+            # připnutí, které po staru nikdo nesplní (4K „jen na“ stroji s méně než 4 sloty), by úlohu nechalo stát navždy (2.19.0-dev.7)
+            rules = [mc.worker_job_rule(w, p, smart=False) for w, p in _known_workers(db).items()]
+            for j in db.query(models.Job).options(defer(models.Job.hb_json_payload)).filter(models.Job.pin_mode.in_(["only", "not"]), models.Job.status.in_(["WAITING", "PAUSED"])).all():
+                if rules and all(r(j) for r in rules) and not all(r(_Unpinned(j)) for r in rules):
+                    j.pin_mode, j.pin_workers = "", ""
+                    freed.append((j.id, j.original_filename))
     if "on" in (v, old):
         mc.AppState.smart_queue_since = time.time()
     mc.AppState.smart_queue = v
     mc.append_manager_log(mc.T("sq_log_mode", mc.T("sq_mode_" + v)))
+    if freed:
+        mc.append_manager_log(mc.T("sq_log_unpinned", mc.job_names_for_log(freed)))
     touch()
     if old == "on":
         _apply_now()
@@ -791,6 +819,11 @@ def compare(now: float, days: float = COMPARE_DAYS):
                 .options(defer(models.Job.hb_json_payload))
                 .filter(models.Job.status == "COMPLETED", models.Job.completed_at >= cut).order_by(models.Job.completed_at.asc()).all())
         rows = [(j, s) for j, s in rows if j.worker_name and s.worker_name == j.worker_name and (s.wall_sec or 0) > 0 and (s.enc_sec or 0) > 0]
+        last = {}
+        for j, s in rows:                                      # úloha převedená víckrát: platí poslední převod
+            if j.id not in last or s.id > last[j.id][1].id:
+                last[j.id] = (j, s)
+        rows = list(last.values())
         if len(rows) < COMPARE_MIN:
             return None
         pols = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}

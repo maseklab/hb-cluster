@@ -189,6 +189,8 @@ def run(cmd, timeout: float = None, input=None, capture_output: bool = False, wr
     p = subprocess.Popen(cmd, **kw)
     if not writes:
         _active.add(p)
+        if _closing.is_set():                 # vypnutí začalo, zrovna když se nástroj spouštěl
+            kill_tree(p, wait_s=2.0)
     try:
         out, err = p.communicate(input, timeout=timeout)
     except BaseException:

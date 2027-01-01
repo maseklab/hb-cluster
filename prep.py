@@ -470,17 +470,17 @@ class _Folders:
 
     def lookup(self, rels, request=True) -> dict:
         """rel → (údaje nebo None, aktuální). Chybějící a zastaralé zařadí k přepočtu (request=True)."""
-        out, want = {}, []
+        out, want, mt = {}, [], {}
         now = time.time()
+        for rel in rels or []:                       # disk mimo zámek: když neodpovídá, nečekají na něj ostatní (2.19.0-dev.7)
+            try:
+                mt[rel] = self._mtime(resolve_rel(rel))
+            except ValueError:
+                continue
         with self.lock:
             self._ensure()
-            for rel in rels or []:
-                try:
-                    abs_p = resolve_rel(rel)
-                except ValueError:
-                    continue
+            for rel, m in mt.items():
                 ent = self.cache.get(rel)
-                m = self._mtime(abs_p)
                 fresh = bool(ent) and now - float(ent.get("t") or 0) < FOLDER_STALE_S and ent.get("m") == m
                 out[rel] = ((ent or {}).get("s"), fresh)
                 if not fresh and rel not in self.queued and rel != self.busy:
@@ -1523,8 +1523,8 @@ _job_film = {}                                     # cesta zdroje úlohy → kl�
 
 
 def film_key(f: dict) -> tuple:
-    """Podle čeho poznat stejný film nebo díl v jiném vydání: název bez diakritiky a rok, u dílu seriál, série a díl. () = nejde
-    (název bez roku, bonus)."""
+    """Podle čeho poznat stejný film nebo díl v jiném vydání: název bez diakritiky a rok, u dílu seriál, série a díl; u rozděleného vydání
+    i která je to část (media_names.release_part). () = nejde (název bez roku, bonus)."""
     def t(x):
         x = "".join(c for c in unicodedata.normalize("NFKD", str(x or "").lower()) if not unicodedata.combining(c)).replace("&", " and ")
         return " ".join(_ROMAN.get(w, w) for w in re.findall(r"[^\W_]+", x))
@@ -1532,7 +1532,17 @@ def film_key(f: dict) -> tuple:
         return ()
     if f.get("episode") is not None:
         return ("e", t(f.get("show")), f["season"], f["episode"]) if f.get("show") and f.get("season") is not None else ()
-    return ("f", t(f["title"]), int(f["year"])) if f.get("title") and f.get("year") else ()
+    return ("f", t(f["title"]), int(f["year"])) + ((f["part"],) if f.get("part") else ()) if f.get("title") and f.get("year") else ()
+
+
+def film_keys(k: tuple) -> list:
+    """Klíč filmu a totéž o rok vedle – vydání uvádějí rok různě."""
+    return [k] + ([k[:2] + (k[2] + d,) + k[3:] for d in (-1, 1)] if k[0] == "f" else []) if k else []
+
+
+def _not_whole(range_s, meta) -> bool:
+    """Úloha jen na kousek filmu, bonus nebo díl z disku: film po ní převedený není (2.19.0-dev.7)."""
+    return float(range_s or 0) > 0 or '"part":"' in (meta or "")
 
 
 def _film_key_of_path(path: str) -> tuple:
@@ -1551,11 +1561,11 @@ def _film_key_of_path(path: str) -> tuple:
 
 def film_elsewhere(film: dict, marks: dict, index) -> dict:
     """Film nebo díl zdroje, který už je převedený nebo čeká ve frontě z jiného zdroje: {"code": film_done / film_queued, "job", "at",
-    "name", "res", "ep"}. {} = není, nebo je převedený tenhle zdroj (to říká marks). Rok se smí lišit o 1 (vydání ho uvádějí různě)."""
+    "name", "res", "ep"}. {} = není, nebo je převedený tenhle zdroj (to říká marks)."""
     k, films, marks = film_key(film), getattr(index, "films", {}), marks or {}
     if not k or marks.get("done"):
         return {}
-    keys = [k] + ([(k[0], k[1], k[2] + d) for d in (-1, 1)] if k[0] == "f" else [])
+    keys = film_keys(k)
     for queued in ((False,) if marks.get("queued") else (True, False)):          # zdroj ve frontě: jen jestli už není hotový odjinud
         r = next((films[x, queued] for x in keys if (x, queued) in films), None)
         if r:
@@ -1567,7 +1577,7 @@ def job_source_index(force: bool = False) -> JobIndex:
     """{konec cesty zdroje: záznam} z úloh (Fronta, Dokončené, chyby) a z převedených zdrojů (prep_done – zůstanou
     i po smazání historie, 2.16.0-dev.4). Záznam: queued / done / failed (počty), ids (prvních 5 úloh), q / d / f (čísla
     úloh podle stavu), done_at / done_job / done_name (poslední převod). Zrušené úlohy se nepočítají jako chyba.
-    files a films (JobIndex) jen z celých filmů – zkušební převod části filmu ho převedeným nedělá."""
+    files a films (JobIndex) jen z celých filmů – zkušební převod části filmu ani bonus ho převedeným nedělá."""
     now = time.monotonic()
     with _job_index_lock:
         if not force and now - _job_index["ts"] < JOB_INDEX_TTL_S:
@@ -1576,9 +1586,9 @@ def job_source_index(force: bool = False) -> JobIndex:
     db = SessionLocal()
     try:
         rows = db.query(models.Job.id, models.Job.source_path, models.Job.status, models.Job.completed_at, models.Job.dest_path,
-                        models.Job.src_size_bytes, models.Job.range_duration_sec, models.Job.res_out).filter(models.Job.status != "DELETED").all()
+                        models.Job.src_size_bytes, models.Job.range_duration_sec, models.Job.res_out, models.Job.hbc_meta).filter(models.Job.status != "DELETED").all()
         done_rows = db.query(models.PrepDone.path_key, models.PrepDone.job_id, models.PrepDone.out_name,
-                             models.PrepDone.done_at).all()
+                             models.PrepDone.done_at, models.PrepDone.part).all()
     finally:
         db.close()
     entries, files, films = {}, {}, {}
@@ -1587,7 +1597,7 @@ def job_source_index(force: bool = False) -> JobIndex:
         if k and jid >= films.get((k, queued), {"job": 0})["job"]:
             films[k, queued] = {"job": jid, "at": at.isoformat() + "Z" if at else None, "name": name, "res": "" if res in (None, "Unknown", "Neznámé") else res}
 
-    for jid, src, status, comp, dest, size, part, res in rows:
+    for jid, src, status, comp, dest, size, part, res, meta in rows:
         if status in QUEUE_JOB_STATUSES:
             kind = "queued"
         elif status == "COMPLETED":
@@ -1597,7 +1607,7 @@ def job_source_index(force: bool = False) -> JobIndex:
         else:
             kind = "cancelled"
         entries[int(jid)] = (_path_parts(src), kind, comp, os.path.basename(str(dest or "").replace("\\", "/")))
-        if kind in ("done", "queued") and not float(part or 0) > 0:
+        if kind in ("done", "queued") and not _not_whole(part, meta):
             p, _, _, name = entries[int(jid)]
             film(_film_key_of_path(src), int(jid), comp if kind == "done" else None, name, res, kind == "queued")
             if kind == "done" and p and int(size or 0) > 0 and "." in p[-1]:
@@ -1606,12 +1616,13 @@ def job_source_index(force: bool = False) -> JobIndex:
                 f["ids"], f["d"] = (f["ids"] + [int(jid)])[:5], f["d"] + [int(jid)]
                 if int(jid) > f.get("done_job", 0):
                     f.update(done_job=int(jid), done_at=comp.isoformat() + "Z" if comp else None, done_name=name)
-    for key, jid, name, at in done_rows:
+    for key, jid, name, at, part in done_rows:
         jid = int(jid or 0)
         cur = entries.get(jid)
         if cur is None or cur[1] == "cancelled":           # úloha smazaná z historie (nebo zrušená) – převod platí
             entries[jid] = ([x for x in str(key or "").split("/") if x], "done", at, name or "")
-            film(_film_key_of_path(key), jid, at, name or "", "", False)
+            if not part:
+                film(_film_key_of_path(key), jid, at, name or "", "", False)
         elif cur[1] == "done" and not cur[3]:
             entries[jid] = (cur[0], "done", cur[2] or at, name or "")
     try:
@@ -1672,7 +1683,7 @@ def record_done(db, job) -> bool:
         key = norm_key(job.source_path)
         if not key:
             return False
-        db.add(models.PrepDone(path_key=key[:2000], job_id=jid,
+        db.add(models.PrepDone(path_key=key[:2000], job_id=jid, part=int(_not_whole(job.range_duration_sec, job.hbc_meta)),
                                out_name=os.path.basename(str(job.dest_path or "").replace("\\", "/"))[:500],
                                done_at=job.completed_at or datetime.datetime.utcnow()))
         invalidate_job_index()
@@ -1760,20 +1771,23 @@ def _premux_forget(db, rel_paths) -> None:
 
 
 def backfill_done() -> int:
-    """Dokončené úlohy z doby před 2.16.0-dev.4 (a úlohy dokončené mimo complete_job) → prep_done. Jen chybějící."""
+    """Dokončené úlohy z doby před 2.16.0-dev.4 (a úlohy dokončené mimo complete_job) → prep_done. Jen chybějící. U zapsaných doplní, že šlo
+    jen o část filmu, dokud je úloha v historii (2.19.0-dev.7)."""
     prev = set_tx_immediate(True)
     db = SessionLocal()
     n = 0
     try:
         have = {int(r[0]) for r in db.query(models.PrepDone.job_id).all()}
-        for jid, src, dest, comp in db.query(models.Job.id, models.Job.source_path, models.Job.dest_path,
-                                             models.Job.completed_at).filter(models.Job.status == "COMPLETED").all():
+        db.query(models.PrepDone).filter(models.PrepDone.part == 0, models.PrepDone.job_id.in_(
+            db.query(models.Job.id).filter(models.Job.status == "COMPLETED", models.Job.range_duration_sec > 0))).update({"part": 1}, synchronize_session=False)
+        for jid, src, dest, comp, rng, meta in db.query(models.Job.id, models.Job.source_path, models.Job.dest_path, models.Job.completed_at,
+                                                        models.Job.range_duration_sec, models.Job.hbc_meta).filter(models.Job.status == "COMPLETED").all():
             if int(jid) in have:
                 continue
             key = norm_key(src)
             if not key:
                 continue
-            db.add(models.PrepDone(path_key=key[:2000], job_id=int(jid),
+            db.add(models.PrepDone(path_key=key[:2000], job_id=int(jid), part=int(_not_whole(rng, meta)),
                                    out_name=os.path.basename(str(dest or "").replace("\\", "/"))[:500],
                                    done_at=comp or datetime.datetime.utcnow()))
             n += 1

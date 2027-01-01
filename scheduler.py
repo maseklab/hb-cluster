@@ -283,7 +283,8 @@ class Planner:
                     best = (c, l, qa, qb, va, vb)
             if best is None:
                 return
-            cur, l, seq[a], seq[l], val[a], val[l] = best[0], best[1], best[2], best[3], best[4], best[5]
+            _, l, seq[a], seq[l], val[a], val[l] = best
+            cur = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values()))       # bez přirážky za přesun, ta patřila jen k tomuto kroku
 
     def _queue_order(self, seq, group, order):
         """Podobné úlohy v pořadí fronty (_swap), jen když se tím neoddálí konec fronty; jinak po skupinách a co zbude, aspoň v rámci
@@ -365,7 +366,7 @@ class Planner:
         size = lambda x: round(math.log(max(1e-6, x)) / SIMILAR)       # stejné číslo = podobně dlouhé  # noqa: E731
         group = [(j.get("set") or size(dur[i]), self.wt[i], self.pr[i], tuple(self.fit[i])) for i, j in enumerate(jobs)]
         self.limit = old.end if old else math.inf
-        self.flow = sum(self.wg[ix[v]] * x[2] for v, x in old.items() if v in ix) / N if old and len(old) >= N else math.inf
+        self.flow = sum(self.wg[ix[v]] * x[2] for v, x in old.items() if v in ix) / N if old and all(v in old for v in ix) else math.inf
 
         kept = self._from_previous(ix, N, dur, order) if self.prev else None
         was = {i: l for l, q in kept.items() for i in q} if kept else {}
@@ -388,7 +389,7 @@ class Planner:
             by_old = self._from_old(old, order)
             plans += [{l: sorted(q, key=lambda i: -self.pr[i]) for l, q in by_old.items()},
                       {l: sorted(q, key=lambda i: (-self.pr[i], size(self.L[l]["enc"][i]), order[i])) for l, q in by_old.items()}]
-        base, best = t0 * (1 + self.mu), None
+        base, best = t0 * (sum(self.wg) / N + self.mu), None            # cena, kdyby bylo všechno hotové hned (přednost má jinou váhu než 1)
         gain = PREVIEW_GAIN if not follow else (KEEP_GAIN if set(self.prev or ()) == set(self.L) else NEW_LANE_GAIN)
         for c, seq in enumerate(plans):
             val = {l: self._run(self.L[l], seq[l])[:2] for l in self.L}
@@ -489,7 +490,7 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played
     přibude až v té chvíli."""
     L, out, by = {}, {}, {j["id"]: j for j in jobs}
     for name, x in lanes.items():
-        L[name] = dict(cap=x["cap"], speed=_speeds(x["beta"]), beta=x["beta"], est=x["est"], true=x.get("true") or x["est"], on=x.get("on"), old=x.get("old"),
+        L[name] = dict(cap=x["cap"], speed=_speeds(x["beta"]), beta=x["beta"], est=x["est"], true=x.get("true") or x["est"], on=x.get("on"), old=x.get("old"), est_old=x.get("est_old"),
                        act=[[a, c, b, w, None, f] for a, c, b, w, f in x["run"]], todo={})
     names, t = sorted(L, key=str), t0
     is_on = lambda x, t: x["on"] is None or any(a <= t < b for a, b in x["on"])  # noqa: E731
@@ -531,7 +532,7 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played
             for n in on:
                 x = L[n]
                 snap[n] = dict(cap=x["cap"], beta=x["beta"], old=x["old"], est={v: x["est"][v] for v in waiting if v in x["est"]},
-                               run=[(a[0], a[1], max(a[2], 1e-6), a[3], a[5]) for a in act[n]])
+                               run=[(a[0], a[1], max(a[2], 1e-6), a[3], a[5]) for a in act[n]], **({"est_old": {v: x["est_old"][v] for v in waiting if v in x["est_old"]}} if x["est_old"] else {}))
             todo = [by[v] for v in sorted(waiting, key=lambda v: (by[v]["order"], v))]
             seq = planner.plan(t, snap, todo, old_way(t, snap, todo, first4k))[0]
             for n, q in seq.items():

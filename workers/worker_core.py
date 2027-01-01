@@ -3827,11 +3827,34 @@ def _clip_times(ffprobe_bin: str, path: str) -> dict:
         return {}
 
 
+def _last_sub_s(ffprobe_bin: str, path: str, pick, length: float):
+    """Čas posledního titulku od začátku souboru v s, nejpozdější ze stop pick (PID v klipu .m2ts, v MKV pořadí mezi titulky). Hledá se od
+    konce. None = žádný tu není nebo to nejde přečíst (2.19.0-dev.7)."""
+    try:
+        r = subprocess.run([ffprobe_bin, "-v", "error", "-show_entries", "stream=index,codec_type,id:format=start_time", "-of", "json", path],
+                           capture_output=True, text=True, timeout=60, creationflags=SubprocFlags())
+        d = json.loads(r.stdout or "{}")
+        t0 = float((d.get("format") or {}).get("start_time") or 0)
+        subs = [s for s in d.get("streams") or [] if s.get("codec_type") == "subtitle"]
+        idx = {str(s["index"]) for n, s in enumerate(subs) if (int(str(s["id"]), 0) if s.get("id") else n) in pick}
+        for back in (60.0, 600.0, length) if idx else ():
+            at = f"{t0 + length - back:.2f}%" if back < length else "%"
+            r = subprocess.run([ffprobe_bin, "-v", "error", "-select_streams", "s", "-read_intervals", at, "-show_entries", "packet=stream_index,pts_time",
+                                "-of", "csv=p=0", path], capture_output=True, text=True, timeout=1800, creationflags=SubprocFlags())
+            t = [float(x[1]) for x in (ln.strip().split(",") for ln in (r.stdout or "").splitlines()) if len(x) > 1 and x[0] in idx and x[1] not in ("", "N/A")]
+            if t:
+                return max(t) - t0
+    except Exception:
+        pass
+    return None
+
+
 def _premux_sound_from_film(mpls_bytes: bytes, paths, dur, trk, main: int, ffprobe_bin: str) -> dict:
     """Klip, kterému před filmem nebo za ním chybí zvuk (logo studia – V.H.S. 2, The Physician), mkvmerge s filmem nespojí.
     Obraz se vezme ze všech klipů, každá stopa zvuku a titulků jen z klipů, které ji mají, posunutá o délku klipů před nimi –
     stejně to skládá MakeMKV. Vrátí {} (jiný obraz, nebo zvuk v jiném formátu, který by se ztratil) nebo {"args": argumenty
-    mkvmerge za -o, "off": posun zvuku v s, "less": [klipy bez některého zvuku], "check": [(pořadí zvuku, délka v s)]}."""
+    mkvmerge za -o, "off": posun zvuku v s, "less": [klipy bez některého zvuku], "check": [(pořadí zvuku, délka v s)], "subs": [([pořadí
+    titulků], čas posledního v s)]}."""
     ref = trk[paths[main]]
     vids = [k for k, t in ref.items() if t["type"] == "video"]
     if not vids or not all(_tracks_fit(ref[v], trk[p].get(v)) for p in paths for v in vids):
@@ -3861,7 +3884,8 @@ def _premux_sound_from_film(mpls_bytes: bytes, paths, dur, trk, main: int, ffpro
     length = [tm[p].get("v") or d for p, d in zip(paths, dur)]                   # klip se bere celý, i když playlist kousek vynechá
     if any(k[0] not in tm[paths[i]] for (lo, hi), ks in chains.items() if hi > lo for i in range(lo, hi + 1) for k in ks if k in sound):
         return {}                                                               # bez přesných časů by se zvuk mohl rozejít s obrazem
-    args, maps, first, check, prev, n = [], [], {}, [], None, 0
+    args, maps, first, check, late, prev, n = [], [], {}, [], [], None, 0
+    text = [k for k in use if ref[k]["type"] == "subtitles"]
     for p in paths:                                                             # 1. obraz všech klipů za sebou
         cur = [trk[p][v]["id"] for v in vids]
         args += (["+"] if prev else []) + ["-d", ",".join(map(str, cur)), "-A", "-S", p]
@@ -3869,7 +3893,7 @@ def _premux_sound_from_film(mpls_bytes: bytes, paths, dur, trk, main: int, ffpro
         first.update(zip(vids, (f"{n}:{x}" for x in cur)) if not prev else ())
         prev, n = cur, n + 1
     for (lo, hi), ks in chains.items():                                         # 2. zvuk a titulky z klipů, které je mají
-        prev, shift = None, sum(length[:lo])
+        prev, shift, silent = None, sum(length[:lo]), hi > lo and not any(k in sound for k in ks)
         for i in range(lo, hi + 1):
             t = trk[paths[i]]
             cur = [t[k]["id"] for k in ks]
@@ -3887,18 +3911,30 @@ def _premux_sound_from_film(mpls_bytes: bytes, paths, dur, trk, main: int, ffpro
             first.update(zip(ks, (f"{n}:{x}" for x in cur)) if not prev else ())
             # mkvmerge naváže další klip za konec zvuku, má ale začít s koncem obrazu
             ends = [tm[paths[i]][k[0]][1] for k in ks if k in sound and k[0] in tm[paths[i]]]
+            if silent:                                          # titulky bez zvuku naváže hned za poslední titulek – o minuty dřív (2.19.0-dev.7)
+                t_sub = _last_sub_s(ffprobe_bin, paths[i], {k[0] for k in ks}, length[i])
+                if t_sub is None:
+                    return {}
+                ends, tail = [t_sub], sum(length[:i]) + t_sub
             shift = length[i] - max(ends) if ends else 0.0
             prev, n = cur, n + 1
+        if silent:
+            late.append(([text.index(k) for k in ks], tail))
         lead = next((k for k in ks if k in sound), None)
         if hi > lo and lead:
             check.append((sound.index(lead), sum(length[lo:hi]) + tm[paths[hi]][lead[0]][1] - tm[paths[lo]][lead[0]][0]))
     out = ["--append-to", ",".join(maps), "--track-order", ",".join(first[k] for k in vids + use)]
     off = next((sum(length[:lo]) for (lo, _), ks in chains.items() if sound and sound[0] in ks), 0.0)
-    return {"args": out + args, "off": off, "less": [i for i in range(len(paths)) if set(sound) - has[i]], "check": check}
+    return {"args": out + args, "off": off, "less": [i for i in range(len(paths)) if set(sound) - has[i]], "check": check, "subs": late}
 
 
 def premux_join_in_sync(join: dict, mkv_path: str, ffprobe_bin: str) -> bool:
-    """Spojený film: zvuk složený z víc klipů má takovou délku, jakou má mít (víc než 60 ms = rozešel by se s obrazem)."""
+    """Spojený film: zvuk složený z víc klipů má takovou délku, jakou má mít (víc než 60 ms = rozešel by se s obrazem), a titulky, které se
+    skládaly bez zvuku, končí tam, kde mají."""
+    for pick, want in (join or {}).get("subs") or []:
+        t = _last_sub_s(ffprobe_bin, mkv_path, set(pick), _clip_duration_s(ffprobe_bin, mkv_path))
+        if t is None or abs(t - want) > 0.06:
+            return False
     if not (join or {}).get("check"):
         return True
     try:
@@ -5949,8 +5985,7 @@ def run_logged(cmd: list, log_path: str, register_fn=None, creationflags: int = 
 def replace_output(w_dest: str, new_path: str) -> tuple:
     """Nový soubor (FFmpeg, mkvmerge) místo dosavadního výsledku → (cesta výsledku, leží teď v jiné složce?)."""
     if os.path.dirname(os.path.abspath(new_path)) == os.path.dirname(os.path.abspath(w_dest)):
-        os.remove(w_dest)
-        os.rename(new_path, w_dest)
+        os.replace(new_path, w_dest)                           # najednou – při chybě zůstane dosavadní výsledek
         return w_dest, False
     try:
         os.remove(w_dest)
@@ -6123,6 +6158,23 @@ def remove_held_job_meta(job_temp_dir: str):
         pass
 
 
+def held_in_place(w_dest: str, job_temp_dir: str) -> bool:
+    """Hotový film podržené úlohy neleží v Temp, ale pod dočasným názvem rovnou v Outputs (převod bez Lokálního disku, nebo se na úpravy
+    nevešel do Temp). Uložit ho = přejmenovat; kopie sama na sebe by ho zkrátila na nulu (2.19.0-dev.7)."""
+    a, t = (os.path.normcase(os.path.abspath(x)) if x else "" for x in (w_dest, job_temp_dir))
+    return bool(a and t) and not a.startswith(t + os.sep)
+
+
+def drop_held_output(meta: dict):
+    """Dočasný soubor podržené úlohy v Outputs, který už nikdo nepotřebuje (úloha zrušená, film odnesl Manager). Uložený film nechá být."""
+    p = str((meta or {}).get("w_dest") or "")
+    if held_in_place(p, str((meta or {}).get("job_temp_dir") or "")) and re.search(r"\.tmp(\.mkv)?$", p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def load_persisted_held_jobs(local_temp_dir: str) -> dict:
     held = {}
     if not local_temp_dir or not os.path.isdir(local_temp_dir):
@@ -6139,7 +6191,7 @@ def load_persisted_held_jobs(local_temp_dir: str) -> dict:
                         data = json.load(f)
                     jid = int(data.get("job_id") or item.split("_")[1])
                     w_dest = data.get("w_dest") or ""
-                    if w_dest and os.path.isfile(w_dest):
+                    if w_dest and (os.path.isfile(w_dest) or held_in_place(w_dest, j_dir)):      # složka Outputs po startu ještě nemusí být vidět
                         data["job_id"] = jid
                         data["job_temp_dir"] = j_dir
                         held[jid] = data
@@ -9478,13 +9530,14 @@ class SourceAudio:
     (do hotového filmu) a finish (kontrola). Vkládané stopy mají stejný tvar jako z detect_lpcm_audio_tracks_in_source, u mezery
     navíc „hole“."""
 
-    def __init__(self, src, job_node, root_item, tools, out_mkv=True, nonzero_start=False, log_fn=None):
+    def __init__(self, src, job_node, root_item, tools, out_mkv=True, nonzero_start=False, log_fn=None, dur_s=0.0):
         self.src, self.fp, self.say = src, tools.get("ffprobe"), log_fn or (lambda _m: None)
+        self.want_s, self.less, self.fail = float(dur_s or 0), None, ""          # délka titulu, o kolik je výsledek kratší, proč se zvuk nevložil
         self.ff, self.mm, self.files, self.shift_ms = tools.get("ffmpeg"), tools.get("mkvmerge"), [], 0
         self.aout = list((root_item or {}).get("_hbc_aout") or [])
         self.mask = [x for x in audio_copy_mask_from_job(job_node).split(",") if x]
         self.partial = bool(is_job_partial_range(job_node, root_item)[0])
-        self.copies = any("copy" in str(a["e"]).lower() for a in self.aout)
+        self.copies = any("copy" in e or "pass" in e for e in (str(a["e"]).lower() for a in self.aout))
         self.can = bool(self.aout and self.fp and self.ff and self.mm and out_mkv and not nonzero_start
                         and os.path.isfile(src or "") and not str(src).lower().endswith(".iso"))
         self.sts, self.miss, self.gaps, self.moved, self.again_n, self._first_src = [], {}, {}, {}, 0, None
@@ -9584,6 +9637,7 @@ class SourceAudio:
         """Mezeru přes minutu HandBrake zahodí bez hlášení a zbytek stopy je posunutý – pozná se tak, že stopa ve výsledku končí
         dřív než ve zdroji. Kopírovaná se vymění za původní, u převáděné zbývá upozornění. Stopy s údaji mkvmerge se nečtou:
         kopírované s mezerou už vkládá FFmpeg a kratší mezeru v převáděné vyplnil HandBrake tichem."""
+        self.less = self._shorter(hbo, out_path)
         done = {x["hb_audio_idx"] for x in inserted or []}
         order = [k for k, a in enumerate(self.aout) if a["i"] not in done]
         if not self.can or self.partial:
@@ -9609,6 +9663,28 @@ class SourceAudio:
         self.say(T('w_hole_long', self._names(bad)))
         return self._merge(inserted, bad, replace=True)
 
+    def _shorter(self, hbo, out_path):
+        """Končí film dřív, než má titul ve zdroji podle údajů? (2.19.0-dev.7) Nedokončené stahování HandBrake nepozná – skončí bez chyby tam,
+        kde skončí soubor – a kontrola délky propustí až 15 %. None = ne; jinak {"why": src (zdroj sám končí dřív) / lost (obraz ve zdroji
+        je) / disc (přímo z disku, nejde ověřit), "s": o kolik s, "a": délka výsledku, "b": délka titulu}."""
+        got, exp = getattr(hbo, "frames_got", None), getattr(hbo, "frames_exp", None) or 0
+        if self.partial or self.want_s < 60 or not self.fp or got is None or got >= exp * 0.99:
+            return None
+        out = self._end(out_path, "v:0")
+        less = self.want_s - (out - (hbo.first_v or 0.0)) if out else 0.0
+        if less <= max(5.0, self.want_s * 0.01):
+            return None
+        why = "disc"
+        if os.path.isfile(self.src or "") and not str(self.src).lower().endswith(".iso"):
+            full = self._src_first() + self.want_s - 3.0
+            v, a = self._end(self.src, "v:0") or 0.0, self._end(self.src, "a") or 0.0
+            if v < full <= a:
+                return None                                        # obraz končí dřív i ve zdroji, zvuk běží dál
+            why = "lost" if v >= full else "src"
+        res = {"why": why, "s": round(less), "a": _hole_time(self.want_s - less), "b": _hole_time(self.want_s)}
+        self.say(T('w_short_' + why, res["a"], res["b"]))
+        return res
+
     def _end(self, path, sel):
         """Čas posledního bloku stopy (čte se jen konec souboru)."""
         start, dur = self._span(path)
@@ -9631,14 +9707,17 @@ class SourceAudio:
     def extract(self, hbo, out_path, inserted, tmp_dir, run_fn) -> str:
         """Vkládané stopy ze zdroje do samostatných souborů (jedno čtení zdroje, FFmpeg). Zvuk delší než obraz HandBrake nechává
         celý, ustřihne se jen u převodu části filmu (kapitoly 1 až předposlední). Vrátí chybu, jinak "". run_fn(příkaz) → kód."""
-        self.files = []
+        self.files, self.fail = [], ""
         if not inserted:
             return ""
         ids = [self._st(k).get("index") for k in self._copied(inserted)]
         shift = source_shift(hbo, self.src, out_path, self.fp, ids) or 0.0
         a, b = self._end(self.src, "v:0"), self._end(out_path, "v:0")
-        end = None
-        if a and b and (a - self._src_first()) - (b - (hbo.first_v or 0.0)) > 2.0:
+        end, less = None, (a - self._src_first()) - (b - (hbo.first_v or 0.0)) if a and b else 0.0
+        lost = sum(d[0] for d in getattr(hbo, "drops", [])) / 1000.0
+        if less > 2.0 and not self.partial and lost > less / 2:     # chybí obraz a zbytek filmu je posunutý: zvuk by k němu neseděl (2.19.0-dev.7)
+            return T('w_ins_lost', f"{less:.0f}", _hole_time(max(hbo.drops, key=lambda d: d[0])[2]))
+        if less > 2.0:
             self.partial, end = True, b - shift + 0.05             # čas ve zdroji, kde výsledek končí (za posledním snímkem)
         else:
             self.partial = False
@@ -9663,10 +9742,16 @@ class SourceAudio:
         rc, why = run_fn(cmd)
         for f, x in zip(self.files, inserted):
             if rc == 0 and os.path.isfile(f) and not end:
-                a, b = self._end(self.src, f"a:{x['src_audio_zero_idx']}"), self._end(f, "a:0")
+                sel = f"a:{x['src_audio_zero_idx']}"
+                a, b = self._end(self.src, sel), self._end(f, "a:0")
+                if a is None:                                       # stopa končí dlouho před koncem souboru, nebo zdroj nejde číst (2.19.0-dev.7)
+                    a = max(_packet_times(self.fp, self.src, sel, f"{(b or 0.0) + 1:.2f}%+60") or [0.0])
+                    if not a and source_gone(self.src):
+                        a = (b or 0.0) + 2
                 if a and (not b or a - b > 1.0):                    # čtení zdroje skončilo dřív (síť, disk)
-                    rc, why = -1, T('w_ins_short', os.path.basename(f), int(b or 0), int(a))
+                    rc, why, self.fail = -1, T('w_ins_short', os.path.basename(f), int(b or 0), int(a)), "read"
         if rc != 0:
+            self._why_failed(why, where)
             self._drop_files()
         return "" if rc == 0 else T('w_ins_failed', rc, str(why)[-300:])
 
@@ -9678,6 +9763,21 @@ class SourceAudio:
             st = self.sts[z] if z < len(self.sts) else {}
             n += _int_or(_mkv_tag(st.get("tags"), "NUMBER_OF_BYTES")) or int((_int_or(st.get("bit_rate")) or 5000000) * dur / 8)
         return n
+
+    def _why_failed(self, why, where):
+        """Plný disk a výpadek čtení nejsou vada výsledku – úloha se má zkusit znovu, ne workeru zakázat (2.19.0-dev.7)."""
+        try:
+            low = shutil.disk_usage(os.path.dirname(where) or ".").free < 64 * 1024 ** 2
+        except OSError:
+            low = False
+        if low or re.search(r"no space left|disk full|not enough space", str(why), re.I):
+            self.fail = "full"
+        elif re.search(r"input/output error|i/o error|network", str(why), re.I):
+            self.fail = "read"
+
+    def failure(self, err) -> Exception:
+        """Výjimka pro chybu z extract nebo insert: plný disk (jiný worker místo mít může), nepřečtený zdroj, jinak vadný výsledek."""
+        return OSError(errno.ENOSPC, err) if self.fail == "full" else (RuntimeError if self.fail == "read" else OutputCheckFailure)(err)
 
     def _drop_files(self, *more):
         for f in (*self.files, *more):
@@ -9733,6 +9833,8 @@ class SourceAudio:
                     "--no-global-tags", "--no-track-tags", self.files[i]]
         rc, why = run_fn(cmd)
         ok = rc in (0, 1) and os.path.isfile(new_path)             # 1 = jen varování
+        if not ok:
+            self._why_failed(why, new_path)
         self._drop_files(*([] if ok else [new_path]))
         return "" if ok else T('w_ins_failed', rc, str(why)[-300:])
 
@@ -9811,6 +9913,7 @@ class SourceAudio:
         out = [{"k": "hole", "p": {"why": "moved", "k": self._names(sorted(self.moved)), "s": round(max(self.moved.values()))}}] if self.moved else []
         slots = sorted({*self.miss, *self.gaps})
         if slots:
+            out += [{"k": "short", "p": self.less}] if self.less else []
             p = {"why": "kept", "k": self._names(slots)}
             g = max((self.gaps.get(k) or [] for k in slots), key=lambda x: sum(y[1] for y in x))
             if g:
@@ -9824,9 +9927,17 @@ class SourceAudio:
         if top and top[0] >= HOLE_LOST_MS:
             n = sum(d[1] for d in hbo.drops)
             self.say(T('w_hole_lost', n, _hole_time(top[2])))
-            if self.copies and not self.can:
-                out.append({"k": "hole", "p": {"why": "lost", "n": n, "t": _hole_time(top[2])}})
-        return out
+            # skip = mezera v kopírovaném zvuku to není (ta by se našla a vyřešila), snímky ale chybí (2.19.0-dev.7)
+            out.append({"k": "hole", "p": {"why": "lost" if self.copies and not self.can else "skip", "n": n, "t": _hole_time(top[2])}})
+        return out + ([{"k": "short", "p": self.less}] if self.less else [])
+
+
+def insert_leftovers(out_path: str) -> list:
+    """Vytažený zvuk vedle výsledku v Outputs, který tu zbyl po převodu ukončeném uprostřed (2.19.0-dev.7)."""
+    try:
+        return glob.glob(glob.escape(out_path) + ".audio_*.mka") if out_path else []
+    except OSError:
+        return []
 
 
 def is_text_sub_empty(ffmpeg_path: str, file_path: str, sub_zero_idx: int) -> bool:
@@ -11648,6 +11759,35 @@ def job_error_code(exc) -> str:
     return "ERR_NO_DV" if isinstance(exc, DolbyVisionLost) else "ERR_HB_FAILED"
 
 
+def source_gone(path: str, wait_s: float = 20.0) -> bool:
+    """Nejde teď číst zdroj ve sdílené složce (výpadek sítě nebo NAS)? Čeká nejvýš wait_s – nedostupná složka umí viset minuty."""
+    ok = []
+
+    def look():
+        try:
+            if os.path.isdir(path):
+                ok.append(bool(os.listdir(path)))
+                return
+            with open(path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                ok.append(len(f.read(1)) == 1)
+        except OSError:
+            pass
+    t = threading.Thread(target=look, daemon=True)
+    t.start()
+    t.join(wait_s)
+    return not (ok and ok[0])
+
+
+def job_error_body(exc, src: str, version: str) -> dict:
+    """Hlášení chyby úlohy Manageru. src = zdroj ve sdílené složce ("" = přišel přes Manager). Když teď nejde číst, nemůže za chybu úloha ani
+    kodér – Manager ji vrátí do fronty a pokus nepočítá, jako když zdroj chybí hned na začátku (2.19.0-dev.7)."""
+    if src and not isinstance(exc, (HbTooOld, DolbyVisionLost)) and source_gone(src):
+        return {"error_type": "FILE", "error_code": "ERR_SOURCE_MISSING", "error_detail": src, "version": version}
+    return {"error_type": "GENERIC", "error_code": "ERR_WORKER_DISK_FULL" if _is_disk_full(exc) else job_error_code(exc),
+            "error_detail": job_error_detail(exc), "error_phase": job_error_phase(exc), "version": version}
+
+
 def job_error_phase(exc) -> str:
     """Fáze, ve které úloha selhala, pro hlášení Manageru (pole error_phase): encode / audit / other."""
     if isinstance(exc, HandBrakeFailure):
@@ -11781,7 +11921,7 @@ class HbOutput:
     def _feed_sync(self, cln):
         m = _HB_FIRST_PTS_RE.search(cln)
         if m and m.group(1):                        # druhý průchod začíná znovu
-            self.first_v, self.drops = int(m.group(3)) / 90000.0, []
+            self.first_v, self.drops, self.holes_seen = int(m.group(3)) / 90000.0, [], (0, 0)
             return
         if m:
             self.first_a[int(m.group(2), 16)] = int(m.group(3)) / 90000.0
@@ -15429,7 +15569,7 @@ def _bench_at(pts: list, t: float) -> float:
 
 def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: str, should_stop, on_part, cpus, popen_kw) -> dict:
     """n převodů naráz → {"fps": snímků za sekundu dohromady, "use": kolik jader vytížily}, jinak {"err", "detail"}."""
-    procs, pts, tails = [], [[] for _ in range(n)], [b""] * n
+    procs, pts, tails, readers = [], [[] for _ in range(n)], [b""] * n, []
 
     def _read(i, p):
         buf = b""
@@ -15439,11 +15579,11 @@ def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: 
                 return
             buf = (buf + d)[-400:]
             m = None
-            for m in _HB_PROGRESS_RE.finditer(buf.decode("utf-8", "replace")):
+            for m in _HB_PROGRESS_RE.finditer(buf.decode("latin-1")):      # znak = bajt, ať sedí m.end()
                 pass
             if m:
                 pts[i].append((time.monotonic(), float(m.group(1)) / 100.0 * frames))
-                buf = buf[-60:]
+                buf = buf[m.end():]                                # přečtené procento se s dalším kusem nesmí počítat znovu
 
     def _errs(i, p):
         for d in iter(lambda: p.stderr.read(4096), b""):
@@ -15456,8 +15596,9 @@ def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: 
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, **(popen_kw if popen_kw is not None else svc_popen_kwargs()))
             procs.append(p)
             for fn in (_read, _errs):
-                threading.Thread(target=fn, args=(i, p), name="bench-read", daemon=True).start()
-        t_start, t0, c0, last_aff = time.monotonic(), 0.0, 0.0, 0.0
+                readers.append(threading.Thread(target=fn, args=(i, p), name="bench-read", daemon=True))
+                readers[-1].start()
+        t_start, t0, c0, last_aff, cpu = time.monotonic(), 0.0, 0.0, 0.0, (0.0, 0.0)
         while True:
             time.sleep(0.1)
             now = time.monotonic()
@@ -15473,6 +15614,9 @@ def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: 
                 return {"err": "hb_failed", "detail": _svc_error_line(tails[i].decode("utf-8", "replace"))}
             if not t0 and all(x and x[-1][1] >= BENCH_WARM and now - x[0][0] >= BENCH_WARM_S for x in pts):
                 t0, c0 = now, _bench_cpu_s([p.pid for p in procs])
+                cpu = (t0, c0)
+            elif t0 and not any(done) and now - cpu[0] >= 1.0:     # převod, který doběhne dřív než měření, už čas procesoru neřekne
+                cpu = (now, _bench_cpu_s([p.pid for p in procs]))
             if now - t_start > BENCH_PASS_MAX_S and not t0:
                 return {"err": "slow"}
             if t0:
@@ -15482,11 +15626,13 @@ def _bench_pass(hb: str, clip: str, frames: int, n: int, secs: float, work_dir: 
                     if t1 - t0 < 0.4 * secs:
                         return {"err": "short"}
                     return {"fps": sum((_bench_at(x, t1) - _bench_at(x, t0)) / (t1 - t0) for x in pts),
-                            "use": max(0.0, _bench_cpu_s([p.pid for p in procs if p.poll() is None]) - c0) / (now - t0)}
+                            "use": max(0.0, cpu[1] - c0) / max(1e-3, cpu[0] - t0)}
             else:
                 on_part(0.0)
     finally:
         kill_process_trees(procs, wait_s=3.0)
+        for t in readers:
+            t.join(2.0)
         for p in procs:
             for f in (p.stdout, p.stderr):
                 try:

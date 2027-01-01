@@ -224,6 +224,8 @@ def meta_of(payload) -> str:
          "ao": "manual" if hbc.get("ac3_off_job") else bool(hbc.get("ac3_off_preset")),
          "di": bool((sti.get("HBC") or {}).get("InterlaceDetected") and not int(t.get("DeinterlaceFilter") or 0)
                     and hbc.get("origin") == "web")}
+    if hbc.get("part"):
+        m["part"] = str(hbc["part"])            # bonus nebo díl z disku (2.19.0-dev.7) – film po ní převedený není (prep._not_whole)
     if "dts" in m["m"] and not pr.dts_merged_cores({"AudioTracks": tracks}):
         m["dn"] = True                          # úloha žádné jádro DTS vedle DTS-HD MA nemá – volba nic nemění (2.16.0-dev.27)
     return json.dumps(m, separators=(",", ":"))

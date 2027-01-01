@@ -990,8 +990,9 @@ def normalize_task(base_task: dict, new: dict, sti: dict, changed: str = "", srt
         t["CombDetect"] = 0
     dn = t.get("Denoise", 0)
     if dn:
-        nkind = "nlmeans" if dn == jb.DN_NLMEANS else "hqdn3d"
-        t["DenoisePreset"] = hc.filter_obj(nkind, _short(t.get("DenoisePreset")) or "medium", "medium", "ShortName")
+        nkind = {jb.DN_NLMEANS: "nlmeans", jb.DN_BM3D: "bm3d"}.get(dn, "hqdn3d")
+        dflt = "default" if dn == jb.DN_BM3D else "medium"
+        t["DenoisePreset"] = hc.filter_obj(nkind, _short(t.get("DenoisePreset")) or dflt, dflt, "ShortName")
         if dn == jb.DN_NLMEANS:
             t["DenoiseTune"] = hc.filter_obj("nlmeans_tune", _short(t.get("DenoiseTune")) or "none", "none", "ShortName")
         else:
@@ -2366,6 +2367,8 @@ def draft_queue(draft_id: int, force: bool = False, log: bool = True) -> dict:
         if any(c["level"] == "error" for c in ch) or (not force and any(c["level"] == "warn" for c in ch)):
             return {"ok": False, "error": "checks", "checks": ch}
         item["TaskId"] = str(uuid.uuid4())
+        if _notes(d).get("variant") in ("extra", "episode"):
+            item.setdefault("HBCluster", {})["part"] = _notes(d)["variant"]
         vk = _source_vkbps(row)
         if vk:                               # P14: datový tok obrazu ze zdroje → Fronta ho ukáže hned (ne „Neměřeno“)
             item.setdefault("HBCluster", {})["src_vkbps"] = vk
@@ -4808,7 +4811,8 @@ def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = F
     """Do fronty (N úloh): jen úlohy ve stavu Připraveno, v pořadí z tabulky. Úloha s varováním (stejný název…) nebo
     chybou se přeskočí – vyřešit ji jde v editoru. force_review (2.16.0-dev.15, R13 – „Přesto do fronty“): úlohy
     Zkontrolovat s mírnými důvody (chybí jazyk, ověřit preset, prokládání…) se označí jako zkontrolované a odešlou se;
-    vážné důvody (bez presetu, víc verzí filmu…) ne. force_warn (2.16.0-dev.31): varování (stejný název v Outputs
+    vážné důvody (bez presetu, víc verzí filmu…) ne a dvě vydání jednoho filmu v dávce taky ne – druhé dostane důvod, který uživatel ještě
+    neviděl (2.19.0-dev.7). force_warn (2.16.0-dev.31): varování (stejný název v Outputs
     nebo ve frontě…) projdou – druhé kliknutí v řádku; chyby nikdy. Přeskočená úloha jen s varováním má warn: True,
     web podle toho nabídne druhé kliknutí."""
     idx = prep.job_source_index()
@@ -4844,9 +4848,10 @@ def _bulk_queue(draft_ids, res, force_review: bool = False, force_warn: bool = F
             continue
         mk, film = prep.job_marks_for(row.rel_path, idx, row.size_bytes), prep.film_of(row.rel_path, row.name, row.kind)
         key = prep.film_key(film) if (_notes(d).get("variant") or "main") == "main" else ()
-        els = {"code": "film_queued", "job": sent_films[key]} if key in sent_films else None if mk.get("queued") else prep.film_elsewhere(film, mk, idx)
+        twin = next((sent_films[x] for x in prep.film_keys(key) if x in sent_films), None)       # stejný film už odešel touhle dávkou
+        els = {"code": "film_queued", "job": twin} if twin is not None else None if mk.get("queued") else prep.film_elsewhere(film, mk, idx)
         dv = prep.draft_view({"id": d.id, "title": d.title, "preset_key": d.preset_key, "notes": _notes(d)}, mk, sctx.get(d.id, ""), els)
-        if dv["k"] != "ready" and force_review and not any(r["code"] in prep.HARD_REVIEW for r in dv["reasons"]):
+        if dv["k"] != "ready" and force_review and twin is None and not any(r["code"] in prep.HARD_REVIEW for r in dv["reasons"]):
             draft_reviewed(did)
             dv["k"] = "ready"
         if dv["k"] != "ready":

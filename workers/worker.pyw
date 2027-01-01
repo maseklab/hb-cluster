@@ -7444,7 +7444,7 @@ class HandBrakeWorkerApp:
                         act_cnt = len(self.active_jobs)
                     with self.held_lock:
                         up_id = self.uploading_held_job_id
-                    if act_cnt == 0 and up_id is None:
+                    if act_cnt == 0 and up_id is None and not self.update_in_progress:      # rozdělaná aktualizace napřed doběhne
                         self._remove_own_ipc_state_file()
                         if hasattr(self, "tray_icon"):
                             self.tray_icon.remove()
@@ -8322,6 +8322,12 @@ class HandBrakeWorkerApp:
                 use_relay_out = bool(meta.get("use_relay_output", False))
                 relay_sub = str(meta.get("relay_subfolder") or "")
 
+                in_place = wc.held_in_place(w_dest, j_tmp)           # film je rovnou v Outputs, stačí ho přejmenovat
+                if in_place and not os.path.isfile(w_dest):
+                    if not self.outputs_direct():
+                        continue                                   # složka zrovna není vidět – film v ní není ztracený
+                    if o_sz > 0 and wc.get_file_size(orig_d) == o_sz:
+                        w_dest = meta["w_dest"] = meta["final_d"] = orig_d      # přejmenovat se ho povedlo těsně před koncem workeru
                 if not w_dest or not os.path.isfile(w_dest):
                     self.log(wc.T('w_held_file_missing_error', jid, w_dest or j_tmp))
                     try:
@@ -8367,6 +8373,7 @@ class HandBrakeWorkerApp:
                             continue
                         if st not in ("WAITING_DISK", "COPYING") or (w_own and w_own != self.config["worker_name"]):
                             self.log(wc.T('w_id_waiting_disk_job', jid, st))
+                            wc.drop_held_output(meta)
                             with self.held_lock:
                                 self.held_jobs.pop(jid, None)
                             self.remove_job_ui(jid)
@@ -8460,6 +8467,9 @@ class HandBrakeWorkerApp:
                             raise RuntimeError(o_refuse)
                         if own_final and os.path.isfile(own_final) and wc.get_file_size(own_final) == o_sz:
                             final_d = own_final            # doručeno už při minulém pokusu (pád před potvrzením)
+                        elif in_place:
+                            os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                            final_d = meta["w_dest"] = wc.place_output_file(w_dest, orig_d, jid)
                         else:
                             os.makedirs(os.path.dirname(orig_d), exist_ok=True)
                             wc.copy_path_with_progress(w_dest, tmp_orig_d, o_sz, _chk_c, _on_p)
@@ -8474,6 +8484,7 @@ class HandBrakeWorkerApp:
                     if rc.status_code == 200:
                         self.log(wc.T('w_id_storage_guard_held', jid))
                         self.note_job_done(jid, (meta.get("complete_payload") or {}).get("duration_sec") or 0)
+                        wc.drop_held_output(meta)
                         wc.remove_held_job_meta(j_tmp)
                         with self.held_lock:
                             self.held_jobs.pop(jid, None)
@@ -8481,6 +8492,7 @@ class HandBrakeWorkerApp:
                         shutil.rmtree(j_tmp, ignore_errors=True)
                     elif wc.is_own_manager_refusal(rc):
                         self.log(f"ID {jid}: Manager rejected held /complete (HTTP {rc.status_code}) - dropping held job.")
+                        wc.drop_held_output(meta)
                         wc.remove_held_job_meta(j_tmp)
                         with self.held_lock:
                             self.held_jobs.pop(jid, None)
@@ -8490,12 +8502,13 @@ class HandBrakeWorkerApp:
                         self.log(f"ID {jid}: Held /complete returned HTTP {rc.status_code} - keeping held for retry.")
                 except InterruptedError:
                     try:
-                        if os.path.exists(tmp_orig_d):
+                        if os.path.exists(tmp_orig_d) and not in_place:
                             os.remove(tmp_orig_d)
                     except Exception:
                         pass
                     # NIKDY nemazat hotové video v j_tmp při místním vypnutí aplikace – smazat JEN při zrušení Managerem!
                     if remote_cancelled[0]:
+                        wc.drop_held_output(meta)
                         with self.held_lock:
                             self.held_jobs.pop(jid, None)
                         self.remove_job_ui(jid)
@@ -8504,7 +8517,7 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_storage_guard_upload', jid, e))
                     self.update_job_ui(jid, "hold", 100.0, total_b=o_sz)
                     try:
-                        if os.path.exists(tmp_orig_d):
+                        if os.path.exists(tmp_orig_d) and not in_place:
                             os.remove(tmp_orig_d)
                     except Exception:
                         pass
@@ -9703,7 +9716,7 @@ class HandBrakeWorkerApp:
         saved_meta_obj = None
         w_dest = ""
         orig_d = ""
-        tmp_orig_d = ""
+        tmp_orig_d = net_src = ""        # net_src = zdroj čtený ze sdílené složky
         src_sz = 0
         v_in = 0
         a_in = 0
@@ -9765,7 +9778,9 @@ class HandBrakeWorkerApp:
             if not by_mgr and orig_s and orig_s.startswith("\\\\") and not os.path.exists(orig_s):
                 self.ensure_smb_shares_connected()
 
+            net_src = orig_s
             if by_mgr or not orig_s or not os.path.exists(orig_s):
+                net_src = ""                                      # zdroj přijde přes Manager, sdílená složka se nečte
                 self.log(wc.T('w_id_source_not_locally', job_id, orig_s) if self.shares_set()[0] else wc.T('w_id_source_by_manager', job_id))
                 self.update_job_ui(job_id, "relay")
                 try:
@@ -10250,10 +10265,10 @@ class HandBrakeWorkerApp:
                 cmd = _hb_cmd(lpcm_tr)
                 # Kopírovaný zvuk s mezerou uvnitř nejde přes HandBrake – vynechal by kus filmu (2.19.0-dev.5)
                 src_audio = wc.SourceAudio(orig_s, job_node, it, jt, out_mkv=out_mkv_j, nonzero_start=is_nonzero_start_job,
-                                      log_fn=lambda m: self.log(f"ID {job_id}: {m}"))
+                                      log_fn=lambda m: self.log(f"ID {job_id}: {m}"), dur_s=job_dur_s)
 
                 def _set_audio_dev(hbo=None):
-                    job_devs[:] = [d for d in job_devs if d.get("k") != "hole"] + src_audio.devs(hbo)
+                    job_devs[:] = [d for d in job_devs if d.get("k") not in ("hole", "short")] + src_audio.devs(hbo)
                     _set_devs()
                 lpcm_tr = src_audio.before(lpcm_tr)
                 if src_audio.miss:
@@ -10593,7 +10608,7 @@ class HandBrakeWorkerApp:
                     if pm_done and _pm_try == 0:
                         self.log(wc.T('w_id_premux_audit_fallback', job_id, err_ins))
                         continue
-                    raise wc.OutputCheckFailure(err_ins)
+                    raise src_audio.failure(err_ins)
 
                 if is_mkv_output:
                     wc.sync_mkv_audio_titles(w_dest, mkvpropedit_bin=jt.get("mkvpropedit"))
@@ -10617,6 +10632,8 @@ class HandBrakeWorkerApp:
                 else:
                     self.log(wc.T('w_id_output_stream_contract', job_id, audit_detail))
                 err_hole_msg = src_audio.finish(w_dest, lpcm_tr, cancel_fn=lambda: _check_cancel(False), step_fn=_gap_step)
+                if _check_cancel(False):                   # zrušená úloha: kontrola nedoběhla, film se nesmí dostat do Outputs (2.19.0-dev.7)
+                    raise InterruptedError("Cancelled")
                 if err_hole_msg:
                     encode_completed_ok = False
                     self.log(f"ID {job_id}: {err_hole_msg}")
@@ -10665,6 +10682,8 @@ class HandBrakeWorkerApp:
 
                 v_out, a_out = wc.probe_media_bitrates(w_dest, ffprobe_bin=jt.get("ffprobe"))
                 wc.check_mkv_edits(w_dest)           # rozepsaný film neuložit (2.18.0-dev.4)
+                if _check_cancel(False):                   # zrušená při posledních úpravách (2.19.0-dev.7)
+                    raise InterruptedError("Cancelled")
                 o_sz = wc.get_file_size(w_dest)
                 dur = time.time() - t0
 
@@ -10846,11 +10865,18 @@ class HandBrakeWorkerApp:
                     if orig_d.startswith("\\\\") and not os.path.isdir(st_p):
                         self.ensure_smb_shares_connected()
                     os.makedirs(os.path.dirname(orig_d), exist_ok=True)
+                    # záznam jako u přenosu z Temp: výpadek složky nebo konec workeru před potvrzením film nezahodí (2.19.0-dev.7)
+                    saved_meta_obj = {"job_id": job_id, "job_temp_dir": j_tmp, "w_dest": w_dest, "orig_d": orig_d, "out_size_bytes": int(o_sz),
+                                      "use_relay_output": use_relay_mode, "relay_subfolder": relay_sub, "complete_payload": complete_pl}
+                    wc.save_held_job_meta(j_tmp, saved_meta_obj)
                     if os.path.abspath(w_dest) != os.path.abspath(orig_d):
                         final_d = wc.place_output_file(w_dest, orig_d, job_id)
                         if final_d != orig_d:
                             self.log(wc.T('w_out_saved_new_name', job_id, os.path.basename(orig_d), os.path.basename(final_d)))
                             complete_pl["final_dest_path"] = final_d
+                        w_dest = final_d
+                        saved_meta_obj.update(w_dest=final_d, final_d=final_d)
+                        wc.save_held_job_meta(j_tmp, saved_meta_obj)
                     self.log(wc.T('w_id_finished_renamed_clean', job_id))
 
                 # Potvrzení dokončení úlohy Manageru
@@ -10889,8 +10915,9 @@ class HandBrakeWorkerApp:
         except Exception as e:
             if not self.is_job_cancelled(job_id):
                 # Záchrana hotového videa při chybě uložení (mimo selhání auditu stop)
-                if encode_completed_ok and w_dest and os.path.isfile(w_dest) and os.path.getsize(w_dest) > 256 * 1024 and "[AUDIT STOP" not in str(e) and "[STREAM AUDIT" not in str(e):
-                    o_sz = os.path.getsize(w_dest)
+                away = bool(saved_meta_obj) and wc.held_in_place(w_dest, j_tmp) and not os.path.isfile(w_dest) and not self.outputs_direct()     # hotový film leží ve složce, která právě vypadla
+                if encode_completed_ok and w_dest and not isinstance(e, wc.OutputCheckFailure) and (away or os.path.isfile(w_dest) and os.path.getsize(w_dest) > 256 * 1024):
+                    o_sz = saved_meta_obj["out_size_bytes"] if away else os.path.getsize(w_dest)
                     h_msg = wc.T('w_encoding_finished_but_post', e, f'{o_sz / 1024 ** 3:.1f}')
                     self.log(f"ID {job_id} [RESCUE]: {h_msg}")
                     if isinstance(saved_meta_obj, dict) and saved_meta_obj.get("complete_payload"):
@@ -10946,7 +10973,7 @@ class HandBrakeWorkerApp:
                     else:
                         self.log(wc.T('w_job_error', job_id, traceback.format_exc()))
                     try:
-                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json={"error_type": "GENERIC", "error_code": wc.job_error_code(e), "error_detail": wc.job_error_detail(e), "error_phase": wc.job_error_phase(e), "version": CURRENT_VERSION}, timeout=5)
+                        api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/error", json=wc.job_error_body(e, net_src, CURRENT_VERSION), timeout=5)
                     except Exception:
                         pass
         finally:
@@ -10959,7 +10986,8 @@ class HandBrakeWorkerApp:
                             shutil.rmtree(j_tmp, ignore_errors=True)
                     except Exception:
                         pass
-                    for _lo in (tmp_orig_d, (orig_d + ".clean.tmp.mkv") if orig_d else "", (tmp_orig_d + ".clean.tmp.mkv") if tmp_orig_d else ""):
+                    wc.drop_held_output({"w_dest": w_dest, "job_temp_dir": j_tmp})
+                    for _lo in (tmp_orig_d, (orig_d + ".clean.tmp.mkv") if orig_d else "", (tmp_orig_d + ".clean.tmp.mkv") if tmp_orig_d else "", *wc.insert_leftovers(orig_d)):
                         try:
                             if _lo and os.path.exists(_lo):
                                 os.remove(_lo)

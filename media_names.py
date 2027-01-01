@@ -265,15 +265,41 @@ def _no_year_title(stem: str) -> str:
     return _clean_title(cut)
 
 
+# Číslo disku nebo souboru, když je film či seriál rozdělený („Disc 2“, „Film_D2“, „CD1“, za rokem i „Part 2“). DVD5, DVD9 a BD50 jsou druhy disků.
+_DISC_NO_RE = re.compile(r"(?:^|[\s._(\[-])(?:(disc|disk|disque|cd|dvd|bd)[\s._-]*0*(\d{1,2})(?![0-9a-z])|d0*(\d{1,2})$)", re.I)
+_PART_NO_RE = re.compile(r"(?<![a-z])(?:part|pt|teil|část|cast|díl|dil)[\s._-]*0*(\d{1,2})(?![0-9a-z])", re.I)
+
+
+def release_part(name: str, parents=(), is_disc: bool = False) -> str:
+    """Která část rozděleného vydání to je: „d2“ (druhý disk nebo soubor), „s2d1“ (druhá série, první disk). "" = celek nebo první část. Dva
+    disky jednoho filmu tak nejsou dvě vydání téhož (2.19.0-dev.7)."""
+    names, no, season = [_EXT_RE.sub("", str(name or ""))], 0, None
+    for p in list(parents or [])[:2 if is_disc else 1]:
+        if _generic_dir(p):
+            break
+        names.append(str(p))
+    for x in names:
+        for m in _DISC_NO_RE.finditer(x):
+            k, n = (m.group(1) or "").lower(), int(m.group(2) or m.group(3))
+            if not no and not (k == "dvd" and n in (5, 9)) and not (k == "bd" and n > 9):
+                no = n
+        y = list(_YEAR_RE.finditer(x))
+        m = _PART_NO_RE.search(x, y[-1].end()) if y else None
+        no = no or (int(m.group(1)) if m else 0)
+        ss = [s for s in seasons_of_name(x) if s > 0] if is_disc else []
+        season = season or (ss[0] if len(ss) == 1 else None)
+    return f"s{season}d{no or 1}" if season else (f"d{no}" if no > 1 else "")
+
+
 def film_info(name: str, parents=(), kind: str = "") -> dict:
     """Název, rok, edice a díl seriálu z názvu zdroje a nadřazených složek (nejbližší první).
 
-    → {"title", "year" (int nebo None), "edition", "show", "season", "episode", "episode_last", "ep_label", "extra"}.
+    → {"title", "year" (int nebo None), "edition", "show", "season", "episode", "episode_last", "ep_label", "extra", "part"}.
     Disk ve vnořené složce („SPRING_UHD“ v „Spring.2019.2160p…“) bere název ze složky vydání."""
     base = _EXT_RE.sub("", str(name or ""))
     parents = [str(p or "") for p in (parents or []) if p]
     out = {"title": "", "year": None, "edition": "", "show": "", "season": None, "episode": None, "episode_last": None,
-           "ep_label": "", "ep_title": "", "extra": False}
+           "ep_label": "", "ep_title": "", "extra": False, "part": release_part(name, parents, kind in ("bd", "dvd", "iso", "iso_bd", "iso_dvd"))}
     joined = " ".join([base] + parents[:2])
     for rx, label in _EDITION_RES:
         if rx.search(joined):
@@ -388,7 +414,7 @@ def episode_title(tail: str) -> str:
     """Název dílu z části názvu souboru za označením dílu (2.16.0-dev.15, R6): „S03E01.Dish.and.Dishonesty.1080i…“ →
     „Dish and Dishonesty“. Technické údaje, skupina vydání a druhé označení dílu se zahodí; nic rozumného → ""."""
     t = str(tail or "")
-    for rx in (_SXE_RE, _NXN_RE, _WORDS_RE, _CZ_RE):
+    for rx in (_SXE_RE, _NXN_RE, _WORDS_RE, _CZ_RE, _EP_ONLY_RE):
         m = rx.match(t) or rx.search(t[:12])
         if m:
             t = t[m.end():]

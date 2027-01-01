@@ -59,8 +59,8 @@ def preset_speed(enc: str, preset: str) -> float:
         return X264_SPEED.get(p, 1.0)
     if "svt" in e:
         try:
-            return 1.55 ** (int(float(p)) - 6)
-        except ValueError:
+            return 1.55 ** (min(13, max(-1, int(float(p)))) - 6)
+        except (ValueError, OverflowError):
             return 1.0
     if "nvenc" in e:
         return NVENC_SPEED.get(p, 1.0)
