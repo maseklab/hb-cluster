@@ -339,7 +339,7 @@ def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
                 for x in run:
                     if x is not head and not (x[0].frozen_for or 0) < 0:
                         x[1] += head[2]
-            tight = {j.id for j, a, e, b in run if _tight(j, a, e, b, cap // size(j), beta, now)}
+            tight = {j.id for j, a, e, b in run if _tight(j, a, e, b, -(-cap // size(j)), beta, now)}      # i menší úloha do zbylých slotů ho zpomalí
             out["tight"] |= tight
             lane = {"cap": cap - sum(size(j) for j in stopped), "beta": beta, "est": {},
                     "run": [(a, e, max(b, 1e-6), size(j), -1 if (j.run_when or 0) > 0 or j.id in tight else None) for j, a, e, b in run]}
@@ -755,7 +755,7 @@ def options(job_id: int, due: int = 0) -> dict:
         x = R["place"].get(job_id)
         out["when"][key] = {"w": x[0], "s": round(x[2]), "e": round(x[3]),
                             "stops": sum(1 for r in I["lanes"][x[0], x[1]]["run"] if r[1] > 0) if v == 2 else 0} if x else None
-    out["soon"] = min((x["e"] for k, x in out["when"].items() if x and k in ("now", "next", "due")), default=0)
+    out["soon"] = min((x["e"] for k, x in out["when"].items() if x and k in ("next", "due")), default=0)        # Hned teď by pozastavilo běžící převody, to termín nedělá
     return out
 
 

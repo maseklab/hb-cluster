@@ -47,6 +47,8 @@ _ev = threading.Event()
 _stop = threading.Event()
 _run = {}                              # (zdroj, titul) → {"st": wait / worker / local, "w": worker, "f": podíl, "since"}
 _series = {}                           # (seriál, série) → {"s": síla, "n": kolik dílů}
+_dead = set()                          # série, u kterých se nic změřit nepovedlo a znovu se to zkoušet nebude
+_mains = {}                            # (zdroj, klíč titulu) s verzí 1080p → má film svou úlohu, na kterou uživatel nesáhl?
 _started = [False]
 _seen_ver = [None]                     # verze seznamu Přípravy, pro kterou už nebylo co dělat
 _again_at = [0.0]                      # kdy zkusit znovu měření, které se nepovedlo kvůli výpadku (0 = žádné takové)
@@ -115,6 +117,18 @@ def own(data: dict, title: int) -> dict:
     return g if strength(g) is not None else {}
 
 
+def decided(row, n: dict):
+    """Síla zrna, podle které by úloha dostala preset (u dílu rozhodnutí celé série); None = neměřilo se, nebo se ještě neví."""
+    if not enabled():
+        return None
+    k = _series_key(row, n.get("variant") or "main", n)
+    if k is None:
+        return strength(n.get("grain"))
+    with _lock:
+        x = _series.get(k)
+    return x["s"] if x else None
+
+
 # ------------------------------------------------------------------------------ co změřit
 def _load():
     """[(id úlohy, zdroj, titul, stav, preset, poznámky)] načtených zdrojů a jejich řádky."""
@@ -165,12 +179,19 @@ def plan_pass() -> int:
     rows, items = _load()
     vals, waiting = {}, {}                 # série → {(zdroj, titul): síla}; série nebo titul → [(zdroj, titul, je to díl)]
     tries, later = {}, []                  # kolikrát se titul měřil bez úspěchu; kdy zkusit další
-    for _i, sid, t, st, _pk, n in items:
+    shows, mains, small = set(), set(), set()
+    for _i, sid, t, st, pk, n in items:
         v = n.get("variant") or "main"
+        if v == "1080p" and st == "draft":
+            small.add((sid, str(n.get("key") or "")))
         if v not in VARIANTS:
             continue
+        if st == "draft" and _auto(n, pk):
+            mains.add((sid, str(n.get("key") or "")))
         row, g = rows[sid], n.get("grain")
         k = _series_key(row, v, n)
+        if k is not None:
+            shows.add(k)
         if k is not None and strength(g) is not None:
             vals.setdefault(k, {})[sid, t] = strength(g)
         if st == "draft" and isinstance(g, dict) and "err" in g and g.get("ck") == _ck(row):
@@ -184,6 +205,10 @@ def plan_pass() -> int:
     with _lock:
         busy = set(_run)
         _series.clear()
+        _dead.clear()
+        _dead.update(k for k in shows if k not in vals and k not in waiting)
+        _mains.clear()
+        _mains.update({k: k in mains for k in small})
         for k, v in vals.items():          # rozhodnutí série, až je změřeno dost dílů (nebo už není co měřit)
             if len(v) >= SERIES_N or not waiting.get(k):
                 _series[k] = {"s": round(statistics.median(v.values()), 2), "n": len(v)}
@@ -352,10 +377,15 @@ def _holds(row, n: dict, pk: str) -> bool:
     v, d = n.get("variant") or "main", n.get("default") or {}
     if not enabled() or v not in VARIANTS + ("1080p",) or not (_untouched(n) and d.get("reason") in TABLE_REASONS if v == "1080p" else _auto(n, pk)):
         return False
+    if v == "1080p":                                   # preset dostane podle filmu; když film svou úlohu nemá nebo na ni uživatel sáhl, není na co čekat
+        with _lock:
+            if not _mains.get((row.id, str(n.get("key") or "")), True):
+                return False
     k = _series_key(row, v, n)
     if k is not None:
         with _lock:
-            return k not in _series
+            x, dead = _series.get(k), k in _dead
+        return not dead if x is None else [d.get("by"), d.get("s")] != ["grain", round(x["s"], 2)]       # rozhodnuto, jen se to ještě nepromítlo do tohohle dílu
     g = n.get("grain")
     return not _own(g, row) or (strength(g) is not None and d.get("by") != "grain")
 
@@ -375,6 +405,8 @@ def send_waiting():
         n = je._notes(d)
         w, row = n.get("send"), rows.get(d.source_id)
         if not isinstance(w, dict) or row is None or (holds(row, n, d.preset_key or "", int(d.title or 1)) and time.time() - float(w.get("t") or 0) < SEND_WAIT_S):
+            continue
+        if not je.send_asked(d.id):                        # uživatel to mezitím zrušil
             continue
         r = je.draft_queue(d.id, force=bool(w.get("force")), log=False)
         if r.get("ok"):
@@ -409,7 +441,7 @@ def apply_all(rows=None, items=None) -> int:
                 want = pr.kind_by_grain(s, R)
                 if [d.get(q) for q in ("by", "kind", "lvl", "rf", "s")] == ["grain", want["kind"], want["lvl"], want["rf"], round(s, 2)]:
                     continue
-            r = je.draft_rebuild(i, preset_key="")
+            r = je.draft_rebuild(i, preset_key="", auto=True)
             if r.get("ok", True) and not r.get("error"):
                 done.append((i, sid, str(n.get("key") or "")))
         for i, sid, key in done:
@@ -434,7 +466,7 @@ def _sync_1080p(main_id: int, sid: int, key: str, items):
             d.notes = json.dumps(n, ensure_ascii=False)
     if pk:
         for i in mine:
-            je.draft_rebuild(i, preset_key=pk, why=dflt)
+            je.draft_rebuild(i, preset_key=pk, why=dflt, auto=True)
 
 
 def rules_changed():

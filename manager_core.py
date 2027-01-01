@@ -57,7 +57,7 @@ import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import source_check  # noqa: E402  (je zdroj celý? 2.20.0-dev.7)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.20.0-dev.15"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.20.0-dev.16"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -1483,7 +1483,7 @@ def sanitize_series_presets(d) -> dict:
         m = {}
         for sk, pk in list(v.items())[:100]:
             sk = str(sk)
-            if (sk == "*" or sk.isdigit()) and isinstance(pk, str) and re.match(r"^(hbc|hb|user):.{1,190}$", pk):
+            if (sk == "*" or sk.isdigit()) and isinstance(pk, str) and (re.match(r"^(hbc|hb|user):.{1,190}$", pk) or pk == "auto" and sk != "*"):       # auto = série na doporučeném
                 m[sk] = pk
         if m:
             out[ks] = m
@@ -2494,6 +2494,12 @@ def request_output_upload_slot(job_id: int, worker_name: str, file_size_bytes: i
             "missing_gb": round(missing_gb, 1),
             "reason": reason_str,
         }
+
+
+def drop_output_reservation(job_id: int):
+    """Film zůstává u workeru (Čeká na disk): místo, které měl v Outputs zamluvené, se hned uvolní ostatním. Ruční uvolnění uživatelem platí dál."""
+    with upload_reservation_lock:
+        active_upload_reservations.pop(job_id, None)
 
 
 def release_output_upload_slot(job_id: int):
@@ -5282,12 +5288,27 @@ def _probe_file_vkbps(raw_p: str) -> int:
 # chce převést i tak)}. Plní je jen source_watch_loop; přidělování, plán a web čtou.
 source_cut = {}
 _source_whole = set()           # úlohy s ověřeným zdrojem; sám se nezmenší, znovu se nečte
+_source_new = {}                # ještě neověřené úlohy: odkdy na ně přidělování čeká
+_source_loop = [False]          # běží source_watch_loop? (bez něj by se neověřilo nic)
 SOURCE_CHECK_S = 30
+SOURCE_FIRST_S = 30.0           # nejdéle tolik počká přidělení na první ověření zdroje (NAS neodpovídá → dál jako dřív)
 
 
 def source_held() -> set:
     """Úlohy, které se nepřidělí, dokud jejich zdroj není celý nebo uživatel nedá Převést i tak."""
     return {i for i, c in list(source_cut.items()) if not c["ok"]}
+
+
+def source_new(jid: int) -> bool:
+    """Ještě se neví, jestli je zdroj úlohy celý – právě ji někdo přidal, nebo se Manager teprve rozběhl (2.20.0-dev.16)? Ověření trvá
+    zlomek vteřiny, worker ji dostane při dalším dotazu."""
+    if not _source_loop[0] or jid in _source_whole or jid in source_cut:
+        return False
+    t = _source_new.get(jid)
+    if t is None:
+        t = _source_new[jid] = time.monotonic()
+        source_check.wake.set()
+    return time.monotonic() - t < SOURCE_FIRST_S
 
 
 def _source_clips(jid: int, root: str):
@@ -5314,13 +5335,15 @@ def source_watch_step() -> bool:
     db = SessionLocal()
     try:
         rows = db.query(models.Job.id, models.Job.source_path, models.Job.original_filename, models.Job.cut_ok).filter(
-            models.Job.status.in_(["WAITING", "PAUSED"])).all()
+            models.Job.status.in_(["WAITING", "PAUSED"])).order_by(models.Job.priority.asc(), models.Job.created_at.asc(), models.Job.id.asc()).all()      # první ve frontě se ověří první
     finally:
         db.close()                                     # disk se čte bez otevřené databáze
     ids, changed, seen, sizes = {r[0] for r in rows}, False, {}, {}
     _source_whole.intersection_update(ids)
     for i in [i for i in source_cut if i not in ids]:
         source_cut.pop(i, None)
+    for i in [i for i in list(_source_new) if i not in ids or i in _source_whole or i in source_cut]:
+        _source_new.pop(i, None)
     for jid, src, name, ok in rows:
         if jid in _source_whole:
             continue
@@ -5331,7 +5354,8 @@ def source_watch_step() -> bool:
             seen[key] = (source_check.look(path, clips, old) if path else {}) or ({} if source_check.readable(path, get_manager_inputs_dir()) else None)
         m = seen[key]
         if m is None:
-            continue                                   # zdroj teď nejde číst (výpadek NASu): nechat, jak to bylo, a zeptat se příště
+            _source_new[jid] = -math.inf               # zdroj teď nejde číst (výpadek NASu): nechat, jak to bylo, a zeptat se příště; přidělení na to nečeká
+            continue
         if not m:
             _source_whole.add(jid)
             if source_cut.pop(jid, None):
@@ -5359,6 +5383,7 @@ def source_watch_step() -> bool:
 def source_watch_loop():
     """Zdroje čte jen tohle vlákno – když NAS neodpovídá, přidělování na něj nečeká."""
     import smart_queue as sq
+    _source_loop[0] = True
     while True:
         try:
             if source_watch_step():
@@ -7834,6 +7859,7 @@ def compute_cleanup_held_job_ids(db, worker_name: str, reported_held_ids) -> lis
             j.progress = 100.0
             j.is_paused = False
             job_heartbeats[jid] = now_t
+            drop_output_reservation(jid)
             with held_sync_lock:
                 disk_hold_entered_ts[jid] = now_t
                 orphaned_disk_missing_since.pop(jid, None)

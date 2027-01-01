@@ -33,8 +33,9 @@ import smart_queue as sq
 BENCH_VER = 1                          # stejná jako worker_core.BENCH_VER
 FULL = 1.15                            # kolikrát rychleji než ukázka se převádí film v 1080p Digital přes celý obraz (předvolba slow, změřeno 12/2026)
 FILM = 1.27                            # … a běžný film, který má nahoře a dole černé pruhy
-# Předvolba, se kterou se měřilo (presety 3. generace jsou medium s RDOQ): kolikrát je proti slow rychlejší ukázka a kolikrát skutečný film
+# Předvolba, se kterou se měřilo (v alfě 2.20.0-dev.15 medium s RDOQ): kolikrát je proti slow rychlejší ukázka a kolikrát skutečný film
 PRE_CLIP, PRE_FILM = {"medium": 2.2}, {"medium": 2.0}
+PRE_NOW = str(ps.hbc_preset_entry("hbc:1080p Digital")["data"]["VideoPreset"])      # se kterou se filmy převádějí teď
 K4 = 2.7                               # kolikrát déle trvá film ve 4K
 FILM_FRAMES = 2 * 3600 * 24            # běžný film: 2 hodiny
 WORTH = 1.10                           # další převody naráz se vyplatí, když dohromady udělají aspoň o desetinu víc
@@ -68,9 +69,11 @@ def load(pol) -> dict:
 
 
 def _save(w: str, change) -> dict:
-    """change(tune, pol) upraví uložený výsledek; vrací, co se uložilo."""
+    """change(tune, pol) upraví uložený výsledek; vrací, co se uložilo. Worker, kterého mezitím někdo smazal, se tím nevrátí ({})."""
     with sq._tx(True) as db:
-        pol = mc.get_or_create_worker_policy(db, w)
+        pol = db.query(models.WorkerPolicy).filter(models.WorkerPolicy.worker_name == w).first()
+        if pol is None:
+            return {}
         d = load(pol)
         change(d, pol)
         pol.tune = json.dumps(d, sort_keys=True) if d else ""
@@ -151,8 +154,8 @@ def gpu_rec(gpu: dict) -> dict:
 
 
 def film_fps(d: dict) -> float:
-    """Kolik snímků za sekundu by běžný film v 1080p Digital udělal sám na celém procesoru."""
-    return FILM * _num((d.get("fps") or {}).get("1")) * PRE_FILM.get(d.get("pre"), 1.0) / PRE_CLIP.get(d.get("pre"), 1.0)
+    """Kolik snímků za sekundu by běžný film v dnešním presetu 1080p Digital udělal sám na celém procesoru (i z testu s jinou předvolbou)."""
+    return FILM * _num((d.get("fps") or {}).get("1")) * PRE_FILM.get(PRE_NOW, 1.0) / PRE_CLIP.get(d.get("pre"), 1.0)
 
 
 def recommend(fps: dict, ram: float, limit_h: float = 24.0, smart: bool = False, film: float = 0.0) -> dict:
@@ -174,7 +177,8 @@ def _rec(d: dict, w: str, pol=None):
     if not d.get("fps") or d.get("v") != BENCH_VER:
         return None
     rec = recommend(d["fps"], _ram(w), float(mc.AppState.smart_queue_4k_h or 0), mc.AppState.smart_queue == "on", film_fps(d))
-    have, slots = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(w)}, mc.worker_gpu_slots_map(pol)
+    have = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(w, (mc.worker_display_info(w) or {}).get("telemetry"))}      # i u vypnutého počítače
+    slots = mc.worker_gpu_slots_map(pol)
     rec["gpu"] = {v: n for v, n in gpu_rec(d.get("gpu")).items() if slots.get(v, 0) > 0 and v in have}      # nula slotů = uživatel grafiku nechce
     return rec
 
@@ -223,6 +227,7 @@ def forget(w: str):
         j["stop"].set()
     _first.pop(w, None)
     _errors.pop(w, None)
+    _avx.pop(w, None)
     mc.worker_asm.pop(w, None)
     mc.eta_note_bench(w, None)
 
@@ -319,6 +324,8 @@ def _finish(w: str, j: dict, res: dict):
             note["set"] = True
 
     d = _save(w, keep)
+    if not d:
+        return
     dec = lambda x: f"{x:.1f}".replace(".", "," if mc.AppState.ui_lang == "cs" else ".")  # noqa: E731
     mc.append_manager_log(mc.T("tune_log_done", w, dec(film_fps(d)),
                                mc.T("tune_log_set" if note.get("set") else ("tune_log_same" if note["same"] else "tune_log_offer"),

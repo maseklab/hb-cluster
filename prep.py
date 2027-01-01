@@ -3375,7 +3375,8 @@ def _row_view(r, index, live, drafts=None, sent=None, sctx=None) -> dict:
     if dv:
         import job_editor as je                      # odhad velikosti výsledku (2.20.0-dev.1)
         for d, x in zip(drafts, dv):
-            x["est"] = je.size_estimate((d["notes"].get("sum") or {}).get("ef"), v["size"] if r.kind == "file" else 0, r.name, resolve_rel(r.rel_path))
+            x["rec"] = je.recommended(r, d["notes"], d["preset_key"] or "")
+            x["est"] = je.size_estimate((d["notes"].get("sum") or {}).get("ef"), v["size"] if r.kind == "file" else 0, r.name, resolve_rel(r.rel_path), r.rel_path, int(d.get("title") or 1))
     v["jobs"] = dv
     v["sent"] = list(sent or [])
     tsel = titles_sel_of(r)

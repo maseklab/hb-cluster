@@ -17,6 +17,7 @@ A film full of grain needs the *Analog* preset, a clean digital picture is fine 
 - The *Preset* column shows the strength, for example *grain 1.5 – medium*. The tooltip says how it was measured and what the year would have chosen.
 - Until a film is measured, it has the preset by the year. A job you send to the queue earlier waits for the result and then goes by itself (*Queue once measured*); opening it in the editor cancels that.
 - A preset you picked yourself does not change; the tooltip says what the picture would have chosen.
+- When you change the preset of a job or edit anything in it, the first choice in the preset menu is **Recommended**. It brings back the preset by the grain, its RF and the tracks by your rules – in the list, in the job editor, for selected jobs and for a whole season.
 - For a TV series, four episodes decide for the whole season.
 - A film that cannot be measured, for example an almost black one, keeps the preset by the year.
 
@@ -38,11 +39,15 @@ Under the output name *Prepare* shows about how big the result will be. The Mana
 
 ### Try the settings on one place of the film
 
-In the job editor, on the *Dimensions* tab, turn on **Real encode**. A worker encodes five seconds around the frame you see with the current settings of the editor, and the *After encoding* preview then shows the real result instead of just the cropped source. Switch to *100 %* and hold the picture to compare it with the source – you see right away how much grain and detail is left. Below the preview is the bitrate of this place. After you try more places, there is also the average and an estimate of how much space the picture of the whole film would take. *Try all 10 places* goes through them by itself.
+In the job editor, on the *Dimensions* tab, turn on **Real encode**. A worker encodes five seconds around the frame you see with the current settings of the editor, and the *After encoding* preview then shows the real result instead of just the cropped source. Switch to *100 %* and hold the picture to compare it with the source – you see right away how much grain and detail is left. Below the preview is the bitrate of this place, and the average after you try more of them. *Try all 10 places* goes through them by itself.
 
 When you change the RF or the encoder preset, the place is encoded again, and you can go back to values you already tried without waiting. The sample is always encoded by a worker, never by the Manager, also while it converts films (see *Help prepare jobs*).
 
-How much a different RF changes this particular film is shown by **Compare RF on samples of the film** on the *Video* tab. A worker encodes four places with the current RF, a lower one and a higher one, and shows for each how much space the picture of the whole film would take. Pick a value with a click; *Show the picture* opens it in the preview right away.
+### How big will the file be
+
+**File size** on the *Video* tab of the job editor measures it on this particular film. A worker encodes 23 short samples from the whole film, including the beginning and the end credits, and the size of the picture of the whole film is calculated from them. Audio and subtitles are added for the tracks the job really keeps – in many films they take up almost half of the file. You see the size, the range it will most likely end up in, and how much of it is picture, audio and subtitles. The range holds for at least eight films out of ten; *More samples* makes it narrower.
+
+In the same window you can compare other settings: a lower and a higher RF with one click, another encoder preset or a whole HandBrake preset. Each becomes a row with its size, the difference and the encoding time on the fastest worker, and **Use** takes the settings over into the editor. Measuring goes on after you close the window, runs also while workers convert films, and the results stay saved with the film – *Prepare* then shows the measured size instead of the estimate. When the film is done, the log says how close the prediction was.
 
 ### Sample with sound
 
@@ -118,15 +123,13 @@ The HB Cluster presets come in both codecs. *Settings → Prepare → Codec* swi
 
 | | H.265 presets | AV1 presets |
 |---|---|---|
-| Encoder | x265 10-bit, *medium* with the RDOQ of *slow* | SVT-AV1 10-bit, preset 3 |
+| Encoder | x265 10-bit, *slow* | SVT-AV1 10-bit, preset 3 |
 | Picture at the preset quality | reference | slightly better |
 | File size | reference | about a fifth smaller; for films shot on film it depends on the grain (below) |
-| Encoding time | reference | usually one and a half to two times longer |
+| Encoding time | reference | about the same, often shorter |
 | Playback | practically every TV and player | newer devices only – for the others the media server has to transcode the film |
 
 The numbers come from measuring short scenes of real films (VMAF NEG, XPSNR and SSIMULACRA2); a particular film can differ a lot in both directions.
-
-**Why *medium* and not *slow*.** Most of what x265 does extra at *slow* costs half of the time and cannot be seen in the result. The one thing that matters is RDOQ (`rdoq-level=2:psy-rdoq=1.0`), so the H.265 presets keep it. On short scenes of 48 films, from clean to very grainy, the file size, picture quality and grain came out the same as with plain *slow*, and encoding took half the time. The exception are clean hand-drawn cartoons, where *slow* makes the file up to a quarter smaller – for those change the encoder preset in the job or in your own copy of the preset. *4K Purist* stays at *slower*. Jobs that wait in the queue with an older version of these presets get the new one by themselves, unless you changed their encoder preset or options.
 
 **Film grain – two Analog presets.** Grain is random, so it takes most of the space in a film shot on film. AV1 offers two ways:
 

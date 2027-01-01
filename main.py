@@ -46,6 +46,7 @@ import service_tasks as svc  # servisní úlohy – sken Nových úloh na worker
 import prep_frames           # Nové úlohy: náhledy (seznam titulů a editor), servisní úloha „frames“ (2.16.0-dev.7)
 import prep_grain            # Příprava: preset podle změřeného zrna (2.20.0-dev.1)
 import prep_roles            # Příprava: komentář a zvukový popis podle zvuku (2.20.0-dev.3)
+import size_test             # velikost souboru podle ukázek (2.20.0-dev.16)
 import smart_queue as sq     # chytrá fronta: plán, rozdělování podle plánu, Zařazení ve frontě (2.19.0-dev.3)
 import wake                  # tlačítko Probudit u workeru, Wake-on-LAN (2.19.0-dev.4)
 import worker_tune as tune   # krátký test rychlosti a doporučené nastavení workeru (2.19.0-dev.6)
@@ -1041,6 +1042,7 @@ def startup_event():
         mc.logger.warning(f"prep frames start failed: {e}")
     prep_grain.start()                            # měření zrna rozpracovaných úloh (2.20.0-dev.1)
     prep_roles.start()                            # porovnání zvuku stop (2.20.0-dev.3)
+    size_test.load()                              # změřené velikosti filmů (2.20.0-dev.16)
     try:
         prep.backfill_done()                      # převedené zdroje z dokončených úloh (stav „Převedeno“, 2.16.0-dev.4)
         je.drop_drafts_of_done()                  # a zdroje, o kterých se to ví až teď (2.19.0-dev.4)
@@ -1126,6 +1128,7 @@ def shutdown_event():
         prep.ENGINE.stop()                        # ukončit rozběhnuté skeny HandBrake (po startu se načtou znovu)
         prep_grain.stop()                         # měření zrna: po startu začne znovu
         prep_roles.stop()
+        size_test.stop()
         prep_frames.stop()                        # připravované náhledy (servisní úlohy, Manager) se ukončí
         prep.FOLDERS.stop()                       # uložit spočítané velikosti složek (výběr zdrojů)
         je.stop()
@@ -2416,7 +2419,6 @@ class PrepFramesViewData(BaseModel):
     geo: Optional[dict] = None
     task: Optional[dict] = None               # view = enc: úloha, jak je teď v editoru (i neuložená)
     retry: bool = False
-    lane: str = ""                            # porovnání RF běží vedle náhledu, navzájem se nezastavují (2.20.0-dev.13)
 
 
 def _frames_spec(data) -> tuple:
@@ -2444,7 +2446,7 @@ def api_v2_prep_frames_view(data: PrepFramesViewData):
     spec, _ = _frames_spec(PrepFramesData(draft=data.draft, job=data.job))
     if data.view == "enc":
         item = je.try_item(data.draft, data.job, data.task) if not spec.get("error") else {}
-        return prep_frames.encoded(spec, int(data.i), item, (f"d{data.draft}" if data.draft is not None else f"j{data.job}") + data.lane[:4], bool(data.retry))
+        return prep_frames.encoded(spec, int(data.i), item, (f"d{data.draft}" if data.draft is not None else f"j{data.job}"), bool(data.retry))
     return prep_frames.view(spec, int(data.i), str(data.view or "")[:10], data.geo if isinstance(data.geo, dict) else {})
 
 
@@ -2462,6 +2464,38 @@ def api_v2_prep_sample(data: PrepSampleData):
     spec, fset = _frames_spec(data)
     who = f"c{data.sid}" if fset == "list" else f"c{data.draft or 0}-{data.job or 0}"
     return prep_frames.sample(spec, fset, int(data.i), {"audio": data.audio, "sub": data.sub, "forced": data.forced, "geo": data.geo}, who, bool(data.retry))
+
+
+class PrepSizeData(BaseModel):
+    draft: Optional[int] = None
+    job: Optional[int] = None
+    task: Optional[dict] = None               # neuložené změny z editoru
+    act: str = "state"                        # state / run / add / more / stop / drop (size_test.act)
+    sig: str = ""
+    add: Optional[List[dict]] = None          # nastavení k porovnání (nejvýš šest): {"preset": "" = podle úlohy, "rf", "pre": předvolba kodéru}
+
+
+@fastapi_app.post("/api/v2/prep/size")
+def api_v2_prep_size(data: PrepSizeData):
+    """Velikost souboru podle ukázek (2.20.0-dev.16): tabulka vyzkoušených nastavení filmu a příkazy k měření. Měří worker na pozadí, i po zavření editoru."""
+    spec, _ = _frames_spec(PrepFramesData(draft=data.draft, job=data.job))
+    if spec.get("error"):
+        return {"ok": False, "err": spec["error"]}
+    item, pk, pn, scan = je.size_item(data.draft, data.job, data.task)
+    if not isinstance(item.get("Task"), dict):
+        return {"ok": False, "err": "not_found"}
+    if data.act != "state":
+        more = []
+        for x in (data.add or [])[:6] if data.act == "add" else []:
+            try:
+                it, k, n = je.size_variant(data.draft, data.job, item, pk, pn, x)
+            except ValueError as e:
+                return {"ok": False, "err": str(e)[:60]}
+            more.append((it, k, n))
+        r = size_test.act(spec, item, pk, pn, data.act, data.sig[:40], scan, more)
+        if not r.get("ok"):
+            return r
+    return size_test.state(spec, item, pk, pn)
 
 
 @fastapi_app.get("/api/v2/prep/frames/usage")
@@ -2947,7 +2981,7 @@ def _relay_disc_part(job, root: str):
         pl, jn = mc.unwrap_job_payload_nodes(job.hb_json_payload)
         if int(jn.get("Angle") or 1) > 1:
             return None
-        vts = sck.find(root, "VIDEO_TS")
+        vts = root if os.path.basename(root.rstrip("/\\")).upper() == "VIDEO_TS" else sck.find(root, "VIDEO_TS")
         if vts:
             n = int(mc.extract_title_and_range_from_job_node(jn, pl)[0])
             with open(sck.find(vts, "VIDEO_TS.IFO"), "rb") as f:
@@ -3688,6 +3722,7 @@ def _get_next_job_locked(
                             dj.progress = 100.0
                             dj.is_paused = False
                             mc.job_heartbeats[dj.id] = now_t
+                            mc.drop_output_reservation(dj.id)
                             with mc.held_sync_lock:
                                 mc.disk_hold_entered_ts[dj.id] = now_t
                                 mc.orphaned_disk_missing_since.pop(dj.id, None)
@@ -3785,8 +3820,7 @@ def _get_next_job_locked(
             if rep_run:
                 wait_all = [j for j in wait_all if j.id not in rep_run]
             ed_locked = je.locked_ids() | mc.source_held()       # úloha otevřená v editoru (2.16.0-dev.3), zdroj není celý (2.20.0-dev.7)
-            if ed_locked:
-                wait_all = [j for j in wait_all if j.id not in ed_locked]
+            wait_all = [j for j in wait_all if j.id not in ed_locked and not mc.source_new(j.id)]
 
             # Pokud worker hlásí nedostupné úložiště (SMB odpojeno, vypnutá VPN a není relay), nepřidělovat video úlohy
             mc.note_worker_storage_ok(worker_name, storage_ok)
@@ -4674,6 +4708,9 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
                                         getattr(_eta_pol, "power_mode", "") or "")
             mc.note_worker_job_success(job.worker_name or c_name)
             mc.clear_job_failure_record(job_id)
+            _sz = size_test.check_done(job)                                          # předem změřená velikost proti skutečné (2.20.0-dev.16)
+            if _sz:
+                mc.append_manager_log(_sz)
             mc.append_manager_log(
                 mc.T("api_job_completed", job_id, job.original_filename, job.worker_name)
             )

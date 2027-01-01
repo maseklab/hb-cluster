@@ -17,6 +17,7 @@ Film plný zrna potřebuje preset *Analog*, čistému digitálnímu obrazu stač
 - Sloupec *Preset* ukazuje sílu zrna, například *zrno 1,5 – střední*. V tooltipu je, jak se měřilo a co by vyšlo podle roku.
 - Dokud film změřený není, má preset podle roku. Úloha, kterou pošlete do fronty dřív, na výsledek počká a pak odejde sama (*Po změření do fronty*); když ji otevřete v editoru, odeslání se zruší.
 - Preset, který jste vybrali sami, se nezmění; tooltip řekne, co by vyšlo podle obrazu.
+- Když úloze změníte preset nebo v ní něco upravíte, je v nabídce presetu jako první **Doporučený**. Vrátí preset podle zrna, jeho RF i stopy podle vašich pravidel – v seznamu, v editoru, u vybraných úloh i u celé série.
 - U seriálu rozhodnou čtyři díly za celou sérii.
 - Film, který změřit nejde, třeba skoro černý, zůstane podle roku.
 
@@ -38,11 +39,15 @@ Pod názvem výstupu Příprava ukazuje, jak velký výsledek asi bude. Manager 
 
 ### Vyzkoušet nastavení na jednom místě filmu
 
-V editoru úlohy na kartě *Rozměry* zapněte **Skutečný převod**. Worker převede pět vteřin kolem zobrazeného snímku s tím, co je v editoru právě nastavené, a náhled *Po převodu* pak ukáže opravdový výsledek místo jen oříznutého zdroje. Přepněte na *100 %* a podržením obrázku ho porovnejte se zdrojem – hned je vidět, kolik zrna a detailů zůstane. Pod náhledem je datový tok v tomhle místě. Po vyzkoušení více míst je tam i průměr a odhad, kolik zabere obraz celého filmu. *Vyzkoušet všech 10 míst* je projde samo.
+V editoru úlohy na kartě *Rozměry* zapněte **Skutečný převod**. Worker převede pět vteřin kolem zobrazeného snímku s tím, co je v editoru právě nastavené, a náhled *Po převodu* pak ukáže opravdový výsledek místo jen oříznutého zdroje. Přepněte na *100 %* a podržením obrázku ho porovnejte se zdrojem – hned je vidět, kolik zrna a detailů zůstane. Pod náhledem je datový tok v tomhle místě a po vyzkoušení více míst i průměr. *Vyzkoušet všech 10 míst* je projde samo.
 
 Když změníte RF nebo předvolbu kodéru, místo se převede znovu, a k hodnotám, které už jste zkusili, se vrátíte bez čekání. Ukázku převádí vždycky worker, Manager nikdy, a smí to i během převodů (podle volby *Pomáhat s přípravou úloh*).
 
-Jak velký rozdíl udělá jiné RF zrovna u tohohle filmu, zjistí na kartě *Video* tlačítko **Porovnat RF na ukázkách filmu**. Worker převede čtyři místa se současným RF, s nižším a s vyšším a u každého ukáže, kolik by zabral obraz celého filmu. Hodnotu vyberete kliknutím a *Ukázat obraz* ji rovnou ukáže v náhledu.
+### Jak velký bude soubor
+
+Tlačítko **Velikost souboru** na kartě *Video* to změří přímo na tomhle filmu. Worker převede 23 krátkých ukázek z celého filmu, i ze začátku a ze závěrečných titulků, a podle nich se spočítá, kolik zabere obraz celého filmu. Zvuk a titulky se přičtou podle stop, které úloha opravdu ponese – u spousty filmů dělají skoro polovinu souboru. Uvidíte velikost, rozmezí, do kterého se nejspíš trefí, a kolik z toho je obraz, zvuk a titulky. Rozmezí platí aspoň u osmi filmů z deseti, *Zpřesnit* ho zúží.
+
+Ve stejném okně porovnáte i jiná nastavení: nižší a vyšší RF jedním kliknutím, jinou předvolbu kodéru nebo celý preset HandBrake. Každé dostane řádek s velikostí, rozdílem a dobou převodu na nejrychlejším workeru a **Použít** ho převezme do editoru. Měří se dál i po zavření okna a i během převodů, výsledky zůstanou u filmu uložené a Příprava pak místo odhadu ukazuje změřenou velikost. Až bude film hotový, napíše log, jak přesně to vyšlo.
 
 ### Ukázka se zvukem
 
@@ -118,15 +123,13 @@ Presety HB Clusteru jsou v obou kodecích. *Nastavení → Příprava → Kodek*
 
 | | Presety H.265 | Presety AV1 |
 |---|---|---|
-| Kodér | x265 10 bitů, *medium* s RDOQ jako *slow* | SVT-AV1 10 bitů, předvolba 3 |
+| Kodér | x265 10 bitů, *slow* | SVT-AV1 10 bitů, předvolba 3 |
 | Obraz v kvalitě presetu | základ | malinko lepší |
 | Velikost souboru | základ | asi o pětinu menší; u filmů natočených na film podle zrna (níže) |
-| Doba převodu | základ | zpravidla o polovinu až dvakrát delší |
+| Doba převodu | základ | zhruba stejná, často kratší |
 | Přehrávání | prakticky každá televize a přehrávač | jen novější zařízení – pro ostatní musí film převádět mediální server |
 
 Čísla jsou z měření krátkých scén skutečných filmů (VMAF NEG, XPSNR a SSIMULACRA2); u konkrétního filmu se výsledek může hodně lišit oběma směry.
-
-**Proč *medium*, a ne *slow*.** Většina toho, co x265 u předvolby *slow* dělá navíc, stojí polovinu času a na výsledku není poznat. Jediné, na čem záleží, je RDOQ (`rdoq-level=2:psy-rdoq=1.0`), a to si presety H.265 nechávají. Na krátkých scénách ze 48 filmů, od čistých po hodně zrnité, vyšla velikost souboru, kvalita obrazu i zrno stejně jako se samotným *slow* a převod trval polovinu času. Výjimka jsou čistě kreslené filmy: s předvolbou *slow* je soubor až o čtvrtinu menší – u nich změňte předvolbu kodéru v úloze nebo ve své kopii presetu. *4K Purist* zůstává na *slower*. Úlohy, které čekají ve frontě se starší verzí těchto presetů, dostanou novou samy, pokud jste u nich nezměnili předvolbu nebo volby kodéru.
 
 **Filmové zrno – dva presety Analog.** Zrno je náhodné, proto zabírá u filmů natočených na film většinu místa. AV1 umí dvě cesty:
 

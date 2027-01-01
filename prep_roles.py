@@ -27,7 +27,7 @@ import prep_grain
 import prep_rules as pr
 import service_tasks as svc
 
-VER = 1                                # stejná jako worker_core.ROLES_VER
+VER = 2                                # stejná jako worker_core.ROLES_VER; 2 = stopy DVD v pořadí HandBrake (2.20.0-dev.16)
 SECS = 40.0
 FIRST, REST = (0.443, 0.214, 0.786), (0.1, 0.329, 0.557, 0.671, 0.9)      # místa filmu (podíl délky)
 MIN_DUR = 300.0
@@ -49,6 +49,11 @@ _seen_ver = [None]
 def enabled() -> bool:
     """(HB_PREP_ROLES=0 = starší regresní testy)"""
     return os.environ.get("HB_PREP_ROLES") != "0" and bool(getattr(mc.AppState, "prep_roles", True))
+
+
+def _ready(r, data: dict) -> bool:
+    """Je výsledek porovnání titulu platný? Verze 1 neplatí jen u DVD, tam mohla stopy prohodit."""
+    return isinstance(r, dict) and (r.get("v") == VER or r.get("v") == 1 and ((data or {}).get("structure") or {}).get("disc") != "dvd")
 
 
 # ------------------------------------------------------------------------------ rozhodnutí
@@ -104,7 +109,7 @@ def groups_of(data: dict, title: int, sti: dict, langs=None) -> tuple:
         if n in core or i not in key or pr.is_comment(a):
             continue
         lc = pr.lang_key(a.get("LanguageCode"))
-        if langs is not None and lc not in langs:
+        if lc == "und" or langs is not None and lc not in langs:             # bez jazyka to mohou být dva dabingy, ne film a komentář
             continue
         by.setdefault(lc, []).append((pr.audio_quality_key(a), i, key[i]))
         back[key[i]] = n
@@ -125,7 +130,11 @@ def _langs_kept(items: list, sti: dict):
         rules, on, _o, _a = je.rules_for(pk or je.DISPLAY_PRESET, je.get_preset(pk or je.DISPLAY_PRESET)[0], "")
         if not on:
             return None
-        out |= set(pr._ordered_langs(rules, sti.get("AudioTracks") or []))
+        src = sti.get("AudioTracks") or []
+        langs = set(pr._ordered_langs(rules, src))
+        if not any(pr._lang_of(t) in langs for t in src):         # film v žádném z vybraných jazyků není: zůstane nejlepší stopa každého, který má
+            return None
+        out |= langs
     return out or None
 
 
@@ -151,7 +160,7 @@ def plan_pass() -> int:
         row = rows[k[0]]
         data = prep.cache_load(row.cache_key or "") or {}
         ck, r = prep_grain._ck(row), (data.get("roles") or {}).get(str(k[1]))
-        if isinstance(r, dict) and r.get("v") == VER:
+        if _ready(r, data):
             with _lock:
                 _state[k] = {"ck": ck, "st": "done" if r.get("t") else ("err" if r.get("err") else "none"), "w": "", "f": 1.0}
             if r.get("t"):
@@ -199,8 +208,9 @@ def _measure(k, row, grp: list, back: dict):
                 out = {"v": VER, "none": 1}
                 return
             pts, res, by = [], {}, ""
+            n_src = len((((data.get("hb") or {}).get("titles") or {}).get(str(k[1])) or {}).get("AudioList") or [])
             for n, part in enumerate((FIRST, REST)):
-                args = {"v": VER, "src_kind": spec["src_kind"], "positions": [round(float(spec["dur"]) * x, 2) for x in part], "secs": SECS, "groups": grp,
+                args = {"v": VER, "src_kind": spec["src_kind"], "positions": [round(float(spec["dur"]) * x, 2) for x in part], "secs": SECS, "groups": grp, "n": n_src,
                         "title": int(spec.get("title") or 0), "playlist": int(spec["playlist"] if spec.get("playlist") is not None else -1)}
 
                 def _status(st, w):
@@ -260,7 +270,7 @@ def _track_label(data: dict, title: int, n: str) -> str:
 def found(data: dict, title: int) -> dict:
     """{číslo stopy: commentary / ad} pro stavbu úlohy."""
     r = ((data or {}).get("roles") or {}).get(str(int(title or 0)))
-    return {str(t): x["r"] for t, x in (r.get("t") or {}).items() if isinstance(x, dict) and x.get("r") in FOUND} if isinstance(r, dict) and r.get("v") == VER and enabled() else {}
+    return {str(t): x["r"] for t, x in (r.get("t") or {}).items() if isinstance(x, dict) and x.get("r") in FOUND} if _ready(r, data) and enabled() else {}
 
 
 def _apply(sid: int, title: int, r: dict):
@@ -273,7 +283,7 @@ def _apply(sid: int, title: int, r: dict):
     if again:
         with je.batch():
             for i in again:
-                je.draft_rebuild(i)
+                je.draft_rebuild(i, auto=True)
         prep.ENGINE.bump()
 
 

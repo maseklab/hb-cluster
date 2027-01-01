@@ -318,7 +318,8 @@ class Planner:
 
     # ------------------------------------------------------------------ úpravy vítězného plánu
     def _improve_small(self, seq, val, cur, held, was, extra):
-        """Krátká fronta: vždycky ten jeden přesun, který pomůže nejvíc (nejvýš 12×)."""
+        """Krátká fronta: vždycky ten jeden přesun, který pomůže nejvíc (nejvýš 12×). Přednost ze Zařazení ve frontě zůstává: před „Jako další“ se
+        nic nedá, za „Až nakonec“ taky ne."""
         lanes = list(self.L)
         for _ in range(12):
             best = None
@@ -330,7 +331,7 @@ class Planner:
                     v1 = self._run(self.L[l1], z1)[:2]
                     for l2 in self.fit[i]:
                         q = z1 if l2 == l1 else seq[l2]
-                        for p2 in range(len(q) + 1):
+                        for p2 in range(sum(self.pr[j] > self.pr[i] for j in q), sum(self.pr[j] >= self.pr[i] for j in q) + 1):
                             if l2 == l1 and p2 == p1:
                                 continue
                             v2 = self._run(self.L[l2], q[:p2] + [i] + q[p2:])[:2]
@@ -440,8 +441,9 @@ class Planner:
                 o[i] = max(self.t0, ends[i] - (L["before"][i] + L["enc"][i] * (1.25 if L["cap"] > self.wt[i] else 1.0) + L["after"][i]))
         return o
 
-    def _cost(self, total, last):
-        late, flow = last - self.limit - LATE_H, total / len(self.ids)
+    def _cost(self, total, last, limit=True):
+        """Cena plánu; limit=False = bez přirážky za mez (na poměřování, o kolik má být nový plán lepší)."""
+        late, flow = last - self.limit - LATE_H if limit else 0.0, total / len(self.ids)
         return flow + FLOW_COST * max(0.0, flow - self.flow) + self.mu * last + (LATE_STEP + LATE_COST * late if late > 0 else 0.0)
 
     # ------------------------------------------------------------------ hlavní funkce
@@ -480,8 +482,9 @@ class Planner:
         self.dur = dur
         size = lambda x: round(math.log(max(1e-6, x)) / SIMILAR)       # stejné číslo = podobně dlouhé  # noqa: E731
         group = [(j.get("set") or size(dur[i]), self.wt[i], self.pr[i], tuple(self.fit[i]), due[i]) for i, j in enumerate(jobs)]
-        self.limit = old.end if old else math.inf
-        self.flow = sum(self.wg[ix[v]] * x[2] for v, x in old.items() if v in ix) / N if old and all(v in old for v in ix) else math.inf
+        whole = bool(old) and all(v in old for v in ix)                 # po staru by některou úlohu nikdo nevzal: není s čím poměřovat (2.20.0-dev.16)
+        self.limit = old.end if whole else math.inf
+        self.flow = sum(self.wg[ix[v]] * x[2] for v, x in old.items() if v in ix) / N if whole else math.inf
 
         kept = self._from_previous(ix, N, dur, order) if self.prev else None
         was = {i: l for l, q in kept.items() for i in q} if kept else {}
@@ -516,12 +519,13 @@ class Planner:
                 seq = self._with_due(seq)
                 late = self._late(seq)
             val = {l: self._run(self.L[l], seq[l])[:2] for l in self.L}
-            cost = self._cost(sum(v[0] for v in val.values()) - self.due_w * late, max(v[1] for v in val.values()))      # zpoždění termínů zvlášť
-            if best is None or late < best[4] - DUE_TOL or late <= best[4] + DUE_TOL and cost < best[0] - (gain * (best[0] - base) if (was and best[3] == 0) else 1e-9):
-                best = (cost, seq, val, c, late, self.solo)
-        cost, seq, val, _, late, self.solo = best
+            total, last = sum(v[0] for v in val.values()) - self.due_w * late, max(v[1] for v in val.values())      # zpoždění termínů zvlášť
+            cost = self._cost(total, last)
+            if best is None or late < best[4] - DUE_TOL or late <= best[4] + DUE_TOL and cost < best[0] - (gain * (best[6] - base) if (was and best[3] == 0) else 1e-9):
+                best = (cost, seq, val, c, late, self.solo, self._cost(total, last, False))
+        cost, seq, val, _, late, self.solo, plain_cost = best
         seq = {l: list(q) for l, q in seq.items()}
-        extra = MOVE_COST * max(1e-9, cost - base) / N if was else 0.0
+        extra = MOVE_COST * max(1e-9, plain_cost - base) / N if was else 0.0
         if late:
             cost = self._cost(sum(v[0] for v in val.values()), max(v[1] for v in val.values()))
         if N <= SMALL_QUEUE:

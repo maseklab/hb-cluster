@@ -879,6 +879,24 @@ def default_preset_for(sti: dict, names, grain: dict = None) -> dict:
     return {"key": "", "reason": reason, "verify": False, **info}
 
 
+REC_KEYS = ("key", "reason", "res", "kind", "by", "year", "sn")
+
+
+def recommended(row, n: dict, preset_key: str):
+    """Preset, který by úloze vybral Manager, když ho uživatel změnil nebo úlohu upravil (2.20.0-dev.16): podle změřeného zrna, jinak ten,
+    který měla předtím. {"key", "name"} (bez klíče = bude se vědět až při vrácení), None = úloha doporučené nastavení má."""
+    d = n.get("default") or {}
+    chosen = d.get("reason") == "chosen" or bool(d.get("key")) and d["key"] != preset_key
+    if not chosen and not n.get("manual") or (n.get("variant") or "main") == "1080p":
+        return None
+    r = d.get("rec") or ({} if d.get("reason") == "chosen" else d)
+    s, key = prep_grain.decided(row, n) if r.get("res") and r.get("reason") in prep_grain.TABLE_REASONS else None, str(r.get("key") or "")
+    if s is not None:
+        key = preset_table_now()[r["res"]][pr.kind_by_grain(s, prep_grain.rules())["kind"]]
+    meta = get_preset(key)[1] if key and key != "manual" else None
+    return {"key": key, "name": (meta or {}).get("name") or key} if meta else {"key": "", "name": ""}
+
+
 # ==============================================================================
 # Úloha: normalizace údajů z editoru
 # ==============================================================================
@@ -1402,8 +1420,9 @@ def est_facts(item: dict, preset_name: str) -> dict:
         out["pre"] = _mshort(t.get("VideoPreset"), "ShortName").lower()          # předvolba a RDOQ mění velikost při stejném RF (2.20.0-dev.6)
         if mc.x265_rdoq(t):
             out["rq"] = 1
+    import size_test
     if part:
-        out["part"] = 1
+        out.update(part=1, full=round(dur, 1), rg=size_test.part_tag(item, dur))
     if cq and t.get("Quality") is not None:
         out["rf"] = _num(t.get("Quality"))
     elif not cq:
@@ -1412,29 +1431,36 @@ def est_facts(item: dict, preset_name: str) -> dict:
     sz = int(((hbc.get("src_title") or {}).get("bytes")) or 0)
     if sz:
         out["sb"] = sz
+    # velikost změřená na ukázkách (2.20.0-dev.16): otisk nastavení obrazu, totéž bez RF a předvolby kodéru a co v souboru bude kromě obrazu
+    out.update(sg=size_test.sig_of(item), sh=size_test.sig_of(item, ("Quality", "VideoPreset")), rp=size_test.plan(item))
     return out
 
 
-def size_estimate(ef: dict, src_bytes: int = 0, name: str = "", path: str = ""):
-    """Odhad velikosti výsledku: {"b": bajty, "lo", "hi": osm z deseti výsledků, "src": velikost zdroje, u málo zmenšeného i "rf2", "b2": s jakým RF
-    by měl asi 60 % zdroje}. None = neví se (grafika, neznámá délka)."""
+def size_estimate(ef: dict, src_bytes: int = 0, name: str = "", path: str = "", rel: str = "", title: int = 0):
+    """Odhad velikosti výsledku: {"b": bajty, "lo", "hi": osm z deseti výsledků, "src": velikost zdroje, "m": z kolika ukázek filmu je změřený,
+    "nr": 1 = změřený s jiným RF, u málo zmenšeného i "rf2", "b2": s jakým RF by měl asi 60 % zdroje}. None = neví se (grafika, neznámá délka).
+    rel a title = film, jehož měření (size_test, 2.20.0-dev.16) má přednost před odhadem podle dosavadních převodů."""
     if not isinstance(ef, dict) or not ef.get("dur") or not ef.get("px"):
         return None
-    src = 0 if ef.get("part") else int(ef.get("sb") or src_bytes or 0)
-    if ef.get("br"):
-        n, sp = int(ef["br"] * 125 * ef["dur"]), 1.15
+    src, add = 0 if ef.get("part") else int(ef.get("sb") or src_bytes or 0), 0.0                   # add = zvuk a titulky, když se vědí zvlášť
+    import size_test
+    k = size_test.known(rel, title, ef) if rel and not ef.get("br") else None
+    if ef.get("br") or k:                                # datový tok obrazu je daný úlohou, nebo změřený na ukázkách
+        v, h, add = k[:3] if k else (ef["br"] * 125.0 * ef["dur"], 0.05, size_test.extras(rel, title, ef))
+        out = dict({"b": int(v + add), "lo": int(v * (1 - h) + add), "hi": int(v * (1 + h) + add), "src": src}, **({"m": k[3]} if k else {}), **({"nr": 1} if k and k[4] else {}))
     else:
         n, sp = mc.eta_predict_size(ef.get("enc"), ef.get("rf"), ef, ef["dur"], src, bool(ef.get("part")), ef.get("pre") or "slow", kind=ef.get("kind") or "", res_in="4K" if ef.get("in4") else "",
                                     series=mc.eta_series_key(name) if name else "", src=mc._eta_src_key(path) if path else "")
-    if n <= 0:
-        return None
-    out = {"b": n, "lo": int(n / sp), "hi": int(n * sp), "src": src}
+        if n <= 0:
+            return None
+        out = {"b": n, "lo": int(n / sp), "hi": int(n * sp), "src": src}
+    n = out["b"]
     k = mc.etm.rf_size_slope(mc._eta_enc_family(ef.get("enc")), ef.get("gr"), ef.get("kind") or "") if ef.get("rf") is not None else 0.0
     if src and n >= EST_WARN * src:
         out["warn"] = True
-        up = math.ceil(2 * math.log(n / (0.6 * src)) / -k) / 2 if k else 0.0
+        up = math.ceil(2 * math.log((n - add) / (0.6 * src - add)) / -k) / 2 if k and add < 0.6 * src else 0.0
         if 0.5 <= up <= 5.0:
-            out.update(rf2=ef["rf"] + up, b2=int(n * math.exp(k * up)))
+            out.update(rf2=ef["rf"] + up, b2=int((n - add) * math.exp(k * up) + add))
     return out
 
 
@@ -1459,7 +1485,11 @@ def model(item: dict, preset_key: str, mode: str, ident, token: str = "", extra:
          "devs": ad.static_devs(item),
          "cli": (preview(item, dts_mode).get("cli") if with_preview and dts_mode != "merge" else pv.get("cli")) or []}
     x = dict(extra or {})
-    m["est"] = size_estimate(est_facts(item, (meta or {}).get("name") or ""), int(x.pop("src_b", 0) or 0))
+    at, late = x.pop("est_at", None) or ("", 0, "", ""), x.pop("late", None)                # (cesta v Inputs, titul, název, celá cesta)
+    if late:
+        row, notes, pk0, no = late
+        at, x["rec"] = (row.rel_path, no, row.name, prep.resolve_rel(row.rel_path)), recommended(row, notes, pk0)
+    m["est"] = size_estimate(est_facts(item, (meta or {}).get("name") or ""), int(x.pop("src_b", 0) or 0), at[2], at[3], at[0], at[1])
     m.update(x)
     return m
 
@@ -1551,13 +1581,15 @@ def series_key(film: dict) -> str:
 
 
 def series_preset_for(film: dict):
-    """Preset pro díl seriálu: série, jinak celý seriál (Nové úlohy → seriál). → klíč nebo ""."""
+    """Preset pro díl seriálu: série, jinak celý seriál (Nové úlohy → seriál). → klíč nebo "" (i u série, která je na doporučeném presetu,
+    když má celý seriál svůj – „auto“, 2.20.0-dev.16)."""
     k = series_key(film)
     if not k:
         return ""
     m = (getattr(mc.AppState, "prep_series_presets", {}) or {}).get(k) or {}
     se = film.get("season")
-    return m.get(str(se)) if se is not None and m.get(str(se)) else (m.get("*") or "")
+    x = m.get(str(se)) if se is not None and m.get(str(se)) else (m.get("*") or "")
+    return "" if x == "auto" else x
 
 
 def _source_stem(row) -> str:
@@ -1581,8 +1613,8 @@ def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant
     folder = parts[-2] if len(parts) >= 2 else ""
     m_ = _row_info(row).get("main") or {}
     hdr = str(m_.get("hdr") or "")
-    if m_.get("hdr_warn") == "dv_premux" and not getattr(mc.AppState, "smart_premux", False):
-        hdr = str(m_.get("hdr_base") or hdr)  # Dolby Vision disku zůstane jen s Pre-Muxem – bez něj název bez DV (2.16.0-dev.29)
+    if m_.get("hdr_warn") == "dv_meta" or m_.get("hdr_warn") == "dv_premux" and not getattr(mc.AppState, "smart_premux", False):
+        hdr = str(m_.get("hdr_base") or hdr)  # Dolby Vision disku zůstane jen s Pre-Muxem (2.16.0-dev.29) a bez údajů o displeji ji HandBrake vynechá – název bez DV
     fields = pr.name_fields(film, task, sti, row.kind, row.name, folder, hdr)
     naming = _naming_now()
     if film.get("ep_label"):
@@ -1601,7 +1633,8 @@ def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant
 # 4 = 2.16.0-dev.18: Dolby Atmos a DTS:X v názvu stopy (TrueHD Atmos)
 # 5 = 2.16.0-dev.27: u každé kopírované DTS-HD MA je vidět, že má jádro uvnitř
 # 8 = 2.20.0-dev.3: komentář a zvukový popis u stop (rl)
-DRAFT_SUM_FORMAT = 8
+# 9 = 2.20.0-dev.16: otisk nastavení a stopy výsledku pro velikost změřenou na ukázkách (ef.sg, sh, rp)
+DRAFT_SUM_FORMAT = 9
 
 
 def _tracks_sum(item: dict) -> dict:
@@ -1802,7 +1835,7 @@ def bonus_preset_for(sti: dict, film_pk: str = "") -> tuple:
 
 def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: str = "", variant: str = "main",
                       base_task: dict = None, tinfo: dict = None, base_kind: str = "", rules_mode=None,
-                      group: bool = True) -> tuple:
+                      group: bool = True, keep: dict = None) -> tuple:
     """Úloha ze zdroje jako HandBrake GUI + pravidla stop + název podle šablony.
     tinfo (2.16.0-dev.5) = {"key", "edition", "extra": {"kind", "name"}, "out_dir", "film_row", "film_pk"} – titul
     disku: edice verze filmu, bonus (název souboru a výchozí preset bonusu), složka filmu s bonusy.
@@ -1810,6 +1843,7 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     "hb" = stopy přesně jako HandBrake (Upravit vybrané). Zapamatované nastavení dílů série (Upravit vybrané →
     Zapamatovat) se použije u nové úlohy dílu i po změně presetu (preset + úpravy série; zapomenout ho jde v Přípravě);
     group=False: bez něj (Vybrat stopy znovu – bere se jen výběr stop).
+    keep = proč má úloha svůj preset, když se sestavuje znovu se stejným (změna RF podle zrna zůstane, 2.20.0-dev.16).
     → (položka fronty, klíč presetu, výchozí preset (proč), pravidla použita)"""
     tinfo = tinfo or {}
     titles = (data.get("hb") or {}).get("titles") or {}
@@ -1876,7 +1910,7 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
                          interlace_auto=bool(getattr(mc.AppState, "prep_interlace_auto", True)), deint=deint_settings())
     if limit_1080:
         pr.limit_task_to_1080p(task, sti)
-    rf_by_grain = _grain_rf(task, dflt if variant != "1080p" else (pr.kind_by_grain(prep_grain.strength(grain), prep_grain.rules()) if base_kind else None))
+    rf_by_grain = _grain_rf(task, (dflt or keep) if variant != "1080p" else (pr.kind_by_grain(prep_grain.strength(grain), prep_grain.rules()) if base_kind else None))
     # pravidla stop: úloha (Přesně jako HandBrake) → preset (okno presetu) → Nastavení (2.16.0-dev.17)
     rules, rules_on, r_orig, ac3_off_by = rules_for(preset_key or DISPLAY_PRESET, preset, rules_mode)
     ac3_n = 0
@@ -1998,7 +2032,10 @@ def group_opts_for(show, season) -> dict:
     m = (getattr(mc.AppState, "prep_group_opts", {}) or {}).get(k) or {} if k else {}
     out = dict(m.get("*") or {})
     if str(season if season is not None else "").isdigit():
-        out.update(m.get(str(int(season))) or {})
+        own = m.get(str(int(season))) or {}
+        out.update(own)
+        if "preset" not in own and ((getattr(mc.AppState, "prep_series_presets", {}) or {}).get(k) or {}).get(str(int(season))) == "auto":
+            out.pop("preset", None)                 # série vrácená na doporučený preset (2.20.0-dev.16)
     return out
 
 
@@ -2220,10 +2257,12 @@ def _srt_files(row) -> list:
 
 
 def _draft_extra(row, data, d, srt=None) -> dict:
+    """Co editor potřebuje vedle úlohy. Volá se i uvnitř zápisové transakce – co čte Inputs nebo si otevírá vlastní sezení databáze (jméno vlastního
+    presetu), dopočítá až model() podle „late“."""
     notes = _notes(d)
     return {"source": {"id": row.id, "name": row.name, "rel": row.rel_path, "kind": row.kind,
                        "film": prep.film_of(row.rel_path, row.name, row.kind)},
-            "src_b": int(row.size_bytes or 0) if row.kind == "file" else 0,
+            "src_b": int(row.size_bytes or 0) if row.kind == "file" else 0, "late": (row, notes, d.preset_key or "", int(d.title or 0)),
             "titles": _titles_of(data), "title": d.title, "default": notes.get("default"),
             "srt_files": [dict(f) for f in (_srt_files(row) if srt is None else srt)],
             "status": d.status, "job_id": d.job_id, "variant": notes.get("variant") or "main",
@@ -2265,10 +2304,11 @@ def roles_into_drafts(sid: int, title: int, roles: dict) -> list:
 
 
 def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=None, why: dict = None,
-                  rules_mode=None) -> dict:
+                  rules_mode=None, auto: bool = False) -> dict:
     """Jiný preset nebo titul: úloha se sestaví znovu (jako v GUI – stopy podle nového presetu).
     why = proč tento preset (sloupec Preset): zvolený uživatelem, pro sérii …; None = beze změny.
-    rules_mode (2.16.0-dev.17): None = jako dosud u úlohy (přesně jako HandBrake zůstane), "" = podle pravidel, "hb"."""
+    rules_mode (2.16.0-dev.17): None = jako dosud u úlohy (přesně jako HandBrake zůstane), "" = podle pravidel, "hb".
+    auto = sestavuje ji Manager sám (zrno, komentáře): když ji mezitím změnil uživatel, platí jeho změna (2.20.0-dev.16)."""
     d, row, data = _read_draft(draft_id)
     if d is None or row is None:
         return {"ok": False, "error": "not_found"}
@@ -2288,7 +2328,8 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
     try:
         item, pk2, dflt, rules_on = _build_draft_item(row, data, t_no, pk, keep_name if preset_key is None else "",
                                                       variant=variant, base_task=base_task, tinfo=tinfo,
-                                                      base_kind=_kind_of(prev), rules_mode=rm)
+                                                      base_kind=_kind_of(prev), rules_mode=rm,
+                                                      keep=prev.get("default") if preset_key is None and title is None and (prev.get("default") or {}).get("key") == pk else None)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     if pk and not pk2:
@@ -2302,12 +2343,18 @@ def draft_rebuild(draft_id: int, preset_key: str = None, title=None, reviewed=No
         d2 = db.query(models.PrepItem).filter(models.PrepItem.id == d.id).first()
         if d2 is None or d2.status != "draft":
             return {"ok": False, "error": "not_found" if d2 is None else "queued"}
+        if auto and (d2.payload, d2.notes, d2.preset_key) != (d.payload, d.notes, d.preset_key):
+            return {"ok": False, "error": "changed"}
         d2.title, d2.preset_key, d2.payload, d2.updated_at = t_no, pk2, json.dumps(item, ensure_ascii=False), _now()
         d2.out_name = _out_name_of(item)[0]
         if why is None and preset_key == "" and dflt:
             why = dflt                       # bez presetu = výchozí podle Nastavení a tabulky (2.16.0-dev.31, VZ-05)
         elif why is None and preset_key is not None and preset_key != (d.preset_key or ""):
             why = {"key": pk2, "reason": "chosen", "verify": False}      # preset vybraný v editoru
+        if why and why.get("reason") == "chosen":                       # co vybral Manager předtím, kvůli návratu k doporučenému (2.20.0-dev.16)
+            was = prev.get("default") or {}
+            rec = was.get("rec") or ({k: was[k] for k in REC_KEYS if was.get(k) is not None} if was.get("key") and was.get("reason") != "chosen" else None)
+            why = dict(why, **({"rec": rec} if rec else {}))
         d2.notes = json.dumps(draft_notes(item, pk2, meta, why, rules_on, variant, prev, manual=False, reviewed=reviewed,
                                           tinfo=_tinfo_keep(tinfo)), ensure_ascii=False)
         extra = None if in_batch() else _draft_extra(row, data, d2, srt)
@@ -2447,6 +2494,47 @@ def try_item(draft_id, job_id, task) -> dict:
     return _apply_edits(item, task, None, "", "", pk) if isinstance(task, dict) else item
 
 
+def size_item(draft_id, job_id, task) -> tuple:
+    """Úloha z editoru i s neuloženými změnami pro měření velikosti (size_test, 2.20.0-dev.16). → (položka, klíč presetu, jeho název, data skenu)"""
+    data, pk = {}, ""
+    if draft_id is not None:
+        d, _row, data = _read_draft(draft_id)
+        pk = (d.preset_key or "") if d is not None else ""
+    else:
+        j = _read_job(job_id)
+        pk = _job_preset_key(j.hb_json_payload or {}) if j is not None else ""
+    meta = get_preset(pk)[1] if pk else None
+    return try_item(draft_id, job_id, task), pk, (meta or {}).get("name") or "", data or {}
+
+
+def size_variant(draft_id, job_id, item: dict, pk: str, pn: str, x: dict) -> tuple:
+    """Totéž s jiným nastavením k porovnání: x = {"preset": klíč jiného presetu, "rf": kvalita, "pre": předvolba kodéru}. Nic se neukládá.
+    → (položka, klíč presetu, jeho název), nedostupný preset = ValueError"""
+    key = str(x.get("preset") or "")[:200]
+    if key and key != pk:
+        if draft_id is not None:
+            d, row, data = _read_draft(draft_id)
+            n, p = _notes(d), json.loads(d.payload or "{}")
+            base = _base_task_of(row.id, n.get("key") or "") if n.get("variant") == "1080p" else None
+            item, pk = _build_draft_item(row, data or {}, int(d.title or 1), key, variant=n.get("variant") or "main", base_task=base, tinfo=_tinfo_from(row, n, p), base_kind=_kind_of(n),
+                                         rules_mode=str((p.get("HBCluster") or {}).get("rules_mode") or ""))[:2]
+        else:
+            item, pk = (_rebuild_item(_read_job(job_id), key)[0] or {}), key
+        pn = (get_preset(pk)[1] or {}).get("name") or ""
+        if pk != key or not isinstance(item.get("Task"), dict):
+            raise ValueError("preset_not_found")
+    else:
+        item = copy.deepcopy(item)
+    t = item["Task"]
+    if str(x.get("pre") or ""):
+        t["VideoPreset"] = {"ShortName": str(x["pre"])[:30]}
+    if x.get("rf") is not None:
+        q = (mc.hbe.get_encoder(_mshort(t.get("VideoEncoder"), "ShortName")) or {}).get("quality") or {}
+        rf = max(float(q.get("min", 0)), min(float(q.get("max", 51)), _num(x["rf"]) or 0.0))
+        t.update(Quality=rf, VideoEncodeRateType=jb.RATE_CQ)
+    return item, pk, pn
+
+
 def draft_update(draft_id: int, task: dict, out_name: str = None, dts_mode: str = "", changed: str = "",
                  preset_key: str = None, manual: bool = True, addons: dict = None) -> dict:
     """Úprava rozpracované úlohy (uloží se hned). preset_key bez přestavby = jen odkaz na preset (např. po uložení
@@ -2517,6 +2605,16 @@ def send_mark(draft_id: int, send):
             if send:
                 n["send"] = send
             d.notes = json.dumps(n, ensure_ascii=False)
+
+
+def send_asked(draft_id: int) -> bool:
+    """Má se úloha pořád poslat do fronty po změření? Uživatel to mezitím mohl zrušit nebo ji otevřít v editoru."""
+    db = SessionLocal()
+    try:
+        d = db.query(models.PrepItem).filter(models.PrepItem.id == int(draft_id), models.PrepItem.status == "draft").first()
+        return d is not None and isinstance(_notes(d).get("send"), dict)
+    finally:
+        db.close()
 
 
 def draft_queue(draft_id: int, force: bool = False, log: bool = True) -> dict:
@@ -5104,23 +5202,29 @@ def _set_series_preset_impl(show: str, season, preset_key: str, apply: bool = Tr
     """Preset pro celý seriál (season None) nebo jednu sérii; zapamatuje se pro další díly a použije se na rozpracované
     úlohy dílů v seznamu. 2.16.0-dev.15 (P7): zvolený preset = série zkontrolovaná – díly načtené později jsou rovnou
     Připraveno (kromě dílu, kterému chybí jazyk, který ostatní díly mají – R4). Zrušený preset (R11) se zapomene
-    a rozpracované díly dostanou zase výchozí preset."""
+    a rozpracované díly dostanou zase výchozí preset. preset_key „auto“ = Doporučený (2.20.0-dev.16): totéž a vrátí se i díly, kterým uživatel
+    změnil preset nebo nastavení; u celého seriálu i presety jednotlivých sérií, u disku i jeho Preset dílů."""
     k = re.sub(r"[\W_]+", " ", str(show or "").lower()).strip()[:200]
     if not k:
         return {"ok": False, "error": "bad_show"}
-    pk = str(preset_key or "")
+    rec = preset_key == "auto"
+    pk = "" if rec else str(preset_key or "")
     if pk and get_preset(pk)[0] is None:
         return {"ok": False, "error": "preset_not_found"}
     sp = dict(getattr(mc.AppState, "prep_series_presets", {}) or {})
     m = dict(sp.get(k) or {})
     sk = "*" if season in (None, "", "*") else str(int(season))
-    had = m.get(sk)
+    had = any(m.get(x) not in (None, "auto") for x in (sk, "*"))
     if pk:
         m[sk] = pk
     else:
         m.pop(sk, None)
-    if sk == "*" and pk:
-        m = {"*": pk}                        # celý seriál přepíše presety jednotlivých sérií
+        if m.get("*"):
+            m[sk] = "auto"                   # celý seriál svůj preset má, tahle série ho nechce
+    if sk == "*" and (pk or rec):
+        m = {"*": pk} if pk else {}          # celý seriál přepíše presety jednotlivých sérií
+    if not m.get("*"):
+        m = {a: x for a, x in m.items() if x != "auto"}
     sp[k] = m
     if not m:
         sp.pop(k, None)
@@ -5129,12 +5233,13 @@ def _set_series_preset_impl(show: str, season, preset_key: str, apply: bool = Tr
     # zapamatované nastavení dílů (2.16.0-dev.17): preset série zvolený jinde (záhlaví série, Preset dílů u disku)
     # platí i pro díly načtené později – zapamatovaný preset se srovná
     go = {kk: {s2: dict(v) for s2, v in (m or {}).items()} for kk, m in (getattr(mc.AppState, "prep_group_opts", {}) or {}).items()}
-    ge = (go.get(k) or {}).get(sk)
-    if ge is not None and (pk or "preset" in ge):
-        if pk:
-            ge["preset"] = pk
-        else:
-            ge.pop("preset", None)
+    ge = [x for s2, x in (go.get(k) or {}).items() if s2 == sk or rec and sk == "*"]
+    if any(pk or "preset" in x for x in ge):
+        for x in ge:
+            if pk:
+                x["preset"] = pk
+            else:
+                x.pop("preset", None)
         mc.AppState.prep_group_opts = pr.sanitize_group_opts(go)
     mc.save_manager_config()
     n = 0
@@ -5143,13 +5248,16 @@ def _set_series_preset_impl(show: str, season, preset_key: str, apply: bool = Tr
         if sids:
             why = {"key": pk, "reason": "series", "verify": False, "season": None if sk == "*" else int(sk)}
             n = bulk("preset", sids, pk, value_why=why).get("done", 0)
-    elif apply and not pk and had:
+    elif apply and (had or rec):
         # R11: zpět na výchozí – rozpracované díly (dosud s presetem série) dostanou výchozí preset podle tabulky
         for sid in _series_sids(k, sk):
+            row = _row_by_id(sid)
+            if rec and ((sel_of(row) if row is not None else {}).get("series") or {}).get("preset"):
+                _sel_write(sid, lambda s2: (s2.get("series") or {}).pop("preset", None))
             for d in (_source_drafts([sid]).get(sid) or []):
-                why = _notes(d).get("default") or {}
-                if why.get("reason") == "series" and (_notes(d).get("variant") or "main") in ("main", "episode"):
-                    if draft_rebuild(d.id, preset_key="", reviewed=False).get("ok"):
+                x = _notes(d)
+                if (x.get("variant") or "main") in ("main", "episode") and ((x.get("default") or {}).get("reason") == "series" or rec and recommended(row, x, d.preset_key or "")):
+                    if draft_rebuild(d.id, preset_key="", reviewed=None if rec else False).get("ok"):
                         n += 1
     return {"ok": True, "applied": n, "presets": mc.AppState.prep_series_presets.get(k, {})}
 
@@ -5336,7 +5444,8 @@ def _job_extra(j, item: dict, preset_key: str, copy_mode: bool) -> dict:
     2.16.0-dev.15 (GUI-2.1.3): přepočet je dřív nevracel a po první úpravě z okna zmizely."""
     full, ok = _job_src(item)
     extra = {"job": {"id": j.id, "status": j.status, "name": j.original_filename, "priority": j.priority},
-             "srt_files": subtitle_files(full) if ok else [], "source_ok": ok, "src_b": int(j.src_size_bytes or 0)}
+             "srt_files": subtitle_files(full) if ok else [], "source_ok": ok, "src_b": int(j.src_size_bytes or 0),
+             "est_at": ((prep.to_rel(full) if ok else "") or "", int(_num((item.get("Task") or {}).get("Title"), 0) or 0), j.original_filename or "", full or "")}
     if copy_mode:
         extra["checks"] = _copy_checks(item, preset_key, ok, full)
         extra["job"]["copy"] = True

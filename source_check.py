@@ -57,7 +57,7 @@ def _mkv_want(f) -> int:
 
 
 def _mp4_want(f, have: int) -> int:
-    at = 0
+    at = parts = 0
     for _ in range(10000):
         f.seek(at)
         h = f.read(16)
@@ -72,6 +72,9 @@ def _mp4_want(f, have: int) -> int:
             return 0                                     # část až do konce souboru
         if size < 8:
             return 0
+        parts += kind == b"moof"
+        if parts > 50:
+            return 0                                     # film po kouscích (DASH): prošly by se jich tisíce a konec se z nich stejně nepozná
         at += size
         if at > have:
             return at
@@ -81,6 +84,8 @@ def _mp4_want(f, have: int) -> int:
 
 
 def _iso_want(f, have: int) -> int:
+    if have < 257 * SECTOR:
+        return 257 * SECTOR + MIN_MISS                   # teprve začátek obrazu, popis svazku ještě chybí
     f.seek(16 * SECTOR)
     b = f.read(SECTOR)
     if len(b) == SECTOR and b[1:6] == b"CD001" and b[0] == 1:
@@ -103,11 +108,29 @@ def _iso_want(f, have: int) -> int:
         if tag == 8:                                     # konec seznamu
             break
     if want > have:                                      # obraz oříznutý o volné místo má na konci druhou kotvu
-        for back in (1, 257):
-            f.seek(max(0, have // SECTOR - back) * SECTOR)
-            if f.read(2) == b"\x02\0":
-                return 0
+        for at in (have // SECTOR - 1, have // SECTOR - 257):
+            if at > 256:                                 # na 256 je první kotva, ta nic neříká
+                f.seek(at * SECTOR)
+                if f.read(2) == b"\x02\0":
+                    return 0
     return want
+
+
+def _void_end(path: str, have: int) -> bool:
+    """Končí soubor MKV výplní (prvek Void)? Nuly na konci jsou pak v pořádku – zbudou, když mkvpropedit něco odstraní."""
+    with open(path, "rb") as f:
+        end, left = have, 64 << 20
+        while end > 0 and left > 0:
+            n = min(1 << 20, end)
+            f.seek(end - n)
+            k = len(f.read(n).rstrip(b"\0"))
+            if k:                                        # poslední nenulový bajt patří hlavičce výplně: 0xEC a délka (ta může nulami končit)
+                at = max(0, end - n + k - 9)
+                f.seek(at)
+                h = f.read(24)
+                return any(h[i] == 0xEC and m and v is not None and at + i + 1 + m + v == have for i in range(9) for v, m in (_vint(h, i + 1),) if i < len(h))
+            end, left = end - n, left - n
+    return False
 
 
 def _hollow(path: str, size: int) -> bool:
@@ -140,7 +163,7 @@ def file_missing(path: str) -> dict:
             want = _mkv_want(f) if ext in (".mkv", ".webm") else _mp4_want(f, have) if ext in VIDEO else _iso_want(f, have) if ext == ".iso" else 0
         if want - have > MIN_MISS:
             return {"have": have, "want": want}
-        if want >= 0 and (ext != ".iso" or _fresh(st)) and _hollow(path, have):
+        if want >= 0 and (ext != ".iso" or _fresh(st)) and _hollow(path, have) and not (ext in (".mkv", ".webm") and _void_end(path, have)):
             return {"have": _written(st), "want": have}
     except (OSError, struct.error, ValueError):
         pass
@@ -151,7 +174,8 @@ def disc_sizes(folder: str, exts: tuple) -> dict:
     """{jméno souboru velkými písmeny: velikost} ve složce disku; u naposledy zapisovaných, které nemají konec, jen kolik jich už je."""
     st = {e.name.upper(): (e.stat(follow_symlinks=False), e.path) for e in os.scandir(folder) if e.name.upper().endswith(exts) and e.is_file(follow_symlinks=False)}
     size = {n: x.st_size for n, (x, _) in st.items()}
-    for n in sorted(st, key=lambda n: -st[n][0].st_mtime)[:8]:           # kopíruje se postupně, stačí poslední
+    last = sorted(st, key=lambda n: -st[n][0].st_mtime)[:8] + sorted(st, key=lambda n: -size[n])[:4]                   # kopíruje se postupně, stačí poslední; torrent píše všude, tam rozhodují největší
+    for n in dict.fromkeys(last):
         if (n.endswith(".M2TS") or n.endswith(".VOB") and _fresh(st[n][0])) and _hollow(st[n][1], size[n]):
             size[n] = _written(st[n][0])
     return size
@@ -198,7 +222,10 @@ def bd_missing(root: str, clips=None) -> dict:
         bd = find(root, "BDMV") or root
         st = find(bd, "STREAM")                             # složka s filmem se kopíruje jako poslední, ještě tu být nemusí
         size = {n[:5]: s for n, s in disc_sizes(st, (".M2TS",)).items()} if st else {}
-        for e in os.scandir(find(bd, "CLIPINF")):
+        info = find(bd, "CLIPINF")
+        if not info:                                        # popisy klipů na disku jsou vždycky; kopírují se před filmem
+            return {"have": 0, "want": MIN_MISS + 1} if st and time.time() - touched(root) < GROW_S else {}
+        for e in os.scandir(info):
             c = e.name[:5]
             if not e.name.upper().endswith(".CLPI") or clips is not None and c not in clips:
                 continue

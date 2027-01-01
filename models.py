@@ -281,6 +281,20 @@ class PrepItem(Base):
     updated_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class SizeTest(Base):
+    """Velikost souboru podle ukázek (2.20.0-dev.16, size_test.py): jeden řádek = film a jedno vyzkoušené nastavení; sig „-“ = datový tok zvuku filmu."""
+    __tablename__ = "size_tests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    film = Column(String, index=True)              # otisk souboru, titulu, playlistu a převáděné části
+    sig = Column(String, default="")               # otisk nastavení obrazu (prep_frames.try_sig)
+    rel = Column(String, default="")               # cesta v Inputs
+    title = Column(Integer, default=0)
+    part = Column(String, default="")              # převáděná část filmu („začátek+délka“ v s), prázdné = celý film
+    data = Column(String, default="")              # JSON: místa, popis, volby úlohy, fakta pro odhad
+    updated = Column(Float, default=0.0, index=True)
+
+
 class EncodingStats(Base):
     __tablename__ = "encoding_stats"
 

@@ -54,7 +54,7 @@ PROTO = 1                       # verze dohody Manager ↔ worker (worker posíl
 MIN_VERSION = "2.16.0-dev.6"
 KINDS = ("scan", "bd_title", "frames", "bench", "grain", "roles", "try", "clip")
 HB_KINDS = ("scan", "bd_title")                     # potřebují stejnou verzi HandBrake jako Manager
-KIND_MIN_VERSION = {"frames": "2.16.0-dev.7", "bench": "2.19.0-dev.6", "grain": "2.20.0-dev.1", "roles": "2.20.0-dev.3", "try": "2.20.0-dev.10", "clip": "2.20.0-dev.12"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
+KIND_MIN_VERSION = {"frames": "2.16.0-dev.7", "bench": "2.19.0-dev.6", "grain": "2.20.0-dev.1", "roles": "2.20.0-dev.16", "try": "2.20.0-dev.16", "clip": "2.20.0-dev.12"}       # druh úlohy, který starší worker neumí (pojistka k seznamu druhů)
 WHERE_MODES = ("auto", "fallback", "workers", "manager")
 HELP_MODES = ("busy", "idle", "off")
 LOCAL = ""                      # Manager v plánu a v naučených časech
@@ -442,7 +442,7 @@ def run(kind: str, sid: int, rel: str, args: dict, prio: int, hb: str, should_st
                         _learn_locked(LOCAL, cls, False, time.monotonic() - t0, (lr["k"] + k_end) / 2.0)
                     _changed_locked()
 
-    if kind not in KINDS:
+    if kind not in KINDS or kind == "try" and allow is not None and not list(allow):       # skutečný převod, který teď žádný worker neumí: nečekat
         return _local()
     scan = kind in HB_KINDS
     hb = (hb or "") if scan else ""             # náhledy: verze HandBrake nerozhoduje (dělá je FFmpeg)

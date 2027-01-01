@@ -250,9 +250,17 @@ def _set_sqlite_pragma(dbapi_connection, connection_record):
     cursor.close()
 
 
+def _holds_lock(raw) -> bool:
+    """Drží tohle vlákno zápis už jiným spojením? Druhé BEGIN IMMEDIATE by čekalo samo na sebe a po 30 s skončilo na „database is locked“.
+    Čtení vedle rozběhnutého zápisu WAL dovolí, vidí stav před ním (2.20.0-dev.16)."""
+    me = threading.get_ident()
+    with _active_tx_lock:
+        return any(r.thread_id == me for k, r in _active_tx.items() if k != id(raw))
+
+
 @event.listens_for(engine, "begin")
 def _on_sqlite_begin(conn):
-    if getattr(_tx_local, "immediate", False):
+    if getattr(_tx_local, "immediate", False) and not _holds_lock(conn.connection.dbapi_connection):
         t0 = time.monotonic()
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         raw = conn.connection.dbapi_connection

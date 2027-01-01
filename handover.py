@@ -231,15 +231,17 @@ def _check(m, now: float) -> None:
         _stop(m, "stall")
 
 
-def pick(held: list, pols: dict, free_b, now: float):
-    """Který film komu: (úloha, příjemce), nebo None. held = [(id, worker, velikost, název)] – úlohy čekající na místo v Outputs."""
+def pick(held: list, pols: dict, free_b, now: float, work=None):
+    """Který film komu: (úloha, příjemce), nebo None. held = [(id, worker, velikost, název)] – úlohy čekající na místo v Outputs,
+    work(worker) = je pro něj ve frontě nějaká práce? Komu místo nechybí, film si nechá."""
     todo = {}
     for jid, w, size, name in held:
         if w and size > 0 and now >= _later.get(jid, 0) and not mc.outputs_fit(size, free_b):
             todo.setdefault(w, []).append((size, jid, name))
     for w, films in sorted(todo.items(), key=lambda x: (_info.get(x[0]) or {}).get("free", 0)):
         i, pol = _here(w, now), pols.get(w)
-        if i is None or not 0 < i["free"] < LIMIT_GB or now < _cool.get(w, 0) or pol is None or not pol.is_enabled or not pol.use_local_temp:
+        if i is None or not 0 <= i["free"] < LIMIT_GB or now < _cool.get(w, 0) or pol is None or not pol.is_enabled or not pol.use_local_temp \
+                or work is not None and not work(w):
             continue
         for size, jid, name in sorted(films, reverse=True):
             to = []
@@ -268,7 +270,7 @@ def step() -> bool:
         held = [(j[0], j[1], int(j[2] or 0), os.path.basename(str(j[3] or "").replace("\\", "/"))) for j in
                 db.query(models.Job.id, models.Job.worker_name, models.Job.out_size_bytes, models.Job.original_filename).filter(
                     models.Job.status == "WAITING_DISK").all()]
-        if not held or not any(0 < (_info.get(h[1]) or {}).get("free", 0) < LIMIT_GB for h in held):
+        if not held or not any(0 <= (_info.get(h[1]) or {}).get("free", -1) < LIMIT_GB for h in held):
             return False
     finally:
         db.close()
@@ -276,9 +278,9 @@ def step() -> bool:
     db = SessionLocal()
     try:
         pols = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}
-        got = pick(held, pols, free_b, now)
-        if got is None or (eligible_fn is not None and not eligible_fn(db, pols[got[0][3]], got[0][3])):
-            return False                                      # není komu předat, nebo ve frontě pro něj nic není
+        got = pick(held, pols, free_b, now, None if eligible_fn is None else lambda w: eligible_fn(db, pols[w], w))
+        if got is None:
+            return False                                      # není komu předat, nebo pro plné workery ve frontě nic není
     finally:
         db.close()
     (jid, name, size, src), dst = got
@@ -288,8 +290,8 @@ def step() -> bool:
             return False
         _move = m
         _view_locked(m)
-    for k in [k for k, t in _later.items() if now > t]:
-        _later.pop(k, None)
+        for k in [k for k, t in _later.items() if now > t]:
+            _later.pop(k, None)
     mc.append_manager_log(mc.T("hand_log_start", jid, name, src, dst, f"{size / GIB:.1f}"))
     return True
 

@@ -560,12 +560,13 @@ def run_local(args: dict, abs_p: str, should_stop=None, kind: str = "frames") ->
         try:
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  start_new_session=True)
-            done = threading.Event()
+            done, off = threading.Event(), [False]
 
             def _watch():
                 t0 = time.monotonic()
                 while not done.wait(0.5):
-                    if (should_stop is not None and should_stop()) or time.monotonic() - t0 > LOCAL_TIMEOUT_S:
+                    off[0] = bool(should_stop is not None and should_stop())
+                    if off[0] or time.monotonic() - t0 > LOCAL_TIMEOUT_S:
                         prep.kill_tree(p, grace=2.0)
                         return
             threading.Thread(target=_watch, name="prep-frames-local-watch", daemon=True).start()
@@ -573,6 +574,8 @@ def run_local(args: dict, abs_p: str, should_stop=None, kind: str = "frames") ->
                 out, err = p.communicate(json.dumps(req).encode("utf-8"))
             finally:
                 done.set()
+            if off[0]:                                     # jiná stopa, jiné místo nebo zavřené okno – není to chyba (2.20.0-dev.16)
+                return {"ok": False, "frames": [], "cancelled": True, "err": "cancelled"}
             if p.returncode != 0:
                 return {"ok": False, "frames": [], "err": "local_failed",
                         "detail": (err or b"").decode("utf-8", "replace").strip()[-300:]}
@@ -815,7 +818,7 @@ def view(spec: dict, i: int, view_kind: str, geo: dict = None) -> dict:
 
 
 # ------------------------------------------------------------------------------ skutečný převod jednoho místa (2.20.0-dev.10)
-TRY_VER = 1                           # stejná jako worker_core.TRY_VER
+TRY_VER = 2                           # stejná jako worker_core.TRY_VER
 TRY_IDLE_S = 20.0                     # web se přestal ptát (zavřený editor) → převod zastavit
 # co výsledný obraz nemění – kvůli tomu se znovu nepřevádí
 TRY_SAME = ("Source", "Destination", "AudioTracks", "SubtitleTracks", "ChapterNames", "IncludeChapterMarkers", "StartPoint", "EndPoint", "PointToPointMode", "MetaData",
@@ -827,6 +830,11 @@ def try_sig(item: dict) -> str:
     """Otisk všeho, na čem záleží výsledný obraz."""
     t = {k: v for k, v in (item.get("Task") or {}).items() if k not in TRY_SAME}
     return hashlib.sha256(json.dumps([TRY_VER, t, bool(mc.AppState.qsv_low_power)], sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def try_err() -> str:
+    """Proč ukázku teď nemá kdo převést (Manager nepřevádí nikdy)."""
+    return "try_mgr_only" if svc.where() == "manager" else "try_no_worker"
 
 
 def _try_workers(item: dict) -> list:
@@ -849,7 +857,7 @@ def encoded(spec: dict, i: int, item: dict, who: str, retry: bool = False) -> di
         return {"ok": True, "state": "none", "err": "not_found"}
     pos_all = _positions("editor", float(spec["dur"]))
     i = max(0, min(len(pos_all) - 1, int(i)))
-    st = request(dict(spec, positions=[pos_all[i]]), "full")
+    st = request(dict(spec, positions=[pos_all[i]]), "full", retry)
     if st.get("state") != "ready":
         return st
     key, fr = st["key"], (st.get("frames") or [{}])[0]
@@ -875,7 +883,9 @@ def encoded(spec: dict, i: int, item: dict, who: str, retry: bool = False) -> di
         _put(path + ".jpg", res.get("jpg"), lambda d: d[:2] == b"\xff\xd8" and len(d) <= JPEG_MAX)
         _put_json(path + ".json", {"w": int(_num(res.get("w"))), "h": int(_num(res.get("h"))), "kbps": int(_num(res.get("kbps"))), "fps": round(_num(res.get("fps")), 1),
                                    "diff": _num(res.get("diff")), "by": str(res.get("by") or "")[:80]})
-    return _make(f"{key}|{name}", key, who, retry, spec, "try", _args, _save_try, lambda a, stop: {"ok": False, "err": "try_no_worker"}, allow=lambda: _try_workers(item))
+        import size_test
+        size_test.note_place(spec, item, i, int(_num(res.get("kbps"))), _num(res.get("fps")))                # totéž místo v tabulce velikostí (2.20.0-dev.16)
+    return _make(f"{key}|{name}", key, who, retry, spec, "try", _args, _save_try, lambda a, stop: {"ok": False, "err": try_err()}, allow=lambda: _try_workers(item))
 
 
 def _put(path: str, b64, good):
@@ -883,17 +893,25 @@ def _put(path: str, b64, good):
     data = base64.b64decode(str(b64 or ""), validate=True)
     if not good(data):
         raise ValueError("bad_data")
-    tmp = f"{path}.tmp-{uuid.uuid4().hex[:6]}"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    _swap(path, data)
 
 
 def _put_json(path: str, d: dict):
+    _swap(path, json.dumps(d).encode("utf-8"))
+
+
+def _swap(path: str, data: bytes):
     tmp = f"{path}.tmp-{uuid.uuid4().hex[:6]}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _make(k: str, key: str, who: str, retry: bool, spec: dict, kind: str, args, save, local, allow=None) -> dict:

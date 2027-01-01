@@ -2023,7 +2023,7 @@ Core UI Architecture:
             <tbody data-prep-body>
               <template v-for="e in prepWin.list" :key="e.key">
                 <!-- celý seriál (2.19.0-dev.4, víc sérií v seznamu) a pod ním série; šipka rozbalí série, u série díly -->
-                <tr v-if="e.type !== 'film'" :class="e.type === 'show' ? 'bg-slate-800/70' : 'bg-slate-800/40'" class="align-top" :data-prep-show="e.type === 'show' ? e.show : null" :data-prep-series="e.type === 'series' ? e.show + '|' + (e.season == null ? '' : e.season) : null">
+                <tr v-if="e.type !== 'film'" :class="e.type === 'show' ? 'bg-slate-800/70' : 'bg-slate-800/40'" class="align-top" data-prep-grp :data-prep-show="e.type === 'show' ? e.show : null" :data-prep-series="e.type === 'series' ? e.show + '|' + (e.season == null ? '' : e.season) : null">
                   <td><input type="checkbox" :checked="prepSeriesSel(e)" @click="prepSeriesSelClick(e, $event)" :aria-label="e.show" class="accent-sky-500 cursor-pointer mt-0.5"></td>
                   <td :colspan="prepTrackSums[e.key] ? 2 : 4" :class="prepGroupTree(e)">
                     <div class="flex items-start gap-1.5 min-w-0">
@@ -2044,6 +2044,7 @@ Core UI Architecture:
                   <td colspan="2">
                     <select name="prep_series_preset" :aria-label="t(e.type === 'show' ? 'prep_show_preset' : 'prep_series_preset')" :value="prepSeriesPresetKey(e)" @change="prepSeriesPresetChange(e, $event, e.type === 'show')" class="hb-field font-bold max-w-[12rem]" data-prep-series-preset>
                       <option value="">{{ t(prepGroupMixed(e) ? (e.type === 'show' ? 'prep_show_preset_mixed' : 'prep_series_preset_mixed') : (e.type === 'show' ? 'prep_show_preset' : 'prep_series_preset')) }}</option>
+                      <option v-if="prepGroupRec(e)" value="__rec">{{ t('prep_preset_rec0') }}</option>
                       <optgroup v-for="g in edPresetGroups" :key="'sg' + g.label" :label="g.label">
                         <option v-for="p in g.items" :key="'sp' + p.key" :value="p.key">{{ p.name }}</option>
                       </optgroup>
@@ -2142,6 +2143,7 @@ Core UI Architecture:
                       <td>
                         <select v-if="prepOne(row).kind === 'draft'" :name="'pps' + prepOne(row).draft" :aria-label="t('prep_preset_choose')" :value="prepOne(row).preset_key || ''" @change="prepJobPreset(prepOne(row), $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="prepOne(row).preset_key ? 'text-slate-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
                           <option v-if="!prepOne(row).preset_key" value="">{{ t('prep_preset_pick') }}</option>
+                          <option v-if="prepOne(row).rec" value="__rec">{{ prepRecText(prepOne(row).rec) }}</option>
                           <optgroup v-for="g in prepPresetMenu(prepOne(row))" :key="'pm' + prepOne(row).draft + g.label" :label="g.label">
                             <option v-for="p in g.items" :key="'pmo' + prepOne(row).draft + p.key" :value="p.key">{{ p.name }}</option>
                           </optgroup>
@@ -2261,6 +2263,7 @@ Core UI Architecture:
                       <td>
                         <select v-if="j.kind === 'draft'" :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-slate-100' : 'text-amber-300'" class="hb-field font-bold w-full max-w-[12rem]" data-prep-preset-sel>
                           <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
+                          <option v-if="j.rec" value="__rec">{{ prepRecText(j.rec) }}</option>
                           <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
                             <option v-for="p in g.items" :key="'pmo' + j.draft + p.key" :value="p.key">{{ p.name }}</option>
                           </optgroup>
@@ -2304,7 +2307,7 @@ Core UI Architecture:
         <!-- karty (mobil) -->
         <div v-if="prepView.length && isMobileSettings" class="space-y-2" data-prep-cards>
           <template v-for="e in prepWin.list" :key="'m' + e.key">
-            <div v-if="e.type !== 'film'" :class="e.sub ? 'hb-card-branch' : ''" class="hb-card p-3 space-y-2 border-slate-700" :data-prep-show="e.type === 'show' ? e.show : null" :data-prep-series="e.type === 'series' ? e.show + '|' + (e.season == null ? '' : e.season) : null">
+            <div v-if="e.type !== 'film'" :class="e.sub ? 'hb-card-branch' : ''" class="hb-card p-3 space-y-2 border-slate-700" data-prep-grp :data-prep-show="e.type === 'show' ? e.show : null" :data-prep-series="e.type === 'series' ? e.show + '|' + (e.season == null ? '' : e.season) : null">
               <div class="flex items-start gap-2">
                 <input type="checkbox" :checked="prepSeriesSel(e)" @click="prepSeriesSelClick(e, $event)" :aria-label="e.show" class="mt-1 accent-sky-500 cursor-pointer">
                 <button type="button" @click="e.type === 'show' ? prepToggleShow(e) : prepToggleSeries(e)" :aria-expanded="prepGroupOpen(e)" :aria-label="t(e.type === 'show' ? 'prep_show_seasons' : 'prep_series_episodes')" class="hb-tree-caret mt-0.5" data-prep-series-toggle-m>
@@ -2323,6 +2326,7 @@ Core UI Architecture:
               <div class="flex items-center gap-2">
                 <select name="prep_series_preset_m" :aria-label="t(e.type === 'show' ? 'prep_show_preset' : 'prep_series_preset')" :value="prepSeriesPresetKey(e)" @change="prepSeriesPresetChange(e, $event, e.type === 'show')" class="hb-field font-bold flex-1 min-w-0">
                   <option value="">{{ t(prepGroupMixed(e) ? (e.type === 'show' ? 'prep_show_preset_mixed' : 'prep_series_preset_mixed') : (e.type === 'show' ? 'prep_show_preset' : 'prep_series_preset')) }}</option>
+                  <option v-if="prepGroupRec(e)" value="__rec">{{ t('prep_preset_rec0') }}</option>
                   <optgroup v-for="g in edPresetGroups" :key="'msg' + g.label" :label="g.label">
                     <option v-for="p in g.items" :key="'msp' + p.key" :value="p.key">{{ p.name }}</option>
                   </optgroup>
@@ -2375,6 +2379,7 @@ Core UI Architecture:
                   <input v-if="prepAllJobs(row).length > 1" type="checkbox" :checked="prepJobChecked(row, j)" @click="prepJobSelClick(row, j, $event)" :aria-label="t('aria_prep_select_job', prepJobLabel(row, j))" class="accent-sky-500 cursor-pointer" data-prep-card-job-check>
                   <select :name="'pps' + j.draft" :aria-label="t('prep_preset_choose')" :value="j.preset_key || ''" @change="prepJobPreset(j, $event)" @click.stop :disabled="Boolean(prepBulkBusy)" :class="j.preset_key ? 'text-slate-100' : 'text-amber-300'" class="hb-field font-bold max-w-[12rem] flex-1 min-w-0" data-prep-preset-sel>
                           <option v-if="!j.preset_key" value="">{{ t('prep_preset_pick') }}</option>
+                          <option v-if="j.rec" value="__rec">{{ prepRecText(j.rec) }}</option>
                           <optgroup v-for="g in prepPresetMenu(j)" :key="'pm' + j.draft + g.label" :label="g.label">
                             <option v-for="p in g.items" :key="'pmo' + j.draft + p.key" :value="p.key">{{ p.name }}</option>
                           </optgroup>
@@ -5484,6 +5489,7 @@ Core UI Architecture:
         <template v-if="!isMobileSettings || selDockMore">
         <select name="prep_bulk_preset" :aria-label="t('prep_bulk_preset')" :value="prepSelShown.preset === '*' ? '' : prepSelShown.preset" @change="prepBulkPreset($event)" :disabled="Boolean(prepBulkBusy) || !prepSelJobIds.length" class="hb-field font-bold max-w-[11rem]" data-prep-bulk-preset>
           <option value="">{{ prepSelShown.preset === '*' ? t('prep_preset_mixed') : t('prep_bulk_preset') + '…' }}</option>
+          <option v-if="prepSelJobRows.some(j => j.rec)" value="__rec">{{ t('prep_preset_rec0') }}</option>
           <optgroup v-for="g in edPresetGroups" :key="'bg' + g.label" :label="g.label">
             <option v-for="p in g.items" :key="'bp' + p.key" :value="p.key">{{ p.name }}</option>
           </optgroup>
@@ -6985,6 +6991,7 @@ Core UI Architecture:
   <!-- ZVUKOVÉ FILTRY STOPY (2.17.0-dev.2): HandBrake 1.12, jen převáděná stopa; pořadí jako v HandBrake (tak se i použijí) -->
   <hb-ed-full v-if="ed.open && ed.fr.full" v-cloak></hb-ed-full>
   <hb-sample v-if="sample.open" v-cloak></hb-sample>
+  <hb-size v-if="sizeW.open" v-cloak></hb-size>
   <div v-if="ed.open && edAfTrack()" v-cloak role="dialog" aria-modal="true" @click.self="ed.af = -1" class="hb-modal-ov z-[60]" data-ed-af>
     <div class="hb-card hb-modal hb-modal-m space-y-3 text-xs">
       <div class="hb-modal-head flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
@@ -7120,6 +7127,7 @@ Core UI Architecture:
               <label class="text-slate-400 font-bold w-16 shrink-0">{{ t('ed_lbl_preset') }}</label>
               <select name="ed_preset" :aria-label="t('ed_lbl_preset')" v-model="edPresetSel" :disabled="ed.busy" class="hb-field font-bold flex-1 min-w-0">
                 <option v-if="!ed.presetKey" value="">{{ t('ed_preset_choose') }}</option>
+                <option v-if="ed.mode === 'draft' && ed.m.rec" value="__rec">{{ prepRecText(ed.m.rec) }}</option>
                 <optgroup v-for="g in edPresetGroups" :key="'pg' + g.label" :label="g.label">
                   <option v-for="p in g.items" :key="p.key" :value="p.key">{{ edPresetLabel(p) }}</option>
                 </optgroup>
@@ -7176,6 +7184,13 @@ Core UI Architecture:
                     <span class="text-slate-400">{{ t('ed_tab_video') }}</span>
                     <span class="text-slate-200 min-w-0">{{ edVideoRateText() }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></span>
                     <button v-if="!isMobileSettings" type="button" @click="ed.tab = 'video'" class="hb-btn hb-btn-xs hb-btn-ghost">{{ t('ed_edit_link') }} ›</button>
+                  </div>
+                  <!-- velikost hotového souboru (2.20.0-dev.16): odhad, nebo změřená na ukázkách filmu -->
+                  <div class="hb-sum-row" data-ed-sum-size>
+                    <span class="ico-box text-slate-500" v-html="ico('chart', 'w-4 h-4')"></span>
+                    <span class="text-slate-400">{{ t('sz_col_size') }}</span>
+                    <span class="text-slate-200 min-w-0"><hb-est v-if="ed.m && prepEst(ed.m.est)" :e="ed.m.est" inline></hb-est><template v-else>—</template><span v-if="ed.m && ed.m.est && ed.m.est.src" class="text-slate-400"> · {{ t('ed_est_src', formatBytes(ed.m.est.src)) }}</span></span>
+                    <button type="button" @click="sizeOpen()" class="hb-btn hb-btn-xs hb-btn-ghost" data-ed-size>{{ t(ed.m && ed.m.est && ed.m.est.m && !ed.m.est.nr ? 'sz_open' : 'sz_measure') }} ›</button>
                   </div>
                   <div class="hb-sum-row">
                     <span class="ico-box text-slate-500" v-html="ico('sliders', 'w-4 h-4')"></span>
@@ -7302,6 +7317,13 @@ Core UI Architecture:
                     <span class="text-slate-400">{{ t('ed_tab_video') }}</span>
                     <span class="text-slate-200 min-w-0">{{ edVideoRateText() }}<template v-if="ed.task.VideoPreset && ed.task.VideoPreset.ShortName"> · {{ ed.task.VideoPreset.ShortName }}</template></span>
                     <button v-if="!isMobileSettings" type="button" @click="ed.tab = 'video'" class="hb-btn hb-btn-xs hb-btn-ghost">{{ t('ed_edit_link') }} ›</button>
+                  </div>
+                  <!-- velikost hotového souboru (2.20.0-dev.16): odhad, nebo změřená na ukázkách filmu -->
+                  <div class="hb-sum-row" data-ed-sum-size>
+                    <span class="ico-box text-slate-500" v-html="ico('chart', 'w-4 h-4')"></span>
+                    <span class="text-slate-400">{{ t('sz_col_size') }}</span>
+                    <span class="text-slate-200 min-w-0"><hb-est v-if="ed.m && prepEst(ed.m.est)" :e="ed.m.est" inline></hb-est><template v-else>—</template><span v-if="ed.m && ed.m.est && ed.m.est.src" class="text-slate-400"> · {{ t('ed_est_src', formatBytes(ed.m.est.src)) }}</span></span>
+                    <button type="button" @click="sizeOpen()" class="hb-btn hb-btn-xs hb-btn-ghost" data-ed-size>{{ t(ed.m && ed.m.est && ed.m.est.m && !ed.m.est.nr ? 'sz_open' : 'sz_measure') }} ›</button>
                   </div>
                   <div class="hb-sum-row">
                     <span class="ico-box text-slate-500" v-html="ico('sliders', 'w-4 h-4')"></span>
@@ -7748,13 +7770,10 @@ Core UI Architecture:
                 </div>
               </div>
               <div class="hb-well p-3 space-y-2 min-w-0" data-ed-video-right>
-                <!-- Porovnání RF na ukázkách (2.20.0-dev.13) je v řádku nadpisu, ať se záložka vejde na 1366 × 768 bez posouvání; řádky pod posuvníkem přibudou až s výsledkem -->
+                <!-- Velikost souboru podle ukázek (2.20.0-dev.16) je v řádku nadpisu, ať se záložka vejde na 1366 × 768 bez posouvání -->
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <div class="font-bold text-slate-200 mr-auto">{{ t('ed_vid_quality') }}</div>
-                  <template v-if="edIsCq && edHasQuality">
-                    <span v-if="ed.fr.rfc.err" class="text-[11px] text-amber-300 min-w-0" role="status" data-ed-rfc-err>{{ ed.fr.rfc.err }}</span>
-                    <button type="button" @click="edRfcRun()" class="hb-btn hb-btn-sec hb-btn-xs" data-ed-rfc-run><span class="ico-box" :class="ed.fr.rfc.run ? 'animate-spin' : ''" v-html="ico(ed.fr.rfc.run ? 'refresh' : 'scale', 'w-3.5 h-3.5')"></span><span>{{ ed.fr.rfc.run ? t('ed_rfc_stop', ed.fr.rfc.done, ed.fr.rfc.n) : t('ed_rfc_btn', edQuality.name) }}</span></button><hb-qp k="ed_rfc_help" :a="[edQuality.name]" :h="t('ed_rfc_btn', edQuality.name)"></hb-qp>
-                  </template>
+                  <button type="button" @click="sizeOpen()" class="hb-btn hb-btn-sec hb-btn-xs" data-ed-size><span class="ico-box" v-html="ico('scale', 'w-3.5 h-3.5')"></span><span>{{ t('sz_btn') }}</span></button>
                 </div>
                 <div class="flex flex-wrap items-center gap-3">
                   <label class="flex items-center gap-1.5 cursor-pointer"><input type="radio" name="ed_rate" :value="2" v-model.number="ed.task.VideoEncodeRateType" @change="edChanged('')" class="accent-sky-500"> {{ t('ed_vid_cq') }}</label>
@@ -7769,13 +7788,9 @@ Core UI Architecture:
                     <input type="number" name="ed_rf" :aria-label="edQuality.name" :min="edQuality.min" :max="edQuality.max" :step="edQuality.step || 1" v-model.number="ed.task.Quality" @change="edChanged('')" class="hb-field font-mono w-20">
                   </div>
                   <div class="flex justify-between text-[10px] text-slate-500 pl-12 pr-[5.5rem]" data-ed-rf-scale><span>{{ t('ed_rf_low') }}</span><span>{{ t('ed_rf_high') }}</span></div>
-                  <div v-if="edGrain() || (ed.m && prepEst(ed.m.est) && !edRfcRows.length)" class="flex flex-wrap gap-x-4 text-[11px] text-slate-400 pt-1">
+                  <div v-if="edGrain() || (ed.m && prepEst(ed.m.est))" class="flex flex-wrap gap-x-4 text-[11px] text-slate-400 pt-1">
                     <div v-if="edGrain()" data-ed-grain>{{ edGrain() }}</div>
-                    <div v-if="ed.m && prepEst(ed.m.est) && !edRfcRows.length" data-ed-est>{{ t('ed_est') }} <hb-est :e="ed.m.est" inline></hb-est><span v-if="ed.m.est.src"> · {{ t('ed_est_src', formatBytes(ed.m.est.src)) }}</span></div>
-                  </div>
-                  <div v-if="edRfcRows.length" role="radiogroup" :aria-label="t('ed_rfc_btn', edQuality.name)" class="space-y-0.5 pt-2" data-ed-rfc-rows>
-                    <button v-for="r in edRfcRows" :key="r.q" type="button" role="radio" :aria-checked="r.cur" @click="edRfcPick(r.q)" :class="r.cur ? 'bg-slate-800' : ''" class="hb-menu-item !grid grid-cols-[4rem_minmax(0,1fr)_5rem_3.5rem] !px-2 !py-1" :data-ed-rfc-row="r.q"><span class="font-mono font-bold">{{ edQuality.name }} {{ String(r.q).replace('.', uiLang === 'cs' ? ',' : '.') }}</span><span class="h-1.5 rounded bg-slate-700 overflow-hidden"><i class="block h-full rounded" :class="r.cur ? 'bg-sky-400' : 'bg-slate-400'" :style="{ width: r.w + '%' }"></i></span><span class="font-mono text-right">{{ prepFmtSize(r.size) }}</span><span class="font-mono text-right text-slate-400">{{ r.cur ? '' : (r.pct > 0 ? '+' : '−') + Math.abs(r.pct) + ' %' }}</span></button>
-                    <div class="text-[11px] text-slate-400 pt-0.5">{{ t('ed_rfc_note', edRfcRows[0].n) }}<template v-if="ed.m && ed.m.est && ed.m.est.src"> · {{ t('ed_est_src', formatBytes(ed.m.est.src)) }}</template> <button type="button" @click="edRfcShow()" class="hb-link" data-ed-rfc-show>{{ t('ed_rfc_show') }}</button></div>
+                    <div v-if="ed.m && prepEst(ed.m.est)" data-ed-est>{{ t('ed_est') }} <hb-est :e="ed.m.est" inline></hb-est><span v-if="ed.m.est.src"> · {{ t('ed_est_src', formatBytes(ed.m.est.src)) }}</span></div>
                   </div>
                 </div>
                 <div v-else class="flex items-center gap-2">
@@ -8841,6 +8856,7 @@ Core UI Architecture:
             <template v-if="prepDetail.src.status === 'ready' && (prepDetail.src.jobs || []).length">
               <select name="prep_detail_preset" :aria-label="t('prep_detail_preset_all')" :value="prepDetailVals(prepDetail.src).preset === '*' ? '' : prepDetailVals(prepDetail.src).preset" @change="prepBulkPreset($event, prepDetailScope(prepDetail.src))" :disabled="Boolean(prepBulkBusy)" class="hb-field font-bold max-w-[11rem]" data-prep-detail-preset>
                 <option value="">{{ prepDetailVals(prepDetail.src).preset === '*' ? t('prep_preset_mixed') : t('prep_bulk_preset') + '…' }}</option>
+                <option v-if="(prepDetail.src.jobs || []).some(j => j.rec)" value="__rec">{{ t('prep_preset_rec0') }}</option>
                 <optgroup v-for="g in edPresetGroups" :key="'dg' + g.label" :label="g.label">
                   <option v-for="p in g.items" :key="'dp' + p.key" :value="p.key">{{ p.name }}</option>
                 </optgroup>
