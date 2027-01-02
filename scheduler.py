@@ -8,6 +8,8 @@ Pruh     procesor nebo jedna grafika workeru: {"cap": sloty, "beta": souběh, "r
          old = {id} úloh, které by tam směly bez chytré fronty (nepovinné; jinak ty, které se vejdou do slotů)
          est_old = est bez stropu pro 4K (nepovinné, jen když strop něco vyřadil – po staru strop neplatí)
          run = [(před, převod, po, sloty, příznak)]; příznak -1 = vedle této úlohy se nic nového nespustí.
+         flow = úlohy na sebe navazují (nepovinné, 2.20.0-dev.21): „před“ další úlohy proběhne už během předchozího převodu a „po“ nedrží sloty.
+                Mění jen časy. Pořadí vychází stejně jako bez něj – když s ním plán počítal, dopadly některé malé fronty hůř
 Úloha    {"id", "order" pořadí ve frontě, "arr" kdy vznikla, "wt" sloty, "prio" 1 jako další / 0 / -1 až nakonec, "set" série,
           "due" do kdy má být hotová (nepovinné, 2.20.0-dev.4)}
 Cíl      konec celé fronty (2.19.0-dev.6: hlavní), při podobném konci průměrný film: průměr(váha × konec úlohy) + váha konce × konec
@@ -90,6 +92,7 @@ class Planner:
         které běží naráz, se navzájem zpomalí, kopírování a ukládání procesor nezatěžuje. Do begin zapíše začátky."""
         t, cap, speed, before, enc, after = self.t0, L["cap"], L["speed"], L["before"], L["enc"], L["after"]
         wt, wg, pr, due, solo = self.wt, self.wg, self.pr, self.due, self.solo
+        flow, since = L.get("flow"), self.t0                   # since = odkdy se mohla připravovat další úloha
         act = [list(x) for x in L["run"]]
         used = sum(x[3] for x in act)
         alone = any(x[4] == -1 for x in act)
@@ -100,7 +103,11 @@ class Planner:
                 w = wt[j] if wt[j] < cap else cap              # 4K smí běžet samo i na stroji s méně než 4 sloty
                 if act and (used + w > cap or alone):
                     break
-                act.append([before[j], enc[j], after[j], w, j])
+                b = before[j]
+                if flow:
+                    b = max(0.0, b - (t - since))
+                    since = t
+                act.append([b, enc[j], after[j], w, j])
                 used += w
                 if begin is not None:
                     begin[j] = t
@@ -118,12 +125,15 @@ class Planner:
                 if x < step:
                     step = x
             t += step
-            k = 0
+            k, freed = 0, False
             for a in act:
                 if a[0] > EPS:
                     a[0] -= step
                 elif a[1] > EPS:
                     a[1] -= step * r
+                    if flow and a[1] <= EPS and a[3]:          # převedeno: ukládání už místo nedrží
+                        used -= a[3]
+                        a[3], freed = 0, True
                 else:
                     a[2] -= step
                 if a[0] <= 1e-9 and a[1] <= 1e-9 and a[2] <= 1e-9:
@@ -138,10 +148,10 @@ class Planner:
                 else:
                     act[k] = a
                     k += 1
-            if k != len(act):
+            if k != len(act) or freed:
                 del act[k:]
                 if alone:
-                    alone = any(x[4] == -1 or (x[4] is not None and x[4] >= 0 and (pr[x[4]] > 0 or x[4] in solo)) for x in act)
+                    alone = any((x[3] or not flow) and (x[4] == -1 or (x[4] is not None and x[4] >= 0 and (pr[x[4]] > 0 or x[4] in solo))) for x in act)
         return total, t, ends
 
     def _free(self, L):
@@ -542,6 +552,7 @@ class Planner:
         self.begin, self.end, self.last = {}, {}, t0
         for l, q in seq.items():
             b = {}
+            self.L[l]["flow"] = bool(lanes[l].get("flow"))          # navazování jen zkrátí časy; na pořadí nemá vliv, ať nemůže nic zhoršit
             _, last, ends = self._run(self.L[l], q, True, b)
             self.last = max(self.last, last)
             for i, e in ends.items():
@@ -595,10 +606,10 @@ class Planner:
 
 
 def old_lanes(lanes: dict, jobs: list) -> dict:
-    """Pruhy, jak fungují bez chytré fronty: platí Rozlišení workerů („old“), 4K na stroj s méně sloty nesmí a přednosti ze Zařazení
-    ve frontě nic neznamenají."""
+    """Pruhy, jak fungují bez chytré fronty: platí Rozlišení workerů („old“), 4K na stroj s méně sloty nesmí, přednosti ze Zařazení
+    ve frontě nic neznamenají a úlohy na sebe nenavazují."""
     wt = {j["id"]: j["wt"] for j in jobs}
-    return {l: dict(L, est={v: e for v, e in (L.get("est_old") or L["est"]).items() if wt.get(v, 99) <= L["cap"] and (L.get("old") is None or v in L["old"])},
+    return {l: dict(L, flow=False, est={v: e for v, e in (L.get("est_old") or L["est"]).items() if wt.get(v, 99) <= L["cap"] and (L.get("old") is None or v in L["old"])},
                     run=[(*x[:4], None) for x in L["run"]]) for l, L in lanes.items()}
 
 
@@ -626,6 +637,7 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played
     L, out, by = {}, {}, {j["id"]: j for j in jobs}
     for name, x in lanes.items():
         L[name] = dict(cap=x["cap"], speed=_speeds(x["beta"]), beta=x["beta"], est=x["est"], true=x.get("true") or x["est"], on=x.get("on"), old=x.get("old"), est_old=x.get("est_old"),
+                       flow=bool(x.get("flow")), since=t0,
                        act=[[a, c, b, w, None, f] for a, c, b, w, f in x["run"]], todo={})
     names, t = sorted(L, key=str), t0
     is_on = lambda x, t: x["on"] is None or any(a <= t < b for a, b in x["on"])  # noqa: E731
@@ -654,6 +666,8 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played
     def start(name, v):
         x, w = L[name], by[v]["wt"]
         a, c, b = x["true"][v]
+        if x["flow"]:
+            a, x["since"] = max(0.0, a - (t - x["since"])), t
         x["act"].append([a, c, b, min(w, x["cap"]), v, -1 if planner and (by[v].get("prio", 0) > 0 or v in planner.alone) else None])
         waiting.discard(v)
         out[v] = [name, t, None]
@@ -666,7 +680,7 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played
             snap, act = {}, {n: L[n]["act"] for n in on}
             for n in on:
                 x = L[n]
-                snap[n] = dict(cap=x["cap"], beta=x["beta"], old=x["old"], est={v: x["est"][v] for v in waiting if v in x["est"]},
+                snap[n] = dict(cap=x["cap"], beta=x["beta"], old=x["old"], flow=x["flow"], est={v: x["est"][v] for v in waiting if v in x["est"]},
                                run=[(a[0], a[1], max(a[2], 1e-6), a[3], a[5]) for a in act[n]], **({"est_old": {v: x["est_old"][v] for v in waiting if v in x["est_old"]}} if x["est_old"] else {}))
             todo = [by[v] for v in sorted(waiting, key=lambda v: (by[v]["order"], v))]
             seq = planner.plan(t, snap, todo, old_way(t, snap, todo, first4k))[0]
@@ -726,6 +740,8 @@ def replay(t0, lanes, jobs, planner=None, first4k=(), horizon=20000.0) -> Played
                     a[0] -= step
                 elif a[1] > EPS:
                     a[1] -= step * r
+                    if x["flow"] and a[1] <= EPS:
+                        a[3], a[5] = 0, None
                 else:
                     a[2] -= step
                 if max(a[:3]) <= 1e-9 and a[4] is not None:

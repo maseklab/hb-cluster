@@ -31,7 +31,6 @@ VER = 2                                # stejná jako worker_core.ROLES_VER; 2 =
 SECS = 40.0
 FIRST, REST = (0.443, 0.214, 0.786), (0.1, 0.329, 0.557, 0.671, 0.9)      # místa filmu (podíl délky)
 MIN_DUR = 300.0
-PARALLEL = 2
 MAX_TRACKS = 16
 EVERY_S = 20.0
 FOUND = ("commentary", "ad")
@@ -41,7 +40,7 @@ _ev = threading.Event()
 _stop = threading.Event()
 _state = {}                            # (zdroj, titul) → {"ck": otisk zdroje, "st": none / wait / worker / local / done / err, "w": worker, "f": podíl,
 #                                        u chyby "at" kdy, "try" kolikátý pokus a "err"}
-_slots = threading.Semaphore(PARALLEL)
+_slots = svc.Gate(lambda: svc.limit("roles"))
 _started = [False]
 _seen_ver = [None]
 

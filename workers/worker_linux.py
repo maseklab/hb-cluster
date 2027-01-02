@@ -1960,6 +1960,7 @@ def heartbeat_loop():
                         "premux_status": jd.get("premux_status", ""),
                         "step_message": jd.get("step_message"),
                         "hb_task": jd.get("hb_task") or {},
+                        "turn": jd.get("turn") or 0,           # připravená úloha čeká na konec téhle (2.20.0-dev.21)
                         "devs": jd.get("devs") or [],          # odchylky od Nastavení (2.16.0-dev.14)
                         "worker_name": WORKER_NAME,
                         "version": CURRENT_VERSION,
@@ -2306,6 +2307,7 @@ def process_job_thread(
             "process": None,
             "cancelled": bool(prev_jd.get("cancelled", False)),
             "user_paused": bool(prev_jd.get("user_paused", False)),
+            "start_after": prev_jd.get("start_after"),
         }
     if is_job_cancelled(job_id):
         with jobs_lock:
@@ -2330,6 +2332,12 @@ def process_job_thread(
         if remote_check and check_job_status(job_id) in ["CANCELLED", "REVOKED"]:
             return True
         return False
+
+    def _note_phase(name: str):
+        try:
+            api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/{name}", timeout=5)
+        except Exception:
+            pass
 
     try:
         it = payload[0] if (isinstance(payload, list) and len(payload) > 0) else payload
@@ -2756,10 +2764,10 @@ def process_job_thread(
                     active_jobs[job_id]["transferred_bytes"] = 0
                     active_jobs[job_id]["step_message"] = ""
 
-            try:
-                api_request("POST", f"{MANAGER_URL}/api/jobs/{job_id}/encoding", timeout=5)
-            except Exception:
-                pass
+            with jobs_lock:
+                ahead = wc.job_turn(active_jobs, job_id) > 0    # připravuje se dopředu: převod začne, až skončí ten předchozí (2.20.0-dev.21)
+            if not ahead:
+                _note_phase("encoding")
 
             # Blu-ray: titul na tomto HandBrake musí mít playlist z úlohy (2.16.0-dev.3); Pre-Mux převádí z MKV
             if not pm_done and bd_pl_checked and bd_title_fix:
@@ -2839,6 +2847,13 @@ def process_job_thread(
                 log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
             log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
 
+            if ahead:
+                _note_phase("staging")
+                t0 += wc.wait_turn(active_jobs, jobs_lock, job_id, lambda: _check_cancel(False), lambda i: log(wc.T('w_id_turn_wait', job_id, i)))
+                if _check_cancel(False):
+                    raise InterruptedError("Cancelled")
+                log(wc.T('w_id_turn_go', job_id))
+                _note_phase("encoding")
             _hd_try, hole_hit = 0, False
             while True:
                 # env: složky s knihovnami ovladače NVIDIA mimo standardní místa (WSL 2 aj.) – jinak je HandBrakeCLI nenačte (2.15.0-dev.11)
@@ -3048,6 +3063,8 @@ def process_job_thread(
                     continue
                 raise wc.HandBrakeFailure("Output video file was not created!")
             encode_completed_ok = True
+            if not (pm_done and _pm_try == 0):
+                wc.mark_encoded(active_jobs, jobs_lock, job_id)
 
             lpcm_tr = src_audio.after(hbo, w_dest, lpcm_tr)
 
@@ -3111,6 +3128,8 @@ def process_job_thread(
                 except Exception:
                     s_stat = "ANALYZE_ERR"
 
+            if _check_cancel(False):                   # zrušená při čištění titulků: zbytek úprav už nemá smysl (2.20.0-dev.17)
+                raise InterruptedError("Cancelled")
             if lpcm_tr and not err_ins:                # mkvmerge je složí s filmem
                 _gap_step(wc.T('w_ins_step_join'))
                 t_mkv = wc.choose_safe_postproc_temp_mkv(w_dest, orig_d if not use_relay_mode else "")
@@ -3174,6 +3193,7 @@ def process_job_thread(
                 log(wc.T('w_id_picture_ok', job_id, wc.picture_label(pic["out"])))
             break
 
+        wc.mark_encoded(active_jobs, jobs_lock, job_id)
         if encode_completed_ok and is_running:
             shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
             wc.SHARED_SOURCES.release(shared_src_e, job_id)
@@ -3186,6 +3206,8 @@ def process_job_thread(
                                        log_fn=lambda m: log(f"ID {job_id}: {m}"))
                 job_devs.extend(gp["devs"])
                 gap_added = gp["added"]
+                if _check_cancel(False):               # zrušená při doplňování zvuku (2.20.0-dev.17)
+                    raise InterruptedError("Cancelled")
 
             m_stats_ok = False
             if write_mkv_stats:
@@ -3894,7 +3916,7 @@ def worker_loop():
                             "elapsed_sec": 0, "eta_sec": 0, "transferred_bytes": 0, "src_size_bytes": 0,
                             "is_net_fallback": False, "net_fallback_reason": "", "v_bitrate_in_kbps": 0, "a_bitrate_in_kbps": 0,
                             "premux_applied": False, "premux_status": "", "step_message": None,
-                            "process": None, "cancelled": False, "user_paused": False
+                            "process": None, "cancelled": False, "user_paused": False, "start_after": d.get("start_after")
                         }
 
                     t = threading.Thread(

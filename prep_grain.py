@@ -10,8 +10,8 @@ Kdy      po načtení zdroje, u filmů, verzí filmu a dílů seriálů, kterým
          U seriálu stačí SERIES_N dílů ze série, celá série pak dostane jedno rozhodnutí.
 Výsledek leží v mezipaměti skenu (data["grain"][titul]) a v poznámkách úlohy (notes["grain"], "ck" = otisk zdroje) – podle nich se pozná, co je
          hotové; změněný soubor se změří znovu.
-Do fronty  u úlohy, které měření teprve vybere preset, počká odeslání na výsledek (notes["send"]) a úloha pak odejde sama, nejpozději po
-         SEND_WAIT_S. Otevření úlohy v editoru odeslání zruší.
+Do fronty  u úlohy, které měření teprve vybere preset, počká odeslání na výsledek (notes["send"]) a úloha pak odejde sama. Čeká, dokud měření
+         postupuje; když se SEND_WAIT_S nic nezmění, odejde s presetem podle roku a řekne to log. Otevření úlohy v editoru odeslání zruší.
 Použití  prep_rules.kind_by_grain (stupně, druh a změna RF si uživatel upraví) → job_editor.default_preset_for. Dokud film změřený není, platí rok.
          Úlohu, na kterou uživatel sáhl, měření nikdy nezmění – jen u ní řekne, co by podle obrazu vyšlo.
 
@@ -34,9 +34,8 @@ from database import SessionLocal
 VER = 1                                # stejná jako worker_core.GRAIN_VER
 PLACES, EPISODE_PLACES = 12, 8
 SERIES_N = 4                           # kolik dílů série se změří
-PARALLEL = 3                           # měření najednou (Manager sám nejvýš jedno, viz prep_frames.run_local)
 EVERY_S = 20.0
-SEND_WAIT_S = 900                      # nejdéle tak dlouho čeká odeslání do fronty na změření
+SEND_WAIT_S = 900                      # tak dlouho počká odeslání do fronty, když měření nepostupuje (vypnuté workery, NAS neodpovídá)
 VARIANTS = ("main", "cut", "episode")
 ERR_TEXTS = ("read", "no_source", "no_picture", "no_duration", "ffmpeg_missing", "svc_failed")     # ostatní chyby: grain_err_failed
 TEMP_ERR = ("read", "no_source", "timeout", "svc_failed", "local_failed", "failed")                  # může za to výpadek (NAS, worker), ne film
@@ -51,6 +50,7 @@ _dead = set()                          # série, u kterých se nic změřit nepo
 _mains = {}                            # (zdroj, klíč titulu) s verzí 1080p → má film svou úlohu, na kterou uživatel nesáhl?
 _started = [False]
 _seen_ver = [None]                     # verze seznamu Přípravy, pro kterou už nebylo co dělat
+_moved = [0.0]                         # kdy naposled nějaké měření postoupilo
 _again_at = [0.0]                      # kdy zkusit znovu měření, které se nepovedlo kvůli výpadku (0 = žádné takové)
 
 
@@ -61,6 +61,11 @@ def enabled() -> bool:
 
 def rules() -> dict:
     return pr.grain_rules(getattr(mc.AppState, "prep_grain_rules", {}))
+
+
+def by_year(year) -> tuple:
+    """Druh obrazu podle roku filmu – pro stupně zrna, kde má rozhodnout on (prep_rules.kind_by_grain)."""
+    return pr.kind_by_year(year, getattr(mc.AppState, "prep_year_rules", {}))
 
 
 def strength(g):
@@ -201,7 +206,7 @@ def plan_pass() -> int:
             lst = waiting.setdefault(k if k is not None else (sid, t), [])
             if (sid, t, k is not None) not in lst:
                 lst.append((sid, t, k is not None))
-    todo = []
+    todo, most = [], svc.limit("grain")
     with _lock:
         busy = set(_run)
         _series.clear()
@@ -215,7 +220,7 @@ def plan_pass() -> int:
         for k, lst in waiting.items():
             free = [x for x in lst if x[:2] not in busy]
             todo += _spread(free, SERIES_N - len(vals.get(k, ())) - (len(lst) - len(free))) if lst[0][2] else free
-        for x in todo[:max(0, 4 * PARALLEL - len(_run))]:
+        for x in todo[:max(0, 4 * most - len(_run))]:
             _run[x[:2]] = {"st": "wait", "w": "", "f": 0.0, "try": tries.get(x[:2], 0) + 1}
             threading.Thread(target=_measure, args=x, name="prep-grain", daemon=True).start()
             busy.add(x[:2])
@@ -225,7 +230,7 @@ def plan_pass() -> int:
     return len(busy)
 
 
-_slots = threading.Semaphore(PARALLEL)
+_slots = svc.Gate(lambda: svc.limit("grain"))         # filmů najednou: svc.KIND_EACH na workeru, Manager sám nejvýš jeden (prep_frames.run_local)
 
 
 def _spec(sid: int, title: int) -> dict:
@@ -248,6 +253,12 @@ def _spec(sid: int, title: int) -> dict:
     if spec.get("error"):
         spec = prep_frames.spec_for_title(sid, f"t{int(title)}")
     return spec
+
+
+def _year(spec: dict):
+    """Rok filmu z názvu zdroje (stejně jako výchozí preset)."""
+    import job_editor as je
+    return next((y for y in (je.year_from_name(x) for x in (spec.get("name"), spec.get("rel"))) if y), None)
 
 
 def _positions(dur: float, n: int, second: bool = False) -> list:
@@ -285,6 +296,7 @@ def _measure(sid: int, title: int, episode: bool):
                             _run[k].update(st="worker" if st == "worker" else ("local" if st == "local" else "wait"), w=w or "")
 
                 def _frac(x, second=second):
+                    _moved[0] = time.time()
                     with _lock:
                         if k in _run:
                             _run[k]["f"] = max(_run[k]["f"], 0.5 + 0.5 * x if second else x)
@@ -296,7 +308,7 @@ def _measure(sid: int, title: int, episode: bool):
                 by = str(res.get("by") or by)
                 pts += [p for p in res.get("p") or [] if isinstance(p, dict)]
                 out = summary(pts)
-                if not out or second or episode or not pr.grain_near_edge(strength(out), rules()):
+                if not out or second or episode or not pr.grain_near_edge(strength(out), rules(), by_year(_year(spec))):
                     break
                 with _lock:
                     if k in _run:
@@ -320,6 +332,7 @@ def _measure(sid: int, title: int, episode: bool):
             mc.logger.error(f"prep grain {sid}/{title}: {e}", exc_info=True)
         with _lock:
             _run.pop(k, None)
+        _moved[0] = time.time()
         _seen_ver[0] = None
         if ok:                                     # výsledek se neuložil → zkusit až v dalším kole, ne hned
             _ev.set()
@@ -404,13 +417,18 @@ def send_waiting():
     for d in items:
         n = je._notes(d)
         w, row = n.get("send"), rows.get(d.source_id)
-        if not isinstance(w, dict) or row is None or (holds(row, n, d.preset_key or "", int(d.title or 1)) and time.time() - float(w.get("t") or 0) < SEND_WAIT_S):
+        if not isinstance(w, dict) or row is None:
+            continue
+        held = holds(row, n, d.preset_key or "", int(d.title or 1))
+        if held and time.time() - max(float(w.get("t") or 0), _moved[0]) < SEND_WAIT_S:
             continue
         if not je.send_asked(d.id):                        # uživatel to mezitím zrušil
             continue
         r = je.draft_queue(d.id, force=bool(w.get("force")), log=False)
         if r.get("ok"):
             sent.append((r["job_id"], r.get("name") or row.name))
+            if held is True:
+                mc.append_manager_log(mc.T("grain_log_late", r.get("name") or row.name, SEND_WAIT_S // 60))
         else:                                             # mezitím se něco změnilo (stejný název ve frontě…) – rozhodne uživatel
             je.send_mark(d.id, None)
             mc.append_manager_log(mc.T("grain_log_send_failed", row.name))
@@ -438,7 +456,7 @@ def apply_all(rows=None, items=None) -> int:
                 if on or d.get("by") != "grain":              # nezměřeno: zůstává podle roku; měření vypnuté: zpátky podle roku
                     continue
             else:
-                want = pr.kind_by_grain(s, R)
+                want = pr.kind_by_grain(s, R, by_year(d.get("year")))
                 if [d.get(q) for q in ("by", "kind", "lvl", "rf", "s")] == ["grain", want["kind"], want["lvl"], want["rf"], round(s, 2)]:
                     continue
             r = je.draft_rebuild(i, preset_key="", auto=True)
@@ -467,6 +485,11 @@ def _sync_1080p(main_id: int, sid: int, key: str, items):
     if pk:
         for i in mine:
             je.draft_rebuild(i, preset_key=pk, why=dflt, auto=True)
+
+
+def year_matters():
+    """Hranice roku, když podle něj některý stupeň zrna vybírá; jinak None."""
+    return pr.year_rules(getattr(mc.AppState, "prep_year_rules", {}))["analog_until"] if "year" in rules()["kind"] else None
 
 
 def rules_changed():

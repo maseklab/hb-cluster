@@ -2,6 +2,7 @@
 // Spouští se při sestavení Docker obrazu (Dockerfile.manager, fáze web-builder) – lze i ručně: npm ci && npm run build
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const root = path.resolve(__dirname, '..');
@@ -25,6 +26,7 @@ const FONTS = [
   { family: 'Inter', pkg: '@fontsource-variable/inter', file: 'inter', lic: 'LICENSE-Inter.txt' },
   { family: 'JetBrains Mono', pkg: '@fontsource-variable/jetbrains-mono', file: 'jetbrains-mono', lic: 'LICENSE-JetBrainsMono.txt' }
 ];
+const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex').slice(0, 12);      // stejný otisk jako web_assets.py
 let fontCss = '/* Písmo webu HB Manageru – Inter a JetBrains Mono (SIL Open Font License 1.1, licence ve složce fonts/). */\n';
 for (const f of FONTS) {
   fs.copyFileSync(path.join(root, 'node_modules', f.pkg, 'LICENSE'), path.join(fontsDir, f.lic));
@@ -32,7 +34,7 @@ for (const f of FONTS) {
     const name = `${f.file}-${sub}-wght-normal.woff2`;
     fs.copyFileSync(path.join(root, 'node_modules', f.pkg, 'files', name), path.join(fontsDir, name));
     fontCss += `@font-face { font-family: '${f.family}'; font-style: normal; font-weight: 100 900; font-display: swap; ` +
-      `src: url('fonts/${name}') format('woff2'); unicode-range: ${range}; }\n`;
+      `src: url('fonts/${name}?v=${sha(path.join(fontsDir, name))}') format('woff2'); unicode-range: ${range}; }\n`;
   }
 }
 fs.writeFileSync(path.join(out, 'hb-fonts.css'), fontCss);
@@ -62,4 +64,4 @@ for (const f of ['vue.global.prod.js', 'Sortable.min.js', 'hb-tailwind.css', 'hb
   const st = fs.statSync(path.join(out, f));
   if (st.size < 1000) throw new Error('vendor file too small: ' + f);
 }
-console.log('vendor: hotovo');
+require('./build-app')(root, out).then(() => console.log('vendor: hotovo'), (e) => { console.error(e); process.exit(1); });

@@ -224,6 +224,8 @@ def meta_of(payload) -> str:
          "ao": "manual" if hbc.get("ac3_off_job") else bool(hbc.get("ac3_off_preset")),
          "di": bool((sti.get("HBC") or {}).get("InterlaceDetected") and not int(t.get("DeinterlaceFilter") or 0)
                     and hbc.get("origin") == "web")}
+    if isinstance(hbc.get("grain"), dict) and hbc["grain"].get("s") is not None:
+        m["gr"] = hbc["grain"]                  # změřené zrno pro Frontu a Dokončené (job_editor.grain_mark, 2.20.0-dev.17)
     if hbc.get("part"):
         m["part"] = str(hbc["part"])            # bonus nebo díl z disku (2.19.0-dev.7) – film po ní převedený není (prep._not_whole)
     if "dts" in m["m"] and not pr.dts_merged_cores({"AudioTracks": tracks}):
@@ -267,6 +269,12 @@ def static_devs_from_meta(meta) -> list:
     if d.get("di") and bool(getattr(mc.AppState, "prep_interlace_auto", True)):
         out.append({"k": "deint_off", "o": "manual"})
     return out
+
+
+def grain_of(meta) -> dict:
+    """Změřené zrno úlohy pro web; {} = neměřilo se."""
+    g = _store(meta).get("gr") if '"gr":' in (meta or "") else None
+    return g if isinstance(g, dict) else {}
 
 
 def static_devs(payload) -> list:

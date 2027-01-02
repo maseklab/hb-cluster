@@ -1543,9 +1543,32 @@ def film_keys(k: tuple) -> list:
     return [k] + ([k[:2] + (k[2] + d,) + k[3:] for d in (-1, 1)] if k[0] == "f" else []) if k else []
 
 
-def _not_whole(range_s, meta) -> bool:
-    """Úloha jen na kousek filmu, bonus nebo díl z disku: film po ní převedený není (2.19.0-dev.7)."""
-    return float(range_s or 0) > 0 or '"part":"' in (meta or "")
+def is_trial(range_s, full_s) -> bool:
+    """Úloha převáděla jen kousek filmu – nejspíš zkouška, zdroj po ní převedený není (2.20.0-dev.17). Film jen bez úvodních log nebo závěrečných
+    titulků (víc než 80 % délky) je celý film."""
+    r, d = float(range_s or 0), float(full_s or 0)
+    return r > 0 and (r < 0.8 * d if d > 0 else r < 1200)
+
+
+def _trials_of(rows) -> set:
+    """Čísla zkušebních převodů z hotových úloh [(číslo, zdroj, délka kousku, délka titulu)]. Kousky jednoho titulu, které dohromady dávají celý
+    film (díly seriálu jako rozsahy kapitol), zkouška nejsou; stejně dlouhý kousek se počítá jednou – je to tatáž ukázka s jiným nastavením."""
+    by = {}
+    for jid, src, rng, full in rows:
+        if is_trial(rng, full):
+            by.setdefault((str(src or ""), round(float(full or 0))), []).append((int(jid), round(float(rng))))
+    return {jid for (_, full), v in by.items() if not full or sum({r for _, r in v}) < 0.8 * full for jid, _ in v}
+
+
+def trial_ids(db) -> set:
+    """Hotové úlohy, které převedly jen kousek filmu na zkoušku – titul je po nich pořád k převedení (2.20.0-dev.17)."""
+    J = models.Job
+    return _trials_of(db.query(J.id, J.source_path, J.range_duration_sec, J.video_duration_sec).filter(J.status == "COMPLETED", J.range_duration_sec > 0).all())
+
+
+def _part_kind(range_s, full_s, meta) -> int:
+    """Co úloha z filmu převádí (prep_done.part): 0 = celý film, 1 = bonus nebo díl z disku (2.19.0-dev.7), 2 = jen kousek na zkoušku."""
+    return 2 if is_trial(range_s, full_s) else 1 if '"part":"' in (meta or "") else 0
 
 
 def _film_key_of_path(path: str) -> tuple:
@@ -1589,28 +1612,31 @@ def job_source_index(force: bool = False) -> JobIndex:
     db = SessionLocal()
     try:
         rows = db.query(models.Job.id, models.Job.source_path, models.Job.status, models.Job.completed_at, models.Job.dest_path,
-                        models.Job.src_size_bytes, models.Job.range_duration_sec, models.Job.res_out, models.Job.hbc_meta).filter(models.Job.status != "DELETED").all()
+                        models.Job.src_size_bytes, models.Job.range_duration_sec, models.Job.video_duration_sec, models.Job.res_out,
+                        models.Job.hbc_meta).filter(models.Job.status != "DELETED").all()
         done_rows = db.query(models.PrepDone.path_key, models.PrepDone.job_id, models.PrepDone.out_name,
                              models.PrepDone.done_at, models.PrepDone.part).all()
     finally:
         db.close()
     entries, files, films = {}, {}, {}
+    trials = _trials_of((r[0], r[1], r[6], r[7]) for r in rows if r[2] == "COMPLETED")
 
     def film(k, jid, at, name, res, queued):
         if k and jid >= films.get((k, queued), {"job": 0})["job"]:
             films[k, queued] = {"job": jid, "at": at.isoformat() + "Z" if at else None, "name": name, "res": "" if res in (None, "Unknown", "Neznámé") else res}
 
-    for jid, src, status, comp, dest, size, part, res, meta in rows:
+    for jid, src, status, comp, dest, size, rng, full, res, meta in rows:
+        part = _part_kind(rng, full, meta)
         if status in QUEUE_JOB_STATUSES:
             kind = "queued"
         elif status == "COMPLETED":
-            kind = "done"
+            kind = "trial" if int(jid) in trials else "done"
         elif status == "ERROR":
             kind = "failed"
         else:
             kind = "cancelled"
         entries[int(jid)] = (_path_parts(src), kind, comp, os.path.basename(str(dest or "").replace("\\", "/")))
-        if kind in ("done", "queued") and not _not_whole(part, meta):
+        if kind in ("done", "queued") and not part:
             p, _, _, name = entries[int(jid)]
             film(_film_key_of_path(src), int(jid), comp if kind == "done" else None, name, res, kind == "queued")
             if kind == "done" and p and int(size or 0) > 0 and "." in p[-1]:
@@ -1623,7 +1649,7 @@ def job_source_index(force: bool = False) -> JobIndex:
         jid = int(jid or 0)
         cur = entries.get(jid)
         if cur is None or cur[1] == "cancelled":           # úloha smazaná z historie (nebo zrušená) – převod platí
-            entries[jid] = ([x for x in str(key or "").split("/") if x], "done", at, name or "")
+            entries[jid] = ([x for x in str(key or "").split("/") if x], "trial" if part == 2 else "done", at, name or "")
             if not part:
                 film(_film_key_of_path(key), jid, at, name or "", "", False)
         elif cur[1] == "done" and not cur[3]:
@@ -1646,7 +1672,7 @@ def job_source_index(force: bool = False) -> JobIndex:
             rec = m.get(key)
             if rec is None:
                 rec = m[key] = {"queued": 0, "done": 0, "failed": 0, "ids": [], "q": [], "d": [], "f": []}
-            if kind == "cancelled":
+            if kind in ("cancelled", "trial"):             # po zkušebním převodu kousku je zdroj pořád k převedení (2.20.0-dev.17)
                 continue
             rec[kind] += 1
             if len(rec["ids"]) < 5:
@@ -1686,7 +1712,14 @@ def record_done(db, job) -> bool:
         key = norm_key(job.source_path)
         if not key:
             return False
-        db.add(models.PrepDone(path_key=key[:2000], job_id=jid, part=int(_not_whole(job.range_duration_sec, job.hbc_meta)),
+        part = _part_kind(job.range_duration_sec, job.video_duration_sec, job.hbc_meta)
+        if part == 2:
+            J, me = models.Job, (jid, job.source_path, job.range_duration_sec, job.video_duration_sec)
+            rows = db.query(J.id, J.source_path, J.range_duration_sec, J.video_duration_sec).filter(J.status == "COMPLETED", J.range_duration_sec > 0, J.source_path == job.source_path, J.id != jid).all()
+            if jid not in _trials_of([me] + list(rows)):                          # tímhle kouskem je film hotový celý
+                part = 1
+                db.query(models.PrepDone).filter(models.PrepDone.job_id.in_([r[0] for r in rows]), models.PrepDone.part == 2).update({"part": 1}, synchronize_session=False)
+        db.add(models.PrepDone(path_key=key[:2000], job_id=jid, part=part,
                                out_name=os.path.basename(str(job.dest_path or "").replace("\\", "/"))[:500],
                                done_at=job.completed_at or datetime.datetime.utcnow()))
         invalidate_job_index()
@@ -1781,16 +1814,23 @@ def backfill_done() -> int:
     n = 0
     try:
         have = {int(r[0]) for r in db.query(models.PrepDone.job_id).all()}
-        db.query(models.PrepDone).filter(models.PrepDone.part == 0, models.PrepDone.job_id.in_(
-            db.query(models.Job.id).filter(models.Job.status == "COMPLETED", models.Job.range_duration_sec > 0))).update({"part": 1}, synchronize_session=False)
-        for jid, src, dest, comp, rng, meta in db.query(models.Job.id, models.Job.source_path, models.Job.dest_path, models.Job.completed_at,
-                                                        models.Job.range_duration_sec, models.Job.hbc_meta).filter(models.Job.status == "COMPLETED").all():
+        trials = trial_ids(db)
+
+        def part_of(jid, rng, full, meta):
+            return 2 if int(jid) in trials else min(1, _part_kind(rng, full, meta))
+
+        for r, rng, full, meta in db.query(models.PrepDone, models.Job.range_duration_sec, models.Job.video_duration_sec, models.Job.hbc_meta).join(
+                models.Job, models.Job.id == models.PrepDone.job_id).filter(models.Job.status == "COMPLETED", models.Job.range_duration_sec > 0).all():
+            if r.part != part_of(r.job_id, rng, full, meta):
+                r.part = part_of(r.job_id, rng, full, meta)
+        for jid, src, dest, comp, rng, full, meta in db.query(models.Job.id, models.Job.source_path, models.Job.dest_path, models.Job.completed_at, models.Job.range_duration_sec,
+                                                              models.Job.video_duration_sec, models.Job.hbc_meta).filter(models.Job.status == "COMPLETED").all():
             if int(jid) in have:
                 continue
             key = norm_key(src)
             if not key:
                 continue
-            db.add(models.PrepDone(path_key=key[:2000], job_id=int(jid), part=int(_not_whole(rng, meta)),
+            db.add(models.PrepDone(path_key=key[:2000], job_id=int(jid), part=part_of(jid, rng, full, meta),
                                    out_name=os.path.basename(str(dest or "").replace("\\", "/"))[:500],
                                    done_at=comp or datetime.datetime.utcnow()))
             n += 1
@@ -3095,7 +3135,8 @@ def draft_view(d: dict, marks: dict, sctx: str = "", elsewhere: dict = None, hol
             # prokládání (2.16.0-dev.13): None = úloha z doby před dev.13 (neví se), "" = bez odstranění, jinak filtr
             "interlaced": sm.get("interlaced"), "deint": sm.get("deint"),
             # 2.20.0-dev.1: změřené zrno, jestli na něj preset teprve čeká a jestli má úloha po změření sama do fronty
-            "grain": notes.get("grain") or None, "hold": hold or False, "send": bool(hold and notes.get("send"))}
+            "grain": notes.get("grain") or None, "hold": hold or False, "send": bool(hold and notes.get("send")),
+            "trial": notes.get("trial") or 0}                              # nastavení převzaté z převedené části filmu (2.20.0-dev.17)
 
 
 def title_reasons(tsel: dict, drafts: list) -> list:
@@ -3235,16 +3276,16 @@ def _sent_by_source(db, sids=None) -> dict:
         q = q.filter(models.PrepItem.source_id.in_(list(sids)))
     rows = q.order_by(models.PrepItem.id).all()
     jids = list({int(r[5]) for r in rows})
-    jobs, done = {}, {}
+    jobs, done, trials = {}, {}, trial_ids(db)
     for i in range(0, len(jids), 500):
         part = jids[i:i + 500]
         for jid, st_, comp, dest, sp in db.query(models.Job.id, models.Job.status, models.Job.completed_at,
                                                  models.Job.dest_path, models.Job.source_path).filter(
                 models.Job.id.in_(part)).all():
             jobs[int(jid)] = (st_, comp, dest, sp)
-        for jid, at, name, key in db.query(models.PrepDone.job_id, models.PrepDone.done_at, models.PrepDone.out_name,
-                                           models.PrepDone.path_key).filter(models.PrepDone.job_id.in_(part)).all():
-            done[int(jid)] = (at, name, key)
+        for jid, at, name, key, pt in db.query(models.PrepDone.job_id, models.PrepDone.done_at, models.PrepDone.out_name,
+                                               models.PrepDone.path_key, models.PrepDone.part).filter(models.PrepDone.job_id.in_(part)).all():
+            done[int(jid)] = (at, name, key, pt == 2)
     # 2.16.0-dev.17: úloha patří zdroji jen se stejnou cestou zdroje – číslo zdroje po odebraném zdroji mohl dostat jiný
     # zdroj (do dev.16 se odeslané úlohy odebraného zdroje neodpojovaly a SQLite číslo použilo znovu)
     rels = {}
@@ -3269,7 +3310,7 @@ def _sent_by_source(db, sids=None) -> dict:
             continue
         st_ = j[0] if j else ""
         if st_ == "COMPLETED" or (st_ in ("", "DELETED") and jid in done):
-            k = "done"
+            k = "trial" if (jid in trials if st_ == "COMPLETED" else done[jid][3]) else "done"        # jen kousek filmu na zkoušku (2.20.0-dev.17)
         elif st_ in SENT_KIND:
             k = SENT_KIND[st_]
         else:
@@ -3283,15 +3324,19 @@ def _sent_by_source(db, sids=None) -> dict:
             "extra": nt.get("extra") or None, "episode": nt.get("episode") or None, "preset_key": pk or "",
             "preset": sm.get("preset_name", ""), "out": sm.get("out", ""), "res": sm.get("res", ""), "dir": sm.get("dir", ""),
             "tracks": sm.get("tracks") or {"audio": [], "subs": []}, "lang": sm.get("lang", ""),
-            "interlaced": sm.get("interlaced"), "deint": sm.get("deint"),
+            "interlaced": sm.get("interlaced"), "deint": sm.get("deint"), "grain": nt.get("grain") or None, "preset_why": nt.get("default") or {},
             "no_lang": [r.get("lang") or "" for r in nt.get("review") or [] if isinstance(r, dict) and r.get("code") == "no_lang"],
             "done_at": at.isoformat() + "Z" if isinstance(at, datetime.datetime) else None})
     def _order(x):
         ep = x.get("episode") or {}
         return (0 if x["variant"] == "main" else 1 if x["variant"] == "episode" else 2,
                 int(ep.get("e") or 0) if x["variant"] == "episode" else 0, x["draft"])
-    for lst in out.values():
-        lst.sort(key=_order)
+    for sid, lst in out.items():
+        whole = {}                                    # po odeslání celého filmu už zkouška téhož titulu v seznamu nepřekáží
+        for x in lst:
+            if x["k"] != "trial":
+                whole[_job_ident(x)] = max(x["job"], whole.get(_job_ident(x), 0))
+        out[sid] = sorted((x for x in lst if x["k"] != "trial" or x["job"] > whole.get(_job_ident(x), 0)), key=_order)
     return out
 
 

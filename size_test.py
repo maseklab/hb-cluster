@@ -11,6 +11,8 @@ Místa     mřížka po 1/22 filmu (místa k/11 jsou zároveň náhledy editoru)
 Zvuk      kopírovaná stopa: údaje mkvmerge ve zdroji (přesně), jinak změřené pakety ve stejných místech, jinak obvyklá hodnota pro formát.
           Převáděná stopa podle svého datového toku. Zvuk a titulky dělají v hotovém souboru běžně 20–70 %, bez nich by odhad neřekl nic.
 Srovnání  další nastavení stačí zkusit na méně místech: velikost se bere jako poměr k nejlíp změřenému řádku na společných místech.
+Obraz     každá ukázka se porovná se zdrojem (2.20.0-dev.22): kolik slabé kresby a zrna v ní zůstalo, zvlášť v tmavých místech, a jak by na tom byl
+          současný preset s jiným RF. Jen ve stejných místech, jinak by rozhodovalo, kterou scénu ukázka zachytila.
 Kdo       jen worker, Manager nikdy nepřevádí. Měří se dál i po zavření editoru, výsledky zůstávají v databázi (size_tests) i pro příště.
 Použití   state() a act() pro web, known() pro odhad v Přípravě, check_done() porovná odhad s hotovým souborem v logu."""
 import copy
@@ -18,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 
@@ -109,9 +112,93 @@ def sizes(rows: list) -> dict:
             q, hq, c = relative(r["v"], base["v"])
             if q > 0 and c >= min(n, 4):
                 bm, bh, _bn = own[base["sig"]]
-                m, h = bm * q, math.hypot(bh, hq)
+                m, h = bm * q, min(0.9, math.hypot(bh, hq))               # dolní mez nesmí vyjít záporná
         out[r["sig"]] = (m, h, n)
     return out
+
+
+# ------------------------------------------------------------------------------ obraz: kolik toho ze zdroje zůstane (2.20.0-dev.22)
+QUAL_COMMON, QUAL_BLOCKS = 4, 200                              # z kolika společných míst a bloků se dá něco říct
+RF_DB = {"x265": 0.45, "x264": 0.55, "svt_av1": 0.25}          # o kolik dB klesne věrnost na stupeň RF, dokud u filmu nejsou změřená dvě různá RF
+
+
+def _quals(r: dict) -> dict:
+    return {p: x[2] for p, x in (r.get("v") or {}).items() if p in POS and len(x) > 2 and x[2]}
+
+
+def _shares(v: dict, ks) -> dict:
+    """Průměr přes místa: {"g" zrno, "k" slabá kresba, "d" slabá kresba v tmavých místech} v procentech zdroje, "f" vyhlazeno v procentech obrazu; bez čísla,
+    když je toho málo."""
+    w, o = weights(ks) if ks else {}, {}
+    for key, i in (("g", 1), ("k", 3), ("d", 5), ("f", 7)):
+        if all(len(v[p]) > i + 1 for p in ks) and sum(v[p][i + 1] for p in ks) >= QUAL_BLOCKS:
+            o[key] = 100.0 * sum(w[p] * v[p][i + 1] * v[p][i] for p in ks) / sum(w[p] * v[p][i + 1] for p in ks)
+    return o
+
+
+def _better(a: dict, b: dict) -> tuple:
+    """O kolik dB je a věrnější než b na společných místech → (dB, kolik míst)."""
+    ks = [p for p in a if p in b]
+    if len(ks) < QUAL_COMMON:
+        return 0.0, len(ks)
+    w = weights(ks)
+    return sum(w[p] * (a[p][0] - b[p][0]) for p in ks), len(ks)
+
+
+def quality(rows: list, cur: str) -> dict:
+    """{otisk: {"k", "d", "g" kolik procent slabé kresby (celkem, v tmavých místech) a zrna zůstane, "f" na kolika procentech obrazu zmizí i jemný šum (hrozí
+    pruhování), "n" z kolika míst, "rf" jakému RF současného nastavení se řádek vyrovná – jen u řádků, které se neliší jenom tím RF}}."""
+    Q = {r["sig"]: _quals(r) for r in rows}
+    ref = next((r for r in rows if r["sig"] == cur and Q[cur]), None) or max((r for r in rows if Q[r["sig"]]), key=lambda r: len(Q[r["sig"]]), default=None)
+    if ref is None:
+        return {}
+    fam = {r["sig"]: sig_of({"Task": r.get("t") or {}}, ("Quality",)) for r in rows}
+    full, out = _shares(Q[ref["sig"]], list(Q[ref["sig"]])), {}
+    # sklon: o kolik dB se tenhle film zhorší na stupeň RF – nejdřív u současného nastavení, pak u jiného se stejným kodérem
+    sl, enc, rf = None, str(ref["l"].get("enc") or ""), ref["l"].get("rf")
+    for same in (lambda r: fam[r["sig"]] == fam[ref["sig"]], lambda r: str(r["l"].get("enc") or "") == enc):
+        a = b = 0.0
+        L = [r for r in rows if same(r) and Q[r["sig"]] and r["l"].get("rf") is not None]
+        for i, x in enumerate(L):
+            for y in L[i + 1:]:
+                d = float(y["l"]["rf"]) - float(x["l"]["rf"])
+                v, n = _better(Q[x["sig"]], Q[y["sig"]])
+                if fam[x["sig"]] == fam[y["sig"]] and abs(d) >= 0.9 and n >= QUAL_COMMON:
+                    a, b = a + v * d, b + d * d
+        if b:
+            sl = a / b
+            break
+    sl = max(0.1, min(1.2, sl)) if sl is not None else next((v for k, v in RF_DB.items() if enc.startswith(k)), None)
+    for r in rows:
+        v = Q[r["sig"]]
+        if not v:
+            continue
+        ks = [p for p in v if p in Q[ref["sig"]]]
+        o = dict(full) if r is ref else _shares(v, list(v))
+        if r is not ref and len(ks) >= QUAL_COMMON:                         # rozdíl ze společných míst, ne z různých scén
+            a, b = _shares(v, ks), _shares(Q[ref["sig"]], ks)
+            o = {k: full[k] + a[k] - b[k] for k in full if k in a and k in b}
+        o = {k: int(round(max(0.0, min(100.0, x)))) for k, x in o.items()}
+        o["n"] = len(v)
+        if fam[r["sig"]] != fam[ref["sig"]] and sl and rf is not None and len(ks) >= QUAL_COMMON:
+            o["rf"] = round(float(rf) - _better(v, Q[ref["sig"]])[0] / sl, 1)
+        out[r["sig"]] = o
+    return out
+
+
+def _qual_geo(item: dict):
+    """Ořez, okraje a otočení, se kterými se ukázka porovná se zdrojem; None = porovnávat nemá smysl: kodér zrno nahrazuje vlastním (syntéza zrna
+    u AV1), jiné barvy nebo jiný počet snímků."""
+    t = item.get("Task") or {}
+    tags, _mp = mc._eta_filter_tags(item, t)
+    opt = str(t.get("ExtraAdvancedArguments") or "")
+    if "detel" in tags or t.get("Grayscale") or _norm({"c": t.get("Colourspace")}).get("c") not in (None, "off") or any(float(x) > 0 for x in re.findall(r"film-grain=(\d+)", opt)):
+        return None
+    if t.get("Framerate") not in (None, "", 0):
+        return None
+    res = (item.get("SourceTitleInfo") or {}).get("Resolution") or {}
+    g = pf.result_geometry(t, int(res.get("Width") or 0) or 8192, int(res.get("Height") or 0) or 8192)
+    return {k: g[k] for k in ("crop", "pad", "rot", "hflip")}
 
 
 # ------------------------------------------------------------------------------ zvuk a titulky
@@ -357,6 +444,9 @@ def start(spec: dict, item: dict, pk: str, pn: str, level: int, data: dict = Non
     with _lock:
         left = [p for lv in LEVELS[:max(1, min(3, level))] for p in lv if p not in r["v"]]
         run = _runs.get((key, sig))
+        if run is not None and run["err"]:                                 # předchozí měření skončilo chybou: začít znovu, změřená místa zůstala
+            del _runs[(key, sig)]
+            run = None
         if run is not None:
             run["left"] += [p for p in left if p not in run["left"] and p not in run["busy"]]
             run["n"] = len(r["v"]) + len(run["left"]) + len(run["busy"])
@@ -386,10 +476,10 @@ def _next():
 
 
 def _pump():
-    """Spustí tolik míst najednou, kolik pobere dvojnásobek workerů (nejvýš čtyři)."""
+    """Spustí tolik míst najednou, kolik jich workery pobere (každý dvě, při převodu jedno); z jednoho filmu nejvýš čtyři."""
     with _lock:
         act = [r for r in _runs.values() if r["left"]]
-    lim = max([max(1, min(4, 2 * len(pf._try_workers(r["item"])))) for r in act], default=0)
+    lim = max([svc.limit("try", pf._try_workers(r["item"])) for r in act], default=0)
     with _lock:
         while _busy[0] < lim and not _stop.is_set():
             x = _next()
@@ -422,7 +512,20 @@ def _note_audio(run: dict, want: dict, got: dict):
             m.setdefault(str(k), []).append(round(v, 1))
             a[str(k)] = round(sum(m[str(k)]) / len(m[str(k)]), 1)
     if run["spec"]["src_kind"] == "file":
-        au["s"] = {str(k): int(v) for k, v in (got.get("s") or {}).items() if 0 <= int(v) < 1 << 40}
+        s = {str(k): int(v) for k, v in (got.get("s") or {}).items() if 0 <= int(v) < 1 << 40}
+        if s or "s" not in au:                               # jedno místo, kde se údaje přečíst nepodařilo, dřívější nesmaže
+            au["s"] = s
+
+
+def _qual_of(q) -> list:
+    """Porovnání ukázky se zdrojem z workeru → [[dB, zrno, bloků, kresba, bloků, kresba v tmě, bloků, vyhlazeno, bloků]], [] = worker ho nemá."""
+    try:
+        v = [round(float(q["x"]), 3)]
+        for k in ("g", "k", "d", *(["f"] if "f" in q else [])):
+            v += [round(min(1.0, max(0.0, float(q[k][0]))), 4), max(0, int(q[k][1]))]
+        return [v] if 5 < v[0] < 100 else []
+    except (TypeError, KeyError, ValueError, IndexError):
+        return []
 
 
 def _place(run: dict, p: str):
@@ -443,6 +546,9 @@ def _place(run: dict, p: str):
                 "playlist": int(spec["playlist"] if spec["playlist"] is not None else -1)}
         if want is not None:
             args["au"] = sorted(want.values())
+        geo = None if spec["interlaced"] else _qual_geo(item)
+        if geo:
+            args.update(q=1, geo=geo)                                      # starší worker to přeskočí, velikost změří stejně
         res = svc.run("try", int(spec.get("sid") or 0), spec["rel"], args, 0, "", should_stop=gone, on_status=lambda st, w: _note(0, w or ""), on_frac=lambda x: _note(1, float(x or 0)),
                       local_fn=lambda: {"ok": False, "err": pf.try_err()}, allow=pf._try_workers(item))
         res = res if isinstance(res, dict) else {}
@@ -459,7 +565,7 @@ def _place(run: dict, p: str):
         run["busy"].pop(p, None)
         live, r = not gone(), _film(run["key"])["rows"].get(run["sig"])
         if live and r is not None and not err:
-            r["v"][p] = [int(res["kbps"]), round(float(res.get("fps") or 0), 1)]
+            r["v"][p] = [int(res["kbps"]), round(float(res.get("fps") or 0), 1), *_qual_of(res.get("q"))]
             if isinstance(res.get("au"), dict):
                 _note_audio(run, want or {}, res["au"])
             run["bad"] = 0
@@ -479,6 +585,9 @@ def _place(run: dict, p: str):
         _save(run["key"], run["sig"], spec)
         if isinstance(res.get("au"), dict):
             _save(run["key"], "-", spec)
+    if live and (done or run["err"] or not err and len(r["v"]) in (6, 12, 23, 43)):
+        import prep
+        prep.ENGINE.bump()                                                 # Příprava ukáže zpřesněný odhad (2.20.0-dev.19)
     if done:
         _log_done(run)
     if told and err not in ("try_no_worker", "try_mgr_only"):
@@ -531,13 +640,46 @@ def stop():
     _stop.set()
 
 
+def live() -> dict:
+    """Co se právě měří, pro řádky a souhrn v Přípravě (2.20.0-dev.19): {"zdroj:titul": {"st": worker / wait, "w": worker, "f": podíl}}."""
+    out = {}
+    with _lock:
+        for run in _runs.values():
+            sid, n = int(run["spec"].get("sid") or 0), max(1, run["n"])
+            if not sid or run["err"]:
+                continue
+            w = [b for b in run["busy"].values() if b[0]]
+            f = (n - len(run["left"]) - len(run["busy"]) + sum(b[1] for b in w)) / n
+            k = f"{sid}:{int(run['spec'].get('title') or 1)}"
+            if k not in out or w and out[k]["st"] == "wait":
+                out[k] = {"st": "worker" if w else "wait", "w": ", ".join(sorted({b[0] for b in w})), "f": round(f, 3)}
+    return out
+
+
+def measured(spec: dict, item: dict) -> int:
+    """Na kolika místech už je současné nastavení úlohy změřené."""
+    with _lock:
+        f = _films.get(film_key(_for(spec, item)))
+        r = f["rows"].get(sig_of(item)) if f else None
+        return len(r["v"]) if r else 0
+
+
 # ------------------------------------------------------------------------------ pro web
-def _best_time(ef: dict, name: str) -> dict:
-    """Na kterém připojeném workeru by převod skončil nejdřív: {"w", "s"}."""
+def _workers() -> list:
+    """Připojené workery, které berou úlohy; když zrovna žádný není, všechny, které je brát smějí."""
+    now = time.time()
+    with SessionLocal() as db:
+        off = {x[0] for x in db.query(models.WorkerPolicy.worker_name).filter(models.WorkerPolicy.is_enabled.is_(False)).all()}
+    ws = [w for w in list(mc.active_workers) if w not in off]
+    return [w for w in ws if now - mc.worker_seen_ts(w) <= 45] or ws
+
+
+def _best_time(ef: dict, name: str, workers: list) -> dict:
+    """Na kterém z workerů by převod skončil nejdřív: {"w", "s"}."""
     best = None
     if ef.get("enc") and ef.get("dur"):
         more = {"kind": ef.get("kind") or "", "res_in": "4K" if ef.get("in4") else "", "vk": 0, "series": mc.eta_series_key(name), "src": ""}
-        for w in list(mc.active_workers):
+        for w in workers:
             if mc.hbe.needs_hw_encoder(ef["enc"]) and ef["enc"] not in mc.worker_verified_encoders(w):
                 continue
             s = mc.eta_predict_encode(w, ef["enc"], ef.get("pre") or "slow", ef.get("rf"), ef, float(ef["dur"]), 1.0, **more)[0]
@@ -559,15 +701,17 @@ def state(spec: dict, item: dict, pk: str, pn: str) -> dict:
         rows, au = [dict(r, v=dict(r["v"])) for r in f["rows"].values()], copy.deepcopy(f["au"] or (_table(spec["rel"], spec["title"], ef) or {}).get("au") or {})
         runs = {k[1]: {"n": x["n"], "n0": x["n0"], "err": x["err"], "w": sorted({b[0] for b in x["busy"].values() if b[0]}), "f": round(sum(b[1] for b in x["busy"].values()), 2),
                        "s": int(time.monotonic() - x["ord"])} for k, x in _runs.items() if k[0] == key}
-    kb, out = sizes(rows), []
+    kb, ql, ws, out = sizes(rows), quality(rows, sig), _workers(), []
     for r in rows:
         (m, h, n), run = kb[r["sig"]], runs.get(r["sig"])
         if not n and not run:
             continue
-        x = {"sig": r["sig"], "l": r["l"], "t": r["t"], "n": n, "cur": r["sig"] == sig, "eta": _best_time(r["ef"], name)}
+        x = {"sig": r["sig"], "l": r["l"], "t": r["t"], "n": n, "cur": r["sig"] == sig, "eta": _best_time(r["ef"], name, ws)}
         if n:                                                              # stopy má řádek téhož presetu takové, jaké jsou teď v editoru
             o, v = rest(pl if r["l"].get("pk") == (pk or "") else r["p"], au, dur, full), m * 125.0 * dur
             x.update(v=int(v), a=o["a"], s=o["s"], q=o["q"], b=int(v) + o["a"] + o["s"], lo=int(v * (1 - h)) + o["a"] + o["s"], hi=int(v * (1 + h)) + o["a"] + o["s"])
+        if ql.get(r["sig"]):                                               # pruhování hrozí jen u HDR; osmibitový zdroj ho má sám a převod ho spíš zmírní
+            x["pic"] = {k: q for k, q in ql[r["sig"]].items() if k != "f" or spec.get("hdr")}
         if run:
             x["run"] = run
         out.append(x)
@@ -581,7 +725,7 @@ def state(spec: dict, item: dict, pk: str, pn: str) -> dict:
            "src": src if dur >= full - 1 else 0, "label": _label(item, pk, pn), "cq": cq, "can": bool(pf._try_workers(item)), "why": pf.try_err(), "busy": any(not x["err"] for x in runs.values())}
     if not any(x["cur"] and x.get("b") for x in out):                      # současné nastavení změřené není: datový tok obrazu dává přímo úloha, nebo odhad
         res["cur"] = dict(je.size_estimate(ef, src, name, spec["abs"], spec["rel"], int(spec["title"] or 0)) or {}, **{k: v for k, v in rest(pl, au, dur, full).items() if k != "q"},
-                          eta=_best_time(ef, name))
+                          eta=_best_time(ef, name, ws))
     return res
 
 
@@ -643,7 +787,7 @@ def known(rel: str, title: int, ef: dict):
     b = next((x for x in got[1:] if x[1] == a[1] and abs(x[0] - a[0]) >= 1), None)
     sl = max(-0.35, min(-0.02, math.log(b[2] / a[2]) / (b[0] - a[0]))) if b else mc.etm.rf_size_slope(mc._eta_enc_family(ef.get("enc")), ef.get("gr"), ef.get("kind") or "") or -0.12
     far = abs(rf - a[0])
-    return a[2] * math.exp(sl * (rf - a[0]) + p0 - a[1]) * 125.0 * dur, math.hypot(a[3], (0.01 if b else 0.03) * far + (0.1 if p0 != a[1] else 0.0)), add(a[5]), a[4], 1
+    return a[2] * math.exp(sl * (rf - a[0]) + p0 - a[1]) * 125.0 * dur, min(0.9, math.hypot(a[3], (0.01 if b else 0.03) * far + (0.1 if p0 != a[1] else 0.0))), add(a[5]), a[4], 1
 
 
 def extras(rel: str, title: int, ef: dict) -> int:
@@ -660,9 +804,11 @@ def check_done(job) -> str:
     if out <= 0 or not isinstance(item.get("Task"), dict) or not _index:
         return ""
     import job_editor as je
-    import prep
-    rel, title = prep.to_rel(str(job.source_path or "")), int(item["Task"].get("Title") or 0)
-    ef = je.est_facts(item, job.preset_name or "")
+    # cesta úlohy z HandBrake je cesta Windows a na disk se tu nesahá (volá se uprostřed zápisu): film se hledá podle konce cesty
+    p, title = [x for x in str(job.source_path or "").replace("\\", "/").split("/") if x], int(item["Task"].get("Title") or 0)
+    with _lock:
+        have = {x[0] for x in _index}
+    ef, rel = je.est_facts(item, job.preset_name or ""), next((r for r in ("/".join(p[i:]) for i in range(len(p))) if r in have), "")
     for t in dict.fromkeys((title, 1)):
         k = known(rel, t, ef) if rel else None
         if k:

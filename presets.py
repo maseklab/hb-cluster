@@ -27,7 +27,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from functools import lru_cache
 
+import eta_model as etm
 import hb_catalog as hc
 
 PRESET_VERSION = {"VersionMajor": 72, "VersionMicro": 0, "VersionMinor": 0}   # HandBrake 1.11 (formát presetů)
@@ -221,6 +223,13 @@ def hbc_presets() -> list:
         out.append({"key": "hbc:" + name, "name": name, "folder": HBC_FOLDER, "kind": "hbc", "desc_key": dkey,
                     "data": p, "set": "av1" if p["VideoEncoder"].startswith("svt_av1") else "x265", "gen": HBC_GEN.get(name, 1)})
     return out
+
+
+@lru_cache(maxsize=1)
+def hbc_opts_keys() -> frozenset:
+    """Otisky nastavení kodéru presetů HB Clusteru včetně starších generací – z nich vychází výchozí odhad velikosti a času (eta_model.opts_key)."""
+    return frozenset([etm.opts_key(x["data"].get("VideoOptionExtra"), x["data"].get("VideoTune")) for x in hbc_presets()]
+                     + [etm.opts_key(o) for g in HBC_OLD_EXTRA.values() for _pre, o in g.values()])
 
 
 _HBC_BY_KEY = {}

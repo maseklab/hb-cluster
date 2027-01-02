@@ -4402,7 +4402,7 @@ WIN_JOB_PHASES = {
     "shared": ("wnd_j_copy", "copy", ""), "premux1": ("wnd_j_premux", "copy", "wnd_s_premux1"),
     "premux2": ("wnd_j_premux", "copy", "wnd_s_premux2"), "start": ("wnd_j_run", "run", "wnd_s_start"),
     "encode": ("wnd_j_run", "run", ""), "finish": ("wnd_j_finish", "run", "wnd_s_finish"),
-    "save": ("wnd_j_save", "copy", "wnd_s_save"), "hold": ("wnd_j_hold", "stop", "wnd_s_hold"),
+    "save": ("wnd_j_save", "copy", "wnd_s_save"), "hold": ("wnd_j_hold", "stop", "wnd_s_hold"), "turn": ("wnd_j_turn", "prep", ""),
 }
 
 
@@ -8923,6 +8923,7 @@ class HandBrakeWorkerApp:
                             "premux_status": jd.get("premux_status", ""),
                             "step_message": jd.get("step_message"),
                             "hb_task": jd.get("hb_task") or {},
+                            "turn": jd.get("turn") or 0,       # připravená úloha čeká na konec téhle (2.20.0-dev.21)
                             "devs": jd.get("devs") or [],          # odchylky od Nastavení (2.16.0-dev.14)
                             "worker_name": self.config["worker_name"],
                             "version": CURRENT_VERSION,
@@ -9630,7 +9631,7 @@ class HandBrakeWorkerApp:
                                 "is_net_fallback": False, "net_fallback_reason": "",
                                 "v_bitrate_in_kbps": 0, "a_bitrate_in_kbps": 0,
                                 "premux_applied": False, "premux_status": "", "step_message": None,
-                                "process": None, "cancelled": False, "user_paused": False, "disk_paused": False,
+                                "process": None, "cancelled": False, "user_paused": False, "disk_paused": False, "start_after": d.get("start_after"),
                                 "pause_guard_state": {"suspended": False, "reason": "", "lock": threading.Lock()}
                             }
                         self.update_pause_encode_btn_ui()
@@ -9752,7 +9753,7 @@ class HandBrakeWorkerApp:
                 "process": None,
                 "cancelled": bool(prev_jd.get("cancelled", False)),
                 "user_paused": bool(prev_jd.get("user_paused", False)),
-                "disk_paused": False,
+                "disk_paused": False, "start_after": prev_jd.get("start_after"),
                 "pause_guard_state": pause_guard_state
             }
         if self.is_job_cancelled(job_id):
@@ -9772,6 +9773,12 @@ class HandBrakeWorkerApp:
             if remote_check and self.check_job_status(job_id) in ["CANCELLED", "REVOKED"]:
                 return True
             return False
+
+        def _note_phase(name: str):
+            try:
+                api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/{name}", timeout=5)
+            except Exception:
+                pass
 
         try:
             os.makedirs(j_tmp, exist_ok=True)
@@ -10226,11 +10233,11 @@ class HandBrakeWorkerApp:
                         self.active_jobs[job_id]["transferred_bytes"] = 0
                         self.active_jobs[job_id]["step_message"] = ""
 
+                with self.jobs_lock:
+                    ahead = wc.job_turn(self.active_jobs, job_id) > 0    # připravuje se dopředu: převod začne, až skončí ten předchozí (2.20.0-dev.21)
                 self.update_job_ui(job_id, "start")
-                try:
-                    api_request("POST", f"{self.config['server_url']}/api/jobs/{job_id}/encoding", timeout=5)
-                except Exception:
-                    pass
+                if not ahead:
+                    _note_phase("encoding")
 
                 # Blu-ray: titul na tomto HandBrake musí mít playlist z úlohy (2.16.0-dev.3); Pre-Mux převádí z MKV
                 if not pm_done and bd_pl_checked and bd_title_fix:
@@ -10305,6 +10312,17 @@ class HandBrakeWorkerApp:
                 if hwd["skipped"]:
                     self.log(wc.T('w_id_hwdec_skipped_' + hwd["skipped"], job_id, wc.GPU_VENDOR_NAMES.get(hwd["vendor"], hwd["vendor"])))
                 self.log(wc.T('w_id_full_assembled_cli', job_id, HB_BINARY_SOURCE, ' '.join(cmd)))
+                if ahead:
+                    def _on_turn(i):
+                        self.log(wc.T('w_id_turn_wait', job_id, i))
+                        self.update_job_ui(job_id, "turn", 100.0, note=wc.T('wnd_s_turn', i))
+                    _note_phase("staging")
+                    t0 += wc.wait_turn(self.active_jobs, self.jobs_lock, job_id, lambda: _check_cancel(False), _on_turn)
+                    if _check_cancel(False):
+                        raise InterruptedError("Cancelled")
+                    self.log(wc.T('w_id_turn_go', job_id))
+                    self.update_job_ui(job_id, "start")
+                    _note_phase("encoding")
                 _hd_try, hole_hit = 0, False
                 while True:
                     hb_p = subprocess.Popen(
@@ -10543,6 +10561,8 @@ class HandBrakeWorkerApp:
                         continue
                     raise wc.HandBrakeFailure("Output video file was not created!")
                 encode_completed_ok = True
+                if not (pm_done and _pm_try == 0):
+                    wc.mark_encoded(self.active_jobs, self.jobs_lock, job_id)
                 self.update_job_ui(job_id, "finish", 100.0)
 
                 lpcm_tr = src_audio.after(hbo, w_dest, lpcm_tr)
@@ -10608,6 +10628,8 @@ class HandBrakeWorkerApp:
                     except Exception:
                         s_stat = "ANALYZE_ERR"
 
+                if _check_cancel(False):                   # zrušená při čištění titulků: zbytek úprav už nemá smysl (2.20.0-dev.17)
+                    raise InterruptedError("Cancelled")
                 if lpcm_tr and not err_ins:                # mkvmerge je složí s filmem
                     _gap_step(wc.T('w_ins_step_join'))
                     t_mkv = wc.choose_safe_postproc_temp_mkv(w_dest, orig_d if not use_relay_mode else "")
@@ -10672,6 +10694,7 @@ class HandBrakeWorkerApp:
                     self.log(wc.T('w_id_picture_ok', job_id, wc.picture_label(pic["out"])))
                 break
 
+            wc.mark_encoded(self.active_jobs, self.jobs_lock, job_id)
             if encode_completed_ok and self.is_running:
                 shutil.rmtree(os.path.join(j_tmp, "SOURCE"), ignore_errors=True)
                 wc.SHARED_SOURCES.release(shared_src_e, job_id)
@@ -10685,6 +10708,8 @@ class HandBrakeWorkerApp:
                                            fetch_fn=lambda: wc.sync_windows_package_files(self.config["server_url"], os.path.dirname(os.path.abspath(__file__)), api_request, log_fn=self.log))
                     job_devs.extend(gp["devs"])
                     gap_added = gp["added"]
+                    if _check_cancel(False):               # zrušená při doplňování zvuku (2.20.0-dev.17)
+                        raise InterruptedError("Cancelled")
 
                 # Zápis MKV statistik a měření výsledného bitratu (pouze pro .mkv)
                 m_stats_ok = False

@@ -7,11 +7,13 @@ const { createApp } = Vue;
 const SETTINGS_SECTIONS = ['general', 'appearance', 'video', 'prep', 'smb', 'binaries', 'security', 'about'];
 // Barevná témata (2.19.0-dev.2): stejné názvy jako UI_THEMES v Manageru, barvy jsou ve web/themes.js
 const UI_THEMES = ['dark', 'light', 'oled', 'graphite', 'contrast'];
+const PAGE_WIDTHS = ['normal', 'wide', 'full'];                       // šířka stránky (2.20.0-dev.20), stejně jako UI_PAGE_WIDTHS v Manageru
 
 // Rozšířené možnosti v Nastavení (2.17.0-dev.11, bod 8.48): stránka → [klíč = data-adv v index.html, název volby, liší se od
 // výchozí?]. Bez zapnutých rozšířených možností stránka řekne, kolik jich je a které jsou změněné.
 const SET_ADV = {
   general: [
+    ['sqflow', 'set_sq_flow_title', v => v.setS.smart_queue_flow === false],
     ['sq4k', 'set_sq_4k_title', v => Number(v.setS.smart_queue_4k_h ?? 24) !== 24],
     ['tune', 'set_tune_title', v => v.setS.tune_new_workers === false]
   ],
@@ -145,7 +147,7 @@ const PREP_TABLE_DEFAULT = {
 };
 const PREP_YEARS_DEFAULT = { analog_until: 2001, verify_until: 2012 };
 // Druh obrazu podle změřeného zrna (2.20.0-dev.1): horní hranice prvních čtyř stupňů, druh obrazu a změna RF – jako prep_rules.DEFAULT_GRAIN_RULES
-const PREP_GRAIN_DEFAULT = { max: [0.5, 1, 1.8, 3], kind: ['digital', 'digital', 'analog', 'analog', 'analog'], rf: [0, 0, 0, 0, 0] };
+const PREP_GRAIN_DEFAULT = { max: [0.5, 1, 1.8, 3], kind: ['digital', 'year', 'analog', 'analog', 'analog'], rf: [0, 0, 0, 0, 0] };
 // Presety HB Clusteru, které mají podobu H.265 i AV1 (2.16.0-dev.23): přepínač kodeku v tabulce mění jen je
 const PREP_CODEC_RE = /^hbc:(AV1 )?(4K|1080p|SD) (Analog|Digital)( Original Grain)?$/;
 function prepCodecPreset(key, codec, grain) {
@@ -238,7 +240,9 @@ function brandLogoBox(key) {
 // Volitelná loga výrobců na kartě workeru (štítky Procesor / Grafika): 'brand-intel', 'brand-amd', 'brand-nvidia', 'brand-arm'.
 // Vložte cestu SVG o rozměru 24×24 s fill="currentColor" stroke="none" (stejně jako 'windows'); bez nich štítek ukáže jen název.
 const ED_SORT = {};          // 2.16.0-dev.8: Sortable pro pořadí stop v editoru (mimo reaktivní data)
-const LIST_FIRST = 40;       // tolik karet fronty a filmů v Přípravě se kreslí hned, další podle toho, jak daleko se uživatel posune (2.20.0-dev.5)
+// Kolik karet fronty a filmů v Přípravě se kreslí, než se uživatel posune níž (2.20.0-dev.5); na telefonu méně, karta je tam přes půl obrazovky.
+// Při otevření stránky jen to, co je vidět, zbytek hned potom (2.20.0-dev.18).
+const LIST_PHONE = window.innerWidth < 768, LIST_FIRST = LIST_PHONE ? 12 : 40, LIST_BOOT = Math.min(LIST_FIRST, Math.ceil(window.innerHeight / (LIST_PHONE ? 180 : 80)) + 1);
 // 2.16.0-dev.15 (P2): Sortable fronty také mimo reaktivní data (Vue by ho obalil do Proxy – jako u editoru stop)
 const QUEUE_SORT = { s: null };
 // Vážné důvody ke kontrole úlohy Přípravy (jako prep.HARD_REVIEW): takovou úlohu „Přesto do fronty“ neodešle (R13)
@@ -347,6 +351,7 @@ const SVG_ICONS = {
 };
 
 const HB_APP = createApp({
+  render: (window.HB_RENDER || {})[''],              // šablona z index.html přeložená předem (web/build-app.js, 2.20.0-dev.18); když není, přeloží ji prohlížeč
   data() {
     const pagInit = localStorage.getItem('hb_enable_pagination') === 'true';
     return {
@@ -406,6 +411,7 @@ const HB_APP = createApp({
       // hromadná akce na pozadí (2.17.0-dev.4): stav z Manageru, zvolená hodnota hned v liště, průběh až po chvilce
       prepTask: { id: 0, kind: '', action: '', value: null, total: 0, done: 0, running: false },
       prepTaskPending: null,
+      prepBatch: [],                                  // zdroje, na kterých se od posledního klidu pracovalo (souhrn „hotovo 3 z 8“)
       prepTaskShow: false,
       prepNamingPreview: [],
       ppSearch: '',
@@ -441,7 +447,6 @@ const HB_APP = createApp({
       // 2.16.0-dev.17 (R14): okno presetu – doplňky HB Clusteru a pravidla stop jednoho presetu
       ppx: { open: false, key: '', p: null, addons: {}, mode: 'settings', rules: null, saved: '', ask: false, busy: false },
       progTick: 0,                   // plynulý průběh běžících úloh – zvyšuje se po 500 ms (_progTickRun)
-      pulseAddBtn: false,
       pulseAddWorkerBtn: false,      // „+“ Přidat worker na záložce Workery (bez workerů chvíli pulzuje)
       monToolsUserToggled: null,     // null = auto-rozbalit jen při chybě nástrojů/úložiště, true/false = volba uživatele
       changelogSeenVersion: (() => { try { return localStorage.getItem('hb_changelog_seen') || ''; } catch (e) { return ''; } })(),
@@ -495,6 +500,8 @@ const HB_APP = createApp({
       logoFx: '',
       logoHovered: false,
       sidebarSide: localStorage.getItem('hb_sidebar_side') || 'right',
+      // Šířka stránky (2.20.0-dev.20): normal = obsah nejvýš 1 600 px, wide = 2 000 px, full = přes celé okno. V <html data-width> ji vloží už Manager.
+      pageWidth: (() => { const w = document.documentElement.getAttribute('data-width'); return PAGE_WIDTHS.includes(w) ? w : 'normal'; })(),
       headerOverflowing: false,
       bubblesMeasure: { sig: '', avail: 0, needW: 0 },
       bubbleContent: { sig: '', px: 0 },   // změřená šířka obsahu bublin v hlavičce (pro stav štítků sig)
@@ -504,8 +511,8 @@ const HB_APP = createApp({
       enablePagination: pagInit,
       showQueueEta: localStorage.getItem('hb_show_eta') !== 'false',
       queuePage: 1,
-      queueShown: LIST_FIRST, queueCardH: 150,           // kolik karet fronty je vykreslených (queueCards) a jak je karta v průměru vysoká
-      prepShown: LIST_FIRST, prepRowH: 110,              // totéž pro Přípravu (prepWin)
+      queueShown: LIST_BOOT, queueCardH: 150,           // kolik karet fronty je vykreslených (queueCards) a jak je karta v průměru vysoká
+      prepShown: LIST_BOOT, prepRowH: LIST_PHONE ? 155 : 110,      // totéž pro Přípravu (prepWin); na telefonu jsou karty vyšší
       perPage: pagInit ? 50 : 10000,
       requireTwoClickConfirm: localStorage.getItem('hb_two_click') !== 'false',
       secNetBase: '',                 // Síť a přístup: hodnoty naposledy načtené do formuláře (2.16.0-dev.15, P27)
@@ -623,7 +630,7 @@ const HB_APP = createApp({
           default_staging_mode: 'Všechny formáty', default_power_mode: 'AUTO',
           default_use_local_temp: true, default_prioritize_4k: false,
           telemetry_source: 'both', worker_cpu_source: 'both', worker_ram_source: 'both', ram_format: 'gb_ratio',
-          min_free_output_gb: 10.0, nas_low_pct: 2.0, continue_encoding_on_disk_full: true, hand_over: true, smart_queue_4k_h: 24, tune_new_workers: true,
+          min_free_output_gb: 10.0, nas_low_pct: 2.0, continue_encoding_on_disk_full: true, hand_over: true, smart_queue_4k_h: 24, smart_queue_flow: true, tune_new_workers: true,
           win_default_inputs_dir: '', win_default_outputs_dir: '',
           smb_username: '', smb_password: '',
           linux_default_inputs_dir: '/mnt/nas/inputs', linux_default_outputs_dir: '/mnt/nas/outputs', linux_default_temp_dir: '/mnt/nvme/hb_temp'
@@ -1030,6 +1037,38 @@ const HB_APP = createApp({
       for (const x of this.prepQueueKey.split(',')) if (x) m.set(parseInt(x, 10), x.endsWith('r'));
       return m;
     },
+    // Co se v Přípravě právě děje (2.20.0-dev.17, podnět autora 1. 1. 2027): každý zdroj, na kterém se pracuje nebo který čeká, → { what, run, f, w }.
+    // what: read = načítání, titles = tituly disku, grain = měření zrna, roles = porovnání zvuku, size = velikost na ukázkách; f = podíl 0–1,
+    // null = neví se; w = worker
+    prepBusy() {
+      const out = new Map(), L = this.prep.live || {}, G = this.prep.grain || {}, R = this.prep.roles || {}, Z = this.prep.size || {};
+      const of = (what, x) => ({ what, run: Boolean(x) && x.st !== 'wait', f: x && x.f > 0 ? x.f : null, w: (x && x.w) || '' });
+      for (const r of (this.prep.items || [])) {
+        const lv = L[String(r.id)];
+        let b = null;
+        if (lv || ((r.state || {}).k) === 'loading') {
+          const sv = (lv || {}).svc || {};
+          b = { what: lv && (lv.phase === 'title' || lv.n > 1) ? 'titles' : 'read', run: Boolean(lv) && !['wait', 'queue'].includes(sv.state), f: (((lv || {}).progress) || {}).frac || null, w: sv.worker || '' };
+        } else {
+          for (const j of (r.jobs || [])) {
+            const k = r.id + ':' + (j.title || 1), g = G[k], o = R[k];
+            const y = this.prepMeasuring(j) || (g && g.st !== 'wait') ? of('grain', g) : o && (j.hold === 'roles' || o.st !== 'wait') ? of('roles', o) : Z[k] ? of('size', Z[k]) : null;
+            if (y && (!b || (y.run && !b.run))) b = y;
+          }
+        }
+        if (b) out.set(r.id, b);
+      }
+      return out;
+    },
+    // … a souhrn nad tabulkou: na čem se pracuje, kolik čeká a kolik z té dávky už je hotové
+    prepNow() {
+      if (!this.prepBusy.size) return null;
+      const byId = new Map((this.prep.items || []).map(r => [r.id, r])), run = [];
+      let sum = 0;
+      for (const [id, b] of this.prepBusy) if (b.run) { run.push({ id, ...b, name: this.prepFilmTitle(byId.get(id)) }); sum += b.f || 0; }
+      const all = new Set([...this.prepBatch.filter(i => byId.has(i)), ...this.prepBusy.keys()]), done = all.size - this.prepBusy.size;
+      return { run: run.slice(0, 8), more: Math.max(0, run.length - 8), few: Math.max(0, run.length - 3), wait: this.prepBusy.size - run.length, done, n: all.size, f: (done + sum) / all.size };
+    },
     // Stavy, pod kterými zdroj najde filtr STAV: stav zdroje a k tomu stavy jeho úloh (zdroj s díly ve frontě
     // a dalšími připravenými je ve filtru Ve frontě i Připraveno); nenalezený zdroj jen pod Nenalezené (jeho
     // rozpracované úlohy do fronty nejdou)
@@ -1037,10 +1076,10 @@ const HB_APP = createApp({
       const out = {};
       for (const r of (this.prep.items || [])) {
         const k0 = (r.state && r.state.k) || 'loading';
-        const ks = new Set(k0 === 'queued' ? this.prepQueuedKinds(r) : [k0]);
+        const ks = new Set(k0 === 'queued' ? this.prepQueuedKinds(r) : k0 === 'ready' && (this.prepJobsMap[r.id] || []).length ? [] : [k0]);
         if (k0 === 'missing') { out[r.id] = ks; continue; }
         for (const j of (this.prepJobsMap[r.id] || [])) {
-          if (j.kind === 'draft') ks.add(j.k);
+          if (j.kind === 'draft') ks.add(this.prepJobK(j));
           else ks.add(j.k === 'failed' ? 'queued_err' : this.prepSentKind(j));
         }
         out[r.id] = ks;
@@ -1048,7 +1087,7 @@ const HB_APP = createApp({
       return out;
     },
     prepCounts() {
-      const c = { all: 0, review: 0, ready: 0, queued: 0, running: 0, done: 0, missing: 0, loading: 0, error: 0 };
+      const c = { all: 0, review: 0, measure: 0, ready: 0, queued: 0, running: 0, done: 0, missing: 0, loading: 0, error: 0 };
       for (const r of this.prepQItems) {
         c.all += 1;
         for (const k of (this.prepRowKinds[r.id] || [(r.state && r.state.k) || 'loading'])) if (k in c && k !== 'all') c[k] += 1;
@@ -1060,6 +1099,7 @@ const HB_APP = createApp({
       const all = [
         { k: 'all', label: this.t('prep_f_all'), cls: 'sky' },
         { k: 'review', label: this.t('prep_f_review'), cls: 'amber' },
+        { k: 'measure', label: this.t('prep_state_measure'), cls: 'sky' },
         { k: 'ready', label: this.t('prep_f_ready'), cls: 'slate' },
         { k: 'queued', label: this.t('prep_f_queued'), cls: 'sky' },
         { k: 'running', label: this.t('prep_f_running'), cls: 'emerald' },
@@ -1068,7 +1108,7 @@ const HB_APP = createApp({
         { k: 'loading', label: this.t('prep_f_loading'), cls: 'sky' },
         { k: 'error', label: this.t('prep_f_error'), cls: 'rose' }
       ];
-      return all.filter(x => !['loading', 'error', 'running'].includes(x.k) || c[x.k] > 0 || this.prepFilter === x.k).map(x => ({ ...x, n: c[x.k] || 0 }));
+      return all.filter(x => !['loading', 'error', 'running', 'measure'].includes(x.k) || c[x.k] > 0 || this.prepFilter === x.k).map(x => ({ ...x, n: c[x.k] || 0 }));
     },
     prepCleanCount() {
       // Uklidit převedené a nenalezené platí pro celý seznam (ne jen pro nalezené hledáním)
@@ -1253,6 +1293,28 @@ const HB_APP = createApp({
       return out;
     },
     prepSelJobIds() { return this.prepSelJobRows.map(j => j.draft); },
+    // Kolik místa zaberou vybrané úlohy dohromady (2.20.0-dev.19). Chyby jednotlivých odhadů se zčásti vyruší, zčásti jsou společné (podíl 0,3).
+    prepSelSize() {
+      const s = { n: 0, b: 0, src: 0, m: 0 }, up = [], dn = [];
+      for (const j of this.prepSelJobRows) {
+        const e = this.prepEstOf(j);
+        if (!e || !e.b) continue;
+        s.n++; s.b += e.b; s.src = e.src > 0 && s.src >= 0 ? s.src + e.src : -1; s.m += e.m && !e.nr ? 1 : 0;
+        up.push(Math.max(0, e.hi - e.b)); dn.push(Math.max(0, e.b - e.lo));
+      }
+      if (!s.n) return null;
+      const both = l => Math.sqrt(0.7 * l.reduce((a, x) => a + x * x, 0) + 0.3 * l.reduce((a, x) => a + x, 0) ** 2);
+      const free = Number((this.state.output_storage || {}).free_gb) || 0, tip = [this.t('prep_sel_size_tip', ...this.estGb2(s.b - both(dn), s.b + both(up)))];
+      const over = free > 0 && s.b > free * 1024 ** 3;
+      if (s.m) tip.push(this.t('prep_sel_size_m', s.m, s.n));
+      if (this.prepSelJobRows.length > s.n) tip.push(this.t('prep_sel_size_no', this.prepSelJobRows.length - s.n));
+      if (free > 0) tip.push(this.t('prep_sel_size_free', this.estGb(free * 1024 ** 3)));
+      return { text: '≈ ' + this.estGb(s.b) + (s.src > 0 ? ' ' + this.t('prep_sel_size_of', this.estGb(s.src)) : ''), tip: tip.join('\n'), over };
+    },
+    prepSelSizing() {
+      const sel = new Set(this.prepSelJobRows), Z = this.prep.size || {};
+      return (this.prep.items || []).some(r => (r.jobs || []).some(j => sel.has(j) && Z[r.id + ':' + (j.title || 1)]));
+    },
     // S10 (2.16.0-dev.16, REV-R1): výběr jako množiny – zaškrtnutí v řádku bez procházení celého výběru (stovky zdrojů)
     prepSelSet() { return new Set(this.prepSel); },
     prepSelJobsSet() { return new Set(this.prepSelJobs); },
@@ -1714,7 +1776,7 @@ const HB_APP = createApp({
     prepBulkHelp() {
       const t = (k) => this.t(k);
       return [[t('prep_bulk_preset'), t('prep_bulk_preset_tip')], [t('prep_bulk_rules'), t('prep_bulk_rules_tip')], [t('prep_bulk_1080p'), t('prep_bulk_1080p_tip')],
-              [t('prep_bulk_rename'), t('prep_bulk_rename_tip')], [t('prep_act_queue'), t('prep_bulk_queue_tip')]];
+              [t('prep_bulk_rename'), t('prep_bulk_rename_tip')], [t('prep_bulk_size'), t('prep_bulk_size_tip')], [t('prep_act_queue'), t('prep_bulk_queue_tip')]];
     },
     prepDetailHelp() {
       const s = this.prepDetail.src;
@@ -2051,14 +2113,18 @@ const HB_APP = createApp({
     effectiveWorkersView() {
       if (this.workersPlacementMode === 'hidden') return 'hidden';
       if (this.workersPlacementMode === 'compact' || this.windowWidth < 1024) return 'compact';
-      // 2.16.0-dev.8: panel jen do volného okraje vedle obsahu (1640 px + 2 × (16 rem + 20 px) ≈ 2 240 px) – obsah se nezúží
-      const sideFits = this.windowWidth >= 2240;
+      // 2.16.0-dev.8: panel jen do volného okraje vedle obsahu (1640 px + 2 × (16 rem + 20 px) ≈ 2 240 px) – obsah se nezúží.
+      // S širší stránkou volný okraj není a obsah panelu uhne (sideIn, 2.20.0-dev.20); na tabulky mu zbyde aspoň 1 280 px.
+      const sideFits = this.windowWidth >= (this.pageWidth === 'normal' ? 2240 : 1600);
       if (this.workersPlacementMode === 'sidebar') return sideFits ? 'sidebar' : 'compact';
       if (this.headerOverflowing) {
         return sideFits ? 'sidebar' : 'compact';
       }
       return 'bubbles';
     },
+    sideIn() { return this.pageWidth !== 'normal' && this.effectiveWorkersView === 'sidebar'; },
+    // obsah stránky aspoň 1 900 px: karty ve Frontě mají štítky vedle názvu, workery jsou ve dvou sloupcích
+    pageXl() { return Math.min({ normal: 1600, wide: 2000, full: 1e9 }[this.pageWidth], this.windowWidth - 40 - (this.sideIn ? 276 : 0)) >= 1900; },
     totalQueueCount() { return (this.state.queue || []).length; },
     totalActiveCount() { return (this.state.queue || []).filter(j => RUNNING_STATES.includes(j.status)).length; },
     totalFrozenActiveCount() { return (this.state.queue || []).filter(j => RUNNING_STATES.includes(j.status) && j.is_paused).length; },
@@ -2736,6 +2802,12 @@ const HB_APP = createApp({
     headerNotice() { const v = this.headerOperationalNotices; return v[this.hdrNotice % (v.length || 1)] || null; }
   },
   watch: {
+    prepBusy(m) {
+      if (!m.size) { if (this.prepBatch.length) this.prepBatch = []; return; }
+      const b = new Set(this.prepBatch), n = b.size;
+      for (const id of m.keys()) b.add(id);
+      if (b.size > n) this.prepBatch = [...b];
+    },
     themeNow() { this.applyTheme(); },
     // 2.16.0-dev.18 (N11): po změně zdrojů, hledání a filtrů se počítadlo nových řádků počítá znovu
     logsFilterSig() { this.logsNewCount = 0; this.logsShown = LOGS_PAGE; this.confirmingClearLogs = false; if (this.logsAutoScroll && !this.logsUserScrolled) this.scrollLogsToBottom(); },
@@ -2860,6 +2932,7 @@ const HB_APP = createApp({
       return { kind, n, of, last, text: of > 1 ? `${name} ${n}/${of}` : name, tip: this.t('job_step_tip_' + (kind || 'other')) };
     },
     jobProg(job) {
+      if (job && job.turn) return 0;
       const s = this._jobLive(job);
       return s ? s.shown : Math.max(0, Math.min(100, Number(job?.progress) || 0));
     },
@@ -3290,9 +3363,7 @@ const HB_APP = createApp({
     },
     onUnifiedSearchInput() {
       this.resetFilterPages();
-      if (this.searchInCompleted && this.historyList.length === 0) {
-        this.fetchHistory();
-      }
+      if (this.searchInCompleted && this.histPart()) this.fetchHistory();
     },
     // 4K úloha, kterou žádný worker nevezme (žádný povolený worker se 4K a aspoň 4 sloty) – P2
     async loadDbBackups() {
@@ -4533,7 +4604,7 @@ const HB_APP = createApp({
       // používáme klidovou šířku pravých tlačítek + pevnou rezervu (185 px) pro hover rozbalení,
       // aby najetí myší na Ko-fi / Pauzu / Příjem úloh nikdy neposunulo bubliny workerů mimo hlavičku.
       this.windowWidth = window.innerWidth;
-      this.measureBubbleContent();
+      if (this.windowWidth >= 1024) this.measureBubbleContent();                // na telefonu bubliny nejsou, měření by jen zdržovalo (2.20.0-dev.18)
       if (this.workersPlacementMode !== 'auto') return;
       const n = this.onlineWorkers.length;
       if (n === 0) { this.headerOverflowing = false; return; }
@@ -4640,6 +4711,7 @@ const HB_APP = createApp({
         this.$nextTick(() => this.checkHeaderWorkersOverflow());
       }
       if (take('sidebar_side')) this.sidebarSide = p.sidebar_side === 'left' ? 'left' : 'right';
+      if (take('page_width') && p.page_width !== this.pageWidth) this.applyPageWidth(p.page_width);
       if (take('theme')) this.uiTheme = UI_THEMES.includes(p.theme) ? p.theme : 'dark';
       if (take('logo_motion')) this.logoMotion = ['on', 'events', 'off'].includes(p.logo_motion) ? p.logo_motion : 'on';
       if (take('help_detailed')) this.helpDetailed = Boolean(p.help_detailed);
@@ -4683,6 +4755,12 @@ const HB_APP = createApp({
     },
     saveWorkersPlacementMode() { this.saveUiPref('workers_placement', this.workersPlacementMode); this.$nextTick(() => this.checkHeaderWorkersOverflow()); },
     setSidebarSide(s) { this.sidebarSide = s; this.saveUiPref('sidebar_side', s); },
+    setPageWidth(w) { this.applyPageWidth(w); this.saveUiPref('page_width', w); },
+    applyPageWidth(w) {
+      this.pageWidth = PAGE_WIDTHS.includes(w) ? w : 'normal';
+      document.documentElement.setAttribute('data-width', this.pageWidth);
+      this.$nextTick(() => this.checkHeaderWorkersOverflow());
+    },
     saveCardDisplaySettings() {
       this.saveUiPref('card_dest', this.cardShowDestPath);
       this.saveUiPref('card_preset', this.cardShowPreset);
@@ -5381,6 +5459,8 @@ const HB_APP = createApp({
         this.prep.live = d.live || {};
         this.prep.grain = d.grain || {};
         this.prep.roles = d.roles || {};
+        this.prep.size = d.size || {};
+        this.prep.grainEps = d.grain_eps || 4;
         this.prep.engine = d.engine || {};
         if (d.task) this.prepTaskSync(d.task);
         if (d.drafts) this.prep.drafts = d.drafts;
@@ -5412,7 +5492,7 @@ const HB_APP = createApp({
       this._prepTimer = setTimeout(async () => {
         if (!document.hidden) await this.prepFetch(false);
         this.prepSchedule();
-      }, onTab ? (this.prepActiveCount > 0 ? 1500 : 6000) : 5000);
+      }, onTab ? (this.prepActiveCount > 0 ? 1500 : this.prepBusy.size ? 2000 : 6000) : 5000);
     },
     async prepOpenPicker() {
       const p = this.prepPicker;
@@ -6299,15 +6379,18 @@ const HB_APP = createApp({
     prepState(row) {
       // štítek stavu práce: Načítá se, Zkontrolovat, Připraveno, Ve frontě, Převedeno, Nenalezeno, Chyba načtení
       const k = (row && row.state && row.state.k) || 'loading';
-      const cls = {
+      const cls0 = {
         loading: 'bg-sky-950/60 border-sky-500/70 text-sky-200 hb-sync-pulse',
         review: 'bg-amber-950/60 border-amber-500/80 text-amber-200',
+        measure: 'bg-sky-950/60 border-sky-500/70 text-sky-200',
         ready: 'bg-slate-900 border-slate-400 text-slate-100',
         queued: 'bg-sky-950/60 border-sky-600/70 text-sky-200',
         done: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200',
         missing: 'bg-slate-800 border-slate-600 text-slate-300',
         error: 'bg-rose-950/60 border-rose-600/70 text-rose-300'
-      }[k] || 'bg-slate-900 border-slate-600 text-slate-300';
+      }, cls = cls0[k] || 'bg-slate-900 border-slate-600 text-slate-300';
+      const busy = k === 'loading' && PREP_ACTIVE.includes(row.status) ? this.prepBusy.get(row.id) : null;
+      if (busy && !busy.run) return { k, label: this.t('prep_state_wait_read'), cls: cls0.measure, job: 0 };
       const label = (k === 'error' && row.status === 'cancelled') ? this.t('prep_st_cancelled') : this.t('prep_state_' + k);
       // 2.16.0-dev.28: „Převádí se“ místo „Ve frontě“ a číslo úlohy, na kterou štítek vede (job)
       if (k === 'queued') {
@@ -6315,6 +6398,10 @@ const HB_APP = createApp({
         return run ? { k, run: true, job: run, ...this.prepRunLook(), label: this.t('prep_state_running') } : { k, label, cls, job: ids[0] || 0 };
       }
       if (k === 'ready' && row.state.send) return { k, label: this.t('prep_state_send'), cls: 'bg-sky-950/60 border-sky-600/70 text-sky-200', job: 0 };
+      if (k === 'ready') {                                             // preset teprve vybere měření zrna: ještě není Připraveno (2.20.0-dev.17)
+        const d = this.prepAllJobs(row).filter(j => j.kind === 'draft');
+        if (d.length && d.every(j => this.prepJobK(j) === 'measure')) return d.length === 1 ? this.prepJobState(d[0], row) : { k: 'measure', label: this.t('prep_state_measure'), cls: cls0.measure, job: 0 };
+      }
       return { k, label, cls, job: (k === 'done' && row.state.done_job) || 0 };
     },
     prepRunLook() { return { cls: 'hb-chip-run' }; },
@@ -6330,7 +6417,28 @@ const HB_APP = createApp({
       const ks = ids.map(i => this.prepSentKind(sent.get(Number(i)) || { k: 'queued', job: i }));
       return ks.length ? [...new Set(ks)] : ['queued'];
     },
-    prepJobState(j) {
+    // Preset úlohy teprve vybere měření zrna (2.20.0-dev.17): do té doby to není „Připraveno“ a preset podle roku se neukazuje jako hotová věc
+    prepBusyCls(b) { return b ? (b.run ? 'hb-row-run' : b.what === 'size' ? '' : 'hb-row-wait') : ''; },
+    prepGroupBusy(g) {
+      // série: zrno se měří jen na několika dílech, ostatní úkony se počítají přes všechny díly
+      const bs = g.rows.map(r => this.prepBusy.get(r.id)).filter(Boolean);
+      if (!bs.length) return null;
+      const b = bs.find(x => x.run) || bs[0], part = bs.filter(x => x.what === b.what).reduce((a, x) => a + (x.f || 0), 0), n = g.rows.length;
+      if (b.what === 'size') return { what: b.what, run: bs.some(x => x.run), f: part / bs.length || null, w: '' };
+      const need = b.what === 'grain' ? Math.min(this.prep.grainEps || 4, n) : n;
+      const done = b.what === 'grain' ? g.rows.filter(r => (r.jobs || []).some(j => j.grain && j.grain.s != null)).length : n - bs.length;
+      return { what: b.what, run: bs.some(x => x.run), f: Math.min(1, (Math.min(done, need) + part) / need) || null, w: '' };
+    },
+    prepNowText(x) { return [this.t('prep_now_' + x.what), x.name, x.f > 0 ? Math.round(x.f * 100) + ' %' : '', x.w].filter(Boolean).join(' · '); },
+    prepMeasuring(j) { return Boolean(j) && j.kind !== 'sent' && j.hold === true; },
+    prepJobK(j) { return this.prepMeasuring(j) && j.k === 'ready' && !j.send ? 'measure' : j.k; },
+    prepPresetVal(j) { return this.prepMeasuring(j) ? '__hold' : j.preset_key || ''; },
+    prepEstOf(j) { return this.prepMeasuring(j) ? null : j.est; },
+    prepJobState(j, row) {
+      if (this.prepJobK(j) === 'measure') {
+        const x = row ? (this.prep.grain || {})[row.id + ':' + (j.title || 1)] : null, run = Boolean(x) && x.st !== 'wait';
+        return { k: 'measure', job: 0, label: !run ? this.t('prep_state_measure_wait') : this.t('prep_state_measure') + (x.f > 0 ? ' ' + Math.round(x.f * 100) + ' %' : ''), cls: 'bg-sky-950/60 border-sky-500/70 text-sky-200' + (run ? ' hb-sync-pulse' : '') };
+      }
       if (j.send && j.k === 'ready') return { label: this.t('prep_state_send'), cls: 'bg-sky-950/60 border-sky-600/70 text-sky-200' };
       return j.k === 'review'
         ? { label: this.t('prep_state_review'), cls: 'bg-amber-950/60 border-amber-500/80 text-amber-200' }
@@ -6419,6 +6527,10 @@ const HB_APP = createApp({
     fmtN1(x) { return Number(x || 0).toLocaleString(this.uiLang === 'cs' ? 'cs-CZ' : 'en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }); },
     prepRfDelta(x) { const n = Number(x) || 0; return (n > 0 ? '+' : (n < 0 ? '−' : '')) + Math.abs(n).toLocaleString(this.uiLang === 'cs' ? 'cs-CZ' : 'en-US'); },
     prepGrainLvl(s) { const i = this.prepGrain.max.findIndex(m => Number(s) < m); return i < 0 ? this.prepGrain.max.length : i; },
+    prepGrainKind(s, year) {                                         // druh obrazu pro sílu zrna; „podle roku“ = do hranice Analog, jinak Digital (2.20.0-dev.19)
+      const k = this.prepGrain.kind[this.prepGrainLvl(s)];
+      return k !== 'year' ? k : Number(year) > 0 && Number(year) <= this.prepYears.analog_until ? 'analog' : 'digital';
+    },
     prepGrainText(w) {
       const lvl = this.t('prep_grain_lvl_' + (w.lvl === undefined ? this.prepGrainLvl(w.s) : w.lvl));
       return w.rf ? this.t('prep_preset_why_grain_rf', this.fmtN1(w.s), lvl, this.prepRfDelta(w.rf)) : this.t('prep_preset_why_grain', this.fmtN1(w.s), lvl);
@@ -6428,10 +6540,14 @@ const HB_APP = createApp({
       const g = j.grain || {}, w = j.preset_why || {}, out = [];
       if (g.s === undefined && w.sn === undefined) return '';
       const s = g.d !== undefined ? g.d : g.s;
-      if (chosen && s !== undefined) out.push(this.t('prep_grain_tip_pick', this.fmtN1(s), this.t('set_ptab_kind_' + this.prepGrain.kind[this.prepGrainLvl(s)])));
+      if (chosen && s !== undefined) {
+        const y = (w.rec || w).year, k = this.t('set_ptab_kind_' + this.prepGrainKind(s, y));
+        out.push(y && this.prepGrain.kind[this.prepGrainLvl(s)] === 'year' ? this.t('prep_grain_tip_pick_fy', this.fmtN1(s), y, k) : this.t('prep_grain_tip_pick', this.fmtN1(s), k));
+      }
       if (!chosen && w.sn) out.push(this.t('prep_grain_tip_season', w.sn));
       if (g.n) out.push(this.t('prep_grain_tip', g.n, this.fmtN1(g.lo), this.fmtN1(g.hi)));
-      if (!chosen && w.ykind && w.ykind !== w.kind) out.push(this.t('prep_grain_tip_year', w.year, this.t('set_ptab_kind_' + w.ykind)));
+      if (!chosen && w.fy) out.push(this.t('prep_grain_tip_fy', w.year));
+      else if (!chosen && w.ykind && w.ykind !== w.kind) out.push(this.t('prep_grain_tip_year', w.year, this.t('set_ptab_kind_' + w.ykind)));
       return out.join('\n');
     },
     // Odhad velikosti výsledku (2.20.0-dev.1); warn = nejspíš nebude o moc menší než zdroj
@@ -6446,9 +6562,20 @@ const HB_APP = createApp({
     prepEst(e) {
       if (!e || !e.b) return null;
       const gb = this.estGb;                                         // změřeno na ukázkách (2.20.0-dev.16), nebo odhad z historie
-      const tip = [e.m ? this.t(e.nr ? 'prep_est_tip_near' : 'prep_est_tip_test', e.m, gb(e.lo), gb(e.hi)) : this.t(e.src ? 'prep_est_tip_src' : 'prep_est_tip', gb(e.lo), gb(e.hi), this.formatBytes(e.src))];
+      const tip = [e.m ? this.t(e.nr ? 'prep_est_tip_near' : 'prep_est_tip_test', e.m, gb(e.lo), gb(e.hi)) : this.t(e.un ? 'prep_est_tip_new' : e.src ? 'prep_est_tip_src' : 'prep_est_tip', gb(e.lo), gb(e.hi), this.formatBytes(e.src))];
       if (e.rf2) tip.push(this.t('prep_est_tip_rf', Number(e.rf2).toLocaleString(this.uiLang === 'cs' ? 'cs-CZ' : 'en-US'), gb(e.b2)));
-      return { text: '≈ ' + gb(e.b), tip: tip.join('\n'), warn: Boolean(e.warn) };
+      return { text: '≈ ' + gb(e.b) + (e.un ? ' ?' : ''), tip: tip.join('\n'), warn: Boolean(e.warn) };          // „?“ = s takovým nastavením kodéru se tu ještě nepřevádělo (2.20.0-dev.17)
+    },
+    // Změřené zrno u úlohy ve Frontě, v Dokončených a v detailu (2.20.0-dev.17); starší úlohy znají jen sílu
+    jobGrainNote(job) {
+      const g = job && job.grain, tip = [];
+      if (!g) return null;
+      if (g.sn) tip.push(this.t('prep_grain_tip_season', g.sn));
+      if (g.n) tip.push(this.t('prep_grain_tip', g.n, this.fmtN1(g.lo), this.fmtN1(g.hi)));
+      if (g.fy) tip.push(this.t('prep_grain_tip_fy', g.fy));
+      else if (g.yk) tip.push(this.t('prep_grain_tip_year', g.yr, this.t('set_ptab_kind_' + g.yk)));
+      if (g.rf) tip.push(this.t('ed_grain_rf', this.prepRfDelta(g.rf)) + '.');
+      return { t: this.t('prep_preset_why_grain', this.fmtN1(g.s), this.t('prep_grain_lvl_' + (g.l === undefined ? this.prepGrainLvl(g.s) : g.l))), tone: 'slate', tip: tip.join('\n') };
     },
     prepRolesNote(row, j) {
       // porovnává se zvuk stop: komentář a zvukový popis se teprve poznají (2.20.0-dev.3)
@@ -6457,7 +6584,7 @@ const HB_APP = createApp({
     },
     prepGrainNote(row, j) {
       // preset je zatím podle roku: zrno se měří, teprve se změří, nebo se to nepovedlo
-      if (j.kind === 'sent' || j.hold === 'roles' || !(j.hold || (j.grain && j.grain.err && this.setS.prep_grain !== false))) return '';
+      if (j.kind === 'sent' || j.hold === 'roles' || this.prepJobK(j) === 'measure' || !(j.hold || (j.grain && j.grain.err && this.setS.prep_grain !== false))) return '';
       const x = (this.prep.grain || {})[row.id + ':' + (j.title || 1)];
       if (!x || x.st === 'wait') return this.t(j.hold ? 'prep_grain_wait' : 'prep_grain_err');
       return x.f > 0 ? this.t('prep_grain_run', Math.round(x.f * 100)) : this.t('prep_grain_run0');
@@ -6471,8 +6598,13 @@ const HB_APP = createApp({
     },
     prepPresetWhy(j) {
       // proč tento preset (sloupec Preset): podle roku, pro sérii, zvoleno, výchozí z Nastavení …
-      const w = j.preset_why || {};
+      const w = j.preset_why || {}, s = j.grain ? (j.grain.d !== undefined ? j.grain.d : j.grain.s) : undefined;
+      if (j.kind === 'sent') {                                       // odeslaná úloha: jen zrno, ať jde dohledat i později (2.20.0-dev.17)
+        if (w.reason === 'grain' && w.key === j.preset_key) return { text: this.prepGrainText(w), tip: this.prepGrainTip(j) };
+        return s === undefined ? { text: '' } : { text: this.t('prep_preset_why_grain', this.fmtN1(s), this.t('prep_grain_lvl_' + this.prepGrainLvl(s))), tip: this.prepGrainTip(j, true) };
+      }
       if (!j.preset_key) return { text: this.t('prep_preset_pick'), warn: true };
+      if (this.prepMeasuring(j)) return { text: '', warn: false };
       if (w.key && w.key !== j.preset_key) {
         return { text: j.variant === '1080p' ? this.t('prep_preset_why_1080p') : this.t('prep_preset_why_chosen'), warn: false, tip: this.prepGrainTip(j, true) };
       }
@@ -6621,6 +6753,7 @@ const HB_APP = createApp({
     prepQueueRowLabel(row) {
       const q = (row.jobs || []).filter(j => this.prepJobCanQueue(j)), force = q.some(j => j.k === 'review');
       if (this.prepQueueArmed(q)) return this.t('ed_queue_anyway');
+      if (!force && q.length && q.every(j => this.prepMeasuring(j))) return this.t('prep_act_queue_hold');
       if ((row.jobs || []).length > 1) return this.t(force ? 'prep_queue_force' : 'prep_act_queue_n', q.length);
       return this.t(force ? 'prep_act_queue_force' : 'prep_act_queue');
     },
@@ -6724,8 +6857,8 @@ const HB_APP = createApp({
     },
     // Štítek stavu v Přípravě (2.16.0-dev.28): Ve frontě / Převádí se / Chyba → Fronta, Převedeno → Dokončené; úloha tam
     // několikrát zapulzuje. Mezitím doběhlou úlohu najde v Dokončených.
-    prepGo(st) { if (st && st.job) { this.prepDetail.open = false; this.jobReveal(st.job, st.k === 'done'); } },
-    prepGoTip(st) { return st && st.job ? this.t(st.k === 'done' ? 'prep_act_open_done' : 'prep_act_open_job') + ' (#' + st.job + ')' : ''; },
+    prepGo(st) { if (st && st.job) { this.prepDetail.open = false; this.jobReveal(st.job, ['done', 'trial'].includes(st.k)); } },
+    prepGoTip(st) { return st && st.job ? this.t(['done', 'trial'].includes(st.k) ? 'prep_act_open_done' : 'prep_act_open_job') + ' (#' + st.job + ')' : ''; },
     async jobReveal(id, done) {
       id = Number(id || 0);
       if (!id) { this.switchTab('queue'); return; }
@@ -6832,24 +6965,25 @@ const HB_APP = createApp({
       const k = this.prepSentKind(j);
       if (k === 'running') return { k, job: j.job, label: this.t('prep_job_st_running', j.job), ...this.prepRunLook() };
       if (k === 'done') return { k, job: j.job, label: j.done_at ? this.t('prep_job_st_done_at', this.prepFmtDate(j.done_at)) : this.t('prep_state_done'), cls: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200' };
+      if (k === 'trial') return { k, job: j.job, label: j.done_at ? this.t('prep_job_st_trial_at', this.prepFmtDate(j.done_at)) : this.t('prep_job_st_trial'), cls: 'bg-slate-900 border-slate-600 text-slate-300' };
       if (k === 'failed') return { k, job: j.job, label: this.t('prep_job_st_failed', j.job), cls: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
       return { k, job: j.job, label: this.t('prep_job_st_queued', j.job), cls: 'bg-sky-950/60 border-sky-600/70 text-sky-200' };
     },
-    prepAnyJobState(j) { return j.kind === 'sent' ? this.prepSentState(j) : this.prepJobState(j); },
+    prepAnyJobState(j, row) { return j.kind === 'sent' ? this.prepSentState(j) : this.prepJobState(j, row); },
     prepRowSummary(row) {
       // souhrn zdroje s víc úlohami (N8): „Ve frontě 3 · Zkontrolovat 1 · Připraveno 1 · Převedeno 1“
       const all = this.prepAllJobs(row);
       if (all.length < 2) return [];
       const c = {}, job = {};
       for (const j of all) {
-        const k = j.kind === 'sent' ? this.prepSentKind(j) : j.k;
+        const k = j.kind === 'sent' ? this.prepSentKind(j) : this.prepJobK(j);
         c[k] = (c[k] || 0) + 1;
         if (j.kind === 'sent' && !job[k]) job[k] = j.job;                 // štítek vede na první úlohu v tom stavu
       }
       const cls = { running: this.prepRunLook().cls, queued: 'bg-sky-950/60 border-sky-600/70 text-sky-200', review: 'bg-amber-950/60 border-amber-500/80 text-amber-200',
-        ready: 'bg-slate-900 border-slate-400 text-slate-100', done: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200',
-        failed: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
-      return ['running', 'queued', 'review', 'ready', 'done', 'failed'].filter(k => c[k]).map(k => ({ k, n: c[k], job: job[k] || 0, label: this.t('prep_sum_' + k, c[k]), cls: cls[k] }));
+        measure: 'bg-sky-950/60 border-sky-500/70 text-sky-200', ready: 'bg-slate-900 border-slate-400 text-slate-100', done: 'bg-emerald-900/50 border-emerald-500/70 text-emerald-200',
+        trial: 'bg-slate-900 border-slate-600 text-slate-300', failed: 'bg-rose-950/60 border-rose-600/70 text-rose-300' };
+      return ['running', 'queued', 'review', 'measure', 'ready', 'done', 'trial', 'failed'].filter(k => c[k]).map(k => ({ k, n: c[k], job: job[k] || 0, label: this.t('prep_sum_' + k, c[k]), cls: cls[k] }));
     },
     prepToggleSeries(g) { this.prepOpenSeries = { ...this.prepOpenSeries, [g.key]: !this.prepOpenSeries[g.key] }; },
     prepToggleShow(g) { this.prepShutShows = { ...this.prepShutShows, [g.key]: !this.prepShutShows[g.key] }; },
@@ -6862,13 +6996,16 @@ const HB_APP = createApp({
     },
     prepGroupTitle(g) { return g.show + (g.type === 'series' && g.season != null ? ' · ' + this.t('prep_series_season', g.season) : ''); },
     prepGroupSub(g) { return g.type === 'show' ? this.t('prep_show_sub', g.seasons, g.rows.length) : this.t('prep_series_eps', g.rows.length); },
+    prepGroupMeasuring(g) { return g.rows.length > 0 && g.rows.every(r => this.prepMeasuring(this.prepMainJob(r))); },
     prepGroupMixed(g) { return new Set(g.rows.map(r => (this.prepMainJob(r) || this.prepAllJobs(r)[0] || {}).preset_key || '')).size > 1; },
     // Do fronty pro celou sérii i seriál (2.19.0-dev.4): připravené díly v pořadí tabulky. Na díly ke kontrole se zeptá pod
     // řádkem stejně jako lišta výběru.
     prepGroupJobs(g) { return g.rows.flatMap(r => this.prepRowQueue(r)); },
-    prepGroupReady(g) { const q = this.prepGroupJobs(g), n = q.filter(j => j.k === 'ready').length; return { n: n || q.length, force: !n && q.length > 0, armed: this.prepQueueArmed(q) }; },
+    prepGroupReady(g) { const q = this.prepGroupJobs(g), n = q.filter(j => j.k === 'ready').length; return { n: n || q.length, force: !n && q.length > 0, hold: q.length > 0 && q.every(j => this.prepMeasuring(j)), armed: this.prepQueueArmed(q) }; },
+    prepJobQueueLabel(j) { return this.t(j.k === 'review' ? 'prep_act_queue_force' : this.prepMeasuring(j) ? 'prep_act_queue_hold' : 'prep_act_queue'); },
     prepGroupQueueLabel(g) {
       const x = this.prepGroupReady(g);
+      if (!x.armed && !x.force && x.hold) return this.t('prep_act_queue_hold');
       return x.armed ? this.t('ed_queue_anyway') : this.t(x.force ? 'prep_queue_force' : 'prep_act_queue_n', x.n);
     },
     prepQueueGroup(g) {
@@ -6885,7 +7022,7 @@ const HB_APP = createApp({
         c[k] = (c[k] || 0) + 1;
         if (!job[k]) job[k] = st.job;
       }
-      const order = ['review', 'loading', 'error', 'ready', 'running', 'queued', 'done', 'missing'];
+      const order = ['review', 'loading', 'error', 'measure', 'ready', 'running', 'queued', 'done', 'missing'];
       const k = order.find(x => c[x]) || 'loading';
       return { k, job: job[k] || 0, label: this.t('prep_state_' + k) + ' ' + c[k] + '/' + g.rows.length,
         cls: k === 'running' ? this.prepRunLook().cls : this.prepState({ state: { k } }).cls };
@@ -6893,6 +7030,7 @@ const HB_APP = createApp({
     prepSeriesPresetKey(g) {
       // společný preset dílů ve skupině (nebo '' – různé / bez presetu)
       // i z odeslaných úloh (2.16.0-dev.28 – po Do fronty zůstalo jen „Preset pro sérii…“)
+      if (this.prepGroupMeasuring(g)) return '__hold';
       const keys = new Set(g.rows.map(r => (this.prepMainJob(r) || this.prepAllJobs(r)[0] || {}).preset_key || ''));
       return keys.size === 1 ? [...keys][0] : '';
     },
@@ -7108,16 +7246,16 @@ const HB_APP = createApp({
       const v = ev && ev.target ? ev.target.value : '';
       if (v === '__more') {
         this.prepPresetAll = { ...this.prepPresetAll, [j.draft]: true };
-        if (ev && ev.target) ev.target.value = j.preset_key || '';
+        if (ev && ev.target) ev.target.value = this.prepPresetVal(j);
         return;
       }
-      if (!v || v === j.preset_key || this.prepBulkBusy) { if (ev && ev.target) ev.target.value = j.preset_key || ''; return; }
+      if (!v || v === '__hold' || (v === j.preset_key && !this.prepMeasuring(j)) || this.prepBulkBusy) { if (ev && ev.target) ev.target.value = this.prepPresetVal(j); return; }
       this.prepBulkBusy = 'preset';
       try {
         const rec = v === '__rec';                                     // zpátky na doporučený: úloha znovu z výchozího presetu a pravidel stop
         const d = await this.prepPost('/api/v2/prep/bulk', { action: 'preset', draft_ids: [j.draft], value: rec ? '' : v });
         if (d) this.toast(this.t(rec ? 'toast_prep_rec' : 'toast_prep_bulk_preset', d.done || 0), d.done ? 'success' : 'warn');
-        if (ev && ev.target) ev.target.value = j.preset_key || '';
+        if (ev && ev.target) ev.target.value = this.prepPresetVal(j);
       } finally {
         this.prepBulkBusy = '';
         this.prepFetch(true);
@@ -7519,7 +7657,7 @@ const HB_APP = createApp({
     prepBulkPreset(ev, scope) {
       // 2.16.0-dev.15 (P8): výběr zůstane ukazovat zvolený preset (hodnota se po uložení vykreslí z úloh)
       const v = ev && ev.target ? ev.target.value : '';
-      if (v) this.prepBulk('preset', v === '__rec' ? '' : v, scope);
+      if (v && v !== '__hold') this.prepBulk('preset', v === '__rec' ? '' : v, scope);
     },
     prepBulkRf(ev, scope) {
       const v = ev && ev.target ? ev.target.value : '';
@@ -7527,8 +7665,8 @@ const HB_APP = createApp({
     },
     // Současný preset a RF úloh (P8): stejné u všech → hodnota, různé → „*“ (ukáže „různé“), žádné → ""
     prepScopeVals(jobs) {
-      const ps = [...new Set((jobs || []).map(j => j.preset_key || ''))];
-      const rfs = [...new Set((jobs || []).map(j => (j.rf == null ? '' : String(Number(j.rf)))))];
+      const ps = [...new Set((jobs || []).map(j => this.prepPresetVal(j)))];
+      const rfs = [...new Set((jobs || []).map(j => (j.rf == null || this.prepMeasuring(j) ? '' : String(Number(j.rf)))))];
       return { preset: ps.length === 1 ? ps[0] : (ps.length ? '*' : ''), rf: rfs.length === 1 ? rfs[0] : (rfs.length ? '*' : '') };
     },
     prepFilmJobs(jobs) {
@@ -7563,6 +7701,7 @@ const HB_APP = createApp({
     },
     async prepSeriesPresetChange(g, ev, whole) {
       const v = ev && ev.target ? ev.target.value : '';
+      if (v === '__hold') return;
       await this.prepSeriesSetPreset(g, v === '__rec' ? 'auto' : v, whole);          // auto = zapamatovaný preset pryč a všechny díly na doporučený
       if (v === '__rec') ev.target.value = this.prepSeriesPresetKey(g);
     },
@@ -8338,6 +8477,16 @@ const HB_APP = createApp({
       if (s.state === 'worker' && s.worker) return this.t('frames_by_worker', s.worker);
       if (s.state === 'local') return this.t('frames_by_manager');
       return this.t('frames_wait_worker');
+    },
+    // Změřit velikost všech vybraných úloh na ukázkách filmu, nebo měření zastavit (2.20.0-dev.19); postup je v řádcích a nahoře v souhrnu
+    async prepSizeBulk() {
+      const stop = this.prepSelSizing;
+      const r = await this.apiFetch('/api/v2/prep/size/bulk', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ draft_ids: this.prepSelJobIds, stop }) }, 120000);
+      const d = r.ok ? await r.json().catch(() => ({})) : {};
+      if (!d.ok) this.toast(this.framesErrText(d.err), 'error');
+      else if (!stop) this.toast(d.n ? this.t('toast_prep_size', d.n) : this.t('toast_prep_size_none'), d.n ? 'success' : 'info');
+      await this.prepFetch(true);
+      this.prepSchedule();
     },
     framesErrText(code) {
       const k = 'frames_err_' + String(code || 'failed');
@@ -9857,16 +10006,10 @@ const HB_APP = createApp({
       if (t === 'changelog') { t = 'settings'; settingsSec = 'changelog'; }
       if (t === 'import') { t = 'queue'; }
       if (t === 'workers' && (this.state.workers || []).length === 0) {
-        // žádný worker: „+“ Přidat worker jemně zapulzuje (stejně jako + ve Frontě)
+        // žádný worker: „+“ Přidat worker jemně zapulzuje
         this.pulseAddWorkerBtn = true;
         clearTimeout(this._pulseAddWorkerTimer);
         this._pulseAddWorkerTimer = setTimeout(() => { this.pulseAddWorkerBtn = false; }, 6000);
-      }
-      if (t === 'queue' && this.totalQueueCount === 0) {
-        // prázdná fronta: tlačítko + jemně zapulzuje, ať je vidět, kudy přidat úlohy
-        this.pulseAddBtn = true;
-        clearTimeout(this._pulseAddTimer);
-        this._pulseAddTimer = setTimeout(() => { this.pulseAddBtn = false; }, 6000);
       }
       this.closeMoreActions();
       const prevTab = this.activeTab;
@@ -9886,7 +10029,7 @@ const HB_APP = createApp({
         this.searchInCompleted = true;
         if (!this.prep.loaded) this.prepFetch(true);
         this.resetFilterPages();
-        if (this.historyList.length === 0) {
+        if (this.histPart()) {
           this.fetchHistory().then(() => this.$nextTick(() => this.pruneUnavailableFilters()));
         } else {
           this.$nextTick(() => this.pruneUnavailableFilters());
@@ -10349,133 +10492,14 @@ const HB_APP = createApp({
       const ctrl = this._stateCtrl = new AbortController();
       const tid = setTimeout(() => ctrl.abort(), 8000);
       try {
-        const r = await this.apiFetch('/api/v2/state', { cache: 'no-store', signal: ctrl.signal });
-        if (r.ok) {
-          const d = await r.json();
-          // stránka už čeká na přenačtení kvůli nové verzi Manageru: stav nové verze nevykreslovat (2.16.0-dev.4) –
-          // první sekundy po restartu Manageru (bez workerů) by jinak na chvíli ukázaly chybu ve staré stránce
-          if (window._hbReloadingForVersion) return;
-          const srvVer = String(d.version || d.manager_version || '').trim();
-          if (srvVer) {
-            if (!window._hbInitialVersion) {
-              window._hbInitialVersion = srvVer;
-            } else if (srvVer !== window._hbInitialVersion && !window._hbReloadingForVersion) {
-              window._hbReloadingForVersion = true;
-              (async () => {
-                try {
-                  if (window.caches && typeof window.caches.keys === 'function') {
-                    const cacheNames = await window.caches.keys();
-                    await Promise.all(cacheNames.map(k => window.caches.delete(k)));
-                  }
-                } catch (e) {}
-                try {
-                  await fetch(window.location.href, { cache: 'reload', credentials: 'same-origin' });
-                } catch (e) {}
-                window.location.reload();
-              })();
-              return;
-            }
-          }
-          if (!d.settings) d.settings = {};
-          const curSec = this.state?.settingsSection || 'general';
-          d.settingsSection = SETTINGS_SECTIONS.includes(curSec) ? curSec : 'general';  // jediný seznam sekcí (dřív zde zastaralý → skok na Obecné)
-          const prevComp = this.state.analytics?.completed_count || 0;
-          // Periodický polling NIKDY nepřepisuje rozpracovaná ani právě uložená nastavení
-          // (ani při race condition mezi probíhajícím GETem a POST update_settings).
-          if ((this.isSettingsEditLocked() || fetchSettingsSeq !== this._settingsMutationSeq) && this.state.settings) {
-            d.settings = this.state.settings;
-          } else {
-            this.settingsSnapshot = JSON.stringify(d.settings);
-          }
-          // Nevracet rozpracovanou hodnotu max_slots, pokud uživatel právě píše do pole na kartě workeru.
-          const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-          if (activeEl && activeEl.tagName === 'INPUT' && typeof activeEl.name === 'string' && activeEl.name.startsWith('slots_') && Array.isArray(d.workers)) {
-            const focusedWorker = activeEl.name.slice(6);
-            const prevW = (this.state?.workers || []).find(w => w.worker_name === focusedWorker);
-            const nextW = d.workers.find(w => w.worker_name === focusedWorker);
-            if (prevW && nextW) nextW.max_slots = prevW.max_slots;
-          }
-          this._stateAt = Date.now();                // kdy a po kolikáté přišel stav (průběh po návratu na stránku)
-          this._stateSeq = (this._stateSeq || 0) + 1;
-          this.state = d;
-          this.stateLoaded = true;
-          this.pageBackDone();
-          this.wakeNote();
-          {
-            // logo: jedno kolo animace po otevření Manageru a při každém nově spuštěném převodu
-            const act = this.totalActiveCount;
-            if (this._logoActPrev === undefined || act > this._logoActPrev) this.playLogoFx('cycle');
-            this._logoActPrev = act;
-          }
-          {
-            // nový worker čeká na schválení → upozornit (jen při nárůstu, ne při načtení stránky)
-            const pend = (((d.security || {}).workers || {}).entries || []).filter(r => r.status === 'pending').length;
-            if (this._wkPendPrev !== undefined && pend > this._wkPendPrev) this.toast(this.t('toast_sec_wk_new'), 'warn');
-            this._wkPendPrev = pend;
-          }
-          if (!this._onboardingChecked) {
-            this._onboardingChecked = true;
-            const isCleanInstall = (
-              d.settings?.onboarding_done === false &&
-              (d.workers || []).length === 0 &&
-              (d.queue || []).length === 0 &&
-              (d.analytics?.completed_count || 0) === 0
-            );
-            if (isCleanInstall) {
-              this.openOnboardingWizard(1);
-            }
-          }
-          if (!this.statsWorkersList.some(x => x.worker_name === this.selectedStatsWorker)) {
-            this.selectedStatsWorker = this.statsWorkersList[0]?.worker_name || '';
-          }
-          if (Array.isArray(d.workers)) {
-            const nextCapMap = {};
-            d.workers.forEach(w => { if (w && w.worker_name) nextCapMap[w.worker_name] = w.capability || 'all'; });
-            this.workerCapPrev = nextCapMap;
-          }
-          const newComp = d.analytics?.completed_count || 0;
-          if (newComp !== prevComp) {
-            this.fetchHistory();
-          }
-          const remJobs = this.totalActiveCount + this.totalWaitingCount + this.totalWaitingDiskAll;
-          document.title = remJobs > 0 ? `(${remJobs}) HB Manager` : 'HB Manager';
-          if (d.settings.ui_lang && ['en', 'cs'].includes(d.settings.ui_lang) && Date.now() > this.langLockUntil) {
-            if (this.uiLang !== d.settings.ui_lang) {
-              this.uiLang = d.settings.ui_lang;
-              localStorage.setItem('hb_ui_lang', this.uiLang);
-              document.documentElement.setAttribute('lang', this.uiLang);
-            }
-          }
-          if (d.settings && d.settings.ui_prefs) this.applyUiPrefs(d.settings.ui_prefs);
-          if (!this._emptyPulseChecked && Array.isArray(d.queue)) {
-            // první načtení stránky rovnou na prázdné frontě: + jednou zapulzuje (stejně jako při přepnutí záložky)
-            this._emptyPulseChecked = true;
-            if (this.activeTab === 'workers' && (d.workers || []).length === 0) {
-              this.pulseAddWorkerBtn = true;
-              clearTimeout(this._pulseAddWorkerTimer);
-              this._pulseAddWorkerTimer = setTimeout(() => { this.pulseAddWorkerBtn = false; }, 6000);
-            }
-            if (this.activeTab === 'queue' && d.queue.length === 0) {
-              this.pulseAddBtn = true;
-              clearTimeout(this._pulseAddTimer);
-              this._pulseAddTimer = setTimeout(() => { this.pulseAddBtn = false; }, 6000);
-            }
-          }
-          if (!this.bulkDefaultsLoaded && d.settings) {
-            if (d.settings.default_staging_mode) this.bulkStagingSelect = d.settings.default_staging_mode;
-            if (d.settings.default_power_mode) this.bulkPowerSelect = d.settings.default_power_mode;
-            this.bulkDefaultsLoaded = true;
-          }
-          if (this.activeTab === 'logs') {
-            this.fetchLogs();
-          }
-          this.updateDynamicFavicon();
-          this.$nextTick(() => {
-            this.checkHeaderWorkersOverflow();
-            this.syncPulseAnimations();
-            this.listGrow();
-          });
+        const early = window.HB_STATE0;                     // první stav se stahuje už od začátku stránky (index.html, 2.20.0-dev.18)
+        window.HB_STATE0 = null;
+        let d = early ? await early : null;
+        if (!d) {
+          const r = await this.apiFetch('/api/v2/state', { cache: 'no-store', signal: ctrl.signal });
+          if (r.ok) d = await r.json();
         }
+        if (d) this.stateTake(d, fetchSettingsSeq);
       } catch (e) {
       } finally {
         clearTimeout(tid);
@@ -10486,10 +10510,135 @@ const HB_APP = createApp({
         }
       }
     },
+    // Nový stav z Manageru do stránky
+    stateTake(d, fetchSettingsSeq = this._settingsMutationSeq) {
+      // stránka už čeká na přenačtení kvůli nové verzi Manageru: stav nové verze nevykreslovat (2.16.0-dev.4) –
+      // první sekundy po restartu Manageru (bez workerů) by jinak na chvíli ukázaly chybu ve staré stránce
+      if (window._hbReloadingForVersion) return;
+      const srvVer = String(d.version || d.manager_version || '').trim();
+      if (srvVer) {
+        if (!window._hbInitialVersion) {
+          window._hbInitialVersion = srvVer;
+        } else if (srvVer !== window._hbInitialVersion && !window._hbReloadingForVersion) {
+          window._hbReloadingForVersion = true;
+          (async () => {
+            try {
+              if (window.caches && typeof window.caches.keys === 'function') {
+                const cacheNames = await window.caches.keys();
+                await Promise.all(cacheNames.map(k => window.caches.delete(k)));
+              }
+            } catch (e) {}
+            try {
+              await fetch(window.location.href, { cache: 'reload', credentials: 'same-origin' });
+            } catch (e) {}
+            window.location.reload();
+          })();
+          return;
+        }
+      }
+      if (!d.settings) d.settings = {};
+      const curSec = this.state?.settingsSection || 'general';
+      d.settingsSection = SETTINGS_SECTIONS.includes(curSec) ? curSec : 'general';  // jediný seznam sekcí (dřív zde zastaralý → skok na Obecné)
+      const prevComp = this.state.analytics?.completed_count || 0;
+      // Periodický polling NIKDY nepřepisuje rozpracovaná ani právě uložená nastavení
+      // (ani při race condition mezi probíhajícím GETem a POST update_settings).
+      if ((this.isSettingsEditLocked() || fetchSettingsSeq !== this._settingsMutationSeq) && this.state.settings) {
+        d.settings = this.state.settings;
+      } else {
+        this.settingsSnapshot = JSON.stringify(d.settings);
+      }
+      // Nevracet rozpracovanou hodnotu max_slots, pokud uživatel právě píše do pole na kartě workeru.
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (activeEl && activeEl.tagName === 'INPUT' && typeof activeEl.name === 'string' && activeEl.name.startsWith('slots_') && Array.isArray(d.workers)) {
+        const focusedWorker = activeEl.name.slice(6);
+        const prevW = (this.state?.workers || []).find(w => w.worker_name === focusedWorker);
+        const nextW = d.workers.find(w => w.worker_name === focusedWorker);
+        if (prevW && nextW) nextW.max_slots = prevW.max_slots;
+      }
+      this._stateAt = Date.now();                // kdy a po kolikáté přišel stav (průběh po návratu na stránku)
+      this._stateSeq = (this._stateSeq || 0) + 1;
+      this.state = d;
+      this.stateLoaded = true;
+      this.pageBackDone();
+      this.wakeNote();
+      {
+        // logo: jedno kolo animace po otevření Manageru a při každém nově spuštěném převodu
+        const act = this.totalActiveCount;
+        if (this._logoActPrev === undefined || act > this._logoActPrev) this.playLogoFx('cycle');
+        this._logoActPrev = act;
+      }
+      {
+        // nový worker čeká na schválení → upozornit (jen při nárůstu, ne při načtení stránky)
+        const pend = (((d.security || {}).workers || {}).entries || []).filter(r => r.status === 'pending').length;
+        if (this._wkPendPrev !== undefined && pend > this._wkPendPrev) this.toast(this.t('toast_sec_wk_new'), 'warn');
+        this._wkPendPrev = pend;
+      }
+      if (!this._onboardingChecked) {
+        this._onboardingChecked = true;
+        const isCleanInstall = (
+          d.settings?.onboarding_done === false &&
+          (d.workers || []).length === 0 &&
+          (d.queue || []).length === 0 &&
+          (d.analytics?.completed_count || 0) === 0
+        );
+        if (isCleanInstall) {
+          this.openOnboardingWizard(1);
+        }
+      }
+      if (!this.statsWorkersList.some(x => x.worker_name === this.selectedStatsWorker)) {
+        this.selectedStatsWorker = this.statsWorkersList[0]?.worker_name || '';
+      }
+      if (Array.isArray(d.workers)) {
+        const nextCapMap = {};
+        d.workers.forEach(w => { if (w && w.worker_name) nextCapMap[w.worker_name] = w.capability || 'all'; });
+        this.workerCapPrev = nextCapMap;
+      }
+      const newComp = d.analytics?.completed_count || 0;
+      if (newComp !== prevComp && this._histOn) this.fetchHistory();
+      const remJobs = this.totalActiveCount + this.totalWaitingCount + this.totalWaitingDiskAll;
+      document.title = remJobs > 0 ? `(${remJobs}) HB Manager` : 'HB Manager';
+      if (d.settings.ui_lang && ['en', 'cs'].includes(d.settings.ui_lang) && Date.now() > this.langLockUntil) {
+        if (this.uiLang !== d.settings.ui_lang) {
+          this.uiLang = d.settings.ui_lang;
+          localStorage.setItem('hb_ui_lang', this.uiLang);
+          document.documentElement.setAttribute('lang', this.uiLang);
+        }
+      }
+      if (d.settings && d.settings.ui_prefs) this.applyUiPrefs(d.settings.ui_prefs);
+      if (!this._emptyPulseChecked && Array.isArray(d.queue)) {
+        // první načtení stránky rovnou na záložce Workery bez workeru: + jednou zapulzuje (stejně jako při přepnutí záložky)
+        this._emptyPulseChecked = true;
+        if (this.activeTab === 'workers' && (d.workers || []).length === 0) {
+          this.pulseAddWorkerBtn = true;
+          clearTimeout(this._pulseAddWorkerTimer);
+          this._pulseAddWorkerTimer = setTimeout(() => { this.pulseAddWorkerBtn = false; }, 6000);
+        }
+      }
+      if (!this.bulkDefaultsLoaded && d.settings) {
+        if (d.settings.default_staging_mode) this.bulkStagingSelect = d.settings.default_staging_mode;
+        if (d.settings.default_power_mode) this.bulkPowerSelect = d.settings.default_power_mode;
+        this.bulkDefaultsLoaded = true;
+      }
+      if (this.activeTab === 'logs') {
+        this.fetchLogs();
+      }
+      this.updateDynamicFavicon();
+      this.$nextTick(() => {
+        this.checkHeaderWorkersOverflow();
+        this.syncPulseAnimations();
+        this.listGrow();
+      });
+    },
     // Dokončené po částech (2.17.0-dev.7): první stránka se ukáže hned, starší úlohy se dočtou na pozadí a co už stránka má,
     // se znovu nestahuje (dřív vždy celá historie najednou, na NASu s tisícem úloh dlouhé čekání). Slib skončí, až je seznam
     // celý; další volání během načítání počká na jedno nové kolo.
+    // Celá historie se stahuje, až když ji někdo potřebuje: záložka Dokončené, hledání v ní, odkaz na hotovou úlohu. Do té doby stačí
+    // první stránka, ať se záložka otevře hned (2.20.0-dev.18; dřív se stahovala při každém otevření webu ještě před frontou).
+    histPart() { return this.historyTotal < 0 || this.historyList.length < this.historyTotal; },
     fetchHistory() {
+      this._histOn = true;
+      if (this.searchInCompleted) this._histAll = true;
+      if (this._histAll && this.histPart()) this.historyLoading = true;
       if (this._histRun) {
         if (!this._histNext) this._histNext = this._histRun.then(() => { this._histNext = null; return this.fetchHistory(); });
         return this._histNext;
@@ -10511,8 +10660,9 @@ const HB_APP = createApp({
       // (položky se v UI nikdy nemutují) -> výrazně rychlejší render záložky Dokončené.
       const show = () => { this.historyList = Object.freeze(d.ids.filter(id => have.has(id)).map(id => have.get(id))); };
       this.historyTotal = d.ids.length;
-      this.historyLoading = d.ids.some(id => !have.has(id));
+      this.historyLoading = Boolean(this._histAll) && d.ids.some(id => !have.has(id));
       show();
+      if (!this._histAll) return;
       const STEP = 250;
       for (let off = 0; off < d.ids.length; off += STEP) {
         if (d.ids.slice(off, off + STEP).every(id => have.has(id))) continue;
@@ -11727,6 +11877,13 @@ const HB_APP = createApp({
       }
       this.selectedHistoryIds = []; this.fetchHistory(); this.fetchState(true);
     },
+    // + ve Frontě a tlačítka v prázdné frontě (2.20.0-dev.20): výběr filmů v Přípravě, nebo soubor .json z HandBrake
+    queueAdd(what) {
+      this.closeMoreActions();
+      if (what === 'json') { this.$refs.queueFile.click(); return; }
+      this.switchTab('prep');
+      this.prepOpenPicker();
+    },
     async uploadQueueFile(ev) {
       const files = Array.from(ev.target.files || []);
       if (!files.length) return;
@@ -12208,6 +12365,7 @@ const HB_APP = createApp({
       return '';
     },
     statusLabel(st, j = null) {
+      if (j && j.turn) return this.t('turn_lbl');            // zdroj je připravený, převod začne po předchozím (2.20.0-dev.21)
       if (st === 'WAITING') return this.t('waiting_lbl');
       if (st === 'WAITING_DISK') return this.t(j && j.held_for_worker ? 'held_worker_lbl' : 'waiting_disk_lbl');
       if (st === 'IN_PROGRESS') return this.t('encoding_lbl');
@@ -12221,10 +12379,11 @@ const HB_APP = createApp({
       return st;
     },
     // Přenos souborů (kopie zdroje, Pre-Mux, ukládání) – jedna tyrkysová pro štítek, okraj karty, procenta i pruh (2.19.0-dev.2)
-    jobMoving(job) { return ['COPYING', 'STAGING', 'PREMUX'].includes(job && job.status); },
+    jobMoving(job) { return Boolean(job) && !job.turn && ['COPYING', 'STAGING', 'PREMUX'].includes(job.status); },
     statusBadgeClass(st, j = null) {
       // hotový film čeká na odhlášený worker: nic se neděje, není to poplach (2.16.0-dev.31)
       if (st === 'WAITING_DISK' && j && j.held_for_worker) return 'bg-transparent text-indigo-200 font-bold border border-indigo-500';
+      if (j && j.turn) return 'bg-transparent text-cyan-200 font-bold border border-cyan-500';
       const m = {
         WAITING: 'bg-transparent text-sky-300 font-bold border border-sky-500',
         WAITING_DISK: 'bg-amber-700 text-white font-black border border-amber-500 hb-sync-pulse',
@@ -12290,7 +12449,15 @@ const HB_APP = createApp({
       return `CPU ${Math.round(cs.weightedCpu)}% (HB ${Math.round(cs.weightedHbCpu)}%)`;
     },
   },
+  created() {
+    // stav už dorazil (viz konec souboru): první vykreslení rovnou s frontou, nebo se záložkou, na které se stránka obnovuje (2.20.0-dev.18)
+    const nav = this.parseNavHash() || this.navFromHistory();
+    if (nav) this.activeTab = nav.tab;
+    if (window.HB_STATE1) this.stateTake(window.HB_STATE1);
+  },
   mounted() {
+    const boot = document.getElementById('hb-boot');
+    if (boot) boot.remove();
     this.applyTheme();
     // Zavření nebo obnovení stránky s neuloženými změnami Nastavení → dotaz prohlížeče (2.16.0-dev.15, P27)
     this._onBeforeUnload = (ev) => {
@@ -12307,15 +12474,21 @@ const HB_APP = createApp({
     this.updateDynamicFavicon();
     this.checkHeaderWorkersOverflow();
     this.syncPulseAnimations();
-    this.fetchHistory();
-    this.securityRefreshSession();
-    this.fetchState(true).then(() => {
+    // co není hned vidět, až po prvním vykreslení: zbytek karet fronty, první stránka Dokončených, přihlášení, nová verze na GitHubu
+    requestAnimationFrame(() => setTimeout(() => {
+      this.queueShown = Math.max(this.queueShown, LIST_FIRST);
+      this.prepShown = Math.max(this.prepShown, LIST_FIRST);
+      this.securityRefreshSession();
+    }, 50));
+    setTimeout(() => { if (!this._histOn) this.fetchHistory(); }, 1000);
+    setTimeout(() => this.checkGhcrUpdate(false, true), 2000);
+    (window.HB_STATE1 ? Promise.resolve() : this.fetchState(true)).then(() => {
+      window.HB_STATE1 = null;
       if (this.activeTab === 'settings' && this.state?.settingsSection === 'security') {
         this.securityOpen();
       }
       this.$nextTick(() => { this.initSortable(); this.checkHeaderWorkersOverflow(); this.syncPulseAnimations(); });
     });
-    this.checkGhcrUpdate(false, true);
     setTimeout(() => this.presetsLoad(), 2500);     // presety a výchozí preset (Nové úlohy, Nastavení) – 2.16.0-dev.3
     this.prepLoadPrefs();                            // Nové úlohy: filtr a řazení seznamu (2.16.0-dev.4)
     if (typeof ResizeObserver !== 'undefined' && this.$refs.headerTopRow) {
@@ -12562,6 +12735,7 @@ HB_APP.component('hb-size', {
       return R.t(n.nr ? 'sz_near' : n.b ? 'sz_hist' : 'sz_none');
     },
     top() { return Math.max(1, ...this.d.rows.map(r => r.b || 0)); },
+    flat() { return this.d.rows.some(r => r.pic && r.pic.f >= 10); },                             // pruhování hrozí: kolik obrazu je vyhlazeného, ukázat u všech řádků
     step() { return Number(this.Q.max) > 52 ? 4 : 2; },
     both() { const q = Number(this.T.Quality); return [q - this.step, q + this.step].filter(x => x >= Number(this.Q.min) && x <= Number(this.Q.max)); }
   },
@@ -12586,6 +12760,11 @@ HB_APP.component('hb-size', {
       return out.join(' · ');
     },
     seg(r) { return ['v', 'a', 's'].map(k => ({ k, cls: { v: 'bg-sky-400', a: 'bg-indigo-400', s: 'bg-slate-400' }[k], w: (r[k] || 0) / this.top * 100 })); },
+    // kolik slabé kresby a zrna zdroje v převodu zůstane (2.20.0-dev.22)
+    picTip(p) { const R = this.R; return [p.k != null && R.t('sz_faint', p.k), p.g != null && R.t('sz_grain', p.g), R.t('sz_from', p.n)].filter(Boolean).join(', '); },
+    picDark(p) { return p.d != null ? this.R.t('sz_dark', p.d) : ''; },
+    picFlat(p) { return p.f != null && this.flat ? this.R.t('sz_flat_n', p.f) : ''; },
+    like(r) { return r.pic && r.pic.rf != null && !r.cur ? this.R.t('sz_like', this.qName((this.cur || r).l.enc), this.num(r.pic.rf)) : ''; },
     diff(r) { const b = this.now.b; if (!b || !r.b || r.cur) return ''; const p = Math.round((r.b / b - 1) * 100); return (p > 0 ? '+' : p < 0 ? '−' : '') + Math.abs(p) + ' %'; },
     add(list) { this.R.sizeAct('add', { add: list }); },
     addOne() {
@@ -12614,6 +12793,7 @@ HB_APP.component('hb-size', {
           </div>
           <div v-if="parts.length" class="flex h-2.5 rounded overflow-hidden bg-slate-800"><i v-for="p in parts" :key="p.k" class="block h-full" :class="p.cls" :style="{ width: p.b / now.b * 100 + '%' }"></i></div>
           <div v-if="parts.length" class="flex flex-wrap gap-x-5 gap-y-1 text-slate-300"><span v-for="p in parts.filter(x => x.b)" :key="p.k" :data-size-part="p.k"><i class="inline-block w-2.5 h-2.5 rounded-sm mr-1.5 align-[-1px]" :class="p.cls"></i>{{ p.name }} <b class="text-slate-200">{{ R.estGb(p.b) }}</b></span></div>
+          <div v-if="cur && cur.pic && cur.pic.k != null" class="text-slate-300" data-size-pic>{{ R.t('sz_keeps', cur.pic.k) }}<template v-if="cur.pic.d != null">{{ R.t('sz_keeps_dark', cur.pic.d) }}</template>.<template v-if="cur.pic.f >= 10">{{ ' ' + R.t('sz_flat', cur.pic.f) }}</template></div>
           <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
             <span v-if="run && !run.err" class="ico-box text-sky-300 animate-spin" v-html="R.ico('refresh', 'w-4 h-4')"></span>
             <span class="min-w-0" :class="run && run.err ? 'text-amber-300' : 'text-slate-300'" role="status" data-size-status>{{ run && run.err ? R.framesErrText(run.err) : d.cq && !d.can && !now.n ? R.framesErrText(d.why) : status }}</span>
@@ -12625,12 +12805,14 @@ HB_APP.component('hb-size', {
           </div>
         </div>
         <div v-if="d.rows.length > 1 || (d.rows.length && !cur)" class="overflow-x-auto" data-size-rows><table class="hb-tbl">
-          <thead><tr><th>{{ R.t('sz_col_set') }}</th><th class="hidden sm:table-cell w-1/4"></th><th>{{ R.t('sz_col_size') }}</th><th class="hidden sm:table-cell">{{ R.t('sz_col_time') }}</th><th></th></tr></thead>
+          <thead><tr><th>{{ R.t('sz_col_set') }}</th><th class="hidden sm:table-cell w-1/5"></th><th>{{ R.t('sz_col_size') }}</th><th class="hidden sm:table-cell">{{ R.t('sz_pic') }}</th><th class="hidden sm:table-cell">{{ R.t('sz_col_time') }}</th><th></th></tr></thead>
           <tbody><tr v-for="r in d.rows" :key="r.sig" :class="r.cur ? 'bg-slate-800/50' : ''" :data-size-row="r.sig">
             <td><div class="font-bold text-slate-200 sm:whitespace-nowrap">{{ title(r) }}<span v-if="r.cur" class="hb-chip hb-chip-sky ml-2 whitespace-nowrap">{{ R.t('sz_cur') }}</span></div><div v-if="sub(r)" class="text-slate-400 mt-0.5">{{ sub(r) }}</div>
+              <div v-if="r.pic && r.pic.k != null" class="sm:hidden text-slate-400 mt-0.5">{{ R.t('sz_pic') }} {{ r.pic.k }}&nbsp;%<template v-if="picDark(r.pic)">, {{ picDark(r.pic) }}</template><template v-if="picFlat(r.pic)">, {{ picFlat(r.pic) }}</template><template v-if="like(r)"> · {{ like(r) }}</template></div>
               <div v-if="r.run" class="mt-0.5 flex items-center gap-1.5" :class="r.run.err ? 'text-amber-300' : 'text-sky-300'"><span v-if="!r.run.err" class="ico-box animate-spin" v-html="R.ico('refresh', 'w-3 h-3')"></span>{{ r.run.err ? R.framesErrText(r.run.err) : R.t('sz_n_of', r.n, r.run.n) }}</div></td>
             <td class="hidden sm:table-cell align-middle"><div class="flex h-2 rounded overflow-hidden bg-slate-800 mt-1.5"><i v-for="x in seg(r)" :key="x.k" class="block h-full" :class="x.cls" :style="{ width: x.w + '%' }"></i></div></td>
             <td class="whitespace-nowrap tabular-nums"><template v-if="r.b"><b class="text-slate-200">{{ R.estGb(r.b) }}</b><span v-if="diff(r)" class="ml-2 text-slate-400">{{ diff(r) }}</span><div class="text-slate-400 mt-0.5">{{ R.estGb2(r.lo, r.hi).join(' – ') }}</div></template><span v-else class="text-slate-500">—</span></td>
+            <td class="hidden sm:table-cell whitespace-nowrap tabular-nums" data-size-picc><template v-if="r.pic && r.pic.k != null"><span class="cursor-help" :title="picTip(r.pic)"><b class="text-slate-200">{{ r.pic.k }} %</b><span v-if="picDark(r.pic)" class="ml-2 text-slate-400">{{ picDark(r.pic) }}</span></span><div v-if="picFlat(r.pic)" class="text-slate-400 mt-0.5" data-size-flat>{{ picFlat(r.pic) }}</div><div v-if="like(r)" class="text-slate-400 mt-0.5">{{ like(r) }}</div></template><span v-else class="text-slate-500">—</span></td>
             <td class="hidden sm:table-cell whitespace-nowrap"><span v-if="r.eta.s" :title="R.t('sz_time_tip', r.eta.w)" class="cursor-help">{{ R.durText(r.eta.s) }}</span><span v-else class="text-slate-500">—</span></td>
             <td class="whitespace-nowrap"><div class="flex flex-col sm:flex-row items-end sm:items-center justify-end gap-1"><button v-if="!r.cur" type="button" @click="R.sizeUse(r)" :disabled="S.busy || R.ed.busy" class="hb-btn hb-btn-sec hb-btn-xs" data-size-use>{{ R.t('sz_use') }}</button>
               <span v-if="!r.cur && !r.run && r.n < 43 && d.can" class="hidden sm:inline"><button type="button" @click="R.sizeAct('more', { sig: r.sig })" :disabled="S.busy" :title="R.t('sz_more_tip')" class="hb-btn hb-btn-ghost hb-btn-xs" data-size-more>{{ R.t('sz_more') }}</button></span>
@@ -12750,6 +12932,13 @@ HB_APP.component('hb-est', {
   template: `<span v-if="x" :title="x.tip" class="font-sans whitespace-nowrap cursor-help" :class="[inline ? 'font-bold' : 'block mt-0.5', x.warn ? 'text-amber-300' : inline ? 'text-slate-200' : 'text-slate-500']" data-prep-est>{{ x.text }}<template v-if="x.warn"> · {{ $root.t('prep_est_warn') }}</template></span>`
 });
 
+// Pruh pod řádkem Přípravy, na kterém se právě pracuje (2.20.0-dev.17): postup přes celou šířku, bez údaje přejíždí, čekající je přerušovaný
+HB_APP.component('hb-busy', {
+  props: { b: { type: Object, required: true } },
+  computed: { pct() { return this.b.f == null ? null : Math.max(2, Math.min(100, Math.round(this.b.f * 100))); } },
+  template: `<div class="hb-busy" :class="!b.run ? 'is-wait' : pct == null ? 'is-any' : 'is-run'" :role="b.run ? 'progressbar' : null" :aria-valuenow="b.run ? pct : null" aria-valuemin="0" aria-valuemax="100" data-prep-busy><i v-if="b.run" :style="pct == null ? null : { width: pct + '%' }"></i></div>`
+});
+
 // Stopy celé série (2.20.0-dev.15): s = souhrn zvuku nebo titulků z prepTracksOf, lbl = popisek na telefonu
 HB_APP.component('hb-trk-sum', {
   props: { s: { type: Object, default: null }, audio: Boolean, lbl: { type: String, default: '' } },
@@ -12767,7 +12956,7 @@ HB_APP.component('hb-trk-sum', {
 // Krátký štítek s vysvětlením po najetí myší / klepnutí (2.16.0-dev.28): n = { t, ico, tone, tip }, bez n nic
 HB_APP.component('hb-note', {
   props: { n: { type: Object, default: null } },
-  template: `<button v-if="n" type="button" class="hb-chip cursor-help" :class="'hb-chip-' + n.tone" data-hb-tip-rich :hbTip.prop="() => ({ head: n.t, rows: [], note: n.tip })" :aria-label="n.t + ': ' + n.tip" @click.stop><span class="ico-box" v-html="$root.ico(n.ico, 'w-3.5 h-3.5')"></span>{{ n.t }}</button>`
+  template: `<button v-if="n && n.tip" type="button" class="hb-chip cursor-help" :class="'hb-chip-' + n.tone" data-hb-tip-rich :hbTip.prop="() => ({ head: n.t, rows: [], note: n.tip })" :aria-label="n.t + ': ' + n.tip" @click.stop><span v-if="n.ico" class="ico-box" v-html="$root.ico(n.ico, 'w-3.5 h-3.5')"></span>{{ n.t }}</button><span v-else-if="n" class="hb-chip" :class="'hb-chip-' + n.tone">{{ n.t }}</span>`
 });
 
 HB_APP.component('hb-job-tech', {
@@ -12776,10 +12965,12 @@ HB_APP.component('hb-job-tech', {
     R() { return this.$root; },
     au() { return this.R.cardShowTechBadges || this.hist ? this.R.planAudioSum(this.job) : null; },
     su() { return this.R.cardShowTechBadges || this.hist ? this.R.planSubsSum(this.job) : null; },
-    dev() { return this.R.jobEncDevice(this.job); }
+    dev() { return this.R.jobEncDevice(this.job); },
+    gr() { return this.R.cardShowTechBadges || this.hist ? this.R.jobGrainNote(this.job) : null; }
   },
   template: `<div class="hb-job-tech" :class="hist ? '!contents' : ''" data-job-tech>
     <span v-if="R.cardShowPreset && job.preset_name && !hist" :title="R.presetChipTip(job)" :class="(job.preset_mod || []).length ? 'cursor-help' : ''" class="hb-chip hb-chip-strong truncate" data-job-preset>{{ job.preset_name }}</span>
+    <hb-note :n="gr" data-job-grain></hb-note>
     <button v-if="dev && !hist" type="button" @click="R.toggleEncFilter(dev)" :title="R.jobEncTip(job)" :class="dev === 'cpu' ? '' : '!text-slate-100 !border-slate-400'" class="hb-chip hb-chip-slate cursor-pointer hover:brightness-125"><span class="ico-box" v-html="R.ico(dev === 'cpu' ? 'cpu' : 'gpu', 'w-3.5 h-3.5')"></span><span>{{ R.encDevLabel(dev) }}</span></button>
     <template v-if="R.cardShowTechBadges && !hist"><span v-for="(b, i) in R.getTechBadges(job)" :key="'b' + i" class="hb-tag font-mono">{{ b }}</span></template>
     <button v-if="au" type="button" class="hb-plan" :class="au.n ? '' : 'is-none'" data-hb-tip-rich :hbTip.prop="() => R.planTip(job, 'a')" :aria-label="R.t('plan_tip_audio', au.n) + (au.best ? ', ' + au.best : '')" @click.stop data-plan-audio><span class="ico-box" v-html="R.ico('audio', 'w-3.5 h-3.5')"></span><b>{{ au.n }}</b><span v-if="au.best" class="hb-plan-x">{{ au.best }}</span></button>
@@ -12797,7 +12988,16 @@ HB_APP.component('hb-job-tech', {
   </div>`
 });
 
-HB_APP.mount('#app');
+for (const [name, render] of Object.entries(window.HB_RENDER || {})) {                 // totéž pro součásti
+  const c = name && HB_APP.component(name);
+  if (c) c.render = render;
+}
+// Na stav, který se stahuje už od začátku stránky, chvilku počkat: stránka se pak kreslí jednou a rovnou s frontou (2.20.0-dev.18). Když Manager
+// nestíhá, ukáže se prázdná a fronta se doplní.
+Promise.race([window.HB_STATE0 || null, new Promise(done => setTimeout(done, 500))]).then(d => {
+  if (d) { window.HB_STATE1 = d; window.HB_STATE0 = null; }
+  HB_APP.mount('#app');
+});
 
 // ==============================================================================
 // POPISKY TLAČÍTEK „T / L“ – jedna sdílená funkce pro celou aplikaci (vybráno autorem 2026-11-18 po testu variant

@@ -60,6 +60,8 @@ HELP_MODES = ("busy", "idle", "off")
 LOCAL = ""                      # Manager v plánu a v naučených časech
 LOCAL_SLOTS = (1, 2, 4)         # „Skenů najednou na Manageru“
 MAX_SLOTS = 8                   # pojistka: víc úloh najednou worker nedostane, ať pošle cokoli
+KIND_EACH = {"grain": 2, "roles": 1, "try": 2}   # měření celého filmu a krátké převody: kolik najednou na jednom workeru (převádějící jeden)
+LIMIT_MAX = 12                  # pojistka: víc měření najednou Manager nezadá (každé čte z NASu jiný film)
 TAKE_S = 30.0                   # úlohu nikdo nevzal → Manager (jen „fallback“)
 # náhled: uživatel čeká – Manager ho převezme dřív; měření zrna spíš počká na worker; skutečný převod za worker nikdo neudělá, počká tedy, až doběhne jeho jiná ukázka
 TAKE_S_KIND = {"frames": 10.0, "grain": 60.0, "roles": 90.0, "try": 180.0, "clip": 15.0}
@@ -264,6 +266,11 @@ def import_times(rows):
                 _times.setdefault((n[:80], c[:20], bool(b)), deque(vals, maxlen=TIMES_KEEP))
 
 
+def _each(kind: str, info: dict) -> int:
+    """Kolik úloh tohoto druhu smí worker dělat najednou (KIND_EACH; ostatní druhy omezují jen místa)."""
+    return 1 if info.get("busy") and kind in KIND_EACH else min(KIND_EACH.get(kind, MAX_SLOTS), info["slots"])
+
+
 def _run_end_locked(name, t, now, k, est) -> float:
     """Kdy rozdělaný sken nejspíš skončí: podle hlášeného průběhu, jinak podle odhadu."""
     el = max(0.0, now - t["run_since"])
@@ -306,7 +313,7 @@ def _plan_locked(now: float, polling: str = None) -> dict:
             if k_ not in memo:
                 memo[k_] = _estimate_locked(name, cls, busy)
             return memo[k_]
-        parts = []                                          # [jméno, info, kdy se uvolní která místa, přirážka]
+        parts = []                                          # [jméno, info, kdy se uvolní která místa, přirážka, totéž pro druhy z KIND_EACH]
         if mode != "manager":
             for n, info in _polls.items():
                 if not _worker_ok(n, info, now):
@@ -318,18 +325,22 @@ def _plan_locked(now: float, polling: str = None) -> dict:
                     due = info["ts"] + info["poll_s"]       # kdy se má ozvat; když už měl, nejspíš přijde až později
                     here = due if due > now else now + (now - due) + 0.2
                 ends = [_run_end_locked(n, t, now, len(run_), est) + 0.2 for t in run_]
+                few = {}
+                for k_ in KIND_EACH:
+                    e_, m = sorted(e for t, e in zip(run_, ends) if t["kind"] == k_), _each(k_, info)
+                    few[k_] = e_[-m:] if len(e_) >= m else [here] * (m - len(e_)) + e_
                 parts.append([n, info, [here] * max(0, info["slots"] - len(run_)) + ends,
-                              BUSY_PENALTY_S if info.get("busy") else 0.0])
+                              BUSY_PENALTY_S if info.get("busy") else 0.0, few])
         n_loc = len(_local_run)
         loc_ends = [max(now + 0.3, r["t0"] + est(LOCAL, r["cls"], False) * slow(n_loc)) for r in _local_run.values()]
-        local = [LOCAL, {}, [now] * max(0, local_slots() - n_loc) + loc_ends, LOCAL_PENALTY_S if parts else 0.0]
+        local = [LOCAL, {}, [now] * max(0, local_slots() - n_loc) + loc_ends, LOCAL_PENALTY_S if parts else 0.0, {}]
         for t in wait[:PLAN_TASKS]:
             best = None
             cands = [x for x in parts if x[2] and _fits(x[0], x[1], t)]
             if local[2] and _local_fits_locked(t, now, mode):
                 cands.append(local)
             for x in cands:
-                start = min(x[2])
+                start = max(min(x[2]), min(x[4].get(t["kind"]) or (0.0,)))
                 together = sum(1 for e in x[2] if e > start + 1e-6) + 1
                 if x[0] != LOCAL:                           # místa, která teď čekají prázdná, sken nezpomalí
                     together = min(together, x[1]["slots"])
@@ -339,8 +350,10 @@ def _plan_locked(now: float, polling: str = None) -> dict:
             if best is None:
                 continue
             _c, x, start, end = best
-            x[2].remove(start)
-            x[2].append(end + (0.0 if x[0] == LOCAL else 0.2))
+            for ends in (x[2], x[4].get(t["kind"])):
+                if ends:
+                    ends.remove(min(ends))
+                    ends.append(end + (0.0 if x[0] == LOCAL else 0.2))
             out[t["id"]] = (x[0], start)
     if polling is None:
         _plan_cache[0], _plan_cache[1], _plan_cache[2] = _rev[0], now, out
@@ -356,6 +369,35 @@ def places(hb: str) -> int:
     with _cv:
         n = sum(i["slots"] for w, i in _polls.items() if _worker_ok(w, i, now, hb, "scan"))
     return n if mode == "workers" else n + local_slots()
+
+
+def limit(kind: str, allow=None) -> int:
+    """Kolik měření (druh z KIND_EACH) pustit najednou: kolik jich teď zvládnou workery, které ho umí (allow = jen tyhle). Bez workeru jedno, to udělá Manager.
+    Víc jich v pořadí nečeká: po TAKE_S_KIND by je zbytečně převzal Manager."""
+    if where() == "manager":
+        return 1
+    now = time.monotonic()
+    with _cv:
+        n = sum(_each(kind, i) for w, i in _polls.items() if (allow is None or w in allow) and _worker_ok(w, i, now, None, kind))
+    return max(1, min(LIMIT_MAX, n))
+
+
+class Gate:
+    """Pustí dál nejvýš limit_fn() vláken najednou – počet se mění podle toho, kolik workerů je zrovna k dispozici (2.20.0-dev.17)."""
+
+    def __init__(self, limit_fn):
+        self._c, self._n, self._limit = threading.Condition(), 0, limit_fn
+
+    def __enter__(self):
+        with self._c:
+            while self._n >= self._limit():
+                self._c.wait(2.0)
+            self._n += 1
+
+    def __exit__(self, *_):
+        with self._c:
+            self._n -= 1
+            self._c.notify_all()
 
 
 def available(hb: str, exclude=(), kind: str = None) -> bool:

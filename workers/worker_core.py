@@ -12,6 +12,7 @@ import zlib
 import json
 import copy
 import math
+import itertools
 import operator
 import datetime
 import base64
@@ -10559,6 +10560,47 @@ class SharedSourceRegistry:
 SHARED_SOURCES = SharedSourceRegistry()
 
 
+# ---- úloha připravená dopředu (2.20.0-dev.21) -----------------------------------------------------------------------------------------
+# S chytrou frontou pošle Manager další úlohu už ke konci převodu, který tu běží, a přidá start_after = {"jobs": {úloha: sloty}, "slots": kolik
+# jich worker má, "need": kolik potřebuje ona}. Zdroj se zkopíruje nebo složí hned, s převodem ale worker počká, dokud se místo opravdu
+# neuvolní – hlídá to sám podle toho, co u něj běží, takže se dva převody nepotkají, ani když se odhad splete. enc_done = převod úlohy skončil
+# a opakovat se nebude (ukládání hotového filmu už procesor nebrzdí).
+def job_turn(jobs: dict, job_id) -> int:
+    """Na převod které úlohy se ještě čeká; 0 = tahle je na řadě."""
+    sp = (jobs.get(job_id) or {}).get("start_after")
+    try:
+        run = {int(k): int(v) for k, v in sp["jobs"].items()} if sp else {}
+        room = int(sp["slots"]) - int(sp["need"]) if sp else 0
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return 0
+    run = {i: s for i, s in run.items() if i != job_id and i in jobs and not jobs[i].get("enc_done")}
+    return min(run, key=lambda i: (jobs[i].get("eta_sec") or 1e9, i)) if run and sum(run.values()) > max(0, room) else 0
+
+
+def wait_turn(jobs: dict, lock, job_id, cancelled, on_wait=None) -> float:
+    """Drží připravenou úlohu, dokud na ni nepřijde řada. on_wait(úloha, na kterou se čeká) při každé změně. → kolik s čekala."""
+    t0, told = time.time(), 0
+    while True:
+        with lock:
+            me, after = jobs.get(job_id), job_turn(jobs, job_id)
+            if me is not None:
+                me["turn"] = after
+                me.update({"progress": 100.0, "fps_current": 0.0, "fps_avg": 0.0, "speed_mbps": 0.0, "eta_sec": 0, "transferred_bytes": 0} if after else {"progress": 0.0, "start_after": None})
+        if me is None or not after or cancelled():
+            return time.time() - t0
+        if after != told and on_wait:
+            told = after
+            on_wait(after)
+        time.sleep(1.0)
+
+
+def mark_encoded(jobs: dict, lock, job_id):
+    """Převod úlohy je hotový a opakovat se nebude: připravená úloha může začít."""
+    with lock:
+        if job_id in jobs:
+            jobs[job_id]["enc_done"] = True
+
+
 def stage_source_shared(orig_s: str, phys_sz: int, job_id, local_temp_dir: str, cancel_fn, on_copy, on_wait=None,
                         space_ok_fn=None, log_fn=None, space_checked: bool = True, copy_fn=None, registry=None):
     """Zkopíruje zdroj na lokální disk – jednou pro všechny souběžné úlohy se stejným zdrojem (D-1).
@@ -15385,7 +15427,7 @@ def frames_ffmpeg_cmd(ffmpeg: str, inputs: list, out_pattern: str, vf: str, qual
                   "-frames:v", str(n), "-q:v", str(int(quality)), "-y", out_pattern]
 
 
-def frames_run(cmd: list, should_stop=None, timeout: float = FRAMES_TIMEOUT_S, cpus=None, popen_kw=None, feed=None) -> tuple:
+def frames_run(cmd: list, should_stop=None, timeout: float = FRAMES_TIMEOUT_S, cpus=None, popen_kw=None, feed=None, tail: int = 600) -> tuple:
     """Spustí nástroj (vlastní skupina procesů, jádra jako převody) a čeká; zastavení / limit času ukončí celý strom. feed = kousky dat
     na jeho standardní vstup (úsek disku bez dočasného souboru). → (rc, posledních pár řádků chyb), chyba „read“ = zdroj přestal odpovídat"""
     kw = dict(popen_kw if popen_kw is not None else svc_popen_kwargs())
@@ -15449,7 +15491,7 @@ def frames_run(cmd: list, should_stop=None, timeout: float = FRAMES_TIMEOUT_S, c
             return -9, "read"
     if stopped[0]:
         return -9, "cancelled" if (should_stop is not None and should_stop()) else "timeout"
-    return p.returncode, err.decode("utf-8", "replace")[-600:]
+    return p.returncode, err.decode("utf-8", "replace")[-tail:]
 
 
 def _frames_jpeg_size(b: bytes) -> tuple:
@@ -15676,7 +15718,7 @@ TRY_W, TRY_H = 96, 54                  # malý černobílý obrázek, podle kter
 def try_args_ok(a: dict) -> bool:
     """Kontrola úlohy od Manageru: druh zdroje, místo, úloha (Task) a úprava obrazu v číslech (bez obrázku není potřeba)."""
     try:
-        g = (a.get("geo") or {}) if a.get("pic", 1) else {"crop": [0] * 4, "pad": [0] * 4}
+        g = (a.get("geo") or {}) if a.get("pic", 1) or a.get("q") else {"crop": [0] * 4, "pad": [0] * 4}
         return int(a.get("v") or 0) == TRY_VER and a.get("src_kind") in ("file", "bd", "dvd", "iso", "iso_bd", "iso_dvd") \
             and 0 <= float(a.get("pos", -1)) < 360000 and isinstance((a.get("item") or {}).get("Task"), dict) and len(json.dumps(a["item"])) <= 400000 \
             and all(len(g.get(k) or ()) == 4 and all(0 <= int(x) <= 8192 for x in g[k]) for k in ("crop", "pad")) and int(g.get("rot") or 0) in (0, 90, 180, 270) \
@@ -15830,10 +15872,170 @@ def _try_encode(cmd: list, should_stop, on_frac, cpus, popen_kw) -> tuple:
     return (-9 if err else p.returncode), err or _svc_error_line(txt), fps[0]
 
 
+# ------------------------------------------------------------------------------ věrnost ukázky (2.20.0-dev.22)
+# Kolik toho ze zdroje v převodu zůstalo. Tytéž snímky zdroje a ukázky porovná FFmpeg: XPSNR (odchylka vážená tím, jak moc ji oko v tom místě
+# vidí) a malé mapy bloků 16 × 16 jako u měření zrna. V bloku se bere rozdíl bodů proti okolí – zrno do 2 bodů, kresba 2 až 6 bodů – a podíl,
+# který je v převodu na stejném místě (1 = všechno, 0 = vyhlazené nebo nahrazené něčím jiným). Počítá se jen slabá kresba: výraznou převod
+# zachová vždycky. Čísla ze čtyř set ukázek souhlasí s výpočtem v plné přesnosti.
+QUAL_BLOCK, QUAL_K, QUAL_U = 16, 512.0, 257.0                      # viz GRAIN_*
+QUAL_EVERY, QUAL_N, QUAL_MIN = 11, 8, 12                           # mapy z každého 11. snímku, nejvýš z osmi; kratší společný úsek se neporovnává
+QUAL_SLACK, QUAL_SAD = 6, 3.0                                      # o kolik snímků může ukázka začínat jinde, než říká čas; nejvyšší rozdíl malých obrázků
+QUAL_GRAIN, QUAL_TEX, QUAL_DARK = (0.35, 3.0), (0.35, 1.4), 50.0   # jak výrazné zrno a kresba se počítají (stupně jasu), co je tmavé místo
+QUAL_FLAT = (0.1, 1.0, 0.25)           # vyhlazené místo: jemný šum aspoň takový, kresba se šumem nejvýš taková a v převodu z něj zbyla méně než čtvrtina
+
+
+def _qual_small(ffmpeg: str, inp: list, vf: list, name: str, work_dir: str, should_stop, cpus, popen_kw) -> tuple:
+    """Malé obrázky všech snímků, jejich časy a rozměr obrazu → ([bajty, …], [s, …], (šířka, výška), začátek časů v souboru)."""
+    raw, crc = os.path.join(work_dir, name + ".raw"), os.path.join(work_dir, name + ".crc")
+    rc, e = frames_run([ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", *inp, "-filter_complex",
+                        "[0:v:0]" + ",".join([*vf, f"scale={TRY_W}:{TRY_H}:flags=area", "format=gray", "split"]) + "[a][b]", "-map", "[a]", "-fps_mode", "passthrough", "-f", "rawvideo", "-y", raw,
+                        "-map", "[b]", "-fps_mode", "passthrough", "-f", "framecrc", "-y", crc], should_stop, cpus=cpus, popen_kw=popen_kw, tail=12000)
+    if rc != 0:
+        return [], [], (0, 0), 0.0
+    with open(raw, "rb") as f:
+        b = f.read()
+    with open(crc, "r", encoding="ascii", errors="replace") as f:
+        txt = f.read()
+    n, tb = TRY_W * TRY_H, re.search(r"^#tb 0: (\d+)/(\d+)", txt, re.M)
+    k = int(tb.group(1)) / max(1, int(tb.group(2))) if tb else 0.0
+    ts = [int(x.group(1)) * k for x in re.finditer(r"^0,\s*-?\d+,\s*(-?\d+),", txt, re.M)]
+    size, first = re.search(r"Stream #0:\d+.*?: Video: .*?, (\d{2,5})x(\d{2,5})", e), re.search(r"Duration:[^\n]*?start:\s*(-?[0-9.]+)", e)
+    return [b[i * n:(i + 1) * n] for i in range(len(b) // n)], ts, (int(size.group(1)), int(size.group(2))) if size else (0, 0), float(first.group(1)) if first else 0.0
+
+
+def _qual_offset(src: list, out: list, guess):
+    """Kterým snímkem zdroje ukázka začíná (guess = podle času, None = hledat všude) → (pořadí, rozdíl obrázků); None = nesedí, třeba jiný počet
+    snímků za sekundu. Kde se obraz nehýbe, rozhoduje čas. Rozdíl se poměřuje s tím, jak je obraz sám členitý: u nevýrazné scény je malý i proti
+    úplně jiné."""
+    sad = lambda a, b: sum(map(abs, map(operator.sub, a, b))) / len(a)  # noqa: E731
+    own = lambda a: sad(a, itertools.repeat(sum(a) // len(a)))  # noqa: E731
+
+    def frames(j, lo, hi):
+        ks = [i for i in range(lo, hi) if 0 <= i + j < len(src)]
+        return ks[::max(1, len(ks) // 8)][:9]
+
+    def score(j, lo, hi):
+        ks = frames(j, lo, hi)
+        return sum(sad(src[i + j], out[i]) for i in ks) / len(ks) if len(ks) >= 4 else 1e9
+
+    def same(j, lo, hi):
+        ks = frames(j, lo, hi)
+        v_ = score(j, lo, hi)
+        return v_ <= QUAL_SAD and v_ <= 0.6 * (sum(own(src[i + j]) for i in ks) / max(1, len(ks)) + 0.3)
+    js = range(-len(out) + QUAL_MIN, len(src) - QUAL_MIN + 1) if guess is None else range(guess - QUAL_SLACK, guess + QUAL_SLACK + 1)
+    v = {j: score(j, 0, len(out)) for j in js}
+    if not v:
+        return None
+    best = min(v, key=lambda j: (v[j], abs(j - (guess or 0))))
+    if guess is not None and v.get(guess, 1e9) <= v[best] * 1.03 + 0.02:
+        best = guess
+    if not same(best, 0, len(out)):
+        return None
+    # stejný posun musí platit na začátku i na konci společného úseku
+    lo, hi = max(0, -best), min(len(out), len(src) - best)
+    mid = (lo + hi) // 2
+    for a, b in ((lo, mid), (mid, hi)):
+        w = {j: score(j, a, b) for j in range(best - 2, best + 3)}
+        if w[best] > min(w.values()) * 1.25 + 0.05 or not same(best, a, b):
+            return None
+    return best, round(v[best], 2)
+
+
+def _qual_graph(w: int, h: int, va: str, vb: str) -> tuple:
+    """Filtry pro dva vstupy (zdroj, ukázka) → výstup [x] s XPSNR a [m] se sedmi mapami bloků pod sebou: jas zdroje a pro zrno i kresbu její síla ve
+    zdroji, v převodu a v jejich rozdílu. → (filtry, sloupce, řádky)"""
+    bw, bh = w // QUAL_BLOCK, h // QUAL_BLOCK
+    W, H, k = bw * QUAL_BLOCK, bh * QUAL_BLOCK, f"{QUAL_K:g}"
+    # XPSNR ve FFmpeg 9.1 u desetibitového obrazu předpokládá, že řádky v paměti jdou hned za sebou: šířka proto musí být násobek 64 a snímek čerstvě
+    # zkopírovaný, jinak vychází nesmysl (kolem 10 dB)
+    even = "crop=trunc(iw/64)*64:ih,copy"
+    sq = lambda i, o: f"[{i}]lut=y='min(65535,(val-32768)*(val-32768)/{k}+0.5)',scale={bw}:{bh}:flags=area[{o}]"  # noqa: E731
+    dq = lambda i, j, o: f"[{i}][{j}]blend=all_mode=difference,lut=y='min(65535,val*val/{k}+0.5)',scale={bw}:{bh}:flags=area[{o}]"  # noqa: E731
+    f = [f"[0:v:0]{va},setparams=range=tv,format=yuv420p10le,split[sx][s0]", f"[1:v:0]{vb},setparams=range=tv,format=yuv420p10le,split[ox][o0]", f"[sx]{even}[sy];[ox]{even}[oy];[sy][oy]xpsnr[x]"]
+    for t in "so":
+        f += [f"[{t}0]select='not(mod(n,{QUAL_EVERY}))*lt(n,{QUAL_EVERY * QUAL_N})',extractplanes=y,format=gray16le,crop={W}:{H}:{(w - W) // 4 * 2}:{(h - H) // 4 * 2},"
+              + ("split=3[s1][s2][sm]" if t == "s" else "split[o1][o2]"),
+              f"[{t}2]avgblur=sizeX=2:sizeY=2,split=3[{t}a][{t}b][{t}c]", f"[{t}1][{t}a]blend=all_mode=grainextract,split[{t}g][{t}h]",
+              f"[{t}b]avgblur=sizeX=6:sizeY=6[{t}d]", f"[{t}c][{t}d]blend=all_mode=grainextract,split[{t}k][{t}l]"]
+    f += [f"[sm]scale={bw}:{bh}:flags=area[m0]", sq("sg", "m1"), sq("og", "m2"), dq("sh", "oh", "m3"), sq("sk", "m4"), sq("ok", "m5"), dq("sl", "ol", "m6"),
+          "[m0][m1][m2][m3][m4][m5][m6]vstack=inputs=7[m]"]
+    return ";".join(f), bw, bh
+
+
+def _qual_maps(raw: bytes, n: int) -> dict:
+    """Mapy bloků → {"g" zrno, "k" slabá kresba, "d" slabá kresba v tmavých místech: [podíl, který v převodu zůstal, bloků], "f" vyhlazená místa:
+    [podíl obrazu, bloků]}. Vyhlazené místo přišlo i o jemný šum, který drží pohromadě plynulé přechody: na ukázkách z HDR filmů ukazuje, jak moc
+    hrozí pruhování (index CAMBI se zhorší asi o osminásobek podílu, korelace 0,96), u filmů bez HDR spolu nesouvisí."""
+    a = array.array("H")
+    a.frombytes(raw[:len(raw) // (14 * n) * 14 * n])
+    if sys.byteorder == "big":
+        a.byteswap()
+    sums = {"g": [0.0, 0], "k": [0.0, 0], "d": [0.0, 0], "f": [0.0, 0]}
+    flo, fhi, keep = (QUAL_FLAT[0] * QUAL_U) ** 2 / QUAL_K, (QUAL_FLAT[1] * QUAL_U) ** 2 / QUAL_K, QUAL_FLAT[2] ** 2
+    for f in range(0, len(a), 7 * n):
+        m = a[f:f + n]
+        pic = [b for b, v in enumerate(m) if 17 * QUAL_U <= v < 236 * QUAL_U]
+        gs, go, ks = a[f + n:f + 2 * n], a[f + 2 * n:f + 3 * n], a[f + 4 * n:f + 5 * n]
+        sums["f"][0] += sum(1 for b in pic if gs[b] >= flo and gs[b] + ks[b] < fhi and go[b] < keep * gs[b])
+        sums["f"][1] += len(pic)
+        for key, i, (lo, hi) in (("g", 1, QUAL_GRAIN), ("k", 4, QUAL_TEX)):
+            x, y, d = (a[f + (i + j) * n:f + (i + j + 1) * n] for j in range(3))
+            lo, hi, t, u = (lo * QUAL_U) ** 2 / QUAL_K, (hi * QUAL_U) ** 2 / QUAL_K, 0.0, 0
+            for b, v in enumerate(x):
+                if lo <= v < hi and 16 * QUAL_U <= m[b] < 236 * QUAL_U:
+                    r = (v + y[b] - d[b]) / (2.0 * v)
+                    r = 0.0 if r < 0.0 else 1.0 if r > 1.0 else r
+                    t += r
+                    u += 1
+                    if i == 4 and m[b] < QUAL_DARK * QUAL_U:
+                        sums["d"][0] += r
+                        sums["d"][1] += 1
+            sums[key][0] += t
+            sums[key][1] += u
+    return {k: [round(t / u, 4) if u else 0.0, u] for k, (t, u) in sums.items()}
+
+
+def _try_quality(ffmpeg: str, inp: dict, g: dict, start: float, out: str, work_dir: str, should_stop=None, cpus=None, popen_kw=None) -> dict:
+    """Porovná ukázku se zdrojem: {"x": XPSNR v dB (jas šestkrát víc než barvy), "g", "k", "d" viz _qual_maps, "n": snímků}. {} = porovnat nejde (snímky
+    k sobě nesedí, úsek disku je krátký)."""
+    t, b, left, r = (int(x) for x in g["crop"])
+    pt, pb, pl, pr = (int(x) for x in g["pad"])
+    vs = (["hflip"] if g.get("hflip") else []) + {90: ["transpose=1"], 180: ["hflip", "vflip"], 270: ["transpose=2"]}.get(int(g.get("rot") or 0), []) + [f"crop=iw-{left}-{r}:ih-{t}-{b}:{left}:{t}"]
+    vo, is_file = [f"crop=iw-{pl}-{pr}:ih-{pt}-{pb}:{pl}:{pt}"], inp.get("ss") is not None
+    src_in = (["-ss", f"{start:.3f}", "-noaccurate_seek", "-copyts", "-t", f"{TRY_SECS + 0.3:g}"] if is_file else []) + (["-f", inp["fmt"]] if inp.get("fmt") else []) + ["-i", inp["path"]]
+    a, ta, _sz, t0 = _qual_small(ffmpeg, src_in, vs, "qs", work_dir, should_stop, cpus, popen_kw)
+    o, _to, size, _t = _qual_small(ffmpeg, ["-i", out], vo, "qo", work_dir, should_stop, cpus, popen_kw)
+    if len(a) < QUAL_MIN or len(o) < QUAL_MIN or not size[0]:
+        return {}
+    guess = next((i for i, x in enumerate(ta) if x - t0 >= start - 0.002), None) if is_file and len(ta) == len(a) else None
+    if is_file and guess is None:
+        return {}
+    at = _qual_offset(a, o, guess)
+    if at is None:
+        return {}
+    j = at[0]
+    n = min(len(a) - max(0, j), len(o) - max(0, -j))
+    w, h = size[0] - pl - pr, size[1] - pt - pb
+    if n < QUAL_MIN or w < 64 or h < 64:
+        return {}
+    cut = lambda k: f"select='between(n,{k},{k + n - 1})',setpts=N/(25*TB)"  # noqa: E731
+    fc, bw, bh = _qual_graph(w, h, ",".join([cut(max(0, j)), *vs, f"scale={w}:{h}:flags=lanczos"]), ",".join([cut(max(0, -j)), *vo]))
+    raw = os.path.join(work_dir, "q.raw")
+    rc, e = frames_run([ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", *src_in, "-i", out, "-filter_complex", fc, "-map", "[x]", "-f", "null", "-",
+                        "-map", "[m]", "-fps_mode", "passthrough", "-pix_fmt", "gray16le", "-f", "rawvideo", "-y", raw], should_stop, cpus=cpus, popen_kw=popen_kw, tail=12000)
+    m = re.search(r"XPSNR[^\n]*?y:\s*(\d[\d.]*|inf)\s+u:\s*(\d[\d.]*|inf)\s+v:\s*(\d[\d.]*|inf)", e)
+    if rc != 0 or not m:
+        return {}
+    y, u, v = (min(99.0, float(x)) for x in m.groups())
+    with open(raw, "rb") as f:
+        q = _qual_maps(f.read(), bw * bh)
+    return {"x": round((6 * y + u + v) / 8, 3), "n": n, **q}
+
+
 def svc_try(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_frac=None, cpus=None, popen_kw=None, hb_src: str = "") -> dict:
     """Skutečný převod kolem jednoho místa: a = {"v", "src_kind", "pos", "item" (úloha), "geo" {"crop", "pad", "rot", "hflip"}, "par" [x, y], "hdr",
-    "interlaced", "title", "playlist", "pic" 0 = bez obrázku, "au" [zvukové stopy zdroje, u kterých se má zjistit datový tok, u souboru i velikost
-    titulků; chybí = nezjišťovat]} → {"ok", "jpg" (base64),
+    "interlaced", "title", "playlist", "pic" 0 = bez obrázku, "q" 1 = porovnat ukázku se zdrojem (2.20.0-dev.22), "au" [zvukové stopy zdroje, u kterých se
+    má zjistit datový tok, u souboru i velikost titulků; chybí = nezjišťovat]} → {"ok", "jpg" (base64), "q" viz _try_quality,
     "w", "h", "kbps" datový tok obrazu, "fps" rychlost převodu, "diff" jak moc se nalezený snímek liší od zdroje (stupně jasu), "au" viz _try_audio,
     "err", "detail", "ms"}."""
     t0 = time.monotonic()
@@ -15850,8 +16052,8 @@ def svc_try(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_
     os.makedirs(work_dir, exist_ok=True)
     g, kind, pos, pic = a.get("geo") or {}, str(a.get("src_kind") or "file"), float(a["pos"]), bool(a.get("pic", 1))
     frac = on_frac or (lambda x: None)
-    want, at, au = b"", None, None if a.get("au") is None else [int(x) for x in a["au"]]
-    if pic or au is not None:
+    want, at, au, qual = b"", None, None if a.get("au") is None else [int(x) for x in a["au"]], bool(a.get("q")) and not pic and not a.get("interlaced")
+    if pic or au is not None or qual:
         inp, _read, err, detail = frames_inputs(kind, src, a, [pos], work_dir)
         if not inp[0] and pic:
             return _end(err or "no_frames", detail)
@@ -15890,6 +16092,11 @@ def svc_try(a: dict, tools: dict, src: str, work_dir: str, should_stop=None, on_
     if not pic:
         if not res["kbps"]:
             return _end("try_failed")
+        if qual and inp[0]:
+            try:
+                res["q"] = _try_quality(ffmpeg, inp[0], g, float(start), out, work_dir, should_stop, cpus, popen_kw)
+            except Exception as e:                                 # velikost platí i bez něj
+                res["detail"] = f"quality: {e}"[:300]
         res["ok"] = True
         frac(1.0)
         return _end()

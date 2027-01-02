@@ -190,6 +190,7 @@ class EncodeSample(Base):
     # 2.20.0-dev.1: změřené zrno v rozlišení výsledku a střední jas filmu (NULL = neměřeno)
     grain = Column(Float, nullable=True)
     luma = Column(Float, nullable=True)
+    opts = Column(String, nullable=True)            # nastavení kodéru, které se liší od presetů HB Clusteru (eta_model.opts_key, 2.20.0-dev.17), "" = neliší
     created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
 
 
@@ -229,7 +230,7 @@ class PrepDone(Base):
     job_id = Column(Integer, unique=True, index=True)
     out_name = Column(String, default="")          # název hotového souboru (bez složky)
     done_at = Column(DateTime, default=datetime.datetime.utcnow)
-    part = Column(Integer, default=0)              # 1 = jen kousek filmu, bonus nebo díl z disku (2.19.0-dev.7)
+    part = Column(Integer, default=0)              # 1 = bonus nebo díl z disku (2.19.0-dev.7), 2 = jen kousek filmu na zkoušku (2.20.0-dev.17)
 
 
 class PremuxFail(Base):

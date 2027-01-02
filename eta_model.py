@@ -14,6 +14,7 @@ Na 181 skutečných převodech (12/2026) typická chyba 12 % místo 17 %, u kaž
 
 Od 2.20.0-dev.1 zná i zrno filmu (prep_grain.py): zrnitý film se převádí déle a soubor je větší. A stejným způsobem se učí velikost
 výsledku (SizeModel): na 796 skutečných převodech bez zrna typicky o 25 % vedle, podle dosavadního odhadu z rozlišení o 67 %."""
+import hashlib
 import math
 import re
 from functools import lru_cache
@@ -64,6 +65,17 @@ def pre_key(enc: str, preset: str, rdoq) -> str:
     """Předvolba kodéru pro odhady: „medium“, s RDOQ jako slow „medium+rdoq“."""
     p = str(preset or "").lower().strip()
     return p + "+rdoq" if rdoq and p in RDOQ_FAST and "x265" in str(enc or "").lower() else p
+
+
+NO_EFFECT = ("pools", "numa-pools", "frame-threads", "asm", "log-level", "lp", "pin")      # volby kodéru, které výsledek nemění
+
+
+def opts_key(opts, tune="", fps: float = 1.0) -> str:
+    """Otisk nastavení kodéru, které rovnice jednotlivě nezná (2.20.0-dev.17): rozšířené volby, ladění a snížená snímková frekvence
+    (fps = kolikrát). Úlohy se stejným otiskem jsou nastavené stejně; co to s nimi dělá, se naučí z hotových (člen „opt“)."""
+    o = sorted({x.strip().lower() for x in str(opts or "").split(":") if x.strip() and x.split("=")[0].strip().lower() not in NO_EFFECT})
+    t = sorted({x.strip().lower() for x in str(tune or "").split(",") if x.strip().lower() not in ("", "none")})
+    return hashlib.md5(repr((o, t, round(fps, 1) if 0 < fps < 0.95 else 1.0)).encode("utf-8", "replace")).hexdigest()[:8]
 
 
 def preset_speed(enc: str, preset: str) -> float:
@@ -176,6 +188,8 @@ def _prior(key, threads: dict, tests: dict = None) -> tuple:
         return (0.05, .02)
     if k == "grain":
         return (-0.32, .10)
+    if k == "opt":
+        return (0.0, .25)
     if k == "down":
         return (0.10, .15) if key[1] == "cpu" else (0.0, .30)
     if k == "flt":
@@ -207,6 +221,8 @@ def _terms(s: dict, w: str, conc: float, thr: float, thr_ref: dict) -> list:
         out.append((("rf", "svt" if "svt" in fam else "x26x"), max(-8.0, min(12.0, rf - (28.0 if "svt" in fam else 20.0)))))
     if not gpu:
         out.append((("grain", grp), grain_dev(s.get("gr"), kind, px)))
+        if s.get("ox"):
+            out.append((("opt", s["ox"]), 1.0))
     if s.get("res_in") == "4K" and px < 3.2e6:
         out.append((("down", grp), 1.0))
     out += [(("flt", grp, t), 1.0) for t in str(s.get("flt") or "").split(",") if t and (t in FILTER_COST or t in ("bm3d", "deband"))]
@@ -329,7 +345,8 @@ SIZE_RF_GRAIN = -0.03                                          # u zrnitých fil
 # Předvolba x265 při stejném RF (změřeno na 55 filmech: medium ×0,73 proti slow, bez RDOQ kodér víc zahodí); s RDOQ stejně jako slow
 SIZE_X265 = {"medium": -0.31, "fast": -0.31, "faster": -0.31, "veryfast": -0.31}
 SIZE_PRIOR = {"base": (9.02, .5), "res": (.45, .25), "enc": (0.0, .4), "preset": (0.0, .3), "preset4k": (0.0, .3), "rate": (.45, .25), "rate2": (.08, .1), "down": (-.5, .3),
-              "flt": (0.0, .3), "grain": (.95, .25), "luma": (.5, .2), "pre": (0.0, .1)}
+              "flt": (0.0, .3), "grain": (.95, .25), "luma": (.5, .2), "pre": (0.0, .1), "opt": (0.0, .35)}
+OPT_KNOWN = 3                                                  # od kolika hotových filmů se stejným nastavením kodéru odhad ví, co dělá
 
 
 def rf_size_slope(fam: str, gr, kind: str = "") -> float:
@@ -361,6 +378,8 @@ def _size_terms(s: dict) -> tuple:
     out.append((("grain",), grain_dev(s.get("gr"), kind, px)))
     if _num(s.get("y")) > 0:
         out.append((("luma",), math.log(max(25.0, min(180.0, _num(s["y"]))) / LUMA_TYPICAL)))
+    if s.get("ox"):
+        out.append((("opt", s["ox"]), 1.0))
     pre = str(s.get("pre") or "") if fam == "x265" else ""
     if pre in SIZE_X265:
         out.append((("pre", pre), 1.0))
@@ -374,6 +393,11 @@ class SizeModel:
 
     def __init__(self):
         self.b, self.series, self.source, self.n, self.spread = {}, {}, {}, 0, 1.8
+        self.opts = {}                                         # kolik hotových filmů bylo převedeno s kterým nastavením kodéru (opts_key)
+
+    def known(self, ox: str) -> bool:
+        """Má odhad zkušenost s tímhle nastavením kodéru? ("" = presety HB Clusteru, na nich stojí výchozí hodnoty)"""
+        return not ox or self.opts.get(ox, 0) >= OPT_KNOWN
 
     def predict(self, s: dict) -> tuple:
         t, fix = _size_terms(s)
@@ -382,7 +406,10 @@ class SizeModel:
         n_src, e_src = self.source.get(s.get("src") or None, (0, 0.0)) if not n_ser else (0, 0.0)
         y += (SERIES * e_ser + 2.0 * e_src) / (SERIES * n_ser + 2.0 * n_src + 1.0)
         near = n_ser + n_src
-        return math.exp(max(4.0, min(12.5, y))) * 125.0 * max(1.0, _num(s.get("dur"))), 1.0 + (self.spread - 1.0) * (0.5 if near >= 2 else 1.0)
+        sp = 1.0 + (self.spread - 1.0) * (0.5 if near >= 2 else 1.0)
+        if not self.known(s.get("ox") or ""):                  # co dělá neznámé nastavení, se neví: o to je rozmezí širší (osm z deseti)
+            sp = math.exp(math.hypot(math.log(sp), 1.28 * SIZE_PRIOR["opt"][1]))
+        return math.exp(max(4.0, min(12.5, y))) * 125.0 * max(1.0, _num(s.get("dur"))), sp
 
 
 def learn_size(samples: list, now: float) -> SizeModel:
@@ -392,6 +419,8 @@ def learn_size(samples: list, now: float) -> SizeModel:
     m.n = len(rows)
     X, y, w0, idx = [], [], [], {}
     for s in rows:
+        if s.get("ox"):
+            m.opts[s["ox"]] = m.opts.get(s["ox"], 0) + 1
         t, fix = _size_terms(s)
         X.append([(idx.setdefault(k, len(idx)), v) for k, v in t])
         y.append(math.log(_num(s["out_gb"]) * 1024 ** 3 / 125.0 / s["dur"]) - fix)

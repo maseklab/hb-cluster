@@ -760,8 +760,10 @@ def kind_by_year(year, rules=None) -> tuple:
 
 # Druh obrazu podle zrna (2.20.0-dev.1, bod 8.68): změřená síla zrna (prep_grain.py, v obraze 1080p) → stupeň → Analog / Digital a změna RF.
 # Hranice stupňů, druh i RF si uživatel upraví (Nastavení → Příprava, Rozšířené možnosti). Výchozí hodnoty z měření 238 filmů (12/2026).
+# Druh „year“ = podle roku v názvu, když je jistý: do „Analog do roku“ Analog, jinak Digital (2.20.0-dev.19).
 GRAIN_LEVELS = ("clean", "light", "grain", "strong", "extreme")
-DEFAULT_GRAIN_RULES = {"max": [0.5, 1.0, 1.8, 3.0], "kind": ["digital", "digital", "analog", "analog", "analog"], "rf": [0.0, 0.0, 0.0, 0.0, 0.0]}
+GRAIN_KINDS = ("analog", "digital", "year")
+DEFAULT_GRAIN_RULES = {"max": [0.5, 1.0, 1.8, 3.0], "kind": ["digital", "year", "analog", "analog", "analog"], "rf": [0.0, 0.0, 0.0, 0.0, 0.0]}
 GRAIN_MAX_LIMIT, GRAIN_RF_LIMIT = 20.0, 6.0
 
 
@@ -783,7 +785,7 @@ def grain_rules(d) -> dict:
         out["max"].append(top)
     for i in range(len(GRAIN_LEVELS)):
         k = kd[i] if i < len(kd) else ""
-        out["kind"].append(k if k in ("analog", "digital") else D["kind"][i])
+        out["kind"].append(k if k in GRAIN_KINDS else D["kind"][i])
         out["rf"].append(round(2 * _limited(rf[i] if i < len(rf) else D["rf"][i], -GRAIN_RF_LIMIT, GRAIN_RF_LIMIT, D["rf"][i])) / 2)
     return out
 
@@ -793,18 +795,24 @@ def grain_rules_store(d) -> dict:
     return {} if r == DEFAULT_GRAIN_RULES else r
 
 
-def kind_by_grain(s, rules=None) -> dict:
-    """Síla zrna → {"lvl": stupeň 0–4, "kind": analog / digital, "rf": změna RF}; nezměřeno → {}."""
+def _year_kind(k: str, by_year) -> str:
+    return k if k != "year" else "analog" if tuple(by_year or ()) == ("analog", False) else "digital"
+
+
+def kind_by_grain(s, rules=None, by_year=None) -> dict:
+    """Síla zrna → {"lvl": stupeň 0–4, "kind": analog / digital, "rf": změna RF, "fy": 1 = druh určil rok}; nezměřeno → {}.
+    by_year = co vychází podle roku filmu (kind_by_year) – pro stupně, kde má rozhodnout on."""
     if s is None:
         return {}
     r = grain_rules(rules)
     i = next((n for n, m in enumerate(r["max"]) if float(s) < m), len(r["max"]))
-    return {"lvl": i, "kind": r["kind"][i], "rf": r["rf"][i]}
+    return {"lvl": i, "kind": _year_kind(r["kind"][i], by_year), "rf": r["rf"][i], **({"fy": 1} if r["kind"][i] == "year" else {})}
 
 
-def grain_near_edge(s: float, rules=None) -> bool:
+def grain_near_edge(s: float, rules=None, by_year=None) -> bool:
     """Je výsledek tak blízko hranice, za kterou by film dostal něco jiného, že se vyplatí změřit ještě jednou tolik míst?"""
     r = grain_rules(rules)
+    r["kind"] = [_year_kind(k, by_year) for k in r["kind"]]
     return any(abs(float(s) - m) < max(0.12, 0.12 * m) and (r["kind"][i], r["rf"][i]) != (r["kind"][i + 1], r["rf"][i + 1]) for i, m in enumerate(r["max"]))
 
 

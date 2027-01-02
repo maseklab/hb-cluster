@@ -51,6 +51,7 @@ import smart_queue as sq     # chytrá fronta: plán, rozdělování podle plán
 import wake                  # tlačítko Probudit u workeru, Wake-on-LAN (2.19.0-dev.4)
 import worker_tune as tune   # krátký test rychlosti a doporučené nastavení workeru (2.19.0-dev.6)
 import handover              # hotové filmy z plného workeru převezme jiný (2.20.0-dev.8)
+import web_assets as web     # stránka a skripty webu: přeložené předem, s otiskem v adrese (2.20.0-dev.18)
 
 mc.MANAGER_HB_VERSION_FN = prep.hb_version_nowait     # verze HandBrakeCLI Manageru pro úlohy z HandBrake 1.12 (2.17.0-dev.1)
 
@@ -87,6 +88,17 @@ fastapi_app = FastAPI(
 # /static/* = loga a ikony (hbc-gradient.svg, hbm-gradient.svg, hbm.ico, hbw.ico, favicon.ico), knihovny a písmo webu
 # (static/vendor). Písmo .woff2 (2.16.0-dev.8): Python 3.11 v obrazu Debianu typ nezná – bez toho by šlo jako text/plain.
 mimetypes.add_type("font/woff2", ".woff2")
+
+
+def _web_script(request: Request):
+    """Skript webu z paměti, už zkomprimovaný (web_assets.py, 2.20.0-dev.18)."""
+    x = web.script(request.url.path, "gzip" in (request.headers.get("accept-encoding") or "").lower())
+    if x is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return Response(content=x[0], media_type="application/javascript", headers={"Vary": "Accept-Encoding", **({"Content-Encoding": "gzip"} if x[1] else {})})
+
+
+fastapi_app.add_api_route("/static/vendor/hb-render.js", _web_script, methods=["GET"])      # před /static, jinak by ho poslalo StaticFiles
 if os.path.isdir(mc.STATIC_DIR):
     fastapi_app.mount("/static", StaticFiles(directory=mc.STATIC_DIR), name="static")
 
@@ -125,7 +137,9 @@ class SelectiveGZipMiddleware:
 async def add_nocache_headers_middleware(request: Request, call_next):
     response = await call_next(request)
     p = request.url.path or ""
-    if p in ("/", "/app.js", "/locales.js", "/favicon.ico") or p.startswith("/static/"):
+    if response.status_code == 200 and web.is_current(p, request.query_params.get("v")):
+        response.headers["Cache-Control"] = web.KEEP           # otisk obsahu v adrese: prohlížeč už soubor znovu nestahuje (2.20.0-dev.18)
+    elif p in ("/", "/app.js", "/locales.js", "/favicon.ico") or p.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
@@ -488,9 +502,9 @@ def _set_session_cookie(resp, request: Request, token: str, remember: bool):
 
 
 def _themed(html: str) -> str:
-    """Vloží do stránky barevné téma z Nastavení, ať se nezobrazí nejdřív v jiném (2.19.0-dev.2)."""
+    """Vloží do stránky barevné téma (2.19.0-dev.2) a šířku (2.20.0-dev.20) z Nastavení, ať se nezobrazí nejdřív v jiné podobě."""
     t = mc.ui_theme()
-    return html.replace("__THEME__", t, 1).replace("__THEME_BAR__", mc.UI_THEMES[t], 1)
+    return html.replace("__THEME__", t, 1).replace("__THEME_BAR__", mc.UI_THEMES[t], 1).replace("__WIDTH__", mc.get_effective_ui_prefs()["page_width"], 1)
 
 
 @fastapi_app.get("/login", response_class=HTMLResponse)
@@ -826,6 +840,7 @@ class ProgressData(BaseModel):
     log_lines: Optional[List[str]] = None
     windows_settings_state: Optional[dict] = None
     hb_task: Optional[dict] = None          # krok HandBrake {"n", "of", "kind"} (2.15.0-dev.17), starší worker nepošle
+    turn: Optional[int] = None              # připravená úloha čeká, než skončí převod téhle (2.20.0-dev.21)
 
 
 class PingData(BaseModel):
@@ -1143,16 +1158,8 @@ def shutdown_event():
 # ==============================================================================
 @fastapi_app.get("/", response_class=HTMLResponse)
 def serve_spa_frontend():
-    fp = os.path.join(mc.APP_BASE_DIR, "index.html")
-    if os.path.exists(fp):
-        with open(fp, "r", encoding="utf-8-sig") as f:
-            html = f.read()
-        ver_q = urllib.parse.quote(VERSION, safe="")
-        html = re.sub(
-            r'((?:src|href)=["\'])(/(?:static/[^"\'?]+|(?:app|locales)\.js|favicon\.ico))(["\'])',
-            rf'\1\2?v={ver_q}\3',
-            html,
-        )
+    html = web.page()
+    if html:
         return HTMLResponse(
             content=_themed(html),
             headers={
@@ -1197,10 +1204,9 @@ def serve_favicon():
 
 
 @fastapi_app.get("/locales.js")
-def get_locales_script():
-    lp = os.path.join(mc.APP_BASE_DIR, "locales.js")
-    if os.path.isfile(lp):
-        return FileResponse(lp, media_type="application/javascript", headers={"Cache-Control": "no-store"})
+def get_locales_script(request: Request):
+    if os.path.isfile(os.path.join(mc.APP_BASE_DIR, "locales.js")):
+        return _web_script(request)
     return HTMLResponse("window.HB_LOCALES={};", media_type="application/javascript")
 
 
@@ -1210,11 +1216,8 @@ def get_locales_json():
 
 
 @fastapi_app.get("/app.js")
-def get_frontend_app_script():
-    ap = os.path.join(mc.APP_BASE_DIR, "app.js")
-    if os.path.isfile(ap):
-        return FileResponse(ap, media_type="application/javascript", headers={"Cache-Control": "no-store"})
-    raise HTTPException(status_code=404, detail="app.js not found")
+def get_frontend_app_script(request: Request):
+    return _web_script(request)
 
 
 # ==============================================================================
@@ -2251,6 +2254,8 @@ def api_v2_prep_sources(since: int = 0):
     res = prep.list_sources(since)
     res["grain"] = prep_grain.live()             # kde se právě měří zrno (2.20.0-dev.1)
     res["roles"] = prep_roles.live()             # a porovnává zvuk stop (2.20.0-dev.3)
+    res["size"] = size_test.live()               # a měří velikost na ukázkách (2.20.0-dev.19)
+    res["grain_eps"] = prep_grain.SERIES_N       # kolik dílů série se měří (postup u řádku série, 2.20.0-dev.17)
     res["task"] = je.task_view()                 # hromadná akce na pozadí – i pro jiný prohlížeč a obnovenou stránku
     try:
         res["drafts"] = je.drafts_by_source()
@@ -2496,6 +2501,28 @@ def api_v2_prep_size(data: PrepSizeData):
         if not r.get("ok"):
             return r
     return size_test.state(spec, item, pk, pn)
+
+
+class PrepSizeBulkData(BaseModel):
+    draft_ids: List[int] = []
+    stop: bool = False
+
+
+@fastapi_app.post("/api/v2/prep/size/bulk")
+def api_v2_prep_size_bulk(data: PrepSizeBulkData):
+    """Změřit velikost víc úloh najednou (2.20.0-dev.19): každá z 12 míst filmu, na pozadí. n = kolik se jich měří, skip = co změřit nejde nebo už je."""
+    n = skip = 0
+    for i in dict.fromkeys(data.draft_ids[:200]):
+        spec, _ = _frames_spec(PrepFramesData(draft=i))
+        item, pk, pn, scan = je.size_item(i, None, None) if not spec.get("error") else ({}, "", "", {})
+        if not isinstance(item.get("Task"), dict) or (not data.stop and (je.est_facts(item, pn).get("br") is not None or size_test.measured(spec, item) >= 12)):
+            skip += 1
+            continue
+        if not data.stop and not prep_frames._try_workers(item):
+            return {"ok": False, "err": prep_frames.try_err(), "n": n, "skip": skip}
+        size_test.act(spec, item, pk, pn, "stop") if data.stop else size_test.start(spec, item, pk, pn, 1, scan)
+        n += 1
+    return {"ok": True, "n": n, "skip": skip}
 
 
 @fastapi_app.get("/api/v2/prep/frames/usage")
@@ -3876,7 +3903,8 @@ def _get_next_job_locked(
             cpu_free = used_slots < max_slots
             gpu_free_devs = {hbe.encoder_device(e) for e in mc.worker_verified_encoders(worker_name)}
             gpu_free_devs = {d for d in gpu_free_devs if d in hbe.GPU_DEVICES and gpu_used.get(d, 0) < gpu_slots.get(d, 0)}
-            if not cpu_free and not gpu_free_devs and not sq.has_now(worker_name):      # Hned teď se pustí i vedle plných slotů
+            soon = sq.flow_soon(worker_name, pol, compute_jobs, max_slots, gpu_slots, now_t)        # úlohy, které navážou bez čekání (2.20.0-dev.21)
+            if not cpu_free and not gpu_free_devs and not soon and not sq.has_now(worker_name):      # Hned teď se pustí i vedle plných slotů
                 return idle_resp
 
             # Úlohy, které tenhle worker smí dostat (mc.worker_job_rule: kodér grafiky, Rozlišení, Pre-Mux, HandBrake 1.12, Dolby
@@ -3913,6 +3941,10 @@ def _get_next_job_locked(
 
             # Chytrá fronta (2.19.0-dev.3): úloha, kterou má pro tenhle worker na řadě plán. Bez platného plánu po staru (níže).
             by_plan = sq.pick(worker_name, {j.id for j in wait_all}, {j.id: j for j in wait_list}, compute_jobs, used_slots, max_slots, gpu_free_devs, now_t)
+            start_after = None
+            if by_plan is None and soon:
+                by_plan = next((j for j in wait_list if j.id in soon and sq.flow_room(worker_name, pol, j, compute_jobs)), None)
+                start_after = soon.get(by_plan.id) if by_plan else None
             if by_plan is not sq.OLD:
                 chosen = by_plan
             elif sq.mode() == "on":                            # plán chybí → po staru, a to i s Rozlišením workeru
@@ -3976,8 +4008,13 @@ def _get_next_job_locked(
                 mc.job_heartbeats[jid] = now_t
                 mc.job_assigned_time[jid] = now_t
                 mc.eta_note_assigned(chosen, worker_name, pol)
+                _pop_revoke_note(jid, worker_name)
+                if not start_after:
+                    sq.flow_start(jid)
                 if by_plan is sq.OLD:
                     mc.append_manager_log(mc.T("api_job_assigned_worker", jid, chosen.original_filename, worker_name))
+                elif start_after:
+                    sq.flow_note(chosen, worker_name, start_after)
                 else:
                     sq.note_assigned(chosen, worker_name)
 
@@ -4003,6 +4040,7 @@ def _get_next_job_locked(
                 return {
                     "job_id": jid,
                     "payload": j_pl,
+                    "start_after": start_after,      # {"jobs": {id: sloty}, "slots", "need"}: zdroj připravit, s převodem počkat (2.20.0-dev.21)
                     "verified_rel_source": "",
                     "_src_orig": orig_s,        # get_next_job dohledá cestu v Inputs až mimo zámek (2.17.0-dev.3)
                     "use_local_temp": use_loc,
@@ -4177,6 +4215,7 @@ TAKEOVER_PROGRESS_MARGIN = 10.0
 OWNER_GONE_S = 120
 _revoke_notes = OrderedDict()     # (job_id, worker) → důvod pro REVOKED (LRU, nikdy .clear())
 _revoke_logged = OrderedDict()    # (job_id, worker) → True (LRU, nikdy .clear())
+_given_back = OrderedDict()       # (job_id, worker) → True: připravená úloha se vrátila do fronty (_give_back), další hlášení workeru ji nezíská zpět
 _revoke_lock = threading.Lock()
 _REVOKE_CACHE_MAX = 500
 
@@ -4194,6 +4233,12 @@ def _has_revoke_note(job_id: int, worker: str) -> bool:
 def _pop_revoke_note(job_id: int, worker: str):
     with _revoke_lock:
         _revoke_notes.pop((job_id, worker), None)
+        _given_back.pop((job_id, worker), None)
+
+
+def _was_given_back(job_id: int, worker: str) -> bool:
+    with _revoke_lock:
+        return (job_id, worker) in _given_back
 
 
 def _hdr_worker_name(request) -> str:
@@ -4242,6 +4287,17 @@ def _hand_over_job(job, new_owner: str, reason: str):
             mc._lru_set(_revoke_notes, (job.id, old), mc.T("api_revoked_note", new_owner, reason), _REVOKE_CACHE_MAX)
         mc.append_manager_log(mc.T("api_job_takeover", job.id, new_owner, old, reason))
     job.worker_name = new_owner
+
+
+def _give_back(job, why: str):
+    """Úloha připravovaná dopředu se vrací do fronty na svoje místo, worker ji zastaví podle odpovědi REVOKED (2.20.0-dev.21)."""
+    w = job.worker_name
+    with _revoke_lock:
+        mc._lru_set(_revoke_notes, (job.id, w), mc.T("sq_back_" + why), _REVOKE_CACHE_MAX)
+        mc._lru_set(_given_back, (job.id, w), True, _REVOKE_CACHE_MAX)
+    mc.append_manager_log(mc.T("sq_log_back_" + why, job.id, job.original_filename, w))
+    sq.flow_start(job.id)
+    mc.reset_job_for_requeue(job, clear_errors=False)
 
 
 def _revoked_resp(job_id: int, worker: str, owner: str, reason: str = "", **extra) -> dict:
@@ -4319,6 +4375,14 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
                 # Pozastavenou úlohu uživatel schválně pozastavil – update_progress ji nikdy samovolně neoživuje.
                 return {"success": True, "status": "PAUSED", "is_paused": True, **base_r}
 
+            if valid_w and not job.worker_name and _was_given_back(job_id, data.worker_name):
+                return _revoked_resp(job_id, data.worker_name, "", **base_r)      # připravená úloha už je zpátky ve frontě (níže)
+            back = sq.flow_back(job, data.worker_name, data.version, is_en) if valid_w and job.worker_name == data.worker_name else ""
+            if back:
+                _give_back(job, back)
+                db.commit()
+                return _revoked_resp(job_id, data.worker_name, "", **base_r)
+
             left_j = mc.left_job(job_id, data.worker_name) if valid_w else {}
             if left_j and mc.worker_left_info(data.worker_name):
                 # hlášení, které doběhlo až po odhlášení workeru (2.16.0-dev.19): úloha už čeká ve frontě na jiný worker
@@ -4356,6 +4420,7 @@ def update_progress(job_id: int, data: ProgressData, request: Request):
             job.elapsed_sec = data.elapsed_sec
             job.eta_sec = data.eta_sec
             mc.note_job_hb_task(job_id, data.hb_task)
+            mc.note_job_turn(job_id, data.turn)
             if data.transferred_bytes is not None:
                 job.transferred_bytes = data.transferred_bytes
             if data.src_size_bytes is not None and data.src_size_bytes > 0:
@@ -4560,7 +4625,7 @@ def _update_job_phase(job_id: int, new_status: str, reset_transfer: bool = False
                 .filter(models.Job.id == job_id)
                 .first()
             )
-            if job and w_name and job.worker_name and job.worker_name != w_name:
+            if job and w_name and (job.worker_name != w_name if job.worker_name else _was_given_back(job_id, w_name)):
                 return {"success": False, "status": "REVOKED"}      # fázi mění jen worker, který úlohu má
             lj = mc.left_job(job_id, w_name) if job and w_name else {}
             if lj and job.status == "WAITING" and not mc.worker_left_info(w_name) and _claim_waiting_job(db, job_id):
@@ -4609,6 +4674,7 @@ def job_premux(job_id: int, request: Request):
 
 @fastapi_app.post("/api/jobs/{job_id}/encoding")
 def job_encoding(job_id: int, request: Request):
+    sq.flow_start(job_id)
     return _update_job_phase(job_id, "IN_PROGRESS", reset_transfer=True, w_name=_hdr_worker_name(request))
 
 
@@ -4697,6 +4763,9 @@ def complete_job(request: Request, job_id: int, data: CompleteData = None):
             # Nové úlohy: „Převedeno“ u zdroje i po smazání historie (2.16.0-dev.4) – S6 (2.16.0-dev.16, AUD-1.8): až po
             # zápisu skutečné cesty výsledku (worker mohl název upravit, např. „Název [ID 1234].mkv“ při kolizi)
             prep.record_done(db, job)
+            if prep.is_trial(job.range_duration_sec, job.video_duration_sec):         # jen kousek filmu na zkoušku: zdroj dostane novou úlohu na celý film (2.20.0-dev.17)
+                _sids = [i for (i,) in db.query(models.PrepItem.source_id).filter(models.PrepItem.job_id == job_id)]
+                after_tx(lambda: je.mark_dirty(_sids))
             mc.populate_job_static_metadata(job, allow_disk_probe=False)
             # Dokončené ukazují odchylky tak, jak byly při převodu (ne proti pozdějšímu Nastavení)
             job.hbc_devs = ad.freeze_static(getattr(job, "hbc_devs", None), getattr(job, "hbc_meta", None))
@@ -5120,6 +5189,8 @@ def api_v2_get_state(request: Request):
         for j in raw_q:
             if j.status in mc.COMPUTE_ACTIVE_STATUSES and j.worker_name:
                 act_by_w[j.worker_name] = act_by_w.get(j.worker_name, 0) + 1
+                if sq.flow_idle(j):                          # připravená úloha čeká, hotový film se jen ukládá: místo nedrží
+                    continue
                 g_dev = mc.job_gpu_device(j)
                 if g_dev:   # úloha na grafice: mimo sloty procesoru (2.14)
                     gu = gpu_used_by_w.setdefault(j.worker_name, {})
@@ -5269,6 +5340,7 @@ def api_v2_get_state(request: Request):
                 "default_prioritize_4k": mc.AppState.default_prioritize_4k,
                 "smart_queue": mc.AppState.smart_queue,
                 "smart_queue_4k_h": mc.AppState.smart_queue_4k_h,
+                "smart_queue_flow": bool(mc.AppState.smart_queue_flow),
                 "tune_new_workers": mc.AppState.tune_new_workers,
                 "min_free_output_gb": mc.AppState.min_free_output_gb,
                 "nas_low_pct": mc.AppState.nas_low_pct,
@@ -6317,6 +6389,8 @@ def api_v2_cluster_action(req: V2ClusterActionRequest, request: Request):
                     mc.AppState.dts_hd_mode = str(req.settings["dts_hd_mode"])
                 if "smart_queue" in req.settings:
                     smart_mode = str(req.settings["smart_queue"])      # přepne se až po uvolnění databáze
+                if "smart_queue_flow" in req.settings:
+                    mc.AppState.smart_queue_flow = bool(req.settings["smart_queue_flow"])
                 if req.settings.get("smart_queue_4k_h") is not None:
                     mc.AppState.smart_queue_4k_h = mc.clamp_num(req.settings["smart_queue_4k_h"], 0, mc.SMART_QUEUE_4K_MAX_H, mc.AppState.smart_queue_4k_h, as_int=True)
                 if "min_free_output_gb" in req.settings and req.settings["min_free_output_gb"] is not None:
@@ -6472,7 +6546,10 @@ def _apply_prep_settings(st: dict) -> bool:
     if isinstance(st.get("prep_preset_table"), dict):
         mc.AppState.prep_preset_table = prep_rules.preset_table_store(st["prep_preset_table"])
     if isinstance(st.get("prep_year_rules"), dict):
+        y_before = prep_grain.year_matters()
         mc.AppState.prep_year_rules = prep_rules.year_rules_store(st["prep_year_rules"])
+        if prep_grain.year_matters() != y_before:
+            prep_grain.rules_changed()           # stupeň zrna, kde rozhoduje rok (2.20.0-dev.19)
     g_before = (mc.AppState.prep_grain, prep_grain.rules())
     if "prep_grain" in st:
         mc.AppState.prep_grain = bool(st["prep_grain"])

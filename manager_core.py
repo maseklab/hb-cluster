@@ -57,7 +57,7 @@ import eta_model as etm  # noqa: E402  (odhad doby převodu, 2.19.0-dev.1)
 import source_check  # noqa: E402  (je zdroj celý? 2.20.0-dev.7)
 import bd_names  # noqa: E402  (Blu-ray s nesprávnými názvy souborů – zrcadlo pro HandBrake, workers/bd_names.py, 2.16)
 
-FALLBACK_VERSION = "2.20.0-dev.16"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
+FALLBACK_VERSION = "2.20.0-dev.22"  # záloha pro chybějící VERSION, udržuje scripts/bump_version.py
 
 
 def _load_app_version(fallback: str = FALLBACK_VERSION) -> str:
@@ -484,6 +484,7 @@ class AppState:
     # Chytrá fronta (2.19.0-dev.3, smart_queue.py): off = po staru, plan = jen ukazovat plán, on = rozdělovat podle plánu
     smart_queue = "plan"
     tune_new_workers = True              # nový worker se po prvním přihlášení krátce otestuje a nastaví (worker_tune.py, 2.19.0-dev.6)
+    smart_queue_flow = True              # další úlohu připravit už ke konci té předchozí (jen se zapnutou chytrou frontou, 2.20.0-dev.21)
     smart_queue_4k_h = 24                # 4K film nedostane stroj, kde by podle odhadu trval déle (h), když ho jiný zvládne rychleji; 0 = bez stropu
     smart_queue_since = 0.0              # od kdy se rozděluje podle plánu / po staru (porovnání v Nastavení)
     smart_queue_cmp = {}                 # poslední porovnání: za jak dlouho byl průměrný film hotový a jak by to bylo opačně
@@ -1178,6 +1179,7 @@ DB_MIGRATION_COLS = [
     ("prep_done", "part", "INTEGER DEFAULT 0"),                  # 2.19.0-dev.7 – převedený byl jen kousek filmu nebo bonus
     ("encode_samples", "grain", "FLOAT"),                        # 2.20.0-dev.1 – zrno a jas filmu pro odhady
     ("encode_samples", "luma", "FLOAT"),
+    ("encode_samples", "opts", "VARCHAR"),                       # 2.20.0-dev.17 – nastavení kodéru, které odhady jinak neznají
     ("jobs", "due_at", "INTEGER DEFAULT 0"),                     # 2.20.0-dev.4 – Hotovo do (termín)
 ]
 
@@ -1368,10 +1370,13 @@ def ui_theme() -> str:
     return t if t in UI_THEMES else "dark"
 
 
+UI_PAGE_WIDTHS = ("normal", "wide", "full")       # šířka stránky: obsah nejvýš 1 600 px / 2 000 px / přes celé okno (2.20.0-dev.20)
+
 # Nastavení webového rozhraní – ukládají se na Manager, aby byla stejná ve všech prohlížečích a na všech PC.
 # Hodnota zde = výchozí stav po první instalaci.
 UI_PREF_DEFAULTS = {
     "theme": "dark",              # barevné téma (UI_THEMES); prohlížeč si může vybrat vlastní (localStorage hb_theme)
+    "page_width": "normal",        # šířka stránky (UI_PAGE_WIDTHS)
     "workers_placement": "auto",   # bubliny workerů: auto / header / sidebar / compact
     "sidebar_side": "right",
     "card_dest": True,             # karta úlohy: řádek s výstupním souborem
@@ -1401,8 +1406,8 @@ def sanitize_ui_prefs(raw) -> dict:
         if k not in raw:
             continue
         v = raw[k]
-        if k == "theme":
-            if isinstance(v, str) and v in UI_THEMES:
+        if k in ("theme", "page_width"):
+            if isinstance(v, str) and v in (UI_THEMES if k == "theme" else UI_PAGE_WIDTHS):
                 out[k] = v
         elif isinstance(dv, bool):
             out[k] = bool(v)
@@ -1433,7 +1438,7 @@ CONFIG_KEYS = (
     "smart_premux", "ineffective_action", "ineffective_prefix", "ineffective_subfolder",
     "auto_update_binaries", "auto_update_cluster",
     "default_staging_mode", "default_power_mode", "default_use_local_temp",
-    "default_prioritize_4k", "tune_new_workers", "smart_queue", "smart_queue_4k_h", "min_free_output_gb", "nas_low_pct", "continue_encoding_on_disk_full", "hand_over",
+    "default_prioritize_4k", "tune_new_workers", "smart_queue", "smart_queue_flow", "smart_queue_4k_h", "min_free_output_gb", "nas_low_pct", "continue_encoding_on_disk_full", "hand_over",
     "telemetry_source", "worker_cpu_source", "worker_ram_source", "ram_format",
     "binary_generation",
     "win_default_inputs_dir", "win_default_outputs_dir", "smb_username", "smb_password",
@@ -1612,6 +1617,7 @@ def load_manager_config():
             AppState.default_power_mode = "AUTO"
         if AppState.smart_queue not in SMART_QUEUE_MODES:
             AppState.smart_queue = "plan"
+        AppState.smart_queue_flow = bool(AppState.smart_queue_flow)
         AppState.smart_queue_4k_h = clamp_num(AppState.smart_queue_4k_h, 0, SMART_QUEUE_4K_MAX_H, 24, as_int=True)
         AppState.smart_queue_since = _eta_num(cfg.get("smart_queue_since"))
         if not isinstance(AppState.prep_default_preset, str) or len(AppState.prep_default_preset) > 200 or \
@@ -5291,7 +5297,7 @@ _source_whole = set()           # úlohy s ověřeným zdrojem; sám se nezmenš
 _source_new = {}                # ještě neověřené úlohy: odkdy na ně přidělování čeká
 _source_loop = [False]          # běží source_watch_loop? (bez něj by se neověřilo nic)
 SOURCE_CHECK_S = 30
-SOURCE_FIRST_S = 30.0           # nejdéle tolik počká přidělení na první ověření zdroje (NAS neodpovídá → dál jako dřív)
+SOURCE_FIRST_S = float(os.environ.get("HB_SOURCE_FIRST_S") or 30)          # nejdéle tolik počká přidělení na první ověření zdroje (NAS neodpovídá → dál jako dřív); 0 = starší regresní testy
 
 
 def source_held() -> set:
@@ -6271,6 +6277,15 @@ job_perf = OrderedDict()            # job_id -> průběžné měření převodu 
 encoding_now = {}                   # worker -> {job_id: (čas posledního hlášení, řada)}
 job_hb_tasks = OrderedDict()        # job_id -> {"n", "of", "kind"} – krok HandBrake běžící úlohy (2.15.0-dev.17), jen v paměti
 HB_TASK_KINDS = ("scan", "analysis", "encode", "seek")
+job_turn = OrderedDict()            # job_id -> po které úloze začne převádět: je připravená a čeká na workeru (2.20.0-dev.21), jen v paměti
+
+
+def note_job_turn(job_id, after):
+    """Worker drží připravenou úlohu, dokud neskončí převod úlohy after; 0 nebo nic = nečeká."""
+    if isinstance(after, int) and after > 0:
+        _lru_set(job_turn, job_id, after, 500)
+    else:
+        job_turn.pop(job_id, None)
 
 
 def note_job_hb_task(job_id, info):
@@ -6366,6 +6381,31 @@ def x265_rdoq(*nodes) -> bool:
     return False
 
 
+def eta_opts_key(enc: str, *nodes, sti: dict = None) -> str:
+    """Nastavení kodéru, které se liší od presetů HB Clusteru a odhady ho zvlášť neznají: otisk rozšířených voleb, ladění a snížené snímkové
+    frekvence (2.20.0-dev.17). "" = jako presety, nebo kodér grafiky. nodes = Task, libhb JSON nebo uiSettings – platí první, který má kodér nebo volby."""
+    import presets
+    if hbe.needs_hw_encoder(enc):
+        return ""
+    for d in nodes:
+        if not isinstance(d, dict):
+            continue
+        v = d.get("Video") if isinstance(d.get("Video"), dict) else {}
+        if not any(k in d for k in ("VideoEncoder", "ExtraAdvancedArguments", "VideoOptionExtra")) and not v:
+            continue
+        tn = d.get("VideoTunes") if d.get("VideoTunes") is not None else d.get("VideoTune") or v.get("Tune") or ""
+        tn = ",".join(str(x.get("ShortName") or x.get("DisplayName") or "") if isinstance(x, dict) else str(x) for x in tn) if isinstance(tn, list) else str(tn)
+        want, have = _eta_num(d.get("Framerate")), _eta_num((sti or {}).get("Fps"))
+        k = etm.opts_key(d.get("ExtraAdvancedArguments") or d.get("VideoOptionExtra") or v.get("Options") or "", tn, want / have if want > 0 and have > 0 else 1.0)
+        return "" if k in presets.hbc_opts_keys() else k
+    return ""
+
+
+def eta_opts_known(ox: str) -> bool:
+    """Převádělo se už tady s tímhle nastavením kodéru? Jinak je odhad velikosti jen hrubý."""
+    return eta_model_now().size.known(ox)
+
+
 def compute_job_eta_features(job) -> str:
     """Rysy úlohy pro odhad času (počítá se při importu z JSON fronty, ukládá se do jobs.eta_feat)."""
     try:
@@ -6384,9 +6424,19 @@ def compute_job_eta_features(job) -> str:
         gr = {k: round(_eta_num(g.get(q)), 2) for k, q in (("gr", "o"), ("y", "y")) if _eta_num(g.get(q)) > 0} if isinstance(g, dict) else {}      # změřené zrno (2.20.0-dev.1)
         if x265_rdoq((pl or {}).get("Task"), jn, (pl or {}).get("uiSettings")):
             gr["rq"] = 1
+        ox = _eta_job_opts(job, pl, jn)
+        if ox:
+            gr["ox"] = ox
         return json.dumps({"px": int(ow * oh * fy * fx), "flt": ",".join(tags), "mp": 1 if mp else 0, **gr}, separators=(",", ":"))
     except Exception:
         return json.dumps({"px": ETA_PX_1080, "flt": "", "mp": 0}, separators=(",", ":"))
+
+
+def _eta_job_opts(job, pl=None, jn=None) -> str:
+    if pl is None:
+        pl, jn = unwrap_job_payload_nodes(job.hb_json_payload)
+    pl = pl or {}
+    return eta_opts_key(job_video_encoder_id(job), pl.get("Task"), jn, pl.get("uiSettings"), sti=pl.get("SourceTitleInfo"))
 
 
 def job_eta_features(job) -> dict:
@@ -6459,7 +6509,7 @@ def _eta_sample_from_row(r) -> dict:
         "kind": r.kind or "", "res_in": r.res_in or "", "vk": _eta_src_kbps(r.src_kbps, src_b, dur, bool(r.partial)),
         "thr": float(r.thr_share or 0.0), "series": r.series or "", "src": r.src_key or "",
         "stage": r.stage_sec, "premux": r.premux_sec, "save": r.save_sec, "out_gb": float(r.out_bytes or 0) / (1024 ** 3),
-        "gr": r.grain, "y": r.luma,
+        "gr": r.grain, "y": r.luma, "ox": r.opts or "",
     }
 
 
@@ -6547,7 +6597,7 @@ def eta_predict_encode(w_name: str, enc: str, preset: str, rf, feat: dict, dur: 
     enc = str(enc or "").lower() or "x265_10bit"
     gpu = hbe.needs_hw_encoder(enc)
     s = {"enc": enc, "fam": _eta_enc_family(enc), "pre": etm.pre_key(enc, preset, feat.get("rq")), "rf": rf, "px": feat.get("px"), "flt": feat.get("flt") or "",
-         "mp": feat.get("mp"), "dur": dur, "gpu": gpu, "lane": (hbe.encoder_device(enc) or "gpu") if gpu else "cpu", "gr": feat.get("gr"), "y": feat.get("y"), **more}
+         "mp": feat.get("mp"), "dur": dur, "gpu": gpu, "lane": (hbe.encoder_device(enc) or "gpu") if gpu else "cpu", "gr": feat.get("gr"), "y": feat.get("y"), "ox": feat.get("ox") or "", **more}
     m = eta_model_now()
     if w_name not in m.threads and _eta_worker_threads(w_name) > 0:
         m.threads[w_name] = _eta_worker_threads(w_name)         # worker, který se připojil až po posledním učení
@@ -6636,7 +6686,7 @@ def eta_predict_size(enc: str, rf, feat: dict, dur: float, src_bytes: float, par
     enc = str(enc or "").lower() or "x265_10bit"
     if dur <= 0 or hbe.needs_hw_encoder(enc):
         return 0, 0.0
-    s = {"fam": _eta_enc_family(enc), "pre": etm.pre_key(enc, preset, feat.get("rq")), "rf": rf, "px": feat.get("px"), "flt": feat.get("flt") or "", "dur": dur, "gr": feat.get("gr"), "y": feat.get("y"),
+    s = {"fam": _eta_enc_family(enc), "pre": etm.pre_key(enc, preset, feat.get("rq")), "rf": rf, "px": feat.get("px"), "flt": feat.get("flt") or "", "dur": dur, "gr": feat.get("gr"), "y": feat.get("y"), "ox": feat.get("ox") or "",
          "sk": 0.0 if partial else float(src_bytes or 0) / 125.0 / dur, **more}
     n, spread = eta_model_now().size.predict(s)
     return int(n), round(spread, 2)
@@ -6746,7 +6796,7 @@ def eta_note_progress(job, w_name: str, paused: bool, fps_cur: float, fps_avg: f
     jid = job.id
     st = job.status
     encoding = st == "IN_PROGRESS" and (_eta_num(fps_cur) > 0 or _eta_num(fps_avg) > 0) and _eta_num(job.progress) < 100
-    phase = "enc" if encoding else (st if st in ("STAGING", "PREMUX", "COPYING") else "")
+    phase = "enc" if encoding else (st if st in ("STAGING", "PREMUX", "COPYING") and not job_turn.get(jid) else "")        # připravená úloha jen čeká
     lane = job_gpu_device(job) or "cpu"
     with eta_lock:
         acc = job_perf.get(jid)
@@ -6849,7 +6899,7 @@ def eta_record_completed_job(db, job, wall_sec: float = 0.0, power_mode: str = "
             thr_share=round(acc["thr_sum"] / acc["thr_n"], 3) if (acc and acc.get("thr_n")) else 0.0,
             stage_sec=round(ph.get("STAGING", 0.0), 1) if ph is not None else None, premux_sec=round(ph.get("PREMUX", 0.0), 1) if ph is not None else None,
             save_sec=round(ph.get("COPYING", 0.0), 1) if ph is not None else None, out_bytes=int(job.out_size_bytes or 0),
-            grain=feat.get("gr"), luma=feat.get("y"),
+            grain=feat.get("gr"), luma=feat.get("y"), opts=feat.get("ox") or "",
             created_at=datetime.datetime.utcnow(),
         )
         db.add(row)
@@ -6888,7 +6938,7 @@ def eta_backfill_from_history(db, completed_jobs):
                 partial=float(getattr(j, "range_duration_sec", 0) or 0) > 0, conc=None, util=None, io_bound=False,
                 power_mode="", threads=0, legacy=True, pred_sec=-1.0,
                 kind=more["kind"], res_in=more["res_in"], src_kbps=int(more["vk"]), series=more["series"], src_key=more["src"],
-                out_bytes=int(j.out_size_bytes or 0), grain=feat.get("gr"), luma=feat.get("y"),
+                out_bytes=int(j.out_size_bytes or 0), grain=feat.get("gr"), luma=feat.get("y"), opts=feat.get("ox") or "",
                 created_at=j.completed_at or datetime.datetime.utcnow(),
             ))
             added += 1
@@ -6906,6 +6956,12 @@ def eta_backfill_facts(db, jobs_by_id: dict) -> int:
         r.kind, r.res_in, r.src_kbps = f.get("kind", ""), f.get("res_in", ""), int(f.get("vk") or 0)
         r.series, r.src_key, r.out_bytes = f.get("series", ""), f.get("src", ""), int(getattr(j, "out_size_bytes", 0) or 0)
         n += 1
+    for r in db.query(models.EncodeSample).filter(models.EncodeSample.opts.is_(None)).all():          # po aktualizaci na 2.20: jestli měly volby kodéru jako presety
+        j = jobs_by_id.get(r.job_id)
+        try:
+            r.opts = _eta_job_opts(j) if j is not None else ""
+        except Exception:                                          # noqa: BLE001
+            r.opts = ""
     return n
 
 
@@ -7043,6 +7099,14 @@ def initialize_structured_metadata():
                         j.hb_json_payload = pl1
                 except Exception:                                 # noqa: BLE001
                     pass
+            if j.status == "COMPLETED" and '"gr":' not in (getattr(j, "hbc_meta", None) or ""):
+                # 2.20.0-dev.17: změřené zrno i u filmů převedených staršími alfa verzemi (úloha ho v sobě má, web ho neukazoval)
+                try:
+                    import addons as _ad
+                    if ((_ad.item_of(j.hb_json_payload).get("HBCluster") or {}).get("grain") or {}).get("s") is not None:
+                        j.hbc_meta = _ad.meta_of(j.hb_json_payload)
+                except Exception:                                 # noqa: BLE001
+                    pass
             if j.status == "COMPLETED" and getattr(j, "hbc_plan", None) is None:
                 # 2.16.0-dev.18 (N9): plán výsledku i u dřívějších převodů (jednou po aktualizaci)
                 try:
@@ -7064,7 +7128,7 @@ def initialize_structured_metadata():
                 populate_job_static_metadata(j, allow_disk_probe=(j.status != "COMPLETED"))
 
         for j in all_jobs:
-            if getattr(j, "eta_feat", None) is None:
+            if getattr(j, "eta_feat", None) is None or j.status not in ("COMPLETED", "ERROR", "CANCELLED", "DELETED"):       # čekající vždycky: nová verze zná víc rysů
                 j.eta_feat = compute_job_eta_features(j)
         # 2.14: odhady času se učí z dokončených úloh – jednorázově doplnit měření z dosavadní historie
         if db.query(models.EncodeSample).count() == 0:
@@ -7623,6 +7687,7 @@ def reset_job_for_requeue(job, priority=None, reset_attempts: bool = False, clea
     if priority is not None:
         job.priority = int(priority)
     job.worker_name = job.enc_worker = None
+    job_turn.pop(job.id, None)
     job.progress = 0.0
     job.fps_current = 0.0
     job.fps_avg = 0.0
@@ -8101,6 +8166,7 @@ def serialize_job(j: models.Job) -> dict:
         "elapsed_sec": int(j.elapsed_sec or 0),
         "eta_sec": int(j.eta_sec or 0),
         "hb_task": job_hb_tasks.get(j.id) if j.status == "IN_PROGRESS" else None,
+        "turn": job_turn.get(j.id, 0) if j.status in COMPUTE_ACTIVE_STATUSES else 0,
         "transferred_bytes": int(j.transferred_bytes or 0),
         "src_size_bytes": src_b,
         "out_size_bytes": out_b,
@@ -8144,6 +8210,7 @@ def serialize_job(j: models.Job) -> dict:
         # 2.16.0-dev.18 (N9): stopy výsledku (stejně jako v Přípravě) a skutečné stopy hotového souboru
         "plan": _job_json_safe("plan_view", getattr(j, "hbc_plan", None)),
         "out": _job_json_safe("_store", getattr(j, "hbc_out", None)),
+        "grain": _job_json_safe("grain_of", getattr(j, "hbc_meta", None)) or None,      # změřené zrno (2.20.0-dev.17)
     }
 
 

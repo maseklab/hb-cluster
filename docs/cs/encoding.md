@@ -12,16 +12,16 @@ Frontu importujete přetažením souboru `.json` kamkoli na stránku Manageru, t
 
 ### Preset podle zrna filmu
 
-Film plný zrna potřebuje preset *Analog*, čistému digitálnímu obrazu stačí *Digital*. Rok v názvu je jen odhad: některé filmy z roku 2013 jsou plné zrna a některé z roku 1995 skoro žádné nemají. Příprava ho proto změří. Po načtení filmu přečte worker pět snímků na 12 místech rovnoměrně z celého filmu a spočítá, jak silné je v nich zrno nebo šum; platí prostřední hodnota, takže jedna neobvyklá scéna nerozhodne. Když výsledek vyjde těsně u hranice, změří se dalších 12 míst. Trvá to pár sekund až minutu a zdroj se jen čte.
+Film plný zrna potřebuje preset *Analog*, čistému digitálnímu obrazu stačí *Digital*. Rok v názvu je jen odhad: některé filmy z roku 2013 jsou plné zrna a některé z roku 1995 skoro žádné nemají. Příprava ho proto změří. Po načtení filmu přečte worker pět snímků na 12 místech rovnoměrně z celého filmu a spočítá, jak silné je v nich zrno nebo šum; platí prostřední hodnota, takže jedna neobvyklá scéna nerozhodne. Když výsledek vyjde těsně u hranice, změří se dalších 12 míst. Trvá to pár sekund až minutu a zdroj se jen čte. Filmů se měří víc najednou: každý worker, který může pomáhat, vezme až dva, při převodu jeden.
 
-- Sloupec *Preset* ukazuje sílu zrna, například *zrno 1,5 – střední*. V tooltipu je, jak se měřilo a co by vyšlo podle roku.
-- Dokud film změřený není, má preset podle roku. Úloha, kterou pošlete do fronty dřív, na výsledek počká a pak odejde sama (*Po změření do fronty*); když ji otevřete v editoru, odeslání se zruší.
+- Sloupec *Preset* ukazuje sílu zrna, například *zrno 1,5 – střední*. V tooltipu je, jak se měřilo a co by vyšlo podle roku. Stejný štítek zůstane u filmu i ve Frontě, v Dokončených a v detailu úlohy.
+- Dokud film změřený není, má stav *Měří se zrno* a místo presetu *podle zrna…*. Úloha, kterou pošlete do fronty dřív, na výsledek počká a pak odejde sama (*Do fronty po změření*); když ji otevřete v editoru, odeslání se zruší. Když měření 15 minut nepostupuje, třeba protože jsou všechny workery vypnuté, odejde s presetem podle roku a řekne to log.
 - Preset, který jste vybrali sami, se nezmění; tooltip řekne, co by vyšlo podle obrazu.
 - Když úloze změníte preset nebo v ní něco upravíte, je v nabídce presetu jako první **Doporučený**. Vrátí preset podle zrna, jeho RF i stopy podle vašich pravidel – v seznamu, v editoru, u vybraných úloh i u celé série.
 - U seriálu rozhodnou čtyři díly za celou sérii.
 - Film, který změřit nejde, třeba skoro černý, zůstane podle roku.
 
-Pět stupňů najdete v **Nastavení → Příprava → Rozšířené možnosti → Druh obrazu podle zrna**. Každý má svou hranici, druh obrazu a změnu RF, která se přičte k RF presetu (x265 a x264). Změna platí hned pro všechny úlohy v Přípravě, na které jste nesáhli. Stejným přepínačem se měření vypne.
+Pět stupňů najdete v **Nastavení → Příprava → Rozšířené možnosti → Druh obrazu podle zrna**. Každý má svou hranici, druh obrazu a změnu RF, která se přičte k RF presetu (x265 a x264). Změna platí hned pro všechny úlohy v Přípravě, na které jste nesáhli. Stejným přepínačem se měření vypne. Místo *Analog* nebo *Digital* může mít stupeň i **Podle roku**: film do roku, který máte v *Analog do roku*, pak dostane *Analog* a novější *Digital*. Od začátku je tak nastavené jemné zrno, aby ho u starších filmů zůstalo co nejvíc.
 
 | Stupeň | Síla | Typický film |
 |---|---|---|
@@ -35,19 +35,25 @@ Síla je odchylka šumu ve stupních osmibitového jasu, u 4K po zmenšení na 1
 
 ### Odhad velikosti
 
-Pod názvem výstupu Příprava ukazuje, jak velký výsledek asi bude. Manager se to učí z vašich hotových úloh – rozlišení, preset, RF, datový tok zdroje a zrno filmu. *Malá úspora* znamená, že výsledek bude mít nejspíš přes tři čtvrtiny zdroje; tooltip pak řekne, s jakým RF by byl výrazně menší. Odhad je přibližný: do rozsahu v tooltipu se vejde osm výsledků z deseti.
+Pod názvem výstupu Příprava ukazuje, jak velký výsledek asi bude. Manager se to učí z vašich hotových úloh – rozlišení, preset, RF, datový tok zdroje a zrno filmu. *Malá úspora* znamená, že výsledek bude mít nejspíš přes tři čtvrtiny zdroje; tooltip pak řekne, s jakým RF by byl výrazně menší. Odhad je přibližný: do rozsahu v tooltipu se vejde osm výsledků z deseti. Otazník u velikosti znamená, že s takovým nastavením kodéru se ještě nepřevádělo – po třech filmech už Manager ví, co to nastavení dělá.
+
+Když v Přípravě vyberete víc filmů, ukáže lišta dole, kolik místa zaberou dohromady. V tooltipu je rozmezí a kolik je v Outputs volno.
 
 ### Vyzkoušet nastavení na jednom místě filmu
 
 V editoru úlohy na kartě *Rozměry* zapněte **Skutečný převod**. Worker převede pět vteřin kolem zobrazeného snímku s tím, co je v editoru právě nastavené, a náhled *Po převodu* pak ukáže opravdový výsledek místo jen oříznutého zdroje. Přepněte na *100 %* a podržením obrázku ho porovnejte se zdrojem – hned je vidět, kolik zrna a detailů zůstane. Pod náhledem je datový tok v tomhle místě a po vyzkoušení více míst i průměr. *Vyzkoušet všech 10 míst* je projde samo.
 
+Na zkoušku můžete převést i jen kousek filmu (**Rozsah** v editoru úlohy). Zdroj se pak nepočítá jako převedený: Příprava u něj převedenou část nechá vidět a přidá novou úlohu na celý film se stejným nastavením.
+
 Když změníte RF nebo předvolbu kodéru, místo se převede znovu, a k hodnotám, které už jste zkusili, se vrátíte bez čekání. Ukázku převádí vždycky worker, Manager nikdy, a smí to i během převodů (podle volby *Pomáhat s přípravou úloh*).
 
 ### Jak velký bude soubor
 
-Tlačítko **Velikost souboru** na kartě *Video* to změří přímo na tomhle filmu. Worker převede 23 krátkých ukázek z celého filmu, i ze začátku a ze závěrečných titulků, a podle nich se spočítá, kolik zabere obraz celého filmu. Zvuk a titulky se přičtou podle stop, které úloha opravdu ponese – u spousty filmů dělají skoro polovinu souboru. Uvidíte velikost, rozmezí, do kterého se nejspíš trefí, a kolik z toho je obraz, zvuk a titulky. Rozmezí platí aspoň u osmi filmů z deseti, *Zpřesnit* ho zúží.
+Tlačítko **Velikost souboru** na kartě *Video* to změří přímo na tomhle filmu. Worker převede 23 krátkých ukázek z celého filmu, i ze začátku a ze závěrečných titulků, a podle nich se spočítá, kolik zabere obraz celého filmu. Zvuk a titulky se přičtou podle stop, které úloha opravdu ponese – u spousty filmů dělají skoro polovinu souboru. Uvidíte velikost, rozmezí, do kterého se nejspíš trefí, a kolik z toho je obraz, zvuk a titulky. Rozmezí platí aspoň u osmi filmů z deseti, *Zpřesnit* ho zúží. Víc filmů najednou změří **Změřit velikost** v liště pod vybranými filmy v Přípravě, každý na 12 ukázkách.
 
 Ve stejném okně porovnáte i jiná nastavení: nižší a vyšší RF jedním kliknutím, jinou předvolbu kodéru nebo celý preset HandBrake. Každé dostane řádek s velikostí, rozdílem a dobou převodu na nejrychlejším workeru a **Použít** ho převezme do editoru. Měří se dál i po zavření okna a i během převodů, výsledky zůstanou u filmu uložené a Příprava pak místo odhadu ukazuje změřenou velikost. Až bude film hotový, napíše log, jak přesně to vyšlo.
+
+**Co to udělá s obrazem.** Každá ukázka se zároveň porovná se zdrojem. Výrazné hrany a detaily zachová každé rozumné nastavení; první, co převod vyhladí, je slabá kresba – jemná struktura látek, pleti a pozadí. Snadno se to přehlédne, hlavně v tmavých scénách, dokud to neuvidíte na velké televizi. Sloupec *Obraz* říká, kolik jí zůstane v celém filmu a kolik v tmavých místech. Započítá se i jemný šum: film, který ho má hodně, má čísla nižší, i když skutečné detaily zůstaly – porovnávejte proto řádky téhož filmu mezi sebou. U filmů s HDR sloupec řekne i to, na jaké části obrazu zmizí i jemný šum. Ten drží pohromadě plynulé přechody; bez něj se na obloze, v kouři nebo na tmavé stěně může objevit pruhování, hlavně na velké televizi. Nižší RF ho zmírní. Když porovnáte jinou předvolbu kodéru nebo jiné volby, řádek napíše i to, jakému RF současného nastavení se jeho obraz zhruba vyrovná – soubor, který je menší jen proto, že vypadá hůř, vás tak nezmate. Číslo chybí u nastavení, která obraz mění schválně: presety AV1, které zrno odstraní a přehrávač ho přidá zpátky, jiné barvy nebo jiný počet snímků.
 
 ### Ukázka se zvukem
 
@@ -78,6 +84,7 @@ Když je zapnutá:
 - **Worker může stát záměrně,** i když něco čeká: čekající filmy budou na jiných strojích hotové dřív. Počítač s Windows pak může usnout.
 - **4K jde tam, kde se to vyplatí.** Rozhoduje o tom plán podle toho, jak je který worker rychlý, proto se *Rozlišení* a *Upřednostnit 4K* na kartě workeru nepoužijí. Na workeru s méně než 4 sloty běží film ve 4K sám. Počítač s méně než 12 GB paměti 4K nedostane a nový worker se řídí svým *Rozlišením*, dokud nedokončí první převod.
 - **Žádný film ve 4K se nepřevádí celé dny na pomalém počítači.** Když by převod ve 4K trval na stroji přes 24 hodin a jiný ho zvládne rychleji, film na rychlejší počká. Když by trval déle všude, dostane ho nejrychlejší z nich. Hranici změníte v *Nastavení → Obecné → Rozšířené možnosti* (0 = bez omezení).
+- **Další film je připravený předem.** Ke konci převodu si worker už kopíruje zdroj filmu, který přijde na řadu, nebo ho skládá Pre-Muxem, a převádět ho začne hned, jak ten předchozí skončí – i když se ještě ukládá. Na konec předchozího převodu čeká worker sám, takže se kvůli tomu nikdy nepřevádějí dva filmy najednou. Dopředu se film připravuje, jen když se vedle toho současného vejde na disk workeru, a když worker čeká na aktualizaci nebo mu vypnete příjem úloh, vrátí se do fronty. Vypnete to v *Nastavení → Obecné → Rozšířené možnosti*.
 - *Sloty*, příjem úloh a sloty grafiky platí dál jako pevná pravidla.
 - **Rada nad plánem** – když by hodně pomohl počítač, který spí, je vypnutý nebo má vypnutý příjem úloh, *Plán* napíše, o kolik dřív by bylo všechno hotové, a nabídne ho [probudit](workers.md#probuzení-počítače) nebo mu zapnout příjem.
 
@@ -193,6 +200,7 @@ Manager rozdává všem workerům **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix a
 
 - Řazení přetažením, posun na začátek / konec (se zapnutou [chytrou frontou](#chytrá-fronta) místo nich *Zařazení ve frontě*), odložení, vrácení do fronty, zrušení – u nevratných akcí s potvrzením dvojím klepnutím.
 - **Odhad času** u každé čekající úlohy i pro celou frontu. Učí se z dokončených úloh: jak rychle který worker skutečně převáděl úlohy se stejným kodérem, předvolbou kodéru, filtry, rozlišením a RF (kopírování a pauzy se nepočítají; úlohy brzděné sítí mají malou váhu). Po najetí na štítek ≈ uvidíte workera a z kolika podobných úloh odhad vychází. Monitoring ukazuje, jak přesné odhady byly.
+- **Šířka stránky** (*Nastavení → Vzhled*): na velkém monitoru může stránka využít větší část okna nebo celé. Workery zobrazené po straně mají svoje místo.
 - Živé FPS a průběh, **živé logy** Manageru i každého workeru v jedné časové ose (v čase vašeho prohlížeče, zachované i po restartu Manageru).
 - **Statistiky**, které přežijí i promazání historie: celková úspora místa a rychlostní profily každého workeru podle rozlišení, kodéru, presetu, RF a datového toku.
 - Souhrn `GET /api/stats` (online workery, běžící / čekající úlohy) pro dashboardy jako Homepage, Homarr nebo Dashy.

@@ -864,9 +864,9 @@ def default_preset_for(sti: dict, names, grain: dict = None) -> dict:
     info = {"res": res_c, "kind": kind, "by": "year" if year else ""}
     s = prep_grain.strength(grain)
     if s is not None:
-        g = pr.kind_by_grain(s, prep_grain.rules())
+        g = pr.kind_by_grain(s, prep_grain.rules(), (kind, verify))
         info = {"res": res_c, "kind": g["kind"], "by": "grain", "s": round(s, 2), "lvl": g["lvl"], "rf": g["rf"], "year": year, "ykind": kind if year else "",
-                **({"sn": grain["sn"]} if grain.get("sn") else {})}
+                **({"sn": grain["sn"]} if grain.get("sn") else {}), **({"fy": 1} if g.get("fy") and year else {})}
         kind, verify = g["kind"], False
     key = preset_table_now()[res_c][kind]
     if key != "manual" and get_preset(key)[0] is not None:
@@ -892,7 +892,7 @@ def recommended(row, n: dict, preset_key: str):
     r = d.get("rec") or ({} if d.get("reason") == "chosen" else d)
     s, key = prep_grain.decided(row, n) if r.get("res") and r.get("reason") in prep_grain.TABLE_REASONS else None, str(r.get("key") or "")
     if s is not None:
-        key = preset_table_now()[r["res"]][pr.kind_by_grain(s, prep_grain.rules())["kind"]]
+        key = preset_table_now()[r["res"]][pr.kind_by_grain(s, prep_grain.rules(), prep_grain.by_year(r.get("year")))["kind"]]
     meta = get_preset(key)[1] if key and key != "manual" else None
     return {"key": key, "name": (meta or {}).get("name") or key} if meta else {"key": "", "name": ""}
 
@@ -1420,6 +1420,9 @@ def est_facts(item: dict, preset_name: str) -> dict:
         out["pre"] = _mshort(t.get("VideoPreset"), "ShortName").lower()          # předvolba a RDOQ mění velikost při stejném RF (2.20.0-dev.6)
         if mc.x265_rdoq(t):
             out["rq"] = 1
+    ox = mc.eta_opts_key(out["enc"], t, sti=sti)                                   # volby kodéru jiné než v presetech HB Clusteru (2.20.0-dev.17)
+    if ox:
+        out["ox"] = ox
     import size_test
     if part:
         out.update(part=1, full=round(dur, 1), rg=size_test.part_tag(item, dur))
@@ -1438,7 +1441,7 @@ def est_facts(item: dict, preset_name: str) -> dict:
 
 def size_estimate(ef: dict, src_bytes: int = 0, name: str = "", path: str = "", rel: str = "", title: int = 0):
     """Odhad velikosti výsledku: {"b": bajty, "lo", "hi": osm z deseti výsledků, "src": velikost zdroje, "m": z kolika ukázek filmu je změřený,
-    "nr": 1 = změřený s jiným RF, u málo zmenšeného i "rf2", "b2": s jakým RF by měl asi 60 % zdroje}. None = neví se (grafika, neznámá délka).
+    "nr": 1 = změřený s jiným RF, "un": 1 = s takovým nastavením kodéru se zatím nepřevádělo, u málo zmenšeného i "rf2", "b2": s jakým RF by měl asi 60 % zdroje}. None = neví se (grafika, neznámá délka).
     rel a title = film, jehož měření (size_test, 2.20.0-dev.16) má přednost před odhadem podle dosavadních převodů."""
     if not isinstance(ef, dict) or not ef.get("dur") or not ef.get("px"):
         return None
@@ -1454,6 +1457,8 @@ def size_estimate(ef: dict, src_bytes: int = 0, name: str = "", path: str = "", 
         if n <= 0:
             return None
         out = {"b": n, "lo": int(n / sp), "hi": int(n * sp), "src": src}
+        if ef.get("ox") and not mc.eta_opts_known(ef["ox"]):
+            out["un"] = 1                                # s tímhle nastavením kodéru se tu zatím nepřevádělo
     n = out["b"]
     k = mc.etm.rf_size_slope(mc._eta_enc_family(ef.get("enc")), ef.get("gr"), ef.get("kind") or "") if ef.get("rf") is not None else 0.0
     if src and n >= EST_WARN * src:
@@ -1489,6 +1494,7 @@ def model(item: dict, preset_key: str, mode: str, ident, token: str = "", extra:
     if late:
         row, notes, pk0, no = late
         at, x["rec"] = (row.rel_path, no, row.name, prep.resolve_rel(row.rel_path)), recommended(row, notes, pk0)
+        x["hold"] = bool(prep_grain.holds(row, notes, pk0, no) is True)                       # preset teprve vybere měření zrna (2.20.0-dev.17)
     m["est"] = size_estimate(est_facts(item, (meta or {}).get("name") or ""), int(x.pop("src_b", 0) or 0), at[2], at[3], at[0], at[1])
     m.update(x)
     return m
@@ -1634,7 +1640,7 @@ def _out_stem(row, sti: dict, task: dict, preset: dict, preset_key: str, variant
 # 5 = 2.16.0-dev.27: u každé kopírované DTS-HD MA je vidět, že má jádro uvnitř
 # 8 = 2.20.0-dev.3: komentář a zvukový popis u stop (rl)
 # 9 = 2.20.0-dev.16: otisk nastavení a stopy výsledku pro velikost změřenou na ukázkách (ef.sg, sh, rp)
-DRAFT_SUM_FORMAT = 9
+DRAFT_SUM_FORMAT = 10
 
 
 def _tracks_sum(item: dict) -> dict:
@@ -1731,6 +1737,8 @@ def draft_notes(item: dict, preset_key: str, meta: dict, dflt: dict, rules_on: b
         out["again"] = True                      # nová úloha z Převést znovu (2.18.0-dev.3) – při zavření editoru jde zahodit
     if prev.get("grain"):
         out["grain"] = prev["grain"]             # změřené zrno titulu (prep_grain, 2.20.0-dev.1)
+    if prev.get("trial"):
+        out["trial"] = prev["trial"]             # nastavení převzaté z převedené části filmu (_from_trial, 2.20.0-dev.17)
     if prev.get("rv_hold") and out["reviewed"] and not out["manual"] and (d or {}).get("by") != "grain":
         out["rv_hold"] = True                    # prošel ji, než byl film změřený – preset podle zrna ještě dostane
     if prev.get("send") and not out["manual"]:
@@ -1955,7 +1963,7 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
     if data.get("iso_own"):
         hbc["iso_own"] = 1                      # ISO, které HandBrake neotevře – jen worker, který ho umí vybalit (2.17.0-dev.8)
     item = jb.build_item(sti, task, name, abs_src, hbc)
-    grain_mark(item, grain or prep_grain.own(data, title), rf_by_grain)
+    grain_mark(item, grain or prep_grain.own(data, title), rf_by_grain, dflt or keep)
     if preset_key:
         _set_preset_ref(item, preset_key, meta)
     if gopts:
@@ -1969,16 +1977,20 @@ def _build_draft_item(row, data: dict, title: int, preset_key: str, out_name: st
 GRAIN_RF_ENCODERS = ("x264", "x265")              # stupnice kvality, pro kterou je změna RF změřená (AV1 a grafika mají jinou)
 
 
-def grain_mark(item: dict, g: dict, rf: float = None):
-    """Změřené zrno do úlohy (HBCluster.grain) pro odhady času a detail: s = síla v obraze 1080p, o = v rozlišení výsledku,
-    rf = změna RF proti presetu (None = nechat, jak je)."""
+def grain_mark(item: dict, g: dict, rf: float = None, why: dict = None):
+    """Změřené zrno do úlohy (HBCluster.grain) pro odhady času a pro Frontu a Dokončené: s = síla v obraze 1080p, o = v rozlišení výsledku,
+    rf = změna RF proti presetu (None = nechat, jak je), n, lo, hi = na kolika místech a mezi čím je polovina z nich, sn = podle kolika dílů série.
+    why = proč má úloha svůj preset: l = stupeň zrna, yr a yk = rok a druh podle něj, když by vyšel jiný (2.20.0-dev.17), fy = rok, který rozhodl."""
     s = prep_grain.strength(g)
     if s is None:
         return
     hbc = item.setdefault("HBCluster", {})
     rf = (hbc.get("grain") or {}).get("rf") if rf is None else rf
     big = int((item.get("Task") or {}).get("Width") or 0) > 1920 or g.get("d") is None
-    hbc["grain"] = {"s": round(s, 2), "o": round(float(g["s"] if big else g["d"]), 2), **({"y": g["y"]} if g.get("y") else {}), **({"rf": rf} if rf else {})}
+    w = why if isinstance(why, dict) and why.get("by") == "grain" else {}
+    hbc["grain"] = {"s": round(s, 2), "o": round(float(g["s"] if big else g["d"]), 2), **({"y": g["y"]} if g.get("y") else {}), **({"rf": rf} if rf else {}),
+                    **{k: g[k] for k in ("n", "lo", "hi", "sn") if g.get(k) is not None}, **({"l": w["lvl"]} if w.get("lvl") is not None else {}),
+                    **({"fy": w["year"]} if w.get("fy") else {"yr": w["year"], "yk": w["ykind"]} if w.get("ykind") and w["ykind"] != w.get("kind") else {})}
 
 
 def _grain_rf(task: dict, d) -> float:
@@ -2686,8 +2698,9 @@ def draft_delete(draft_id: int) -> dict:
                 sib = [x for x in db.query(models.PrepItem).filter(models.PrepItem.source_id == d.source_id, models.PrepItem.id != d.id).all()
                        if _notes(x).get("key") == key and (_notes(x).get("variant") or "main") != "1080p"]
                 ids = [int(x.job_id) for x in sib if x.status == "queued" and x.job_id]
+                trials = prep.trial_ids(db)
                 alive = {int(i) for i, st in db.query(models.Job.id, models.Job.status).filter(models.Job.id.in_(ids)).all()
-                         if st not in ("CANCELLED", "DELETED")} if ids else set()
+                         if st not in ("CANCELLED", "DELETED") and int(i) not in trials} if ids else set()
                 other = any(x.status == "draft" or (x.status == "queued" and x.job_id and int(x.job_id) in alive) for x in sib)
             if variant not in ("cut", "extra", "episode") or not key or other:
                 db.delete(d)
@@ -3034,6 +3047,51 @@ def autofill_pass(limit: int = 40) -> int:
     return n
 
 
+def _trials(source_id: int) -> list:
+    """Hotové zkušební převody kousku filmu ze zdroje, nejnovější první (2.20.0-dev.17) → [rozpracovaná úloha, ze které vznikly]."""
+    db = SessionLocal()
+    try:
+        ids = prep.trial_ids(db)
+        rows = db.query(models.PrepItem).filter(models.PrepItem.source_id == int(source_id), models.PrepItem.status == "queued",
+                                                models.PrepItem.job_id.isnot(None)).order_by(models.PrepItem.id.desc()).all() if ids else []
+        db.expunge_all()
+    finally:
+        db.close()
+    return [d for d in rows if int(d.job_id) in ids]
+
+
+def _from_trial(trials: list, key: str, variant: str, item: dict, tinfo: dict):
+    """Nová úloha titulu, ze kterého se na zkoušku převedl jen kousek: nastavení z té zkoušky, rozsah celý film. item = úloha s výchozím nastavením.
+    Použije se jednou – po odebrání úlohy nebo Vrátit výchozí už platí výchozí hodnoty.
+    → (položka fronty, klíč presetu, poznámky, id zkušební úlohy), None = zkouška nebyla, už se použila, nebo se zdroj od ní změnil."""
+    sti = item.get("SourceTitleInfo") or {}
+    look = lambda x: (round(_sti_duration(x)), len(x.get("AudioTracks") or []), len(x.get("Subtitles") or []))  # noqa: E731
+    for d in trials:
+        n = _notes(d)
+        if (n.get("variant") or "main") != variant or (n.get("key") or "") != (key or ""):
+            continue
+        it = json.loads(d.payload or "{}")
+        t = it.get("Task")
+        if n.get("trial_used") or not isinstance(t, dict) or look(it.get("SourceTitleInfo") or {}) != look(sti):
+            return None
+        for k in ("PointToPointMode", "StartPoint", "EndPoint"):
+            t[k] = item["Task"].get(k)
+        if n.get("name_manual"):                 # ručně pojmenovaná ukázka: film dostane název podle šablony
+            t["Destination"] = item["Task"].get("Destination")
+        for k in ("src_vkbps", "src_title"):
+            (it.get("HBCluster") or {}).pop(k, None)
+        pk = d.preset_key or ""
+        prev = dict({k: v for k, v in n.items() if k not in ("fork_of", "again", "send", "name_manual", "rv_hold")}, trial=int(d.job_id))
+        return it, pk, draft_notes(it, pk, get_preset(pk)[1] if pk else None, n.get("default"), bool(n.get("rules_on")), variant, prev, tinfo=_tinfo_keep(tinfo)), d.id
+    return None
+
+
+def _trial_used(db, trial_id):
+    d = db.query(models.PrepItem).filter(models.PrepItem.id == int(trial_id)).first() if trial_id else None
+    if d is not None:
+        d.notes = json.dumps(dict(_notes(d), trial_used=1), ensure_ascii=False)
+
+
 def _prefill_one(row) -> bool:
     data = prep.cache_load(row.cache_key) or {}
     if not (data.get("hb") or {}).get("titles"):
@@ -3054,6 +3112,8 @@ def _prefill_one(row) -> bool:
     tinfo = {"key": key, "edition": str(ent.get("edition") or ""), "out_dir": main_out_dir(row)}
     item, pk, dflt, rules_on = _build_draft_item(row, data, t_no, "", tinfo=tinfo)
     meta = get_preset(pk)[1] if pk else None
+    notes = draft_notes(item, pk, meta, dflt, rules_on, "main", tinfo=_tinfo_keep(tinfo))
+    item, pk, notes, trial = _from_trial(_trials(row.id), key, "main", item, tinfo) or (item, pk, notes, 0)
     want_1080 = (getattr(mc.AppState, "prep_add_1080p", "never") == "always" and pk
                  and pr.is_4k_sti(item.get("SourceTitleInfo") or {})
                  and int((get_preset(pk)[0] or {}).get("PictureHeight") or 0) > 1080)
@@ -3061,7 +3121,8 @@ def _prefill_one(row) -> bool:
         cur = db.query(models.PrepItem).filter(models.PrepItem.source_id == row.id, models.PrepItem.status == "draft").all()
         if any((_notes(x).get("variant") or "main") == "main" for x in cur):
             return False                      # mezitím ji založil editor
-        _insert_draft(db, row, t_no, pk, item, draft_notes(item, pk, meta, dflt, rules_on, "main", tinfo=_tinfo_keep(tinfo)))
+        _insert_draft(db, row, t_no, pk, item, notes)
+        _trial_used(db, trial)
         has_1080 = any(_notes(x).get("variant") == "1080p" for x in cur)
     if want_1080 and not has_1080:
         add_1080p_version(row.id, key)
@@ -3677,13 +3738,18 @@ def _create_title_draft(row, data: dict, cls: dict, sel: dict, key: str, role: s
     tinfo = _title_tinfo(row, cls, sel, key, role, hb)
     item, pk, dflt, rules_on = _build_draft_item(row, data, hb, "", variant=role, tinfo=tinfo)
     meta = get_preset(pk)[1] if pk else None
+    notes, old, used = draft_notes(item, pk, meta, dflt, rules_on, role, tinfo=_tinfo_keep(tinfo)), _trials(row.id), 0
+    if not again:
+        item, pk, notes, used = _from_trial(old, key, role, item, tinfo) or (item, pk, notes, 0)
+    trial = {d.job_id for d in old}
     with _draft_lock, _tx() as db:
         cur = db.query(models.PrepItem).filter(models.PrepItem.source_id == row.id).all()
         for x in cur:
             if x.status in ("draft", "queued") and _notes(x).get("key") == key and (_notes(x).get("variant") or "main") != "1080p":
-                if x.status == "draft" or (x.job_id and not again):
+                if x.status == "draft" or (x.job_id and x.job_id not in trial and not again):
                     return False
-        _insert_draft(db, row, hb, pk, item, draft_notes(item, pk, meta, dflt, rules_on, role, tinfo=_tinfo_keep(tinfo)))
+        _insert_draft(db, row, hb, pk, item, notes)
+        _trial_used(db, used)
     if role == "cut" and getattr(mc.AppState, "prep_add_1080p", "never") == "always" and pk \
             and pr.is_4k_sti(item.get("SourceTitleInfo") or {}) and int((get_preset(pk)[0] or {}).get("PictureHeight") or 0) > 1080:
         add_1080p_version(row.id, key)
@@ -3691,14 +3757,16 @@ def _create_title_draft(row, data: dict, cls: dict, sel: dict, key: str, role: s
 
 
 def _source_items(sid: int) -> tuple:
-    """(rozpracované a odeslané úlohy zdroje, živé úlohy ve frontě / dokončené {id úlohy: stav})."""
+    """(rozpracované a odeslané úlohy zdroje, živé úlohy ve frontě / dokončené {id úlohy: stav}). Hotový zkušební převod kousku filmu se mezi
+    živé nepočítá – titul je pořád k převedení (2.20.0-dev.17)."""
     db = SessionLocal()
     try:
         items = db.query(models.PrepItem).filter(models.PrepItem.source_id == int(sid)).order_by(models.PrepItem.id).all()
         db.expunge_all()
         ids = [d.job_id for d in items if d.status == "queued" and d.job_id]
+        trials = prep.trial_ids(db)
         alive = {int(i): st for i, st in db.query(models.Job.id, models.Job.status).filter(models.Job.id.in_(ids)).all()
-                 if st not in ("CANCELLED", "DELETED")} if ids else {}
+                 if st not in ("CANCELLED", "DELETED") and int(i) not in trials} if ids else {}
     finally:
         db.close()
     return items, alive
@@ -4859,7 +4927,8 @@ def draft_fork(draft_id: int) -> dict:
     notes = dict(_notes(d))
     notes["fork_of"] = int(d.id)
     notes["reviewed"] = True                 # uživatel úlohu prošel v editoru
-    notes.pop("manual", None)
+    for k in ("manual", "trial", "trial_used"):
+        notes.pop(k, None)
     srt = _srt_files(row)
     with _draft_lock, _tx() as db:
         d2 = _insert_draft(db, row, int(d.title or 1), d.preset_key or "", item, notes)

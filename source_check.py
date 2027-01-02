@@ -224,7 +224,8 @@ def bd_missing(root: str, clips=None) -> dict:
         size = {n[:5]: s for n, s in disc_sizes(st, (".M2TS",)).items()} if st else {}
         info = find(bd, "CLIPINF")
         if not info:                                        # popisy klipů na disku jsou vždycky; kopírují se před filmem
-            return {"have": 0, "want": MIN_MISS + 1} if st and time.time() - touched(root) < GROW_S else {}
+            empty = not size and os.path.basename(bd).upper() == "BDMV"                      # složka disku bez jediného klipu není celá nikdy
+            return {"have": 0, "want": MIN_MISS + 1} if empty or st and time.time() - touched(root) < GROW_S else {}
         for e in os.scandir(info):
             c = e.name[:5]
             if not e.name.upper().endswith(".CLPI") or clips is not None and c not in clips:

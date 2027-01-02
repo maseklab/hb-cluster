@@ -11,6 +11,8 @@ Pojistky   plán chybí, spadl nebo je starší než MAX_AGE_S → rozděluje se
            úložiště) kontroluje /api/jobs/next v okamžiku dotazu znovu a co odmítne, plán příště tomu workeru nedá (_refused)
 Hotovo do  úloha s termínem (Job.due_at, 2.20.0-dev.4) jde na řadu tak, aby byla včas; když by to jinak nestihla, nic nového se vedle ní
            nespustí (_tight). Co se nestihne ani tak, je v logu a na kartě úlohy
+Navazování další úlohu podle plánu dostane worker už ke konci převodu, který mu běží (2.20.0-dev.21, flow_soon): zdroj si zkopíruje nebo složí
+           hned a s převodem počká, až ten předchozí skončí (start_after, hlídá to worker sám). Ukládání hotového filmu místo nedrží
 Hned teď   úloha jde na worker, kde bude hotová nejdřív; jakmile tam začne převádět, ostatní převody se pozastaví (Job.frozen_for)
            a po ní pokračují (_apply_now)
 Porovnání  jednou denně přehraje posledních 7 dní po staru i podle plánu se skutečnými časy převodů (compare)
@@ -50,6 +52,10 @@ ADVICE_EVERY_S = 120.0          # jak často přepočítat radu
 ADVICE_MIN_S, ADVICE_SHARE = 3600.0, 0.10      # radit, jen když to ušetří aspoň hodinu a desetinu zbývající doby
 ADVICE_JOBS, ADVICE_DAYS = 3, 45               # worker se počítá, když už něco převedl (jinak se neví, jak je rychlý) a nedávno
 START_LAG_S = 180.0             # než se počítač probudí a vezme první úlohu
+FLOW_WORKER = "2.20.0-dev.21"   # odkdy worker umí připravenou úlohu podržet (start_after)
+FLOW_MIN_S = 20.0               # kratší příprava zdroje za to nestojí
+FLOW_EARLY, FLOW_EARLY_S = 1.3, 60.0           # o kolik dřív, než podle odhadu trvá příprava (na převod si worker stejně počká)
+FLOW_SPARE_GB = 10.0            # kolik musí na disku workeru zbýt
 SELF_WAKE_S = 2400.0            # uspaný Windows worker se po 30 minutách sám probudí; když se neozval ani za 40, nebudí se
 _T0 = time.time()
 _H = 3600.0
@@ -69,6 +75,7 @@ _now_busy = True                # běží úloha s „Hned teď“ nebo je kvůl
 _print = None
 _errors = {}
 _told_late = {}                 # úloha → termín, o kterém už je v logu, že se nestihne
+_after = {}                     # úloha připravovaná dopředu → na co worker s převodem počká (start_after)
 _compare_busy = threading.Lock()
 
 
@@ -154,7 +161,7 @@ def _workers_print() -> tuple:
             continue
         out.append((w, mc.worker_storage_unavailable(w, now), mc.worker_waits_for_tools(w), mc.worker_cooldown_left(w) > 0, _waits_update(w),
                     round(mc._eta_threads_share(w), 1), tuple(sorted(e for e in mc.worker_verified_encoders(w) if mc.worker_gpu_block_left(w, e) <= 0)),
-                    mc.worker_no_dv(w), mc.worker_hb_version(w), now - _asked.get(w, _T0) > ASK_S))
+                    mc.worker_no_dv(w), mc.worker_hb_version(w), now - _asked.get(w, _T0) > ASK_S, flow_on(w)))
     a = mc.AppState
     return (tuple(out), tuple(sorted(mc.worker_bench_busy)), a.smart_queue, a.smart_queue_4k_h, a.maintenance_mode, a.smart_premux, a.default_staging_mode, a.continue_encoding_on_disk_full,
             mc.eta_model_ver, (mc._eta_fit[0] or (0,))[0], bool(mc._inputs_watch["told"]))       # nové měření a pak i nově naučená rovnice
@@ -266,6 +273,22 @@ def _encoding(j) -> bool:
     return j.status == "IN_PROGRESS" and not j.is_paused and (float(j.fps_current or 0) > 0 or 0 < float(j.progress or 0) < 100)
 
 
+def _turn(x, run, size, cap: int, r: float) -> float:
+    """Za jak dlouho (h) přijde řada na úlohu připravenou dopředu: až převody vedle ní uvolní dost slotů. run = [[úloha, před, převod, po]]."""
+    busy = sorted((y[1] + y[2] / r, size(y[0])) for y in run if y is not x and y[0].status != "COPYING" and not _waits(y[0]))
+    used, t = sum(s for _, s in busy) + size(x[0]), 0.0
+    for e, s in busy:
+        if used <= cap:
+            break
+        used, t = used - s, e
+    return t
+
+
+def _waits(j) -> bool:
+    """Úloha připravovaná dopředu, které převod ještě nezačal."""
+    return j.id in _after or bool(mc.job_turn.get(j.id))
+
+
 def _disc_bytes(j, pol) -> int:
     """Kolik dat worker zkopíruje u titulu z disku, když ho neskládá Pre-Muxem: celý disk (0 = nekopíruje se, nebo se ještě neví)."""
     if not mc.is_job_disc_or_iso(j) or not mc.job_source_phases(j, pol)[0] or not j.source_path:
@@ -307,6 +330,8 @@ def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
             held[j.worker_name] = held.get(j.worker_name, 0) + 1
         else:
             running.setdefault(j.worker_name, []).append(j)
+    for i in set(_after) - {j.id for v in running.values() for j in v}:
+        _after.pop(i, None)
     pols = {p.worker_name: p for p in db.query(models.WorkerPolicy).all()}
     dev = {j.id: mc.job_gpu_device(j) or "cpu" for j in waiting}
     wt = {j.id: mc.get_job_weight(j) if dev[j.id] == "cpu" else 1 for j in waiting}
@@ -328,12 +353,18 @@ def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
             mine = [j for j in mine_w if (mc.job_gpu_device(j) or "cpu") == d]
             size = lambda j: min(mc.get_job_weight(j), cap) if d == "cpu" else 1  # noqa: E731,B023
             stopped = [j for j in mine if j.is_paused and not (j.frozen_for or 0) > 0]          # pozastavil uživatel – drží místo a neví se, dokdy
+            if stopped:                                        # a s ním stojí i to, co na něj čeká
+                stopped += [j for j in mine if j not in stopped and _waits(j)]
             live = [j for j in mine if j not in stopped]
             r = max(1, sum(1 for j in live if _encoding(j))) ** -beta
             run = []
             for j in live:
                 a, e, b = _left(j, mc.eta_job_parts(j, w, pol, src_bytes=_disc_bytes(j, pol)), r)
                 run.append([j, a / _H, e / _H, b / _H])
+            for x in run:
+                if _waits(x[0]):
+                    x[1] = max(x[1], _turn(x, run, size, cap, r))
+            flow = flow_on(w)
             head = next((x for x in run if (x[0].run_when or 0) == 2 and not x[0].is_paused), None)
             if head:                                           # Hned teď: ostatní počkají, až dokončí převod
                 for x in run:
@@ -341,8 +372,9 @@ def _inputs(db, now: float, forced: bool = False, extra: str = "") -> dict:
                         x[1] += head[2]
             tight = {j.id for j, a, e, b in run if _tight(j, a, e, b, -(-cap // size(j)), beta, now)}      # i menší úloha do zbylých slotů ho zpomalí
             out["tight"] |= tight
-            lane = {"cap": cap - sum(size(j) for j in stopped), "beta": beta, "est": {},
-                    "run": [(a, e, max(b, 1e-6), size(j), -1 if (j.run_when or 0) > 0 or j.id in tight else None) for j, a, e, b in run]}
+            lane = {"cap": cap - sum(size(j) for j in stopped), "beta": beta, "est": {}, "flow": flow,
+                    "run": [(a, e, max(b, 1e-6), 0, None) if flow and j.status == "COPYING" else
+                            (a, e, max(b, 1e-6), size(j), -1 if (j.run_when or 0) > 0 or j.id in tight else None) for j, a, e, b in run]}
             ends.append(_T0 + _H * sch.lane_end(_h(now), lane))
             if head:
                 out["alone"].add((w, d))
@@ -465,7 +497,7 @@ def _compute(now: float) -> dict:
     raw = _old_way(I, now)
     old = _places(raw)
     P = {"ts": now, "err": False, "smart": mode() != "off", "old": old, "parts": I["parts"], "seq": {}, "place": {}, "now": {}, "why": {}, "tight": set(), "idle": [], "gain": 0.0, "n": 0,
-         "end_old": max(I["run_end"], _T0 + raw.end * _H), "end_new": 0.0, "online": I["online"], "jobs": len(I["jobs"])}
+         "end_old": max(I["run_end"], _T0 + raw.end * _H), "end_new": 0.0, "online": I["online"], "jobs": len(I["jobs"]), "wt": {j["id"]: j["wt"] for j in I["jobs"]}}
     if not P["smart"]:
         return P
     P.update(_solve(I, _planner, now, raw))
@@ -608,6 +640,94 @@ def pick(w: str, known: set, can: dict, running: list, used: int, slots: int, gp
                 return j
             break
     return None
+
+
+# ------------------------------------------------------------------------------ navazování: další úloha dřív, než se uvolní místo (2.20.0-dev.21)
+def flow_on(w: str) -> bool:
+    """Umí worker další úlohu připravit během konce té předchozí a s převodem počkat? Jen s chytrou frontou."""
+    return bool(mc.AppState.smart_queue_flow) and mode() != "off" and mc._version_tuple(str(mc.worker_versions.get(w) or "0")) >= mc._version_tuple(FLOW_WORKER)
+
+
+def flow_soon(w: str, pol, running: list, slots: int, gpu_slots: dict, now: float) -> dict:
+    """Úlohy, které má worker podle plánu dostat, i když nemá volné místo: {úloha: start_after pro worker, None = může převádět hned (místo drží
+    jen ukládání hotového filmu)}. running = jeho běžící úlohy. Kontroluje jen plán a časy, pravidla a místo na disku až /api/jobs/next."""
+    P, out = _plan, {}
+    if mode() != "on" or not running or not flow_on(w) or not valid(now) or w not in P["online"] or has_now(w):
+        return out
+    for l, q in P["seq"].items():
+        cap = (slots if l[1] == "cpu" else int(gpu_slots.get(l[1], 0))) if l[0] == w and q else 0
+        mine = [j for j in running if (mc.job_gpu_device(j) or "cpu") == l[1]] if cap > 0 else []
+        busy = [j for j in mine if j.status != "COPYING"]
+        if not mine or any(_waits(j) or j.is_paused or (j.run_when or 0) > 0 or j.id in P["tight"] for j in busy):
+            continue
+        size = lambda j: min(mc.get_job_weight(j), cap) if l[1] == "cpu" else 1  # noqa: E731,B023
+        need, used = min(P["wt"].get(q[0], 1), cap), sum(size(j) for j in busy)
+        if used + need <= cap:
+            if len(busy) < len(mine):
+                out[q[0]] = None
+            continue
+        before = P["parts"].get((q[0], w), (0.0,))[0]
+        if before < FLOW_MIN_S:
+            continue
+        r = max(1, sum(1 for j in busy if _encoding(j))) ** -mc.eta_overlap(w, l[1])
+        left = []
+        for j in busy:
+            a, e, _b = _left(j, mc.eta_job_parts(j, w, pol, src_bytes=_disc_bytes(j, pol)), r)
+            left.append((a + e / r, size(j)))
+        t = 0.0
+        for e, s in sorted(left):
+            used, t = used - s, e
+            if used + need <= cap:
+                break
+        if t <= before * FLOW_EARLY + FLOW_EARLY_S:
+            out[q[0]] = {"jobs": {str(j.id): size(j) for j in busy}, "slots": cap, "need": need}
+    return out
+
+
+def flow_room(w: str, pol, j, running: list) -> bool:
+    """Vejde se další úloha na disk workeru vedle toho, co na něm ještě přibude? Hotový film se na konci může skládat znovu, počítá se dvakrát.
+    Když worker volné místo nehlásí, ne."""
+    free = float(((mc.worker_telemetry.get(w) or {}).get("diag") or {}).get("temp_free_gb") or 0.0)
+    local, need = pol is None or bool(pol.use_local_temp), FLOW_SPARE_GB * 1024 ** 3
+    for x in [*running, j]:
+        if x is not j and x.status == "COPYING":
+            continue
+        stage, premux = mc.job_source_phases(x, pol)
+        src = max(int(x.src_size_bytes or 0), _disc_bytes(x, pol))
+        p = 0.0 if x is j else max(0.0, min(1.0, float(x.progress or 0.0) / 100.0))
+        out = mc.eta_out_bytes(x, int(x.src_size_bytes or 0)) if local else 0
+        if x is j or x.status in ("STAGING", "PREMUX"):
+            need += src * (stage + 2 * premux) * (1 - p) + 2 * out
+        else:
+            need += out * (2 - p)
+    return free * 1024 ** 3 >= need
+
+
+def flow_note(j, w: str, after: dict):
+    """Úloha se připravuje dopředu: zapamatovat, na co čeká, a napsat to do logu."""
+    _after[j.id] = after
+    mc.append_manager_log(mc.T("sq_log_ahead", j.id, j.original_filename, w, ", ".join(f"#{i}" for i in after["jobs"])))
+
+
+def flow_idle(j) -> bool:
+    """Běžící úloha, která na workeru nedrží místo: připravuje se dopředu, nebo se už jen ukládá hotový film."""
+    return mode() == "on" and (_waits(j) or j.status == "COPYING" and flow_on(j.worker_name))
+
+
+def flow_start(job_id: int):
+    """Převod úlohy začal (nebo už nezačne): na nic nečeká."""
+    _after.pop(job_id, None)
+    mc.job_turn.pop(job_id, None)
+
+
+def flow_back(j, w: str, version: str, enabled: bool) -> str:
+    """Má se úloha připravovaná dopředu vrátit do fronty? Worker čeká na aktualizaci („update“), nebo už nemá brát další úlohy („intake“) –
+    převod celého filmu by obojí zdržel o hodiny. "" = nechat, a taky když se už převádí."""
+    if not _waits(j) or _encoding(j):
+        return ""
+    if not enabled:
+        return "intake"
+    return "update" if mc.worker_waits_for_update({"version": version, "telemetry": mc.worker_telemetry.get(w)}) else ""
 
 
 def waiting_for(w: str):

@@ -12,16 +12,16 @@ Import the queue by dropping the `.json` file anywhere on the Manager page, with
 
 ### Preset by the grain of the film
 
-A film full of grain needs the *Analog* preset, a clean digital picture is fine with *Digital*. The year in the name is only a guess: some films from 2013 are full of grain and some from 1995 have almost none. *Prepare* therefore measures it. When a film is loaded, a worker reads five frames at 12 places spread over the whole film and calculates how strong the grain or noise is; the middle value counts, so one unusual scene does not decide. When the result is close to a limit, 12 more places are measured. It takes from a few seconds to a minute and the source is only read.
+A film full of grain needs the *Analog* preset, a clean digital picture is fine with *Digital*. The year in the name is only a guess: some films from 2013 are full of grain and some from 1995 have almost none. *Prepare* therefore measures it. When a film is loaded, a worker reads five frames at 12 places spread over the whole film and calculates how strong the grain or noise is; the middle value counts, so one unusual scene does not decide. When the result is close to a limit, 12 more places are measured. It takes from a few seconds to a minute and the source is only read. Several films are measured at once: every worker that can help takes up to two, one while it converts.
 
-- The *Preset* column shows the strength, for example *grain 1.5 – medium*. The tooltip says how it was measured and what the year would have chosen.
-- Until a film is measured, it has the preset by the year. A job you send to the queue earlier waits for the result and then goes by itself (*Queue once measured*); opening it in the editor cancels that.
+- The *Preset* column shows the strength, for example *grain 1.5 – medium*. The tooltip says how it was measured and what the year would have chosen. The same label stays with the film in the queue, in *Completed* and in the detail of the job.
+- Until a film is measured, its status is *Measuring grain* and its preset *by the grain…*. A job you send to the queue earlier waits for the result and then goes by itself (*Queue once measured*); opening it in the editor cancels that. When measuring makes no progress for 15 minutes, for example because all workers are off, the job goes with the preset by the year and the log says so.
 - A preset you picked yourself does not change; the tooltip says what the picture would have chosen.
 - When you change the preset of a job or edit anything in it, the first choice in the preset menu is **Recommended**. It brings back the preset by the grain, its RF and the tracks by your rules – in the list, in the job editor, for selected jobs and for a whole season.
 - For a TV series, four episodes decide for the whole season.
 - A film that cannot be measured, for example an almost black one, keeps the preset by the year.
 
-The five levels are in **Settings → Prepare → Advanced options → Picture type by film grain**. Each has its limit, the picture type and a change of RF that is added to the RF of the preset (x265 and x264). A change applies right away to all jobs in *Prepare* that you have not touched. The same switch turns the measuring off.
+The five levels are in **Settings → Prepare → Advanced options → Picture type by film grain**. Each has its limit, the picture type and a change of RF that is added to the RF of the preset (x265 and x264). A change applies right away to all jobs in *Prepare* that you have not touched. The same switch turns the measuring off. Instead of *Analog* or *Digital*, a level can be set to **By the year**: a film up to the year in *Analog up to* then gets *Analog* and a newer one *Digital*. Fine grain is set this way from the start, so that as much of it as possible stays in older films.
 
 | Level | Strength | Typical film |
 |---|---|---|
@@ -35,19 +35,25 @@ The strength is the deviation of the noise in steps of 8-bit brightness, for 4K 
 
 ### Estimated size
 
-Under the output name *Prepare* shows about how big the result will be. The Manager learns it from your finished jobs – resolution, preset, RF, bitrate of the source and the grain of the film. *Little saved* means that the result will probably have more than three quarters of the source; the tooltip then says with which RF it would be clearly smaller. The estimate is approximate: eight results out of ten fit into the range in the tooltip.
+Under the output name *Prepare* shows about how big the result will be. The Manager learns it from your finished jobs – resolution, preset, RF, bitrate of the source and the grain of the film. *Little saved* means that the result will probably have more than three quarters of the source; the tooltip then says with which RF it would be clearly smaller. The estimate is approximate: eight results out of ten fit into the range in the tooltip. A question mark next to the size means that nothing has been converted with such encoder settings yet – once three films have been, the Manager knows what the settings do.
+
+When you select several films in *Prepare*, the bar at the bottom shows how much space they will take together. The tooltip has the range and the free space in Outputs.
 
 ### Try the settings on one place of the film
 
 In the job editor, on the *Dimensions* tab, turn on **Real encode**. A worker encodes five seconds around the frame you see with the current settings of the editor, and the *After encoding* preview then shows the real result instead of just the cropped source. Switch to *100 %* and hold the picture to compare it with the source – you see right away how much grain and detail is left. Below the preview is the bitrate of this place, and the average after you try more of them. *Try all 10 places* goes through them by itself.
 
+You can also convert only a part of the film as a trial (**Range** in the job editor). The source then does not count as converted: *Prepare* keeps the part next to it and adds a new job for the whole film with the same settings.
+
 When you change the RF or the encoder preset, the place is encoded again, and you can go back to values you already tried without waiting. The sample is always encoded by a worker, never by the Manager, also while it converts films (see *Help prepare jobs*).
 
 ### How big will the file be
 
-**File size** on the *Video* tab of the job editor measures it on this particular film. A worker encodes 23 short samples from the whole film, including the beginning and the end credits, and the size of the picture of the whole film is calculated from them. Audio and subtitles are added for the tracks the job really keeps – in many films they take up almost half of the file. You see the size, the range it will most likely end up in, and how much of it is picture, audio and subtitles. The range holds for at least eight films out of ten; *More samples* makes it narrower.
+**File size** on the *Video* tab of the job editor measures it on this particular film. A worker encodes 23 short samples from the whole film, including the beginning and the end credits, and the size of the picture of the whole film is calculated from them. Audio and subtitles are added for the tracks the job really keeps – in many films they take up almost half of the file. You see the size, the range it will most likely end up in, and how much of it is picture, audio and subtitles. The range holds for at least eight films out of ten; *More samples* makes it narrower. **Measure size** in the bar below the films selected in *Prepare* measures several of them at once, each on 12 samples.
 
 In the same window you can compare other settings: a lower and a higher RF with one click, another encoder preset or a whole HandBrake preset. Each becomes a row with its size, the difference and the encoding time on the fastest worker, and **Use** takes the settings over into the editor. Measuring goes on after you close the window, runs also while workers convert films, and the results stay saved with the film – *Prepare* then shows the measured size instead of the estimate. When the film is done, the log says how close the prediction was.
+
+**What it does to the picture.** Every sample is also compared with the source. Strong edges and details survive every sensible setting; what encoding smooths first is the faint detail – the fine structure of fabric, skin and backgrounds. It is easy to overlook, above all in dark scenes, until you see it on a large TV. The *Picture* column says how much of it stays in the whole film and how much in dark places. Fine noise is counted too: a film full of it has lower numbers although its real details stay, so compare the rows of one film with each other. For HDR films the column also says on how much of the picture even the fine noise disappears. That noise keeps smooth gradients together; without it banding can show in a sky, smoke or a dark wall, above all on a large TV. A lower RF reduces it. When you compare another encoder preset or other options, the row also says which RF of the current settings its picture is about equal to, so a file that is smaller only because it looks worse does not fool you. There is no number for settings that change the picture on purpose: AV1 presets that remove the grain and let the player add it back, other colors or another frame rate.
 
 ### Sample with sound
 
@@ -78,6 +84,7 @@ When it is on:
 - **A worker may stand idle on purpose** although something is waiting: the waiting films will be done sooner on other machines. A Windows computer can then go to sleep.
 - **4K goes where it pays off.** The plan decides about it by how fast each worker is, so *Resolution* and *Prefer 4K* on the worker card are not used. On a worker with fewer than 4 slots a 4K film runs alone. A computer with less than 12 GB of memory gets no 4K, and a new worker follows its *Resolution* until it finishes its first encode.
 - **No 4K film takes days on a slow computer.** When a 4K encode would take more than 24 hours on a machine and another one can do it faster, the film waits for the faster one. When it would take longer everywhere, the fastest machine gets it. The limit is in *Settings → General → Advanced options* (0 = no limit).
+- **The next film is ready in advance.** Near the end of an encode the worker already copies the source of the film that comes next, or joins it with Pre-Mux, and starts encoding it the moment the current one ends – even while that one is still being saved. The worker itself waits for that moment, so two films are never encoded at once because of it. The next film is prepared only when it fits on the worker's disk next to the current one, and it goes back to the queue when the worker is waiting for an update or you turn its job intake off. You can turn this off in *Settings → General → Advanced options*.
 - *Slots*, job intake and graphics card slots stay fixed rules.
 - **Advice above the plan** – when a computer that sleeps, is switched off or has its job intake off would help a lot, *Plan* says how much sooner everything would be done, and offers to [wake it up](workers.md#waking-a-computer) or to turn its intake on.
 
@@ -193,6 +200,7 @@ The Manager distributes **HandBrakeCLI, FFmpeg / FFprobe, MKVToolNix and 7-Zip**
 
 - Drag & drop ordering, move to top / bottom (with the [smart queue](#smart-queue) on, *Place in the queue* instead), postpone, requeue, cancel – with two-click confirmation for destructive actions.
 - **Time estimates** for every waiting job and for the whole queue. They learn from finished jobs: how fast each worker really encoded jobs with the same encoder, encoder preset, filters, resolution and RF (copying and pauses are not counted; jobs slowed down by the network count very little). Hover the ≈ badge to see the worker and how many similar jobs the estimate is based on. Monitoring shows how accurate the estimates have been.
+- **Page width** (*Settings → Appearance*): on a large monitor the page can use more of the window or all of it. Workers shown on the side get their own place.
 - Live FPS and progress, **live logs** of the Manager and every worker in one timeline (shown in your browser's time zone, kept after a Manager restart).
 - **Statistics** that survive clearing the history: total space saved and speed profiles of every worker by resolution, encoder, preset, RF and bitrate.
 - A `GET /api/stats` summary (online workers, running / waiting jobs) for dashboards such as Homepage, Homarr or Dashy.
