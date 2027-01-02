@@ -1991,12 +1991,22 @@ Core UI Architecture:
                     </button>
                   </div>
                 </div>
-                <button v-if="prepCleanCount" type="button" @click="prepCleanList()" :aria-label="t('prep_clean_btn', prepCleanCount)" data-prep-clean
-                        :class="prepConfirmClean ? 'is-armed hb-sync-pulse' : ''" class="group hb-btn-sq">
-                  <span class="ico-box" v-html="ico('broom')"></span>
-                  <span class="hb-sq-badge is-warn">{{ prepCleanCount }}</span>
-                  <span :class="prepConfirmClean ? 'is-active' : ''" class="hb-btn-expand">{{ prepConfirmClean ? t('prep_clean_confirm', prepCleanCount) : t('prep_clean_btn', prepCleanCount) }}</span>
-                </button>
+                <div v-if="prepCleanCount" class="relative">
+                  <button type="button" @click.stop="prepCleanBtn()" :aria-label="prepCleanLabel" :aria-haspopup="prepCleanOne ? null : 'true'" :aria-expanded="prepCleanOne ? null : (prepCleanOpen ? 'true' : 'false')" data-prep-clean
+                          :class="prepCleanOne && prepConfirmClean ? 'is-armed hb-sync-pulse' : (prepCleanOpen ? 'is-on' : '')" class="group hb-btn-sq">
+                    <span class="ico-box" v-html="ico('broom')"></span>
+                    <span class="hb-sq-badge is-warn">{{ prepCleanCount }}</span>
+                    <span :class="prepCleanOne && prepConfirmClean ? 'is-active' : ''" class="hb-btn-expand">{{ prepCleanOne && prepConfirmClean ? t('prep_clean_confirm', prepCleanCount) : prepCleanLabel }}</span>
+                  </button>
+                  <div v-if="prepCleanOpen" class="fixed inset-0 z-30" @click="prepCleanClose()"></div>
+                  <div v-if="prepCleanOpen" class="absolute right-0 top-full mt-1.5 max-sm:fixed max-sm:inset-x-3 max-sm:top-auto max-sm:bottom-24 max-sm:mt-0 z-40 min-w-[290px] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-1.5 flex flex-col gap-0.5" data-prep-clean-menu>
+                    <div class="px-3 pt-1 pb-1.5 text-[11px] text-slate-400">{{ t('prep_clean_menu_tip') }}</div>
+                    <button v-for="o in prepCleanOpts" :key="'cl' + o.k" type="button" @click="prepCleanPick(o.k)" :class="prepConfirmClean === o.k ? 'is-armed-warn hb-sync-pulse' : ''" class="hb-menu-item" :data-prep-clean-opt="o.k">
+                      <span class="flex-1">{{ prepConfirmClean === o.k ? t('prep_clean_confirm', o.n) : o.label }}</span>
+                      <span v-if="prepConfirmClean !== o.k" class="text-slate-400">{{ o.n }}</span>
+                    </button>
+                  </div>
+                </div>
                 <span class="hb-tb-sep" aria-hidden="true"></span>
               </template>
               <button v-if="prepActiveCount" type="button" @click="prepCancel(true)" :aria-label="t('prep_cancel_all_btn')" class="group hb-btn-sq hb-sq-warn" data-prep-cancel-all>
@@ -5229,6 +5239,41 @@ Core UI Architecture:
                 <div v-if="secWkOthers.length === 0 && secWorkerKeyRows.length === 0" class="px-3 py-2.5 text-xs text-slate-400 italic">{{ t('sec_wk_none') }}</div>
               </div>
             </div>
+            </div>
+
+            <!-- KARTA: NÁZVY (2.20.0-dev.23): bez hesla se web prohlížeči otevře jen na adrese v síti a pod povolenými názvy. Kdo žádný název nemá, vidí ji jen mezi rozšířenými -->
+            <div v-if="secNamesShow" data-adv="secnames" class="rounded-xl border border-slate-800 bg-slate-950/40 p-4 space-y-3" data-sec-names>
+              <div>
+                <h3 class="text-sm font-black text-white flex items-center gap-2"><span class="ico-box text-sky-400" v-html="ico('compass', 'w-4 h-4')"></span><span>{{ t('sec_names_title') }}</span><hb-q k="sec_names_desc"></hb-q></h3>
+                <hb-help k="sec_names_desc" class="text-xs mt-1"></hb-help>
+              </div>
+              <p v-if="secNames.any" class="text-xs text-amber-200">{{ t('sec_names_any') }}</p>
+              <template v-else>
+                <div v-if="secNames.waiting.length" class="hb-well p-3 border-amber-700/70 space-y-2.5">
+                  <p class="text-xs text-amber-200">{{ t('sec_names_wait') }}</p>
+                  <div v-for="w in secNames.waiting" :key="'nw-' + w.name" class="flex flex-col sm:flex-row sm:items-center justify-between gap-2" :data-name-wait="w.name">
+                    <div class="min-w-0">
+                      <div class="text-sm font-bold text-white font-mono break-all">{{ w.name }}</div>
+                      <div class="text-[11px] text-slate-400">{{ t('sec_name_asked', formatEpoch(w.at), w.ip || '?') }}</div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 shrink-0">
+                      <button type="button" @click="secNameAct('allow', w.name)" class="hb-btn hb-btn-pri hb-btn-s" data-name-allow>{{ t('sec_name_allow') }}</button>
+                      <button type="button" @click="secNameAct('dismiss', w.name)" class="hb-btn hb-btn-sec hb-btn-s" data-name-dismiss>{{ t('sec_name_dismiss') }}</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                  <span v-if="!secNames.allowed.length && !secNames.fixed.length" class="text-slate-400">{{ t('sec_names_none') }}</span>
+                  <span v-for="x in secNames.fixed" :key="'nf-' + x" class="hb-well px-2.5 h-8 inline-flex items-center font-mono text-slate-300">{{ x }}</span>
+                  <span v-for="x in secNames.allowed" :key="'na-' + x" class="hb-well pl-2.5 pr-1 h-8 inline-flex items-center gap-1 font-mono text-slate-100 break-all" :data-name-allowed="x">{{ x }}
+                    <button type="button" @click="secNameAct('drop', x)" :aria-label="t('sec_name_drop', x)" class="ico-box w-6 h-6 rounded text-slate-400 hover:text-rose-300 cursor-pointer" v-html="ico('x', 'w-3.5 h-3.5')"></button>
+                  </span>
+                </div>
+                <form class="flex gap-2" @submit.prevent="secForm.name && secNameAct('allow', secForm.name)">
+                  <input type="text" name="sec_name" v-model.trim="secForm.name" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="hb.example.org" :aria-label="t('sec_name_add')" class="hb-field font-mono text-xs w-full sm:w-64">
+                  <button type="submit" :disabled="!secForm.name" class="hb-btn hb-btn-sec shrink-0">{{ t('sec_name_allow') }}</button>
+                </form>
+              </template>
             </div>
 
             <!-- KARTA: SÍŤ A PŘÍSTUP (rozšířené možnosti; neuložené změny ji ukážou vždy) -->

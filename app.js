@@ -66,7 +66,7 @@ const SET_ADV = {
     ['hand_over', 'set_hand_title', v => v.setS.hand_over === false]
   ],
   binaries: [['toolset_hand', 'set_manual_upload_adv', () => false]],
-  security: [['secnet', 'sec_card_network', v => Boolean(v.secInfo.home_bypass || v.secInfo.behind_proxy || v.secInfo.public_stats === false)]]
+  security: [['secnames', 'sec_names_title', v => v.secNames.allowed.length > 0], ['secnet', 'sec_card_network', v => Boolean(v.secInfo.home_bypass || v.secInfo.behind_proxy || v.secInfo.public_stats === false)]]
 };
 // Živé logy: řádek průběhu převodu, kopírování, Pre-Muxu… („51.0% (8.0 fps, …)“, „20.1 % (409 MB/s)“) – stejný vzor jako
 // manager_core.LOG_PROGRESS_RE (hlídá t87); LOGS_PAGE = kolik nejnovějších řádků se vykreslí najednou
@@ -356,7 +356,7 @@ const HB_APP = createApp({
     const pagInit = localStorage.getItem('hb_enable_pagination') === 'true';
     return {
       windowWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
-      secForm: { new1: '', new2: '', cur: '', remember: true, logoutOthers: true, disablePw: '', busy: false },
+      secForm: { new1: '', new2: '', cur: '', remember: true, logoutOthers: true, disablePw: '', name: '', busy: false },
       secNet: { home_bypass: false, networksText: '', behind_proxy: false, proxiesText: '', trust_cf_header: false, public_stats: true },
       secDevices: [],
       secPk: { usable: false, https: false, lib: true, rp_id: '', items: [] },   // passkeys (krok 3)
@@ -397,7 +397,8 @@ const HB_APP = createApp({
       prepHelpOpen: false,
       prepSearchOpen: false,         // hledání v Nových úlohách pod ikonou lupy (2.16.0-dev.13)
       prepSortOpen: false,           // nabídka Řadit v liště Nových úloh (2.16.0-dev.13)
-      prepConfirmClean: false,
+      prepConfirmClean: '',          // co čeká na druhé kliknutí: 'done' | 'missing' | 'both'
+      prepCleanOpen: false,          // nabídka Uklidit: převedené, nenalezené, nebo obojí (2.20.0-dev.23)
       prepConfirmRow: 0,
       setDraft: {},                // rozepsané hodnoty polí s okamžitým uložením (2.16.0-dev.9, setDraftVal)
       prepTableResetArmed: false,  // Nastavení → tabulka „Který preset kdy“: Obnovit výchozí (dvojí potvrzení)
@@ -1110,10 +1111,23 @@ const HB_APP = createApp({
       ];
       return all.filter(x => !['loading', 'error', 'running', 'measure'].includes(x.k) || c[x.k] > 0 || this.prepFilter === x.k).map(x => ({ ...x, n: c[x.k] || 0 }));
     },
-    prepCleanCount() {
-      // Uklidit převedené a nenalezené platí pro celý seznam (ne jen pro nalezené hledáním)
-      return (this.prep.items || []).filter(r => ['done', 'missing'].includes((r.state || {}).k)).length;
+    prepCleanCounts() {
+      // Uklidit platí pro celý seznam (ne jen pro nalezené hledáním)
+      const c = { done: 0, missing: 0 };
+      for (const r of this.prep.items || []) { const k = (r.state || {}).k; if (k in c) c[k]++; }
+      return c;
     },
+    prepCleanCount() { return this.prepCleanCounts.done + this.prepCleanCounts.missing; },
+    prepCleanOne() {
+      // v seznamu je jen jeden druh: není z čeho vybírat, tlačítko uklidí rovnou (na dvě kliknutí)
+      const c = this.prepCleanCounts;
+      return c.done && c.missing ? '' : (c.done ? 'done' : 'missing');
+    },
+    prepCleanOpts() {
+      const c = this.prepCleanCounts;
+      return [{ k: 'done', label: this.t('prep_f_done'), n: c.done }, { k: 'missing', label: this.t('prep_f_missing'), n: c.missing }, { k: 'both', label: this.t('prep_clean_both'), n: c.done + c.missing }];
+    },
+    prepCleanLabel() { return this.t(this.prepCleanOne ? 'prep_clean_btn_' + this.prepCleanOne : 'prep_clean_btn', this.prepCleanCount); },
     prepFilteredItems() {
       const f = this.prepFilter;
       const items = this.prepQItems;
@@ -1493,6 +1507,8 @@ const HB_APP = createApp({
       ];
     },
     secInfo() { return this.state.security || {}; },
+    secNames() { return { allowed: [], fixed: [], waiting: [], any: false, ...(this.secInfo.names || {}) }; },
+    secNamesShow() { const n = this.secNames; return this.setAdv || n.any || n.waiting.length + n.allowed.length + n.fixed.length > 0; },
     secNetSummary() {
       const s = this.secInfo, on = this.t('sec_ov_on').toLowerCase(), off = this.t('sec_ov_off').toLowerCase();
       return [
@@ -2802,6 +2818,7 @@ const HB_APP = createApp({
     headerNotice() { const v = this.headerOperationalNotices; return v[this.hdrNotice % (v.length || 1)] || null; }
   },
   watch: {
+    prepCleanOne(v) { if (v && this.prepCleanOpen) this.prepCleanClose(); },   // zbyl jen jeden druh: nabídka už nemá smysl
     prepBusy(m) {
       if (!m.size) { if (this.prepBatch.length) this.prepBatch = []; return; }
       const b = new Set(this.prepBatch), n = b.size;
@@ -3049,6 +3066,11 @@ const HB_APP = createApp({
         if (res.status === 401 && !window._hbAuthRedirect && String(url).startsWith('/api/') && !String(url).startsWith('/api/auth/')) {
           window._hbAuthRedirect = true;
           window.location.href = '/login?next=' + encodeURIComponent(window.location.pathname + window.location.search);
+        }
+        // stránka otevřená pod názvem, který není povolený (po aktualizaci, po odebrání názvu) → stránka s vysvětlením (jen jednou)
+        if (res.status === 403 && res.headers.get('X-HB-Name') && !window._hbAuthRedirect) {
+          window._hbAuthRedirect = true;
+          window.location.reload();
         }
         return res;
       } catch (e) {
@@ -3345,6 +3367,7 @@ const HB_APP = createApp({
         if (this.place.id) { ev.preventDefault(); this.placeClose(); return; }
         if (this.moreActionsOpen) { ev.preventDefault(); this.closeMoreActions(); return; }
         if (this.prepSortOpen) { ev.preventDefault(); this.prepSortOpen = false; return; }
+        if (this.prepCleanOpen) { ev.preventDefault(); this.prepCleanClose(); return; }
         if (this.mobileMoreOpen) { ev.preventDefault(); this.mobileMoreOpen = false; return; }
         if (this.isSearchPanelOpen && ae === this.$refs.unifiedSearchInput) {
           if ((this.searchQuery || '').trim()) {
@@ -6825,17 +6848,28 @@ const HB_APP = createApp({
       this.state.settings.prep_year_rules = { ...PREP_YEARS_DEFAULT };
       this.saveGlobalSettings();
     },
-    prepCleanList() {
-      // Uklidit převedené a nenalezené: dvojí potvrzení, maže jen řádky seznamu (soubory v Inputs se nemění)
-      if (!this.prepConfirmClean) {
-        this.prepConfirmClean = true;
+    prepCleanBtn() {
+      if (this.prepCleanOne) { this.prepCleanPick(this.prepCleanOne); return; }
+      if (this.prepCleanOpen) { this.prepCleanClose(); return; }
+      this.prepConfirmClean = '';
+      this.prepCleanOpen = true;
+    },
+    prepCleanClose() {
+      clearTimeout(this._prepCleanTimer);
+      this.prepConfirmClean = '';
+      this.prepCleanOpen = false;
+    },
+    prepCleanPick(kind) {
+      // Uklidit převedené, nenalezené, nebo obojí: dvojí potvrzení, maže jen řádky seznamu (soubory v Inputs se nemění)
+      if (this.prepConfirmClean !== kind) {
+        this.prepConfirmClean = kind;
         clearTimeout(this._prepCleanTimer);
-        this._prepCleanTimer = setTimeout(() => { this.prepConfirmClean = false; }, 4000);
+        this._prepCleanTimer = setTimeout(() => { this.prepConfirmClean = ''; }, 4000);
         return;
       }
-      this.prepConfirmClean = false;
-      const ids = (this.prep.items || []).filter(r => ['done', 'missing'].includes((r.state || {}).k)).map(r => r.id);
-      this.prepRemoveIds(ids);
+      this.prepCleanClose();
+      const ks = kind === 'both' ? ['done', 'missing'] : [kind];
+      this.prepRemoveIds((this.prep.items || []).filter(r => ks.includes((r.state || {}).k)).map(r => r.id));
     },
     async prepRemoveIds(ids) {
       if (!ids.length) return;
@@ -10219,6 +10253,14 @@ const HB_APP = createApp({
       this.secForm = { ...this.secForm, new1: '', new2: '', cur: '', disablePw: '' };
       this.securityRefreshSession();
       if (s.enabled) { this.securityLoadDevices(); this.secPasskeysLoad(); }
+    },
+    async secNameAct(action, name) {
+      // název, pod kterým se web otevře bez hesla: povolit | nepovolovat | není můj
+      const r = await this.apiFetch('/api/v2/security/names', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, name }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { this.toast(d.detail === 'bad_name' ? this.t('toast_sec_bad_name') : this._secErrMsg(d), 'warn'); return; }
+      this._secApply(d);
+      if (action === 'allow') { this.secForm.name = ''; this.toast(this.t('toast_sec_saved')); }
     },
     _secApply(d) {
       if (d && d.security) this.state.security = { ...(this.state.security || {}), ...d.security };

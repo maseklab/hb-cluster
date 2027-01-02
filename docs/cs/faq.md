@@ -32,6 +32,9 @@ Nová verze Manageru je vydaná, ale obraz workeru stejné verze zatím ne. Mana
 **Zapomněl jsem heslo do webu.**
 Ve složce `/data` Manageru vytvořte prázdný soubor `reset_admin_password` a počkejte 10 sekund – přihlášení se vypne.
 
+**Místo webu vidím „Tenhle název tu neznáme“.**
+Bez hesla odpovídá Manager prohlížeči jen na IP adrese, pod názvem z vaší sítě a pod názvy, které povolíte – cizí stránka se k němu tak nedostane. Otevřete ho jednou jako `http://<IP serveru>:8383` a v **Nastavení → Zabezpečení** stiskněte u názvu **Povolit**, nebo zapněte přihlášení do webu. Podrobnosti: [Zabezpečení](security.md#ochrana-před-cizími-weby).
+
 **Co znamenají barvy?**
 Ve webu i v okně Windows workeru totéž: **zelená** běží, hotovo nebo online · **tyrkysová** přenos souborů (kopie, Pre-Mux, ukládání) · **oranžová** pozastaveno nebo je potřeba vaše pozornost · **červená** chyba · **modrá** čeká ve frontě, výběr a tlačítka · **indigová** worker spí, nebo hotový film čeká na vypnutý worker · **fialová** aktualizace · šedá jen údaj. Barevná témata v **Nastavení → Vzhled** mění pozadí, význam barev nikdy.
 

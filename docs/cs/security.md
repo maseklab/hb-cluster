@@ -41,6 +41,13 @@ Každý Manager má náhodné ID (`/data/manager_identity.json`) a posílá ho v
 
 Manager odmítne požadavky na své API, které ve vašem prohlížeči spustí jiná webová stránka (prohlížeč je sám označí hlavičkou `Sec-Fetch-Site`). Škodlivá stránka, kterou otevřete, proto Manager neovládne – ani bez přihlášení. Workerů, skriptů ani `curl` se to netýká; odkazy na balíček Windows workeru, aktualizace a `/api/stats` fungují odkudkoli.
 
+**Bez hesla se web otevře jen pod názvem, který je váš** (od verze 2.20): IP adresa, jméno bez tečky (`nas`), jméno, které existuje jen uvnitř sítě (`.local`, `.lan`, `.home`, `.home.arpa`, `.internal` a podobné), a názvy, které povolíte. Cizí stránka by si jinak mohla nechat nasměrovat své jméno na adresu ve vaší síti a prohlížeč by Manager bral jako její součást.
+
+- Když Manager otevíráte bez hesla přes **doménu**, uvidíte stránku, která to vysvětlí. Otevřete Manager jednou přes IP adresu (`http://<IP serveru>:8383`) a v **Nastavení → Zabezpečení** stiskněte u názvu **Povolit**.
+- Nebo název nastavte u kontejneru: `HB_ALLOWED_NAMES=hb.example.org` (víc názvů oddělte čárkou; `*` kontrolu vypne).
+- S přihlášením do webu na názvu nezáleží. Jen volba *Bez přihlášení z domácí sítě* pod nepovoleným názvem neplatí – Manager se tam na heslo zeptá.
+- **Workerů, skriptů a dashboardů se to netýká**, ani když používají doménu.
+
 ## Přístup zvenku – doporučené nastavení
 
 1. **Spusťte Manager s `network_mode: host`.** V běžné bridge síti na některých systémech (např. NAS jako Synology, Docker Desktop, rootless Docker / Podman, připojení přes IPv6) vidí Manager místo skutečné adresy klienta jen bránu Dockeru. Manager to pozná; stránka Zabezpečení to vysvětlí a volby domácí sítě a reverse proxy nechá zamčené.

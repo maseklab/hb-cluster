@@ -41,6 +41,13 @@ Each Manager has a random ID (`/data/manager_identity.json`) and sends it with e
 
 The Manager refuses requests to its API that another website starts in your browser (the browser itself marks them with `Sec-Fetch-Site`). A malicious page you open therefore cannot control the Manager – even without sign-in. Workers, scripts and `curl` are not affected; links to the Windows worker package, updates and `/api/stats` keep working from anywhere.
 
+**Without a password the web opens only under names that are yours** (since 2.20): an IP address, a name without a dot (`nas`), a name that exists only inside a network (`.local`, `.lan`, `.home`, `.home.arpa`, `.internal` and similar) and the names you allow. Otherwise a website could have its own name pointed at an address in your network and the browser would take the Manager for a part of that website.
+
+- If you open the Manager without a password under a **domain**, you see a page that explains it. Open the Manager once by its IP address (`http://<server IP>:8383`) and in **Settings → Security** press **Allow** next to the name.
+- Or set it for the container: `HB_ALLOWED_NAMES=hb.example.org` (more names separated by commas; `*` turns the check off).
+- With web sign-in the name does not matter. Only *No sign-in from the home network* does not apply under a name that is not allowed – the Manager asks for the password there.
+- **Workers, scripts and dashboards are not affected**, even when they use the domain.
+
 ## Access from outside – recommended setup
 
 1. **Run the Manager with `network_mode: host`.** In a regular bridge network, some systems (e.g. a NAS like Synology, Docker Desktop, rootless Docker / Podman, IPv6 connections) show the Manager only the Docker gateway instead of the real client address. The Manager detects this; the Security page then explains it and keeps the home-network and proxy options locked.

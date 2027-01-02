@@ -26,6 +26,7 @@ import threading
 import urllib.parse
 import ipaddress
 import mimetypes
+from html import escape as html_escape
 from typing import Optional, List, Dict, Union
 import anyio
 from sqlalchemy import or_
@@ -38,6 +39,7 @@ import manager_core as mc
 import package_layout as pkg  # jediný seznam souborů Windows balíčku (workers/package_layout.py)
 import hb_encoders as hbe      # katalog video kodérů HandBrake (workers/hb_encoders.py, 2.14)
 import security as sec       # volitelné přihlášení do webu (Nastavení → Zabezpečení)
+import hosts                 # názvy, pod kterými se web otevře bez hesla (2.20.0-dev.23; soubor je společný s TrackForge)
 import prep                  # záložka Nové úlohy – načtení zdrojů z Inputs a sken HandBrake (2.16, BETA)
 import job_editor as je      # Nové úlohy: presety, editor úlohy, do fronty, úprava čekající úlohy (2.16.0-dev.3)
 import prep_rules           # Nové úlohy: pravidla stop a šablony názvů výstupu (2.16.0-dev.4)
@@ -243,6 +245,36 @@ SEC = sec.SecurityStore(
     os.path.join(DATA_DIR, "reset_admin_password"),
     log=lambda m: mc.append_manager_log(m),
 )
+# WEB BEZ HESLA (2.20.0-dev.23): prohlížeči odpovídá jen na IP adrese, pod názvem z místní sítě a pod názvy, které uživatel povolil.
+# Cizí stránka si jinak nechá přeložit své jméno na adresu v domácí síti (DNS rebinding) a prohlížeč ji pustí ke všemu, co je tu
+# otevřené bez hesla. Workerů, skriptů a dashboardů se to netýká – nejsou to prohlížeče.
+HOSTS = hosts.Hosts(os.path.join(DATA_DIR, "allowed_names.json"), os.environ.get("HB_ALLOWED_NAMES", ""),
+                    note=lambda name, ip: mc.append_manager_log(mc.T("sec_log_name", name, ip)))
+HOSTS.load()
+ANY_NAME_EXACT = {"/manifest.webmanifest", "/favicon.ico"}      # jdou pod každým názvem: nic o uživateli neřeknou (a /static/)
+
+
+def _read_name_page() -> str:
+    try:
+        with open(os.path.join(mc.APP_BASE_DIR, "name.html"), encoding="utf-8-sig") as f:
+            return f.read()
+    except OSError:
+        return "<html><body><h2>__NAME__: unknown name</h2></body></html>"
+
+
+_NAME_PAGE = _read_name_page()                                   # čte se při startu: smyčka serveru na disk nesahá
+
+
+def let_in(request) -> bool:
+    """S heslem: přihlášený, nebo doma, kde se heslo nechce. Pod nepovoleným názvem „doma“ neplatí a web se na heslo zeptá."""
+    return bool(not SEC.enabled or SEC.session_for(request)
+                or (SEC.is_home_request(request) and not HOSTS.refused(request.headers, SEC.client_ip(request))))
+
+
+def sec_summary(request) -> dict:
+    return {**SEC.summary(request), "names": HOSTS.view()}
+
+
 _sec_reset_checked_at = [0.0]
 
 
@@ -387,6 +419,15 @@ def _log_cross_site_refusal(why: str, method: str, path: str, ip: str) -> None:
         pass
 
 
+def _unknown_name(path: str, name: str):
+    """Prohlížeč přišel pod názvem, který nikdo nepovolil: API dostane kód, člověk stránku s vysvětlením."""
+    if path.startswith("/api/"):
+        return JSONResponse({"detail": "unknown_name", "name": name}, status_code=403, headers={"X-HB-Name": "unknown"})
+    lang = "cs" if str(mc.AppState.ui_lang or "en").lower().startswith("cs") else "en"
+    page = _themed(_NAME_PAGE.replace("__LANG__", lang)).replace("__NAME__", html_escape(name, quote=True))
+    return HTMLResponse(page, status_code=403, headers={"Cache-Control": "no-store"})
+
+
 @fastapi_app.middleware("http")
 async def web_login_middleware(request: Request, call_next):
     # Soubor pro obnovu hesla hlídá vlákno _sec_reset_watch_loop (2.17.0-dev.3) – middleware běží ve smyčce serveru
@@ -396,6 +437,11 @@ async def web_login_middleware(request: Request, call_next):
     if xs_why:
         _log_cross_site_refusal(xs_why, request.method, path, SEC.client_ip(request))
         return JSONResponse({"detail": "cross_site_blocked"}, status_code=403)
+    public_stats = (path == "/api/stats" and request.method == "GET" and SEC.data.get("public_stats", True))
+    if not SEC.enabled and not public_stats and path not in ANY_NAME_EXACT and not path.startswith("/static/"):
+        name = HOSTS.refused(request.headers, SEC.client_ip(request))
+        if name:
+            return _unknown_name(path, name)
     w_key = request.headers.get("x-hb-worker-key") or ""
     w_name = urllib.parse.unquote(request.headers.get("x-hb-worker-name") or "")[:80]
     ua = request.headers.get("user-agent") or ""
@@ -413,10 +459,10 @@ async def web_login_middleware(request: Request, call_next):
     request.state.worker_bound_name = ""
     if WREG.approval and kind:
         # ZABEZPEČENÍ KROK 2: schvalování workerů je zapnuté
-        web_ok = (not SEC.enabled) or SEC.is_authorized(request)
+        web_ok = let_in(request)
         if kind == "package":
             dl = request.query_params.get("dl") or ""
-            if not ((SEC.enabled and SEC.is_authorized(request)) or WREG.join_valid(dl)):
+            if not ((SEC.enabled and let_in(request)) or WREG.join_valid(dl)):
                 return JSONResponse({"detail": "download_link_expired"}, status_code=403)
         elif kind == "shared" and not w_key:
             if not web_ok:                            # bez klíče workeru = webové rozhraní → nepřihlášený na přihlášení
@@ -451,11 +497,10 @@ async def web_login_middleware(request: Request, call_next):
                     _note_worker_key(request.state.worker_bound_name, w_key, SEC.client_ip(request), w_ver)
                 except Exception:
                     pass
-        if kind == "package" and SEC.enabled and not SEC.is_authorized(request) and not WREG.join_valid(request.query_params.get("dl") or ""):
+        if kind == "package" and SEC.enabled and not let_in(request) and not WREG.join_valid(request.query_params.get("dl") or ""):
             # se zapnutým přihlášením do webu: balíček (obsahuje SMB údaje) jen přihlášeným nebo přes odkaz z průvodce
             return JSONResponse({"detail": "download_link_expired"}, status_code=403)
-    public_stats = (path == "/api/stats" and request.method == "GET" and SEC.data.get("public_stats", True))
-    if SEC.enabled and not public_stats and not sec.is_public_path(path) and not SEC.is_authorized(request):
+    if SEC.enabled and not public_stats and not sec.is_public_path(path) and not let_in(request):
         if path.startswith("/api/"):
             return JSONResponse({"detail": "auth_required"}, status_code=401)
         nxt = path + (("?" + request.url.query) if request.url.query else "")
@@ -509,7 +554,7 @@ def _themed(html: str) -> str:
 
 @fastapi_app.get("/login", response_class=HTMLResponse)
 def serve_login_page(request: Request):
-    if not SEC.enabled or SEC.is_authorized(request):
+    if let_in(request):
         return RedirectResponse("/", status_code=302)
     fp = os.path.join(mc.APP_BASE_DIR, "login.html")
     try:
@@ -560,9 +605,9 @@ def api_auth_status(request: Request):
     return {
         "passkeys": sec.passkey_count_for(SEC, request) if (SEC.enabled and sec.passkeys_usable(request, SEC)) else 0,
         "enabled": SEC.enabled,
-        "authorized": SEC.is_authorized(request),
+        "authorized": let_in(request),
         "session": bool(SEC.session_for(request)) if SEC.enabled else False,
-        "home": SEC.is_home_request(request) if SEC.enabled else False,
+        "home": (let_in(request) and SEC.is_home_request(request)) if SEC.enabled else False,
     }
 
 
@@ -692,7 +737,7 @@ def api_security_enable(data: SecurityEnableData, request: Request):
     sync_worker_approval_with_signin("enable")
     WREG.start_auto_window()
     mc.append_manager_log(mc.T("sec_log_auto15_login"))
-    resp = JSONResponse({"ok": True, "security": {**SEC.summary(request), "workers": WREG.summary()}})
+    resp = JSONResponse({"ok": True, "security": {**sec_summary(request), "workers": WREG.summary()}})
     _set_session_cookie(resp, request, tok, data.remember)
     return resp
 
@@ -713,7 +758,7 @@ def api_security_disable(data: SecurityDisableData, request: Request):
     SEC.disable()
     mc.append_manager_log(mc.T("sec_log_login_off", ip))
     sync_worker_approval_with_signin("disable")
-    resp = JSONResponse({"ok": True, "security": {**SEC.summary(request), "workers": WREG.summary()}})
+    resp = JSONResponse({"ok": True, "security": {**sec_summary(request), "workers": WREG.summary()}})
     resp.delete_cookie(sec.SESSION_COOKIE, path="/")
     return resp
 
@@ -733,7 +778,7 @@ def api_security_password(data: SecurityPasswordData, request: Request):
         raise HTTPException(status_code=400, detail="password_too_short")
     SEC.set_password(data.new, request, data.logout_others)
     mc.append_manager_log(mc.T("sec_log_pw_changed_out" if data.logout_others else "sec_log_pw_changed", ip))
-    return {"ok": True, "security": SEC.summary(request)}
+    return {"ok": True, "security": sec_summary(request)}
 
 
 @fastapi_app.post("/api/v2/security/network")
@@ -742,7 +787,32 @@ def api_security_network(data: SecurityNetworkData, request: Request):
         data.home_bypass, data.home_networks, data.behind_proxy,
         data.trusted_proxies, data.public_stats, data.trust_cf_header,
     )
-    return {"ok": True, "security": SEC.summary(request)}
+    return {"ok": True, "security": sec_summary(request)}
+
+
+class SecurityNameData(BaseModel):
+    action: str = ""
+    name: str = ""
+
+
+@fastapi_app.post("/api/v2/security/names")
+def api_security_names(data: SecurityNameData, request: Request):
+    """Názvy, pod kterými se web otevře bez hesla: allow | drop | dismiss (čekající název se přestane nabízet). Sem se dostane jen požadavek
+    z povolené adresy (nebo přihlášený), cizí stránka si tedy vlastní jméno povolit nemůže."""
+    ip = SEC.client_ip(request)
+    if data.action == "allow":
+        name = HOSTS.allow(data.name)
+        if not name:
+            raise HTTPException(status_code=400, detail="bad_name")
+        mc.append_manager_log(mc.T("sec_log_name_on", name, ip))
+    elif data.action == "drop":
+        HOSTS.drop(data.name)
+        mc.append_manager_log(mc.T("sec_log_name_off", data.name[:100], ip))
+    elif data.action == "dismiss":
+        HOSTS.dismiss(data.name)
+    else:
+        raise HTTPException(status_code=400, detail="unknown_action")
+    return {"ok": True, "security": sec_summary(request)}
 
 
 @fastapi_app.get("/api/v2/security/devices")
@@ -5363,7 +5433,7 @@ def api_v2_get_state(request: Request):
             "binaries": mf,
             "binary_generation": mc.AppState.binary_generation,
             "toolset": ts_snap,
-            "security": {**SEC.summary(request), "workers": WREG.summary()},
+            "security": {**sec_summary(request), "workers": WREG.summary()},
             "workers_bound_elsewhere": bound_elsewhere_list(),
             "workers_name_clash": worker_name_clashes(),
             # Kodéry grafiky, které teď převede aspoň jeden připojený worker s příjmem úloh (štítek u čekající úlohy).

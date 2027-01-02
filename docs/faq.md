@@ -32,6 +32,9 @@ The new Manager version is published but the worker image of the same version is
 **I forgot the web password.**
 Create an empty file `reset_admin_password` in the Manager's `/data` folder and wait 10 seconds – sign-in turns off.
 
+**Instead of the web I see “This name is not known here”.**
+Without a password the Manager answers a browser only under its IP address, a name from your network and the names you allow – it keeps out foreign websites. Open it once as `http://<server IP>:8383` and press **Allow** next to the name in **Settings → Security**, or turn on web sign-in. Details: [Security](security.md#protection-against-other-websites).
+
 **What do the colors mean?**
 The same in the web interface and in the window of a Windows worker: **green** running, done or online · **cyan** files on the move (copying, Pre-Mux, saving) · **orange** paused or needs your attention · **red** error · **blue** waiting in the queue, selection and buttons · **indigo** a sleeping worker, or a finished film waiting for one that is switched off · **purple** updates · gray just information. The color themes in **Settings → Appearance** change the background, never the meaning.
 
